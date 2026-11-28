@@ -42,7 +42,9 @@ class PreparedLoopLayer(PreparedLayer):
                     base_stream=base, num_streams=num_cross_pass_streams, tokens=tokens,
                     hidden=text.hidden, eps=text.eps, device=weights.router.device, examples=examples,
                     gates=(ctrl.q, ctrl.k, ctrl.v))
-            if self.shared_qkv_cat is not None and self.shared_qkv_cat.use_fused_decode:
+            if self.shared_qkv_cat is not None and (
+                self.shared_qkv_cat.use_fused_decode or self.shared_qkv_cat.use_fused_prefill
+            ):
                 mlp_gate = PreparedMessageGate(ctrl.mlp, weights.mlp_norm, stream_idx=base + 3,
                     num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
                     examples=examples)
@@ -89,6 +91,8 @@ class PreparedLoopLayer(PreparedLayer):
                 h = dests[0]
                 if self.shared_qkv_cat.use_fused_decode:
                     streams = self.shared_qkv_cat.forward_fused(h, n0, n1, probs)
+                elif self.shared_qkv_cat.use_fused_prefill:
+                    streams = self.shared_qkv_cat.apply_fused_prefill(h, n0, n1, probs)
                 else:
                     cat_q, cat_k, cat_v = self.shared_qkv_cat(h, n0, n1, probs)
                     if self.shared_qkv_cat.use_fused_mix:
