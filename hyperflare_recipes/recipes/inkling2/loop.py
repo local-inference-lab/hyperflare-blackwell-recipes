@@ -226,8 +226,8 @@ def _gate_mix_rms_norm_qkv_shared(
 
 @triton.jit
 def _norm_down_prefill(
-    Hidden, N0, N1, Probs, DownW, Z,
-    STREAM_IDX: tl.constexpr, NUM_STREAMS: tl.constexpr,
+    Hidden, N0, N1, Probs, DownW, Z, stream_idx,
+    NUM_STREAMS: tl.constexpr,
     T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr, EPS: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
@@ -236,7 +236,7 @@ def _norm_down_prefill(
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rmask = rows < T
     rows_i64 = rows.to(tl.int64)
-    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + STREAM_IDX, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + stream_idx, mask=rmask, other=0.0).to(tl.float32)[:, None]
     p0 = 1.0 - p1
     r_offs = tl.arange(0, RANK)
 
@@ -268,8 +268,8 @@ def _norm_down_prefill(
 
 @triton.jit
 def _norm_down_qkv_prefill(
-    Hidden, N0, N1, Probs, DownQ, DownK, DownV, ZQ, ZK, ZV,
-    BASE_STREAM: tl.constexpr, NUM_STREAMS: tl.constexpr,
+    Hidden, N0, N1, Probs, DownQ, DownK, DownV, ZQ, ZK, ZV, base_stream,
+    NUM_STREAMS: tl.constexpr,
     T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr, EPS: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
@@ -279,7 +279,7 @@ def _norm_down_qkv_prefill(
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rmask = rows < T
     rows_i64 = rows.to(tl.int64)
-    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + BASE_STREAM + s, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + base_stream + s, mask=rmask, other=0.0).to(tl.float32)[:, None]
     p0 = 1.0 - p1
     r_offs = tl.arange(0, RANK)
     dw_ptr = DownQ if s == 0 else (DownK if s == 1 else DownV)
@@ -313,8 +313,8 @@ def _norm_down_qkv_prefill(
 
 @triton.jit
 def _fused_fg_mix_bf16_sumsq(
-    Hidden, N0, N1, Probs, Z, ForgetT, GainT, OutBF16, PartSumSq,
-    STREAM_IDX: tl.constexpr, NUM_STREAMS: tl.constexpr,
+    Hidden, N0, N1, Probs, Z, ForgetT, GainT, OutBF16, PartSumSq, stream_idx,
+    NUM_STREAMS: tl.constexpr,
     T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
     NUM_N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
@@ -335,7 +335,7 @@ def _fused_fg_mix_bf16_sumsq(
     f = tl.extra.cuda.libdevice.tanh(tl.dot(z, wf, out_dtype=tl.float32))
     g = tl.extra.cuda.libdevice.tanh(tl.dot(z, wg, out_dtype=tl.float32))
 
-    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + STREAM_IDX, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + stream_idx, mask=rmask, other=0.0).to(tl.float32)[:, None]
     h = tl.load(Hidden + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     s0 = tl.load(N0 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     s1 = tl.load(N1 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
@@ -349,8 +349,8 @@ def _fused_fg_mix_bf16_sumsq(
 def _fused_fg_mix_qkv_bf16_sumsq(
     Hidden, N0, N1, Probs, ZQ, ZK, ZV,
     FQ, GQ, FK, GK, FV, GV,
-    OQ, OK, OV, SQ, SK, SV,
-    BASE_STREAM: tl.constexpr, NUM_STREAMS: tl.constexpr,
+    OQ, OK, OV, SQ, SK, SV, base_stream,
+    NUM_STREAMS: tl.constexpr,
     T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
     NUM_N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
@@ -368,7 +368,7 @@ def _fused_fg_mix_qkv_bf16_sumsq(
     h = tl.load(Hidden + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     s0 = tl.load(N0 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     s1 = tl.load(N1 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    pbase = rows_i64 * NUM_STREAMS + BASE_STREAM
+    pbase = rows_i64 * NUM_STREAMS + base_stream
     z_off = rows_i64[:, None] * RANK + r_offs[None, :]
     w_off = r_offs[:, None] * HIDDEN + cols[None, :]
     o_off = rows_i64[:, None] * HIDDEN + cols[None, :]
@@ -878,13 +878,13 @@ class PreparedMessageGate:
             bm_nd, bk_nd = 64, 64
             self._norm_down_grid = (triton.cdiv(tokens, bm_nd), 1, 1)
             self._norm_down_opts = dict(
-                STREAM_IDX=stream_idx, NUM_STREAMS=num_streams,
+                NUM_STREAMS=num_streams,
                 T=tokens, HIDDEN=hidden, RANK=rank, EPS=eps,
                 BLOCK_M=bm_nd, BLOCK_K=bk_nd, num_warps=4, num_stages=2,
             )
             self._norm_down_prefill_compiled = prepare_triton(
                 _norm_down_prefill,
-                (fp32_h, bf16_n0, bf16_n1, probs, self.down_w, z_bf16),
+                (fp32_h, bf16_n0, bf16_n1, probs, self.down_w, z_bf16, stream_idx),
                 self._norm_down_grid, **self._norm_down_opts,
             ).compiled
 
@@ -894,13 +894,13 @@ class PreparedMessageGate:
             part_sumsq = example("part_sumsq", (tokens, num_n), torch.float32)
             self._tiled_grid = (triton.cdiv(tokens, bm), num_n, 1)
             self._tiled_opts = dict(
-                STREAM_IDX=stream_idx, NUM_STREAMS=num_streams,
+                NUM_STREAMS=num_streams,
                 T=tokens, HIDDEN=hidden, RANK=rank, NUM_N=num_n,
                 BLOCK_M=bm, BLOCK_N=bn, num_warps=4, num_stages=2,
             )
             self._tiled_compiled = prepare_triton(
                 _fused_fg_mix_bf16_sumsq,
-                (fp32_h, bf16_n0, bf16_n1, probs, z_bf16, self.forget_t, self.gain_t, out_bf16, part_sumsq),
+                (fp32_h, bf16_n0, bf16_n1, probs, z_bf16, self.forget_t, self.gain_t, out_bf16, part_sumsq, stream_idx),
                 self._tiled_grid, **self._tiled_opts,
             ).compiled
             self._scale_grid = (triton.cdiv(tokens, 32), num_n, 1)
@@ -989,7 +989,7 @@ class PreparedMessageGate:
             part_sumsq = torch.empty((self.tokens, self._num_n), dtype=torch.float32, device=device)
             launch_triton(
                 _fused_fg_mix_bf16_sumsq, self._tiled_compiled,
-                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, out, part_sumsq),
+                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, out, part_sumsq, self.stream_idx),
                 self._tiled_grid, **self._tiled_opts,
             )
             launch_triton(
@@ -1029,14 +1029,14 @@ class PreparedMessageGate:
             z = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=device)
             launch_triton(
                 _norm_down_prefill, self._norm_down_prefill_compiled,
-                (hidden, n0, n1, probs, self.down_w, z),
+                (hidden, n0, n1, probs, self.down_w, z, self.stream_idx),
                 self._norm_down_grid, **self._norm_down_opts,
             )
             out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
             part_sumsq = torch.empty((self.tokens, self._num_n), dtype=torch.float32, device=device)
             launch_triton(
                 _fused_fg_mix_bf16_sumsq, self._tiled_compiled,
-                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, out, part_sumsq),
+                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, out, part_sumsq, self.stream_idx),
                 self._tiled_grid, **self._tiled_opts,
             )
             launch_triton(
@@ -1164,13 +1164,13 @@ class PreparedSharedQKVNormCat:
             bm_nd, bk_nd = 64, 64
             self._prefill_nd_grid = (3, triton.cdiv(tokens, bm_nd), 1)
             self._prefill_nd_opts = dict(
-                BASE_STREAM=base_stream, NUM_STREAMS=num_streams,
+                NUM_STREAMS=num_streams,
                 T=tokens, HIDDEN=hidden, RANK=rank, EPS=eps,
                 BLOCK_M=bm_nd, BLOCK_K=bk_nd, num_warps=4, num_stages=2,
             )
             self._prefill_nd_compiled = prepare_triton(
                 _norm_down_qkv_prefill,
-                (fp32_h, bf16_n0, bf16_n1, probs, gq.down, gk.down, gv.down, zq, zk, zv),
+                (fp32_h, bf16_n0, bf16_n1, probs, gq.down, gk.down, gv.down, zq, zk, zv, base_stream),
                 self._prefill_nd_grid, **self._prefill_nd_opts,
             ).compiled
             bm_fg, bn_fg = 32, 128
@@ -1181,7 +1181,7 @@ class PreparedSharedQKVNormCat:
             sv = example("pref_sv", (tokens, num_n), torch.float32)
             self._prefill_fg_grid = (triton.cdiv(tokens, bm_fg), num_n, 1)
             self._prefill_fg_opts = dict(
-                BASE_STREAM=base_stream, NUM_STREAMS=num_streams,
+                NUM_STREAMS=num_streams,
                 T=tokens, HIDDEN=hidden, RANK=rank, NUM_N=num_n,
                 BLOCK_M=bm_fg, BLOCK_N=bn_fg, num_warps=4, num_stages=2,
             )
@@ -1189,7 +1189,7 @@ class PreparedSharedQKVNormCat:
                 _fused_fg_mix_qkv_bf16_sumsq,
                 (fp32_h, bf16_n0, bf16_n1, probs, zq, zk, zv,
                  gq.forget_t, gq.gain_t, gk.forget_t, gk.gain_t, gv.forget_t, gv.gain_t,
-                 oq, ok, ov, sq, sk, sv),
+                 oq, ok, ov, sq, sk, sv, base_stream),
                 self._prefill_fg_grid, **self._prefill_fg_opts,
             ).compiled
             self._prefill_sc_grid = (triton.cdiv(tokens, 32), num_n, 1)
@@ -1239,7 +1239,7 @@ class PreparedSharedQKVNormCat:
         zv = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=device)
         launch_triton(
             _norm_down_qkv_prefill, self._prefill_nd_compiled,
-            (hidden, n0, n1, probs, gq.down, gk.down, gv.down, zq, zk, zv),
+            (hidden, n0, n1, probs, gq.down, gk.down, gv.down, zq, zk, zv, self.base_stream),
             self._prefill_nd_grid, **self._prefill_nd_opts,
         )
         oq = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
@@ -1252,7 +1252,7 @@ class PreparedSharedQKVNormCat:
             _fused_fg_mix_qkv_bf16_sumsq, self._prefill_fg_compiled,
             (hidden, n0, n1, probs, zq, zk, zv,
              gq.forget_t, gq.gain_t, gk.forget_t, gk.gain_t, gv.forget_t, gv.gain_t,
-             oq, ok, ov, sq, sk, sv),
+             oq, ok, ov, sq, sk, sv, self.base_stream),
             self._prefill_fg_grid, **self._prefill_fg_opts,
         )
         launch_triton(
