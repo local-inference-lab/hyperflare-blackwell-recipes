@@ -589,7 +589,7 @@ def test_decoder_verify_batch_commit_wiring_cuda(compact_logits):
     from types import SimpleNamespace
     from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
     from hyperflare_recipes.recipes.inkling2.attention import (
-        Columns, LayerCache, PreparedAttention, PreparedRingWindow, VerifyBatchSlabs,
+        RELATIVE_RANK, Columns, LayerCache, PreparedAttention, PreparedRingWindow, VerifyBatchSlabs,
     )
     from hyperflare_recipes.recipes.inkling2.decoder import PreparedDecoder, PreparedLayer
     from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, RankGeometry
@@ -666,8 +666,8 @@ def test_decoder_verify_batch_commit_wiring_cuda(compact_logits):
         layer_specs.append(SimpleNamespace(
             cols=cols,
             proj_ws=proj_ws,
-            q_scale=torch.ones((heads, 1), dtype=torch.float32, device=device),
-            r_scale=torch.ones((heads, 1), dtype=torch.float32, device=device),
+            q_scale=torch.ones((heads, dim), dtype=torch.float32, device=device),
+            r_scale=torch.ones((heads, RELATIVE_RANK), dtype=torch.float32, device=device),
             k_conv_w=torch.randn((kv_ch, 1, 4) if is_local else (4, kv_ch), dtype=torch.float32, device=device) * 0.1,
             v_conv_w=torch.randn((kv_ch, 1, 4) if is_local else (4, kv_ch), dtype=torch.float32, device=device) * 0.1,
             a_conv_w=torch.randn((hidden, 1, 4), dtype=torch.float32, device=device) * 0.1,
@@ -728,6 +728,15 @@ def test_decoder_verify_batch_commit_wiring_cuda(compact_logits):
             attn.value_norm = lambda v: (
                 v.float() * torch.rsqrt(v.float().square().mean(dim=-1, keepdim=True) + text.eps)
             ).to(torch.bfloat16)
+            attn._prepare_l2_clip(
+                tokens,
+                torch.empty((tokens, spec.cols.widths()[0]), dtype=torch.bfloat16, device=device),
+                torch.empty((tokens, heads, dim), dtype=torch.bfloat16, device=device),
+                torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device),
+                torch.empty((tokens, heads, RELATIVE_RANK), dtype=torch.bfloat16, device=device),
+                torch.empty((tokens,), dtype=torch.float32, device=device),
+                metadata.positions,
+            )
             attn._verify = lambda v, _m: v["query"]
             attn.gate = lambda x, g: x.view(g.shape[0], -1) * torch.sigmoid(g.float()).to(torch.bfloat16)
             attn.output_projection = lambda x, w=spec.out_w: torch.nn.functional.linear(x, w).float()

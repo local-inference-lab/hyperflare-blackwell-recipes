@@ -21,6 +21,7 @@ from hyperflare_recipes.recipes.inkling2 import attention as attn_mod
 from hyperflare_recipes.recipes.inkling2 import decoder as decoder_mod
 from hyperflare_recipes.recipes.inkling2.arithmetic import l2_clip
 from hyperflare_recipes.recipes.inkling2.attention import (
+    RELATIVE_RANK,
     Columns,
     LayerCache,
     PreparedAttention,
@@ -533,6 +534,15 @@ def test_prepared_attention_project_and_attend_verify_batch_dispatch(monkeypatch
             return (vf * torch.rsqrt(vf.square().mean(dim=-1, keepdim=True) + text.eps)).to(torch.bfloat16)
 
         attn.value_norm = vnorm
+        attn._clip_query = lambda src, tau_arg, n, a=attn: l2_clip(
+            src.reshape(n, a.heads, a.dim), a.text.qk_clip, scale=a.weights.query_clip_scale,
+            tau=None if a.local else tau_arg,
+        )
+        attn._clip_key = lambda src, _pos, n, a=attn: l2_clip(src.reshape(n, a.kv_heads, a.dim), a.text.qk_clip)
+        attn._clip_relative = lambda src, tau_arg, n, a=attn: l2_clip(
+            src.reshape(n, a.heads, RELATIVE_RANK), a.text.relative_clip, scale=a.weights.relative_clip_scale,
+            tau=None if a.local else tau_arg,
+        )
         attn._verify = lambda v, _m: v["query"]
         attn.gate = lambda x, g: x.view(g.shape[0], -1) * torch.sigmoid(g.float()).to(torch.bfloat16)
         out_w = torch.randn((text.hidden, text.heads * text.head_dim), dtype=torch.bfloat16) * 0.1
@@ -750,6 +760,15 @@ def test_prepared_decoder_and_loop_decoder_verify_batch_commit_cpu(decoder_kind,
             attn.value_norm = lambda v: (
                 v.float() * torch.rsqrt(v.float().square().mean(dim=-1, keepdim=True) + text.eps)
             ).to(torch.bfloat16)
+            attn._clip_query = lambda src, tau_arg, n, a=attn: l2_clip(
+                src.reshape(n, a.heads, a.dim), a.text.qk_clip, scale=a.weights.query_clip_scale,
+                tau=None if a.local else tau_arg,
+            )
+            attn._clip_key = lambda src, _pos, n, a=attn: l2_clip(src.reshape(n, a.kv_heads, a.dim), a.text.qk_clip)
+            attn._clip_relative = lambda src, tau_arg, n, a=attn: l2_clip(
+                src.reshape(n, a.heads, RELATIVE_RANK), a.text.relative_clip, scale=a.weights.relative_clip_scale,
+                tau=None if a.local else tau_arg,
+            )
             attn._verify = lambda v, _m: v["query"]
             attn.gate = lambda x, g: x.view(g.shape[0], -1) * torch.sigmoid(g.float()).to(torch.bfloat16)
             attn.output_projection = lambda x, w=spec.out_w: torch.nn.functional.linear(x, w).float()
