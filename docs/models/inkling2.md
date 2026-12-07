@@ -67,8 +67,19 @@ support, and bundled DSpark drafting (7 drafts default).
   layer visits, each with separate KV and short-conv histories preserved across
   prefix restore), reading per-layer NVFP4/MXFP8 formats from
   `hf_quant_config.json`. Layers 0–19 use NVFP4 with four-or-six activation
-  quantization; layers 20–23 use MXFP8 with upward-rounded UE8M0 block scales
-  (prepared Triton expert kernels). Cross-pass routing/message-gating,
+  quantization; layers 20–23 use MXFP8 with upward-rounded UE8M0 block scales.
+  SM120/SM121 routed experts run via `b12x.moe.situ_moe` (retaining prepared
+  Triton expert kernels as fallback when `b12x.moe.situ_moe` is unavailable or
+  invoked without a preparation session on uncompressed weights). Optional
+  `--expert-scale-compression csf` losslessly compresses NVFP4 expert scales on
+  layers 0–19 into 16-row CSF slabs decoded inline by `b12x.moe.situ_moe` while
+  leaving MXFP8 layers 20–23 uncompressed (`scale_compressed_device_bytes["csf"]
+  = 19,068,838,224` bytes, `609,373,872` bytes below `device_bytes`, estimated
+  from layer 0 across 20 NVFP4 layers for both `inkling-2-mini` and
+  `tml-d24-varloop-research`; `b12x.moe.situ_moe` passes SM120 checkpoint
+  accuracy, CUDA graph replay, and AOT `ForwardCache` restore checks, while
+  exported-core `flare run` qualification and resident-byte reconciliation are
+  tracked in [docs/TODO.txt](../TODO.txt)). Cross-pass routing/message-gating,
   sliding-window KV rings, and attention-residual mixture normalization run as
   fused Triton kernels. DSpark (3 BF16 layers, FP8 E4M3 draft KV caches, and
   BF16 recurrent context) taps unfolded visits 5/23/41 and

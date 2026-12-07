@@ -561,7 +561,7 @@
     `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
     --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
     and KLD ablation are verified on GB10).
-    
+
 [ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
     SM121, and measure live MTP mean accepted tokens per round against matched
     BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
@@ -707,3 +707,14 @@
     `capture_forwards` programmatic-edge and replay checks are verified. Close
     once SM103/SM121 and the remaining compiled recipe families pass
     exported-core parity and native serving qualification.
+
+[ ] Qualify Inkling 2 Mini TP1 (1x SM120 and 1x GB10) exported cores prepared
+    with `b12x.moe.situ_moe` (default dense and `--expert-scale-compression csf`).
+    Measure matched before/after `flare run` throughput, mean accepted tokens
+    per round, logit and greedy agreement against the baseline cores, and
+    multi-length prefill sweeps beyond 8,707 tokens; reconcile
+    `scale_compressed_device_bytes["csf"]` in
+    `hyperflare_recipes/recipes/inkling2/recipe.py` against the measured
+    resident deltas for both Mini checkpoints (`inkling-2-mini` and
+    `tml-d24-varloop-research`) once recorded. Close when matched baselines and
+    accuracy results are documented in `docs/models/inkling2.md`.
