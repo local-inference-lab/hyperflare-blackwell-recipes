@@ -338,5 +338,6 @@ def test_parallel_draft_verify_logprobs_gate_wrap_triton_has_no_aliased_mutated_
     assert len(gate_launches) == 1
     assert len(armed) == 1
     kernel, _grid, args, kwargs = gate_launches[0]
-    assert kwargs["HAS_PROPOSAL_VALID"] is False
+    assert kwargs["HAS_PROPOSAL_VALID"] is True
+    assert torch.equal(args[1], torch.tensor([w, 0], dtype=torch.int32))
     _assert_mutated_args_disjoint(kernel, args, frozenset({"AcceptanceValid", "Gate"}))

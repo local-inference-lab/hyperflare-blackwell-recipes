@@ -841,6 +841,8 @@ class PreparedAttention(torch.nn.Module):
             cache_seqlens=lengths, page_table=pages, cu_seqlens_q=m.query_start_loc, **kwargs)
 
     def commit(self, values, counts, metadata):
+        if self.mode != "verify":
+            raise ValueError("deferred commit is only valid in verify mode")
         self.key_convolution.commit(values["key_previous"], values["key_raw"], metadata, counts=counts)
         self.value_convolution.commit(values["value_previous"], values["value_raw"], metadata, counts=counts)
         if self.local:

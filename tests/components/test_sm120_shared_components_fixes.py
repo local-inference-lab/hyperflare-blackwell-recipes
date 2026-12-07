@@ -2794,7 +2794,7 @@ def test_parallel_draft_verify_4tuple_records_does_not_pass_angles_to_3arg_conte
         layout = {}
 
         def run(self, *_a, **_kw):
-            return SimpleNamespace(valid=torch.ones((b, w), dtype=torch.bool))
+            return SimpleNamespace(valid=torch.ones((b,), dtype=torch.bool))
 
     def _fake_commit(*_a, **_kw):
         return SimpleNamespace(emitted_count=torch.ones((b,), dtype=torch.int32))
@@ -2809,6 +2809,7 @@ def test_parallel_draft_verify_4tuple_records_does_not_pass_angles_to_3arg_conte
         features=None,
         confidence=None,
         early_embed_prefetched=False,
+        limits=None,
     )
     probabilities = torch.zeros((b, w - 1, vocab), dtype=torch.float32)
 

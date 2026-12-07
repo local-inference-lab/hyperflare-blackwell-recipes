@@ -270,6 +270,8 @@ class PreparedLayer(torch.nn.Module):
         )
 
     def commit(self, records, counts, metadata):
+        if self.mode != "verify":
+            raise ValueError("deferred commit is only valid in verify mode")
         values, attention_previous, attention_raw, mlp_previous, mlp_raw = records
         self.attention.commit(values, counts, metadata)
         self.attention_convolution.commit(attention_previous, attention_raw, metadata, counts=counts)
@@ -487,6 +489,8 @@ class PreparedDecoder:
         return sampled_hidden, logits, auxiliary, commit_records
 
     def commit(self, counts, records, metadata):
+        if self.mode != "verify":
+            raise ValueError("deferred commit is only valid in verify mode")
         vb = self._verify_batch
         if vb is not None:
             backing_bf16 = self.pool.reserved_backing.view(torch.bfloat16)
