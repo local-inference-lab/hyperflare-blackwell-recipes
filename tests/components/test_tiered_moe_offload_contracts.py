@@ -2141,7 +2141,7 @@ def test_parallel_draft_verify_forwards_draft_ctx_only_when_decoder_accepts(monk
         )
         verify_op = SimpleNamespace(
             layout={},
-            run=lambda scratch, *a, **kw: SimpleNamespace(valid=torch.ones((batch, width), dtype=torch.bool)),
+            run=lambda scratch, *a, **kw: SimpleNamespace(valid=torch.ones((batch,), dtype=torch.bool)),
         )
         def commit_op(logits, **kw):
             return SimpleNamespace(emitted_count=torch.ones(batch, dtype=torch.int64))
@@ -2501,7 +2501,7 @@ def test_parallel_draft_propose_early_embed_prefetch_overlap_and_guards(tmp_path
         )
         verify_op = SimpleNamespace(
             layout={},
-            run=lambda scratch, *a, **kw: SimpleNamespace(valid=torch.ones((batch, width), dtype=torch.bool)),
+            run=lambda scratch, *a, **kw: SimpleNamespace(valid=torch.ones((batch,), dtype=torch.bool)),
         )
         def commit_op(logits, **kw):
             return SimpleNamespace(emitted_count=torch.ones(batch, dtype=torch.int64))

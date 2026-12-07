@@ -1866,7 +1866,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             for batch, _ in reversed(config.speculative_shapes):
                 name = f"speculative{batch}x1"
                 batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
-                    mode="decode", shard=shard, pool=pool, verification_width=1)
+                    mode="decode", shard=shard, pool=pool, verification_width=1,
+                    validate_query_lengths=True)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
                     session=session, workspace=arena)

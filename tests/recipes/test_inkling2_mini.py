@@ -595,3 +595,128 @@ def test_prepared_ring_window_tracks_stage_prepared_boolean(monkeypatch):
     assert out_l.shape == staged_lengths.shape
     assert len(launched) == 1
     assert launched[0][0] is attention._stage_kv_kernel
+
+
+@pytest.mark.parametrize("mode", ["decode", "prefill", "verify"])
+def test_inkling2_decode_wires_fused_causal_convolution_commit(mode):
+    """Inkling-2 attention/decoder/loop layers use fused forward_and_commit only in decode mode."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2.attention import PreparedAttention, RELATIVE_RANK
+    from hyperflare_recipes.recipes.inkling2.decoder import PreparedLayer, ResidualState
+    from hyperflare_recipes.recipes.inkling2.mini_decoder import PreparedLoopLayer
+
+    class RecordingConv:
+        def __init__(self, name):
+            self.name = name
+            self.calls = []
+
+        def __call__(self, source, metadata, *, dynamic=None, addend0=None, addend1=None):
+            self.calls.append(("forward", dynamic is not None))
+            return source, f"{self.name}-prev"
+
+        def commit(self, previous, source, metadata, *, counts=None):
+            self.calls.append(("commit", previous))
+
+        def forward_and_commit(self, source, metadata, *, dynamic=None, addend0=None, addend1=None):
+            self.calls.append(("forward_and_commit", dynamic is not None))
+            return source
+
+    expected = {
+        "decode": [("forward_and_commit", False)],
+        "prefill": [("forward", False), ("commit", "{name}-prev")],
+        "verify": [("forward", False)],
+    }
+
+    # 1) PreparedAttention.project (local + global)
+    for local in (True, False):
+        attn = object.__new__(PreparedAttention)
+        torch.nn.Module.__init__(attn)
+        attn.mode = mode
+        attn.local = local
+        attn.heads, attn.kv_heads, attn.dim = 2, 1, 4
+        attn.text = SimpleNamespace(
+            convolution_width=4, log_scaling_floor=1.0, log_scaling_alpha=0.0,
+            qk_clip=1e6, relative_clip=1e6,
+        )
+        attn.weights = SimpleNamespace(
+            query_clip_scale=torch.ones(1, dtype=torch.float32),
+            relative_clip_scale=torch.ones(1, dtype=torch.float32),
+        )
+        attn.key_convolution = RecordingConv("key")
+        attn.value_convolution = RecordingConv("value")
+        attn.value_norm = lambda x: x
+        parts = {
+            "query": torch.zeros((2, 8), dtype=torch.bfloat16),
+            "key": torch.zeros((2, 4), dtype=torch.bfloat16),
+            "value": torch.zeros((2, 4), dtype=torch.bfloat16),
+            "relative": torch.zeros((2, 2 * RELATIVE_RANK), dtype=torch.bfloat16),
+            "sink": torch.zeros((2, 2), dtype=torch.bfloat16),
+            "gate": torch.zeros((2, 8), dtype=torch.bfloat16),
+        }
+        if not local:
+            parts["key_lags"] = torch.zeros((2, 4), dtype=torch.bfloat16)
+            parts["value_lags"] = torch.zeros((2, 4), dtype=torch.bfloat16)
+        attn.projections = [lambda x: x]
+        attn.columns = SimpleNamespace(split=lambda outs: parts)
+        meta = SimpleNamespace(
+            positions=torch.zeros((2,), dtype=torch.int32),
+            state_rows=torch.arange(2, dtype=torch.int32),
+        )
+        out = attn.project((torch.zeros((2, 8), dtype=torch.bfloat16),), meta)
+        want_dyn = not local
+        for name, conv in (("key", attn.key_convolution), ("value", attn.value_convolution)):
+            if mode == "decode":
+                assert conv.calls == [("forward_and_commit", want_dyn)]
+                assert out[f"{name}_previous"] is None
+            elif mode == "prefill":
+                assert conv.calls == [("forward", want_dyn), ("commit", f"{name}-prev")]
+                assert out[f"{name}_previous"] == f"{name}-prev"
+            else:
+                assert conv.calls == [("forward", want_dyn)]
+                assert out[f"{name}_previous"] == f"{name}-prev"
+
+        if mode != "verify":
+            with pytest.raises(ValueError, match="verify mode"):
+                attn.commit(out, torch.ones((2,), dtype=torch.int32), meta)
+
+    # 2) PreparedLayer & PreparedLoopLayer
+    for cls in (PreparedLayer, PreparedLoopLayer):
+        layer = object.__new__(cls)
+        torch.nn.Module.__init__(layer)
+        layer.mode = mode
+        layer.layer = 1
+        layer.weights = None
+        layer.rows = None
+        layer.text = SimpleNamespace(residual_block=4)
+        layer.input_mix = lambda xs: (xs[-1],)
+        layer.input_norms = ()
+        layer.gates = ()
+        layer.shared_qkv_cat = None
+        layer.attention = SimpleNamespace(
+            attend=lambda streams, m, verify_batch=None: (None, torch.zeros((2, 4), dtype=torch.bfloat16), "attn-vals")
+        )
+        layer.reduction = lambda x: x
+        layer.reduction_dtype = torch.bfloat16
+        layer.router_dtype = torch.float32
+        layer.attention_convolution = RecordingConv("attn")
+        layer.mlp_convolution = RecordingConv("mlp")
+        layer.mlp_mix = lambda xs, **kw: (xs[-1],)
+        layer.router_projection = lambda x: x
+        layer.router = lambda x, **kw: SimpleNamespace(ids=None, weights=None)
+        layer.experts = lambda x, ids, w: torch.zeros((2, 4), dtype=torch.bfloat16)
+        state = ResidualState(blocks=(), partial=torch.zeros((2, 4), dtype=torch.bfloat16))
+        meta = SimpleNamespace(
+            live_counts=torch.tensor([2], dtype=torch.int32),
+            state_rows=torch.arange(2, dtype=torch.int32),
+        )
+        _, records = layer(state, meta)
+        for name, conv, prev in (
+            ("attn", layer.attention_convolution, records[1]),
+            ("mlp", layer.mlp_convolution, records[3]),
+        ):
+            want = [(op, arg.format(name=name) if isinstance(arg, str) else arg) for op, arg in expected[mode]]
+            assert conv.calls == want
+            assert (prev is None) if mode == "decode" else (prev == f"{name}-prev")
+        if mode != "verify":
+            with pytest.raises(ValueError, match="verify mode"):
+                layer.commit(records, torch.ones((2,), dtype=torch.int32), meta)

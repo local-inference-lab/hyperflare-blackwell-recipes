@@ -267,6 +267,7 @@ class PreparedRound:
             shard=o.weights.shard,
             pool=o.pool,
             verification_width=w,
+            validate_query_lengths=True,
         )
         self.validation = PreparedAllReduce(
             self.validator.validation_input,
