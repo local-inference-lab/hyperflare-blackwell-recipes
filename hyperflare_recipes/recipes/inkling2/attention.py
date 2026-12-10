@@ -40,6 +40,7 @@ from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .arithmetic import l2_clip, log_scaling
+from .decode_visit import PreparedDecodeVisit
 from .pool import KV_DTYPE, PAGE_TOKENS
 from ignition.preparation.rebuild_manifest import weight_container
 
@@ -361,6 +362,7 @@ class PreparedAttention(torch.nn.Module):
 
     use_sm120_decode = False
     use_sm120_prefill = False
+    visit: PreparedDecodeVisit | None = None
 
     def __init__(self, layer, weights: AttentionWeights, text, cache: LayerCache, metadata, *, mode, tokens,
                  session, workspace, name, examples=None, tuning_page_count=None, output_dtype=torch.float32):
@@ -634,6 +636,35 @@ class PreparedAttention(torch.nn.Module):
                 scale_arguments = dict(k_scales=cache.key_scales, v_scales=cache.value_scales)
             self.writer = PreparedPagedKVWriter(key, value, cache_key, cache_value, slots,
                 session=session, name=f"{name}.cache_write", **scale_arguments).functional()
+        # A decode visit prepares its cache slots, its rotated ring page table and
+        # its relative-logit projection before the writer and the attention of the
+        # same visit. The compiled forward lowers that into one Inductor matmul
+        # launch and two to five index launches per visit, every one of them
+        # shorter than its own launch. `PreparedDecodeVisit` computes the same
+        # tensors in one launch with one program per role; other modes and
+        # geometries keep the eager expressions.
+        self.visit = None
+        if mode == "decode" and self.writer is not None:
+            sink_offset = 0
+            for column, width in self.columns.streams[0]:
+                if column == "sink":
+                    break
+                sink_offset += width
+            else:
+                raise ValueError("missing sink column in stream 0")
+            self.visit = PreparedDecodeVisit.prepare(
+                tokens=tokens, heads=self.heads, rank=RELATIVE_RANK,
+                extent=weights.relative_projection.shape[1],
+                ring=self.ring, window=self.window, row_pages=self.cache.ring_row_pages,
+                requests=requests, local=self.local, sink_offset=sink_offset, device=device,
+                page_tokens=PAGE_TOKENS)
+            if self.visit is not None:
+                relative_example = example("inkling.attention.relative", (tokens, self.heads, RELATIVE_RANK))
+                self.visit.warm(relative=relative_example, projection=weights.relative_projection,
+                                positions=metadata.positions, state_rows=metadata.state_rows,
+                                requests=metadata.requests, starts=metadata.starts,
+                                lengths=metadata.lengths, token_pages=metadata.token_page_table,
+                                sink=projection)
         lengths = example("inkling.attention.lengths", (requests,), torch.int32)
         if mode == "prefill":
             bias_arguments = dict(relative_bias_factors=example("inkling.attention.relative_factor",
@@ -659,8 +690,9 @@ class PreparedAttention(torch.nn.Module):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
         t, m = self.text, metadata
         inputs = streams if len(streams) == len(self.projections) else streams * len(self.projections)
-        parts = self.columns.split([projection(source) for projection, source in zip(self.projections, inputs,
-                                                                                    strict=True)])
+        outputs = [projection(source) for projection, source in zip(self.projections, inputs,
+                                                                    strict=True)]
+        parts = self.columns.split(outputs)
         tokens = m.positions.shape[0]
         heads, kv_heads, dim = self.heads, self.kv_heads, self.dim
         key_raw, value_raw = parts["key"], parts["value"]
@@ -701,14 +733,20 @@ class PreparedAttention(torch.nn.Module):
             value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
         relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
                            scale=self.weights.relative_clip_scale, tau=tau)
-        sink = (
-            parts["sink"]
-            if (self.use_sm120_decode or self.use_sm120_prefill)
-            else parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format)
-        )
-        return dict(query=query, key=key, value=value, relative=relative, sink=sink,
-                    gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
-                    key_previous=key_previous, value_previous=value_previous)
+        if self.visit is not None:
+            values = dict(query=query, key=key, value=value, relative=relative, sink_source=outputs[0],
+                          gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
+                          key_previous=key_previous, value_previous=value_previous)
+        else:
+            sink = (
+                parts["sink"]
+                if (self.use_sm120_decode or self.use_sm120_prefill)
+                else parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format)
+            )
+            values = dict(query=query, key=key, value=value, relative=relative, sink=sink,
+                          gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
+                          key_previous=key_previous, value_previous=value_previous)
+        return values
 
     def attend(self, streams, metadata, *, verify_batch=None):
         """The gated attention `[tokens, heads * dim]` and its partial output projection."""
@@ -786,16 +824,28 @@ class PreparedAttention(torch.nn.Module):
                 starts=m.starts, cu_seqlens_q=m.query_start_loc,
                 relative_logits=bias, gate=v["gate"], sink=v["sink"],
             )
-        if self.local:
-            slots = ring_slots(m.positions, m.state_rows[m.requests], self.ring, self.cache.ring_row_pages)
-            pages, lengths = rotated_ring(m, self.ring, self.window, self.cache.ring_row_pages)
+        tokens = v["relative"].shape[0]
+        if self.visit is not None:
+            # One launch for the cache metadata, the ring page table, the bias rows
+            # and the FP32 row sinks of this visit.
+            bias, slots, fused_pages, lengths, sink = self.visit(
+                v["relative"], self.weights.relative_projection, v["sink_source"], m.positions,
+                m.state_rows, m.requests, m.starts, m.lengths, m.token_page_table)
+            v["sink"] = sink
+            pages = fused_pages if self.local else m.page_table
+            bias = bias.view(tokens, self.heads, -1)
         else:
-            slots = _page_slots(m)
-            pages = m.page_table
-            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+            sink = v["sink"]
+            if self.local:
+                slots = ring_slots(m.positions, m.state_rows[m.requests], self.ring, self.cache.ring_row_pages)
+                pages, lengths = rotated_ring(m, self.ring, self.window, self.cache.ring_row_pages)
+            else:
+                slots = _page_slots(m)
+                pages = m.page_table
+                lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+            bias = self._relative_bias(v["relative"])
         self.writer(v["key"], v["value"], slots)
-        bias = self._relative_bias(v["relative"])
-        attended = self.attention(v["query"], sink=v["sink"], relative_bias=bias,
+        attended = self.attention(v["query"], sink=sink, relative_bias=bias,
                                   cache_seqlens=lengths, page_table=pages, cu_seqlens_q=m.query_start_loc)
         return attended
 
