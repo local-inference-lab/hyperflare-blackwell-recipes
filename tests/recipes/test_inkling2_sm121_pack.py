@@ -278,13 +278,13 @@ def test_model_weights_load_online_mxfp8_scope_forwarding(monkeypatch):
 
     class _FakeLoader:
         def __init__(self, manifest, device, *, shard, progress=None, vision=True,
-                     online_mxfp8=False, expert_scale_compression=None):
+                     attention_codec=None, expert_scale_compression=None):
             self.config = _FakeConfig(
                 text=SimpleNamespace(layers=1, vocabulary=vocab, hidden=hidden, loop=None),
                 draft=None,
             )
             self.scale_scratch = ()
-            self.online_mxfp8 = online_mxfp8
+            self.attention_codec = attention_codec
             self._sources = {
                 "model.language_model.embed_tokens.weight": torch.zeros((vocab, hidden), dtype=torch.bfloat16),
                 "lm_head.weight": torch.ones((vocab, hidden), dtype=torch.bfloat16),
@@ -309,67 +309,99 @@ def test_model_weights_load_online_mxfp8_scope_forwarding(monkeypatch):
     dflash_calls = []
     dspark_calls = []
     mxfp8_head_calls = []
+    events = []
 
     monkeypatch.setattr(weights_mod, "InklingWeightLoader", _FakeLoader)
     monkeypatch.setattr(weights_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype))
     monkeypatch.setattr(weights_mod, "persistent_copy", lambda tensor: tensor.clone())
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
     monkeypatch.setattr(dflash, "load_config", lambda snapshot, text: SimpleNamespace(name="dflash"))
-    monkeypatch.setattr(
-        dflash2_weights.DraftWeights,
-        "load",
-        classmethod(lambda cls, *args, **kwargs: dflash_calls.append(kwargs) or "dflash-draft"),
-    )
-    monkeypatch.setattr(
-        dspark_weights.DraftWeights,
-        "load",
-        classmethod(lambda cls, *args, **kwargs: dspark_calls.append(kwargs) or "dspark-draft"),
-    )
-    monkeypatch.setattr(
-        vocab_mod,
-        "mxfp8_draft_head",
-        lambda head: mxfp8_head_calls.append(head) or ("mxfp8-head", head),
-    )
+    def recording_loader(calls, name):
+        def load(cls, *args, **kwargs):
+            calls.append(kwargs)
+            events.append("draft")
+            return name
+        return classmethod(load)
+
+    def recording_head(head):
+        mxfp8_head_calls.append(head)
+        events.append("head")
+        return ("mxfp8-head", head)
+
+    monkeypatch.setattr(dflash2_weights.DraftWeights, "load", recording_loader(dflash_calls, "dflash-draft"))
+    monkeypatch.setattr(dspark_weights.DraftWeights, "load", recording_loader(dspark_calls, "dspark-draft"))
+    monkeypatch.setattr(vocab_mod, "mxfp8_draft_head", recording_head)
 
     manifest = SimpleNamespace(snapshot=Path("/tmp/fake-inkling"), tensors={})
     shard = TensorParallelShard(0, 1)
 
-    for online, mxfp8_vocab, body, expected_dflash_mxfp8 in (
-        (False, False, None, False),
-        (True, False, None, True),
-        (True, True, None, True),
-        (False, False, "mxfp8", True),
+    q8_head_calls: list[dict] = []
+
+    def fake_q8_head(weight, *, codec):
+        events.append("head")
+        q8_head_calls.append({"codec": codec, "shape": tuple(weight.shape)})
+        return ("q8-head", tuple(weight.shape))
+
+    monkeypatch.setattr(weights_mod, "quantize_bf16_linear_as", fake_q8_head)
+
+    for online, scope, body, expected_dflash_mxfp8 in (
+        (False, "all", None, False),
+        (True, "all", None, True),
+        (True, "with-vocabulary-head", None, True),
+        (True, "q8", None, False),
+        (True, "q8-head", None, False),
+        (True, "q8-all", None, False),
+        (False, "all", "mxfp8", True),
     ):
         dflash_calls.clear()
         mxfp8_head_calls.clear()
+        q8_head_calls.clear()
+        events.clear()
         loaded = weights_mod.ModelWeights.load(
             manifest, torch.device("cpu"), shard=shard, vision=False,
             speculative_method="dflash2", draft_snapshot=Path("/tmp/fake-dflash"),
-            online_mxfp8=online, mxfp8_vocabulary_head=mxfp8_vocab, draft_body_quantization=body,
+            online_mxfp8=online, online_mxfp8_scope=scope, draft_body_quantization=body,
         )
         assert len(dflash_calls) == 1
         assert dflash_calls[0]["online_mxfp8"] is expected_dflash_mxfp8
-        assert (len(mxfp8_head_calls) == 1) is mxfp8_vocab
-        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "mxfp8-head") is mxfp8_vocab
+        converted_mxfp8 = online and scope == "with-vocabulary-head"
+        converted_q8 = online and scope in ("q8-head", "q8-all")
+        assert (len(mxfp8_head_calls) == 1) is converted_mxfp8
+        assert (len(q8_head_calls) == 1) is converted_q8
+        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "mxfp8-head") is converted_mxfp8
+        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "q8-head") is converted_q8
+        # The target head is converted before the drafter reads its BF16 source.
+        if converted_mxfp8 or converted_q8:
+            assert events.index("head") < events.index("draft")
 
-    for online, mxfp8_vocab, body in (
-        (False, False, None),
-        (True, False, None),
-        (True, True, None),
-        (False, False, "mxfp8"),
+    for online, scope, body in (
+        (False, "all", None),
+        (True, "all", None),
+        (True, "with-vocabulary-head", None),
+        (True, "q8", None),
+        (True, "q8-head", None),
+        (True, "q8-all", None),
+        (False, "all", "mxfp8"),
     ):
         dspark_calls.clear()
         mxfp8_head_calls.clear()
+        q8_head_calls.clear()
+        events.clear()
         loaded = weights_mod.ModelWeights.load(
             manifest, torch.device("cpu"), shard=shard, vision=False,
             speculative_method="dspark",
-            online_mxfp8=online, mxfp8_vocabulary_head=mxfp8_vocab, draft_body_quantization=body,
+            online_mxfp8=online, online_mxfp8_scope=scope, draft_body_quantization=body,
         )
         assert len(dspark_calls) == 1
         assert "online_mxfp8" not in dspark_calls[0]
         assert dspark_calls[0]["draft_body_quantization"] == body
-        assert (len(mxfp8_head_calls) == 1) is mxfp8_vocab
-        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "mxfp8-head") is mxfp8_vocab
+        converted_mxfp8 = online and scope == "with-vocabulary-head"
+        converted_q8 = online and scope in ("q8-head", "q8-all")
+        assert (len(mxfp8_head_calls) == 1) is converted_mxfp8
+        assert (len(q8_head_calls) == 1) is converted_q8
+        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "mxfp8-head") is converted_mxfp8
+        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "q8-head") is converted_q8
+        assert events == (["head", "draft"] if (converted_mxfp8 or converted_q8) else ["draft"])
 
 
 def test_parallel_draft_round_propose_recurrent_precompute_variants():

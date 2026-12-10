@@ -25,8 +25,12 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   packed `TERMINAL_PREFILL` shapes, disabling vision and row-sharding on packed
   shapes), `--expert-scale-compression csf`
   (saves ~3.58 GiB/rank estimated at TP4 with two shared scale scratch buffers),
-  `--online-mxfp8` (`--online-mxfp8-scope all|with-vocabulary-head`, target
-  projections only), `--draft-head-quantization nvfp4|mxfp8`,
+  `--online-mxfp8` (`--online-mxfp8-scope
+  all|with-vocabulary-head|q8|q8-head|q8-all`: `all` stores the fused attention
+  projections and the attention output as MXFP8, `with-vocabulary-head` also
+  stores the target vocabulary head as MXFP8, and `q8`, `q8-head`, `q8-all`
+  store those same groups as Q8_0; the router keeps checkpoint precision and
+  the default scope stays `all`), `--draft-head-quantization nvfp4|mxfp8`,
   `--draft-body-quantization mxfp8`, `--markov-head-quantization nvfp4|mxfp8|fp8`,
   and `--row-shard-prefill` (multi-host TP4 RoCE prefill chunks `>= 2,048`
   tokens). These optional flags have unit and SM120 CUDA parity checks; full
@@ -71,11 +75,32 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   local rings and DSpark draft KV layers stay FP8 E4M3), `--packed-prefill`
   (text-only packed `TERMINAL_PREFILL`
   shapes), `--draft-head-quantization`, `--draft-body-quantization`,
-  `--markov-head-quantization`, `--online-mxfp8` (`all` or
-  `with-vocabulary-head`, converting DFlash2 body under `dflash2` without
-  touching DSpark), `--expert-scale-compression`. Matched throughput/accuracy
+  `--markov-head-quantization`, `--online-mxfp8` (`--online-mxfp8-scope
+  all|with-vocabulary-head|q8|q8-head|q8-all`), `--expert-scale-compression`.
+  The MXFP8 scopes (`all`, `with-vocabulary-head`) convert the fused attention
+  projections, the attention output, and (under `dflash2`) the DFlash2 body to
+  MXFP8 without touching DSpark; `with-vocabulary-head` also converts the target
+  vocabulary head to MXFP8. The Q8_0 scopes (`q8`, `q8-head`, `q8-all`) convert
+  the selected target groups with Q8_0 weight-only storage and leave the router,
+  embedding, and drafter body (both DSpark and DFlash2) in checkpoint precision
+  unless `--draft-body-quantization mxfp8` is set. Without
+  `--draft-head-quantization`, DSpark and DFlash2 reuse the target
+  `weights.head` for proposals (so `with-vocabulary-head` uses MXFP8 and
+  `q8-head`/`q8-all` use Q8_0), while DSpark's Markov head folds from the BF16
+  checkpoint head unless `--markov-head-quantization` is set. Matched throughput
   qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
   `--markov-head-quantization fp8` is tracked in [docs/TODO.txt](../TODO.txt).
+- **Q8_0 accuracy (prior-branch eval):** Q8_0 is an explicit opt-in, not a
+  default. On a pre-port `inkling-2-mini` TP1/SM120 export evaluated against the
+  checkpoint's BF16 reference over an external 64-passage (6,389-position)
+  corpus (not re-scored on this head), `q8` measured KL 0.017530 (95 % CI
+  0.016595-0.018483), top-1 agreement 94.835 % (95 % CI 94.271-95.367 %), and
+  NLL +0.001764 (perplexity +0.177 %); `q8-all` measured KL 0.027363 (95 % CI
+  0.025475-0.029407) and top-1 agreement 93.030 %. `q8-head` accuracy has not
+  been measured separately (tracked in [docs/TODO.txt](../TODO.txt)). The
+  divergence is tail-dominated (median KL 0.003800 for `q8`; prose 0.031128,
+  Dutch 0.026031, code 0.004451), so Q8_0 remains an explicit opt-in rather than
+  a default.
 - **Qualification and harnesses:** `inkling-2-mini` is qualified end to end on
   GB10 (SM121); `tml-d24-varloop-research` is untested on GB10. On RTX PRO 6000
   Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA relative-attention,

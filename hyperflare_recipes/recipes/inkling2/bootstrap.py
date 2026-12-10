@@ -130,10 +130,6 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.effective_scope
 
     @property
-    def mxfp8_vocabulary_head(self) -> bool:
-        return self.online_mxfp8 and self.online_mxfp8_scope == "with-vocabulary-head"
-
-    @property
     def row_shard_prefill(self) -> bool:
         return bool(self.parameters.row_shard_prefill)
 
@@ -383,7 +379,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_snapshot=config.draft_snapshot,
                                     draft_body_quantization=config.draft_body_quantization,
                                     online_mxfp8=config.online_mxfp8,
-                                    mxfp8_vocabulary_head=config.mxfp8_vocabulary_head,
+                                    online_mxfp8_scope=config.online_mxfp8_scope,
                                     expert_scale_compression=config.expert_scale_compression)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)

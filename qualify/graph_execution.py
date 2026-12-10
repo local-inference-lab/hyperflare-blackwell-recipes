@@ -159,17 +159,24 @@ class _ScratchArenaAudit:
     def projection(self, name, projection):
         from hyperflare_recipes.components.linear import UnquantizedProjection, QuantizedProjection
 
-        memory = projection.plan.memory_requirements()
         if isinstance(projection, QuantizedProjection):
             if projection.plan.query.workspace_form != "provided":
                 raise AssertionError(f"{name} uses privately owned projection scratch")
-            self.view(f"{name}.workspace", projection.workspace)
-            if memory.scratch_nbytes > projection.workspace.nbytes:
-                raise AssertionError(f"{name} workspace is smaller than the selected plan")
-            self.plan_owners(name, projection.plan)
-            self.families["quantized_projection"] += 1
-        elif isinstance(projection, UnquantizedProjection):
+            memory = projection.plan.memory_requirements()
             if memory.scratch_nbytes:
+                self.view(f"{name}.workspace", projection.workspace)
+                if memory.scratch_nbytes > projection.workspace.nbytes:
+                    raise AssertionError(f"{name} workspace is smaller than the selected plan")
+                self.families["quantized_projection"] += 1
+            else:
+                # Weight-only plans such as b12x's Q8_0 reserve no scratch; if a
+                # workspace tensor is still attached, verify it belongs to the arena.
+                if projection.workspace is not None:
+                    self.view(f"{name}.workspace", projection.workspace)
+                self.families["quantized_projection_without_scratch"] += 1
+            self.plan_owners(name, projection.plan)
+        elif isinstance(projection, UnquantizedProjection):
+            if projection.plan.memory_requirements().scratch_nbytes:
                 raise AssertionError(f"{name} BF16 projection requires unbound scratch")
             self.families["bf16_projection_without_scratch"] += 1
         else:

@@ -14,6 +14,9 @@
     Preserve the failing zero-effort cases in tests/server/test_inkling2.py in
     NVIDIA/hyperflare-inference.
 
+[ ] Qualify Inkling 2 `--online-mxfp8-scope q8-head` accuracy on held-out
+    passages and SM121 / TP>1 Q8_0 exports.
+
 [ ] Qualify Inkling 2 numerical agreement at long contexts and on fully
     populated large vision graphs. Canonical vision comparisons cover at most
     256 live patches.

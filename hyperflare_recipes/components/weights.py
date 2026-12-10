@@ -683,6 +683,72 @@ def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
     return MXFP8LinearWeight(quantize_mxfp8_rows_torch(source, retain_scale_rows=retain_scale_rows, allocate=persistent_empty), columns, padded, rows)
 
 
+def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):
+    """Convert a BF16 projection to b12x Q8_0 block storage during loading.
+
+    b12x's ``q8_0`` weight stores GGML blocks of one FP16 scale and 32 INT8
+    values per 32 input columns. The installed b12x exposes no BF16 block
+    encoder, so this function encodes those blocks and delegates the resident
+    packed layout to :func:`b12x.gemm.blockscaled.pack_weight`, which owns the
+    retiling and the packed-weight class.
+
+    Each block scale is ``max(abs(block)) / 127`` rounded to FP16, and the
+    stored values are rounded against that stored scale, so decoding the block
+    reproduces the quantization the GEMM consumes. Blocks whose stored scale is
+    zero, including FP16 underflow, carry zero values. The packed weight keeps
+    the logical geometry: b12x's Q8_0 storage has no input-width padding.
+
+    ``chunk_rows`` bounds the conversion's FP32 working tensors, which are four
+    times the BF16 source. A whole-matrix conversion of Mini's 201,024 x 2,304
+    vocabulary head reaches about 6 GiB of FP32 temporaries, and the caching
+    allocator keeps the blocks of the released conversion reserved for the rest
+    of the load: that reservation measured 11.5 GiB of the 32 GiB card during a
+    q8-all export, and ``torch.cuda.empty_cache()`` returned none of it, so the
+    raw VMM allocations of the loader could not use it. Every step below is
+    elementwise or per-block, so a chunk boundary cannot change a stored scale
+    or value.
+    """
+    import torch
+    from b12x.gemm.blockscaled import pack_weight
+
+    if (weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda
+            or min(weight.shape) <= 0 or weight.shape[1] % 32 or weight.shape[0] % 8):
+        raise ValueError("Q8_0 conversion requires a BF16 CUDA matrix with a 32-aligned input width"
+                         f" and an 8-aligned output row count, got {tuple(weight.shape)}")
+    if type(chunk_rows) is not int or chunk_rows < 1:
+        raise ValueError("Q8_0 conversion requires a positive integer chunk_rows")
+    if not bool(torch.isfinite(weight).all()):
+        raise ValueError("Q8_0 conversion requires finite BF16 weights")
+    rows, columns = weight.shape
+    per_row = columns // 32
+    blocks = torch.empty((rows, per_row, 34), dtype=torch.uint8, device=weight.device)
+    for start in range(0, rows, chunk_rows):
+        stop = min(start + chunk_rows, rows)
+        count = stop - start
+        source = weight[start:stop].float().reshape(count, per_row, 32)
+        amax = source.abs().amax(-1)
+        scale = (amax / 127).to(torch.float16)
+        if not bool(torch.isfinite(scale).all()):
+            raise ValueError("Q8_0 conversion requires block scales representable in FP16")
+        stored = scale.float()
+        divisor = torch.where(stored > 0, stored, torch.ones_like(stored))
+        scaled = source / divisor[..., None]
+        values = (torch.sign(scaled) * torch.floor(scaled.abs() + .5)).clamp(-127, 127)
+        values = torch.where(stored[..., None] > 0, values, torch.zeros_like(values))
+        blocks[start:stop, ..., :2] = scale.view(torch.uint8).reshape(count, per_row, 2)
+        blocks[start:stop, ..., 2:] = values.to(torch.int8).view(torch.uint8)
+    return pack_weight(blocks, recipe="q8_0", allocate=persistent_empty if allocate is None else allocate)
+
+
+def quantize_bf16_linear_as(weight, *, codec):
+    """Convert a BF16 projection to the block storage `codec` names."""
+    if codec == "mxfp8":
+        return quantize_bf16_linear_as_mxfp8(weight)
+    if codec == "q8_0":
+        return quantize_bf16_linear_as_q8_0(weight)
+    raise ValueError(f"unsupported online conversion codec: {codec!r}")
+
+
 def _read_mode():
     """Checkpoint transport for a rank process that allocates only on its own GPU.
 

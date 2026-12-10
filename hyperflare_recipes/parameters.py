@@ -336,7 +336,7 @@ class ExpertScaleCompressionParameters(ParameterGroup):
 
 @dataclass(frozen=True)
 class OnlineMXFP8Parameters(ParameterGroup):
-    """On-load conversion of eligible BF16 projections to MXFP8."""
+    """On-load conversion of eligible BF16 projections to MXFP8 or Q8_0."""
 
     default_group: ClassVar[str | None] = "advanced options"
 
@@ -347,7 +347,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
         dict_key="online_mxfp8",
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="store the recipe's eligible BF16 projections as MXFP8 while loading",
+        help="store the recipe's eligible BF16 projections as MXFP8 (or another scope-selected format) while loading",
     )
     scope: str | None = param(
         None,
@@ -358,7 +358,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
         manifest_key="online_mxfp8_scope",
         dict_key="online_mxfp8_scope",
         scope=ParameterScope.TARGET_WEIGHT,
-        help="select the recipe's online MXFP8 conversion group",
+        help="select the recipe's online conversion group",
     )
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)

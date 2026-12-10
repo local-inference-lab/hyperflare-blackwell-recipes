@@ -67,7 +67,7 @@ class Inkling2Parameters(RecipeParameters):
     )
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
-        supported_scopes=("all", "with-vocabulary-head"),
+        supported_scopes=("all", "with-vocabulary-head", "q8", "q8-head", "q8-all"),
         inherit_draft_body_methods=("dflash2",),
         inherit_draft_body_scopes=("all", "with-vocabulary-head"),
     )
