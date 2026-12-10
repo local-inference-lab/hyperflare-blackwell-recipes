@@ -32,9 +32,11 @@ def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
-                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
+                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None,
+                       _allow_q8_cute: bool = True):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
+    from .decode_gemv_q8_cute import Q8CuteProjection, cute_supported
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from .weights import GroupedLinearWeights
 
@@ -53,6 +55,15 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    if (_allow_q8_cute and bias is None and encoded is None and source_activation == "identity"
+            and activation_mode == "a16"
+            and cute_supported(source, weight, output)):
+        # Explicit A16 Q8_0 projections of one to six decode rows run the SM120
+        # GEMV launch; auto and grouped routes keep b12x's plan.
+        return Q8CuteProjection(
+            source, weight, output, name=name,
+            kernel_cache=getattr(session, "kernel_cache", None),
+        )
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,
@@ -98,7 +109,8 @@ class PreparedProjectionGroup:
                     raise ValueError("mixed packed projections require caller-owned contiguous staging")
                 destination = staging.view(-1)[:target.numel()].view(target.shape)
             self.projections.append(prepare_projection(source, part, destination, session=session,
-                name=f"{name}.part{index}", workspace=workspace, activation_mode=activation_mode))
+                name=f"{name}.part{index}", workspace=workspace, activation_mode=activation_mode,
+                _allow_q8_cute=False))
             self.copies.append(None if destination is target else target)
         self.plans = tuple(projection.plan for projection in self.projections)
 

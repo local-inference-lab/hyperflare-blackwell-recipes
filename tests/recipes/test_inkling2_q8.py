@@ -239,7 +239,8 @@ def test_widened_quantized_projection_q8_head_cuda():
         session.register_scratch(arena)
         proj = WidenedQuantizedProjection(source, q8_weight, output, session=session,
                                           name="lm_head", workspace=arena).functional(session=session)
-        session.tune(show_progress=False)
+        if getattr(proj.projection, 'plan', None) is not None:
+            session.tune(show_progress=False)
         logits = proj(source)
         assert logits.dtype is torch.float32 and tuple(logits.shape) == (2, 512)
         ref = source.float() @ bf16_weight.float().t()

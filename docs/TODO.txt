@@ -20,6 +20,9 @@
 [ ] Measure Inkling 2 Small (`inkling2`) depth-2 throughput and concurrency-8
     depth-2 vs default 7-draft throughput for both `inkling2` and
     `inkling2_mini` via matched `ignition export` + `flare run` A-B-A.
+[ ] Qualify SM120 Q8_0 GEMV (`Q8CuteProjection`) on SM121, served multi-row
+    verification (rows 3-6), and additional Q8_0 recipes (`nemotron_h`,
+    `qwen38_dense`).
 
 [ ] Qualify Inkling 2 numerical agreement at long contexts and on fully
     populated large vision graphs. Canonical vision comparisons cover at most

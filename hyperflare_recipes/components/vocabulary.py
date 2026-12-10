@@ -13,12 +13,18 @@ from .linear import QuantizedProjection, UnquantizedProjection
 
 
 class WidenedQuantizedProjection:
-    """A b12x projection of BF16 rows by a packed weight, delivered as FP32 rows.
+    """A projection of BF16 rows by a packed weight, delivered as FP32 rows.
 
-    b12x's packed-weight kernels accumulate in FP32 and store BF16. This projection
+    A packed-weight kernel accumulates in FP32 and stores BF16. This projection
     widens that BF16 result, so a consumer of FP32 logits binds a quantized vocabulary
     shard with the output layout it gives an unquantized one. `rounded` is the BF16
     declaration storage of the kernel's output, `[rows, weight.out_features]`.
+
+    A Q8_0 shard of one to six rows with at least 512 output columns, declared for
+    `a16` activations on an SM120 device, binds the SM120 Q8_0 GEMV launch, which
+    writes those BF16 rows from one read of the resident packed tile; every other
+    declaration binds the b12x blockscaled plan. Both routes widen into the caller's
+    FP32 output.
     """
 
     def __init__(self, source, weight, output, *, session, name, activation_mode="a16", workspace=None,
@@ -29,11 +35,19 @@ class WidenedQuantizedProjection:
             rounded = torch.empty(output.shape, dtype=torch.bfloat16, device=output.device)
         elif rounded.shape != output.shape or rounded.dtype != torch.bfloat16 or rounded.device != output.device:
             raise ValueError("widened projection requires BF16 kernel output storage of the FP32 output's shape")
+        from .decode_gemv_q8_cute import Q8CuteProjection, cute_supported
+
         self.output = output
         self.dtype = output.dtype
-        self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
-                                              activation_mode=activation_mode, workspace=workspace,
-                                              plan_override=plan_override)
+        if plan_override is None and activation_mode == "a16" and cute_supported(source, weight, rounded):
+            # One SM120 Q8_0 GEMV launch writes the BF16 rows this projection widens;
+            # every other declaration keeps b12x's blockscaled plan.
+            self.projection = Q8CuteProjection(source, weight, rounded, name=name,
+                                               kernel_cache=getattr(session, "kernel_cache", None))
+        else:
+            self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
+                                                  activation_mode=activation_mode, workspace=workspace,
+                                                  plan_override=plan_override)
 
     def functional(self, *, session):
         """Allocate the kernel's BF16 output and the FP32 result inside each forward."""

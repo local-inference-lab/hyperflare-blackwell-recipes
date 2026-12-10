@@ -157,8 +157,17 @@ class _ScratchArenaAudit:
                 self.plan_owners(f"{name}.variant.{capacity}", child)
 
     def projection(self, name, projection):
+        from hyperflare_recipes.components.decode_gemv_q8_cute import Q8CuteProjection
         from hyperflare_recipes.components.linear import UnquantizedProjection, QuantizedProjection
 
+        if isinstance(projection, Q8CuteProjection):
+            # The launch reads b12x's resident Q8_0 tile and owns no b12x plan and no
+            # arena scratch; its partial-sum plane is prepared storage of its own.
+            self.families["q8_projection"] += 1
+            self.external(f"{name}.output", projection.output)
+            self.external(f"{name}.partials", projection.partials)
+            self.external(f"{name}.arrivals", projection.arrivals)
+            return
         if isinstance(projection, QuantizedProjection):
             if projection.plan.query.workspace_form != "provided":
                 raise AssertionError(f"{name} uses privately owned projection scratch")
