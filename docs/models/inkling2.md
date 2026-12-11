@@ -104,6 +104,35 @@ FLARE_INKLING2_MINI_TEST_URL=http://127.0.0.1:8000 FLARE_INKLING2_MINI_TEST_DRAF
   .venv/bin/python -m pytest tests/server/test_inkling2_mini.py -q
 ```
 
+- **Single-stream draft depth:** The recipe captures 7 drafts by default and a
+  core serves only the draft depths it captured: the default export captures
+  combined rounds on width 8 and rejects `--mtp-draft-tokens 2` with "no
+  captured speculative width fits the requested draft depth and fixed width"
+  before GPU allocation, while `--mtp-verification-token-budget` selects among
+  the captured row budgets instead of adding a shallower width. A depth-2 core
+  needs its own export; `--speculative-token-capacity 3` fixes the captured
+  round catalog when the core is prepared (a serve-time value cannot add rows
+  the core did not capture) and acts as a concurrency-1 trim: at concurrency 1
+  it captures the same width-3 rounds as the recipe capacity, while at
+  concurrency 8 it keeps combined rounds for batches 1-2 only, where the recipe
+  capacity (64 for Mini, 128 for Small) keeps batches 1, 2, 4, 6, and 8. On one
+  RTX PRO 4500 Blackwell (SM120, 32 GB) at concurrency 1, 300-token prose
+  completions at `temperature=0.6`, a matched A-B-A of the default export, the
+  depth-2 export, and the default export again measured 123.670, 113.890, and
+  123.580 tok/s (15.61, 15.02, and 15.62 GPU ms/round; 1.942, 1.701, and 1.942
+  emitted tokens per round). The depth-2 round is 3.8% shorter but emits 12.4%
+  fewer tokens per round, so that export produces 7.9% fewer tokens per second
+  at concurrency 1: a shallower draft shortens a round, it does not raise
+  single-stream throughput. `inkling2` accepts the same flags; Small depth-2
+  speed and both recipes at concurrency 8 are unmeasured (tracked in
+  [docs/TODO.txt](../TODO.txt)). Export and serve the depth-2 core with:
+
+```sh
+.venv/bin/ignition export inkling-2-mini --gpus 0 --max-concurrency 1 \
+  --mtp-draft-tokens 2 --speculative-token-capacity 3
+flare run CORE --max-concurrency 1 --mtp-draft-tokens 2
+```
+
 ## `inkling2_parallax` (`inkling-2-small-parallax`)
 
 Single-GPU GB300 SM103 + Grace Parallax recipe (`world_size=1`, local

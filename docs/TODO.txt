@@ -14,6 +14,10 @@
     Preserve the failing zero-effort cases in tests/server/test_inkling2.py in
     NVIDIA/hyperflare-inference.
 
+[ ] Measure Inkling 2 Small (`inkling2`) depth-2 throughput and concurrency-8
+    depth-2 vs default 7-draft throughput for both `inkling2` and
+    `inkling2_mini` via matched `ignition export` + `flare run` A-B-A.
+
 [ ] Qualify Inkling 2 numerical agreement at long contexts and on fully
     populated large vision graphs. Canonical vision comparisons cover at most
     256 live patches.
