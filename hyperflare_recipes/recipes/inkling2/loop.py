@@ -50,6 +50,25 @@ _SINGLE_TC_MIN_TOKENS = 2
 _SINGLE_TC_MAX_TOKENS = 7
 _PREFILL_FUSE_MIN_TOKENS = 257
 
+# Small-token norm-cat launches (`_norm_cat_from_cross_pass` and
+# `_norm_cat_qkv_packed`) run one program per row *and* per role, so a
+# one-token decode visit spreads its independent work over 2 or 3 thread blocks
+# instead of leaving the card idle behind one block. Prefill shared-QKV kernels
+# (`_norm_cat_qkv_shared_hidden` and `_gate_mix_rms_norm_qkv_shared`) stay
+# single-block `(tokens, 1, 1)` to avoid extra HBM reads at large token counts.
+NORM_CAT_ROLES = 2
+NORM_CAT_QKV_PACKED_ROLES = 3
+
+# A visit of at most this many rows computes its two rank projections with two
+# launches instead of the prepared `F.linear` pair, whose split-K plan pays off
+# as rows grow. Both projections of a one-token visit are narrow on one side
+# (RANK rows of 2H, then 2H rows of RANK), so one launch per projection streams
+# each gate weight once and reduces inside the program.
+RANK_PROJECTION_MAX_TOKENS = 1
+RANK_PROJECTION_RANKS_PER_PROGRAM = 1
+RANK_PROJECTION_COLUMNS_PER_PROGRAM = 32
+RANK_PROJECTION_BLOCK = 512
+
 
 @triton.jit
 def _prepare_cross_pass_sources(
@@ -75,20 +94,27 @@ def _norm_cat_from_cross_pass(
     STREAM_IDX: tl.constexpr, NUM_STREAMS: tl.constexpr,
     HIDDEN: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
 ):
-    """Reconstruct `msg = (1-p1)*n0 + p1*n1` in registers, normalize both inputs, and store BF16 `[2H]`."""
+    """Reconstruct `msg = (1-p1)*n0 + p1*n1` in registers, normalize both inputs, and store BF16 `[2H]`.
+
+    Program `(row, 0)` normalizes the destination row, program `(row, 1)` the
+    reconstructed cross-pass message of the same row; both write the bytes the
+    single-block kernel wrote and the two roles share no store.
+    """
     row = tl.program_id(0).to(tl.int64)
+    role = tl.program_id(1)
     cols = tl.arange(0, BLOCK)
     valid = cols < HIDDEN
-    h = tl.load(Hidden + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
-    h_inv = tl.rsqrt(tl.sum(h * h, 0) / HIDDEN + EPS)
-    tl.store(Out + row * (2 * HIDDEN) + cols, (h * h_inv).to(tl.bfloat16), valid)
-
-    p1 = tl.load(Probs + row * NUM_STREAMS + STREAM_IDX).to(tl.float32)
-    n0 = tl.load(N0 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
-    n1 = tl.load(N1 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
-    m = (1.0 - p1) * n0 + p1 * n1
-    m_inv = tl.rsqrt(tl.sum(m * m, 0) / HIDDEN + EPS)
-    tl.store(Out + row * (2 * HIDDEN) + HIDDEN + cols, (m * m_inv).to(tl.bfloat16), valid)
+    if role == 0:
+        h = tl.load(Hidden + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+        h_inv = tl.rsqrt(tl.sum(h * h, 0) / HIDDEN + EPS)
+        tl.store(Out + row * (2 * HIDDEN) + cols, (h * h_inv).to(tl.bfloat16), valid)
+    else:
+        p1 = tl.load(Probs + row * NUM_STREAMS + STREAM_IDX).to(tl.float32)
+        n0 = tl.load(N0 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+        n1 = tl.load(N1 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+        m = (1.0 - p1) * n0 + p1 * n1
+        m_inv = tl.rsqrt(tl.sum(m * m, 0) / HIDDEN + EPS)
+        tl.store(Out + row * (2 * HIDDEN) + HIDDEN + cols, (m * m_inv).to(tl.bfloat16), valid)
 
 
 @triton.jit
@@ -248,8 +274,14 @@ def _norm_cat_qkv_packed(
     Hidden, N0, N1, Probs, Out3, base_stream,
     NUM_STREAMS: tl.constexpr, T: tl.constexpr, HIDDEN: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
 ):
-    """Normalize shared `Hidden` once and pack Q/K/V `[nh, nm]` inputs into BF16 `[3, T, 2*H]`."""
+    """Pack Q/K/V `[nh, nm]` inputs into BF16 `[3, T, 2*H]`, one program per stream.
+
+    Program `(row, 0..2)` packs one controller stream, so the launch spreads the
+    three streams over three thread blocks and each program writes exactly the
+    bytes the single-block kernel wrote for that stream.
+    """
     row = tl.program_id(0).to(tl.int64)
+    stream = tl.program_id(1)
     cols = tl.arange(0, BLOCK)
     valid = cols < HIDDEN
     h = tl.load(Hidden + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
@@ -258,15 +290,13 @@ def _norm_cat_qkv_packed(
 
     n0 = tl.load(N0 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
     n1 = tl.load(N1 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
-    prob_base = Probs + row * NUM_STREAMS + base_stream
-    for s in tl.static_range(3):
-        p1 = tl.load(prob_base + s).to(tl.float32)
-        m = (1.0 - p1) * n0 + p1 * n1
-        m_inv = tl.rsqrt(tl.sum(m * m, 0) / HIDDEN + EPS)
-        nm = (m * m_inv).to(tl.bfloat16)
-        out_base = Out3 + (s * T + row) * (2 * HIDDEN)
-        tl.store(out_base + cols, nh, valid)
-        tl.store(out_base + HIDDEN + cols, nm, valid)
+    p1 = tl.load(Probs + row * NUM_STREAMS + base_stream + stream).to(tl.float32)
+    m = (1.0 - p1) * n0 + p1 * n1
+    m_inv = tl.rsqrt(tl.sum(m * m, 0) / HIDDEN + EPS)
+    nm = (m * m_inv).to(tl.bfloat16)
+    out_base = Out3 + (stream * T + row) * (2 * HIDDEN)
+    tl.store(out_base + cols, nh, valid)
+    tl.store(out_base + HIDDEN + cols, nm, valid)
 
 
 @triton.jit
@@ -432,6 +462,65 @@ def _rmsnorm_rows_det(
     tl.store(Out + row * HIDDEN + cols, (x * inv * w).to(tl.bfloat16), valid)
 
 
+@triton.jit
+def _rank_projection_down(
+    Cat, Down, Z,
+    HIDDEN: tl.constexpr, RANK: tl.constexpr, RANKS_PER_PROGRAM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """The first rank projection of one row: `Z[r] = sum_c Cat[c] * Down[r, c]` in BF16.
+
+    `Down` is the packed `[RANK, 2H]` gate weight of a visit, `Cat` the BF16
+    `[2H]` norm-cat row a previous launch stored, and `Z` the BF16 `[RANK]` row
+    the second projection of the visit reads. Every program computes
+    `RANKS_PER_PROGRAM` rows of `Z` and reduces the inner product in FP32 inside
+    the program, so the launch spreads over the card instead of running one block
+    per row.
+    """
+    ranks = tl.program_id(0) * RANKS_PER_PROGRAM + tl.arange(0, RANKS_PER_PROGRAM)
+    row = tl.program_id(1).to(tl.int64)
+    columns = tl.arange(0, BLOCK)
+    valid_ranks = ranks < RANK
+    tl.extra.cuda.gdc_wait()
+    tl.extra.cuda.gdc_launch_dependents()
+    accumulator = tl.zeros((RANKS_PER_PROGRAM, BLOCK), tl.float32)
+    for start in range(0, HIDDEN, BLOCK):
+        offsets = start + columns
+        valid = offsets < HIDDEN
+        cat = tl.load(Cat + row * HIDDEN + offsets, valid, other=0.0).to(tl.float32)
+        weight = tl.load(Down + ranks[:, None] * HIDDEN + offsets[None, :],
+                         valid_ranks[:, None] & valid[None, :], other=0.0).to(tl.float32)
+        accumulator += weight * cat[None, :]
+    tl.store(Z + row * RANK + ranks, tl.sum(accumulator, 1).to(tl.bfloat16), valid_ranks)
+
+
+@triton.jit
+def _rank_projection_gate(
+    Z, ForgetGain, Out,
+    COLUMNS: tl.constexpr, RANK: tl.constexpr, COLUMNS_PER_PROGRAM: tl.constexpr,
+    BLOCK_RANK: tl.constexpr,
+):
+    """The second rank projection of one row: `Out[j] = sum_r Z[r] * ForgetGain[j, r]`.
+
+    `ForgetGain` is the persistent `[2H, RANK]` gate weight, `Z` the BF16
+    `[RANK]` row the first projection of the visit stored, and `Out` the BF16
+    `[2H]` forget/gain row the gate-mix launch of the visit consumes. The weight
+    tile is persistent, so a program fetches it before its programmatic
+    dependency wait; `Z` is the predecessor's output and is read after it.
+    """
+    columns = tl.program_id(0) * COLUMNS_PER_PROGRAM + tl.arange(0, COLUMNS_PER_PROGRAM)
+    row = tl.program_id(1).to(tl.int64)
+    ranks = tl.arange(0, BLOCK_RANK)
+    valid_columns = columns < COLUMNS
+    valid_ranks = ranks < RANK
+    weight = tl.load(ForgetGain + columns[:, None] * RANK + ranks[None, :],
+                     valid_columns[:, None] & valid_ranks[None, :], other=0.0).to(tl.float32)
+    tl.extra.cuda.gdc_wait()
+    tl.extra.cuda.gdc_launch_dependents()
+    z = tl.load(Z + row * RANK + ranks, valid_ranks, other=0.0).to(tl.float32)
+    tl.store(Out + row * COLUMNS + columns,
+             tl.sum(weight * z[None, :], 1).to(tl.bfloat16), valid_columns)
+
 
 @weight_container(("down", "forget_gain", "forget_t", "gain_t"))
 @dataclass(frozen=True)
@@ -559,7 +648,7 @@ class PreparedMessageGate:
         )
         self._norm_cat_compiled = prepare_triton(
             _norm_cat_from_cross_pass, (fp32_h, bf16_n0, bf16_n1, probs, cat_bf16),
-            (tokens, 1, 1), **self._norm_cat_opts,
+            (tokens, NORM_CAT_ROLES, 1), **self._norm_cat_opts,
         ).compiled
 
         self._tiled_compiled = None
@@ -568,6 +657,36 @@ class PreparedMessageGate:
         self._down_decode_compiled = None
         self._fg_decode_compiled = None
         self._norm_decode_compiled = None
+
+        # A visit of at most `RANK_PROJECTION_MAX_TOKENS` rows computes the two
+        # rank projections itself, so it spends two launches on them instead of
+        # the three the prepared `F.linear` pair takes.
+        self._rank_compiled = None
+        self._gate_projection_compiled = None
+        self._decode_projection = tokens <= RANK_PROJECTION_MAX_TOKENS
+        if self._decode_projection:
+            fg_bf16 = example("fg_bf16", (tokens, 2 * hidden), torch.bfloat16)
+            self._rank_grid = (triton.cdiv(rank, RANK_PROJECTION_RANKS_PER_PROGRAM), tokens, 1)
+            self._rank_opts = dict(
+                HIDDEN=2 * hidden, RANK=rank,
+                RANKS_PER_PROGRAM=RANK_PROJECTION_RANKS_PER_PROGRAM,
+                BLOCK=RANK_PROJECTION_BLOCK, num_warps=4, launch_pdl=True,
+            )
+            self._rank_compiled = prepare_triton(
+                _rank_projection_down, (cat_bf16, self.down_w, z_bf16), self._rank_grid,
+                **self._rank_opts,
+            ).compiled
+            self._gate_projection_grid = (
+                triton.cdiv(2 * hidden, RANK_PROJECTION_COLUMNS_PER_PROGRAM), tokens, 1)
+            self._gate_projection_opts = dict(
+                COLUMNS=2 * hidden, RANK=rank,
+                COLUMNS_PER_PROGRAM=RANK_PROJECTION_COLUMNS_PER_PROGRAM,
+                BLOCK_RANK=triton.next_power_of_2(rank), num_warps=4, launch_pdl=True,
+            )
+            self._gate_projection_compiled = prepare_triton(
+                _rank_projection_gate, (z_bf16, self.fg_w, fg_bf16), self._gate_projection_grid,
+                **self._gate_projection_opts,
+            ).compiled
         if self.use_tiled_fg:
             mixed_bf16 = example("mixed_bf16", (tokens, hidden), torch.bfloat16)
             row_ss = example("row_ss", (tokens,), torch.float32)
@@ -633,8 +752,27 @@ class PreparedMessageGate:
                 (tokens, 1, 1), **self._mix_norm_opts,
             ).compiled
 
+    def project_rank(self, cat_bf16: torch.Tensor) -> torch.Tensor:
+        """Return the BF16 forget/gain row of a cat row.
+
+        A visit of at most `RANK_PROJECTION_MAX_TOKENS` rows runs the two prepared
+        rank projections, which round the rank row to BF16 between them exactly
+        where the `F.linear` pair does; a wider visit returns the pair.
+        """
+        if not self._decode_projection:
+            return F.linear(F.linear(cat_bf16, self.down_w), self.fg_w)
+        z = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=cat_bf16.device)
+        fg = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16,
+                         device=cat_bf16.device)
+        launch_triton(_rank_projection_down, self._rank_compiled, (cat_bf16, self.down_w, z),
+                      self._rank_grid, **self._rank_opts)
+        launch_triton(_rank_projection_gate, self._gate_projection_compiled,
+                      (z, self.fg_w, fg), self._gate_projection_grid,
+                      **self._gate_projection_opts)
+        return fg
+
     def compute_fg(self, cat_bf16: torch.Tensor) -> torch.Tensor:
-        return F.linear(F.linear(cat_bf16, self.down_w), self.fg_w)
+        return self.project_rank(cat_bf16)
 
     def apply_with_cat(self, hidden: torch.Tensor, cat_bf16: torch.Tensor,
                        n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
@@ -672,8 +810,7 @@ class PreparedMessageGate:
                 (mixed, self.norm_weight, out), (self.tokens, 1, 1), **self._norm_decode_opts,
             )
             return out
-        z = F.linear(cat_bf16, self.down_w)
-        fg = F.linear(z, self.fg_w)
+        fg = self.project_rank(cat_bf16)
         launch_triton(
             _gate_mix_rms_norm_from_cross_pass, self._mix_norm_compiled,
             (hidden, n0, n1, probs, fg, self.norm_weight, out),
@@ -685,7 +822,8 @@ class PreparedMessageGate:
         cat_bf16 = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=hidden.device)
         launch_triton(
             _norm_cat_from_cross_pass, self._norm_cat_compiled,
-            (hidden, n0, n1, probs, cat_bf16), (self.tokens, 1, 1), **self._norm_cat_opts,
+            (hidden, n0, n1, probs, cat_bf16), (self.tokens, NORM_CAT_ROLES, 1),
+            **self._norm_cat_opts,
         )
         return self.apply_with_cat(hidden, cat_bf16, n0, n1, probs)
 
@@ -744,7 +882,7 @@ class PreparedSharedQKVNormCat:
             )
             self._packed_cat_compiled = prepare_triton(
                 _norm_cat_qkv_packed, (fp32_h, bf16_n0, bf16_n1, probs, cat3, base_stream),
-                (tokens, 1, 1), **self._packed_cat_opts,
+                (tokens, NORM_CAT_QKV_PACKED_ROLES, 1), **self._packed_cat_opts,
             ).compiled
 
             k_dim = 2 * hidden
@@ -815,7 +953,8 @@ class PreparedSharedQKVNormCat:
         cat3 = torch.empty((3, self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
         launch_triton(
             _norm_cat_qkv_packed, self._packed_cat_compiled,
-            (hidden, n0, n1, probs, cat3, self.base_stream), (self.tokens, 1, 1), **self._packed_cat_opts,
+            (hidden, n0, n1, probs, cat3, self.base_stream),
+            (self.tokens, NORM_CAT_QKV_PACKED_ROLES, 1), **self._packed_cat_opts,
         )
         m3 = torch.empty((3, self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
         z3_part = torch.empty((3, self._qkv_split_k, self.tokens, self.rank), dtype=torch.float32, device=device)
@@ -845,7 +984,8 @@ class PreparedSharedQKVNormCat:
         out_v = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
         launch_triton(
             _norm_cat_qkv_shared_hidden, self._compiled,
-            (hidden, n0, n1, probs, out_q, out_k, out_v), (self.tokens, 1, 1), **self._opts,
+            (hidden, n0, n1, probs, out_q, out_k, out_v),
+            (self.tokens, 1, 1), **self._opts,
         )
         return out_q, out_k, out_v
 
