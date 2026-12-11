@@ -255,12 +255,27 @@ def _gemm_tile(tokens, nvfp4):
             return 64, 128, 256, 8
         if tokens >= 4:
             return 16, 128, 256, 4
-        return 16, 64, 256, 4
+        return 16, 64, 256, 2
     if tokens >= 4096:
         return 64, 128, 128, 8
     if tokens >= 4:
         return 16, 128, 256, 4
     return 16, 64, 256, 4
+
+
+def task_grid(rows: int, bm: int, experts: int) -> int:
+    """The largest task-table entry count a routing of ``rows`` routes can produce.
+
+    The preparation compacts the task table: it holds one entry per prepared
+    (expert, row tile) pair, every tile holds at least one routed row, and one
+    expert needs at most ``ceil(rows / BM)`` tiles. The three bounds that follow
+    from that - one slot per expert plus the row tiles, the routed rows
+    themselves, and every expert filling its row tiles - each cover every
+    routing, and their minimum is what the projection grid dispatches. A grid of
+    that bound retires the slots no routing fills instead of starting a program
+    that loads a task id only to exit.
+    """
+    return min(triton.cdiv(rows, bm) + experts, rows, experts * triton.cdiv(rows, bm))
 
 
 class PreparedSiTUExperts:
@@ -406,7 +421,7 @@ class PreparedSiTUExperts:
         if self.has_csf:
             raise RuntimeError("CSF expert scale compression requires SM120/SM121 b12x.moe.situ_moe support")
         self.bm, self.bn, self.bk, self.num_warps = _gemm_tile(tokens, weights.nvfp4)
-        self.tasks = triton.cdiv(self.rows, self.bm) + self.experts
+        self.tasks = task_grid(self.rows, self.bm, self.experts)
         self.programs = {}
         self._declare()
 
