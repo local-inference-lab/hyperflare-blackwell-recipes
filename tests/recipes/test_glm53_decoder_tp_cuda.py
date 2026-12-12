@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
     reason="requires four explicitly assigned CUDA devices and FLARE_RUN_TP_CUDA_TESTS=1")
 
 
-def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, following_dense=False):
+def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, following_layer=False):
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -37,11 +37,11 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
     device = torch.device("cuda", rank)
     model = create_model_tree(Path(snapshot))
     manifest = inspect_indexed_checkpoint(snapshot)
-    selected = (layer_index, layer_index + 1) if following_dense else (layer_index,)
+    selected = (layer_index, layer_index + 1) if following_layer else (layer_index,)
     with GlmWeightLoader(manifest, device, shard=TensorParallelShard(rank, world),
                          prefixes=tuple(f"{TEXT_PREFIX}.layers.{index}." for index in selected)) as loader:
         attention, mlp, residual = loader.load_attention(layer_index), loader.load_mlp(layer_index), loader.load_residual(layer_index)
-        if following_dense:
+        if following_layer:
             following_weights = (loader.load_attention(layer_index + 1), loader.load_mlp(layer_index + 1),
                                  loader.load_residual(layer_index + 1))
         assert loader._session.torch_copy_bytes == 0
@@ -64,9 +64,13 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
             persistent = {"latent_cache": state.cache, "index_cache": state.index.cache, "tail": state.index.tail}
         else:
             state = DeltaState.allocate(6, device, heads=heads, channels=3 * heads * 128)
-            metadata = DeltaMetadata.allocate(2, device)
+            metadata = DeltaMetadata.allocate(max(2, capacity if mode == "decode" else 2), device)
             persistent = {"state": state.recurrent, "history": state.convolution}
-        if following_dense:
+        following_module = None
+        if following_layer:
+            following_module = model.model.language_model.layers[layer_index + 1]
+            assert following_module.block_type == "linear_attention"
+            assert (layer_index + 1 >= 3) == (layer_index >= 3)
             following_state = DeltaState.allocate(6, device, heads=heads, channels=3 * heads * 128)
             persistent.update(following_state=following_state.recurrent, following_history=following_state.convolution)
         scratch = LayerScratch.allocate(capacity, world, device, sparse=layer_index >= 3,
@@ -78,15 +82,43 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
                                         workload_schema="glm-layer-tp-v1", numerical_policy="default",
                                         coordinator=coordinator) as session:
             session.register_scratch(arena)
+            from hyperflare_recipes.components.mhc_overlap import (
+                fused_nonlagged_mhc_allreduce_fits,
+                fused_nonlagged_mhc_deferrable,
+                link_fused_nonlagged_mhc_layers,
+            )
+
+            next_can_fuse_attn = (
+                mode == "decode"
+                and following_layer
+                and fused_nonlagged_mhc_allreduce_fits(
+                    runtime,
+                    capacity,
+                    following_weights[2]["input_layernorm.weight"].numel(),
+                    following_weights[2]["input_layernorm.weight"].dtype,
+                    device=device,
+                    sinkhorn_iters=following_module.attn_hc.hc_sinkhorn_iters,
+                )
+            )
             layer = PreparedGlmLayer(module, attention, mlp, residual,
                 source, output, scratch, state, metadata, mode=mode, runtime=runtime, coordinator=coordinator,
-                session=session, name=f"layer{layer_index}", workspace=arena, defer_post=following_dense)
+                session=session, name=f"layer{layer_index}", workspace=arena, defer_post=following_layer,
+                next_can_fuse_attn=next_can_fuse_attn)
             following = None
-            if following_dense:
-                following = PreparedGlmLayer(model.model.language_model.layers[layer_index + 1], *following_weights,
+            if following_layer:
+                following = PreparedGlmLayer(following_module, *following_weights,
                     scratch.mlp_output, output, scratch, following_state, metadata, mode=mode, runtime=runtime,
                     coordinator=coordinator, session=session, name=f"layer{layer_index + 1}", workspace=arena,
-                    carry=scratch.mlp_hc)
+                    carry=scratch.mlp_hc,
+                    prev_can_defer=fused_nonlagged_mhc_deferrable(layer, runtime),
+                    prev_sparse=layer_index >= 3)
+                if mode == "decode":
+                    link_fused_nonlagged_mhc_layers((layer, following))
+                    if next_can_fuse_attn:
+                        assert layer.defer_mlp_reduce is True
+                        assert layer.mlp_reduce is None
+                        assert following.attn_fused_mhc is not None
+                        assert following.attn_fused_mhc.has_addend is (layer_index >= 3)
             layer.release_outputs(session=session)
             if following is not None:
                 following.release_outputs(session=session)
@@ -100,9 +132,16 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
             for item in (layer, following):
                 if item is None:
                     continue
-                item.attention_hc = observe(item.attention_hc, scratch.attention_hc.normalized, -1)
-                item.attention_reduce = observe(item.attention_reduce, scratch.attention_output)
-                item.mlp_hc = observe(item.mlp_hc, scratch.mlp_hc.normalized, -1)
+                if item.attn_fused_mhc is not None:
+                    item.attn_fused_mhc = observe(item.attn_fused_mhc, scratch.attention_hc.normalized, -1)
+                elif item.attention_hc is not None:
+                    item.attention_hc = observe(item.attention_hc, scratch.attention_hc.normalized, -1)
+                if item.attention_reduce is not None:
+                    item.attention_reduce = observe(item.attention_reduce, scratch.attention_output)
+                if item.mlp_fused_mhc is not None:
+                    item.mlp_fused_mhc = observe(item.mlp_fused_mhc, scratch.mlp_hc.normalized, -1)
+                elif item.mlp_hc is not None:
+                    item.mlp_hc = observe(item.mlp_hc, scratch.mlp_hc.normalized, -1)
             if layer_index >= 3:
                 moe = layer.mlp
                 moe.router_projection = observe(moe.router_projection, scratch.mlp.router_logits)
@@ -154,8 +193,10 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
                 metadata.token_slots[:count].copy_(metadata.block_table[0, metadata.positions[:count] // 256].long()
                                                   * 256 + metadata.positions[:count] % 256)
             else:
-                metadata.query_start_loc.copy_(torch.tensor([0, count, count], dtype=torch.int32))
-                metadata.convolution_slots.copy_(torch.tensor([1, -1], dtype=torch.int64))
+                metadata.query_start_loc[0] = 0
+                metadata.query_start_loc[1:].fill_(count)
+                metadata.convolution_slots.fill_(-1)
+                metadata.convolution_slots[0] = 1
                 metadata.state_indices[0, 0] = 1
                 metadata.initial_state_indices[0] = 1
                 metadata.final_state_indices[0] = 1
@@ -165,9 +206,10 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
                 metadata.num_tokens.fill_(count)
             stages = {
                 "attention_norm": scratch.attention_hc.normalized,
-                "attention": scratch.attention_output,
                 "mlp_input": scratch.mlp_hc.normalized,
             }
+            if any(item.attention_reduce is not None for item in (layer, following) if item is not None):
+                stages["attention"] = scratch.attention_output
             if layer_index >= 3:
                 stages.update(router_logits=scratch.mlp.router_logits, ids=scratch.mlp.router.ids,
                               weights=scratch.mlp.router.weights, shared=scratch.mlp.shared.output)
@@ -197,9 +239,14 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
                     assert before[key] == after[key]
                 for key, value in persistent.items():
                     assert bool(torch.isfinite(value).all())
-                    torch.testing.assert_close(value, expected_state[key], rtol=0, atol=0)
+                    downstream_moe = layer_index >= 3 and key.startswith("following_")
+                    torch.testing.assert_close(value, expected_state[key],
+                        rtol=.01 if downstream_moe else 0,
+                        atol=.001 if downstream_moe else 0)
                 if not is_mla:
                     assert not state.recurrent[0].count_nonzero()
+                    if following is not None:
+                        assert not following_state.recurrent[0].count_nonzero()
                 gathered = [None] * world
                 dist.all_gather_object(gathered, output.cpu(), group=group)
                 for other in gathered:
@@ -210,7 +257,14 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
                         torch.testing.assert_close(other, scratch.mlp.router.ids.cpu(), rtol=0, atol=0)
                 assert bool(torch.isfinite(output).all())
                 for name, value in stages.items():
-                    torch.testing.assert_close(value, expected_stages[name], rtol=0, atol=0,
+                    downstream_moe = (
+                        layer_index >= 3
+                        and following is not None
+                        and name in ("attention_norm", "attention", "mlp_input")
+                    )
+                    torch.testing.assert_close(value, expected_stages[name],
+                        rtol=.01 if downstream_moe else 0,
+                        atol=.001 if downstream_moe else 0,
                         msg=lambda message, name=name: f"{name}: {message}")
                 torch.testing.assert_close(output, expected_output,
                     rtol=.01 if layer_index >= 3 else 0,
@@ -240,13 +294,25 @@ def test_actual_layer_native_tp_graph(world, mode, capacity, layer_index, tmp_pa
              nprocs=world, join=True)
 
 
-@pytest.mark.parametrize("mode,capacity", [("decode", 2), ("prefill", 65), ("prefill", 4096)])
-def test_adjacent_dense_layers_fuse_mhc_native_tp_graph(mode, capacity, tmp_path):
+@pytest.mark.parametrize("layer_index", [0, 4])
+@pytest.mark.parametrize(
+    "world,mode,capacity",
+    [
+        (2, "decode", 2),
+        (2, "decode", 4),
+        (4, "decode", 2),
+        (4, "decode", 4),
+        (2, "prefill", 65),
+        (2, "prefill", 4096),
+    ],
+)
+def test_adjacent_layers_fuse_mhc_native_tp_graph(world, mode, capacity, layer_index, tmp_path):
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
-    assert torch.cuda.device_count() >= 2
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"requires at least {world} CUDA devices")
     snapshot = Path(os.environ.get("FLARE_GLM53_SNAPSHOT",
         "/data/checkpoint-releases/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD"))
     if not snapshot.is_dir():
         pytest.skip("GLM 5.3 Flash checkpoint is not available")
-    mp.spawn(_rank, args=(2, (tmp_path / "rendezvous").as_uri(), str(snapshot), mode, capacity, 0, True),
-             nprocs=2, join=True)
+    mp.spawn(_rank, args=(world, (tmp_path / "rendezvous").as_uri(), str(snapshot), mode, capacity, layer_index, True),
+             nprocs=world, join=True)

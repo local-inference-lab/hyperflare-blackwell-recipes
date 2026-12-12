@@ -23,6 +23,11 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.mhc import MHCScratch
+from hyperflare_recipes.components.mhc_overlap import (
+    fused_nonlagged_mhc_allreduce_fits,
+    fused_nonlagged_mhc_deferrable,
+    link_fused_nonlagged_mhc_layers,
+)
 from hyperflare_recipes.components.mlp import MLPScratch
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -501,6 +506,38 @@ class PreparedDecoder:
                         layer_template = full_kda_template(
                             layer_weights.attention, world_size=weights.shard.world_size, device=self.device)
                         kda_templates[fmt] = layer_template
+            prev_layer = self.layers[index - 1] if index > 0 else None
+            prev_can_defer = (
+                mode == "decode"
+                and not self.pipelined
+                and gathered_input is None
+                and fused_nonlagged_mhc_deferrable(prev_layer, runtime)
+            )
+            prev_sparse = index > 0 and isinstance(weights.layers[index - 1].mlp, MoEWeights)
+            next_can_fuse_attn = False
+            if (
+                mode == "decode"
+                and not self.pipelined
+                and gathered_input is None
+                and index + 1 < n_layers
+            ):
+                next_module = language.layers[index + 1]
+                next_residual = weights.layers[index + 1].residual
+                next_norm = (
+                    next_residual.get("input_layernorm.weight")
+                    if isinstance(next_residual, dict)
+                    else None
+                )
+                next_attn_hc = getattr(next_module, "attn_hc", None)
+                if next_norm is not None and next_attn_hc is not None:
+                    next_can_fuse_attn = fused_nonlagged_mhc_allreduce_fits(
+                        runtime,
+                        scratch.residual.shape[0],
+                        next_norm.numel(),
+                        next_norm.dtype,
+                        device=self.device,
+                        sinkhorn_iters=getattr(next_attn_hc, "hc_sinkhorn_iters", None),
+                    )
             layer = PreparedGlmLayer(module, layer_weights.attention, layer_weights.mlp, layer_weights.residual,
                 scratch.residual if index == 0 else scratch.mlp_output, scratch.residual,
                 scratch.layer(module.block_type, sparse=isinstance(layer_weights.mlp, MoEWeights)), layer_state,
@@ -524,10 +561,15 @@ class PreparedDecoder:
                 contiguous_shards=self.contiguous_shards,
                 mlp_quarters=self.mlp_quarters,
                 gathered_mlp=gathered_mlp,
-                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None)
+                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None,
+                prev_can_defer=prev_can_defer,
+                prev_sparse=prev_sparse,
+                next_can_fuse_attn=next_can_fuse_attn)
             self.layers.append(layer)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/45")
+        if not self.pipelined and mode == "decode":
+            link_fused_nonlagged_mhc_layers(self.layers)
         if self.weight_gather is not None and (self.pipelined or self.weight_gather.async_roce):
             from .decoder import _collect_plans
 

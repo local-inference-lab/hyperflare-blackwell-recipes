@@ -61,3 +61,31 @@ identical rank selection; logged under `context_compositions`).
   all-`NODE` PCIe topology) serving 258,000-token prompts on `glm-5.3-flash`.
   TP2, PCIe switches, SM121, and pre-race core compatibility remain open in
   [docs/TODO.txt](../TODO.txt).
+
+## Fused TP AllReduce and non-lagged mHC deferral
+
+In serial non-pipelined decode on single-host PCIe tensor-parallel hosts,
+`PreparedGlmLayer` and `PreparedDecoder` fuse the single-channel PCIe Lamport
+AllReduce with the downstream non-lagged manifold-constrained hyper-connection
+(`PreparedFusedNonLaggedMhcAllReduce` in
+`hyperflare_recipes/components/mhc_overlap.py`) and defer each layer's FFN
+AllReduce (including MoE `(routed, shared)` addend pairs) into the following
+layer's attention hyper-connection via `link_fused_nonlagged_mhc_layers`.
+Deferred interior layers omit unused standalone `mlp_reduce` allocations while
+the final layer retains standalone `mlp_reduce`.
+
+- **Activation bounds (`NONLAGGED_AR_MHC_TOKEN_BOUNDS`):** Active on SM120
+  single-host PCIe topologies for `TP2` (`1..64` tokens per graph) and `TP4`
+  (`1..4` tokens per graph) when `b12x.norm.mhc` exposes the non-lagged fused
+  AllReduce symbols (`hidden % 32 == 0`, positive `sinkhorn_iters`, BF16
+  activations, non-RoCE runtime). Outside those bounds (including prefill,
+  `TP4` graphs with more than 4 rows such as `1x6` 5-draft verification,
+  pipelined/row-sharded execution, `TP1`, cross-host RoCE, SM103, and SM121),
+  execution remains on standalone `PreparedAllReduce` plus `PreparedMHC`.
+- **Qualification:** Qualified on single-host SM120 RTX PRO 6000 Blackwell
+  hosts serving `glm-5.3-flash` (`nvidia/GLM-5.3-Flash-FP4-Local`) across both
+  TP4 (`decode` concurrencies 1, 2, and 4 with `--mtp-draft-tokens 0`, plus
+  default 5-draft MTP) and TP2 (`--no-mtp --max-concurrency 8`, concurrencies
+  1, 2, 4, and 8) via `ignition export` and `flare run` with multi-turn and
+  tool-call parity and zero server errors. SM103 and SM121 stay on the
+  standalone path (`unsupported` for fused non-lagged mHC).

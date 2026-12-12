@@ -186,7 +186,9 @@ jobs:
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
-            tests/components/test_paged_nvfp4_contracts.py
+            tests/components/test_paged_nvfp4_contracts.py \
+            tests/components/test_fused_mhc_allreduce_wiring.py \
+            tests/components/test_fused_nonlagged_mhc_allreduce_wiring.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
