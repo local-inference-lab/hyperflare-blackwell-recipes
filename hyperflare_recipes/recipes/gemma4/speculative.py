@@ -356,6 +356,7 @@ class PreparedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=self.inputs.query_lengths[:b],
+            consume_inputs=True,
         )
         verify.prepare()
         prepare_sampling_broadcasts(
@@ -574,6 +575,7 @@ class PreparedMixedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=dummy_limits,
+            consume_inputs=True,
         )
         verify.prepare()
         prepare_sampling_broadcasts(
