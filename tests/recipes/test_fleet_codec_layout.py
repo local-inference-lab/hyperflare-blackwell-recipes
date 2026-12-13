@@ -259,7 +259,7 @@ def test_remaining_recipes_emit_valid_codec_layouts():
     ergo_layout = StateLayout.from_specs([
         ("layer0.key", (128, 2, 256), torch.float8_e4m3fn),
         ("layer1.key", (128 * 512,), torch.uint8),
-        ("draft0.key", (128 * 2 * 128 * 2,), torch.uint8),
+        ("draft0.key", (128 * 2 * 128,), torch.uint8),
         ("last_hidden", (4096,), torch.bfloat16),
         ("consumed_tokens", (1,), torch.int64),
     ])
@@ -267,7 +267,7 @@ def test_remaining_recipes_emit_valid_codec_layouts():
         layout=ergo_layout,
         pages={
             "layer1.key": torch.zeros((2, 128 * 512), dtype=torch.uint8),
-            "draft0.key": torch.zeros((2, 128 * 2 * 128 * 2), dtype=torch.uint8),
+            "draft0.key": torch.zeros((2, 128 * 2 * 128), dtype=torch.uint8),
         },
     )
     ergo_buffers = {}
@@ -279,7 +279,7 @@ def test_remaining_recipes_emit_valid_codec_layouts():
     ergo_key = {(f.buffer, f.offset): f.encoding for f in ergo_parsed.cache.codec_layout.fields}
     assert ergo_key[("state_pool", ergo_layout.region("layer0.key").offset)] == E.FP8_PAGE_512
     assert ergo_key[("cache.layer1.key", 0)] == E.FP8_PAGE_512
-    assert ergo_key[("cache.draft0.key", 0)] == E.BFLOAT16
+    assert ergo_key[("cache.draft0.key", 0)] == E.BYTES
 
     # 4. gemma4
     g4_layout = StateLayout.from_specs([

@@ -114,12 +114,12 @@ _ERGO_PLAIN_RANKS = MappingProxyType({
     16: RankCosts(6_848_512, 524_288, 3 << 30),
 })
 
-# With Amazon-FMR/Ergo-dspark: adds 5 BF16 paged layers (128 tokens, local KV heads, head_dim=128, K+V BF16)
-# to each physical KV page and its partial-page slot in continuation rows (+655,360 B at TP4, +327,680 B at TP8/16).
+# With Amazon-FMR/Ergo-dspark: adds 5 FP8 E4M3 paged layers (128 tokens, local KV heads, head_dim=128, K+V FP8)
+# to each physical KV page and its partial-page slot in continuation rows (+327,680 B at TP4, +163,840 B at TP8/16).
 _ERGO_DSPARK_RANKS = MappingProxyType({
-    4: RankCosts(14_319_616, 1_703_936, 3 << 30),
-    8: RankCosts(7_176_192, 851_968, 3 << 30),
-    16: RankCosts(7_176_192, 851_968, 3 << 30),
+    4: RankCosts(13_991_936, 1_376_256, 3 << 30),
+    8: RankCosts(7_012_352, 688_128, 3 << 30),
+    16: RankCosts(7_012_352, 688_128, 3 << 30),
 })
 
 

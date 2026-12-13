@@ -59,7 +59,32 @@ def context_slots(metadata, counts: torch.Tensor, *, page_tokens: int = PAGE_TOK
     return torch.where(live, slot, -1)
 
 
-def stage_paged_tail(history: torch.Tensor, values: torch.Tensor, metadata, tail_pages: int) -> torch.Tensor:
+def _make_kv_scale(value: float, device) -> torch.Tensor:
+    tensor = persistent_copy(torch.tensor([float(value)], dtype=torch.float32, device=device))
+    record_numeric_tensor(tensor)
+    return tensor
+
+
+def _cast_kv(
+    values: torch.Tensor, target_dtype: torch.dtype, inv_scale: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Cast BF16 draft K/V proposals to the draft KV cache dtype with optional FP8 E4M3 scaling."""
+    if values.dtype == target_dtype:
+        return values
+    if target_dtype == torch.float8_e4m3fn:
+        scaled = values.float() * inv_scale if inv_scale is not None else values
+        return scaled.clamp(-448.0, 448.0).to(target_dtype)
+    raise ValueError(f"unsupported DSpark KV cast {values.dtype} -> {target_dtype}")
+
+
+def stage_paged_tail(
+    history: torch.Tensor,
+    values: torch.Tensor,
+    metadata,
+    tail_pages: int,
+    *,
+    inv_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Stage each request's committed partial page and active proposal rows into private tail pages."""
     m = metadata
     rows, page_tokens = m.starts.numel(), history.shape[1]
@@ -70,12 +95,13 @@ def stage_paged_tail(history: torch.Tensor, values: torch.Tensor, metadata, tail
     source_pages = m.page_table[requests, columns].long().clamp_min(0)
     previous = history[source_pages[:, None], offsets.remainder(page_tokens)]
     indices = (m.query_start_loc[:-1, None] + offsets - prefix).clamp(0, values.shape[0] - 1)
-    current = values[indices]
+    current = _cast_kv(values[indices], history.dtype, inv_scale)
     valid = (m.lengths[:, None] > 0) & (offsets < prefix + m.lengths[:, None])
+    zero = values.new_zeros((), dtype=history.dtype)
     return torch.where(
         valid[:, :, None, None],
         torch.where((offsets < prefix)[:, :, None, None], previous, current),
-        0,
+        zero,
     ).view(rows * tail_pages, page_tokens, *values.shape[1:])
 
 
@@ -130,6 +156,8 @@ class PreparedContext:
         self.head_dim = d.head_dim
         self.key_shape = (tokens, kv_heads, d.head_dim)
         self.stages = []
+        fp8_kv = DRAFT_KV_DTYPE == torch.float8_e4m3fn
+        unit_scale = _make_kv_scale(1.0, device) if fp8_kv else None
         for index, layer in enumerate(draft.layers):
             key_norm = _norm(
                 key.flatten(0, 1),
@@ -139,12 +167,16 @@ class PreparedContext:
                 session=session,
                 name=f"{name}.{index}.k_norm",
             )
+            raw_v_scale = draft.kv_v_scales[index] if index < len(draft.kv_v_scales) else 1.0
+            v_scale = _make_kv_scale(raw_v_scale, device) if fp8_kv else None
             writer = PreparedPagedKVWriter(
                 key,
                 value,
                 pool.draft_cache(index, "key"),
                 pool.draft_cache(index, "value"),
                 slots,
+                k_scale=unit_scale,
+                v_scale=v_scale,
                 session=session,
                 name=f"{name}.{index}.write",
                 caller_owned_placeholders=True,
@@ -227,7 +259,7 @@ class DraftScratch:
 
 
 class DraftAttention:
-    """Causal sliding-window Qwen3 GQA over paged BF16 draft context plus private proposal tail pages."""
+    """Causal sliding-window Qwen3 GQA over paged FP8 draft context plus private proposal tail pages."""
 
     def __init__(
         self,
@@ -239,6 +271,7 @@ class DraftAttention:
         pool,
         block: int,
         *,
+        v_kv_scale: float = 1.0,
         runtime,
         coordinator,
         session,
@@ -277,6 +310,10 @@ class DraftAttention:
         tail_shape = (rows * self.tail_pages, PAGE_TOKENS, *self.key_shape[1:])
         tail_key = torch.empty(tail_shape, dtype=DRAFT_KV_DTYPE, device=scratch.hidden.device)
         tail_value = torch.empty(tail_shape, dtype=DRAFT_KV_DTYPE, device=scratch.hidden.device)
+        fp8_kv = DRAFT_KV_DTYPE == torch.float8_e4m3fn
+        unit_scale = _make_kv_scale(1.0, scratch.hidden.device) if fp8_kv else None
+        v_descale = _make_kv_scale(v_kv_scale, scratch.hidden.device) if fp8_kv else None
+        self.v_inv_scale = _make_kv_scale(1.0 / v_kv_scale, scratch.hidden.device) if fp8_kv else None
         self.attention = PreparedPagedAttention(
             scratch.query,
             self.key_cache,
@@ -289,6 +326,8 @@ class DraftAttention:
             width=block,
             window=d.window - 1,
             causal=True,
+            k_descale=unit_scale,
+            v_descale=v_descale,
             tail_key=tail_key,
             tail_value=tail_value,
             tuning_page_count=int(pool.memory_capacity[1].item()),
@@ -333,7 +372,7 @@ class DraftAttention:
         k = rotate_half(k, m.positions, self.inverse)
         v = v.contiguous().view(self.key_shape)
         tail_key = stage_paged_tail(self.key_cache, k, m, self.tail_pages)
-        tail_value = stage_paged_tail(self.value_cache, v, m, self.tail_pages)
+        tail_value = stage_paged_tail(self.value_cache, v, m, self.tail_pages, inv_scale=self.v_inv_scale)
         lengths = torch.where(m.lengths > 0, m.starts.int() + m.lengths, 0)
         attended = self.attention(
             q,
@@ -357,6 +396,7 @@ class DraftLayer:
         pool,
         block: int,
         *,
+        v_kv_scale: float = 1.0,
         runtime,
         coordinator,
         session,
@@ -375,6 +415,7 @@ class DraftLayer:
             metadata,
             pool,
             block,
+            v_kv_scale=v_kv_scale,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
@@ -468,6 +509,7 @@ class PreparedDraft:
                 metadata,
                 pool,
                 block,
+                v_kv_scale=draft.kv_v_scales[index] if index < len(draft.kv_v_scales) else 1.0,
                 runtime=runtime,
                 coordinator=coordinator,
                 session=session,

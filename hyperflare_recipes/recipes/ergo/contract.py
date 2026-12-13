@@ -22,12 +22,12 @@ def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
     dtype_name = str(dtype)
     dims = tuple(shape)
     if dtype_name == "torch.uint8":
-        if base.startswith("draft") and base.endswith((".key", ".value")) and math.prod(dims) > 0 and math.prod(dims) % 2 == 0:
-            return c.CodecEncoding.BFLOAT16
         if base.startswith("layer") and kv_cache_dtype == "nvfp4":
             return c.CodecEncoding.BYTES
-        if base.startswith("layer") and base.endswith((".key", ".value")) and dims == (PAGE_TOKENS * 512,):
+        if base.startswith(("layer", "draft")) and base.endswith((".key", ".value")) and dims == (PAGE_TOKENS * 512,):
             return c.CodecEncoding.FP8_PAGE_512
+        if base.startswith("draft") and base.endswith((".key", ".value")):
+            return c.CodecEncoding.BYTES
     if (dtype_name == "torch.float8_e4m3fn" and base.startswith("layer") and base.endswith((".key", ".value"))
             and len(dims) >= 2 and dims[0] > 0 and dims[0] % 64 == 0 and math.prod(dims[1:]) == 512):
         return c.CodecEncoding.FP8_PAGE_512
