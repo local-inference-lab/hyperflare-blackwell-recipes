@@ -25,11 +25,12 @@ def test_declaration_examples_share_shapes_without_aliasing_operator_roles():
     assert left is not right
 
 
-@pytest.mark.parametrize("sliding", [False, True])
+@pytest.mark.parametrize("route", ["sliding", "wide_decode", "split_prefill"])
 @pytest.mark.parametrize("shared", [False, True])
-def test_attention_passes_local_queries_and_runtime_cache_operands(sliding, shared):
+def test_attention_passes_local_queries_and_runtime_cache_operands(route, shared):
+    sliding = route == "sliding"
     attention = PreparedAttention.__new__(PreparedAttention)
-    attention.heads, attention.kv_heads, attention.dim, attention.q_cap = 2, 1, 4, 4
+    attention.heads, attention.kv_heads, attention.dim = 2, 1, 4
     attention.shared_kv, attention.is_sliding = shared, sliding
     attention.eps = 1e-6
     attention.q_norm = attention.k_norm = torch.ones(4)
@@ -52,9 +53,13 @@ def test_attention_passes_local_queries_and_runtime_cache_operands(sliding, shar
         queries.append(query.clone())
         return query
 
-    attention.attention = attend
-    attention.attention_lo = lambda query, **kwargs: attend(query, **kwargs)[..., :2]
-    attention.attention_hi = lambda query, **kwargs: attend(query, **kwargs)[..., 2:]
+    if route == "split_prefill":
+        attention.attention = None
+        attention.attention_lo = lambda query, **kwargs: attend(query, **kwargs)[..., :2]
+        attention.attention_hi = lambda query, **kwargs: attend(query, **kwargs)[..., 2:]
+    else:
+        attention.attention = attend
+        attention.attention_lo = attention.attention_hi = None
     source = torch.arange(16).reshape(2, 8).to(torch.bfloat16)
     output = attention(source, torch.ones(2, 4), torch.zeros(2, 4),
                        metadata=metadata, cache_metadata=bindings)
@@ -62,8 +67,9 @@ def test_attention_passes_local_queries_and_runtime_cache_operands(sliding, shar
     assert torch.equal(output, expected.flatten(1))
     assert len(written) == (0 if shared else 1 if sliding else 2)
     assert all(torch.equal(row[2], bindings.slots) for row in written)
-    if not sliding:
-        assert all(query[2:].count_nonzero() == 0 for query in queries)
+    expected_calls = 2 if route == "split_prefill" else 1
+    assert len(queries) == expected_calls
+    assert all(torch.equal(query, expected) for query in queries)
 
 
 @pytest.mark.parametrize("batch", [1, 2, 4])
