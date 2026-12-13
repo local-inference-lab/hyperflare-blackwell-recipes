@@ -114,6 +114,7 @@ class PreparedMoE(torch.nn.Module):
         overlap: bool = True,
         expert_parallel: bool = False,
         expert_offset: torch.Tensor | None = None,
+        overlap_attn_prefill: bool = False,
     ):
         super().__init__()
         tokens, device = source.shape[0], source.device
@@ -169,11 +170,22 @@ class PreparedMoE(torch.nn.Module):
                 if self.pipelined
                 else (tokens if tokens <= MOE_MAX_CHUNK_TOKENS else math.gcd(tokens, MOE_MAX_CHUNK_TOKENS))
             )
-
-            router_logits_ex = example("router_logits", (tokens, num_experts), torch.float32)
-            routes_scratch = RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k)
+            self.can_overlap_attn = bool(
+                overlap_attn_prefill
+                and self.pipelined
+                and tokens % 2 == 0
+                and len(bounds) >= 2
+                and len(bounds) % 2 == 0
+                and bounds[len(bounds) // 2][0] == tokens // 2
+            )
+            router_tokens = tokens // 2 if self.can_overlap_attn else tokens
+            router_source_ex = (
+                example("router_source_half", (router_tokens, hidden)) if self.can_overlap_attn else source
+            )
+            router_logits_ex = example("router_logits", (router_tokens, num_experts), torch.float32)
+            routes_scratch = RouterScratch.allocate(router_tokens, device, experts=num_experts, top_k=top_k)
             self.router_proj = UnquantizedProjection(
-                source,
+                router_source_ex,
                 weights.router,
                 router_logits_ex,
                 session=session,
@@ -220,13 +232,17 @@ class PreparedMoE(torch.nn.Module):
                     name=name + ".experts",
                     workspace=workspace,
                     reserve_sms=4,
+                    tuning_route_experts=num_experts,
                 ).functional(session=session)
                 parallel_plans = (
+                    self.router_proj.plan,
+                    self.router.plan,
                     self.experts.plan,
                     shared_mlp.up_projection.plan,
                     shared_mlp.down_projection.plan,
                     shared_mlp.activation_plan,
                 )
+                self.attn_overlap_plans = parallel_plans
                 self.concurrent_route_reduce = tuple(
                     ConcurrentAllReduce(
                         part,
@@ -281,7 +297,9 @@ class PreparedMoE(torch.nn.Module):
                     name=name + ".experts",
                     workspace=workspace,
                     router_plan=self.router.plan if ep_chunk == tokens else None,
+                    tuning_route_experts=num_experts,
                 ).functional(session=session)
+                self.attn_overlap_plans = ()
                 self.concurrent_route_reduce = None
                 self.route_reduce = route_reduce_op.functional(session=session)
                 self.finalize = PreparedPerExpertRouteFinalizer(
@@ -308,6 +326,8 @@ class PreparedMoE(torch.nn.Module):
             self.shared_reduce = None
         else:
             self.pipelined = False
+            self.can_overlap_attn = False
+            self.attn_overlap_plans = ()
             self.pipeline_bounds = ()
             self.concurrent_route_reduce = None
             chunk = tokens if tokens <= MOE_MAX_CHUNK_TOKENS else math.gcd(tokens, MOE_MAX_CHUNK_TOKENS)
@@ -419,6 +439,72 @@ class PreparedMoE(torch.nn.Module):
             self.chunk, self.top_k, self.hidden
         )
         return self.finalize.run(reduced_routes, routes.weights, routes.ids, live_count)
+
+    def forward_pipelined_with_attn(
+        self,
+        ffn_in_0: torch.Tensor,
+        pending_attn_1,
+        concurrent_attn_reduce_1,
+        post_attention_half,
+        residual_1: torch.Tensor,
+        metadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Overlap MoE chunk 0 compute with pending attention reduce[1], then pipeline remaining chunks."""
+        live = metadata.live_counts[:1]
+        bounds = self.pipeline_bounds
+        step = bounds[0][1] - bounds[0][0]
+        half = self.tokens // 2
+        half_chunks = len(bounds) // 2
+        combined_width = 2 * self.hidden
+
+        live_0 = live.clamp(max=half).to(live.dtype)
+        routes_0 = self.router(self.router_proj(ffn_in_0), num_valid_tokens=live_0)
+        local_ids_0 = _localize_route_ids(routes_0.ids, self.expert_offset, self.local_experts)
+
+        def _chunk_partial(src_half, ids_half, w_half, rel_lo: int, abs_lo: int) -> torch.Tensor:
+            rel_hi = rel_lo + step
+            chunk_hidden = src_half[rel_lo:rel_hi]
+            chunk_ids = ids_half[rel_lo:rel_hi]
+            chunk_weights = w_half[rel_lo:rel_hi]
+            raw_local = self.experts(chunk_hidden, chunk_ids, chunk_weights)
+            valid_chunk = (live - abs_lo).clamp(min=0).to(live.dtype)
+            routed_part = self.finalize.run(raw_local, chunk_weights, chunk_ids, valid_chunk)
+            shared_part = self.shared_mlp(chunk_hidden)
+            return torch.cat((routed_part, shared_part), dim=0).view(step, combined_width)
+
+        # Chunk 0 runs completely in parallel with attention.reduce[1] on the DMA stream.
+        order_barrier(local_ids_0, [pending_attn_1.output])
+        partial_0 = _chunk_partial(ffn_in_0, local_ids_0, routes_0.weights, 0, 0)
+        attn_out_1 = concurrent_attn_reduce_1.finish(pending_attn_1, partial_0)
+        pending = self.concurrent_route_reduce[0].start(partial_0, dependencies=(attn_out_1,))
+
+        # Prepare second half (post_attention + router) while chunk 0's MoE DMA runs on the aux stream.
+        order_barrier(attn_out_1, [pending.output])
+        res_1, ffn_in_1 = post_attention_half(attn_out_1, residual_1)
+        live_1 = (live - half).clamp(min=0).to(live.dtype)
+        routes_1 = self.router(self.router_proj(ffn_in_1), num_valid_tokens=live_1)
+        local_ids_1 = _localize_route_ids(routes_1.ids, self.expert_offset, self.local_experts)
+
+        routed_chunks = []
+        shared_chunks = []
+        for idx in range(1, len(bounds)):
+            abs_lo = bounds[idx][0]
+            if idx < half_chunks:
+                partial_next = _chunk_partial(ffn_in_0, local_ids_0, routes_0.weights, abs_lo, abs_lo)
+            else:
+                partial_next = _chunk_partial(ffn_in_1, local_ids_1, routes_1.weights, abs_lo - half, abs_lo)
+            reduced_prev = self.concurrent_route_reduce[idx - 1].finish(pending, partial_next).view(
+                2 * step, self.hidden
+            )
+            pending = self.concurrent_route_reduce[idx].start(partial_next, dependencies=(reduced_prev,))
+            routed_chunks.append(reduced_prev[:step])
+            shared_chunks.append(reduced_prev[step:])
+        reduced_last = self.concurrent_route_reduce[-1].finish(pending, routed_chunks[-1]).view(
+            2 * step, self.hidden
+        )
+        routed_chunks.append(reduced_last[:step])
+        shared_chunks.append(reduced_last[step:])
+        return torch.cat(routed_chunks, dim=0), torch.cat(shared_chunks, dim=0), res_1
 
     def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, torch.Tensor]:
         live = metadata.live_counts[:1]

@@ -13,12 +13,13 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
+from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedChunkedAllReduce, _roce
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_empty
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -213,6 +214,7 @@ class PreparedAttention(torch.nn.Module):
         examples,
         inv_freq: torch.Tensor | None,
         unit_scale: torch.Tensor,
+        pipeline_prefill: bool = False,
     ):
         super().__init__()
         if mode not in ("prefill", "decode", "verify"):
@@ -258,17 +260,51 @@ class PreparedAttention(torch.nn.Module):
             global_attention_scale=geometry.global_attention_scale,
             examples=examples,
         )
-        self.o_proj = _proj(
-            attended_ex.view(tokens, self.heads * self.dim), weights.wo, partial_ex, name + ".wo"
-        )
-        self.reduce = PreparedChunkedAllReduce(
+        reduce_op = PreparedChunkedAllReduce(
             partial_ex,
             reduced_ex,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".reduce",
-        ).functional(session=session)
+        )
+        can_pipeline = (
+            pipeline_prefill
+            and mode == "prefill"
+            and runtime is not None
+            and not _roce(runtime)
+            and isinstance(workspace, ScratchArena)
+            and workspace.overlap
+            and tokens % 2 == 0
+            and len(reduce_op.parts) == 2
+            and reduce_op.bounds == [(0, tokens // 2), (tokens // 2, tokens)]
+            and not reduce_op.parts[0].single
+        )
+        self.can_pipeline_prefill = can_pipeline
+        if can_pipeline:
+            half = tokens // 2
+            self.half_tokens = half
+            attended_half_ex = example("attended_half", (half, self.heads * self.dim))
+            partial_half_ex = example("partial_half", (half, config.hidden))
+            self.o_proj_half = _proj(attended_half_ex, weights.wo, partial_half_ex, name + ".wo_half")
+            self.o_proj = None
+            self.concurrent_reduce_0 = ConcurrentAllReduce(
+                reduce_op.parts[0],
+                workspace=workspace,
+                session=session,
+                parallel_plans=(self.o_proj_half.plan,),
+            ).functional(session=session)
+            self.reduce_part_1 = reduce_op.parts[1]
+            self.reduce = reduce_op.functional(session=session)
+        else:
+            self.half_tokens = 0
+            self.o_proj_half = None
+            self.o_proj = _proj(
+                attended_ex.view(tokens, self.heads * self.dim), weights.wo, partial_ex, name + ".wo"
+            )
+            self.concurrent_reduce_0 = None
+            self.reduce_part_1 = None
+            self.reduce = reduce_op.functional(session=session)
 
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")
@@ -390,11 +426,14 @@ class PreparedAttention(torch.nn.Module):
             cu_seqlens_q=None,
         )
 
-    def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    def _forward_attended(
+        self, hidden: torch.Tensor, metadata, *, defer_window_commit: bool = False
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, tuple[torch.Tensor, torch.Tensor] | None]:
         m, a = metadata, self.geometry
         qkv = self.qkv_proj(hidden)
         q, k, v = self.qk_norm_rope(qkv, m.positions)
         retained = None
+        deferred_commit = None
         if a.window < 0:
             columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
             rows = torch.arange(m.positions.numel(), device=m.positions.device)
@@ -427,12 +466,44 @@ class PreparedAttention(torch.nn.Module):
                 cu_seqlens_q=m.query_start_loc,
             )
             if self.mode == "prefill":
-                commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
-                commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
+                if defer_window_commit:
+                    deferred_commit = (k, v)
+                else:
+                    commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
+                    commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
             else:
                 retained = (k, v)
-        partial = self.o_proj(attended.reshape(self.tokens, self.heads * self.dim))
+        return attended, retained, deferred_commit
+
+    def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        attended, retained, _ = self._forward_attended(hidden, metadata, defer_window_commit=False)
+        flat = attended.reshape(self.tokens, self.heads * self.dim)
+        if self.can_pipeline_prefill:
+            half = self.half_tokens
+            partial_0 = self.o_proj_half(flat[:half])
+            pending_0 = self.concurrent_reduce_0.start(partial_0)
+            partial_1 = self.o_proj_half(flat[half:])
+            attn_out_0 = self.concurrent_reduce_0.finish(pending_0, partial_1)
+            attn_out_1 = self.reduce(partial_1, parts=(1, 2), dependencies=(attn_out_0,))
+            return torch.cat((attn_out_0, attn_out_1), dim=0), retained
+        partial = self.o_proj(flat)
         return self.reduce(partial), retained
+
+    def forward_pipelined_start(self, hidden: torch.Tensor, metadata, concurrent_reduce_1):
+        """Run prefill attention overlapping reduce[0] with o_proj[1]+window_commit, then launch reduce[1]."""
+        attended, retained, deferred_commit = self._forward_attended(hidden, metadata, defer_window_commit=True)
+        flat = attended.reshape(self.tokens, self.heads * self.dim)
+        half = self.half_tokens
+        partial_0 = self.o_proj_half(flat[:half])
+        pending_0 = self.concurrent_reduce_0.start(partial_0)
+        if deferred_commit is not None:
+            k, v = deferred_commit
+            commit_window(self.key_cache, k, metadata.state_rows[0], metadata.starts[0], metadata.lengths[0])
+            commit_window(self.value_cache, v, metadata.state_rows[0], metadata.starts[0], metadata.lengths[0])
+        partial_1 = self.o_proj_half(flat[half:])
+        attn_out_0 = self.concurrent_reduce_0.finish(pending_0, partial_1)
+        pending_1 = concurrent_reduce_1.start(partial_1, dependencies=(attn_out_0,))
+        return attn_out_0, pending_1, retained
 
     def commit(self, retained, counts, metadata):
         if self.commit_writer is not None and retained is not None:

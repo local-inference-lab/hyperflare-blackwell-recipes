@@ -237,7 +237,8 @@ class PreparedRoutedExperts:
     def __init__(self, source, experts, ids, weights, output, *, session: PreparationSession, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
-                 route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0):
+                 route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
+                 tuning_route_experts: int | None = None):
         from b12x.moe.fused_moe import materialize_scale_templates
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
@@ -329,8 +330,14 @@ class PreparedRoutedExperts:
             self.route_inputs = dict(router_logits=router.logits,
                 selected_logits=router.scratch.selected_logits, **router.options)
         integrated_query = router.plan.query if self.route_inputs else None
+        ep_tuning = (
+            {"tuning_ep_experts": int(tuning_route_experts)}
+            if tuning_route_experts is not None and tuning_route_experts > experts.num_experts
+            else {}
+        )
         scale_invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
             "tuning_route_source": "b12x",
+            **ep_tuning,
             **({"tuning_execution": "cuda_graph"} if experts.has_csf_blocks else {})})
         self.scale_plan = fused_moe.plan_scale_expansion(
             experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=scale_invocation,
@@ -383,13 +390,15 @@ class PreparedRoutedExperts:
             benchmark_call=partial(moe_fixtures.scale_expansion_benchmark_call,
                 source=source, experts=experts, top_k=ids.shape[1], session=session, name=name,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),)
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                route_num_experts=tuning_route_experts)),)
         declare(session, (*scale_requests, self.plan.request(name=name, prepare_call=prepare_call,
             dependencies=tuple(request.name for request in scale_requests),
             benchmark_call=partial(moe_fixtures.benchmark_call, source=source, experts=experts,
                 top_k=ids.shape[1], session=session, name=name, workspace=workspace,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan, precision=precision,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),))
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                route_num_experts=tuning_route_experts)),))
 
         def finalize():
             self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)
