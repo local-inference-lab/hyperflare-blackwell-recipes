@@ -251,12 +251,15 @@ class PreparedParallelDraftRound:
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
         )
+        from .parallel import TensorParallelShard
+
+        batch_shard = TensorParallelShard(0, 1) if o.collectives["runtime"] is None else o.weights.shard
         self.validator = prepare_batch(
             o.inputs,
             o.requests,
             Metadata.allocate(b, b, blocks, device),
             mode="decode",
-            shard=o.weights.shard,
+            shard=batch_shard,
             pool=o.pool,
             verification_width=w,
             target_token_capacity=tokens,

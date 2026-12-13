@@ -90,7 +90,7 @@ class SpeculativePreparation:
         self.draft_scratch = forwards.scratch.allocate(
             tokens,
             tokens,
-            weights.shard.world_size,
+            1 if runtime is None else weights.shard.world_size,
             device,
             experts=draft.experts,
             top_k=draft.top_k,

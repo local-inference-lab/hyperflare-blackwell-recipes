@@ -530,3 +530,25 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Complete locked-environment qualification for DeepSeek V4.1 `--dp-ep`
+    (DP-Attention + EP-MoE): verify against `pyproject.toml` once
+    `local-inference-lab/flashinfer#275` (`b12x.comm.pcie.EpAllToAll`)
+    and companion Helios DP-EP contract and
+    native serving support land on upstream `main`, expose a public
+    `dispatch_buffers()` accessor on `PCIeEpAllToAll` to retire private `_ep_*`
+    zero-copy attribute reads in `PreparedEpAllToAll` (wrapper-synthesized
+    fallback buffers are already removed), run the Layer 2 multi-GPU DP-EP
+    replay/parity harness (`qualify/deepseek41_dp_ep.py`) and
+    `FLARE_RUN_TP_CUDA_TESTS=1` (covering post-capture
+    `EpAllToAll.reset_state()` storage preservation on
+    replay, multi-strip padded-tail parity, and verifying `combine()` zeroes
+    inactive rows `[live_local, max_local_tokens)` on NaN-initialized output
+    buffers) plus Layer 3 `ignition export --dp-ep --max-concurrency-per-rank`
+    and live `flare run` qualification across 2-GPU,
+    4-GPU, and 8-GPU SM120 topologies and alternative options
+    (`--ep-combine-codec mxfp8`, `--ep-dispatch-codec bf16`,
+    `--ep-expert-layout contiguous`, and chunks exceeding `ep_max_local_tokens`),
+    and profile auxiliary-stream SM co-residency between `PreparedEpAllToAll`
+    and `PreparedMLP` shared experts. Close when locked multi-GPU replay,
+    export, and native serving pass on qualified SM120 topologies.

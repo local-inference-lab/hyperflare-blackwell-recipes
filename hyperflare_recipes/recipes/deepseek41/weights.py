@@ -69,6 +69,28 @@ def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
     return None
 
 
+def ep_expert_indices(
+    total_experts: int,
+    rank: int,
+    world_size: int,
+    layout: str = "interleaved",
+) -> tuple[int, ...]:
+    """Return the ordered global expert IDs owned by ``rank`` under EP sharding."""
+    if world_size <= 1:
+        return tuple(range(total_experts))
+    if total_experts % world_size != 0:
+        raise ValueError(
+            f"EP sharding requires total_experts ({total_experts}) divisible by world_size ({world_size})"
+        )
+    if layout == "interleaved":
+        return tuple(range(rank, total_experts, world_size))
+    if layout == "contiguous":
+        per_rank = total_experts // world_size
+        start = rank * per_rank
+        return tuple(range(start, start + per_rank))
+    raise ValueError(f"unsupported EP expert layout {layout!r}; expected 'interleaved' or 'contiguous'")
+
+
 @weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
@@ -88,8 +110,12 @@ class DSparkWeights:
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
-        main_rows = main_projection_partition(
-            loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+        main_rows = (
+            None
+            if getattr(loader, "dp_ep", False)
+            else main_projection_partition(
+                loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+            )
         )
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             loader.load_linear("mtp.0.main_proj", rows=main_rows),
@@ -123,7 +149,8 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
+             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+             dp_ep: bool = False, ep_expert_layout: str = "interleaved"):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -134,9 +161,14 @@ class ModelWeights:
                                  tiered_packer=tiered_packer,
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
-                                 trellismx_source=trellismx_source) as loader:
+                                 trellismx_source=trellismx_source,
+                                 dp_ep=dp_ep, ep_expert_layout=ep_expert_layout) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
-            head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+            head = (
+                loader.load_tensor("head.weight")
+                if (dp_ep and shard.world_size > 1)
+                else loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+            )
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
@@ -170,18 +202,22 @@ class ModelWeights:
         )
         result = cls(config, shard, embedding, norm, head, layers, draft,
                      allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
-        annotate_deepseek41_weights(
-            result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
-        )
+        if not dp_ep:
+            annotate_deepseek41_weights(
+                result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
+            )
         return result
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET):
+                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
+                 dp_ep: bool = False, ep_expert_layout: str = "interleaved"):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        if ep_expert_layout not in ("interleaved", "contiguous"):
+            raise ValueError("DeepSeek V4.1 EP expert layout must be 'interleaved' or 'contiguous'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
         if trellismx_source is _UNSET:
@@ -193,10 +229,16 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.lcm_shards = lcm_shards
+        self.dp_ep = bool(dp_ep)
+        if self.dp_ep and self.lcm_shards is not None:
+            raise ValueError("lcm_shards cannot accompany dp_ep")
+        if self.dp_ep and self.trellismx_source is not None:
+            raise ValueError("TrellisMX sidecars cannot accompany dp_ep")
+        self.ep_expert_layout = ep_expert_layout
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
-        )
+        ) and not self.dp_ep
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config = ModelConfig.load(manifest.metadata_path)
         self.shard = shard
@@ -262,8 +304,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def load_layer(self, layer, *, draft=False):
         prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
         text, shard = self.config.text, self.shard
+        use_dp_ep = self.dp_ep and shard.world_size > 1
         attn = prefix + ".attn"
-        first, last = shard.padded_partition(8)
+        first, last = (0, 8) if use_dp_ep else shard.padded_partition(8)
         heads = first * 8 * 512, last * 8 * 512
         groups = first * 1024, last * 1024
         result = {
@@ -289,40 +332,53 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             result["index_q"] = self.load_linear(attn + ".indexer.wq_b")
             result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
         ffn = prefix + ".ffn"
-        interval = shard.partition(text["moe_intermediate_size"], alignment=32)
-        if not draft and self.tiered_packer is not None:
-            if self.trellismx_source is not None:
-                from .trellismx import ds41_inline_csf_options, load_trellismx_layer_payload
-
-                experts = self.tiered_packer.ingest_trellismx_layer(
-                    layer,
-                    partial(load_trellismx_layer_payload, self.trellismx_source, rank=shard.rank),
-                    global_intermediate_size=text["moe_intermediate_size"],
-                    swiglu_limit=text["swiglu_limit"],
-                    device=self.device,
-                    manifest_sha256=self.trellismx_source.manifest_sha256,
-                    options=ds41_inline_csf_options(),
-                )
-            else:
-                expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]
-                experts = self.tiered_packer.load_or_ingest(
-                    layer,
-                    lambda: self.load_experts(
-                        expert_prefixes,
-                        interval,
-                        scale_compression=None,
-                    ),
-                    device=self.device,
-                    logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
-                )
-        else:
+        total_experts = self.config.draft.experts if draft else text["n_routed_experts"]
+        if use_dp_ep:
+            interval = (0, text["moe_intermediate_size"])
+            owned_experts = ep_expert_indices(
+                total_experts, shard.rank, shard.world_size, self.ep_expert_layout
+            )
             experts = self.load_experts(
-                [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
+                [f"{ffn}.experts.{i}" for i in owned_experts],
                 interval,
-                scale_compression=None if (not draft and self.share_expert_slabs) else ...,
                 layer=layer,
                 draft=draft,
             )
+        else:
+            interval = shard.partition(text["moe_intermediate_size"], alignment=32)
+            if not draft and self.tiered_packer is not None:
+                if self.trellismx_source is not None:
+                    from .trellismx import ds41_inline_csf_options, load_trellismx_layer_payload
+
+                    experts = self.tiered_packer.ingest_trellismx_layer(
+                        layer,
+                        partial(load_trellismx_layer_payload, self.trellismx_source, rank=shard.rank),
+                        global_intermediate_size=text["moe_intermediate_size"],
+                        swiglu_limit=text["swiglu_limit"],
+                        device=self.device,
+                        manifest_sha256=self.trellismx_source.manifest_sha256,
+                        options=ds41_inline_csf_options(),
+                    )
+                else:
+                    expert_prefixes = [f"{ffn}.experts.{i}" for i in range(total_experts)]
+                    experts = self.tiered_packer.load_or_ingest(
+                        layer,
+                        lambda: self.load_experts(
+                            expert_prefixes,
+                            interval,
+                            scale_compression=None,
+                        ),
+                        device=self.device,
+                        logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
+                    )
+            else:
+                experts = self.load_experts(
+                    [f"{ffn}.experts.{i}" for i in range(total_experts)],
+                    interval,
+                    scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                    layer=layer,
+                    draft=draft,
+                )
         shared_down = (
             self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
             if should_pack_unpadded_k64(interval[1] - interval[0], self.device)
@@ -342,7 +398,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             # addresses the multi-segment LCM table; sharded TP>1 compacts heads in rank_heads order.
             engram_heads = (
                 range(24)
-                if shard.world_size == 1
+                if (shard.world_size == 1 or use_dp_ep)
                 else EmbeddingHeadPartition.rank_heads(
                     24, shard.rank, shard.world_size, lcm_shards=self.lcm_shards
                 )
@@ -351,7 +407,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 ((head * 256, (head + 1) * 256) for head in engram_heads)),
                 "weight": persistent_copy(self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
                           * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True))}
-            if self.engram_full_projection:
+            if self.engram_full_projection and not use_dp_ep:
                 engram["projection_full"] = self.load_linear_columns(prefix + ".engram.wkv",
                     ((head * 256, (head + 1) * 256)
                      for r in range(shard.world_size)

@@ -71,6 +71,51 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--dp-ep` (with `--max-concurrency-per-rank N`, `--ep-dispatch-codec
+    mxfp8|bf16`, `--ep-combine-codec bf16|mxfp8`, `--ep-expert-layout
+    interleaved|contiguous`, and `--ep-hetero-recv-tokens N`): switches
+    DeepSeek V4.1 from tensor parallelism to Data-Parallel Attention plus
+    Expert-Parallel MoE on 2, 4, or 8 single-host SM120 PCIe GPUs. Each rank
+    replicates 64-head MLA attention, KV/DSA caches, 24-head Engram lookup
+    (coalesced into one zero-copy segment per plane), shared MLP, and the full
+    vocabulary head while sharding the 384 target and 128 DSpark draft routed
+    experts over `b12x.comm.pcie.EpAllToAll`. Because each DP rank holds its own
+    independent request slots and KV pool (total fleet slots = `N * world_size`),
+    `--dp-ep` rejects bare `--max-concurrency` (and `[defaults]` / `[models.*]`
+    `max_concurrency` unless overridden via `--max-concurrency-per-rank N`),
+    defaults to `32` slots per rank when neither is configured, and emits
+    `--max-concurrency-per-rank` in `reproduction_args` while keeping the single
+    canonical per-rank `max_concurrency` deployment parameter in
+    `PreparationManifest`. `--max-concurrency-per-rank`, `--ep-dispatch-codec`,
+    `--ep-combine-codec`, `--ep-expert-layout`, and `--ep-hetero-recv-tokens`
+    all require `--dp-ep`. By default, `PreparedEpAllToAll` dispatches on the
+    auxiliary stream concurrently with the non-cooperative shared MLP; SM120
+    auxiliary-stream SM co-residency profiling remains open (see
+    [docs/TODO.txt](../TODO.txt)), so pass `--no-stream-overlap` to serialize
+    dispatch onto the main stream if contention appears.
+    `--ep-hetero-recv-tokens N` sets the minimum cross-rank total EP MoE receive
+    token capacity per rank graph for heterogeneous waves (summed across all
+    ranks, at most `world_size * 4,096`; `0` disables the floor). Defaults
+    preserve checkpoint precision (`mxfp8` dispatch matching `W4A8_MX` MoE
+    activations, lossless `bf16` combine, `interleaved` expert layout, and `0`
+    heterogeneous receive floor) and record derived `ep_max_local_tokens`
+    (capped at `4,096`) in signed `PreparationManifest` deployment parameters.
+    Rejects `--enable-offload`, `--offload-extents-dir`, TrellisMX sidecar
+    checkpoints, `--row-shard-prefill`, `--row-shard-attention`,
+    `--vocabulary-parallel-sampling`, `--speculative-method dfly2`, SM103, and
+    multi-host or RoCE placements (`--ranks > 1`, `--roce-ring`, `--roce-chain`).
+    Requires `b12x.comm.pcie.EpAllToAll` in FlashInfer, Ignition view
+    realization at `flare::storage_call` boundaries, and companion Helios DP-EP
+    native serving support. The Layer 2 multi-GPU replay and parity driver lives
+    at `qualify/deepseek41_dp_ep.py` (`python -m qualify.deepseek41_dp_ep --gpus
+    0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --max-hidden-rel-l2 <bound>
+    --min-hidden-cosine <bound> --output /tmp/deepseek41-dp-ep.json`, supporting
+    `--mode all|ep-ops|model` and `--record-only` for initial un-gated trace
+    capture, which records `"passed": null`);
+    locked-environment export, execution of that SM120 replay/parity run,
+    auxiliary-stream SM co-residency profiling, and
+    2-GPU/8-GPU/alternate-codec/layout qualification remain open in
+    [docs/TODO.txt](../TODO.txt).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient
