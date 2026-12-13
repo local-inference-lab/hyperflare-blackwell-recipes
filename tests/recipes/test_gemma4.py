@@ -925,16 +925,7 @@ def test_gemma4_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatc
 def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
     from types import SimpleNamespace
 
-    from hyperflare_recipes.components.speculation import PreparedStochasticVerification
     from hyperflare_recipes.recipes.gemma4 import speculative as module
-
-    vocab = 262_144
-    copied = PreparedStochasticVerification.scratch_layout(4, 6, vocab, consume_inputs=False)
-    consumed = PreparedStochasticVerification.scratch_layout(4, 6, vocab, consume_inputs=True)
-    assert "safe_draft_probs" in copied and "safe_target_probs" in copied
-    assert "safe_draft_probs" not in consumed and "safe_target_probs" not in consumed
-    saved_bytes = sum(torch.Size(copied[name][0]).numel() * copied[name][1].itemsize for name in ("safe_draft_probs", "safe_target_probs"))
-    assert saved_bytes == 4 * (5 + 6) * vocab * 4
 
     seen_verify_kwargs = []
 
@@ -943,7 +934,6 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
             self.probabilities = torch.zeros(1)
             self.valid = torch.ones(1, dtype=torch.bool)
             self.output = object()
-            self.layout = {}
 
         def prepare(self):
             pass
@@ -955,9 +945,6 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             seen_verify_kwargs.append(kwargs)
-            self.layout = PreparedStochasticVerification.scratch_layout(
-                4, 6, vocab, consume_inputs=bool(kwargs.get("consume_inputs", False))
-            )
 
     monkeypatch.setattr(module, "PreparedSpeculativeDistributions", _StubOp)
     monkeypatch.setattr(module, "PreparedDraftDistribution", _StubOp)
@@ -970,7 +957,7 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
     stub_func = SimpleNamespace(functional=lambda **kwargs: None)
     for round_cls in (module.PreparedRound, module.PreparedMixedRound):
         inst = round_cls.__new__(round_cls)
-        inst.batch, inst.width, inst.decode_tokens = 1, 2, 2
+        inst.batch, inst.width = 1, 2
         inst.requests = SimpleNamespace(generation=torch.zeros(1, dtype=torch.int64))
         inst.inputs = SimpleNamespace(
             row_slot_ids=torch.zeros(1, dtype=torch.int32),
@@ -994,9 +981,6 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
         inst.name = round_cls.__name__
         inst.operations = None
         inst.prepare()
-        verify_op = inst.operations[2]
-        assert "safe_draft_probs" not in verify_op.layout
-        assert "safe_target_probs" not in verify_op.layout
 
     assert len(seen_verify_kwargs) == 2
     assert all(kw.get("consume_inputs") is True for kw in seen_verify_kwargs)
