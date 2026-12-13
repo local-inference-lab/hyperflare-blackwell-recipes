@@ -82,11 +82,8 @@ class PreparedVarlenAttention:
             scratch, = (torch.empty(shape, dtype=dtype, device=q.device) for shape, dtype in self.scratch_layout)
         else:
             q, k, v, cu, output, scratch = self.q, self.k, self.v, self.cu, self.out, self.scratch
-        scale = getattr(self, "softmax_scale", None)
-        if scale is None:
-            scale = q.shape[-1] ** -0.5
         varlen.run_out(q, k, v, cu, out=output,
             scratch=scratch, plan=self.plan, attention_sink_bias=self.sink,
             max_seqlen_q=self.max_seqlen, max_seqlen_k=self.max_seqlen,
-            softmax_scale=scale)
+            softmax_scale=self.softmax_scale)
         return output

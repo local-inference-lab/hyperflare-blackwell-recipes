@@ -37,11 +37,14 @@ def matches_supported_vision_contract(config) -> bool:
         get("model_type", "gemma4_vision") == "gemma4_vision"
         and get("hidden_size") == HIDDEN
         and get("num_attention_heads") == HEADS
+        and get("num_key_value_heads", 12) == HEADS
         and get("head_dim") == HEAD_DIM
         and get("intermediate_size") == INTERMEDIATE
         and get("num_hidden_layers") == LAYERS
         and get("patch_size", PATCH_SIZE) == PATCH_SIZE
         and get("pooling_kernel_size", POOLING) == POOLING
+        and not bool(get("attention_bias", False))
+        and get("hidden_activation", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
         and bool(get("standardize", False))
         and not bool(get("use_clipped_linears", False))
     )
@@ -54,12 +57,14 @@ class VisionMetadata:
     num_patches: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches, device):
+    def allocate(cls, patches, device, *, images: int = 1):
         if patches <= 0 or patches % (POOLING * POOLING):
             raise ValueError("Gemma 4 vision requires a positive patch capacity divisible by nine")
+        if type(images) is not int or images <= 0:
+            raise ValueError("Gemma 4 vision requires a positive image count")
         return cls(
             torch.full((patches, 2), -1, dtype=torch.int64, device=device),
-            torch.zeros(2, dtype=torch.int32, device=device),
+            torch.zeros(images + 1, dtype=torch.int32, device=device),
             torch.zeros(1, dtype=torch.int32, device=device),
         )
 
@@ -121,18 +126,25 @@ class VisionWeights:
     @classmethod
     def load(cls, module, embed, loader):
         text_hidden = embed.embedding_projection.out_features
+        named = list(module.named_parameters())
+        loaded = loader.load_tensors(tuple(f"model.vision_tower.{path}" for path, _ in named))
         parameters = {}
-        for path, _ in module.named_parameters():
-            tensor = loader.load_tensor(f"model.vision_tower.{path}")
+        for (path, param), tensor in zip(named, loaded, strict=True):
             if tensor.dtype != torch.bfloat16:
                 raise ValueError(
                     "Gemma 4 vision requires a BF16 tower; "
                     "the checkpoint stores it at another precision")
+            if tensor.shape != param.shape:
+                raise ValueError(
+                    f"Gemma 4 vision parameter {path} shape {tuple(tensor.shape)} != {tuple(param.shape)}"
+                )
             parameters[path] = tensor
         std_bias, std_scale = loader.load_tensors(
             ("model.vision_tower.std_bias", "model.vision_tower.std_scale"))
         if std_bias.dtype != torch.bfloat16 or std_scale.dtype != torch.bfloat16:
             raise ValueError("Gemma 4 vision standardize buffers must be BF16")
+        if std_bias.shape != (HIDDEN,) or std_scale.shape != (HIDDEN,):
+            raise ValueError(f"Gemma 4 vision standardize buffers must have shape ({HIDDEN},)")
         projection = loader.load_tensor("model.embed_vision.embedding_projection.weight")
         if projection.dtype != torch.bfloat16 or projection.shape != (text_hidden, HIDDEN):
             raise ValueError("Gemma 4 vision projection must be BF16 with text-hidden rows")
@@ -153,25 +165,59 @@ class VisionWeights:
             Gemma4VisionModel,
         )
 
-        vision = Gemma4VisionConfig.from_dict(vision_config)
-        text = Gemma4TextConfig.from_dict(text_config)
+        vision = (
+            vision_config
+            if isinstance(vision_config, Gemma4VisionConfig)
+            else Gemma4VisionConfig.from_dict(vision_config)
+        )
+        if not matches_supported_vision_contract(vision):
+            raise ValueError(
+                "Gemma 4 vision requires the 27-layer 1152-dim standardized non-clipped vision tower"
+            )
+        text = (
+            text_config
+            if isinstance(text_config, Gemma4TextConfig)
+            else Gemma4TextConfig.from_dict(text_config)
+        )
         with torch.device("meta"):
             module = Gemma4VisionModel(vision)
             embed = Gemma4MultimodalEmbedder(vision, text)
         return cls.load(module, embed, loader)
 
 
-class _Linear(torch.nn.Module):
-    def __init__(self, projection):
-        super().__init__()
-        self.projection = projection
-
-    def functional(self, *, session):
-        self.projection.functional(session=session)
-        return self
-
-    def forward(self, source):
-        return self.projection(source)
+def _pool_segments(
+    hidden: torch.Tensor,
+    position_ids: torch.Tensor,
+    padding: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    root_hidden_size: float,
+) -> torch.Tensor:
+    """Average-pool packed 3x3 patch grids independently within each cu_seqlens image segment."""
+    capacity = hidden.shape[0]
+    output_length = capacity // (POOLING * POOLING)
+    patch_idx = torch.arange(capacity, device=hidden.device)
+    starts = cu_seqlens[:-1]
+    ends = cu_seqlens[1:]
+    in_segment = (patch_idx[:, None] >= starts[None, :]) & (patch_idx[:, None] < ends[None, :])
+    active = in_segment.any(dim=1) & (~padding)
+    clamped_x = position_ids[:, 0].clamp(min=0)
+    clamped_y = position_ids[:, 1].clamp(min=0)
+    segment_x = torch.where(in_segment & (~padding[:, None]), clamped_x[:, None], -1)
+    segment_grid_w = torch.div(segment_x.max(dim=0).values + 1, POOLING, rounding_mode="floor")
+    token_starts = torch.div(starts.to(torch.int64), POOLING * POOLING, rounding_mode="floor")
+    segment_mask = in_segment.to(torch.int64)
+    patch_grid_w = (segment_mask * segment_grid_w[None, :]).sum(dim=1)
+    patch_token_offset = (segment_mask * token_starts[None, :]).sum(dim=1)
+    gx = torch.div(clamped_x, POOLING, rounding_mode="floor")
+    gy = torch.div(clamped_y, POOLING, rounding_mode="floor")
+    kernel_idx = torch.where(active, patch_token_offset + gx + patch_grid_w * gy, 0)
+    masked_hidden = hidden.masked_fill((~active)[:, None], 0.0)
+    phase = (clamped_y % POOLING) * POOLING + (clamped_x % POOLING)
+    slot = torch.where(active & (kernel_idx < output_length), kernel_idx * (POOLING * POOLING) + phase, capacity)
+    gathered = torch.zeros((capacity + 1, hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
+    gathered.index_copy_(0, slot, masked_hidden)
+    pooled = gathered[:capacity].view(output_length, POOLING * POOLING, hidden.shape[1]).float().mean(dim=1)
+    return pooled.to(hidden.dtype).float() * root_hidden_size
 
 
 class _Attention(torch.nn.Module):
@@ -181,18 +227,18 @@ class _Attention(torch.nn.Module):
         self.scratch = scratch
         self.owns_attention = shared is None
         self.q_norm, self.k_norm, self.v_norm = module.q_norm, module.k_norm, module.v_norm
-        self.q_proj = _Linear(UnquantizedProjection(
+        self.q_proj = UnquantizedProjection(
             scratch.hidden, weights["q_proj"], scratch.query.view(-1, HIDDEN),
-            session=session, name=f"{name}.q_proj"))
-        self.k_proj = _Linear(UnquantizedProjection(
+            session=session, name=f"{name}.q_proj")
+        self.k_proj = UnquantizedProjection(
             scratch.hidden, weights["k_proj"], scratch.key.view(-1, HIDDEN),
-            session=session, name=f"{name}.k_proj"))
-        self.v_proj = _Linear(UnquantizedProjection(
+            session=session, name=f"{name}.k_proj")
+        self.v_proj = UnquantizedProjection(
             scratch.hidden, weights["v_proj"], scratch.value.view(-1, HIDDEN),
-            session=session, name=f"{name}.v_proj"))
-        self.o_proj = _Linear(UnquantizedProjection(
+            session=session, name=f"{name}.v_proj")
+        self.o_proj = UnquantizedProjection(
             scratch.attention, weights["o_proj"], scratch.projected,
-            session=session, name=f"{name}.o_proj"))
+            session=session, name=f"{name}.o_proj")
         self.attention = shared.attention if shared is not None else PreparedVarlenAttention(
             scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,
             scratch.attention.view_as(scratch.query), session=session, workspace=workspace,
@@ -230,15 +276,15 @@ class _MLP(torch.nn.Module):
     def __init__(self, module, scratch, weights, *, session, name):
         super().__init__()
         self.act_fn = module.act_fn
-        self.gate = _Linear(UnquantizedProjection(
+        self.gate = UnquantizedProjection(
             scratch.hidden, weights["gate_proj"], scratch.gate,
-            session=session, name=f"{name}.gate_proj"))
-        self.up = _Linear(UnquantizedProjection(
+            session=session, name=f"{name}.gate_proj")
+        self.up = UnquantizedProjection(
             scratch.hidden, weights["up_proj"], scratch.up,
-            session=session, name=f"{name}.up_proj"))
-        self.down = _Linear(UnquantizedProjection(
+            session=session, name=f"{name}.up_proj")
+        self.down = UnquantizedProjection(
             scratch.gate, weights["down_proj"], scratch.projected,
-            session=session, name=f"{name}.down_proj"))
+            session=session, name=f"{name}.down_proj")
 
     def functional(self, *, session):
         for projection in (self.gate, self.up, self.down):
@@ -278,9 +324,9 @@ class PreparedVision:
         module.std_bias = torch.nn.Buffer(weights.std_bias)
         module.std_scale = torch.nn.Buffer(weights.std_scale)
         module.encoder.rotary_emb = Gemma4VisionRotaryEmbedding(config).to(device)
-        self.patch_linear = _Linear(UnquantizedProjection(
+        self.patch_linear = UnquantizedProjection(
             scratch.patch_input, weights.parameters["patch_embedder.input_proj.weight"],
-            scratch.hidden, session=session, name=f"{name}.patch_embed"))
+            scratch.hidden, session=session, name=f"{name}.patch_embed")
         for index, block in enumerate(module.encoder.layers):
             prefix = f"encoder.layers.{index}"
             block.self_attn = _Attention(
@@ -294,25 +340,27 @@ class PreparedVision:
                 {key: weights.parameters[f"{prefix}.mlp.{key}.linear.weight"]
                  for key in ("gate_proj", "up_proj", "down_proj")},
                 session=session, name=f"{name}.{prefix}.mlp")
-        embed.embedding_projection = _Linear(UnquantizedProjection(
+        self.embedding_projection = UnquantizedProjection(
             scratch.normed, weights.projection, scratch.output,
-            session=session, name=f"{name}.embedding_projection"))
+            session=session, name=f"{name}.embedding_projection")
 
     def functional(self, *, session):
         self.patch_linear.functional(session=session)
         for block in self.module.encoder.layers:
             block.self_attn.functional(session=session)
             block.mlp.functional(session=session)
-        self.embed.embedding_projection.functional(session=session)
+        self.embedding_projection.functional(session=session)
         self.scratch = self.metadata = None
         return self
 
     def __call__(self, pixels, metadata: VisionMetadata | None = None):
+        if self.scratch is not None and metadata is not None and metadata is not self.metadata:
+            raise ValueError("bound PreparedVision requires its prepared VisionMetadata")
         if metadata is None:
             metadata = self.metadata
         if metadata is None:
             raise ValueError("functional PreparedVision requires explicit VisionMetadata")
-        module, scratch = self.module, self.scratch
+        module = self.module
         position_ids = metadata.position_ids
         patch_input = ((pixels.float() - 0.5) * 2).to(torch.bfloat16)
         padding = (position_ids == -1).all(-1)
@@ -323,11 +371,10 @@ class PreparedVision:
         for block in module.encoder.layers:
             hidden = block(hidden, attention_mask=None, position_embeddings=(cos, sin),
                            position_ids=position_ids, cu_seqlens=metadata.cu_seqlens)
-        pooled = module.pooler(
-            hidden_states=hidden[None], pixel_position_ids=position_ids[None],
-            padding_positions=padding[None],
-            output_length=self.capacity // (POOLING * POOLING))[0][0]
-        standardized = ((pooled.float() - module.std_bias.float()) * module.std_scale.float()).to(torch.bfloat16)
+        pooled = _pool_segments(
+            hidden, position_ids, padding, metadata.cu_seqlens, module.pooler.root_hidden_size
+        )
+        standardized = ((pooled - module.std_bias.float()) * module.std_scale.float()).to(torch.bfloat16)
         normed = self.embed.embedding_pre_projection_norm(standardized)
         live = torch.arange(self.capacity // (POOLING * POOLING), device=normed.device) < metadata.num_patches // (POOLING * POOLING)
-        return self.embed.embedding_projection(normed).masked_fill(~live[:, None], 0)
+        return self.embedding_projection(normed).masked_fill_(~live[:, None], 0)
