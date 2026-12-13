@@ -565,7 +565,7 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
         layer.attention = SimpleNamespace(
             project_shard=lambda x: (x, x, x, x),
             write_and_gather_context=lambda x, _m: (x, x),
-            select_shard=lambda *a: (a[0], a[0]),
+            select_shard=lambda *a, metadata=None: (a[0], a[0]),
             attend_selected_shard=lambda *a, **kw: raw_att,
         )
     else:
@@ -884,7 +884,7 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
         finish_query_shard=lambda _p, qres, _g, weights=None: qres,
         start_select_shards=lambda *a, **kw: None,
         gather_slab=lambda _m, _end: torch.zeros(1),
-        finish_select_shards=lambda *a: ((a[1], a[1]), (a[4], a[4])),
+        finish_select_shards=lambda *a, metadata=None: ((a[1], a[1]), (a[4], a[4])),
         attend_prepared_shard=lambda *a, **kw: next(attend_iter),
     )
 

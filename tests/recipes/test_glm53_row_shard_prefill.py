@@ -876,6 +876,7 @@ def test_cp1_mla_pipelined_forwards_metadata_and_avoids_snapshot_on_lower_storag
     layer.mlp_quarters = False
     layer.next_row_shard_attention = False
     layer.defer_post = False
+    layer.steering = None
     layer.attention_hc = lambda src: (src, src, src, src)
     layer.mlp_hc = lambda att, res, post, comb: (res, post, comb, att)
     layer._sync_gather = lambda gather, sh, tok, dependencies=(): torch.cat([sh] * 4, dim=0)
