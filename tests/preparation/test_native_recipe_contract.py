@@ -33,7 +33,7 @@ RECIPES = (
 
 
 def _vision_buffers(recipe):
-    if recipe in ("gemma4", "qwen38_dense"):
+    if recipe == "qwen38_dense":
         return {}
     if recipe in ("deepseek4", "deepseek41"):
         from hyperflare_recipes.components.deepseek_vision import VisionInputs
@@ -41,7 +41,7 @@ def _vision_buffers(recipe):
         capacities = importlib.import_module(f"hyperflare_recipes.recipes.{recipe}.bootstrap").PATCH_CAPACITIES
         inputs = VisionInputs.allocate("cpu", patches=max(capacities))
     else:
-        module = "vision_state" if recipe in ("qwen38", "glm53") else "vision"
+        module = "vision_state" if recipe in ("qwen38", "glm53", "gemma4") else "vision"
         inputs = importlib.import_module(f"hyperflare_recipes.recipes.{recipe}.{module}").VisionInputs.allocate("cpu")
     from ignition.components.vision_state import PrefillVisionInputs
 

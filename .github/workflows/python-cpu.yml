@@ -179,6 +179,7 @@ jobs:
             tests/components/test_sm120_shared_components_fixes.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_image_sliding_attention.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
             tests/components/test_tiered_moe_canonical_atoms.py \
             tests/recipes/test_deepseek41_dspark.py \
@@ -234,6 +235,8 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_gemma4.py \
+            tests/recipes/test_gemma4_functional.py \
+            tests/frontend/test_gemma4_images.py \
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \

@@ -4,7 +4,7 @@
 
 """Gemma 4 text preparation across dense, MoE, and Assistant MTP checkpoints."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from typing import Any
@@ -19,10 +19,13 @@ from ignition.declaration import (
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
     UsageError,
+    VisionParameters,
+    explicit_flags_from_args,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -31,24 +34,116 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
 )
+from .config import PAGE_TOKENS, VISION_FEATURES, VISION_MAX_IMAGES, VISION_UPLOAD_BYTES, vision_tower_bytes
+
+
+def _checkpoint_supports_vision(checkpoint: Any) -> bool:
+    """Return whether a checkpoint's declared RankCosts include resident vision storage."""
+    if not checkpoint.ranks:
+        return True
+    return any(cost.vision_bytes > 0 for cost in checkpoint.ranks.values())
+
+
+def _vision_supported(context: ParameterContext | None) -> bool:
+    """Return whether context's checkpoint supports resident vision storage."""
+    return context is None or context.checkpoint is None or _checkpoint_supports_vision(context.checkpoint)
 
 
 _GRAPH_BYTES = 4 << 30
 
 
-def _ranks(tp1: tuple[int, int], tp2: tuple[int, int], tp4: tuple[int, int]):
+def _vision_costs(text_hidden: int) -> dict[str, int]:
+    """Return resident BF16 vision tower + upload and pooled feature slot byte costs."""
     return {
-        1: RankCosts(*tp1, _GRAPH_BYTES),
-        2: RankCosts(*tp2, _GRAPH_BYTES),
-        4: RankCosts(*tp4, _GRAPH_BYTES),
+        "vision_bytes": vision_tower_bytes(text_hidden) + VISION_UPLOAD_BYTES,
+        "vision_slot_bytes": VISION_FEATURES * text_hidden * 2,
+    }
+
+
+def _ranks(
+    tp1: tuple[int, int],
+    tp2: tuple[int, int],
+    tp4: tuple[int, int],
+    *,
+    text_hidden: int | None = None,
+):
+    extra = _vision_costs(text_hidden) if text_hidden is not None else {}
+    return {
+        1: RankCosts(*tp1, _GRAPH_BYTES, **extra),
+        2: RankCosts(*tp2, _GRAPH_BYTES, **extra),
+        4: RankCosts(*tp4, _GRAPH_BYTES, **extra),
     }
 
 
 _E2B_RANKS = _ranks((3_542_272, 393_216), (3_542_272, 393_216), (3_542_272, 393_216))
 _E4B_RANKS = _ranks((11_539_712, 1_048_576), (5_772_544, 524_288), (5_772_544, 524_288))
 _12B_RANKS = _ranks((168_828_672, 1_048_576), (84_942_592, 1_048_576), (42_999_552, 1_048_576))
-_26B_RANKS = _ranks((106_174_208, 1_310_720), (53_090_048, 655_360), (26_875_648, 655_360))
-_31B_RANKS = _ranks((424_684_288, 5_242_880), (212_347_648, 2_621_440), (106_179_328, 1_310_720))
+_26B_RANKS = _ranks((106_174_208, 1_310_720), (53_090_048, 655_360), (26_875_648, 655_360), text_hidden=2816)
+_31B_RANKS = _ranks((424_684_288, 5_242_880), (212_347_648, 2_621_440), (106_179_328, 1_310_720), text_hidden=5376)
+_DRAFT_BYTES_BY_HIDDEN = {
+    1536: 157_559_816,
+    2560: 159_132_680,
+    3840: 845_713_928,
+    2816: 839_422_472,
+    5376: 939_037_192,
+}
+
+
+def _ranks_for_config(config, *, vision: bool) -> dict[int, RankCosts]:
+    """Build per-rank state and KV page costs from a parsed Gemma 4 ModelConfig."""
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from .pool import continuation_layout, page_bytes
+
+    extra = _vision_costs(config.hidden) if vision else {}
+    ranks: dict[int, RankCosts] = {}
+    for world_size in (1, 2, 4):
+        shard = TensorParallelShard(0, world_size)
+        try:
+            config.validate_shard(shard)
+        except ValueError:
+            continue
+        ranks[world_size] = RankCosts(
+            continuation_layout(config, shard).row_bytes,
+            page_bytes(config, shard),
+            _GRAPH_BYTES,
+            **extra,
+        )
+    if not ranks:
+        raise ValueError("Gemma 4 checkpoint does not support tensor-parallel world_size in (1, 2, 4)")
+    return ranks
+
+
+def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Reject unsupported modeling overrides and resolve RankCosts, vision support, draft budget, and context."""
+    from .config import ModelConfig, validate_modeling_overrides
+    from .vision import supports_vision_config
+
+    raw = json.loads((metadata / "config.json").read_text())
+    validate_modeling_overrides(raw)
+    if not isinstance(raw.get("text_config"), dict):
+        return None  # Minimal discovery metadata defers full geometry validation to preparation.
+    config = ModelConfig.from_dict(raw)
+    vision = supports_vision_config(config)
+    ranks = _ranks_for_config(config, vision=vision)
+    effective_context = (min(config.text["max_position_embeddings"], RECIPE.context) // PAGE_TOKENS) * PAGE_TOKENS
+    if effective_context < PAGE_TOKENS:
+        raise UsageError(f"Gemma 4 max_position_embeddings must be at least {PAGE_TOKENS}")
+    context = None if effective_context == RECIPE.context else effective_context
+    draft_bytes = _DRAFT_BYTES_BY_HIDDEN.get(config.hidden, replacement.draft_bytes)
+    device_bytes = replacement.device_bytes
+    if vision:
+        tower_bytes = vision_tower_bytes(config.hidden)
+        if replacement.stored_bytes > tower_bytes:
+            device_bytes = (replacement.stored_bytes - tower_bytes) + draft_bytes
+    updated = replace(
+        replacement,
+        device_bytes=device_bytes,
+        ranks=ranks,
+        plain_ranks=ranks,
+        draft_bytes=draft_bytes,
+        context=context,
+    )
+    return None if updated == replacement else updated
 
 _FP8_TO_BF16_COSTS: dict[tuple[int, int], tuple[int, int]] = {
     (fp8[tp].state_row_bytes, fp8[tp].page_bytes): bf16_pair
@@ -93,12 +188,53 @@ class Gemma4Parameters(RecipeParameters):
         bf16_rank_costs_fn=_gemma4_bf16_rank_costs,
     )
 
+    def _for_context(self, context: ParameterContext | None) -> "Gemma4Parameters":
+        if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
+            return replace(
+                self,
+                vision=replace(self.vision, language_model_only=True, image_concurrency=None),
+            )
+        return self
+
+    def resolve(self, args: Any, configuration: Any, alias: str, context: ParameterContext) -> "Gemma4Parameters":
+        resolved = super().resolve(args, configuration, alias, context)
+        if resolved.vision is not None and not _vision_supported(context):
+            if resolved.vision.image_concurrency is not None or "--image-concurrency" in explicit_flags_from_args(args):
+                raise UsageError(
+                    f"{alias}: vision tower is not parameterized for this checkpoint; "
+                    "omit --image-concurrency or pass --language-model-only"
+                )
+            if not resolved.vision.language_model_only:
+                return replace(
+                    resolved,
+                    vision=replace(resolved.vision, language_model_only=True, image_concurrency=None),
+                )
+        return resolved
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.packed_prefill.enabled or (self.mixed_prefill is not None and self.mixed_prefill.enabled):
             raise UsageError(
                 "Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill"
             )
+        if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
+            if self.vision.image_concurrency is not None or "--image-concurrency" in context.explicit_flags:
+                raise UsageError(
+                    f"{context.alias}: vision tower is not parameterized for this checkpoint; "
+                    "omit --image-concurrency or pass --language-model-only"
+                )
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        return super(Gemma4Parameters, self._for_context(context)).manifest_parameters(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        return super(Gemma4Parameters, self._for_context(context)).reproduction_args(context)
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        return super(Gemma4Parameters, self._for_context(context)).to_dict(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        return super(Gemma4Parameters, self._for_context(context)).status_parts(context)
 
 
 def _assistant_for(snapshot, checkpoint):
@@ -185,20 +321,14 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
-def inspect_replacement(metadata, replacement):
-    """Reject a replacement checkpoint whose custom modeling semantics would be ignored."""
-    del replacement
-    from .config import validate_modeling_overrides
-
-    validate_modeling_overrides(json.loads((metadata / "config.json").read_text()))
-
-
 RECIPE = Recipe(
     name="gemma4",
     served_model_name="Gemma-4",
     prepare=prepare,
     usage=usage,
-    inspect_replacement=inspect_replacement,
+    inspect_replacement=_inspect_replacement,
+    max_images=VISION_MAX_IMAGES,
+    image_bytes=32 << 20,
     # Gemma 4 model card sampling recommendations: https://huggingface.co/google/gemma-4-26B-A4B-it.
     sampling_defaults=SamplingDefaults(
         temperature=1.0,
@@ -217,7 +347,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=10_246_621_918,
             device_bytes=9_414_698_574,
-            draft_bytes=157_559_816,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[1536],
             ranks=_E2B_RANKS,
             plain_ranks=_E2B_RANKS,
         ),
@@ -228,7 +358,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=15_992_595_884,
             device_bytes=15_085_159_516,
-            draft_bytes=159_132_680,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[2560],
             ranks=_E4B_RANKS,
             plain_ranks=_E4B_RANKS,
         ),
@@ -239,7 +369,7 @@ RECIPE = Recipe(
             architecture="Gemma4UnifiedForConditionalGeneration",
             stored_bytes=23_919_549_408,
             device_bytes=24_660_414_568,
-            draft_bytes=845_713_928,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[3840],
             ranks=_12B_RANKS,
             plain_ranks=_12B_RANKS,
         ),
@@ -250,7 +380,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=51_611_872_412,
             device_bytes=51_305_706_052,
-            draft_bytes=839_422_472,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[2816],
             ranks=_26B_RANKS,
             plain_ranks=_26B_RANKS,
         ),
@@ -261,7 +391,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=62_546_177_752,
             device_bytes=62_333_727_872,
-            draft_bytes=939_037_192,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[5376],
             ranks=_31B_RANKS,
             plain_ranks=_31B_RANKS,
         ),
@@ -272,7 +402,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=8_108_321_140,
             device_bytes=7_311_277_052,
-            draft_bytes=159_132_680,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[2560],
             ranks=_E4B_RANKS,
             plain_ranks=_E4B_RANKS,
         ),
@@ -283,7 +413,7 @@ RECIPE = Recipe(
             architecture="Gemma4UnifiedForConditionalGeneration",
             stored_bytes=9_304_786_336,
             device_bytes=10_116_093_864,
-            draft_bytes=845_713_928,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[3840],
             ranks=_12B_RANKS,
             plain_ranks=_12B_RANKS,
         ),
@@ -294,7 +424,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=18_782_360_732,
             device_bytes=18_476_148_292,
-            draft_bytes=839_422_472,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[2816],
             ranks=_26B_RANKS,
             plain_ranks=_26B_RANKS,
         ),
@@ -305,7 +435,7 @@ RECIPE = Recipe(
             architecture="Gemma4ForConditionalGeneration",
             stored_bytes=32_633_255_032,
             device_bytes=32_420_805_152,
-            draft_bytes=939_037_192,
+            draft_bytes=_DRAFT_BYTES_BY_HIDDEN[5376],
             ranks=_31B_RANKS,
             plain_ranks=_31B_RANKS,
         ),
@@ -318,6 +448,7 @@ RECIPE = Recipe(
         max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),

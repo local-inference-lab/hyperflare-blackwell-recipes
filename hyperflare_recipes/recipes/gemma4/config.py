@@ -11,6 +11,8 @@ import re
 
 from ignition.preparation.quantization import quantized_layers
 
+from hyperflare_recipes.components.image_specs import GEMMA4_SUPPORTED_SOFT_TOKENS
+
 ARCHITECTURES = (
     "Gemma4ForConditionalGeneration",
     "Gemma4UnifiedForConditionalGeneration",
@@ -28,6 +30,26 @@ ASSISTANT_REPOSITORIES = {
 }
 DRAFT_DIRECTORY = "assistant"
 PAGE_TOKENS = 128
+
+# 27-layer 1152-dim vision upload, pooled feature slots, and 2D RoPE position table bound.
+VISION_MAX_IMAGES = 4
+VISION_FEATURES = VISION_MAX_IMAGES * max(GEMMA4_SUPPORTED_SOFT_TOKENS)
+VISION_PATCH_SIZE = 16
+VISION_PATCH_FEATURES = 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE
+VISION_POOLING = 3
+VISION_PATCH_CAPACITIES = tuple(
+    tokens * VISION_POOLING * VISION_POOLING for tokens in GEMMA4_SUPPORTED_SOFT_TOKENS
+)
+VISION_MAX_POSITION_ID = 10240
+VISION_HIDDEN = 1152
+# 27-layer 1152-dim BF16 model.vision_tower.* weights (1,139,096,160 B) + std_bias/std_scale (4,608 B).
+VISION_TOWER_BYTES = 1_139_100_768
+VISION_UPLOAD_BYTES = max(VISION_PATCH_CAPACITIES) * (VISION_PATCH_FEATURES * 4 + 2 * 8) + 32
+
+
+def vision_tower_bytes(text_hidden: int) -> int:
+    """Return replicated per-rank BF16 vision tower and embed_vision projection bytes."""
+    return VISION_TOWER_BYTES + text_hidden * VISION_HIDDEN * 2
 
 
 _PER_LAYER_OVERRIDE_KEYS = frozenset({"head_dim", "num_key_value_heads"})
@@ -320,6 +342,7 @@ class ModelConfig:
     text: dict
     quantization: dict
     draft: DraftConfig | None = None
+    vision_config: dict | None = None
 
     @classmethod
     def load(cls, snapshot):
@@ -421,8 +444,17 @@ class ModelConfig:
         softcap = text.get("final_logit_softcapping")
         if softcap is not None and not 0 < float(softcap):
             raise ValueError("Gemma 4 final_logit_softcapping must be positive when set")
-        provisional = cls(architecture, text_prefix, text, {})
-        return cls(architecture, text_prefix, text, _parse_quantization(raw, provisional))
+        vision = raw.get("vision_config")
+        if vision is not None and not isinstance(vision, dict):
+            raise ValueError("Gemma 4 vision_config must be an object")
+        provisional = cls(architecture, text_prefix, text, {}, vision_config=vision)
+        return cls(
+            architecture,
+            text_prefix,
+            text,
+            _parse_quantization(raw, provisional),
+            vision_config=vision,
+        )
 
     def validate_shard(self, shard) -> None:
         if shard.world_size not in (1, 2, 4):

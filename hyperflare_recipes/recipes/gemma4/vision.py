@@ -17,15 +17,17 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.rebuild_manifest import weight_container
 
+from .config import (
+    VISION_PATCH_FEATURES as PATCH_FEATURES,
+    VISION_PATCH_SIZE as PATCH_SIZE,
+    VISION_POOLING as POOLING,
+)
 
 HIDDEN = 1152
 HEADS = 16
 HEAD_DIM = 72
 INTERMEDIATE = 4304
 LAYERS = 27
-PATCH_SIZE = 16
-PATCH_FEATURES = 3 * PATCH_SIZE * PATCH_SIZE
-POOLING = 3
 
 
 def matches_supported_vision_contract(config) -> bool:
@@ -47,6 +49,14 @@ def matches_supported_vision_contract(config) -> bool:
         and get("hidden_activation", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
         and bool(get("standardize", False))
         and not bool(get("use_clipped_linears", False))
+    )
+
+
+def supports_vision_config(config) -> bool:
+    """Return whether a Gemma 4 ModelConfig carries the supported vision architecture and tower contract."""
+    return (
+        config.architecture == "Gemma4ForConditionalGeneration"
+        and matches_supported_vision_contract(config.vision_config)
     )
 
 

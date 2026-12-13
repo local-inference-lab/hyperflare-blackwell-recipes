@@ -3,15 +3,18 @@
 ## `gemma4`
 
 - **Checkpoints and topology:** TP1, TP2, or TP4, 262,144-token context,
-  128-token pages, text-only (no vision), default concurrency 4 (max 64),
-  4,096-token prefill chunks, `--prompt-logprobs`, and
+  128-token pages, default concurrency 4 (max 64), 4,096-token prefill chunks,
+  `--prompt-logprobs`, and
   `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)`:
-  - BF16 (`google/`): `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB),
-    `gemma-4-12b` (22.3 GiB), `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-31b`
-    (58.3 GiB).
-  - NVFP4: `gemma-4-e4b-nvfp4` (`unsloth/`, 7.6 GiB), `gemma-4-12b-nvfp4`
-    (`unsloth/`, 8.7 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
-    `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
+  - Vision enabled by default (`--image-concurrency` up to `max_concurrency`,
+    or `--language-model-only` to drop the vision tower and reclaim KV capacity):
+    `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
+    `gemma-4-31b` (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
+  - Text-only by default (16-layer clipped-linear `E2B`/`E4B` and unified `12B`
+    vision towers are not yet parameterized; `--image-concurrency` is rejected):
+    `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB), `gemma-4-e4b-nvfp4`
+    (`unsloth/`, 7.6 GiB), `gemma-4-12b` (22.3 GiB), `gemma-4-12b-nvfp4`
+    (`unsloth/`, 8.7 GiB).
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`

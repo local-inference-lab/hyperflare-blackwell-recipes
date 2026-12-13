@@ -147,6 +147,7 @@ def test_strict_transient_ast_guards_catch_indirect_bypasses():
 def test_gemma4_bootstrap_scopes_strict_transient_around_weight_load_only(monkeypatch, tmp_path):
     """Converted bootstrap entry point runs weight loading in strict transient() and exits before state allocation."""
     from contextlib import contextmanager
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from hyperflare_recipes.recipes.gemma4 import bootstrap
@@ -185,6 +186,7 @@ def test_gemma4_bootstrap_scopes_strict_transient_around_weight_load_only(monkey
     def _fake_load(*args, **kwargs):
         events.append(("load_weights", storage.depth))
         return SimpleNamespace(
+            vision=None,
             draft=None,
             config=SimpleNamespace(text={"max_position_embeddings": 8192}),
         )
@@ -199,7 +201,14 @@ def test_gemma4_bootstrap_scopes_strict_transient_around_weight_load_only(monkey
     with pytest.raises(RuntimeError, match="stop at model state allocation"):
         bootstrap.prepare_rank(
             tmp_path,
-            bootstrap.PreparationConfig(draft_checkpoint=None),
+            bootstrap.PreparationConfig(
+                draft_checkpoint=None,
+                parameters=replace(
+                    bootstrap.RECIPE.parameters,
+                    speculation=None,
+                    vision=replace(bootstrap.RECIPE.parameters.vision, language_model_only=True),
+                ),
+            ),
             core_storage=storage,
         )
 

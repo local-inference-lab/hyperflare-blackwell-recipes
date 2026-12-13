@@ -193,6 +193,15 @@ class DraftWeightLoader(DirectWeightLoader):
         )
 
 
+def should_load_vision(config: ModelConfig, tensors, *, language_model_only: bool = False) -> bool:
+    """Return whether ``ModelWeights.load`` should attach the 27-layer Gemma 4 vision tower."""
+    if language_model_only or "model.vision_tower.patch_embedder.input_proj.weight" not in tensors:
+        return False
+    from .vision import supports_vision_config
+
+    return supports_vision_config(config)
+
+
 @dataclass(frozen=True)
 class ModelWeights:
     config: ModelConfig
@@ -204,9 +213,19 @@ class ModelWeights:
     ple: PLEWeights | None = None
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     draft: DraftWeights | None = None
+    vision: object | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1), progress=None, draft_checkpoint=None):
+    def load(
+        cls,
+        manifest,
+        device,
+        *,
+        shard: TensorParallelShard = TensorParallelShard(0, 1),
+        progress=None,
+        draft_checkpoint=None,
+        language_model_only=False,
+    ):
         config = ModelConfig.load(manifest.snapshot)
         if draft_checkpoint is not None:
             config = replace(config, draft=DraftConfig.load(draft_checkpoint, config))
@@ -236,6 +255,12 @@ class ModelWeights:
             if config.draft is None
             else DraftWeights.load(draft_checkpoint, config.draft, device, shard=shard, progress=progress)
         )
+        vision = None
+        if should_load_vision(config, manifest.tensors, language_model_only=language_model_only):
+            from .vision import VisionWeights
+
+            with VisionWeightLoader(manifest, device, progress=progress) as loader:
+                vision = VisionWeights.from_checkpoint(loader, config.vision_config, config.text)
         return cls(
             config=config,
             embedding=embedding,
@@ -246,6 +271,18 @@ class ModelWeights:
             ple=ple,
             shard=shard,
             draft=draft,
+            vision=vision,
+        )
+
+
+class VisionWeightLoader(DirectWeightLoader):
+    def __init__(self, manifest, device, progress=None):
+        super().__init__(
+            manifest,
+            device,
+            prefixes=("model.vision_tower.", "model.embed_vision."),
+            progress=progress,
+            progress_label="Load vision weights",
         )
 
 

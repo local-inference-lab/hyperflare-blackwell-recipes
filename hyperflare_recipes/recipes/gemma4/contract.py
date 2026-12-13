@@ -8,11 +8,24 @@ import math
 
 import torch
 
+from hyperflare_recipes.components.image_specs import (
+    GEMMA4_BOI_TOKEN_ID,
+    GEMMA4_EOI_TOKEN_ID,
+    GEMMA4_IMAGE_TOKEN_ID,
+    GEMMA4_SUPPORTED_SOFT_TOKENS,
+)
 from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
-from .config import PAGE_TOKENS
+from .config import (
+    PAGE_TOKENS,
+    VISION_FEATURES,
+    VISION_MAX_IMAGES,
+    VISION_PATCH_CAPACITIES,
+    VISION_PATCH_FEATURES,
+    VISION_POOLING,
+)
 from .pool import resolve_kv_dtype
 
 
@@ -52,8 +65,49 @@ def checkpoint_encoding(name, dtype, shape, *, kv_dtype: torch.dtype | str = tor
     return c.default_field_encoding(name, dtype, shape)
 
 
-def prepare(signatures, buffers, pool, *, vocabulary, world_size: int = 1, mtp: bool = False):
-    inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+VISION = dict(
+    features_per_request=VISION_FEATURES,
+    max_images=VISION_MAX_IMAGES,
+    patches_per_feature=VISION_POOLING * VISION_POOLING,
+    patch_features=VISION_PATCH_FEATURES,
+    patch_capacities=list(VISION_PATCH_CAPACITIES),
+)
+VISION_FRONTEND = {
+    **FRONTEND,
+    "image_preparation": p.AREA_BUDGET_IMAGE_PREPARATION,
+    "image_layout": p.BRACKETED_IMAGE_LAYOUT,
+    "image_tokens": dict(
+        feature_token=GEMMA4_IMAGE_TOKEN_ID,
+        span=dict(
+            start_token=GEMMA4_BOI_TOKEN_ID,
+            end_token=GEMMA4_EOI_TOKEN_ID,
+            max_tokens=max(GEMMA4_SUPPORTED_SOFT_TOKENS) + 2,
+            interior_tokens=[],
+            unscoped_tokens=[],
+        ),
+    ),
+}
+
+
+def prepare(
+    signatures,
+    buffers,
+    pool,
+    *,
+    vocabulary,
+    world_size: int = 1,
+    mtp: bool = False,
+    vision: bool = False,
+    image_slots: int = 0,
+):
+    inputs = {
+        kind: c.text_inputs(kind)
+        for kind in {s.kind for s in signatures.values()}
+        if kind != "vision"
+    }
+    inputs["vision"] = c.vision_inputs(
+        {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
+    )
     mixed_contract_inputs(inputs, world_size=world_size)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
@@ -88,5 +142,6 @@ def prepare(signatures, buffers, pool, *, vocabulary, world_size: int = 1, mtp: 
             *regions,
         ],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=cursor),
-        frontend=FRONTEND,
+        vision={**VISION, "feature_slots": image_slots} if vision else None,
+        frontend=VISION_FRONTEND if vision else FRONTEND,
     )

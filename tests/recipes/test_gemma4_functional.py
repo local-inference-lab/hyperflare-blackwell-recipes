@@ -117,6 +117,7 @@ def test_circular_sliding_attention_prefill_stages_and_commits(monkeypatch, pref
     attention.mode, attention.window = "prefill", 4
     attention.frozen_kv = attention.is_sliding_donor = False
     attention.prefill_query_scale = prefill_query_scale
+    attention.image_attention = None
     attention.eps = 1e-6
     attention.q_norm = attention.k_norm = torch.ones(4)
     attention.q_proj = lambda source: source.clone()
@@ -186,6 +187,7 @@ def test_decoder_uses_runtime_ids_and_softcaps_prompt_and_completion_logits():
     decoder.embedding = lambda *, token_ids, num_rows: token_ids[:, None].expand(-1, 4).to(torch.bfloat16)
     decoder.embed_scale = torch.tensor(1, dtype=torch.bfloat16)
     decoder.ple_embedding = None
+    decoder.vision = None
     decoder.layers = []
     decoder.weights = SimpleNamespace(norm=torch.ones(4))
     decoder.eps, decoder.softcap = 1e-6, 0.5
@@ -545,3 +547,250 @@ def test_prepared_global_bf16_attention_constructor_wires_wide_decode_and_split_
     assert len(paged_calls) == 2
     assert all(call["k_descale"] is None and call["v_descale"] is None for call in paged_calls)
     assert pre.prefill_query_scale == pytest.approx(math.sqrt(8))
+
+
+def test_prefill_decoder_injects_vision_features_and_rebases_staged_spans():
+    from hyperflare_recipes.components.paged_batch import BatchInputs
+    from hyperflare_recipes.recipes.gemma4.decoder import staged_image_sliding_spans
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.components.vision_state import PrefillVisionInputs, VisionState
+
+    tokens, hidden_dim, img_tok = 6, 4, 99
+    inputs = BatchInputs.allocate(tokens, 1, torch.device("cpu"), capacity=2)
+    prefill = PrefillVisionInputs.allocate(tokens, torch.device("cpu"))
+    requests = DeviceRequestState.allocate(torch.device("cpu"), vocab_size=128, capacity=2)
+    vision_state = VisionState(
+        inputs, prefill, requests, image_token=img_tok, features=4, hidden=hidden_dim, image_slots=1
+    )
+    prefill.vision_feature_slot.fill_(0)
+    vision_state.arena[0, 0] = torch.tensor([11.0, 12.0, 13.0, 14.0], dtype=torch.bfloat16)
+    vision_state.arena[0, 1] = torch.tensor([21.0, 22.0, 23.0, 24.0], dtype=torch.bfloat16)
+    vision_state.arena[0, 2] = torch.tensor([31.0, 32.0, 33.0, 34.0], dtype=torch.bfloat16)
+
+    captured = []
+
+    class _RecordingLayer:
+        is_sliding = True
+
+        def __call__(
+            self,
+            hidden_states,
+            cos,
+            sin,
+            ple_layer=None,
+            *,
+            metadata,
+            cache_metadata,
+            sliding_donor,
+            deferred_sliding,
+            staged_positions,
+            image_span_end,
+            row_request,
+        ):
+            captured.append(
+                (
+                    hidden_states.clone(),
+                    staged_positions.clone(),
+                    image_span_end.clone(),
+                    row_request.clone(),
+                )
+            )
+            return hidden_states
+
+    decoder = PreparedDecoder.__new__(PreparedDecoder)
+    decoder.sliding_inv_freq = decoder.full_inv_freq = torch.ones(1)
+    decoder.embedding = lambda *, token_ids, num_rows: torch.ones((token_ids.numel(), hidden_dim), dtype=torch.bfloat16)
+    decoder.embed_scale = torch.tensor(1, dtype=torch.bfloat16)
+    decoder.ple_embedding = None
+    decoder.vision = vision_state
+    decoder.image_token = img_tok
+    decoder.config = SimpleNamespace(sliding_window=4)
+    decoder.mode = "prefill"
+    decoder.sample = False
+    decoder.scoring = None
+    decoder.layers = [_RecordingLayer()]
+    decoder.weights = SimpleNamespace(norm=torch.ones(hidden_dim))
+    decoder.eps = 1e-6
+
+    # Case 1: pre-wrap (start=0, window=4 -> row_first=0).
+    token_ids_1 = torch.tensor([[10, img_tok, img_tok, 11, 0, 0]], dtype=torch.int64)
+    prefill.vision_token_indices.copy_(torch.tensor([-1, 0, 1, -1, -1, -1], dtype=torch.int32))
+    m1 = Metadata.pack(
+        torch.tensor([0]),
+        torch.tensor([4], dtype=torch.int32),
+        torch.tensor([1]),
+        torch.zeros((1, 1), dtype=torch.int32),
+        token_ids_1,
+        torch.tensor([1], dtype=torch.int32),
+        token_capacity=tokens,
+        sample_count=1,
+    )
+    decoder(m1)
+    hidden_1, pos_1, span_1, req_1 = captured[-1]
+    assert torch.equal(hidden_1[0], torch.ones(hidden_dim, dtype=torch.bfloat16))
+    assert torch.equal(hidden_1[1], vision_state.arena[0, 0])
+    assert torch.equal(hidden_1[2], vision_state.arena[0, 1])
+    assert torch.equal(hidden_1[3], torch.ones(hidden_dim, dtype=torch.bfloat16))
+    assert torch.equal(pos_1, torch.tensor([0, 1, 2, 3, -1, -1], dtype=torch.int64))
+    assert torch.equal(span_1, torch.tensor([-1, 3, 3, -1, -1, -1], dtype=torch.int32))
+    assert torch.equal(req_1, torch.tensor([0, 0, 0, 0, -1, -1], dtype=torch.int32))
+
+    # Case 2: post-wrap (start=10 > sliding_window=4 -> row_first=6 rebased spans).
+    token_ids_2 = torch.tensor([[10, img_tok, img_tok, img_tok, 11, 0]], dtype=torch.int64)
+    prefill.vision_token_indices.copy_(torch.tensor([-1, 0, 1, 2, -1, -1], dtype=torch.int32))
+    m2 = Metadata.pack(
+        torch.tensor([10]),
+        torch.tensor([5], dtype=torch.int32),
+        torch.tensor([1]),
+        torch.zeros((1, 1), dtype=torch.int32),
+        token_ids_2,
+        torch.tensor([1], dtype=torch.int32),
+        token_capacity=tokens,
+        sample_count=1,
+    )
+    decoder(m2)
+    hidden_2, pos_2, span_2, req_2 = captured[-1]
+    exp_pos, exp_span, exp_req = staged_image_sliding_spans(
+        m2.token_ids, m2.positions, m2.starts, m2.query_start_loc, img_tok, 4
+    )
+    assert torch.equal(hidden_2[1:4], vision_state.arena[0, :3])
+    assert torch.equal(hidden_2[0], torch.ones(hidden_dim, dtype=torch.bfloat16))
+    assert torch.equal(hidden_2[4], torch.ones(hidden_dim, dtype=torch.bfloat16))
+    assert torch.equal(pos_2, torch.tensor([4, 5, 6, 7, 8, -1], dtype=torch.int64))
+    assert torch.equal(span_2, torch.tensor([-1, 8, 8, 8, -1, -1], dtype=torch.int32))
+    assert torch.equal(pos_2, exp_pos)
+    assert torch.equal(span_2, exp_span)
+    assert torch.equal(req_2, exp_req)
+
+
+def test_prepared_sliding_bf16_attention_wires_image_sliding_and_query_scales(monkeypatch):
+    import math
+    from hyperflare_recipes.recipes.gemma4 import attention as attention_module
+
+    monkeypatch.setattr(attention_module, "prepare_projection", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(attention_module, "PreparedAllReduce", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(
+        attention_module,
+        "declaration_tensor",
+        lambda ex, role, shape, dtype, dev: torch.zeros(shape, dtype=dtype, device=dev),
+    )
+    monkeypatch.setattr(
+        attention_module,
+        "PreparedWindowStaging",
+        lambda *a, **kw: SimpleNamespace(
+            functional=lambda **k: (
+                lambda key, value, *, metadata: (
+                    torch.zeros_like(a[4]),
+                    torch.zeros_like(a[5]),
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(attention_module, "commit_circular_kv", lambda *a, **kw: None)
+
+    paged_inits, img_inits, paged_queries, img_queries = [], [], [], []
+
+    class _FakePaged:
+        def __init__(self, *args, **kwargs):
+            paged_inits.append((args, kwargs))
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, query, **kwargs):
+            paged_queries.append(query.clone())
+            return query
+
+    class _FakeImageSliding:
+        def __init__(self, *args, **kwargs):
+            img_inits.append((args, kwargs))
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, query, attended, **kwargs):
+            img_queries.append(query.clone())
+            return attended
+
+    monkeypatch.setattr(attention_module, "PreparedPagedAttention", _FakePaged)
+    monkeypatch.setattr(attention_module, "PreparedImageSlidingAttention", _FakeImageSliding)
+
+    head_dim = 8
+    config = SimpleNamespace(
+        rms_norm_eps=1e-6,
+        hidden=8,
+        sliding_window=4,
+        sliding_donor_layer=0,
+        is_sliding=lambda layer: True,
+        is_kv_shared=lambda layer: False,
+        local_heads=lambda shard: 2,
+        local_kv_heads=lambda layer, shard: 1,
+        layer_head_dim=lambda layer: head_dim,
+    )
+    weights = {
+        "q_norm": torch.ones(head_dim),
+        "k_norm": torch.ones(head_dim),
+        "q_proj": SimpleNamespace(),
+        "k_proj": SimpleNamespace(),
+        "v_proj": SimpleNamespace(),
+        "o_proj": SimpleNamespace(),
+    }
+    pool = SimpleNamespace(
+        kv_dtype=torch.bfloat16,
+        memory_capacity=torch.tensor([0, 4]),
+        attention=lambda layer, cfg, shard=None: (
+            torch.zeros(2, 4, 1, head_dim, dtype=torch.bfloat16),
+            torch.zeros(2, 4, 1, head_dim, dtype=torch.bfloat16),
+        ),
+    )
+    tokens = 2
+    metadata = SimpleNamespace(
+        page_table=torch.zeros((1, 4), dtype=torch.int32),
+        starts=torch.zeros(1, dtype=torch.int32),
+        lengths=torch.full((1,), tokens, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        positions=torch.arange(tokens, dtype=torch.int64),
+    )
+    pre = PreparedAttention(
+        0,
+        weights,
+        config,
+        torch.zeros(tokens, 8, dtype=torch.bfloat16),
+        metadata,
+        pool,
+        mode="prefill",
+        session=None,
+        runtime=None,
+        coordinator=None,
+        workspace=None,
+        name="layer0",
+        examples={},
+        cache_metadata=SimpleNamespace(slots=torch.zeros(tokens, dtype=torch.int64), lengths=torch.ones(1, dtype=torch.int32)),
+        unit_scale=torch.ones(1),
+        k_descale=torch.ones(1),
+        image_token=258880,
+    )
+    assert len(paged_inits) == 1 and len(img_inits) == 1
+    assert paged_inits[0][0][1].dtype == torch.bfloat16
+    assert paged_inits[0][1]["k_descale"] is None and paged_inits[0][1]["v_descale"] is None
+    assert img_inits[0][0][1].dtype == torch.bfloat16
+    assert img_inits[0][1]["k_descale"] is None and img_inits[0][1]["v_descale"] is None
+    assert img_inits[0][1]["softmax_scale"] == 1.0
+
+    pre.q_proj = lambda source: torch.ones((tokens, 2 * head_dim), dtype=torch.bfloat16)
+    pre.k_proj = lambda source: torch.ones((tokens, head_dim), dtype=torch.bfloat16)
+    pre.v_proj = None
+    pre.o_proj = lambda source: source
+    pre.reduce = lambda source: source
+    pre(
+        torch.ones((tokens, 8), dtype=torch.bfloat16),
+        torch.ones((tokens, head_dim)),
+        torch.zeros((tokens, head_dim)),
+        metadata=metadata,
+        cache_metadata=SimpleNamespace(),
+        staged_positions=metadata.positions,
+        image_span_end=torch.full((tokens,), -1, dtype=torch.int32),
+        row_request=torch.zeros((tokens,), dtype=torch.int32),
+    )
+    assert len(paged_queries) == 1 and len(img_queries) == 1
+    torch.testing.assert_close(paged_queries[0].float(), img_queries[0].float() * math.sqrt(head_dim), rtol=1e-2, atol=1e-2)

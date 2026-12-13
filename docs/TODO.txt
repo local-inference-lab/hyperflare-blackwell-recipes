@@ -629,3 +629,8 @@
     and `(H=2048, R=256)` are verified. Close once full-model Qwen3.8 Flash Next
     and Qwen4-35B exported-core prefill runs on GB10 and SM120/SM103 non-regression
     checks pass.
+
+[ ] Support vision preparation on Gemma 4 `E2B`/`E4B` (16-block 768-dim
+    clipped-linear towers) and `12B` (`gemma4_unified_vision`), which
+    currently export text-only with `--language-model-only`. Close once their
+    vision encoders pass HF parity and multimodal server checks.
