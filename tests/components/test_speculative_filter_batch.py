@@ -298,9 +298,131 @@ def test_filter_probabilities_reuse_capability_resolved_once_and_dispatches_both
     seen = {}
     op_fallback = object.__new__(spec_mod.PreparedSpeculativeDistributions)
     op_fallback._use_reuse_filter = False
+    op_fallback.full_batch = 2
     op_fallback._run = lambda scratch, logits, filter_fn, *, reuses_scores=False, **kw: (
         seen.update(filter_fn=filter_fn, reuses_scores=reuses_scores) or "ok"
     )
     assert op_fallback.run({}, torch.empty((2, 2, 8))) == "ok"
     assert seen["filter_fn"] is spec_mod.filter_probabilities_out
     assert seen["reuses_scores"] is False
+    seen.clear()
+    assert op_fallback.run_chunk({}, torch.empty((2, 2, 8)), row_offset=0) == "ok"
+    assert seen["filter_fn"] is spec_mod.filter_probabilities_out
+    assert seen["reuses_scores"] is False
+
+
+def test_chunk_batch_and_inplace_compact_layouts_and_dense_chunk_policy(monkeypatch):
+    from hyperflare_recipes.components.parallel_draft import _dense_head_chunk_batch
+
+    monkeypatch.setattr(speculation, "probability_filter_workspace_size", lambda rows, vocab: rows * 16)
+
+    # Dense batch-chunked layout shrinks both probabilities and scores to chunk_batch (and filter_batch <= chunk_batch).
+    chunked = PreparedSpeculativeDistributions.scratch_layout(
+        256, 8, 129280, chunk_batch=64, filter_batch=8,
+    )
+    assert chunked["probabilities"] == ((64, 8, 129280), torch.float32)
+    assert chunked["scores"] == ((8, 8, 129280), torch.float32)
+    assert chunked["valid"] == ((64, 8), torch.bool)
+    assert chunked["top_p_workspace"] == ((8 * 8 * 16,), torch.uint8)
+
+    # Compact in-place layout omits probabilities completely and sizes scores to filter_batch rows.
+    inplace = PreparedSpeculativeDistributions.scratch_layout(
+        256, 8, 129280, compact_rows=1536, inplace_probabilities=True, filter_batch=64,
+    )
+    assert "probabilities" not in inplace
+    assert inplace["scores"] == ((64, 129280), torch.float32)
+    assert inplace["valid"] == ((256, 8), torch.bool)
+    assert inplace["top_p_workspace"] == ((64 * 16,), torch.uint8)
+
+    # Invalid combinations are rejected cleanly.
+    with pytest.raises(ValueError, match="chunk_batch"):
+        PreparedSpeculativeDistributions.scratch_layout(256, 8, 128, chunk_batch=60)
+    with pytest.raises(ValueError, match="compact_rows"):
+        PreparedSpeculativeDistributions.scratch_layout(256, 8, 128, compact_rows=128, chunk_batch=64)
+    with pytest.raises(ValueError, match="inplace_probabilities"):
+        PreparedSpeculativeDistributions.scratch_layout(256, 8, 128, inplace_probabilities=True)
+
+    # Dense head chunk policy stays >= 128 rows (0-ULP bit-exact bf16_gemv.mm threshold).
+    assert _dense_head_chunk_batch(256, 8) == 64   # 512 rows
+    assert _dense_head_chunk_batch(128, 8) == 32   # 256 rows
+    assert _dense_head_chunk_batch(256, 6) == 64   # 384 rows (D=5 / W=6)
+    assert _dense_head_chunk_batch(64, 8) == 32    # 256 rows
+    assert _dense_head_chunk_batch(32, 8) is None  # 256 rows total: no chunking needed
+    assert _dense_head_chunk_batch(1, 8) is None
+
+
+def test_inplace_distributions_prepare_no_clone_and_prepare_scores_and_chunk_broadcast_guard(monkeypatch):
+    """no clone spike in __call__, prepare_scores inplace, run_chunk broadcast guard."""
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
+    from hyperflare_recipes.components.speculation import PreparedStochasticVerification
+
+    # PreparedStochasticVerification.run_chunk fails closed on non-local result broadcasts
+    # (including opaque broadcast stubs without `.single`) and rejects non-local broadcast
+    # wiring at prepare_broadcast without mutating self.broadcast.
+    v = object.__new__(PreparedStochasticVerification)
+    v._prepared = True
+    v.broadcast = SimpleNamespace(single=False)
+    v.chunk_batch = 4
+    v._direct_cuda = True
+    with pytest.raises(ValueError, match="broadcast"):
+        v.run_chunk({}, None, None, None, row_offset=0, out=None)
+
+    v.broadcast = object()
+    with pytest.raises(ValueError, match="broadcast"):
+        v.run_chunk({}, None, None, None, row_offset=0, out=None)
+
+    v.broadcast = None
+    v.output = SimpleNamespace(token_ids=torch.zeros(1, dtype=torch.int32))
+    with pytest.raises(ValueError, match="broadcast"):
+        prepare_sampling_broadcasts(
+            (), v,
+            collectives={"vocabulary_runtime": None, "coordinator": None},
+            session=None, name="verify", result_runtime=object(),
+        )
+    assert v.broadcast is None
+
+    # The chunked path is only selected without vocabulary/result runtimes, where the verify wiring
+    # still attaches a rank-local (single) broadcast; run_chunk must accept it before and after
+    # broadcast.functional().
+    prepare_sampling_broadcasts((), v, collectives={"vocabulary_runtime": None, "coordinator": None},
+        session=None, name="verify")
+    assert v.broadcast.single is True
+    assert v.broadcast.functional(session=None) is v.broadcast
+    assert v.broadcast.single is True
+    v.chunk_batch = None
+    with pytest.raises(RuntimeError, match="requires chunk_batch"):
+        v.run_chunk({}, None, None, None, row_offset=0, out=None)
+
+    # Notes 5 & 6: PreparedSpeculativeDistributions(inplace_probabilities=True) must:
+    # - pass `self.logits` directly (no `.clone()`) in `__call__()`, and
+    # - resolve `scores_out = self.logits` in `prepare_scores()` instead of KeyError('probabilities').
+    op = object.__new__(PreparedSpeculativeDistributions)
+    op.layout = {"scores": ((4, 32), torch.float32)}
+    op.scores = torch.zeros((4, 32), dtype=torch.float32)
+    op.logits = torch.zeros((16, 32), dtype=torch.float32)
+    op.compact_rows = 16
+    op.filter_batch = 4
+    op.inplace_probabilities = True
+    op.chunk_batch = None
+
+    seen_run = {}
+
+    def fake_run(scratch, logits, *, probabilities_out=None):
+        seen_run["same_ptr"] = (probabilities_out is op.logits)
+        return "ok"
+
+    seen_scores = {}
+
+    def fake_prepare_scores_compact(scratch, logits, *, scores_out=None):
+        seen_scores["same_ptr"] = (scores_out is op.logits)
+        return "scores_ok"
+
+    op.run = fake_run
+    op._prepare_scores_compact = fake_prepare_scores_compact
+
+    assert op() == "ok"
+    assert seen_run["same_ptr"] is True
+    assert op.prepare_scores() == "scores_ok"
+    assert seen_scores["same_ptr"] is True
