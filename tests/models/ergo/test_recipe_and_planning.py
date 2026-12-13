@@ -351,7 +351,7 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
     )
     seen_draft = []
 
-    def fake_load(manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+    def fake_load(manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None, **_kwargs):
         seen_draft.append(draft_snapshot)
         raise _StopAfterLoad()
 
@@ -405,3 +405,44 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
     else:
         assert seen_draft[0] == rank0_real.resolve()
         assert downloads == []
+
+
+def test_ergo_expert_parallel_parameter_and_shard_validation():
+    from hyperflare_recipes.parameters import ExpertParallelParameters
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig
+
+    cfg = _released_config("mxfp4")
+    for world in (2, 4, 8, 16):
+        cfg.validate_shard(TensorParallelShard(0, world), expert_parallel=True)
+
+    # num_experts not divisible by world_size must fail under expert_parallel.
+    bad_cfg = replace(cfg, text={**cfg.text, "num_experts": 10})
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        bad_cfg.validate_shard(TensorParallelShard(0, 4), expert_parallel=True)
+
+    model = resolve("ergo")
+    ep_params = replace(
+        model.recipe.parameters,
+        expert_parallel=ExpertParallelParameters(enabled=True),
+        speculation=replace(model.recipe.parameters.speculation, mtp_only=False),
+    )
+    plan = planning.fit(model.recipe, model.checkpoint, _gpus(8, gib=96), parameters=ep_params)
+    prep = PreparationConfig(parameters=plan.parameters, devices=tuple(range(8)))
+    assert prep.expert_parallel is True
+    assert "expert_parallel" in plan.parameters.to_dict()
+    assert plan.parameters.to_dict()["expert_parallel"] is True
+
+
+def test_ergo_mxfp8_projections_parameter_and_planning():
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig
+
+    model = resolve("ergo")
+    mxfp8_params = replace(
+        model.recipe.parameters,
+        mxfp8_projections=True,
+        speculation=replace(model.recipe.parameters.speculation, mtp_only=False),
+    )
+    plan = planning.fit(model.recipe, model.checkpoint, _gpus(8, gib=96), parameters=mxfp8_params)
+    prep = PreparationConfig(parameters=plan.parameters, devices=tuple(range(8)))
+    assert prep.mxfp8_projections is True
+    assert plan.parameters.to_dict()["mxfp8_projections"] is True

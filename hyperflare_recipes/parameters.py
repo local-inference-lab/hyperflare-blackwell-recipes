@@ -88,6 +88,24 @@ class StreamOverlapParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class ExpertParallelParameters(ParameterGroup):
+    """Replicated-input expert parallelism sharding whole experts across ranks."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--expert-parallel",
+        manifest_key="expert_parallel",
+        dict_key="expert_parallel",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="shard whole routed experts across ranks (replicated-input EP) instead of intermediate slices,"
+             " applying per-expert output norms locally before a smaller AllReduce",
+        status_label=lambda v: "expert-parallel MoE" if v else None,
+    )
+
+
+@dataclass(frozen=True)
 class ContextParallelParameters(ParameterGroup):
     """Decode context parallelism sharding each KV page's positions across ranks."""
 

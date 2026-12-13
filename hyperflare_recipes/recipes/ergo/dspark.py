@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
@@ -14,7 +14,8 @@ import torch
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.dspark import _prepare_context_gather
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.markov_sampling import PreparedRowScaledFP8MarkovProjection, RowScaledFP8MarkovWeight
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
@@ -83,6 +84,15 @@ def _norm(source: torch.Tensor, weight: torch.Tensor, output: torch.Tensor, *, e
     return PreparedRMSNorm(source, weight, output, eps=eps, session=session, name=name).functional()
 
 
+def _projection(source: torch.Tensor, weight, output: torch.Tensor, *, session, name: str, workspace):
+    """Run BF16 weights unquantized or online MXFP8 weights as A16 quantized projections."""
+    if isinstance(weight, torch.Tensor):
+        return UnquantizedProjection(source, weight, output, session=session, name=name).functional(session=session)
+    return QuantizedProjection(
+        source, weight, output, session=session, name=name, activation_mode="a16", workspace=workspace
+    ).functional(session=session)
+
+
 class PreparedContext:
     """Project accepted target auxiliary features once into every draft layer's paged BF16 KV cache."""
 
@@ -100,7 +110,7 @@ class PreparedContext:
         coordinator,
         examples=None,
     ):
-        del metadata, workspace
+        del metadata
         config, draft = weights.config, weights.draft
         d = config.draft
         eps = d.eps
@@ -123,9 +133,9 @@ class PreparedContext:
             auxiliary, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
         )
         self.hidden_norm = _norm(projected, draft.hidden_norm, normalized, eps=eps, session=session, name=name + ".hidden_norm")
-        self.project_kv = UnquantizedProjection(
-            normalized, draft.context_kv, kv, session=session, name=name + ".kv"
-        ).functional(session=session)
+        self.project_kv = _projection(
+            normalized, draft.context_kv, kv, session=session, name=name + ".kv", workspace=workspace
+        )
         self.inverse = inverse_frequencies(d, device)
         self.head_dim = d.head_dim
         self.key_shape = (tokens, kv_heads, d.head_dim)
@@ -251,9 +261,9 @@ class DraftAttention:
         self.key_shape = tuple(scratch.key.shape)
         self.head_dim = d.head_dim
         self.inverse = inverse_frequencies(d, scratch.hidden.device)
-        self.qkv = UnquantizedProjection(
-            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv"
-        ).functional(session=session)
+        self.qkv = _projection(
+            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv", workspace=workspace
+        )
         self.q_norm = _norm(
             scratch.query.flatten(0, 1),
             weights.query_norm,
@@ -306,13 +316,14 @@ class DraftAttention:
             tail_key=None,
             tail_value=None,
         )
-        self.output = UnquantizedProjection(
+        self.output = _projection(
             scratch.attended.flatten(1),
             weights.output,
             scratch.partial,
             session=session,
             name=name + ".output",
-        ).functional(session=session)
+            workspace=workspace,
+        )
         self.reduce = PreparedChunkedAllReduce(
             scratch.partial,
             scratch.output,
@@ -435,9 +446,12 @@ class PreparedDraft:
         workspace,
         draft_vocabulary_runtime=None,
         vocabulary_parallel: bool = False,
+        gather_rows: int | None = None,
         **kwargs,
     ):
         del kwargs
+        if gather_rows is not None and not vocabulary_parallel:
+            scratch = replace(scratch, logits=scratch.logits[:gather_rows])
         config, draft = weights.config, weights.draft
         eps = config.draft.eps
         self.batch = metadata.lengths.numel()
@@ -524,9 +538,14 @@ class PreparedMarkov:
         self.embed = PreparedEmbedding(
             draft.markov_embedding, tokens, embedding, session=session, name=name + ".embed"
         ).functional(session=session, dynamic_inputs=True)
-        self.projection = UnquantizedProjection(
-            embedding, draft.markov_head, logits, session=session, name=name + ".head"
-        ).functional(session=session)
+        if isinstance(draft.markov_head, RowScaledFP8MarkovWeight):
+            self.projection = PreparedRowScaledFP8MarkovProjection(
+                embedding, draft.markov_head, logits, session=session, name=name + ".head"
+            ).functional(session=session)
+        else:
+            self.projection = UnquantizedProjection(
+                embedding, draft.markov_head, logits, session=session, name=name + ".head"
+            ).functional(session=session)
 
     def __call__(self, tokens: torch.Tensor) -> torch.Tensor:
         return self.projection(self.embed(token_ids=tokens))
@@ -588,6 +607,7 @@ class SpeculativePreparation:
         draft_vocabulary_runtime=None,
         page_tokens: int = PAGE_TOKENS,
         examples=None,
+        allocate_draft_scratch: bool = True,
     ):
         d = weights.config.draft
         if not 0 <= draft_tokens <= d.block_size:
@@ -629,12 +649,16 @@ class SpeculativePreparation:
             persistent_zeros(requests.generation.shape, requests.generation.dtype, requests.generation.device)
             for _ in range(2)
         )
-        self.draft_scratch = DraftScratch.allocate(
-            weights.config,
-            weights.shard,
-            requests.capacity * self.block_size,
-            self.block_size,
-            pool.backing.device,
+        self.draft_scratch = (
+            DraftScratch.allocate(
+                weights.config,
+                weights.shard,
+                requests.capacity * self.block_size,
+                self.block_size,
+                pool.backing.device,
+            )
+            if allocate_draft_scratch
+            else None
         )
 
     def release_examples(self):

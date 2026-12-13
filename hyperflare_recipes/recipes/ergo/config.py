@@ -250,16 +250,30 @@ class ModelConfig:
             global_attention_scale=None if is_local else self.global_attention_scale,
         )
 
-    def validate_shard(self, shard) -> None:
+    def validate_shard(self, shard, *, expert_parallel: bool = False) -> None:
         for layer in range(self.layers):
             self.attention(layer).local(shard)
-        extents = [self.hidden, self.shared_intermediate_size, self.moe_intermediate_size]
+        extents = [self.hidden, self.shared_intermediate_size]
+        if not (expert_parallel and shard.world_size > 1):
+            extents.append(self.moe_intermediate_size)
         if self.num_dense_blocks > 0:
             extents.append(self.first_dense_intermediate_size)
         for extent in extents:
             shard.partition(extent, alignment=64)
+        if expert_parallel and shard.world_size > 1:
+            if self.num_experts % shard.world_size:
+                raise ValueError(
+                    f"Ergo expert parallelism requires num_experts ({self.num_experts}) "
+                    f"divisible by world_size ({shard.world_size})"
+                )
+            if self.moe_intermediate_size % 64:
+                raise ValueError("Ergo expert parallelism requires moe_intermediate_size aligned to 64")
         if self.expert_quantization in ("mxfp4", "mxfp8"):
-            local_moe = self.moe_intermediate_size // shard.world_size
+            local_moe = (
+                self.moe_intermediate_size
+                if expert_parallel and shard.world_size > 1
+                else self.moe_intermediate_size // shard.world_size
+            )
             local_hidden = self.hidden // shard.world_size
             if local_moe % 32 or local_hidden % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 rank partitions must align to 32-element blocks")

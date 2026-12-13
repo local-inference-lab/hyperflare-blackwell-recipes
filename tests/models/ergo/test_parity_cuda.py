@@ -251,13 +251,19 @@ def _build_parity_checkpoint(snapshot, quantization: str):
     save_file(tensors, str(snapshot / "model.safetensors"), metadata={"format": "pt"})
 
 
-@pytest.mark.parametrize("quantization", ["mxfp4", "mxfp8"])
-def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(monkeypatch, tmp_path, quantization):
+@pytest.mark.parametrize(
+    ("quantization", "scale_compression"),
+    [("mxfp4", None), ("mxfp4", "csf"), ("mxfp8", None)],
+)
+def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(
+    monkeypatch, tmp_path, quantization, scale_compression
+):
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
 
     _stub_frontend(monkeypatch)
-    snapshot = tmp_path / f"ergo-{quantization}"
+    snapshot = tmp_path / f"ergo-{quantization}-{scale_compression or 'native'}"
     _build_parity_checkpoint(snapshot, quantization)
 
     params = ErgoParameters(
@@ -266,6 +272,7 @@ def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(monkeypatc
         prefill_chunk=128,
         compiled_forwards=False,
         autotune_effort="off",
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding=scale_compression),
     )
     config = PreparationConfig(
         parameters=params,
@@ -345,13 +352,21 @@ def test_ergo_single_rank_nvfp4_kv_prefill_decode_and_window_wraparound_parity(m
         prepared.close()
 
 
-def _tp2_worker(rank: int, snapshot_str: str, rendezvous: str, prompt_list: list[int], out_path: str):
+def _tp2_worker(
+    rank: int,
+    snapshot_str: str,
+    rendezvous: str,
+    prompt_list: list[int],
+    out_path: str,
+    scale_compression: str | None = None,
+):
     from datetime import timedelta
     from pathlib import Path
 
     import torch.distributed as dist
 
     import hyperflare_recipes.recipes.ergo.bootstrap as ergo_bootstrap
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare_rank
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
 
@@ -376,6 +391,7 @@ def _tp2_worker(rank: int, snapshot_str: str, rendezvous: str, prompt_list: list
             prefill_chunk=128,
             compiled_forwards=False,
             autotune_effort="off",
+            expert_scale_compression=ExpertScaleCompressionParameters(encoding=scale_compression),
         )
         config = PreparationConfig(
             parameters=params,
@@ -413,22 +429,26 @@ def _ensure_tests_on_pythonpath():
     os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
     reason="requires FLARE_RUN_TP_CUDA_TESTS=1 and at least two assigned GPUs in CUDA_VISIBLE_DEVICES",
 )
-@pytest.mark.parametrize("quantization", ["mxfp4", "mxfp8"])
-def test_ergo_tp2_prefill_decode_parity(tmp_path, quantization):
+@pytest.mark.parametrize(
+    ("quantization", "scale_compression"),
+    [("mxfp4", None), ("mxfp4", "csf"), ("mxfp8", None)],
+)
+def test_ergo_tp2_prefill_decode_parity(tmp_path, quantization, scale_compression):
     import torch.multiprocessing as mp
 
     _ensure_tests_on_pythonpath()
-    snapshot = tmp_path / f"ergo-tp2-{quantization}"
+    label = f"{quantization}-{scale_compression or 'native'}"
+    snapshot = tmp_path / f"ergo-tp2-{label}"
     _build_parity_checkpoint(snapshot, quantization)
 
     prompt = torch.randint(12, 1000, (136,), dtype=torch.int64)
     ref_logits = reference_forward(snapshot, prompt, device="cuda").cpu()
 
-    rendezvous = f"file://{tmp_path / f'rendezvous-{quantization}'}"
-    out_path = str(tmp_path / f"tp2-logits-{quantization}.pt")
+    rendezvous = f"file://{tmp_path / f'rendezvous-{label}'}"
+    out_path = str(tmp_path / f"tp2-logits-{label}.pt")
     mp.spawn(
         _tp2_worker,
-        args=(str(snapshot), rendezvous, prompt.tolist(), out_path),
+        args=(str(snapshot), rendezvous, prompt.tolist(), out_path, scale_compression),
         nprocs=2,
         join=True,
     )
@@ -642,6 +662,8 @@ def _tp2_dspark_worker(
     rendezvous: str,
     prompt_list: list[int],
     out_path: str,
+    quantize_draft: bool = False,
+    expert_parallel: bool = False,
 ):
     from datetime import timedelta
     from pathlib import Path
@@ -649,6 +671,11 @@ def _tp2_dspark_worker(
     import torch.distributed as dist
 
     import hyperflare_recipes.recipes.ergo.bootstrap as ergo_bootstrap
+    from hyperflare_recipes.parameters import (
+        DraftQuantizationParameters,
+        ExpertParallelParameters,
+        ExpertScaleCompressionParameters,
+    )
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare_rank
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
     from ignition.parameters import SpeculationParameters
@@ -668,6 +695,15 @@ def _tp2_dspark_worker(
         timeout=timedelta(minutes=5),
     )
     try:
+        dq = DraftQuantizationParameters(
+            draft_body_quantization="mxfp8" if quantize_draft else None,
+            draft_head_quantization=None,
+            markov_head_quantization="fp8" if quantize_draft else None,
+            draft_head_choices=("mxfp8", "nvfp4"),
+            draft_body_choices=("mxfp8",),
+            draft_body_methods=(None,),
+            markov_head_choices=("fp8",),
+        )
         params = ErgoParameters(
             max_concurrency=2,
             max_concurrency_limit=2,
@@ -680,8 +716,13 @@ def _tp2_dspark_worker(
                 graph_budget=16,
                 mtp_only=False,
             ),
-            compiled_forwards=False,
+            compiled_forwards=quantize_draft,
             autotune_effort="off",
+            expert_parallel=ExpertParallelParameters(enabled=expert_parallel),
+            expert_scale_compression=ExpertScaleCompressionParameters(
+                encoding="csf" if quantize_draft else None
+            ),
+            draft_quantization=dq,
         )
         config = PreparationConfig(
             parameters=params,
@@ -717,22 +758,35 @@ def _tp2_dspark_worker(
     os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
     reason="requires FLARE_RUN_TP_CUDA_TESTS=1 and at least two assigned GPUs in CUDA_VISIBLE_DEVICES",
 )
-def test_ergo_dspark_tp2_parity(tmp_path):
+@pytest.mark.parametrize("quantize_draft", [False, True])
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_ergo_dspark_tp2_parity(tmp_path, quantize_draft, expert_parallel):
     import torch.multiprocessing as mp
 
     _ensure_tests_on_pythonpath()
-    snapshot = tmp_path / "ergo-tp2-mxfp4"
+    tag = f"q{int(quantize_draft)}-ep{int(expert_parallel)}"
+    snapshot = tmp_path / f"ergo-tp2-mxfp4-{tag}"
     _build_parity_checkpoint(snapshot, "mxfp4")
-    draft_snapshot = create_synthetic_dspark_checkpoint(tmp_path / "ergo-tp2-dspark", snapshot)
+    draft_snapshot = create_synthetic_dspark_checkpoint(
+        tmp_path / f"ergo-tp2-dspark-{tag}", snapshot
+    )
 
     torch.manual_seed(11)
     prompt = torch.randint(12, 1000, (128,), dtype=torch.int64)
 
-    rendezvous = f"file://{tmp_path / 'rendezvous-dspark'}"
-    out_path = str(tmp_path / "tp2-dspark.pt")
+    rendezvous = f"file://{tmp_path / f'rendezvous-dspark-{tag}'}"
+    out_path = str(tmp_path / f"tp2-dspark-{tag}.pt")
     mp.spawn(
         _tp2_dspark_worker,
-        args=(str(snapshot), str(draft_snapshot), rendezvous, prompt.tolist(), out_path),
+        args=(
+            str(snapshot),
+            str(draft_snapshot),
+            rendezvous,
+            prompt.tolist(),
+            out_path,
+            quantize_draft,
+            expert_parallel,
+        ),
         nprocs=2,
         join=True,
     )
@@ -753,9 +807,178 @@ def test_ergo_dspark_tp2_parity(tmp_path):
         device="cuda",
     )
     ref_draft_logits = ref["base_logits"].float().cpu()
+    min_cos = 0.985 if quantize_draft else 0.99
     for pos in range(4):
         cos = torch.nn.functional.cosine_similarity(gathered_draft_logits[pos], ref_draft_logits[pos], dim=0).item()
-        assert cos > 0.99, f"TP2 DSpark draft pos {pos} cosine {cos}"
+        assert cos > min_cos, f"TP2 DSpark draft pos {pos} cosine {cos}"
+
+
+def _tp2_pipelined_worker(
+    rank: int,
+    snapshot_str: str,
+    rendezvous: str,
+    prompt_list: list[int],
+    out_path: str,
+    expert_parallel: bool = False,
+):
+    from datetime import timedelta
+    from pathlib import Path
+
+    import torch.distributed as dist
+
+    import hyperflare_recipes.recipes.ergo.bootstrap as ergo_bootstrap
+    from hyperflare_recipes.parameters import ExpertParallelParameters, ExpertScaleCompressionParameters
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare_rank
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+
+    ergo_bootstrap.runtime_assets = lambda _snapshot: {
+        "tokenizer": {"path": "synthetic", "sha256": "0" * 64},
+        "chat_template": {"text": "", "sha256": "0" * 64},
+    }
+    ergo_bootstrap.prepare_frontend = lambda _snapshot, *, eos_token_ids: {"eos_token_ids": [1, 248]}
+    orig_dma = ergo_bootstrap.create_dma_all_reduce_runtime
+
+    def _chunked_dma(group, device, *, max_tokens, hidden_size, **kwargs):
+        return orig_dma(
+            group,
+            device,
+            max_tokens=min(max_tokens, 64),
+            hidden_size=hidden_size,
+            **kwargs,
+        )
+
+    ergo_bootstrap.create_dma_all_reduce_runtime = _chunked_dma
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(minutes=5),
+    )
+    try:
+        params = ErgoParameters(
+            max_concurrency=2,
+            max_concurrency_limit=2,
+            prefill_chunk=128,
+            compiled_forwards=False,
+            autotune_effort="off",
+            expert_parallel=ExpertParallelParameters(enabled=expert_parallel),
+            expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf"),
+        )
+        config = PreparationConfig(
+            parameters=params,
+            devices=(0, 1),
+            context=256,
+            snapshot_budget_bytes=16 << 20,
+        )
+        prepared = prepare_rank(Path(snapshot_str), config, rank=rank, group=dist.group.WORLD)
+        try:
+            forwards = next(r for r in prepared.resources if isinstance(r, dict) and "prefill128" in r)
+            decoder = forwards["prefill128"].decoder
+            pipelined_layers = [
+                layer.index
+                for layer in decoder.layers
+                if layer.is_moe and getattr(layer.feed_forward, "pipelined", False)
+            ]
+            if expert_parallel:
+                assert pipelined_layers, "expected chunked prefill128 EP MoE layers to enable pipelining"
+            else:
+                assert pipelined_layers == [], "pipelining is EP-only and must stay disabled on Pure-TP"
+            assert all(
+                layer.feed_forward.expert_parallel is expert_parallel
+                for layer in decoder.layers
+                if layer.is_moe
+            )
+
+            from ignition.components.sampling import AdmissionBuffers, RequestAdmission
+
+            prompt = torch.tensor(prompt_list, dtype=torch.int64)
+            admission = next(r for r in prepared.resources if isinstance(r, AdmissionBuffers))
+            buffers = prepared.buffers
+            live = len(prompt)
+            buffers["request_state_rows"].zero_()
+            buffers["request_state_rows"][0, 0] = 1
+            buffers["row_slot_ids"].fill_(-1)
+            buffers["row_slot_ids"][0] = 0
+            buffers["row_generations"].zero_()
+            buffers["row_generations"][0] = 1
+            buffers["live_rows"].fill_(1)
+            buffers["page_tables"].fill_(-1)
+            buffers["page_tables"][0, :2] = torch.arange(2, dtype=torch.int32, device=buffers["page_tables"].device)
+            req = RequestAdmission(
+                generation=1,
+                max_new_tokens=32,
+                temperature=1.0,
+                top_p=1.0,
+                top_k=-1,
+                min_p=0.0,
+                repetition_penalty=1.0,
+                presence_penalty=0.0,
+                frequency_penalty=0.0,
+                seed=0,
+                eos_token_ids=(1,),
+            )
+            admission.stage(0, 0, req, prompt.tolist())
+            buffers["admission_count"].fill_(1)
+            buffers["state_request_slots"][0] = 0
+            buffers["state_source_slots"][0] = -1
+            buffers["state_destination_slots"][0] = 1
+            buffers["state_operation"][0] = 1
+            buffers["state_expected_consumed"][0] = 0
+            buffers["state_num_ops"].fill_(1)
+            forwards["init1"]()
+
+            buffers["token_ids"][:128].zero_()
+            buffers["token_ids"][:live].copy_(prompt.to(torch.int64))
+            buffers["query_lengths"].zero_()
+            buffers["query_lengths"][0] = live
+            buffers["sample_enabled"].zero_()
+            buffers["sample_enabled"][0] = 1
+            prefill_obs = forwards["prefill128"].observe()
+            logits = prefill_obs["target.logits"][0].float().cpu()
+            torch.cuda.synchronize()
+            if rank == 0:
+                torch.save({"prefill": logits, "pipelined_layers": pipelined_layers}, out_path)
+        finally:
+            prepared.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_TP_CUDA_TESTS=1 and at least two assigned GPUs in CUDA_VISIBLE_DEVICES",
+)
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_ergo_tp2_pipelined_prefill_parity(tmp_path, expert_parallel):
+    """Chunked MoE || PCIe DmaAllReduce prefill pipelining matches reference on partial-chunk prompts."""
+    import torch.multiprocessing as mp
+
+    _ensure_tests_on_pythonpath()
+    tag = f"ep{int(expert_parallel)}"
+    snapshot = tmp_path / f"ergo-tp2-pipelined-csf-{tag}"
+    _build_parity_checkpoint(snapshot, "mxfp4")
+
+    # 100 tokens across 2x64 chunks tests both full chunk 0 (64) and partial chunk 1 (36 live + 28 padded).
+    torch.manual_seed(77)
+    prompt = torch.randint(12, 1000, (100,), dtype=torch.int64)
+    ref_logits = reference_forward(snapshot, prompt, device="cuda").cpu()
+
+    rendezvous = f"file://{tmp_path / f'rendezvous-pipelined-{tag}'}"
+    out_path = str(tmp_path / f"tp2-pipelined-{tag}.pt")
+    mp.spawn(
+        _tp2_pipelined_worker,
+        args=(str(snapshot), rendezvous, prompt.tolist(), out_path, expert_parallel),
+        nprocs=2,
+        join=True,
+    )
+
+    saved = torch.load(out_path, weights_only=True)
+    assert saved["pipelined_layers"] == ([1, 2, 3] if expert_parallel else [])
+    cos = torch.nn.functional.cosine_similarity(saved["prefill"], ref_logits[-1].float(), dim=0).item()
+    assert cos > 0.995, f"TP2 pipelined prefill cosine {cos}"
 
 
 def test_ergo_chunked_moe_prefill_parity(monkeypatch, tmp_path):

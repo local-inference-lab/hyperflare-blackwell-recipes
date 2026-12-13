@@ -11,7 +11,12 @@ from functools import cached_property
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader,
+    quantize_bf16_linear_as_mxfp8,
+    retained_storage_context,
+    transient_storage_context,
+)
 from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_copy,
@@ -28,8 +33,8 @@ from .residual import residual_coefficients
 @weight_container(("wqkv", "wo", "q_norm", "k_norm"))
 @dataclass(frozen=True)
 class AttentionWeights:
-    wqkv: torch.Tensor
-    wo: torch.Tensor
+    wqkv: object
+    wo: object
     q_norm: torch.Tensor
     k_norm: torch.Tensor
 
@@ -37,8 +42,8 @@ class AttentionWeights:
 @weight_container(("up", "down"))
 @dataclass(frozen=True)
 class DenseFeedForwardWeights:
-    up: torch.Tensor
-    down: torch.Tensor
+    up: object
+    down: object
 
 
 @weight_container(("router", "router_bias", "experts", "expert_output_norm", "shared_up", "shared_down", "shared_output_norm"))
@@ -48,8 +53,8 @@ class MoEFeedForwardWeights:
     router_bias: torch.Tensor
     experts: object
     expert_output_norm: torch.Tensor
-    shared_up: torch.Tensor
-    shared_down: torch.Tensor
+    shared_up: object
+    shared_down: object
     shared_output_norm: torch.Tensor
 
 
@@ -90,12 +95,36 @@ class ModelWeights:
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     draft: object | None = None
+    scale_scratch: tuple[torch.Tensor, ...] | None = None
+    expert_parallel: bool = False
 
     @classmethod
-    def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+    def load(
+        cls,
+        manifest,
+        device,
+        *,
+        shard,
+        progress=None,
+        core_storage=None,
+        draft_snapshot=None,
+        expert_scale_compression: str | None = None,
+        expert_parallel: bool = False,
+        mxfp8_projections: bool = False,
+        draft_body_quantization: str | None = None,
+        draft_head_quantization: str | None = None,
+        markov_head_quantization: str | None = None,
+    ):
         before = allocated_tensor_bytes(device)
         with transient_storage_context(core_storage), ErgoWeightLoader(
-            manifest, device, shard=shard, progress=progress, draft_snapshot=draft_snapshot
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_snapshot=draft_snapshot,
+            expert_scale_compression=expert_scale_compression,
+            expert_parallel=expert_parallel,
+            mxfp8_projections=mxfp8_projections,
         ) as loader:
             config = loader.config
             h0, h1 = shard.partition(config.hidden)
@@ -113,12 +142,23 @@ class ModelWeights:
             loader._copy(head[: v1 - v0], head_src[v0:v1])
             loader._session.flush()
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
+            scale_scratch = loader.scale_scratch
         draft = None
         if draft_snapshot is not None:
             from .dspark_weights import DraftWeights
 
             with transient_storage_context(core_storage):
-                draft = DraftWeights.load(draft_snapshot, config, device, shard, progress=progress)
+                draft = DraftWeights.load(
+                    draft_snapshot,
+                    config,
+                    device,
+                    shard,
+                    progress=progress,
+                    target_head=head,
+                    draft_body_quantization=draft_body_quantization,
+                    draft_head_quantization=draft_head_quantization,
+                    markov_head_quantization=markov_head_quantization,
+                )
         return cls(
             config=config,
             shard=shard,
@@ -128,15 +168,35 @@ class ModelWeights:
             layers=layers,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             draft=draft,
+            scale_scratch=scale_scratch,
+            expert_parallel=bool(expert_parallel and shard.world_size > 1),
         )
 
 
 class ErgoWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, draft_snapshot=None):
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        shard,
+        progress=None,
+        prefixes=None,
+        draft_snapshot=None,
+        expert_scale_compression: str | None = None,
+        expert_parallel: bool = False,
+        mxfp8_projections: bool = False,
+    ):
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Ergo expert scale compression must be None or 'csf'")
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config = ModelConfig.load(manifest.snapshot, draft_snapshot=draft_snapshot)
         self.shard = shard
-        self.config.validate_shard(shard)
+        self.expert_parallel = bool(expert_parallel and shard.world_size > 1)
+        self.config.validate_shard(shard, expert_parallel=self.expert_parallel)
+        self.expert_scale_compression = expert_scale_compression
+        self.mxfp8_projections = bool(mxfp8_projections)
+        self.scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @cached_property
     def quantization(self):
@@ -174,7 +234,8 @@ class ErgoWeightLoader(DirectWeightLoader):
         wqkv_src = self._sources[prefix + ".wqkv.weight"]
         if wqkv_src.dtype != torch.bfloat16 or wqkv_src.shape != (q_total + 2 * kv_total, hidden):
             raise ValueError(f"{prefix}.wqkv.weight: unexpected dtype/shape {wqkv_src.dtype} {tuple(wqkv_src.shape)}")
-        wqkv = persistent_empty((local_q + 2 * local_kv, hidden), dtype=torch.bfloat16, device=self.device)
+        alloc = torch.empty if self.mxfp8_projections else persistent_empty
+        wqkv = alloc((local_q + 2 * local_kv, hidden), dtype=torch.bfloat16, device=self.device)
         self._copy(wqkv[:local_q], wqkv_src[q0 * dim : q1 * dim])
         self._copy(wqkv[local_q : local_q + local_kv], wqkv_src[q_total + k0 * dim : q_total + k1 * dim])
         self._copy(
@@ -185,9 +246,12 @@ class ErgoWeightLoader(DirectWeightLoader):
         wo_src = self._sources[prefix + ".wo.weight"]
         if wo_src.dtype != torch.bfloat16 or wo_src.shape != (hidden, q_total):
             raise ValueError(f"{prefix}.wo.weight: unexpected dtype/shape {wo_src.dtype} {tuple(wo_src.shape)}")
-        wo = persistent_empty((hidden, local_q), dtype=torch.bfloat16, device=self.device)
+        wo = alloc((hidden, local_q), dtype=torch.bfloat16, device=self.device)
         self._copy(wo, wo_src[:, q0 * dim : q1 * dim])
         self._session.flush()
+        if self.mxfp8_projections:
+            wqkv = quantize_bf16_linear_as_mxfp8(wqkv, retain_scale_rows=False)
+            wo = quantize_bf16_linear_as_mxfp8(wo, retain_scale_rows=False)
 
         q_norm = self._load_fp32_vector(prefix + ".q_norm.weight", dim)
         k_norm = self._load_fp32_vector(prefix + ".k_norm.weight", dim)
@@ -206,11 +270,15 @@ class ErgoWeightLoader(DirectWeightLoader):
             raise ValueError(f"{prefix}.up.weight: unexpected dtype/shape")
         if down_src.dtype != torch.bfloat16 or down_src.shape != (hidden, inter):
             raise ValueError(f"{prefix}.down.weight: unexpected dtype/shape")
-        up = persistent_empty((local, hidden), dtype=torch.bfloat16, device=self.device)
-        down = persistent_empty((hidden, local), dtype=torch.bfloat16, device=self.device)
+        alloc = torch.empty if self.mxfp8_projections else persistent_empty
+        up = alloc((local, hidden), dtype=torch.bfloat16, device=self.device)
+        down = alloc((hidden, local), dtype=torch.bfloat16, device=self.device)
         self._copy(up, up_src[first:last])
         self._copy(down, down_src[:, first:last])
         self._session.flush()
+        if self.mxfp8_projections:
+            up = quantize_bf16_linear_as_mxfp8(up, retain_scale_rows=False)
+            down = quantize_bf16_linear_as_mxfp8(down, retain_scale_rows=False)
         return DenseFeedForwardWeights(up=up, down=down)
 
     def _load_moe_ffn(self, layer: int) -> MoEFeedForwardWeights:
@@ -235,21 +303,37 @@ class ErgoWeightLoader(DirectWeightLoader):
         shared_up_raw = self.load_tensor(prefix + ".shared_up_proj", extent=(slice(None), slice(s0, s1)), temporary=True)
         if shared_up_raw.dtype != torch.bfloat16 or shared_up_raw.shape != (hidden, s1 - s0):
             raise ValueError(f"{prefix}.shared_up_proj: unexpected dtype/shape")
-        shared_up = persistent_copy(shared_up_raw.t().contiguous())
-        record_numeric_tensor(shared_up)
+        if self.mxfp8_projections:
+            shared_up = quantize_bf16_linear_as_mxfp8(shared_up_raw.t().contiguous(), retain_scale_rows=False)
+        else:
+            shared_up = persistent_copy(shared_up_raw.t().contiguous())
+            record_numeric_tensor(shared_up)
         del shared_up_raw
 
         shared_down_raw = self.load_tensor(prefix + ".shared_down_proj", extent=(slice(s0, s1), slice(None)), temporary=True)
         if shared_down_raw.dtype != torch.bfloat16 or shared_down_raw.shape != (s1 - s0, hidden):
             raise ValueError(f"{prefix}.shared_down_proj: unexpected dtype/shape")
-        shared_down = persistent_copy(shared_down_raw.t().contiguous())
-        record_numeric_tensor(shared_down)
+        if self.mxfp8_projections:
+            shared_down = quantize_bf16_linear_as_mxfp8(shared_down_raw.t().contiguous(), retain_scale_rows=False)
+        else:
+            shared_down = persistent_copy(shared_down_raw.t().contiguous())
+            record_numeric_tensor(shared_down)
         del shared_down_raw
 
         shared_output_norm = self._load_fp32_vector(prefix + ".shared_expert_output_norm.scale", hidden)
-        expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
-        if expert_output_norm.dtype != torch.float32 or expert_output_norm.shape != (num_experts, hidden):
-            raise ValueError(f"{prefix}.expert_output_norm.scale: expected FP32 [{num_experts}, {hidden}]")
+        if self.expert_parallel:
+            e0, e1 = self.shard.partition(num_experts)
+            expert_output_norm = self.load_tensor(
+                prefix + ".expert_output_norm.scale", extent=(slice(e0, e1), slice(None))
+            )
+            expected_experts = e1 - e0
+        else:
+            expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
+            expected_experts = num_experts
+        if expert_output_norm.dtype != torch.float32 or expert_output_norm.shape != (expected_experts, hidden):
+            raise ValueError(
+                f"{prefix}.expert_output_norm.scale: expected FP32 [{expected_experts}, {hidden}]"
+            )
 
         experts = self._load_routed_experts(layer)
         return MoEFeedForwardWeights(
@@ -267,8 +351,13 @@ class ErgoWeightLoader(DirectWeightLoader):
         c = self.config
         hidden = c.hidden
         inter = c.moe_intermediate_size
-        count = c.num_experts
-        first, last = self.shard.partition(inter, alignment=64)
+        if self.expert_parallel:
+            e0, e1 = self.shard.partition(c.num_experts)
+            first, last = 0, inter
+        else:
+            e0, e1 = 0, c.num_experts
+            first, last = self.shard.partition(inter, alignment=64)
+        count = e1 - e0
         fmt = c.expert_quantization
         if fmt == "bf16":
             raise NotImplementedError(
@@ -282,9 +371,9 @@ class ErgoWeightLoader(DirectWeightLoader):
 
         # Expose stacked [E, out, in] checkpoint tensors through per-expert aliases so the shared
         # DirectWeightLoader expert preparation and provenance paths apply unchanged.
-        prefixes = tuple(f"{prefix}.experts.{i}" for i in range(count))
+        prefixes = tuple(f"{prefix}.experts.{i}" for i in range(e0, e1))
         aliases = {}
-        for i, expert_prefix in enumerate(prefixes):
+        for i, expert_prefix in zip(range(e0, e1), prefixes, strict=True):
             aliases[f"{expert_prefix}.up_proj.weight"] = up_src[i]
             aliases[f"{expert_prefix}.up_proj.weight_scale"] = up_scale_src[i]
             aliases[f"{expert_prefix}.down_proj.weight"] = down_src[i]
@@ -292,6 +381,21 @@ class ErgoWeightLoader(DirectWeightLoader):
         self._sources.update(aliases)
         try:
             if fmt == "mxfp4":
+                compression = self.expert_scale_compression
+                scale_scratch = None
+                if compression == "csf":
+                    local = last - first
+                    if self.scale_scratch is None:
+                        def _scratch(rows: int, columns: int) -> torch.Tensor:
+                            return persistent_empty(
+                                (count, (rows + 255) // 256 * 256, (columns + 7) // 8 * 8),
+                                dtype=torch.uint8,
+                                device=self.device,
+                            )
+
+                        with retained_storage_context():
+                            self.scale_scratch = (_scratch(local, hidden // 32), _scratch(hidden, local // 32))
+                    scale_scratch = self.scale_scratch
                 return self.load_fp4_experts(
                     prefixes,
                     hidden_size=hidden,
@@ -301,8 +405,14 @@ class ErgoWeightLoader(DirectWeightLoader):
                     activation_mode="a8",
                     activation="relu2",
                     projection_names=("up_proj", "down_proj"),
+                    scale_compression=compression,
+                    scale_scratch=scale_scratch,
                 )
             if fmt == "mxfp8":
+                if self.expert_scale_compression is not None:
+                    raise ValueError(
+                        f"Ergo --expert-scale-compression {self.expert_scale_compression!r} is only supported for MXFP4 checkpoints"
+                    )
                 return self.load_mxfp8_experts(
                     prefixes,
                     hidden_size=hidden,

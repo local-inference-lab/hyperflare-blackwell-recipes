@@ -16,6 +16,7 @@ import torch
 from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -92,6 +93,30 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.stream_overlap.enabled
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
+    def expert_parallel(self) -> bool:
+        return self.parameters.expert_parallel.enabled
+
+    @property
+    def mxfp8_projections(self) -> bool:
+        return bool(self.parameters.mxfp8_projections)
+
+    @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization if self.drafting else None
+
+    @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization if self.drafting else None
+
+    @property
+    def markov_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.markov_head_quantization if self.drafting else None
+
+    @property
     def drafting(self) -> bool:
         return self.parameters.speculation is not None and self.draft_checkpoint is not None
 
@@ -162,6 +187,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if self.drafting and (not self.speculative_widths or not set(self.speculative_widths) <= set(range(1, 10))):
             raise ValueError("Ergo verification widths must be in [1, 9]")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Ergo expert scale compression must be None or 'csf'")
         _ = self.speculative_round_shapes
 
 
@@ -204,6 +231,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         progress=progress,
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
+        expert_scale_compression=config.expert_scale_compression,
+        expert_parallel=config.expert_parallel,
+        mxfp8_projections=config.mxfp8_projections,
+        draft_body_quantization=config.draft_body_quantization,
+        draft_head_quantization=config.draft_head_quantization,
+        markov_head_quantization=config.markov_head_quantization,
     )
     del manifest
     release_unused()
@@ -260,7 +293,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = embedding_collective = None
         context_collective = draft_vocabulary_collective = None
-        routed_width = weights.config.top_k * weights.config.hidden
+        use_ep = weights.expert_parallel
+        routed_width = 2 * weights.config.hidden if use_ep else weights.config.top_k * weights.config.hidden
         local_vocab = weights.config.vocabulary_partition(shard)[2]
         decode_reduce_tokens = max(slots, config.decode_tokens)
         vocabulary_rows = max(slots, config.decode_samples)
@@ -287,17 +321,26 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             if config.drafting:
                 context_collective = draft_vocabulary_collective = collective
         elif group is not None:
-            # Share one PCIe AllReduce channel across decode, speculative, and chunked prefill
-            # reductions (sized for [max(decode, min(prefill, 128)), top_k * hidden] routes) so
-            # prefill avoids allocating a separate DmaAllReduce buffer and avoids exploding CUDA
-            # graph node counts across chunked multi-stream DMA reductions.
-            collective = prefill_collective = create_all_reduce_runtime(
-                group,
-                device,
-                max_tokens=max(decode_reduce_tokens, min(tokens, 128)),
-                hidden_size=routed_width,
-                ipc=ipc,
-            )
+            if use_ep:
+                collective = create_all_reduce_runtime(
+                    group, device, max_tokens=decode_reduce_tokens, hidden_size=routed_width, ipc=ipc
+                )
+                prefill_dma_tokens = min(tokens, 2048)
+                prefill_collective = create_dma_all_reduce_runtime(
+                    group, device, max_tokens=prefill_dma_tokens, hidden_size=routed_width, ipc=ipc
+                )
+            else:
+                # Share one PCIe AllReduce channel across decode, speculative, and chunked prefill
+                # reductions (sized for [max(decode, min(prefill, 128)), top_k * hidden] routes) so
+                # prefill avoids allocating a separate DmaAllReduce buffer and avoids exploding CUDA
+                # graph node counts across chunked multi-stream DMA reductions.
+                collective = prefill_collective = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=max(decode_reduce_tokens, min(tokens, 128)),
+                    hidden_size=routed_width,
+                    ipc=ipc,
+                )
             # PreparedAllGather transports FP32 target logits as two BF16 lanes per float.
             vocabulary_collective = create_all_gather_runtime(
                 group, device, max_rows=vocabulary_rows, columns=2 * local_vocab * shard.world_size, ipc=ipc
@@ -328,6 +371,18 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         )
         if config.drafting:
             identity_payload["draft"] = weights.config.draft.text
+            if config.draft_body_quantization is not None:
+                identity_payload["draft_body_quantization"] = config.draft_body_quantization
+            if config.draft_head_quantization is not None:
+                identity_payload["draft_head_quantization"] = config.draft_head_quantization
+            if config.markov_head_quantization is not None:
+                identity_payload["markov_head_quantization"] = config.markov_head_quantization
+        if config.expert_scale_compression is not None and weights.config.expert_quantization == "mxfp4":
+            identity_payload["expert_scale_compression"] = config.expert_scale_compression
+        if weights.expert_parallel:
+            identity_payload["expert_parallel"] = True
+        if config.mxfp8_projections:
+            identity_payload["mxfp8_projections"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -384,9 +439,6 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     if config.drafting:
         from .dspark import SpeculativePreparation
 
-        decode_storage = Scratch.allocate(
-            weights.config, shard, config.decode_tokens, config.decode_samples, device, examples=examples
-        )
         spec_collectives = dict(
             runtime=collective,
             route_runtime=collective,
@@ -401,7 +453,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             pool,
             requests,
             inputs,
-            decode_storage,
+            None,
             completion=completion,
             frame=frame,
             sequence=sequence,
@@ -413,6 +465,23 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             draft_vocabulary_runtime=draft_vocabulary_collective,
             page_tokens=PAGE_TOKENS,
             examples=examples,
+            allocate_draft_scratch=False,
+        )
+
+    decode_storage = None
+    if speculation is not None:
+        from .dspark import DraftScratch
+
+        decode_storage = Scratch.allocate(
+            weights.config, shard, config.decode_tokens, config.decode_samples, device, examples=examples
+        )
+        speculation.scratch = decode_storage
+        speculation.draft_scratch = DraftScratch.allocate(
+            weights.config,
+            weights.shard,
+            requests.capacity * speculation.block_size,
+            speculation.block_size,
+            pool.backing.device,
         )
 
     modes = serving_modes(config.drafting, config.mtp_only)
@@ -491,14 +560,30 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                         )
 
         if speculation is not None:
+            from functools import partial
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
             for batch_cap, width, packed in sorted(
                 config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
             ):
                 name = f"speculative{batch_cap}x{width}-tokens{packed}"
+                round_forwards = speculation.forwards
+                if (
+                    batch_cap == 1
+                    and 1 < packed < width
+                    and getattr(speculation, "block_proposal_broadcast", False)
+                ):
+                    round_forwards = replace(
+                        round_forwards,
+                        draft=partial(round_forwards.draft, gather_rows=packed - 1),
+                    )
                 forward = PreparedParallelDraftRound(
-                    speculation, batch_cap, width, name, target_token_capacity=packed
+                    speculation,
+                    batch_cap,
+                    width,
+                    name,
+                    target_token_capacity=packed,
+                    forwards=round_forwards,
                 )
                 forward.prepare()
                 add(name, forward, "speculative", batch_cap, width, forward_inputs, enabled=True, packed=packed)
@@ -562,9 +647,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     transient_tune = transient_storage_context(core_storage)
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+        decode_storage = scratch = m = decoder = batch = forward = None
+        examples.clear()
+        arena.release_preparation()
     torch.cuda.synchronize(device)
-    arena.release_preparation()
-    examples.clear()
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -663,6 +749,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         )
     )
     disposable = [arena.tensor]
+    if weights.scale_scratch is not None:
+        disposable.extend(weights.scale_scratch)
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward

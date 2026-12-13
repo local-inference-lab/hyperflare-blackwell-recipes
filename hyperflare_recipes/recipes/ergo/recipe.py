@@ -9,16 +9,23 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import PromptLogprobsParameters, RecipeParameters, SpeculationParameters
+from ignition.parameters import ParameterScope, PromptLogprobsParameters, RecipeParameters, SpeculationParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
+    ExpertParallelParameters,
+    ExpertScaleCompressionParameters,
     KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
 )
 
 DSPARK_WEIGHT_BYTES = 6_476_228_114
+# Measured lossless CSF (csf_32x2_v1 / compact 1-bit) scale savings on Ergo MXFP4 TP8:
+# 63 MoE layers x ~50.88 MB/layer/rank x 8 ranks = ~25.64 GB (~23.88 GiB) cluster-wide;
+# conservatively advertise 24 GB (~22.35 GiB) savings for capacity planning.
+ERGO_MXFP4_CSF_SAVED_BYTES = 24_000_000_000
 
 # Amazon-FMR/Ergo's Hugging Face model card and AWS Bedrock model card publish no
 # sampling parameters or ranges. Defaults follow Amazon-FMR/Ergo
@@ -37,6 +44,24 @@ class ErgoParameters(RecipeParameters):
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_parallel: ExpertParallelParameters = ExpertParallelParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_head_choices=("mxfp8", "nvfp4"),
+        draft_body_choices=("mxfp8",),
+        draft_body_methods=(None,),
+        markov_head_choices=("fp8",),
+    )
+    mxfp8_projections: bool = param(
+        False,
+        flag="--mxfp8-projections",
+        manifest_key="mxfp8_projections",
+        dict_key="mxfp8_projections",
+        scope=ParameterScope.TARGET_WEIGHT,
+        group="advanced options",
+        help="quantize BF16 attention, shared-expert, and dense-MLP linear weights to MXFP8 at load time",
+        status_label=lambda v: "MXFP8 dense projections" if v else None,
+    )
 
 
 def prepare(
@@ -137,6 +162,9 @@ RECIPE = Recipe(
             architecture="ErgoForCausalLM",
             stored_bytes=625_993_710_592,
             device_bytes=625_993_710_592 + DSPARK_WEIGHT_BYTES,
+            scale_compressed_device_bytes={
+                "csf": 625_993_710_592 - ERGO_MXFP4_CSF_SAVED_BYTES + DSPARK_WEIGHT_BYTES,
+            },
             expansion_bytes=4 << 30,
             draft_bytes=DSPARK_WEIGHT_BYTES,
         ),

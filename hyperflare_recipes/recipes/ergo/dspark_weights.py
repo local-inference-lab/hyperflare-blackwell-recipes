@@ -103,17 +103,18 @@ class DraftLayerWeights:
     "confidence_head",
     "confidence_bias",
     "layers",
+    "draft_head",
 ))
 @dataclass(frozen=True)
 class DraftWeights:
     """Rank-local Ergo DSpark weights sharing target embedding and vocabulary head."""
 
-    projection: tuple[torch.Tensor, ...]
+    projection: tuple[object, ...]
     hidden_norm: torch.Tensor
-    context_kv: torch.Tensor
+    context_kv: object
     norm: torch.Tensor
     markov_embedding: torch.Tensor
-    markov_head: torch.Tensor
+    markov_head: object
     confidence_head: torch.Tensor | None
     confidence_bias: torch.Tensor | None
     layers: tuple[DraftLayerWeights, ...]
@@ -128,6 +129,10 @@ class DraftWeights:
         shard,
         *,
         progress=None,
+        target_head: torch.Tensor | None = None,
+        draft_body_quantization: str | None = None,
+        draft_head_quantization: str | None = None,
+        markov_head_quantization: str | None = None,
     ) -> DraftWeights:
         d = config.draft
         if d is None:
@@ -135,6 +140,24 @@ class DraftWeights:
         d.validate_shard(shard)
         manifest = _inspect_draft_checkpoint(Path(snapshot))
         _validate_checkpoint(manifest, d)
+
+        if draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError(f"unsupported Ergo DSpark draft_body_quantization: {draft_body_quantization!r}")
+        if draft_head_quantization not in (None, "mxfp8", "nvfp4"):
+            raise ValueError(f"unsupported Ergo DSpark draft_head_quantization: {draft_head_quantization!r}")
+        if markov_head_quantization not in (None, "fp8"):
+            raise ValueError(f"unsupported Ergo DSpark markov_head_quantization: {markov_head_quantization!r}")
+
+        body_mxfp8 = draft_body_quantization == "mxfp8"
+        if body_mxfp8:
+            from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+            def stored(weight: torch.Tensor):
+                return quantize_bf16_linear_as_mxfp8(weight, retain_scale_rows=False)
+        else:
+            def stored(weight: torch.Tensor):
+                return weight
+        cat = torch.cat if body_mxfp8 else persistent_cat
 
         hidden = config.hidden
         local_q, local_kv = d.local_heads(shard)
@@ -161,7 +184,9 @@ class DraftWeights:
             # Slice fc.weight per auxiliary tap so PreparedDecoder accumulates each tap
             # immediately into [tokens, local_hidden] instead of retaining all 5 [tokens, hidden] taps.
             projection = tuple(
-                matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden))
+                stored(
+                    matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden), temporary=body_mxfp8)
+                )
                 for slot in range(len(d.auxiliary_layers))
             )
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
@@ -173,9 +198,9 @@ class DraftWeights:
                 q = matrix(f"{prefix}.self_attn.q_proj", rows=q_rows, temporary=True)
                 k = matrix(f"{prefix}.self_attn.k_proj", rows=kv_rows, temporary=True)
                 v = matrix(f"{prefix}.self_attn.v_proj", rows=kv_rows, temporary=True)
-                qkv = persistent_cat((q, k, v))
+                qkv = stored(cat((q, k, v)))
                 context_rows.extend((k, v))
-                output = matrix(f"{prefix}.self_attn.o_proj", columns=q_rows)
+                output = stored(matrix(f"{prefix}.self_attn.o_proj", columns=q_rows, temporary=body_mxfp8))
                 query_norm, key_norm, input_norm, post_norm = loader.load_tensors((
                     f"{prefix}.self_attn.q_norm.weight",
                     f"{prefix}.self_attn.k_norm.weight",
@@ -186,8 +211,8 @@ class DraftWeights:
                     record_numeric_tensor(vec)
                 gate = matrix(f"{prefix}.mlp.gate_proj", rows=intermediate, temporary=True)
                 up = matrix(f"{prefix}.mlp.up_proj", rows=intermediate, temporary=True)
-                gate_up = persistent_cat((gate, up))
-                down = matrix(f"{prefix}.mlp.down_proj", columns=intermediate)
+                gate_up = stored(cat((gate, up)))
+                down = stored(matrix(f"{prefix}.mlp.down_proj", columns=intermediate, temporary=body_mxfp8))
                 layers.append(
                     DraftLayerWeights(
                         qkv=qkv,
@@ -199,11 +224,27 @@ class DraftWeights:
                         mlp=MLPWeights(gate_up, down),
                     )
                 )
-            context_kv = persistent_cat(context_rows)
+            context_kv = stored(cat(context_rows))
             context_rows.clear()
 
+            # Keep markov_embedding BF16 for PreparedDraftConfidence; quantize bandwidth-heavy markov_head.
             markov_embedding = matrix("markov_head.markov_w1")
-            markov_head = matrix("markov_head.markov_w2")
+            fp8_markov = markov_head_quantization == "fp8"
+            markov_head = matrix("markov_head.markov_w2", temporary=fp8_markov)
+            if fp8_markov:
+                from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+
+                markov_head = fp8_markov_head(markov_head)
+
+            draft_head = None
+            if draft_head_quantization is not None:
+                if target_head is None:
+                    raise ValueError("Ergo DSpark quantized draft_head requires target_head")
+                from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+
+                draft_head = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}[draft_head_quantization](
+                    target_head
+                )
 
             confidence_head = confidence_bias = None
             if d.enable_confidence_head:
@@ -222,4 +263,5 @@ class DraftWeights:
             confidence_head=confidence_head,
             confidence_bias=confidence_bias,
             layers=tuple(layers),
+            draft_head=draft_head,
         )

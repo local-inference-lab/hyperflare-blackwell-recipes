@@ -16,7 +16,8 @@ from ignition.preparation.tuning import benchmark_resource
 class ExpertBenchmarkInputs:
     """Deterministic activation and routing cases outside serving storage."""
 
-    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None, output_template=None, a_scales=None):
+    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None,
+                 output_template=None, a_scales=None, route_num_experts=None):
         from b12x.moe.fused_moe.workloads import make_tuning_routes
 
         tokens, hidden = source.shape
@@ -28,7 +29,11 @@ class ExpertBenchmarkInputs:
         self.a_scales_fixture = None if a_scales is None else torch.full_like(a_scales, 127)
         self.a_scales = None if a_scales is None else torch.empty_like(a_scales)
         self.output = torch.empty_like(source if output_template is None else output_template)
-        self.routes = make_tuning_routes(tokens, top_k, experts, device=source.device)
+        if route_num_experts is not None and route_num_experts > experts:
+            global_routes = make_tuning_routes(tokens, top_k, route_num_experts, device=source.device)
+            self.routes = tuple(torch.where(r < experts, r, -1) for r in global_routes)
+        else:
+            self.routes = make_tuning_routes(tokens, top_k, experts, device=source.device)
         self.router = allocate_router(tokens, source.device, experts=experts, top_k=top_k)
         self.route_weights = torch.softmax(torch.arange(top_k, dtype=torch.float32) / 8, -1)
         self.route_weights = self.route_weights.to(torch.bfloat16).float().to(source.device)
@@ -89,11 +94,12 @@ class ExpertBenchmarkInputs:
 
 def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
-                   a_scales=None):
+                   a_scales=None, route_num_experts=None):
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales,
+            route_num_experts=route_num_experts))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,
@@ -119,14 +125,15 @@ def scale_expansion_call(state, *, ids, experts):
 
 def scale_expansion_benchmark_call(state, *, source, experts, top_k, session, name,
                                  allocate_router, router_plan, integrated_query=None, output_template=None,
-                                 a_scales=None):
+                                 a_scales=None, route_num_experts=None):
     from dataclasses import replace
     from b12x.preparation import capture_benchmark_call
 
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales,
+            route_num_experts=route_num_experts))
     call = scale_expansion_call(state, ids=operands.router.ids, experts=experts)
     producers = operands.producers
     return capture_benchmark_call(replace(call,
