@@ -346,7 +346,7 @@ def test_dense_image_catalog_declares_qwen_layout_and_passes_native_contract_val
     from ignition.preparation import runtime_core_pb2 as p
 
     contract, manifest = _image_catalog()
-    assert contract["vision"] == dict(feature_slots=4, features_per_request=16384,
+    assert contract["vision"] == dict(feature_slots=4, patch_features=0, features_per_request=16384,
         max_images=4, patches_per_feature=4, patch_capacities=[256, 1024, 4096, 16384])
     frontend = contract["frontend"]
     assert frontend["image_tokens"] == dict(feature_token=248056, span=None)

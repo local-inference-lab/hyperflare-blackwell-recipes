@@ -188,7 +188,7 @@ def test_qwen_language_model_only_weight_selection_identity_and_native_contract(
     config, contract, manifest = _recipe_metadata("qwen38", config_options=dict(parameters=params_lmo))
     assert config.image_concurrency == 0
     assert contract["vision"] == dict(
-        feature_slots=0, features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]
+        feature_slots=0, patch_features=0, features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]
     )
     assert contract["frontend"]["position_dimensions"] == 0
     assert not contract["frontend"].get("image_preparation")

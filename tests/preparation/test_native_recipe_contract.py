@@ -256,8 +256,8 @@ def test_kimi_text_only_zero_image_capacity_passes_native_contract_validation(la
     params = replace(RECIPE.parameters, vision=replace(RECIPE.parameters.vision, language_model_only=language_model_only))
     config, contract, manifest = _recipe_metadata("kimi3", config_options=dict(parameters=params))
     assert config.image_concurrency == 0
-    assert contract["vision"] == dict(feature_slots=0, features_per_request=0,
-        max_images=0, patches_per_feature=0, patch_capacities=[])
+    assert contract["vision"] == dict(feature_slots=0, patch_features=0,
+        features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[])
     assert not contract["frontend"].get("image_preparation")
     assert all(graph["kind"] != "vision" for graph in manifest["graphs"])
     _require_contract_validator()(manifest, json.dumps(contract))
