@@ -208,3 +208,94 @@ def test_mxfp8_head_retains_the_actual_bounded_proposal_distribution():
         finally:
             worker.close()
             graph.reset()
+
+
+@pytest.mark.parametrize("native_dense", [False, True])
+@torch.no_grad()
+def test_draft_head_activation_mode_mxfp8_quantized_and_nvfp4_a16_cuda(native_dense):
+    """MXFP8 draft heads select A8W8 quantized mode at wide M while uncalibrated NVFP4 stays A16 even under --native-dense-activations."""
+    from hyperflare_recipes.components.vocabulary import draft_head_activation_mode
+    from ignition.preparation.scratch import ScratchArena
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("b12x MXFP8/NVFP4 activation_mode selection check requires SM120/SM121")
+    torch.manual_seed(41029)
+    vocab, hidden, wide_rows = 4096, 5120, 128
+    target = torch.randn((vocab, hidden), device=device, dtype=torch.bfloat16) * 0.02
+    mxfp8_w = mxfp8_draft_head(target)
+    nvfp4_w = nvfp4_draft_head(target)
+
+    assert draft_head_activation_mode(mxfp8_w) == "auto"
+    assert draft_head_activation_mode(nvfp4_w) == "a16"
+    assert draft_head_activation_mode(target) == "a16"
+
+    source = torch.randn((wide_rows, hidden), device=device, dtype=torch.bfloat16) * 0.2
+    local_mx = torch.empty((wide_rows, vocab), device=device, dtype=torch.bfloat16)
+    local_nv = torch.empty((wide_rows, vocab), device=device, dtype=torch.bfloat16)
+    arena = ScratchArena(device, overlap=False)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="draft-head-activation-mode",
+        workload_schema=f"auto-mx-a16-nv-{int(native_dense)}",
+        numerical_policy="mxfp8-nvfp4-proposal",
+        autotune_effort="default",
+        native_dense_activations=native_dense,
+        compile_workers=4,
+    ) as session:
+        session.register_scratch(arena)
+        mx_op = PreparedVocabularyProjection(
+            source, mxfp8_w, local_mx, local_mx,
+            runtime=None, coordinator=None, session=session,
+            name="draft-head-mxfp8",
+            activation_mode=draft_head_activation_mode(mxfp8_w),
+            workspace=arena, gather=False,
+        ).functional(session=session)
+        nv_op = PreparedVocabularyProjection(
+            source, nvfp4_w, local_nv, local_nv,
+            runtime=None, coordinator=None, session=session,
+            name="draft-head-nvfp4",
+            activation_mode=draft_head_activation_mode(nvfp4_w),
+            workspace=arena, gather=False,
+        ).functional(session=session)
+        session.tune(show_progress=False)
+        arena.release_preparation()
+
+        assert mx_op.projection.activation_mode == ("quantized" if native_dense else "auto")
+        assert nv_op.projection.activation_mode == "a16"
+        if native_dense:
+            assert mx_op.projection.plan.prepared.selection.config.mode == "quantized"
+        else:
+            assert mx_op.projection.plan.prepared.selection.config.mode in ("a16", "quantized")
+        assert nv_op.projection.plan.prepared.selection.config.mode == "a16"
+
+        out_mx = torch.empty_like(local_mx)
+        out_nv = torch.empty_like(local_nv)
+
+        def run():
+            out_mx.copy_(mx_op(source))
+            out_nv.copy_(nv_op(source))
+
+        compiled = compile_forward(run)
+        compiled()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        session.freeze()
+        try:
+            for factor in (1.0, -0.5):
+                source.mul_(factor)
+                out_mx.fill_(float("nan"))
+                out_nv.fill_(float("nan"))
+                torch.cuda.synchronize(device)
+                before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before
+                expected = torch.nn.functional.linear(source.float(), target.float())
+                assert torch.isfinite(out_mx).all() and torch.isfinite(out_nv).all()
+                assert (out_mx.float() - expected).norm() / expected.norm() < 0.05
+                assert (out_nv.float() - expected).norm() / expected.norm() < 0.15
+        finally:
+            graph.reset()

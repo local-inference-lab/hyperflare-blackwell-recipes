@@ -530,3 +530,12 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Audit and qualify `draft_head_activation_mode()` (`activation_mode="auto"`
+    for `MXFP8LinearWeight`, `"a16"` for NVFP4/BF16) across remaining recipes
+    supporting `--draft-head-quantization mxfp8` (`inkling2`, `kimi3`,
+    `kimi31`, `qwen38_dense`, and `qwen38` — reconciling with the explicit
+    separate-draft-head `"a16"` contract in `docs/models/qwen38.md:94-95`), and
+    complete SM120/SM121 CUDA parity and exported-core latency measurements for
+    DeepSeek V4.1 `--draft-head-quantization mxfp8`. Close once SM120/SM121
+    qualification and cross-recipe parity decisions are recorded.

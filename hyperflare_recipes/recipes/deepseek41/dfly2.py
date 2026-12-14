@@ -26,7 +26,10 @@ from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
-from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.vocabulary import (
+    PreparedVocabularyProjection,
+    draft_head_activation_mode,
+)
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from ignition.components.state import gather_rows, gather_rows_three, save_hidden
 from ignition.preparation.persistent import persistent_copy
@@ -350,7 +353,8 @@ class PreparedDFly2Correction:
         self.head = PreparedVocabularyProjection(
             reduced_tpl, head, local_logits_tpl, local_logits_tpl,
             runtime=None, coordinator=coordinator, session=session,
-            name=name + ".head", workspace=workspace, gather=False,
+            name=name + ".head", activation_mode=draft_head_activation_mode(head),
+            workspace=workspace, gather=False,
         ).functional(session=session)
 
     def begin(self, context):

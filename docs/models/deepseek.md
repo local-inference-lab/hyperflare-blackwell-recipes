@@ -37,7 +37,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   packed target cap, 64-graph budget; `--speculative-method dfly2` selects
   DFLY2, max 5 drafts, required for `--draft-body-quantization`). Independent
   draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (retains target
-  BF16 head; extra quantized copy not in initial weight estimate) and
+  BF16 head; extra quantized copy not in initial weight estimate; on
+  SM120/SM121, `mxfp8` proposal heads use `activation_mode="auto"` while
+  uncalibrated `nvfp4` remains `"a16"`) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
