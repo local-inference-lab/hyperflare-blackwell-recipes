@@ -110,12 +110,24 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
 
 
 @dataclass(frozen=True)
+class _DeepSeek41ScaleCompressionParameters(ExpertScaleCompressionParameters):
+    """Clear the implicit CSF default only when the checkpoint declares no scale-compressed encoding (EXL3)."""
+
+    def is_implicit_default(self, context: ParameterContext) -> bool:
+        return (
+            super().is_implicit_default(context)
+            and context.checkpoint is not None
+            and not context.checkpoint.scale_compressed_device_bytes
+        )
+
+
+@dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+    expert_scale_compression: ExpertScaleCompressionParameters = _DeepSeek41ScaleCompressionParameters(
         encoding="csf", implicit_default=True,
     )
     tiered_moe_offload: TieredMoeOffloadParameters = _DeepSeek41OffloadParameters(

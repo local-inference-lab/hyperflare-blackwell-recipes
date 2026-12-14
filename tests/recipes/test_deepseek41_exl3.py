@@ -2250,6 +2250,29 @@ def test_exl3_expert_scale_compression_clears_implicit_csf_and_rejects_explicit_
     with pytest.raises(UsageError, match="--expert-scale-compression csf"):
         resolved_csf.validate(explicit_native_ctx)
 
+    # Native checkpoint with --enable-offload must preserve pre-PR CSF default across CLI adjust_resolved and direct planning.
+    native_ckpt = recipe.RECIPE.checkpoints[0]
+    assert "csf" in native_ckpt.scale_compressed_device_bytes
+    native_offload_params = replace(
+        recipe.RECIPE.parameters,
+        tiered_moe_offload=replace(recipe.RECIPE.parameters.tiered_moe_offload, enabled=True),
+    )
+    native_offload_ctx = ParameterContext(
+        recipe=recipe.RECIPE,
+        checkpoint=native_ckpt,
+        root=native_offload_params,
+        defaults=recipe.RECIPE.parameters,
+        gpus=gpus_2,
+        world_size=2,
+        explicit_flags=frozenset({"--enable-offload"}),
+    )
+    assert not native_offload_params.expert_scale_compression.is_implicit_default(native_offload_ctx)
+    assert native_offload_params.expert_scale_compression.effective_encoding(native_offload_ctx) == "csf"
+    adjusted_native = native_offload_params.tiered_moe_offload.adjust_resolved(
+        native_offload_params, native_offload_ctx
+    )
+    assert adjusted_native.expert_scale_compression.encoding == "csf"
+
 
 def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_sink_cpu() -> None:
     """EXL3 FP16 promotion covers load_tensors (embed/norm -> BF16), keeps vision/aligner biases BF16, and promotes router biases and attn_sink to FP32."""
