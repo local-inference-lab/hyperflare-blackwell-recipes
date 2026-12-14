@@ -1,4 +1,4 @@
-"""Prepared paired circular KV staging into caller-owned FP8 buffers."""
+"""Prepared paired circular KV staging into caller-owned FP8 or BF16 buffers."""
 
 from dataclasses import dataclass
 
@@ -22,10 +22,11 @@ class Query:
     history_dtype: str
     first_position: int
     zero_pad: bool = True
+    output_dtype: str = "float8_e4m3fn"
 
 
 CONTRACT = native_contract(
-    component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,), semantic_version=2
+    component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,), semantic_version=3
 )
 
 
@@ -49,8 +50,9 @@ def _window_stage_kernel(
     CAPACITY: tl.constexpr, WINDOW: tl.constexpr, FIRST_POS: tl.constexpr,
     HEADS: tl.constexpr, DIM: tl.constexpr, DIM_BLOCK: tl.constexpr,
     BLOCK_P: tl.constexpr, HIST_IS_FP8: tl.constexpr, ZERO_PAD: tl.constexpr,
+    OUT_IS_FP8: tl.constexpr = True,
 ):
-    """Copy circular history and append BF16->FP8 candidates into linear staged windows.
+    """Copy circular history and append candidates into linear FP8 or BF16 staged windows.
 
     Grid is ``(cdiv(CAPACITY, BLOCK_P), rows * HEADS, 2)``, where ``program_id(2)`` selects
     key (0) or value (1). When ``ZERO_PAD`` is False, tiles at or beyond ``live_len`` exit
@@ -94,7 +96,8 @@ def _window_stage_kernel(
     out_ptrs = out_ptr + row_i64 * out_sr + ps[:, None].to(tl.int64) * out_sp + head_i64 * out_sh + cols[None, :]
 
     if p0 >= live_len:
-        tl.store(out_ptrs, tl.zeros((BLOCK_P, DIM_BLOCK), dtype=tl.float8e4nv), mask=tile_mask)
+        zero_dtype = tl.float8e4nv if OUT_IS_FP8 else tl.bfloat16
+        tl.store(out_ptrs, tl.zeros((BLOCK_P, DIM_BLOCK), dtype=zero_dtype), mask=tile_mask)
         return
 
     state = tl.load(States + row).to(tl.int64)
@@ -112,8 +115,12 @@ def _window_stage_kernel(
             ring = (first + ps.to(tl.int64)) % WINDOW
             ring = tl.where(ring < 0, ring + WINDOW, ring)
         hist_ptrs = hist_ptr + state * hist_sr + ring[:, None] * hist_sp + head_i64 * hist_sh + cols[None, :]
-        h_u8 = _load_history_u8(hist_ptrs, tile_mask & state_valid, HIST_IS_FP8)
-        tl.store(out_ptrs, h_u8.to(tl.float8e4nv, bitcast=True), mask=tile_mask)
+        if OUT_IS_FP8:
+            h_u8 = _load_history_u8(hist_ptrs, tile_mask & state_valid, HIST_IS_FP8)
+            tl.store(out_ptrs, h_u8.to(tl.float8e4nv, bitcast=True), mask=tile_mask)
+        else:
+            h_bf16 = tl.load(hist_ptrs, mask=tile_mask & state_valid, other=0.0).to(tl.bfloat16)
+            tl.store(out_ptrs, h_bf16, mask=tile_mask)
         return
 
     # Boundary tile mixing history suffix, newly projected BF16 candidates, and optional zero tail.
@@ -125,17 +132,27 @@ def _window_stage_kernel(
     ring = abs_p % WINDOW
     ring = tl.where(ring < 0, ring + WINDOW, ring)
     hist_ptrs = hist_ptr + state * hist_sr + ring[:, None] * hist_sp + head_i64 * hist_sh + cols[None, :]
-    h_u8 = _load_history_u8(hist_ptrs, is_hist[:, None] & col_valid[None, :] & state_valid, HIST_IS_FP8)
 
     q_offset = tl.load(Offsets + row).to(tl.int64)
     cand_row = tl.minimum(tl.maximum(q_offset + abs_p - start, 0), KEY_ROWS - 1)
     cand_ptrs = cand_ptr + cand_row[:, None] * cand_st + head_i64 * cand_sh + cols[None, :]
     cand_mask = is_cand[:, None] & col_valid[None, :]
-    c_u8 = tl.load(cand_ptrs, mask=cand_mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-
-    out_u8 = tl.where(is_hist[:, None], h_u8, tl.where(is_cand[:, None], c_u8, 0))
     store_mask = tile_mask if ZERO_PAD else (is_live[:, None] & col_valid[None, :])
-    tl.store(out_ptrs, out_u8.to(tl.float8e4nv, bitcast=True), mask=store_mask)
+
+    if OUT_IS_FP8:
+        h_u8 = _load_history_u8(hist_ptrs, is_hist[:, None] & col_valid[None, :] & state_valid, HIST_IS_FP8)
+        c_u8 = tl.load(cand_ptrs, mask=cand_mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        out_u8 = tl.where(is_hist[:, None], h_u8, tl.where(is_cand[:, None], c_u8, 0))
+        tl.store(out_ptrs, out_u8.to(tl.float8e4nv, bitcast=True), mask=store_mask)
+    else:
+        h_bf16 = tl.load(hist_ptrs, mask=is_hist[:, None] & col_valid[None, :] & state_valid, other=0.0).to(tl.bfloat16)
+        c_bf16 = tl.load(cand_ptrs, mask=cand_mask, other=0.0).to(tl.bfloat16)
+        out_bf16 = tl.where(
+            is_hist[:, None],
+            h_bf16,
+            tl.where(is_cand[:, None], c_bf16, tl.zeros((BLOCK_P, DIM_BLOCK), dtype=tl.bfloat16)),
+        )
+        tl.store(out_ptrs, out_bf16, mask=store_mask)
 
 
 def _stage_config(rows: int, heads: int, capacity: int, dim: int) -> tuple[int, int, int]:
@@ -167,7 +184,7 @@ def _launch_window_stage(
         ok_sr, ok_sp, ok_sh, ov_sr, ov_sp, ov_sh,
         history_key.shape[0], key.shape[0],
         capacity, window, first_position, heads, dim, dim_block, block_p,
-        history_key.dtype == torch.float8_e4m3fn, zero_pad,
+        history_key.dtype == torch.float8_e4m3fn, zero_pad, output_key.dtype == torch.float8_e4m3fn,
         num_warps=num_warps,
     )
 
@@ -197,7 +214,7 @@ _OPERAND_RANKS = (4, 4, 3, 3, 4, 4, 1, 1, 1, 1, 1)
 
 
 class PreparedWindowStaging:
-    """Gather paired history and candidates with BF16 selection and FP8 saturation."""
+    """Gather paired history and candidates into staged FP8 or BF16 windows."""
 
     def __init__(self, history_key, history_value, key, value, output_key, output_value, metadata, *,
                  counts=None, first_position=0, zero_pad=True, session, name):
@@ -213,11 +230,12 @@ class PreparedWindowStaging:
                 or history_key.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
                 or history_value.dtype != history_key.dtype or output_key.shape != output_value.shape
                 or output_key.ndim != 4 or output_key.shape[2:] != key.shape[1:]
-                or output_key.dtype != torch.float8_e4m3fn or output_value.dtype != output_key.dtype
+                or output_key.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+                or output_value.dtype != output_key.dtype
                 or output_key.shape[0] * output_key.shape[1] % rows or output_key.numel() == 0
                 or rows * key.shape[1] > 65535
-                or type(first_position) is not int or type(zero_pad) is not bool):
-            raise ValueError("window staging requires matching positive BF16 candidates, BF16/FP8 history and FP8 output geometry")
+                or type(first_position) is not int or first_position < 0 or type(zero_pad) is not bool):
+            raise ValueError("window staging requires matching positive BF16 candidates, BF16/FP8 history and output geometry, and non-negative first_position")
         capacity = output_key.shape[0] * output_key.shape[1] // rows
         self.page_shapes = tuple(output_key.shape), tuple(output_value.shape)
         outputs = tuple(t.view(rows, capacity, *key.shape[1:]) for t in (output_key, output_value))
@@ -249,7 +267,8 @@ class PreparedWindowStaging:
         if session is not None:
             # RecordedPreparationSession.tune() requires at least one declared request when staging is prepared standalone.
             q = Query(key.shape[1], key.shape[2], capacity, self.window,
-                      str(history_key.dtype).removeprefix("torch."), first_position, zero_pad)
+                      str(history_key.dtype).removeprefix("torch."), first_position, zero_pad,
+                      str(output_key.dtype).removeprefix("torch."))
             self.plan = native_plan(contract=CONTRACT, query=q, device=key.device,
                                     scratch_bytes=lambda t: 0, materialize=lambda t: None)
             declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(run=lambda: None)),))

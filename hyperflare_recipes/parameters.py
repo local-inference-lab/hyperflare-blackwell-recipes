@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -893,13 +894,16 @@ class KvCacheDtypeParameters(ParameterGroup):
         dict_key="kv_cache_dtype",
         scope=ParameterScope.DEPLOYMENT,
         default_label="fp8",
-        help="precision of paged global KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
-             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity)",
+        help="precision of KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
+             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity);"
+             " bf16 uses native 16-bit BF16 KV storage",
         status_label=lambda v: f"KV cache {v.upper()}" if v != "fp8" else None,
     )
     supported_dtypes: tuple[str, ...] = ("fp8", "nvfp4")
     # Per-rank FP8 byte counts of the global target KV planes quantized to nvfp4_4o6k, keyed by world_size.
     nvfp4_global_page_bytes: tuple[tuple[int, int], ...] = ()
+    # Picklable callback mapping (fp8_costs, ParameterContext) -> (bf16_state_row_bytes, bf16_page_bytes).
+    bf16_rank_costs_fn: Callable[[Any, ParameterContext], tuple[int, int]] | None = None
 
     def __post_init__(self):
         if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
@@ -911,6 +915,8 @@ class KvCacheDtypeParameters(ParameterGroup):
             if world_size in seen_worlds:
                 raise ValueError(f"duplicate nvfp4_global_page_bytes entry for world_size={world_size}")
             seen_worlds.add(world_size)
+        if self.bf16_rank_costs_fn is not None and not callable(self.bf16_rank_costs_fn):
+            raise TypeError("bf16_rank_costs_fn must be callable or None")
 
     def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
         assert context.world_size is not None
@@ -922,8 +928,28 @@ class KvCacheDtypeParameters(ParameterGroup):
             )
         return global_fp8_bytes
 
+    def _require_bf16_rank_costs_fn(self, context: ParameterContext) -> Callable[[Any, ParameterContext], tuple[int, int]]:
+        if self.bf16_rank_costs_fn is None:
+            raise UsageError(
+                f"--kv-cache-dtype bf16 has no declared BF16 cost mapping for {context.alias}"
+            )
+        return self.bf16_rank_costs_fn
+
+    def _bf16_costs_for(self, costs: Any, context: ParameterContext) -> tuple[int, int]:
+        fn = self._require_bf16_rank_costs_fn(context)
+        bf16_row, bf16_page = fn(costs, context)
+        if type(bf16_row) is not int or type(bf16_page) is not int or bf16_row <= 0 or bf16_page <= 0:
+            raise ValueError(
+                f"bf16_rank_costs_fn must return positive (state_row_bytes, page_bytes) ints,"
+                f" got ({bf16_row!r}, {bf16_page!r})"
+            )
+        return bf16_row, bf16_page
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.dtype == "bf16":
+            self._require_bf16_rank_costs_fn(context)
+            return
         if self.dtype != "nvfp4":
             return
         if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
@@ -938,6 +964,9 @@ class KvCacheDtypeParameters(ParameterGroup):
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         costs = super().adjust_rank_costs(costs, context)
+        if self.dtype == "bf16":
+            bf16_row, bf16_page = self._bf16_costs_for(costs, context)
+            return replace(costs, state_row_bytes=bf16_row, page_bytes=bf16_page)
         if self.dtype != "nvfp4" or context.world_size is None:
             return costs
         saved = self._global_fp8_page_bytes(context) * 7 // 16

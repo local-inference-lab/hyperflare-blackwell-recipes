@@ -155,6 +155,11 @@ class PreparedAttention:
         self.staged_pages = None
         self.history_key = None
         self.history_value = None
+        kv_dtype = pool.kv_dtype
+        is_bf16_kv = kv_dtype == torch.bfloat16
+        k_descale_arg = None if is_bf16_kv else k_descale
+        unit_scale_arg = None if is_bf16_kv else unit_scale
+        self.prefill_query_scale = math.sqrt(self.dim) if is_bf16_kv else None
         if self.is_sliding:
             history_key, history_value = pool.attention(layer, config, shard=shard)
             self.history_key, self.history_value = history_key, history_value
@@ -164,8 +169,8 @@ class PreparedAttention:
                 if batch != 1:
                     raise ValueError("Gemma 4 sliding prefill requires batch size 1")
                 pages = (tokens + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
-                staged_key = zeros("staged_key", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=torch.float8_e4m3fn)
-                staged_value = zeros("staged_value", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=torch.float8_e4m3fn)
+                staged_key = zeros("staged_key", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=kv_dtype)
+                staged_value = zeros("staged_value", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=kv_dtype)
                 staged_lengths = zeros("staged_lengths", (batch,), dtype=torch.int32)
                 self.staged_pages = persistent_copy(
                     torch.arange(pages, dtype=torch.int32, device=source.device).view(batch, -1)
@@ -199,8 +204,8 @@ class PreparedAttention:
                     workspace=workspace,
                     caller_owned_placeholders=True,
                     tuning_page_count=pages,
-                    k_descale=k_descale,
-                    v_descale=unit_scale,
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
                 )
             elif mode in ("decode", "verify"):
                 if not self.shared_kv:
@@ -241,8 +246,8 @@ class PreparedAttention:
                     cache_metadata.slots,
                     session=session,
                     name=name + ".cache_write_v",
-                    k_scale=unit_scale,
-                    v_scale=unit_scale,
+                    k_scale=unit_scale_arg,
+                    v_scale=unit_scale_arg,
                     caller_owned_placeholders=True,
                 )
                 self.writer_k = PreparedPagedKVWriter(
@@ -253,8 +258,8 @@ class PreparedAttention:
                     cache_metadata.slots,
                     session=session,
                     name=name + ".cache_write_k",
-                    k_scale=unit_scale,
-                    v_scale=unit_scale,
+                    k_scale=unit_scale_arg,
+                    v_scale=unit_scale_arg,
                     caller_owned_placeholders=True,
                 )
             self.attention = None
@@ -279,8 +284,8 @@ class PreparedAttention:
                     workspace=workspace,
                     caller_owned_placeholders=True,
                     tuning_page_count=int(pool.memory_capacity[1].item()),
-                    k_descale=k_descale,
-                    v_descale=unit_scale,
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
                 )
                 self.attention_hi = PreparedPagedAttention(
                     self.q,
@@ -298,8 +303,8 @@ class PreparedAttention:
                     workspace=workspace,
                     caller_owned_placeholders=True,
                     tuning_page_count=int(pool.memory_capacity[1].item()),
-                    k_descale=k_descale,
-                    v_descale=unit_scale,
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
                 )
             else:
                 self.attention = PreparedWidePagedDecode(
@@ -312,8 +317,9 @@ class PreparedAttention:
                     metadata.query_start_loc,
                     self.attended.view(tokens, self.heads, self.dim),
                     width=width,
-                    k_descale=k_descale,
-                    v_descale=unit_scale,
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
+                    softmax_scale=1.0 if is_bf16_kv else None,
                     session=session,
                     workspace=workspace,
                     name=name + ".attention",
@@ -382,8 +388,9 @@ class PreparedAttention:
                 staged_lengths = torch.where(
                     metadata.lengths > 0, metadata.starts.clamp(max=self.window).int() + metadata.lengths, 0
                 )
+                paged_query = query if self.prefill_query_scale is None else query * self.prefill_query_scale
                 attended = self.attention(
-                    query,
+                    paged_query,
                     k_cache=staged_key,
                     v_cache=staged_value,
                     page_table=self.staged_pages,
@@ -422,8 +429,9 @@ class PreparedAttention:
             if self.attention is not None:
                 attended = self.attention(query, **arguments)
             else:
-                lo = self.attention_lo(query, **arguments)
-                hi = self.attention_hi(query, **arguments)
+                paged_query = query if self.prefill_query_scale is None else query * self.prefill_query_scale
+                lo = self.attention_lo(paged_query, **arguments)
+                hi = self.attention_hi(paged_query, **arguments)
                 attended = torch.cat((lo, hi), dim=-1)
         return self.reduce(self.o_proj(attended.reshape(tokens, -1)))
 

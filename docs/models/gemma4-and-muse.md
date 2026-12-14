@@ -22,10 +22,16 @@
   rather than publisher-bundled templates (see
   [sampling and frontend assets](../model-development.md#sampling-and-frontend-assets)).
 - **Flags and sliding KV storage:** Non-shared sliding-window layers store
-  history in fixed-size per-continuation circular FP8 E4M3 rings (`405 MiB`/row
-  on 31B TP1), keeping paged KV storage global-only. `--packed-prefill` and
-  `--mixed-prefill` are rejected with circular sliding-window KV;
-  `--native-dense-activations` remains available.
+  history in fixed-size per-continuation circular rings (`405 MiB`/row in FP8
+  E4M3 or `810 MiB`/row in BF16 on 31B TP1), keeping paged KV storage
+  global-only (`5 MiB`/page in FP8 E4M3 or `10 MiB`/page in BF16 on 31B TP1).
+  `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default) or native 16-bit
+  BF16 KV storage, avoiding FP8 KV quantization error at 2× KV byte cost and
+  reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
+  (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
+  `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
+  `--packed-prefill` and `--mixed-prefill` are rejected with circular
+  sliding-window KV; `--native-dense-activations` remains available.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.

@@ -7,6 +7,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+import pickle
 import struct
 
 import pytest
@@ -1136,4 +1137,225 @@ def test_gemma4_parameters_validate_allows_none_mixed_prefill():
     from hyperflare_recipes.recipes.gemma4.recipe import Gemma4Parameters
 
     Gemma4Parameters().validate(ParameterContext())
+
+
+def test_bf16_kv_rank_costs_and_parameters():
+    """Verify --kv-cache-dtype bf16 adjusts RankCosts byte-accurately across declared and replacement Gemma 4 geometries."""
+    from ignition.declaration import Checkpoint, RankCosts
+    from ignition.parameters import ParameterContext, UsageError
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.parameters import KvCacheDtypeParameters
+    from hyperflare_recipes.recipes.gemma4.pool import continuation_layout, page_bytes
+
+    variants = (
+        ("gemma-4-e2b", _e2b_raw()),
+        ("gemma-4-e4b", _e4b_raw()),
+        ("gemma-4-12b", _gemma4_12b_raw()),
+        ("gemma-4-26b-a4b", _moe_26b_raw()),
+        ("gemma-4-31b", _dense_31b_raw()),
+    )
+    for alias, raw in variants:
+        model = resolve(alias)
+        assert model.recipe.parameters.kv_cache_dtype.dtype == "fp8"
+        cfg = ModelConfig.from_dict(raw)
+        for tp in (1, 2, 4):
+            shard = TensorParallelShard(0, tp)
+            gpus = tuple(
+                planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0))
+                for i in range(tp)
+            )
+            bf16_params = replace(
+                model.recipe.parameters,
+                max_concurrency=4,
+                speculation=None,
+                kv_cache_dtype=replace(model.recipe.parameters.kv_cache_dtype, dtype="bf16"),
+            )
+            plan = planning.fit(model.recipe, model.checkpoint, gpus, parameters=bf16_params, reserve_bytes=0)
+            expected_row = continuation_layout(cfg, shard, kv_dtype=torch.bfloat16).row_bytes
+            expected_page = page_bytes(cfg, shard, kv_dtype=torch.bfloat16)
+            assert plan.costs.state_row_bytes == expected_row, f"{alias} TP{tp} row mismatch"
+            assert plan.costs.page_bytes == expected_page, f"{alias} TP{tp} page mismatch"
+            assert plan.to_dict()["kv_cache_dtype"] == "bf16"
+
+    # Unregistered replacement geometry (e.g. 72-layer depth-upscaled 31B): exact pages, conservative row bound.
+    upscaled_raw = _dense_31b_raw()
+    upscaled_raw["text_config"]["num_hidden_layers"] = 72
+    upscaled_raw["text_config"]["layer_types"] = [
+        "full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(72)
+    ]
+    upscaled_cfg = ModelConfig.from_dict(upscaled_raw)
+    base_31b = resolve("gemma-4-31b")
+    upscaled_ranks = {
+        tp: RankCosts(
+            continuation_layout(upscaled_cfg, TensorParallelShard(0, tp), kv_dtype=torch.float8_e4m3fn).row_bytes,
+            page_bytes(upscaled_cfg, TensorParallelShard(0, tp), kv_dtype=torch.float8_e4m3fn),
+            4 << 30,
+        )
+        for tp in (1, 2, 4)
+    }
+    upscaled_ckpt = Checkpoint(
+        alias="spectre-37b-replacement",
+        repository="TheDrummer/Spectre-37B-v1",
+        revision="rev",
+        architecture="Gemma4ForConditionalGeneration",
+        stored_bytes=74_261_399_280,
+        device_bytes=74_261_399_280,
+        draft_bytes=939_037_192,
+        ranks=upscaled_ranks,
+        plain_ranks=upscaled_ranks,
+    )
+    fixed_tail_overhead = ((2 * 5376 + 255) // 256) * 256 + 256  # align256(last_hidden) + align256(consumed_tokens)
+    for tp in (1, 2, 4):
+        shard = TensorParallelShard(0, tp)
+        gpus = tuple(
+            planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0))
+            for i in range(tp)
+        )
+        bf16_params = replace(
+            base_31b.recipe.parameters,
+            max_concurrency=4,
+            speculation=None,
+            kv_cache_dtype=replace(base_31b.recipe.parameters.kv_cache_dtype, dtype="bf16"),
+        )
+        round_tripped_params = pickle.loads(pickle.dumps(bf16_params))
+        plan = planning.fit(base_31b.recipe, upscaled_ckpt, gpus, parameters=round_tripped_params, reserve_bytes=0)
+        expected_row = continuation_layout(upscaled_cfg, shard, kv_dtype=torch.bfloat16).row_bytes
+        expected_page = page_bytes(upscaled_cfg, shard, kv_dtype=torch.bfloat16)
+        assert plan.costs.page_bytes == expected_page
+        assert plan.costs.state_row_bytes == expected_row + fixed_tail_overhead >= expected_row
+        assert plan.to_dict()["kv_cache_dtype"] == "bf16"
+
+    # Unconfigured recipes with no bf16_rank_costs_fn and non-positive costs must fail closed.
+    model = resolve("gemma-4-31b-nvfp4")
+    unconfigured = KvCacheDtypeParameters(supported_dtypes=("fp8", "bf16"), dtype="bf16")
+    ctx = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)
+    with pytest.raises(UsageError, match="no declared BF16 cost mapping"):
+        unconfigured.validate(ctx)
+    with pytest.raises(UsageError, match="no declared BF16 cost mapping"):
+        unconfigured.adjust_rank_costs(RankCosts(424_684_288, 5_242_880, 4 << 30), ctx)
+
+    bf16_group = replace(model.recipe.parameters.kv_cache_dtype, dtype="bf16")
+    with pytest.raises(UsageError, match="requires positive FP8 rank costs"):
+        bf16_group.adjust_rank_costs(RankCosts(0, 5_242_880, 4 << 30), ctx)
+    with pytest.raises(TypeError, match="bf16_rank_costs_fn must be callable"):
+        KvCacheDtypeParameters(supported_dtypes=("fp8", "bf16"), bf16_rank_costs_fn="invalid")  # type: ignore[arg-type]
+
+
+def test_bf16_kv_codec_layout_classifies_uint8_global_pages_and_rings_as_bfloat16():
+    """Verify BF16 Gemma 4 KV pools classify uint8 global pages (kv_heads 1/2/4) and BF16 rings as BFLOAT16."""
+    from types import SimpleNamespace
+
+    from google.protobuf.json_format import ParseDict
+    from ignition.components.state import StateLayout
+    from ignition.preparation import contract as c
+    from ignition.preparation import runtime_core_pb2 as wire
+
+    from hyperflare_recipes.recipes.gemma4 import contract as gemma4_contract
+    from hyperflare_recipes.recipes.gemma4.config import PAGE_TOKENS
+
+    enc = c.CodecEncoding
+    for kv_heads in (1, 2, 4):
+        bf16_layout = StateLayout.from_specs([
+            ("layer0.key", (PAGE_TOKENS * kv_heads * 512 * 2,), torch.uint8),
+            ("layer0.value_lo", (PAGE_TOKENS * kv_heads * 256 * 2,), torch.uint8),
+            ("layer0.value_hi", (PAGE_TOKENS * kv_heads * 256 * 2,), torch.uint8),
+            ("layer1.key", (1024, 4, 256), torch.bfloat16),
+            ("layer1.value", (1024, 4, 256), torch.bfloat16),
+            ("last_hidden", (5376,), torch.bfloat16),
+            ("consumed_tokens", (1,), torch.int64),
+        ])
+        bf16_pages = {
+            "layer0.key": torch.zeros((2, PAGE_TOKENS * kv_heads * 512 * 2), dtype=torch.uint8),
+            "layer0.value_lo": torch.zeros((2, PAGE_TOKENS * kv_heads * 256 * 2), dtype=torch.uint8),
+            "layer0.value_hi": torch.zeros((2, PAGE_TOKENS * kv_heads * 256 * 2), dtype=torch.uint8),
+        }
+        bf16_pool = SimpleNamespace(layout=bf16_layout, pages=bf16_pages, kv_dtype=torch.bfloat16)
+        bf16_buffers = {}
+        bf16_parsed = ParseDict(
+            gemma4_contract.prepare({}, bf16_buffers, bf16_pool, vocabulary=262144),
+            wire.ModelContract(),
+        )
+        bf16_key = {(f.buffer, f.offset): enc(f.encoding) for f in bf16_parsed.cache.codec_layout.fields}
+        for name in ("layer0.key", "layer0.value_lo", "layer0.value_hi", "layer1.key", "layer1.value"):
+            assert bf16_key[("state_pool", bf16_layout.region(name).offset)] == enc.BFLOAT16
+        for name in ("cache.layer0.key", "cache.layer0.value_lo", "cache.layer0.value_hi"):
+            assert bf16_key[(name, 0)] == enc.BFLOAT16
+
+    fp8_layout = StateLayout.from_specs([
+        ("layer0.key", (PAGE_TOKENS * 512,), torch.uint8),
+        ("layer0.value_lo", (PAGE_TOKENS * 256,), torch.uint8),
+        ("layer1.key", (PAGE_TOKENS * 2 * 512,), torch.uint8),
+        ("layer1.value_lo", (PAGE_TOKENS * 2 * 256,), torch.uint8),
+        ("layer2.key", (PAGE_TOKENS * 4 * 512,), torch.uint8),
+        ("last_hidden", (5376,), torch.bfloat16),
+        ("consumed_tokens", (1,), torch.int64),
+    ])
+    fp8_pages = {
+        "layer0.key": torch.zeros((2, PAGE_TOKENS * 512), dtype=torch.uint8),
+        "layer0.value_lo": torch.zeros((2, PAGE_TOKENS * 256), dtype=torch.uint8),
+        "layer1.key": torch.zeros((2, PAGE_TOKENS * 2 * 512), dtype=torch.uint8),
+        "layer1.value_lo": torch.zeros((2, PAGE_TOKENS * 2 * 256), dtype=torch.uint8),
+        "layer2.key": torch.zeros((2, PAGE_TOKENS * 4 * 512), dtype=torch.uint8),
+    }
+    fp8_pool = SimpleNamespace(layout=fp8_layout, pages=fp8_pages)
+    fp8_buffers = {}
+    fp8_parsed = ParseDict(
+        gemma4_contract.prepare({}, fp8_buffers, fp8_pool, vocabulary=262144),
+        wire.ModelContract(),
+    )
+    fp8_key = {(f.buffer, f.offset): enc(f.encoding) for f in fp8_parsed.cache.codec_layout.fields}
+    assert fp8_key[("cache.layer0.key", 0)] == enc.FP8_PAGE_512
+    assert fp8_key[("cache.layer0.value_lo", 0)] == enc.BYTES
+    assert fp8_key[("cache.layer1.key", 0)] == enc.BYTES
+    assert fp8_key[("cache.layer1.value_lo", 0)] == enc.FP8_PAGE_512
+    assert fp8_key[("cache.layer2.key", 0)] == enc.BYTES
+
+
+def test_bf16_kv_cli_parse_args():
+    """Verify CLI parse_args accepts --kv-cache-dtype bf16 on Gemma 4 and rejects unsupported combinations."""
+    from hyperflare_recipes.recipes import recipes as official_recipes
+    from ignition.cli import parse_args, preparation
+
+    resolved_31b = resolve("gemma-4-31b")
+    bf16_args = parse_args(
+        ["export", "gemma-4-31b", "--gpus", "0", "--no-mtp", "--kv-cache-dtype", "bf16"],
+        recipes=official_recipes(),
+    )
+    bf16_params = preparation.resolve_parameters(resolved_31b, bf16_args)
+    assert bf16_params.kv_cache_dtype.dtype == "bf16"
+
+    with pytest.raises(SystemExit) as bad_31b:
+        parse_args(["export", "gemma-4-31b", "--kv-cache-dtype", "nvfp4"], recipes=official_recipes())
+    assert bad_31b.value.code == 2
+
+    with pytest.raises(SystemExit) as bad_nvfp4_only:
+        parse_args(["export", "nemotron-bolt-24gb", "--kv-cache-dtype", "bf16"], recipes=official_recipes())
+    assert bad_nvfp4_only.value.code == 2
+
+
+def test_preparation_config_validates_kv_cache_dtype_eagerly():
+    """Verify Gemma 4 PreparationConfig validates kv_cache_dtype in __post_init__ without loading weights."""
+    from hyperflare_recipes.recipes.gemma4 import bootstrap
+    from hyperflare_recipes.recipes.gemma4.pool import resolve_kv_dtype
+
+    for bad in ("nvfp4", "int4", "bfloat16", "float8_e4m3fn"):
+        bad_params = replace(
+            RECIPE.parameters,
+            kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype=bad),
+        )
+        with pytest.raises(ValueError, match="Gemma 4 KV cache dtype must be fp8 or bf16"):
+            bootstrap.PreparationConfig(parameters=bad_params)
+
+    for good in ("fp8", "bf16"):
+        good_params = replace(
+            RECIPE.parameters,
+            speculation=None,
+            kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype=good),
+        )
+        cfg = bootstrap.PreparationConfig(parameters=good_params)
+        assert cfg.kv_cache_dtype == good
+
+    assert resolve_kv_dtype(torch.float8_e4m3fn) == torch.float8_e4m3fn
+    assert resolve_kv_dtype(torch.bfloat16) == torch.bfloat16
 

@@ -27,7 +27,8 @@ def test_declaration_examples_share_shapes_without_aliasing_operator_roles():
 
 @pytest.mark.parametrize("route", ["sliding", "wide_decode", "split_prefill"])
 @pytest.mark.parametrize("shared", [False, True])
-def test_attention_passes_local_queries_and_runtime_cache_operands(monkeypatch, route, shared):
+@pytest.mark.parametrize("prefill_query_scale", [None, 2.0])
+def test_attention_passes_local_queries_and_runtime_cache_operands(monkeypatch, route, shared, prefill_query_scale):
     from hyperflare_recipes.recipes.gemma4 import attention as attention_module
 
     sliding = route == "sliding"
@@ -36,6 +37,7 @@ def test_attention_passes_local_queries_and_runtime_cache_operands(monkeypatch, 
     attention.shared_kv, attention.is_sliding = shared, sliding
     attention.mode, attention.window = "decode", 4
     attention.frozen_kv = attention.is_sliding_donor = False
+    attention.prefill_query_scale = prefill_query_scale
     attention.eps = 1e-6
     attention.q_norm = attention.k_norm = torch.ones(4)
     attention.q_proj = lambda source: source.clone()
@@ -91,16 +93,22 @@ def test_attention_passes_local_queries_and_runtime_cache_operands(monkeypatch, 
         sliding_donor=[torch.zeros(2, 1, 4), torch.zeros(2, 1, 4)] if shared else None,
     )
     expected = rms_norm(source.view(2, 2, 4), attention.q_norm, attention.eps)
-    assert torch.equal(output, expected.flatten(1))
+    expected_global_query = (
+        expected * prefill_query_scale
+        if route == "split_prefill" and prefill_query_scale is not None
+        else expected
+    )
+    assert torch.equal(output, expected_global_query.flatten(1))
     assert len(written) == (0 if sliding or shared else 2)
     assert len(committed) == (1 if sliding and not shared else 0)
     assert all(torch.equal(row[2], bindings.slots) for row in written)
     expected_calls = 2 if route == "split_prefill" else 1
     assert len(queries) == expected_calls
-    assert all(torch.equal(query, expected) for query in queries)
+    assert all(torch.equal(query, expected_global_query) for query in queries)
 
 
-def test_circular_sliding_attention_prefill_stages_and_commits(monkeypatch):
+@pytest.mark.parametrize("prefill_query_scale", [None, 2.0])
+def test_circular_sliding_attention_prefill_stages_and_commits(monkeypatch, prefill_query_scale):
     from hyperflare_recipes.recipes.gemma4 import attention as attention_module
 
     attention = PreparedAttention.__new__(PreparedAttention)
@@ -108,6 +116,7 @@ def test_circular_sliding_attention_prefill_stages_and_commits(monkeypatch):
     attention.shared_kv, attention.is_sliding = False, True
     attention.mode, attention.window = "prefill", 4
     attention.frozen_kv = attention.is_sliding_donor = False
+    attention.prefill_query_scale = prefill_query_scale
     attention.eps = 1e-6
     attention.q_norm = attention.k_norm = torch.ones(4)
     attention.q_proj = lambda source: source.clone()
@@ -115,16 +124,16 @@ def test_circular_sliding_attention_prefill_stages_and_commits(monkeypatch):
     attention.v_proj = None
     attention.o_proj = lambda source: source
     attention.reduce = lambda source: source
-    attention.history_key = torch.zeros((2, 4, 1, 4), dtype=torch.float8_e4m3fn)
-    attention.history_value = torch.zeros((2, 4, 1, 4), dtype=torch.float8_e4m3fn)
+    attention.history_key = torch.zeros((2, 4, 1, 4), dtype=torch.bfloat16 if prefill_query_scale else torch.float8_e4m3fn)
+    attention.history_value = torch.zeros((2, 4, 1, 4), dtype=torch.bfloat16 if prefill_query_scale else torch.float8_e4m3fn)
     attention.staged_pages = torch.tensor([[0]])
-    staged_k = torch.zeros((1, 4, 1, 4), dtype=torch.float8_e4m3fn)
-    staged_v = torch.zeros((1, 4, 1, 4), dtype=torch.float8_e4m3fn)
+    staged_k = torch.zeros((1, 4, 1, 4), dtype=attention.history_key.dtype)
+    staged_v = torch.zeros((1, 4, 1, 4), dtype=attention.history_key.dtype)
     attention.staging = lambda key, value, *, metadata: (staged_k, staged_v)
     seen, committed = [], []
 
     def fake_attend(query, *, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q):
-        seen.append((k_cache, v_cache, page_table, cache_seqlens.clone(), cu_seqlens_q))
+        seen.append((query.clone(), k_cache, v_cache, page_table, cache_seqlens.clone(), cu_seqlens_q))
         return query
 
     monkeypatch.setattr(attention_module, "commit_circular_kv", lambda *a: committed.append(a))
@@ -138,8 +147,12 @@ def test_circular_sliding_attention_prefill_stages_and_commits(monkeypatch):
     bindings = SimpleNamespace(slots=torch.tensor([384, 385]), lengths=torch.tensor([2]))
     source = torch.arange(16).reshape(2, 8).to(torch.bfloat16)
     attention(source, torch.ones(2, 4), torch.zeros(2, 4), metadata=metadata, cache_metadata=bindings)
-    assert len(seen) == 1 and seen[0][0] is staged_k and seen[0][1] is staged_v
-    assert seen[0][2] is attention.staged_pages and torch.equal(seen[0][3], torch.tensor([6], dtype=torch.int32))
+    expected_q = rms_norm(source.view(2, 2, 4), attention.q_norm, attention.eps)
+    if prefill_query_scale is not None:
+        expected_q = expected_q * prefill_query_scale
+    assert len(seen) == 1 and torch.equal(seen[0][0], expected_q)
+    assert seen[0][1] is staged_k and seen[0][2] is staged_v
+    assert seen[0][3] is attention.staged_pages and torch.equal(seen[0][4], torch.tensor([6], dtype=torch.int32))
     assert len(committed) == 1
 
 
@@ -435,7 +448,10 @@ def test_prepared_sliding_attention_rejects_extend_mode(monkeypatch):
         "k_proj": SimpleNamespace(),
         "o_proj": SimpleNamespace(),
     }
-    pool = SimpleNamespace(attention=lambda layer, cfg, shard=None: (torch.zeros(2, 4, 1, 4), torch.zeros(2, 4, 1, 4)))
+    pool = SimpleNamespace(
+        kv_dtype=torch.float8_e4m3fn,
+        attention=lambda layer, cfg, shard=None: (torch.zeros(2, 4, 1, 4), torch.zeros(2, 4, 1, 4)),
+    )
     metadata = SimpleNamespace(lengths=torch.ones(1, dtype=torch.int32))
     with pytest.raises(ValueError, match="does not support mode='extend'"):
         PreparedAttention(
@@ -456,3 +472,76 @@ def test_prepared_sliding_attention_rejects_extend_mode(monkeypatch):
             unit_scale=torch.ones(1),
             k_descale=torch.ones(1),
         )
+
+
+def test_prepared_global_bf16_attention_constructor_wires_wide_decode_and_split_prefill(monkeypatch):
+    import math
+    from hyperflare_recipes.recipes.gemma4 import attention as attention_module
+
+    monkeypatch.setattr(attention_module, "prepare_projection", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(attention_module, "PreparedAllReduce", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(attention_module, "declaration_tensor", lambda ex, role, shape, dtype, dev: torch.zeros(shape, dtype=dtype, device=dev))
+    monkeypatch.setattr(attention_module, "PreparedPagedKVWriter", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None, kw=kw))
+
+    wide_calls, paged_calls = [], []
+
+    class _FakeOp:
+        def __init__(self, sink, *args, **kwargs):
+            sink.append(kwargs)
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(attention_module, "PreparedWidePagedDecode", lambda *a, **kw: _FakeOp(wide_calls, *a, **kw))
+    monkeypatch.setattr(attention_module, "PreparedPagedAttention", lambda *a, **kw: _FakeOp(paged_calls, *a, **kw))
+
+    config = SimpleNamespace(
+        rms_norm_eps=1e-6,
+        hidden=8,
+        sliding_window=4,
+        sliding_donor_layer=0,
+        is_sliding=lambda layer: False,
+        is_kv_shared=lambda layer: False,
+        local_heads=lambda shard: 2,
+        local_kv_heads=lambda layer, shard: 1,
+        layer_head_dim=lambda layer: 8,
+    )
+    weights = {
+        "q_norm": torch.ones(8),
+        "k_norm": torch.ones(8),
+        "q_proj": SimpleNamespace(),
+        "k_proj": SimpleNamespace(),
+        "v_proj": SimpleNamespace(),
+        "o_proj": SimpleNamespace(),
+    }
+    pool = SimpleNamespace(
+        kv_dtype=torch.bfloat16,
+        memory_capacity=torch.tensor([0, 4]),
+        attention=lambda layer, cfg, shard=None: (
+            torch.zeros(4, 16, 1, 8, dtype=torch.bfloat16),
+            torch.zeros(4, 16, 1, 4, dtype=torch.bfloat16),
+            torch.zeros(4, 16, 1, 4, dtype=torch.bfloat16),
+        ),
+    )
+    metadata = SimpleNamespace(page_table=torch.zeros((1, 4), dtype=torch.int32), lengths=torch.ones(1, dtype=torch.int32), query_start_loc=torch.arange(2, dtype=torch.int32))
+    cache_metadata = SimpleNamespace(slots=torch.zeros(2, dtype=torch.int64), lengths=torch.ones(1, dtype=torch.int32))
+
+    dec = PreparedAttention(
+        5, weights, config, torch.zeros(2, 8, dtype=torch.bfloat16), metadata, pool, mode="decode",
+        session=None, runtime=None, coordinator=None, workspace=None, name="layer5", examples={},
+        cache_metadata=cache_metadata, unit_scale=torch.ones(1), k_descale=torch.ones(1),
+    )
+    assert len(wide_calls) == 1
+    assert wide_calls[0]["k_descale"] is None
+    assert wide_calls[0]["v_descale"] is None
+    assert wide_calls[0]["softmax_scale"] == 1.0
+    assert dec.prefill_query_scale == pytest.approx(math.sqrt(8))
+
+    pre = PreparedAttention(
+        5, weights, config, torch.zeros(2, 8, dtype=torch.bfloat16), metadata, pool, mode="prefill",
+        session=None, runtime=None, coordinator=None, workspace=None, name="layer5", examples={},
+        cache_metadata=cache_metadata, unit_scale=torch.ones(1), k_descale=torch.ones(1),
+    )
+    assert len(paged_calls) == 2
+    assert all(call["k_descale"] is None and call["v_descale"] is None for call in paged_calls)
+    assert pre.prefill_query_scale == pytest.approx(math.sqrt(8))

@@ -178,9 +178,9 @@ def test_gemma4_bootstrap_scopes_strict_transient_around_weight_load_only(monkey
     monkeypatch.setattr(
         bootstrap,
         "continuation_layout",
-        lambda cfg, shard: SimpleNamespace(snapshot_capacity=lambda b: 4, row_bytes=1024),
+        lambda cfg, shard, **_kw: SimpleNamespace(snapshot_capacity=lambda b: 4, row_bytes=1024),
     )
-    monkeypatch.setattr(bootstrap, "page_bytes", lambda cfg, shard: 1024)
+    monkeypatch.setattr(bootstrap, "page_bytes", lambda cfg, shard, **_kw: 1024)
 
     def _fake_load(*args, **kwargs):
         events.append(("load_weights", storage.depth))

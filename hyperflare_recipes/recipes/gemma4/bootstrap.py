@@ -83,7 +83,7 @@ from .frontend import chat_template_asset
 from .config import PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
-from .pool import ContinuationPool, continuation_layout, page_bytes
+from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .speculative import PreparedContext, PreparedMixedRound, PreparedRound
 from .weights import ModelWeights
 from .recipe import Gemma4Parameters, RECIPE
@@ -154,6 +154,14 @@ class PreparationConfig(BasePreparationConfig):
         return max((mixed_sample_rows(b, w) for _, b, w, _ in self.mixed_shapes), default=0)
 
     @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype.dtype
+
+    @property
+    def kv_dtype(self) -> torch.dtype:
+        return resolve_kv_dtype(self.kv_cache_dtype)
+
+    @property
     def speculative_shapes(self):
         return (
             speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
@@ -190,6 +198,7 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Gemma4Parameters):
             raise TypeError("Gemma 4 PreparationConfig requires Gemma4Parameters")
+        resolve_kv_dtype(self.kv_cache_dtype)
         if self.draft_checkpoint is not None and self.parameters.speculation is None:
             raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (self.draft_checkpoint is None
@@ -385,7 +394,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
     if config.prefill_chunk_size > effective_context:
         raise ValueError("Gemma 4 prefill chunk size exceeds the checkpoint's max_position_embeddings")
-    layout = continuation_layout(weights.config, shard)
+    kv_dtype = config.kv_dtype
+    layout = continuation_layout(weights.config, shard, kv_dtype=kv_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if core_storage is None:
         snapshots = min(snapshots, 256)
@@ -400,7 +410,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     # Development serving keeps this bounded cache; exported cores size KV from the serving host's memory.
     pages = max(prep_pages, config.minimum_pages)
     initial_pages = prep_pages if core_storage is not None else pages
-    bytes_per_page = page_bytes(weights.config, shard)
+    bytes_per_page = page_bytes(weights.config, shard, kv_dtype=kv_dtype)
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(
@@ -409,6 +419,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             initial_pages,
             device,
             shard=shard,
+            kv_dtype=kv_dtype,
             storage=core_storage,
             maximum_pages=max(pages, total_memory // bytes_per_page),
             maximum_rows=total_memory // layout.row_bytes,
@@ -442,20 +453,18 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "vocabulary_runtime": vocabulary_collective,
             "coordinator": coordinator,
         }
-        identity = hashlib.sha256(
-            json.dumps(
-                {
-                    "architecture": weights.config.architecture,
-                    "config": weights.config.text,
-                    "draft": weights.config.draft.text if drafting else None,
-                    "headers": [s.header_sha256 for s in manifest.shards],
-                    "world_size": shard.world_size,
-                    "sliding_storage": "circular",
-                    "contract": "gemma4.graph-inputs.v1",
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        identity_payload = {
+            "architecture": weights.config.architecture,
+            "config": weights.config.text,
+            "draft": weights.config.draft.text if drafting else None,
+            "headers": [s.header_sha256 for s in manifest.shards],
+            "world_size": shard.world_size,
+            "sliding_storage": "circular",
+            "contract": "gemma4.graph-inputs.v1",
+        }
+        if config.kv_cache_dtype != "fp8":
+            identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
+        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -915,6 +924,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         page_bytes=bytes_per_page,
         page_tokens=PAGE_TOKENS,
         kv_bytes=pages * bytes_per_page,
+        kv_dtype="bfloat16" if kv_dtype == torch.bfloat16 else "float8_e4m3fn",
         completion_output_bytes=completion.nbytes,
         operator_scratch_bytes=arena.nbytes,
         graphs=len(graphs),

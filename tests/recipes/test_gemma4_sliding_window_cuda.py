@@ -345,3 +345,253 @@ def test_commit_circular_kv_handles_zero_token_candidates():
     torch.cuda.synchronize()
     torch.testing.assert_close(hk.float(), orig_k.float(), atol=0, rtol=0)
     torch.testing.assert_close(hv.float(), orig_v.float(), atol=0, rtol=0)
+
+
+@CUDA
+def test_window_staging_bf16_rejects_invalid_geometry():
+    device = torch.device("cuda:0")
+    k = torch.zeros((2, 2, 4), dtype=torch.bfloat16, device=device)
+    v = torch.zeros_like(k)
+    hk = torch.zeros((2, 8, 2, 4), dtype=torch.bfloat16, device=device)
+    hv = torch.zeros_like(hk)
+    out_k = torch.zeros((1, 16, 2, 4), dtype=torch.bfloat16, device=device)
+    out_v = torch.zeros_like(out_k)
+    m = Metadata.allocate(2, 1, 1, device, samples=2)
+    with pytest.raises(ValueError, match="first_position"):
+        PreparedWindowStaging(hk, hv, k, v, out_k, out_v, m, first_position=-1, session=None, name="neg_first")
+    bad_out_k = torch.zeros((1, 16, 2, 8), dtype=torch.bfloat16, device=device)[:, :, :, ::2]
+    with pytest.raises(ValueError):
+        PreparedWindowStaging(hk, hv, k, v, bad_out_k, out_v, m, session=None, name="strided_bf16")
+
+
+@CUDA
+@torch.no_grad()
+def test_bf16_sliding_prefill_staging_and_decode_verify_wraparound_parity():
+    """Verify full BF16 sliding-window path: PreparedWindowStaging(bfloat16) + scaled BF16 prefill + commit + decode."""
+    torch.manual_seed(404)
+    device = torch.device("cuda:0")
+    heads, groups, dim, window = 8, 2, 256, 1024
+    total_prefill = 1520
+    chunks = [(0, 600), (600, 600), (1200, 320)]
+    total_tokens = total_prefill + 10
+
+    q_all = (torch.randn(total_tokens, heads, dim, device=device) * 0.1).bfloat16()
+    k_all = (torch.randn(total_tokens, groups, dim, device=device) * 0.1).bfloat16()
+    v_all = (torch.randn(total_tokens, groups, dim, device=device) * 0.2).bfloat16()
+    # Values > 448 verify BF16 staging and circular commit do NOT clamp to FP8 range.
+    k_all[1200, 0, 0] = 600.0
+
+    hk = torch.zeros((3, window, groups, dim), dtype=torch.bfloat16, device=device)
+    hv = torch.zeros((3, window, groups, dim), dtype=torch.bfloat16, device=device)
+
+    for start, length in chunks:
+        pages = (length + window + PAGE_TOKENS - 1) // PAGE_TOKENS
+        staged_k = torch.empty((pages, PAGE_TOKENS, groups, dim), dtype=torch.bfloat16, device=device)
+        staged_v = torch.empty((pages, PAGE_TOKENS, groups, dim), dtype=torch.bfloat16, device=device)
+        staged_pages = torch.arange(pages, dtype=torch.int32, device=device).view(1, -1)
+        m = Metadata.allocate(length, 1, 16, device, samples=length)
+        m.set(
+            torch.tensor([start], dtype=torch.int64, device=device),
+            torch.tensor([length], dtype=torch.int32, device=device),
+            torch.tensor([1], dtype=torch.int64, device=device),
+            m.page_table,
+            torch.zeros(1, length, dtype=torch.int64, device=device),
+            torch.tensor([1], dtype=torch.int32, device=device),
+        )
+        staged_lengths = torch.tensor([min(start, window) + length], dtype=torch.int32, device=device)
+        out = torch.empty((length, heads, dim), dtype=torch.bfloat16, device=device)
+        q_c = q_all[start : start + length].contiguous()
+        k_c = k_all[start : start + length].contiguous()
+        v_c = v_all[start : start + length].contiguous()
+        q_scaled = (q_c * math.sqrt(dim)).contiguous()
+        arena = ScratchArena(device)
+        with RecordedPreparationSession(
+            device=device, checkpoint=f"g4-bf16-pf-{start}", workload_schema="g4-bf16-pf", numerical_policy="default"
+        ) as session:
+            session.register_scratch(arena)
+            st_op = PreparedWindowStaging(
+                hk, hv, k_c, v_c, staged_k, staged_v, m,
+                session=session, name="stage_bf16",
+            ).functional(session=session)
+            at_op = PreparedPagedAttention(
+                q_scaled, staged_k, staged_v, staged_pages, staged_lengths, m.query_start_loc, out,
+                mode="prefill", window=window - 1, width=1, k_descale=None, v_descale=None,
+                session=session, workspace=arena, name="attn_bf16", tuning_page_count=pages,
+            ).functional(session=session, k_cache=None, v_cache=None, page_table=None, cache_seqlens=None, cu_seqlens_q=None)
+            session.tune()
+            arena.release_preparation()
+            sk, sv = st_op(k_c, v_c, metadata=m)
+            actual = at_op(q_scaled, k_cache=sk, v_cache=sv, page_table=staged_pages, cache_seqlens=staged_lengths, cu_seqlens_q=m.query_start_loc)
+            commit_circular_kv(k_c, v_c, hk, hv, m, m.lengths)
+            torch.cuda.synchronize()
+            ref = _ref_sliding_unit_scale(q_c, k_all, v_all, m.positions, window)
+            torch.testing.assert_close(actual.float(), ref, atol=1e-2, rtol=1e-2)
+
+    assert float(hk[1, 1200 % window, 0, 0]) == 600.0
+
+    # Verify BF16 circular history decode after wraparound via PreparedWindowAttention(softmax_scale=1.0).
+    pos_next = total_prefill
+    m_dec = Metadata.allocate(1, 1, 16, device, samples=1)
+    m_dec.set(
+        torch.tensor([pos_next], dtype=torch.int64, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+        torch.tensor([1], dtype=torch.int64, device=device),
+        m_dec.page_table,
+        torch.zeros(1, 1, dtype=torch.int64, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+    )
+    q_dec = q_all[pos_next : pos_next + 1].contiguous()
+    k_dec = k_all[pos_next : pos_next + 1].contiguous()
+    v_dec = v_all[pos_next : pos_next + 1].contiguous()
+    out_dec = torch.empty_like(q_dec)
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(device=device, checkpoint="g4-bf16-dec", workload_schema="g4-bf16-dec", numerical_policy="default") as session:
+        session.register_scratch(arena)
+        op_dec = PreparedWindowAttention(
+            q_dec, k_dec, v_dec, hk, hv, m_dec, out_dec, softmax_scale=1.0,
+            session=session, workspace=arena, name="dec_win_bf16",
+        ).functional(session=session)
+        session.tune()
+        arena.release_preparation()
+        actual_dec = op_dec(q_dec, k_dec, v_dec, m_dec)
+        torch.cuda.synchronize()
+        ref_dec = _ref_sliding_unit_scale(q_dec, k_all, v_all, m_dec.positions, window)
+        torch.testing.assert_close(actual_dec.float(), ref_dec, atol=1e-2, rtol=1e-2)
+
+
+@CUDA
+@pytest.mark.parametrize("width", [256, 6])
+@torch.no_grad()
+def test_bf16_global_prefill_and_kv_write_parity(width):
+    """Verify BF16 global 512-dim K + split 256+256 V paged KV write across prefill and verify width=6."""
+    from hyperflare_recipes.components.paged_attention import PreparedPagedKVWriter
+
+    torch.manual_seed(505 + width)
+    device = torch.device("cuda:0")
+    heads, groups, dim, half_dim = 16, 4, 512, 256
+    ctx = 128 if width == 6 else 0
+    total = ctx + width
+    k_all = (torch.randn(total, groups, dim, device=device) * 0.1).bfloat16()
+    v_all = (torch.randn(total, groups, dim, device=device) * 0.2).bfloat16()
+    q = (torch.randn(width, heads, dim, device=device) * 0.1).bfloat16()
+
+    k_cache = torch.zeros((4, PAGE_TOKENS, groups, dim), dtype=torch.bfloat16, device=device)
+    v_lo_cache = torch.zeros((4, PAGE_TOKENS, groups, half_dim), dtype=torch.bfloat16, device=device)
+    v_hi_cache = torch.zeros((4, PAGE_TOKENS, groups, half_dim), dtype=torch.bfloat16, device=device)
+    if ctx:
+        k_cache[0] = k_all[:ctx]
+        v_lo_cache[0] = v_all[:ctx, :, :half_dim]
+        v_hi_cache[0] = v_all[:ctx, :, half_dim:]
+    k_new, v_new = k_all[ctx:].contiguous(), v_all[ctx:].contiguous()
+    v_lo, v_hi = v_new[:, :, :half_dim].contiguous(), v_new[:, :, half_dim:].contiguous()
+
+    slots = torch.arange(ctx, total, dtype=torch.int64, device=device)
+    page_table = torch.arange(4, dtype=torch.int32, device=device).view(1, 4)
+    lengths = torch.tensor([total], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, width], dtype=torch.int32, device=device)
+    q_cap = max(width, (32 // (heads // groups)) + 1)
+    q_full = torch.zeros((q_cap, heads, dim), dtype=torch.bfloat16, device=device)
+    q_full[:width].copy_(q * math.sqrt(dim))
+    out_lo = torch.empty((q_cap, heads, half_dim), dtype=torch.bfloat16, device=device)
+    out_hi = torch.empty((q_cap, heads, half_dim), dtype=torch.bfloat16, device=device)
+
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(device=device, checkpoint=f"g4-bf16-global-{width}", workload_schema="g4-bf16-global", numerical_policy="default") as session:
+        session.register_scratch(arena)
+        w_v = PreparedPagedKVWriter(v_lo, v_hi, v_lo_cache, v_hi_cache, slots, session=session, name="wv", caller_owned_placeholders=True).functional()
+        w_k = PreparedPagedKVWriter(k_new, v_hi, k_cache, v_hi_cache, slots, session=session, name="wk", caller_owned_placeholders=True).functional()
+        a_lo = PreparedPagedAttention(q_full, k_cache, v_lo_cache, page_table, lengths, cu, out_lo, mode="prefill", window=-1, width=1, session=session, workspace=arena, name="alo", caller_owned_placeholders=True, tuning_page_count=4).functional(session=session, page_table=None, cache_seqlens=None, cu_seqlens_q=None)
+        a_hi = PreparedPagedAttention(q_full, k_cache, v_hi_cache, page_table, lengths, cu, out_hi, mode="prefill", window=-1, width=1, session=session, workspace=arena, name="ahi", caller_owned_placeholders=True, tuning_page_count=4).functional(session=session, page_table=None, cache_seqlens=None, cu_seqlens_q=None)
+        session.tune()
+        arena.release_preparation()
+        w_v(v_lo, v_hi, slots)
+        w_k(k_new, v_hi, slots)
+        actual = torch.cat(
+            (
+                a_lo(q_full, page_table=page_table, cache_seqlens=lengths, cu_seqlens_q=cu)[:width],
+                a_hi(q_full, page_table=page_table, cache_seqlens=lengths, cu_seqlens_q=cu)[:width],
+            ),
+            dim=-1,
+        )
+        torch.cuda.synchronize()
+
+    qf = q.float().transpose(0, 1)
+    kf = k_all.float().transpose(0, 1).repeat_interleave(heads // groups, dim=0)
+    vf = v_all.float().transpose(0, 1).repeat_interleave(heads // groups, dim=0)
+    q_pos = torch.arange(width, device=device)[:, None] + ctx
+    k_pos = torch.arange(total, device=device)[None, :]
+    scores = (qf @ kf.transpose(-2, -1)).masked_fill(k_pos > q_pos, float("-inf"))
+    ref = (torch.softmax(scores, dim=-1) @ vf).transpose(0, 1)
+    torch.testing.assert_close(actual.float(), ref, atol=1e-2, rtol=1e-2)
+
+
+@CUDA
+@pytest.mark.parametrize("width", [1, 6])
+@torch.no_grad()
+def test_bf16_global_wide_decode_and_verify_parity(width):
+    """Verify BF16 global 512-dim K + split 256+256 V via PreparedWidePagedDecode(softmax_scale=1.0)."""
+    from hyperflare_recipes.components.paged_attention import PreparedPagedKVWriter
+    from hyperflare_recipes.components.wide_paged_decode import PreparedWidePagedDecode
+
+    torch.manual_seed(606 + width)
+    device = torch.device("cuda:0")
+    heads, groups, dim, half_dim = 32, 4, 512, 256
+    ctx = 128
+    total = ctx + width
+    k_all = (torch.randn(total, groups, dim, device=device) * 0.1).bfloat16()
+    v_all = (torch.randn(total, groups, dim, device=device) * 0.2).bfloat16()
+    q = (torch.randn(width, heads, dim, device=device) * 0.1).bfloat16()
+
+    k_cache = torch.zeros((4, PAGE_TOKENS, groups, dim), dtype=torch.bfloat16, device=device)
+    v_lo_cache = torch.zeros((4, PAGE_TOKENS, groups, half_dim), dtype=torch.bfloat16, device=device)
+    v_hi_cache = torch.zeros((4, PAGE_TOKENS, groups, half_dim), dtype=torch.bfloat16, device=device)
+    k_cache[0] = k_all[:ctx]
+    v_lo_cache[0] = v_all[:ctx, :, :half_dim]
+    v_hi_cache[0] = v_all[:ctx, :, half_dim:]
+    k_new, v_new = k_all[ctx:].contiguous(), v_all[ctx:].contiguous()
+    v_lo, v_hi = v_new[:, :, :half_dim].contiguous(), v_new[:, :, half_dim:].contiguous()
+
+    slots = torch.arange(ctx, total, dtype=torch.int64, device=device)
+    page_table = torch.arange(4, dtype=torch.int32, device=device).view(1, 4)
+    lengths = torch.tensor([total], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, width], dtype=torch.int32, device=device)
+    out = torch.empty((width, heads, dim), dtype=torch.bfloat16, device=device)
+
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(device=device, checkpoint=f"g4-bf16-wide-{width}", workload_schema="g4-bf16-wide", numerical_policy="default") as session:
+        session.register_scratch(arena)
+        w_v = PreparedPagedKVWriter(v_lo, v_hi, v_lo_cache, v_hi_cache, slots, session=session, name="wv", caller_owned_placeholders=True).functional()
+        w_k = PreparedPagedKVWriter(k_new, v_hi, k_cache, v_hi_cache, slots, session=session, name="wk", caller_owned_placeholders=True).functional()
+        op = PreparedWidePagedDecode(
+            q,
+            k_cache,
+            v_lo_cache,
+            v_hi_cache,
+            page_table,
+            lengths,
+            cu,
+            out,
+            width=width,
+            k_descale=None,
+            v_descale=None,
+            softmax_scale=1.0,
+            session=session,
+            workspace=arena,
+            name="wide",
+            tuning_page_count=4,
+        ).functional(session=session, page_table=None, cache_seqlens=None, cu_seqlens_q=None)
+        session.tune()
+        arena.release_preparation()
+        w_v(v_lo, v_hi, slots)
+        w_k(k_new, v_hi, slots)
+        actual = op(q, page_table=page_table, cache_seqlens=lengths, cu_seqlens_q=cu)
+        torch.cuda.synchronize()
+
+    qf = q.float().transpose(0, 1)
+    kf = k_all.float().transpose(0, 1).repeat_interleave(heads // groups, dim=0)
+    vf = v_all.float().transpose(0, 1).repeat_interleave(heads // groups, dim=0)
+    q_pos = torch.arange(width, device=device)[:, None] + ctx
+    k_pos = torch.arange(total, device=device)[None, :]
+    scores = (qf @ kf.transpose(-2, -1)).masked_fill(k_pos > q_pos, float("-inf"))
+    ref = (torch.softmax(scores, dim=-1) @ vf).transpose(0, 1)
+    torch.testing.assert_close(actual.float(), ref, atol=1e-2, rtol=1e-2)

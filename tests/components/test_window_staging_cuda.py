@@ -318,33 +318,35 @@ def test_window_stage_zero_spills_and_mutated_tensors():
             hv = torch.empty_like(hk)
             key = torch.empty((rows * 8, heads, dim), dtype=torch.bfloat16, device=device)
             val = torch.empty_like(key)
-            ok = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
-            ov = torch.empty_like(ok)
-            starts = torch.zeros(rows, dtype=torch.int64, device=device)
-            states = torch.zeros(rows, dtype=torch.int64, device=device)
-            offsets = torch.zeros(rows + 1, dtype=torch.int32, device=device)
-            lengths = torch.full((rows,), 8, dtype=torch.int32, device=device)
-            for zero_pad in (False, True):
-                args = (
-                    hk, hv, key, val, ok, ov,
-                    starts, states, offsets, lengths, lengths,
-                    hk.stride(0), hk.stride(1), hk.stride(2),
-                    hv.stride(0), hv.stride(1), hv.stride(2),
-                    key.stride(0), key.stride(1), val.stride(0), val.stride(1),
-                    ok.stride(0), ok.stride(1), ok.stride(2),
-                    ov.stride(0), ov.stride(1), ov.stride(2),
-                    hk.shape[0], key.shape[0],
-                    capacity, window, 0, heads, dim, dim_block, block_p, hist_fp8, zero_pad,
-                )
-                grid = ((capacity + block_p - 1) // block_p, rows * heads, 2)
-                compiled = _window_stage_kernel[grid](*args, num_warps=num_warps)
-                assert compiled.n_spills == 0, (
-                    f"spills={compiled.n_spills} for {(rows, heads, dim, hist_fp8, zero_pad)}"
-                )
-                if not checked_mutation and (rows, heads, dim, hist_fp8, zero_pad) == (8, 8, 128, True, False):
-                    assert triton_mutated_tensors(_window_stage_kernel, args) == {"OK", "OV"}
-                    checked_mutation = True
-    assert checked_mutation
+            for out_fp8 in (True, False):
+                out_dtype = torch.float8_e4m3fn if out_fp8 else torch.bfloat16
+                ok = torch.empty((rows, capacity, heads, dim), dtype=out_dtype, device=device)
+                ov = torch.empty_like(ok)
+                starts = torch.zeros(rows, dtype=torch.int64, device=device)
+                states = torch.zeros(rows, dtype=torch.int64, device=device)
+                offsets = torch.zeros(rows + 1, dtype=torch.int32, device=device)
+                lengths = torch.full((rows,), 8, dtype=torch.int32, device=device)
+                for zero_pad in (False, True):
+                    args = (
+                        hk, hv, key, val, ok, ov,
+                        starts, states, offsets, lengths, lengths,
+                        hk.stride(0), hk.stride(1), hk.stride(2),
+                        hv.stride(0), hv.stride(1), hv.stride(2),
+                        key.stride(0), key.stride(1), val.stride(0), val.stride(1),
+                        ok.stride(0), ok.stride(1), ok.stride(2),
+                        ov.stride(0), ov.stride(1), ov.stride(2),
+                        hk.shape[0], key.shape[0],
+                        capacity, window, 0, heads, dim, dim_block, block_p, hist_fp8, zero_pad, out_fp8,
+                    )
+                    grid = ((capacity + block_p - 1) // block_p, rows * heads, 2)
+                    compiled = _window_stage_kernel[grid](*args, num_warps=num_warps)
+                    assert compiled.n_spills == 0, (
+                        f"spills={compiled.n_spills} for {(rows, heads, dim, hist_fp8, out_fp8, zero_pad)}"
+                    )
+                    if (rows, heads, dim, hist_fp8, zero_pad) == (8, 8, 128, True, False):
+                        assert triton_mutated_tensors(_window_stage_kernel, args) == {"OK", "OV"}
+                        checked_mutation += 1
+    assert checked_mutation == 2
 
 
 class _StagingAOTRunner:
