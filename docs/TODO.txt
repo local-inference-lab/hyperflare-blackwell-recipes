@@ -537,3 +537,8 @@
     A/B decode latency and output parity against default full-vocabulary
     replicated sampling. Close when exported-core serving parity and latency
     checks pass on SM120.
+
+[ ] Qualify DeepSeek V4.1 EXL3 `mul1` preparation and native `flare run` serving
+    on discrete SM120 hardware (currently qualified on two-host SM121 GB10 TP2).
+    Update `docs/models/deepseek.md` with the SM120 qualification result once
+    exported cores pass the service suite on SM120.

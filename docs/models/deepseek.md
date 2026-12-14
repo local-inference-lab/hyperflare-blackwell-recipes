@@ -18,6 +18,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `trellismx_tp2/` resharded on the fly for `W` in `{1, 2, 3, 4, 6}`) is present,
   resident TP2 is also supported without `--enable-offload`, and unified multi-TP
   exports share canonical TrellisMX atoms across resident and offloaded topologies.
+  Uniform-per-layer EXL3 `mul1` checkpoints (`quant_method == "exl3"`,
+  `codebook == "mul1"`, sentinel `0x83DCD12D`, bitrates `2..6`) are also
+  supported on SM120 and SM121 at resident TP1, TP2, TP3, and TP6 (TP4 is
+  excluded because 128-channel EXL3 Hadamard blocks require
+  `2304 % (TP * 128) == 0`). EXL3 checkpoints take precedence over co-located
+  TrellisMX sidecars, clear the implicit `csf` expert scale-compression default,
+  and reject SM103, `--enable-offload` / `--offload-extents-dir`, and
+  TrellisMX sidecars fail-closed. Present EXL3 qualification covers two-host
+  TP2 on SM121 (NVIDIA GB10); discrete SM120 EXL3 execution is implemented in
+  planning and loading but not yet qualified on SM120 hardware.
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before

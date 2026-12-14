@@ -115,7 +115,9 @@ class DeepSeek41Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+        encoding="csf", implicit_default=True,
+    )
     tiered_moe_offload: TieredMoeOffloadParameters = _DeepSeek41OffloadParameters(
         offloaded_expert_bytes=288_777_830_400,
         default_predictor_model="deepseek41",
@@ -429,7 +431,6 @@ class DeepSeek41Parameters(RecipeParameters):
         return headroom_bytes
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
-        costs = super().adjust_rank_costs(costs, context)
         if (
             self.speculation is not None
             and self.speculation.method == "dspark"
@@ -439,8 +440,8 @@ class DeepSeek41Parameters(RecipeParameters):
         ):
             # Explicit --speculative-method dspark names the checkpoint integrated DSpark draft;
             # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
-            return context.checkpoint.ranks[context.world_size]
-        return costs
+            costs = context.checkpoint.ranks[context.world_size]
+        return super().adjust_rank_costs(costs, context)
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if (
@@ -618,7 +619,7 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     base_fields.update(
         device_bytes=device_bytes,
         draft_bytes=draft_bytes,
-        scale_compressed_device_bytes={"csf": device_bytes},
+        scale_compressed_device_bytes={},
         ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
         plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
     )

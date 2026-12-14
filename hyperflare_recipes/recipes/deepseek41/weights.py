@@ -268,16 +268,23 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 out_dtype=torch.bfloat16 if dtype is None else dtype,
                 temporary=temporary,
             )
-        if (
-            getattr(self.config, "is_exl3", False)
-            and dtype is None
-            and name in self._sources
-            and self._sources[name].dtype == torch.float16
-        ):
-            # EXL3 community checkpoints store small FP16 router/indexer weights and biases;
-            # promote them to the BF16/FP32 dtypes required by UnquantizedProjection and PreparedRouter.
-            dtype = torch.float32 if name.endswith((".bias", ".bias_vl")) else torch.bfloat16
         return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+
+    def _exl3_fp16_promoted_dtype(self, name: str) -> torch.dtype | None:
+        if (
+            not getattr(self.config, "is_exl3", False)
+            or name not in self._sources
+            or self._sources[name].dtype != torch.float16
+        ):
+            return None
+        if name.endswith((".gate.bias", ".gate.bias_vl", ".attn_sink")):
+            return torch.float32
+        return torch.bfloat16
+
+    def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+        if dtype is None:
+            dtype = self._exl3_fp16_promoted_dtype(name)
+        return super()._queue_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
 
     def _validate_padded_source_shape(self, name: str, source) -> None:
         if name == "head.weight":
@@ -324,12 +331,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             )
         if name in self._sources:
             self._validate_padded_source_shape(name, self._sources[name])
-        if (
-            getattr(self.config, "is_exl3", False)
-            and name in self._sources
-            and self._sources[name].dtype == torch.float16
-        ):
-            # Load FP16 padded projection rows directly as BF16 to match native DeepSeek V4.1 contracts.
+        promoted_dtype = self._exl3_fp16_promoted_dtype(name)
+        if promoted_dtype is not None:
+            # Load FP16 padded weights as BF16 and FP16 attn_sink as FP32 to match native DeepSeek V4.1 contracts.
             from hyperflare_recipes.components.weights import _aligned_range
             from ignition.preparation.persistent import persistent_zeros
 
@@ -337,7 +341,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             source = self._sources[name]
             first, last = _aligned_range(rows, max(source.shape[0], rows[1]), 1)
             zeros = torch.zeros if temporary else persistent_zeros
-            target = zeros((last - first, *source.shape[1:]), dtype=torch.bfloat16, device=self.device)
+            target = zeros((last - first, *source.shape[1:]), dtype=promoted_dtype, device=self.device)
             count = max(0, min(last, source.shape[0]) - first)
             if count:
                 self._copy(target[:count], source[first:first + count])

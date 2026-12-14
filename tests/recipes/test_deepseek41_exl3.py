@@ -2189,3 +2189,120 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     assert len(plan_110.gpus) == 3
     assert all(gpu.capability == (12, 0) for gpu in plan_110.gpus)
 
+
+def test_exl3_expert_scale_compression_clears_implicit_csf_and_rejects_explicit_csf(
+    tmp_path: Path,
+) -> None:
+    """EXL3 checkpoints must clear implicit default CSF scale compression and reject explicit --expert-scale-compression csf."""
+    from types import SimpleNamespace
+
+    from ignition.parameters import ParameterContext
+
+    meta = tmp_path / "exl3_scale_comp"
+    meta.mkdir()
+    (meta / "config.json").write_text(json.dumps(_base_exl3_config()))
+    ckpt = recipe.RECIPE.inspect_replacement(meta, recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None
+    assert ckpt.scale_compressed_device_bytes == {}
+
+    gpus_2 = tuple(
+        planning.Gpu(i, "GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1))
+        for i in range(2)
+    )
+    default_ctx = ParameterContext(
+        recipe=recipe.RECIPE,
+        checkpoint=ckpt,
+        root=recipe.RECIPE.parameters,
+        defaults=recipe.RECIPE.parameters,
+        gpus=gpus_2,
+        world_size=2,
+        explicit_flags=frozenset(),
+    )
+    resolved_default = recipe.RECIPE.parameters.expert_scale_compression.resolve(
+        SimpleNamespace(), {}, ckpt.alias, default_ctx
+    )
+    assert resolved_default.encoding is None
+    assert (
+        recipe.RECIPE.parameters.expert_scale_compression.effective_encoding(
+            default_ctx
+        )
+        is None
+    )
+
+    explicit_native_ctx = replace(
+        default_ctx, explicit_flags=frozenset({"--expert-scale-compression"})
+    )
+    resolved_native = recipe.RECIPE.parameters.expert_scale_compression.resolve(
+        SimpleNamespace(expert_scale_compression="native"),
+        {},
+        ckpt.alias,
+        explicit_native_ctx,
+    )
+    assert resolved_native.encoding is None
+
+    resolved_csf = recipe.RECIPE.parameters.expert_scale_compression.resolve(
+        SimpleNamespace(expert_scale_compression="csf"),
+        {},
+        ckpt.alias,
+        explicit_native_ctx,
+    )
+    assert resolved_csf.encoding == "csf"
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        resolved_csf.validate(explicit_native_ctx)
+
+
+def test_exl3_fp16_dtype_promotion_covers_load_tensors_vision_biases_and_attn_sink_cpu() -> None:
+    """EXL3 FP16 promotion covers load_tensors (embed/norm -> BF16), keeps vision/aligner biases BF16, and promotes router biases and attn_sink to FP32."""
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+
+    class _FakeSource:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self._t = tensor
+            self.shape = tuple(tensor.shape)
+            self.dtype = tensor.dtype
+
+        def __getitem__(self, item):
+            return self._t[item]
+
+    class _CpuExl3Loader(DeepSeekWeightLoader):
+        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+            self.config = SimpleNamespace(
+                is_exl3=True,
+                text={
+                    "vocab_size": 129280,
+                    "hidden_size": 5120,
+                    "num_attention_heads": 64,
+                },
+            )
+            self._sources = {k: _FakeSource(v) for k, v in tensors.items()}
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+            raw = src._t if isinstance(src, _FakeSource) else src
+            dst.copy_(raw.to(dst.dtype))
+
+    tensors = {
+        "embed.weight": torch.ones((4, 8), dtype=torch.float16),
+        "norm.weight": torch.ones((8,), dtype=torch.float16),
+        "vision.blocks.0.proj.bias": torch.ones((8,), dtype=torch.float16),
+        "aligner.fc.bias": torch.ones((8,), dtype=torch.float16),
+        "layers.0.ffn.gate.bias": torch.ones((8,), dtype=torch.float16),
+        "layers.0.ffn.gate.bias_vl": torch.ones((8,), dtype=torch.float16),
+        "layers.0.attn.attn_sink": torch.ones((64,), dtype=torch.float16),
+    }
+    loader = _CpuExl3Loader(tensors)
+    embed, norm = loader.load_tensors(("embed.weight", "norm.weight"), temporary=True)
+    assert embed.dtype == torch.bfloat16
+    assert norm.dtype == torch.bfloat16
+    assert loader.load_tensor("vision.blocks.0.proj.bias", temporary=True).dtype == torch.bfloat16
+    assert loader.load_tensor("aligner.fc.bias", temporary=True).dtype == torch.bfloat16
+    assert loader.load_tensor("layers.0.ffn.gate.bias", temporary=True).dtype == torch.float32
+    assert loader.load_tensor("layers.0.ffn.gate.bias_vl", temporary=True).dtype == torch.float32
+    sink = loader.load_padded_tensor("layers.0.attn.attn_sink", rows=(0, 32), temporary=True)
+    assert sink.dtype == torch.float32
+    assert sink.shape == (32,)
