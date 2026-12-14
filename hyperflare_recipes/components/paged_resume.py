@@ -34,6 +34,8 @@ class PreparedResume:
         activation_mode="a16",
         logits_dtype=torch.bfloat16,
         workspace=None,
+        gather=True,
+        examples=None,
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
@@ -43,7 +45,7 @@ class PreparedResume:
             inputs.row_slot_ids[:rows],
             inputs.row_generations[:rows],
             inputs.live_rows,
-            world_size=weights.shard.world_size,
+            world_size=1 if runtime is None else weights.shard.world_size,
             state_rows=inputs.request_state_rows,
         )
         self.validation = PreparedAllReduce(
@@ -54,11 +56,16 @@ class PreparedResume:
             session=session,
             name=name + ".validation",
         )
-        def empty(shape):
+        def empty(role, shape):
+            if examples is not None:
+                from ignition.preparation.examples import declaration_tensor
+                return declaration_tensor(examples, role, shape, logits_dtype, pool.backing.device)
             return torch.empty(shape, dtype=logits_dtype, device=pool.backing.device)
-        self.local_logits = empty((rows, weights.head.shape[0] if isinstance(weights.head, torch.Tensor)
+        self.local_logits = empty("scratch.local_logits", (rows, weights.head.shape[0] if isinstance(weights.head, torch.Tensor)
                                    else weights.head.out_features))
-        self.logits = empty((rows, requests.vocab_size))
+        if not gather and self.local_logits.shape[1] != requests.vocab_size:
+            raise ValueError("local-only resume projection requires full-vocabulary head weights")
+        self.logits = self.local_logits if not gather else empty("scratch.logits", (rows, requests.vocab_size))
         self.projection = PreparedVocabularyProjection(
             self.state.hidden,
             weights.head,
@@ -70,6 +77,7 @@ class PreparedResume:
             name=name + ".head",
             activation_mode=activation_mode,
             workspace=workspace,
+            gather=gather,
         ).functional(session=session)
         args = (
             requests,
@@ -82,8 +90,9 @@ class PreparedResume:
         )
         self.completion = PreparedSampling(self.logits, *args)
         self.completion.prepare()
-        prepare_sampling_broadcast(self.completion, runtime=vocabulary_runtime, session=session,
-            coordinator=coordinator, name=name + ".sampling")
+        if gather:
+            prepare_sampling_broadcast(self.completion, runtime=vocabulary_runtime, session=session,
+                coordinator=coordinator, name=name + ".sampling")
         self.completion.functional(session=session)
         self.validation.functional(session=session)
         self.state.functional()

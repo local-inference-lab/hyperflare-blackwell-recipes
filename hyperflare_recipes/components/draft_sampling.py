@@ -300,6 +300,30 @@ def _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY: tl.c
 
 
 @triton.jit
+def _count_slot_sharing(Slots, Generations, Generation, live_rows, slot, CAPACITY: tl.constexpr, BATCH: tl.constexpr):
+    """Count selected batch entries referencing ``slot`` in 64-row tiles to bound register usage."""
+    sharing = tl.full((), 0, tl.int32)
+    tile = tl.arange(0, 64)
+    for base in range(0, BATCH, 64):
+        other = base + tile
+        in_b = other < BATCH
+        other_slot = tl.load(Slots + other, mask=in_b, other=-1).to(tl.int64)
+        other_safe = tl.minimum(tl.maximum(other_slot, 0), CAPACITY - 1)
+        other_sel = (
+            in_b
+            & (other < live_rows)
+            & (live_rows >= 0)
+            & (live_rows <= BATCH)
+            & (other_slot >= 0)
+            & (other_slot < CAPACITY)
+        )
+        other_gen = tl.load(Generation + other_safe, mask=in_b, other=0)
+        other_req_gen = tl.load(Generations + other, mask=in_b, other=1)
+        sharing += tl.sum((other_sel & (other_gen == other_req_gen) & (other_slot == slot)).to(tl.int32), axis=0)
+    return sharing
+
+
+@triton.jit
 def _draft_scores_finish(BlockMax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
                          Params, Maximum, Valid, PackedTopK, PackedTopP, candidate_stride,
                          CAPACITY: tl.constexpr, BATCH: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
@@ -313,10 +337,7 @@ def _draft_scores_finish(BlockMax, Candidates, Slots, Generations, LiveRows, Gen
     maximum = tl.where(has_nan != 0, float("nan"), tl.max(maxima, 0))
     live_rows = tl.load(LiveRows)
     selected, slot, safe = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
-    sharing = 0
-    for other in tl.static_range(BATCH):
-        other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
-        sharing += (other_selected & (other_slot == slot)).to(tl.int32)
+    sharing = _count_slot_sharing(Slots, Generations, Generation, live_rows, slot, CAPACITY, BATCH)
     live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING)
     prefix_valid = True
     for index in tl.static_range(PREFIX):
@@ -344,10 +365,7 @@ def _draft_shortlist_score_candidates(
     row = tl.program_id(0)
     live_rows = tl.load(LiveRows)
     selected, slot, safe = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
-    sharing = 0
-    for other in tl.static_range(BATCH):
-        other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
-        sharing += (other_selected & (other_slot == slot)).to(tl.int32)
+    sharing = _count_slot_sharing(Slots, Generations, Generation, live_rows, slot, CAPACITY, BATCH)
     live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING)
     prefix_valid = True
     for index in tl.static_range(PREFIX):

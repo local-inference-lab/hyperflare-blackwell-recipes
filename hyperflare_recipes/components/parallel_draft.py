@@ -215,7 +215,7 @@ class PreparedParallelDraftRound:
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
-                 reported_verification_width=None):
+                 reported_verification_width=None, packed_grammar_mask=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
@@ -226,6 +226,11 @@ class PreparedParallelDraftRound:
                 raise ValueError("vocabulary_top_k must be an integer in [1, 64]")
         self.vocabulary_top_k = vocabulary_top_k
         self.sparse_verification = vocabulary_top_k is not None
+        if packed_grammar_mask is not None and (self.sparse_verification or generate_proposals or proposal_only):
+            raise ValueError(
+                "packed grammar masks require a full-vocabulary or vocabulary-parallel verification-only round"
+            )
+        self.packed_grammar_mask = packed_grammar_mask
         self.name = name
         self.verification_dummy = verification_dummy
         tokens = batch * width if target_token_capacity is None else target_token_capacity
@@ -247,16 +252,21 @@ class PreparedParallelDraftRound:
         forwards = o.forwards if forwards is None else forwards
         self.rows = torch.arange(b, device=device)
         self.draft_positions = torch.arange(w - 1, device=device) if self.vocabulary_parallel else None
+        meta_examples = getattr(o, "metadata_examples", None)
         self.metadata = Metadata.allocate(
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
+            examples=meta_examples,
         )
+        from .parallel import TensorParallelShard
+
+        batch_shard = TensorParallelShard(0, 1) if o.collectives["runtime"] is None else o.weights.shard
         self.validator = prepare_batch(
             o.inputs,
             o.requests,
-            Metadata.allocate(b, b, blocks, device),
+            Metadata.allocate(b, b, blocks, device, examples=meta_examples),
             mode="decode",
-            shard=o.weights.shard,
+            shard=batch_shard,
             pool=o.pool,
             verification_width=w,
             target_token_capacity=tokens,
@@ -301,7 +311,11 @@ class PreparedParallelDraftRound:
             workspace=o.workspace,
         )
         block = o.block_size
-        self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
+        self.draft_metadata = (
+            None
+            if w == 1 or not generate_proposals
+            else Metadata.allocate(b * block, b, blocks, device, samples=b * block, examples=meta_examples)
+        )
         if w == 1 or not generate_proposals:
             self.draft = None
         else:
@@ -422,6 +436,7 @@ class PreparedParallelDraftRound:
         elif compact_target:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits, *args, self.drafts,
+                packed_grammar_mask=self.packed_grammar_mask,
                 token_limits=o.inputs.query_lengths[:b],
                 sample_indices=self.metadata.sample_indices,
                 batch=b, width=w,
@@ -430,6 +445,7 @@ class PreparedParallelDraftRound:
         else:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
+                packed_grammar_mask=self.packed_grammar_mask,
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
             )
@@ -615,6 +631,7 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
                 dummy=self.verification_dummy,
+                consume_inputs=True,
             )
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
@@ -731,6 +748,7 @@ class PreparedParallelDraftRound:
         )
         target = PreparedVocabularySoftmax(logits, retained["probabilities"], retained["valid"], *args,
             self.drafts, **options, name=self.name + ".target", workspace=None,
+            packed_grammar_mask=self.packed_grammar_mask,
             tile_masses=retained["tile_masses"], token_limits=o.inputs.query_lengths[:b], **index_kwargs)
         target.prepare()
         verify = PreparedVocabularyBlockVerification(self.probabilities, self.drafts, target.probabilities, *args,
@@ -1309,10 +1327,12 @@ class PreparedParallelDraftRound:
             if use_compact:
                 target_probabilities, target_valid, _ = target.run(logits, proposal.drafts,
                     tile_masses=target_tile_masses, token_limits=query_limits,
+                    packed_grammar_mask=self.packed_grammar_mask,
                     sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
             else:
                 target_probabilities, target_valid, _ = target.run(logits.view(b, w, -1), proposal.drafts,
-                    tile_masses=target_tile_masses, token_limits=query_limits)
+                    tile_masses=target_tile_masses, token_limits=query_limits,
+                    packed_grammar_mask=self.packed_grammar_mask)
             if proposal.tile_masses is None:
                 if w > 1:
                     raise ValueError(

@@ -15,7 +15,8 @@ from ignition.preparation.persistent import persistent_copy
 def _commit(Staged, Backing, Offsets, Rows, Starts, Lengths, ROW_STRIDE: tl.constexpr,
             STAGED_STRIDE: tl.constexpr, REGION_STRIDE: tl.constexpr,
             ROWS_STRIDE: tl.constexpr, STARTS_STRIDE: tl.constexpr, LENGTHS_STRIDE: tl.constexpr,
-            WINDOW: tl.constexpr, RECORD: tl.constexpr, BLOCK: tl.constexpr):
+            WINDOW: tl.constexpr, RECORD: tl.constexpr, BLOCK: tl.constexpr,
+            STAGED_OFFSET: tl.constexpr = 0):
     item, request, region = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     length = tl.load(Lengths + request * LENGTHS_STRIDE)
     start, row = tl.load(Starts + request * STARTS_STRIDE), tl.load(Rows + request * ROWS_STRIDE)
@@ -23,7 +24,7 @@ def _commit(Staged, Backing, Offsets, Rows, Starts, Lengths, ROW_STRIDE: tl.cons
     byte = tl.arange(0, BLOCK)
     live = (token < length) & (row > 0) & (byte < RECORD)
     value = tl.load(Staged + region * REGION_STRIDE + request * STAGED_STRIDE
-                    + (WINDOW + token) * RECORD + byte, live, other=0)
+                    + (STAGED_OFFSET + token) * RECORD + byte, live, other=0)
     offset = tl.load(Offsets + region)
     tl.store(Backing + row * ROW_STRIDE + offset + ((start + token) % WINDOW) * RECORD + byte,
              value, live)
@@ -37,7 +38,8 @@ class PreparedRingCommit:
     The complete backing tensor exposes mutations to forward compilation.
     """
 
-    def __init__(self, backing, offsets, rows, starts, *, token_capacity, window_tokens, record_bytes, staging=None):
+    def __init__(self, backing, offsets, rows, starts, *, token_capacity, window_tokens, record_bytes,
+                 staging=None, compact_staging=False):
         if (backing.device.type != "cuda" or backing.dtype != torch.uint8 or backing.ndim != 2
                 or backing.stride(1) != 1 or backing.stride(0) < backing.shape[1]
                 or rows.ndim != 1 or rows.numel() == 0 or starts.shape != rows.shape
@@ -46,6 +48,8 @@ class PreparedRingCommit:
             raise ValueError("ring commits require byte rows and matching int64 row/position vectors")
         if any(type(value) is not int or value <= 0 for value in (token_capacity, window_tokens, record_bytes)):
             raise ValueError("ring and staging capacities must be positive integers")
+        if compact_staging and token_capacity > window_tokens:
+            raise ValueError("compact ring staging requires token_capacity <= window_tokens")
         offsets = tuple(offsets)
         size = window_tokens * record_bytes
         if (not offsets or any(type(offset) is not int or offset < 0 or offset + size > backing.shape[1]
@@ -57,8 +61,11 @@ class PreparedRingCommit:
         record_numeric_tensor(self.offsets)
         from ignition.preparation.scratch import bind_scratch
 
-        shape = (len(offsets), rows.numel(), (window_tokens + token_capacity) * record_bytes)
+        staged_tokens = token_capacity if compact_staging else window_tokens + token_capacity
+        shape = (len(offsets), rows.numel(), staged_tokens * record_bytes)
         self.staging_shape, self.rows_shape = shape, tuple(rows.shape)
+        self.compact_staging = bool(compact_staging)
+        self.staged_offset = 0 if self.compact_staging else window_tokens
         self.staging = bind_scratch({"staging": (shape, torch.uint8)}, device=backing.device,
             workspace=None if staging is None else {"staging": staging})["staging"]
         self.staging.zero_()
@@ -76,4 +83,5 @@ class PreparedRingCommit:
             staging, self.backing, self.offsets, rows, starts, counts,
             self.backing.stride(0), staging.stride(1), staging.stride(0),
             rows.stride(0), starts.stride(0), counts.stride(0),
-            self.window_tokens, self.record_bytes, triton.next_power_of_2(self.record_bytes))
+            self.window_tokens, self.record_bytes, triton.next_power_of_2(self.record_bytes),
+            STAGED_OFFSET=self.staged_offset)

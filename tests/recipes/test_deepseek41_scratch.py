@@ -529,8 +529,10 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
 
     class CpuRingCommit:
         def __init__(self, backing, offsets, rows, starts, *, token_capacity, window_tokens,
-                     record_bytes, staging=None):
-            shape = (len(offsets), rows.numel(), (window_tokens + token_capacity) * record_bytes)
+                     record_bytes, staging=None, compact_staging=False):
+            staged_tokens = token_capacity if compact_staging else (window_tokens + token_capacity)
+            shape = (len(offsets), rows.numel(), staged_tokens * record_bytes)
+            self.compact_staging = compact_staging
             self.staging = bind_scratch(
                 {"staging": (shape, torch.uint8)},
                 device=backing.device,
@@ -620,7 +622,9 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
     base_ptr = ring_commits[0].data_ptr()
     base_storage = ring_commits[0].untyped_storage()._cdata
     for dec_v, staged, (batch, _) in zip(verify_decoders, ring_commits, ((8, 32), (4, 16), (1, 2)), strict=True):
-        assert dec_v.staging_shape == (40, batch, (128 + 6) * 528)
+        assert dec_v.staging_shape == (40, batch, 6 * 528)
+        assert dec_v.layer_staging_shape == (batch, (128 + 6) * 528)
+        assert dec_v.window_commit.compact_staging is True
         assert dec_v.window_commit.staging is None
         assert staged.shape == dec_v.staging_shape and staged.is_contiguous()
         assert staged.data_ptr() == base_ptr
@@ -628,9 +632,12 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
 
     first_verify_layers = [ws for name, _, _, ws in layer_records if name.startswith("ver_8_32.")]
     assert len(first_verify_layers) == 40
-    layer_stride = 8 * (128 + 6) * 528
-    for idx, ws in enumerate(first_verify_layers):
-        assert ws.data_ptr() == base_ptr + idx * layer_stride
+    layer_base_ptr = first_verify_layers[0].data_ptr()
+    layer_base_storage = first_verify_layers[0].untyped_storage()._cdata
+    for ws in first_verify_layers:
+        assert ws.shape == (8, (128 + 6) * 528)
+        assert ws.data_ptr() == layer_base_ptr
+        assert ws.untyped_storage()._cdata == layer_base_storage
 
     ring_commits.clear()
     for tag in ("solo_v1", "solo_v2"):

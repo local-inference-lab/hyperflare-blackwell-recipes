@@ -17,10 +17,11 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an explicitly assigned CUDA device")
 
 
-def _fixture(batch, width, dtype, *, vocab=10000, offset=0, prefix_masks=False):
+def _fixture(batch, width, dtype, *, vocab=10000, offset=0, prefix_masks=False, packed_grammar_mask=False,
+             device="cuda:0"):
     generator = torch.Generator().manual_seed(932 + batch * 10 + width)
     capacity = max(4, batch)
-    state = DeviceRequestState.allocate("cuda:0", vocab_size=vocab, capacity=capacity)
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=capacity)
     state.generation.fill_(7)
     state.status.fill_(RUNNING)
     state.histogram.copy_(torch.randint(0, 3, state.histogram.shape, generator=generator, dtype=torch.int32))
@@ -30,16 +31,26 @@ def _fixture(batch, width, dtype, *, vocab=10000, offset=0, prefix_masks=False):
     state.grammar_enabled.copy_(torch.tensor([0, 1, 0, 1] * (capacity // 4), dtype=torch.int32))
     state.grammar_mask.fill_(-1)
     slots = torch.tensor(([3, 0, 2, 0, *range(4, batch)] if batch >= 4 else list(range(batch))),
-        dtype=torch.int32, device="cuda:0")
-    epochs = torch.full((batch,), 7, dtype=torch.int64, device="cuda:0")
+        dtype=torch.int32, device=device)
+    epochs = torch.full((batch,), 7, dtype=torch.int64, device=device)
     if batch >= 4:
         epochs[2] = 99
-    live = torch.tensor([batch], dtype=torch.int32, device="cuda:0")
-    candidates = torch.tensor([[7, 7, -1, 9, vocab, 3, 4, 5]] * batch, dtype=torch.int64, device="cuda:0")
-    logits = torch.randn((batch, width, vocab), generator=generator).to(dtype).cuda()
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    candidates = torch.tensor([[7, 7, -1, 9, vocab, 3, 4, 5]] * batch, dtype=torch.int64, device=device)
+    logits = torch.randn((batch, width, vocab), generator=generator).to(dtype).to(device)
     masks = state.grammar_mask[:, None].expand(-1, 8, -1).clone() if prefix_masks else None
-    counts = torch.full((capacity,), 2, dtype=torch.int32, device="cuda:0") if prefix_masks else None
-    options = dict(prefix_offset=offset, grammar_masks=masks, grammar_mask_count=counts)
+    counts = torch.full((capacity,), 2, dtype=torch.int32, device=device) if prefix_masks else None
+    packed_mask = (
+        torch.full((batch, max(8, width + offset), (vocab + 31) // 32), -1, dtype=torch.int32, device=device)
+        if packed_grammar_mask
+        else None
+    )
+    options = dict(
+        prefix_offset=offset,
+        grammar_masks=masks,
+        grammar_mask_count=counts,
+        packed_grammar_mask=packed_mask,
+    )
     reference = UnfusedSpeculativeDistributions(logits, state, slots, epochs, live, candidates, **options)
     candidate = PreparedSpeculativeDistributions(logits, state, slots, epochs, live, candidates, **options)
     return reference, candidate
@@ -69,25 +80,29 @@ def _assert_request_unchanged(state, before):
         assert torch.equal(actual, value), name
 
 
+def _apply_score_mutation(candidate, phase):
+    if phase == 1:
+        candidate.live_rows.fill_(max(0, candidate.slots.numel() - 1))
+        if candidate.grammar_mask_count is not None:
+            candidate.grammar_mask_count[0] = 0
+            candidate.grammar_mask_count[1] = 9
+    elif phase == 2:
+        candidate.live_rows.fill_(candidate.slots.numel())
+        candidate.logits[0, 0, 5] = float("nan")
+        candidate.logits[0, 0, 6] = float("inf")
+        candidate.logits[0, 0, 7] = -float("inf")
+        candidate.logits[0, 0, 0] = 0.
+        candidate.logits[0, 0, 1] = -0.
+    elif phase == 3:
+        candidate.live_rows.fill_(-1)
+
+
 def _check_scores(reference, candidate, *, mutations=True):
     candidate_call = compile_forward(candidate.prepare_scores)
     candidate_call()
     before = _request_snapshot(candidate.state)
     for phase in range(4 if mutations else 1):
-        if phase == 1:
-            candidate.live_rows.fill_(max(0, candidate.slots.numel() - 1))
-            if candidate.grammar_mask_count is not None:
-                candidate.grammar_mask_count[0] = 0
-                candidate.grammar_mask_count[1] = 9
-        elif phase == 2:
-            candidate.live_rows.fill_(candidate.slots.numel())
-            candidate.logits[0, 0, 5] = float("nan")
-            candidate.logits[0, 0, 6] = float("inf")
-            candidate.logits[0, 0, 7] = -float("inf")
-            candidate.logits[0, 0, 0] = 0.
-            candidate.logits[0, 0, 1] = -0.
-        elif phase == 3:
-            candidate.live_rows.fill_(-1)
+        _apply_score_mutation(candidate, phase)
         eager_safe, eager_params = reference.prepare_scores()
         safe, params = candidate.prepare_scores()
         _exact(safe, eager_safe)
@@ -369,3 +384,47 @@ def test_conditional_score_request_and_width_boundaries(batch, width):
     reference, candidate = _fixture(batch, width, dtype, vocab=256,
         offset=1 if width == 7 else 0, prefix_masks=width == 8)
     _check_scores(reference, candidate)
+
+
+def _run_disjoint_packed_grammar_mask_case(dtype, offset, *, device="cuda:0", check_scores=_check_scores):
+    reference, candidate = _fixture(
+        4, 4, dtype, vocab=256, offset=offset, packed_grammar_mask=True, device=device,
+    )
+    candidate.candidates.fill_(7)
+    candidate.slots.copy_(torch.tensor([3, 0, 2, 1], dtype=torch.int32, device=device))
+    candidate.generations.fill_(7)
+    # Row 0 -> slot 3 (grammar_enabled=1) has a 2-D position-0 mask allowing only token 4,
+    # while packed_grammar_mask allows disjoint tokens at each verification position (4, 37, 70, 103, 136).
+    candidate.state.grammar_enabled.copy_(torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device))
+    candidate.state.grammar_mask.zero_()
+    candidate.state.grammar_mask[3, 0] = 1 << 4
+    candidate.packed_grammar_mask.zero_()
+    allowed_row0 = (4, 37, 70, 103, 136)
+    for pos, tok in enumerate(allowed_row0):
+        candidate.packed_grammar_mask[0, pos, tok // 32] = 1 << (tok % 32)
+    # Row 1 -> slot 0 (grammar_enabled=0) still enforces packed_grammar_mask unconditionally.
+    candidate.packed_grammar_mask[1, :, 0] = 1 << 9
+    # Rows 2 and 3 allow all tokens via -1.
+    candidate.packed_grammar_mask[2:].fill_(-1)
+    # Verify disjoint-transition validity before check_scores mutates live_rows to -1 in phase 3.
+    reference.prepare_scores()
+    candidate.prepare_scores()
+    assert candidate.valid[0].all()
+    assert candidate.valid[1].all()
+    assert torch.equal(candidate.valid, reference.valid)
+    for col in range(4):
+        expected_tok = allowed_row0[col + offset]
+        assert torch.isfinite(candidate.scores[0, col, expected_tok])
+        if expected_tok != 4:
+            assert torch.isneginf(candidate.scores[0, col, 4])
+        assert torch.isfinite(candidate.scores[1, col, 9])
+        assert torch.isneginf(candidate.scores[1, col, 0])
+    check_scores(reference, candidate)
+    # Phase 3 sets live_rows = -1, clearing valid across all rows.
+    assert not candidate.valid.any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_conditional_score_packed_grammar_mask_disjoint_transitions(dtype, offset):
+    _run_disjoint_packed_grammar_mask_case(dtype, offset)

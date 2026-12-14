@@ -16,9 +16,23 @@ from ignition.preparation.tuning import benchmark_resource
 class ExpertBenchmarkInputs:
     """Deterministic activation and routing cases outside serving storage."""
 
-    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None, output_template=None, a_scales=None):
+    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None,
+                 output_template=None, a_scales=None, ep_local_world_size: int = 1,
+                 ep_expert_layout: str = "interleaved"):
         from b12x.moe.fused_moe.workloads import make_tuning_routes
 
+        if (
+            isinstance(ep_local_world_size, bool)
+            or not isinstance(ep_local_world_size, int)
+            or ep_local_world_size < 1
+        ):
+            raise ValueError("ep_local_world_size must be a positive integer")
+        if ep_expert_layout not in ("interleaved", "contiguous"):
+            raise ValueError(
+                f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_expert_layout!r}"
+            )
+        self.ep_local_world_size = ep_local_world_size
+        self.ep_expert_layout = ep_expert_layout
         tokens, hidden = source.shape
         generator = torch.Generator(device="cpu").manual_seed(7919)
         fixture = torch.randn((tokens, hidden), generator=generator)
@@ -28,7 +42,28 @@ class ExpertBenchmarkInputs:
         self.a_scales_fixture = None if a_scales is None else torch.full_like(a_scales, 127)
         self.a_scales = None if a_scales is None else torch.empty_like(a_scales)
         self.output = torch.empty_like(source if output_template is None else output_template)
-        self.routes = make_tuning_routes(tokens, top_k, experts, device=source.device)
+        if ep_local_world_size > 1:
+            # Mirror narrow TP-Attn + EP-local-MoE serving density: sample global
+            # routes over experts * W and mask non-local entries to -1 across ranks
+            # deterministically so tuning sees realistic ~(W-1)/W sparse local loads.
+            total_experts = experts * ep_local_world_size
+            global_routes = make_tuning_routes(tokens, top_k, total_experts, device=source.device)
+            filtered = []
+            for sample_idx in range(global_routes.shape[0]):
+                rank = sample_idx % ep_local_world_size
+                sample_ids = global_routes[sample_idx]
+                if ep_expert_layout == "interleaved":
+                    owned = (sample_ids >= 0) & ((sample_ids % ep_local_world_size) == rank)
+                    mapped = torch.div(sample_ids, ep_local_world_size, rounding_mode="trunc")
+                else:
+                    lo = rank * experts
+                    hi = lo + experts
+                    owned = (sample_ids >= lo) & (sample_ids < hi)
+                    mapped = sample_ids - lo
+                filtered.append(torch.where(owned, mapped, -1).to(sample_ids.dtype))
+            self.routes = torch.stack(filtered, dim=0)
+        else:
+            self.routes = make_tuning_routes(tokens, top_k, experts, device=source.device)
         self.router = allocate_router(tokens, source.device, experts=experts, top_k=top_k)
         self.route_weights = torch.softmax(torch.arange(top_k, dtype=torch.float32) / 8, -1)
         self.route_weights = self.route_weights.to(torch.bfloat16).float().to(source.device)
@@ -58,7 +93,7 @@ class ExpertBenchmarkInputs:
             self.route_scores = (torch.arange(top_k, device=source.device,
                 dtype=self.route_inputs["router_logits"].dtype).neg().add_(top_k + 1)
                 .expand_as(self.router.ids).contiguous())
-            self.long_routes = tuple(route.long() for route in self.routes)
+            self.long_routes = tuple(route.clamp_min(0).long() for route in self.routes)
 
     @property
     def producers(self):
@@ -81,6 +116,8 @@ class ExpertBenchmarkInputs:
             self.a_scales.copy_(self.a_scales_fixture)
         self.router.ids.copy_(self.routes[index])
         self.router.weights.copy_(self.route_weights.expand_as(self.router.weights))
+        if self.ep_local_world_size > 1:
+            self.router.weights.masked_fill_(self.router.ids < 0, 0.0)
         if self.route_inputs:
             logits = self.route_inputs["router_logits"]
             logits.fill_(-8)
@@ -89,11 +126,12 @@ class ExpertBenchmarkInputs:
 
 def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
-                   a_scales=None):
+                   a_scales=None, ep_local_world_size: int = 1, ep_expert_layout: str = "interleaved"):
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales,
+            ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,
@@ -119,14 +157,16 @@ def scale_expansion_call(state, *, ids, experts):
 
 def scale_expansion_benchmark_call(state, *, source, experts, top_k, session, name,
                                  allocate_router, router_plan, integrated_query=None, output_template=None,
-                                 a_scales=None):
+                                 a_scales=None, ep_local_world_size: int = 1,
+                                 ep_expert_layout: str = "interleaved"):
     from dataclasses import replace
     from b12x.preparation import capture_benchmark_call
 
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales,
+            ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout))
     call = scale_expansion_call(state, ids=operands.router.ids, experts=experts)
     producers = operands.producers
     return capture_benchmark_call(replace(call,

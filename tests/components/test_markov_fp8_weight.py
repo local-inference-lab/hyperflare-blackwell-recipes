@@ -130,6 +130,7 @@ def _score_tiles_markov_cases():
             top_k,
             grammar,
             grammar_enabled,
+            None,
             seeds,
             offsets,
             limits,

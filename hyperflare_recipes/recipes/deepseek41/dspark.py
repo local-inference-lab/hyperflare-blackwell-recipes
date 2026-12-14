@@ -8,6 +8,8 @@ import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import AttentionIndices, Rotary, normalize
@@ -20,10 +22,23 @@ class PreparedDraft:
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
-                 examples=None, logit_slice: tuple[int, int] | None = None, backbone=None):
+                 examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
+                 dp_ep: bool = False, ep_runtime=None,
+                 ep_dispatch_codec: str = "mxfp8",
+                 ep_hetero_recv_tokens: int = 0,
+                 ep_local_only: bool = False,
+                 ep_expert_layout: str = "interleaved",
+                 ep_rank_tensor: torch.Tensor | None = None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
+        self.dp_ep = bool(dp_ep and ep_runtime is not None and weights.shard.world_size > 1)
+        self.ep_local_only = bool(ep_local_only and not self.dp_ep and weights.shard.world_size > 1)
+        if self.ep_local_only and ep_rank_tensor is None:
+            ep_rank_tensor = persistent_copy(
+                torch.tensor([weights.shard.rank], dtype=torch.int32, device=scratch.embedding.device)
+            )
+            record_numeric_tensor(ep_rank_tensor)
         self.head_hidden_shape = tuple(scratch.hidden.shape)
         if backbone is not None:
             if (not isinstance(backbone, PreparedDraft)
@@ -40,11 +55,18 @@ class PreparedDraft:
             page_size = 128 + metadata.max_query_tokens
             self.window_metadata = AttentionIndices(metadata, mode="draft",
                 tokens=metadata.positions.numel(), page_size=page_size, width=page_size)
+            layer_examples = {} if (self.dp_ep and examples is None) else examples
             self.layers = tuple(PreparedLayer(i, layer, None, scratch, metadata, pool, rotary,
                 shard=weights.shard, mode="draft", runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.layer{i}", workspace=workspace, carry=i > 0,
                 defer_post=i + 1 < len(weights.draft.layers), mla_compute_mode=mla_compute_mode,
-                window_metadata=self.window_metadata, examples=examples)
+                window_metadata=self.window_metadata, examples=layer_examples,
+                dp_ep=self.dp_ep, ep_runtime=ep_runtime,
+                ep_dispatch_codec=ep_dispatch_codec,
+                ep_hetero_recv_tokens=ep_hetero_recv_tokens,
+                ep_local_only=self.ep_local_only,
+                ep_expert_layout=ep_expert_layout,
+                ep_rank_tensor=ep_rank_tensor)
                 for i, layer in enumerate(weights.draft.layers))
             _link_fused_mhc_layers(self.layers)
         if logit_slice is not None:
@@ -76,7 +98,9 @@ class PreparedDraft:
         self.local_logit_shape, self.local_logit_dtype = tuple(head_local_out.shape), head_local_out.dtype
         head = weights.head if weights.draft.draft_head is None else weights.draft.draft_head
         self.head = PreparedVocabularyProjection(head_scratch_in, head, head_local_out, head_out,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", workspace=workspace, gather=not vocabulary_parallel).functional(session=session)
+            runtime=None if self.dp_ep else vocabulary_runtime, coordinator=coordinator, session=session,
+            name=name + ".head", workspace=workspace,
+            gather=not vocabulary_parallel and not self.dp_ep).functional(session=session)
         if backbone is None:
             self.window_metadata.functional()
         register_finalizer(session, self.release_outputs)

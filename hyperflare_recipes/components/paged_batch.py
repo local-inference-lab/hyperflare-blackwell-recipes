@@ -144,15 +144,24 @@ class Metadata:
 
     @classmethod
     def allocate(cls, tokens, rows, blocks, device, *, samples=None, buffers=None, max_query_tokens=None,
-                 steering=False):
+                 steering=False, examples=None):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
             raise ValueError("per-request query capacity must be a positive integer")
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device) if buffers is None else buffers.zeros(shape, dtype)
 
-        pages = zeros((rows, blocks)).fill_(-1)
-        per_token = pages.expand(tokens, -1) if rows == 1 else zeros((tokens, blocks)).fill_(-1)
+        if buffers is None and examples is not None:
+            from ignition.preparation.examples import declaration_tensor
+            pages = declaration_tensor(examples, "metadata.page_table", (rows, blocks), torch.int32, device).fill_(-1)
+            per_token = (
+                pages.expand(tokens, -1)
+                if rows == 1
+                else declaration_tensor(examples, "metadata.token_page_table", (tokens, blocks), torch.int32, device).fill_(-1)
+            )
+        else:
+            pages = zeros((rows, blocks)).fill_(-1)
+            per_token = pages.expand(tokens, -1) if rows == 1 else zeros((tokens, blocks)).fill_(-1)
         return cls(
             zeros(tokens, torch.int64),
             zeros(rows if samples is None else samples, torch.int64),

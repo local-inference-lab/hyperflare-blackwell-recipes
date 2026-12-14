@@ -63,7 +63,15 @@ class SpeculativePreparation:
         logprob_runtime=None,
         block_size=None,
         logit_offset=0,
+        rng=None,
+        generation=None,
+        offset=None,
+        metadata_examples=None,
+        max_batch: int | None = None,
     ):
+        if max_batch is not None and (type(max_batch) is not int or max_batch < 1):
+            raise ValueError(f"speculative max_batch must be a positive integer, got {max_batch!r}")
+        self.metadata_examples = metadata_examples
         self.forwards = forwards
         self.page_tokens = page_tokens
         self.weights, self.tables, self.pool = weights, tables, pool
@@ -80,24 +88,36 @@ class SpeculativePreparation:
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
         device = pool.backing.device
-        self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
-        self.generation = torch.zeros_like(requests.generation)
-        self.offset = torch.zeros_like(requests.generation)
+        self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity) if rng is None else rng
+        self.generation = torch.zeros_like(requests.generation) if generation is None else generation
+        self.offset = torch.zeros_like(requests.generation) if offset is None else offset
         draft = weights.config.draft
         self.logit_offset = logit_offset
         self.block_size = max(1, draft_tokens) if block_size is None else block_size
-        tokens = requests.capacity * self.block_size
+        tokens = (requests.capacity if max_batch is None else max_batch) * self.block_size
+        scratch_kwargs = {}
+        try:
+            import inspect
+
+            alloc_params = inspect.signature(forwards.scratch.allocate).parameters
+        except (TypeError, ValueError):
+            alloc_params = ()
+        if (vocabulary_parallel_sampling or (runtime is None and weights.shard.world_size > 1)) and "full_logits_rows" in alloc_params:
+            scratch_kwargs["full_logits_rows"] = 0
+        if "candidate_tokens" in alloc_params:
+            scratch_kwargs["candidate_tokens"] = 1
         self.draft_scratch = forwards.scratch.allocate(
             tokens,
             tokens,
-            weights.shard.world_size,
+            1 if runtime is None else weights.shard.world_size,
             device,
             experts=draft.experts,
             top_k=draft.top_k,
+            **scratch_kwargs,
         )
 
     def release_examples(self):
-        self.scratch = self.draft_scratch = None
+        self.scratch = self.draft_scratch = self.metadata_examples = None
 
 
 class PreparedFeedbackCapture:
@@ -652,20 +672,32 @@ class PreparedMarkov:
     row-scaled E4M3 projections write FP32 logits directly.
     """
 
-    def __init__(self, weights, tokens, *, runtime, coordinator, session, name):
+    def __init__(self, weights, tokens, *, runtime, coordinator, session, name, examples=None):
         rows, device = tokens.numel(), tokens.device
-        embedding = torch.zeros(
-            (rows, weights.config.draft.markov_rank), dtype=torch.bfloat16, device=device
-        )
+
+        def alloc(role, shape, dtype):
+            if examples is not None:
+                from ignition.preparation.examples import declaration_tensor
+                return declaration_tensor(examples, role, shape, dtype, device)
+            return torch.zeros(shape, dtype=dtype, device=device)
+
+        embedding = alloc("dspark.markov.embedding", (rows, weights.config.draft.markov_rank), torch.bfloat16)
         head = weights.draft.markov_head
         columns = head.shape[0] if isinstance(head, torch.Tensor) else head.out_features
         expected_columns = 129280 if runtime is None else 129280 // weights.shard.world_size
         if columns != expected_columns:
             raise ValueError("Markov head vocabulary partition must match its gather runtime")
-        local = torch.zeros((rows, columns), dtype=torch.float32, device=device)
-        projected = local if isinstance(head, (torch.Tensor, RowScaledFP8MarkovWeight)) else torch.empty(
-            (rows, columns), dtype=torch.bfloat16, device=device)
-        logits = local if runtime is None else torch.zeros((rows, 129280), dtype=torch.float32, device=device)
+        local = alloc("scratch.local_logits", (rows, columns), torch.float32)
+        projected = (
+            local
+            if isinstance(head, (torch.Tensor, RowScaledFP8MarkovWeight))
+            else (
+                alloc("dspark.markov.projected", (rows, columns), torch.bfloat16)
+                if examples is not None
+                else torch.empty((rows, columns), dtype=torch.bfloat16, device=device)
+            )
+        )
+        logits = local if runtime is None else alloc("scratch.logits", (rows, 129280), torch.float32)
         self.embed = PreparedEmbedding(
             weights.draft.markov_embedding, tokens, embedding, session=session, name=name + ".embed"
         ).functional(session=session, dynamic_inputs=True)
