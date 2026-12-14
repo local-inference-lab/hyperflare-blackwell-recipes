@@ -22,6 +22,9 @@ class CacheSource:
         return tokens // self.ratio
 
 
+DRAFT_DEFAULT_TOP_K = 3
+
+
 @dataclass(frozen=True)
 class DSparkConfig:
     layers: int
@@ -39,7 +42,7 @@ class DSparkConfig:
             text["dspark_markov_rank"], text["dspark_n_routed_experts"],
             text["dspark_num_experts_per_tok"])
         if (result.layers != 3 or result.block_size < 1 or result.markov_rank != 256
-                or result.experts != 128 or result.top_k != 3
+                or result.experts != 128 or result.top_k != DRAFT_DEFAULT_TOP_K
                 or not 0 <= result.noise_token < text["vocab_size"]
                 or not result.target_layers or tuple(sorted(set(result.target_layers))) != result.target_layers
                 or any(not 0 <= i < text["num_hidden_layers"] for i in result.target_layers)):
@@ -116,6 +119,167 @@ def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=Fa
     if not layers:
         return 0
     return len(layers) * replicated_attention_layer_bytes(config.text)
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return ((int(value) + alignment - 1) // alignment) * alignment
+
+
+def _shared_mlp_layer_bytes(text=TEXT_GEOMETRY) -> int:
+    """Per-rank device bytes for one layer's full MXFP8 shared MLP (`w1`, `w3`, `w2`)."""
+    return 3 * mxfp8_packed_bytes(text["moe_intermediate_size"], text["hidden_size"])
+
+
+def dp_ep_replicated_weights_bytes(
+    world_size: int,
+    *,
+    speculation: bool = True,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Additional per-rank weight bytes replicated under DP-Attention + EP-MoE relative to TP."""
+    if world_size < 2:
+        return 0
+    layer_bytes = replicated_attention_layer_bytes(text) + _shared_mlp_layer_bytes(text)
+    head_bytes = text["vocab_size"] * text["hidden_size"] * 2
+    total_replicated = text["num_hidden_layers"] * layer_bytes + head_bytes
+    if speculation:
+        draft_layers = 3
+        main_proj_bytes = mxfp8_packed_bytes(text["hidden_size"], text["hidden_size"])
+        total_replicated += draft_layers * layer_bytes + main_proj_bytes
+    return ((world_size - 1) * total_replicated + world_size - 1) // world_size
+
+
+EP_NUM_BANKS = 2
+EP_MAX_LOCAL_TOKENS = 4096
+
+
+def _ep_channel_bytes(
+    world_size: int,
+    *,
+    max_local_tokens: int,
+    hidden_size: int,
+    topk: int,
+    dispatch_codec: str,
+    combine_codec: str,
+    num_banks: int = EP_NUM_BANKS,
+) -> int:
+    """Persistent per-rank IPC slab and unpacked EP buffer bytes for one `EpAllToAll` runtime."""
+    if world_size < 2 or max_local_tokens <= 0:
+        return 0
+    route_words = _align_up(topk, 4)
+    route_bytes = route_words * 4
+    if dispatch_codec == "mxfp8":
+        d_val = hidden_size
+        d_sc = _align_up(hidden_size // 32, 16)
+    else:
+        d_val = hidden_size * 2
+        d_sc = 0
+    d_rec = _align_up(d_val + d_sc + route_bytes, 16)
+    if combine_codec == "mxfp8":
+        c_val = hidden_size
+        c_sc = _align_up(hidden_size // 32, 16)
+    else:
+        c_val = hidden_size * 2
+        c_sc = 0
+    c_rec = _align_up(c_val + c_sc, 16)
+    dispatch_recv = _align_up(world_size * max_local_tokens * d_rec, 256)
+    combine_recv = _align_up(world_size * max_local_tokens * c_rec, 256)
+    flags_bytes = _align_up(2 * world_size * 8, 256)
+    slab_bytes = num_banks * (dispatch_recv + combine_recv + flags_bytes)
+    max_ep = world_size * max_local_tokens
+    unpacked_bytes = (
+        max_ep * (d_val + (hidden_size // 32 if dispatch_codec == "mxfp8" else 0) + topk * 8)
+        + world_size * max_local_tokens * route_bytes
+        + max_local_tokens * world_size * 4
+    )
+    return slab_bytes + unpacked_bytes
+
+
+def draft_ep_max_local_tokens(request_capacity: int, draft_tokens: int) -> int:
+    """Return local token capacity for the DSpark draft EP channel, or 0 when draft depth is 0."""
+    if draft_tokens <= 0:
+        return 0
+    return min(max(1, request_capacity * draft_tokens), EP_MAX_LOCAL_TOKENS)
+
+
+def can_alias_draft_ep_collective(
+    *,
+    max_local_tokens: int,
+    draft_max_local_tokens: int,
+    target_topk: int = TEXT_GEOMETRY["num_experts_per_tok"],
+    draft_topk: int = DRAFT_DEFAULT_TOP_K,
+    alias_supported: bool = False,
+) -> bool:
+    """Return True when the DSpark draft EP A2A channel fits inside the target channel.
+
+    Shared gate for both VRAM planning (`dp_ep_collective_bytes`) and runtime
+    instantiation (`prepare_rank`) so alias eligibility cannot drift if draft
+    geometry changes. Current DSpark checkpoints pin `draft.top_k == 3` against
+    target `num_experts_per_tok == 6`; the `draft_topk <= target_topk` guard is
+    forward-looking defense against future draft geometries.
+    """
+    return (
+        bool(alias_supported)
+        and draft_max_local_tokens > 0
+        and draft_max_local_tokens <= max_local_tokens
+        and draft_topk <= target_topk
+    )
+
+
+def dp_ep_collective_bytes(
+    world_size: int,
+    *,
+    max_local_tokens: int,
+    draft_max_local_tokens: int = 0,
+    dispatch_codec: str = "mxfp8",
+    combine_codec: str = "bf16",
+    num_banks: int = EP_NUM_BANKS,
+    text=TEXT_GEOMETRY,
+    draft_topk: int = DRAFT_DEFAULT_TOP_K,
+    alias_draft: bool = False,
+) -> int:
+    """Persistent per-rank device bytes for target (and optional DSpark draft) EP All-to-All runtimes.
+
+    Defaults conservatively to ``alias_draft=False`` (standalone draft channel
+    budget). Callers pass ``alias_draft=ep_all_to_all_supports_alias()`` to
+    account for aliasing when ``can_alias_draft_ep_collective(...)`` holds
+    (``draft_max_local_tokens <= max_local_tokens`` and ``draft_topk <=
+    text['num_experts_per_tok']``), in which case the draft runtime aliases the
+    target runtime's IPC slab and local scratch buffers via
+    ``EpAllToAll(..., alias_from=ep_collective, alias_scratch=True)`` at zero
+    additional VRAM.
+    """
+    if world_size < 2:
+        return 0
+    hidden_size = text["hidden_size"]
+    target_topk = text["num_experts_per_tok"]
+    total = _ep_channel_bytes(
+        world_size,
+        max_local_tokens=max_local_tokens,
+        hidden_size=hidden_size,
+        topk=target_topk,
+        dispatch_codec=dispatch_codec,
+        combine_codec=combine_codec,
+        num_banks=num_banks,
+    )
+    can_alias_draft = can_alias_draft_ep_collective(
+        max_local_tokens=max_local_tokens,
+        draft_max_local_tokens=draft_max_local_tokens,
+        target_topk=target_topk,
+        draft_topk=draft_topk,
+        alias_supported=alias_draft,
+    )
+    if draft_max_local_tokens > 0 and not can_alias_draft:
+        total += _ep_channel_bytes(
+            world_size,
+            max_local_tokens=draft_max_local_tokens,
+            hidden_size=hidden_size,
+            topk=draft_topk,
+            dispatch_codec=dispatch_codec,
+            combine_codec=combine_codec,
+            num_banks=num_banks,
+        )
+    return total
 
 
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"

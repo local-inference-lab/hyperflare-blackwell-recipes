@@ -38,6 +38,17 @@ def _supports_advisory_prefetch() -> bool:
     return hasattr(PreparedEngramRequests, "publish_lookahead")
 
 
+def _coalesce_row_ranges(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+    """Merge adjacent checkpoint row intervals so contiguous partitions stay single-span."""
+    merged: list[tuple[int, int]] = []
+    for first, last in ranges:
+        if merged and merged[-1][1] == first:
+            merged[-1] = (merged[-1][0], last)
+        else:
+            merged.append((first, last))
+    return tuple(merged)
+
+
 @dataclass(frozen=True)
 class LookaheadInputs:
     """Upcoming prefill-chunk token window consumed by graph-driven advisory prefetch."""
@@ -158,7 +169,7 @@ class Tables:
             {"planes": [{"segments": [
                             {"path": str(source.path), "offset": source.offset + first * row_bytes,
                              "nbytes": (last - first) * row_bytes}
-                            for first, last in partition.source_rows], "row_bytes": row_bytes}
+                            for first, last in _coalesce_row_ranges(partition.source_rows)], "row_bytes": row_bytes}
                         for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)],
              "heads": staged_heads, "weights": f"engram_{layer}_weights", "scales": f"engram_{layer}_scales",
              "hashes": f"engram_{layer}_hashes", "event": f"engram_{layer}_ready",
@@ -195,10 +206,11 @@ class Tables:
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
+                row_ranges = _coalesce_row_ranges(partition.source_rows)
                 for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
                     planes[name] = [dict(path=str(source.path), offset=source.offset + start * width,
                                          nbytes=(end - start) * width)
-                                    for start, end in partition.source_rows]
+                                    for start, end in row_ranges]
                 if buckets == 1:
                     table.update(weights=planes["weights"], scales=planes["scales"])
                 else:

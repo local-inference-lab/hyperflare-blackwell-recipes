@@ -179,6 +179,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
+- **`--dp-ep` (`deepseek41`):** Replicate attention, KV/DSA caches, Engram
+  lookup, shared MLP, and full vocabulary projection per rank while sharding
+  routed experts across single-host SM120 PCIe GPUs via `b12x.comm.pcie.EpAllToAll`
+  (`--max-concurrency-per-rank`, `--ep-dispatch-codec`, `--ep-combine-codec`,
+  `--ep-expert-layout`, `--ep-hetero-recv-tokens`). Rejects ambiguous
+  `--max-concurrency` (and config-file `max_concurrency` unless overridden by
+  `--max-concurrency-per-rank`) because total fleet slots equal
+  `N * world_size`.
 - **`--native-dense-activations`, `--no-stream-overlap`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.
@@ -195,7 +203,7 @@ architecture, quirks, and qualification status):
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
-| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
+| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 (2, 4, 8†) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--dp-ep`, `--max-concurrency-per-rank`, `--ep-*`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
 | [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--draft-projection-quantization`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi3` (`kimi-k3-mxfp4-csf`, `kimi-k3`, `kimi-k3-dspark`) | 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--online-mxfp8`, `--expert-scale-compression`, `--no-context-parallel` |
@@ -211,4 +219,4 @@ architecture, quirks, and qualification status):
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--packed-prefill`, `--mixed-prefill`, `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
 
-`*` `deepseek41` TP2 requires `--enable-offload` (and explicit SM103 TP1 exists for SM103 preparation). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.
+`*` `deepseek41` TP2 requires `--enable-offload` or a TrellisMX sidecar (and explicit SM103 TP1 exists for SM103 preparation). `†` `deepseek41` supports 2, 4, and 8 single-host SM120 PCIe GPUs under `--dp-ep` (DP-Attention + EP-MoE; see [docs/models/deepseek.md](models/deepseek.md) and [docs/TODO.txt](TODO.txt) for dependency and qualification status). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.
