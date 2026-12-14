@@ -14,10 +14,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 - **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
   Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
   (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
-  native MXFP8 vocabulary heads are
-  loaded directly and shared across target decoding, prompt logprobs, prefix
-  resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2
-  (`--draft-head-quantization` requires BF16 checkpoint `lm_head`).
+  target decoding, prompt logprobs, prefix resume and MTP share the native
+  MXFP8 head. DFlash2 also shares it by default. With
+  `--draft-head-quantization nvfp4`, preparation derives a separate proposal
+  head in chunks from BF16 or native MXFP8 weights. Verification keeps the
+  target head. The extra NVFP4 weights occupy 272.81 MiB on Qwen4-35B at TP1.
+  `--draft-head-quantization mxfp8` requires a BF16 checkpoint head.
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
@@ -105,9 +107,13 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   [docs/TODO.txt](../TODO.txt));
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
-  exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
-  `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
-  MXFP8 `lm_head` GPU export and serving remain open in
+  exported-core serving + `--reuse-weights` reload are verified on GB10.
+  On SM121 TP1, `local-inference-lab/Qwen4-35B-A3B-NVFP4@79ff2f57` with its
+  native MXFP8 head passed export and native serving with DFlash2 using both
+  the shared head and a separate NVFP4 proposal head. This covers serving
+  functionality. Changing proposal precision can change acceptance and
+  generated sequences. Remaining native-head configurations, TP4,
+  `qwen4-35b-a3b` RoCE sharded QSA and SM120 TP2 A4 prefill are tracked in
   [docs/TODO.txt](../TODO.txt).
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)

@@ -490,13 +490,12 @@
     `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
     TP4 SM120 export and serving runs, and SM121 qualification pass.
 
-[ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
-    serving on `qwen38` and `qwen4_35b` (for example
-    `local-inference-lab/Qwen4-35B-A3B`) across SM120, SM121, and SM103 at
-    TP1/TP2/TP4 with MTP, DFlash2, resume, and prompt logprobs. Checkpoint
-    validation, weight loading/declaration, projection dispatch, and memory
-    planning are implemented and covered by CPU unit tests; close when full GPU
-    export and serving parity complete.
+[ ] Complete checkpoint-native MXFP8 `lm_head` qualification for `qwen38`
+    and `qwen4_35b`. Qwen4-35B on SM121 TP1 has DFlash2 export and native
+    serving coverage with shared MXFP8 and separate NVFP4 proposal heads.
+    Verify remaining export and serving cases across SM120/SM121/SM103 and
+    TP1/TP2/TP4, including Qwen3.8, MTP, prefix resume and prompt logprobs.
+    Close when the full matrix passes reference parity.
 
 [ ] Re-verify post-#211 SM121 end-to-end export and native serving for
     `qwen3.8-flash` with `--target-head-quantization mxfp8` (DFlash2), and

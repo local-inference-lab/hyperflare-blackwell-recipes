@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tests for checkpoint-native MXFP8 lm_head support in Qwen3.8 / Qwen4-35B."""
+"""Tests for checkpoint-native MXFP8 lm_head support in Qwen3.8 / Qwen4-35B."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -737,8 +738,7 @@ def test_inspect_replacement_tracks_mxfp8_lm_head_and_device_bytes(tmp_path):
         assert csf_q4 < default_q4
 
 
-@pytest.mark.parametrize("draft_head_quant", ["nvfp4", "mxfp8"])
-def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(monkeypatch, draft_head_quant):
+def test_validate_and_bootstrap_reject_mxfp8_draft_conversion_on_mxfp8_lm_head(monkeypatch):
     from hyperflare_recipes.recipes.qwen38 import bootstrap
 
     base_ckpt = QWEN4_35B_RECIPE.checkpoints[0]
@@ -762,7 +762,7 @@ def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(
         ),
         draft_quantization=replace(
             QWEN4_35B_RECIPE.parameters.draft_quantization,
-            draft_head_quantization=draft_head_quant,
+            draft_head_quantization="mxfp8",
         ),
     )
     ctx_mxfp8 = ParameterContext(
@@ -773,7 +773,7 @@ def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(
         gpus=(),
         world_size=1,
     )
-    with pytest.raises(UsageError, match="--draft-head-quantization requires BF16"):
+    with pytest.raises(UsageError, match="--draft-head-quantization mxfp8 requires BF16"):
         dflash_params.validate(ctx_mxfp8)
 
     # Without --draft-head-quantization, DFlash2 validates cleanly on an MXFP8-head checkpoint.
@@ -944,3 +944,73 @@ def test_compressed_tensors_still_rejects_quantized_lm_head():
     }
     with pytest.raises(CheckpointError, match="lm_head"):
         checkpoint._validate_config_and_quantization(cfg)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "rank_bytes"),
+    [(QWEN4_35B_RECIPE, (286_064_644, 143_032_324, 71_516_164)),
+     (RECIPE, (357_580_804, 178_790_404, 89_395_204))],
+)
+@pytest.mark.parametrize("native_mxfp8", [True, False])
+def test_nvfp4_draft_head_uses_separate_storage(recipe, rank_bytes, native_mxfp8):
+    checkpoint = Qwen38Checkpoint(**vars(recipe.checkpoints[0]), mxfp8_lm_head=native_mxfp8)
+    shared = replace(
+        recipe.parameters,
+        speculation=replace(recipe.parameters.speculation, method="dflash2", draft_tokens=7),
+    )
+    separate = replace(
+        shared, draft_quantization=replace(shared.draft_quantization, draft_head_quantization="nvfp4"),
+    )
+    for world_size, expected in zip((1, 2, 4), rank_bytes, strict=True):
+        context = ParameterContext(
+            recipe=recipe, checkpoint=checkpoint, root=separate, defaults=recipe.parameters,
+            gpus=(), world_size=world_size,
+        )
+        separate.validate(context)
+        baseline = recipe.weights_bytes(checkpoint, world_size, shared)
+        assert recipe.weights_bytes(checkpoint, world_size, separate) == baseline + expected
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("rows", [512, 576])
+def test_nvfp4_draft_head_matches_dequantized_mxfp8_and_declared_bytes(rows):
+    from hyperflare_recipes.recipes.qwen38.recipe import _nvfp4_draft_head_bytes
+    from b12x.gemm.blockscaled import NVFP4LinearWeight, pack_weight
+    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_head, nvfp4_draft_projection
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(4242)
+    mini_geom = replace(QWEN4_35B_GEOMETRY, vocab_size=rows, hidden_size=256)
+    bf16 = torch.randn(
+        (mini_geom.vocab_size, mini_geom.hidden_size),
+        generator=gen,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    bf16_via_head = nvfp4_draft_head(bf16)
+    bf16_via_proj = nvfp4_draft_projection(bf16)
+    assert torch.equal(bf16_via_head.values, bf16_via_proj.values)
+    assert torch.equal(bf16_via_head.scale_mma.view(torch.uint8), bf16_via_proj.scale_mma.view(torch.uint8))
+    assert torch.equal(bf16_via_head.global_scale, bf16_via_proj.global_scale)
+
+    mx_rows = quantize_mxfp8_rows_torch(bf16)
+    mx_weight = pack_weight(
+        mx_rows.values,
+        mx_rows.scale_rows.view(torch.uint8).reshape(mini_geom.vocab_size, mini_geom.hidden_size // 32),
+        recipe="mxfp8",
+    )
+    # Reconstruct the native checkpoint values before comparing with the BF16 converter.
+    scales = mx_rows.scale_rows.view(torch.uint8).reshape(rows, -1).float()
+    decoded = mx_rows.values.float().view(rows, -1, 32) * torch.exp2(scales - 127).unsqueeze(-1)
+    reference = nvfp4_draft_head(decoded.reshape_as(bf16).bfloat16())
+    nv_head = nvfp4_draft_projection(mx_weight, rows_per_chunk=128)
+    assert torch.equal(nv_head.values, reference.values)
+    assert torch.equal(nv_head.scale_mma.view(torch.uint8), reference.scale_mma.view(torch.uint8))
+    assert torch.equal(nv_head.global_scale, reference.global_scale)
+    assert isinstance(nv_head, NVFP4LinearWeight)
+    actual_bytes = nv_head.values.nbytes + nv_head.scale_mma.nbytes + nv_head.global_scale.nbytes
+    assert actual_bytes == _nvfp4_draft_head_bytes(mini_geom, 1)

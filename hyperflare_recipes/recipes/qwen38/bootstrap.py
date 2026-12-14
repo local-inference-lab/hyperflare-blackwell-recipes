@@ -750,8 +750,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
-    if config.draft_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
-        raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
+    if config.draft_head_quantization == "mxfp8" and "lm_head" in (manifest.quantized_layers or ()):
+        raise ValueError("MXFP8 draft head conversion requires BF16 checkpoint vocabulary weights")
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
     g = manifest.geometry
@@ -809,13 +809,33 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 shard_hyperconnections=config.shard_hyperconnections,
                 expert_quantization=config.mtp_expert_quantization)
         if has_dflash and config.draft_head_quantization is not None:
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+            from hyperflare_recipes.components.vocabulary import (
+                mxfp8_draft_head,
+                nvfp4_draft_head,
+                nvfp4_draft_projection,
+            )
 
             head = weights.target_lm_head
-            if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
-                raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
-            converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
-            draft_head = converters[config.draft_head_quantization](head)
+            is_bf16 = isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16
+            if config.draft_head_quantization == "mxfp8":
+                if not is_bf16:
+                    raise ValueError("MXFP8 draft head conversion requires BF16 checkpoint vocabulary weights")
+                draft_head = mxfp8_draft_head(head)
+            else:
+                if is_bf16:
+                    draft_head = nvfp4_draft_head(head)
+                elif isinstance(head, MXFP8LinearWeight):
+                    # Only DFlash2 proposals use the derived copy. Verification keeps the native head.
+                    draft_head = nvfp4_draft_projection(head)
+                else:
+                    raise ValueError(
+                        "NVFP4 draft head conversion requires BF16 or MXFP8 checkpoint vocabulary weights"
+                    )
+                nvfp4_bytes = (
+                    draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
+                )
+                weights = replace(weights, allocated_bytes=weights.allocated_bytes + nvfp4_bytes)
             del head
         if (
             (config.target_head_quantization is not None or target_online_mxfp8)
