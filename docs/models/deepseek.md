@@ -71,6 +71,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--language-model-only`: exports a text-only core from a multimodal DeepSeek
+    V4.1 checkpoint, forcing `image_concurrency == 0`, skipping vision/aligner
+    and `*.gate.bias_vl` weight shards, and keeping prefill on the pure-text
+    router path (unsupported on reference SM103 preparation).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

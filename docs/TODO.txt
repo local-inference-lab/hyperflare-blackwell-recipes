@@ -530,3 +530,12 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Complete DeepSeek V4.1 `--language-model-only` follow-ups: run Layer 3
+    SM120/SM121 `ignition export --language-model-only` + live `flare run`
+    qualification and measure reclaimed vision-tower VRAM bytes to add planner
+    `weights_bytes` relief in `deepseek41/recipe.py`; evaluate separable-vision
+    support for single-GPU SM103 reference preparation (`deepinfer` vision
+    pipeline) and the `deepseek4` sibling recipe (`recipes/deepseek4/recipe.py`).
+    Close when Layer 3 text-only export/serving passes and SM103 / `deepseek4`
+    decisions are recorded.

@@ -258,6 +258,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("DeepSeek V4.1 DFly2 has no Markov transition head")
         elif self.draft_quantization.draft_body_quantization is not None:
             raise UsageError("DeepSeek V4.1 draft body quantization requires --speculative-method dfly2")
+        if (
+            self.vision is not None
+            and self.vision.language_model_only
+            and context.world_size == 1
+            and any(gpu.capability == (10, 3) for gpu in context.gpus)
+        ):
+            raise UsageError("DeepSeek V4.1 reference SM103 preparation does not support --language-model-only")
         if self.vocabulary_parallel_sampling:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
@@ -536,7 +543,7 @@ RECIPE = Recipe(
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     max_images=4,

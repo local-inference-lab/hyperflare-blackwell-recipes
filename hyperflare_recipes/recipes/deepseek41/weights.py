@@ -123,7 +123,7 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
+             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET, language_model_only: bool = False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -134,7 +134,8 @@ class ModelWeights:
                                  tiered_packer=tiered_packer,
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
-                                 trellismx_source=trellismx_source) as loader:
+                                 trellismx_source=trellismx_source,
+                                 language_model_only=language_model_only) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -152,7 +153,7 @@ class ModelWeights:
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
             vision = ({name: loader.load_tensor(name) for name in loader._sources
                        if name.startswith(("vision.", "aligner.", "image_"))}
-                      if config.vision is not None else None)
+                      if config.vision is not None and not language_model_only else None)
             replicated_attention = (
                 {i: loader.load_replicated_attention(i)
                  for i in row_shard_attention_encoder_layers(config)}
@@ -179,10 +180,12 @@ class ModelWeights:
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET):
+                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
+                 language_model_only: bool = False):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
+        self.language_model_only = bool(language_model_only)
         self.expert_scale_compression = expert_scale_compression
         if trellismx_source is _UNSET:
             from .trellismx import resolve_trellismx_source
@@ -241,9 +244,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def _selected_names(self):
         return {name for name in super()._selected_names()
                 if (name.startswith("layers.") or (self.dspark and name.startswith("mtp."))
-                    or name.startswith(("vision.", "aligner.", "image_"))
+                    or (not self.language_model_only and name.startswith(("vision.", "aligner.", "image_")))
                     or name in ("embed.weight", "norm.weight", "head.weight"))
                 and ".engram.embed." not in name
+                and not (self.language_model_only and name.endswith(".gate.bias_vl"))
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
 
@@ -332,7 +336,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             row_ranges=(interval, interval)), shared_down)
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None)
+            self.load_tensor(ffn + ".gate.bias_vl")
+            if self.config.vision is not None and not self.language_model_only else None)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
             "attn_norm.weight", "ffn_norm.weight")}

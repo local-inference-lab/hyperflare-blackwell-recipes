@@ -135,6 +135,7 @@ class DFly2Weights:
         expert_scale_compression=None,
         draft_head_quantization=None,
         draft_body_quantization=None,
+        language_model_only: bool = False,
     ):
         if draft_body_quantization not in (None, "mxfp8"):
             raise ValueError("DFly2 draft body quantization must be None or 'mxfp8'")
@@ -217,7 +218,7 @@ class DFly2Weights:
                     experts,
                     shared,
                     loader.load_tensor(ffn + ".gate.bias_vl")
-                    if config.vision is not None and f"{ffn}.gate.bias_vl" in loader._sources
+                    if config.vision is not None and not language_model_only and f"{ffn}.gate.bias_vl" in loader._sources
                     else None,
                 )
                 residual = {

@@ -110,7 +110,7 @@ def _default_parameters() -> DeepSeek41Parameters:
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     )
 
@@ -302,6 +302,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("packed GPU speculation requires positive DSpark draft depth")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        if self.parameters.vision is not None:
+            if type(self.parameters.vision.language_model_only) is not bool:
+                raise TypeError("language_model_only must be a boolean")
+            if self.parameters.vision.language_model_only and (
+                self.image_concurrency or self.parameters.vision.image_concurrency is not None
+            ):
+                raise ValueError("--language-model-only cannot accompany --image-concurrency")
         if type(self.stream_overlap) is not bool:
             raise TypeError("stream_overlap must be a boolean")
         if self.row_shard_attention and not self.row_shard_prefill:
@@ -327,6 +334,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.language_model_only:
+                raise ValueError("reference SM103 preparation does not support --language-model-only")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -1552,6 +1561,32 @@ def _capture_w4a8_resident_repack(
     )
 
 
+def _build_tuning_payload(metadata_path, manifest, shard, config, *, tmx_source=None, dfly_identity=None, weights=None):
+    tuning_payload = {
+        "config": json.loads((metadata_path / "config.json").read_text()),
+        "headers": [s.header_sha256 for s in manifest.shards],
+        "world_size": shard.world_size,
+        "contract": "deepseek41.graph-inputs.v1",
+    }
+    if config.language_model_only:
+        tuning_payload["language_model_only"] = True
+    if tmx_source is not None:
+        tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
+    if dfly_identity is not None:
+        tuning_payload["speculative_method"] = "dfly2"
+        tuning_payload["dfly2"] = dfly_identity
+    if getattr(weights, "steering", None) is not None:
+        tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+    return tuning_payload
+
+
+def _weight_declaration_components(weights):
+    components = ("embedding", "norm", "head", *(() if weights.vision is None else ("vision",)), "draft")
+    if weights.replicated_attention is not None:
+        components += ("replicated_attention",)
+    return components
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -1635,7 +1670,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
-                                    trellismx_source=tmx_source)
+                                    trellismx_source=tmx_source,
+                                    language_model_only=config.language_model_only)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -1671,6 +1707,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 progress=progress, expert_scale_compression=config.expert_scale_compression,
                 draft_head_quantization=config.draft_head_quantization,
                 draft_body_quantization=config.draft_body_quantization,
+                language_model_only=config.language_model_only,
             )
             weights = replace(
                 weights,
@@ -1743,16 +1780,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=core_storage.peer_storage))
         tables = replace(tables, readiness_runtime=collective)
-        tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
-            "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "deepseek41.graph-inputs.v1"}
-        if tmx_source is not None:
-            tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
-        if dfly_identity is not None:
-            tuning_payload["speculative_method"] = "dfly2"
-            tuning_payload["dfly2"] = dfly_identity
-        if getattr(weights, "steering", None) is not None:
-            tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+        tuning_payload = _build_tuning_payload(
+            metadata_path, manifest, shard, config,
+            tmx_source=tmx_source, dfly_identity=dfly_identity, weights=weights,
+        )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -2146,9 +2177,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    weight_components = ("embedding", "norm", "head", "vision", "draft")
-    if weights.replicated_attention is not None:
-        weight_components += ("replicated_attention",)
+    weight_components = _weight_declaration_components(weights)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
