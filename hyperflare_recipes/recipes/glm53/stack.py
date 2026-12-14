@@ -331,7 +331,8 @@ class PreparedDecoder:
         self.need_final_norm = self.sample or self.full_feedback or scoring is not None
         self.vision = vision if mode == "prefill" else None
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
-            vocabulary=154880, session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=154880, session=session, coordinator=coordinator, name=name + ".prompt",
+            workspace=workspace)
         self.feedback = feedback
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, metadata.token_ids, scratch.embedding,
             num_rows=metadata.recurrent.num_tokens, session=session, name=f"{name}.embedding")

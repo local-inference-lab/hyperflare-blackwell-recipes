@@ -390,7 +390,8 @@ class PreparedDecoder:
         else:
             self.collapse = self.norm = None
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
-            vocabulary=129280, session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=129280, session=session, coordinator=coordinator, name=name + ".prompt",
+            workspace=workspace)
         self.score_collapse = None if self.scoring is None else PreparedMHCHead(scratch.residual,
             weights.head_mix, scratch.embedding, rms_eps=weights.config.text["rms_norm_eps"],
             hc_eps=weights.config.text["hc_eps"], session=session, name=name + ".prompt_collapse").functional()

@@ -206,7 +206,7 @@ class PreparedDecoder:
         self.final_norm_weight = weights.norm
         self.scoring = None if scoring is None else scoring.prepare(scratch.normalized, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator,
-            name=name + ".prompt")
+            name=name + ".prompt", workspace=workspace)
         self.head = (
             PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
                 runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", activation_mode="auto", workspace=workspace)

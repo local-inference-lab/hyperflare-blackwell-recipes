@@ -3286,7 +3286,7 @@ class PreparedDecoder:
         else:
             self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
                 vocabulary=129280, session=session, coordinator=coordinator, name=name + ".prompt",
-                logits_dtype=torch.float32)
+                logits_dtype=torch.float32, workspace=workspace)
             self._prepare_head(vocabulary_parallel=vocabulary_parallel, vocabulary_runtime=vocabulary_runtime,
                 coordinator=coordinator, session=session, name=name, workspace=workspace)
         self.window_metadata.functional()

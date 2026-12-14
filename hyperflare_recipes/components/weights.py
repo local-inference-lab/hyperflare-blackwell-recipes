@@ -36,9 +36,27 @@ def retained_storage_context():
     return nullcontext() if storage is None else storage.retained_storage()
 
 
+@contextmanager
+def _strict_transient_with_cublas_cleanup(core_storage):
+    import torch
+
+    with core_storage.transient():
+        try:
+            yield
+        finally:
+            if torch.cuda.is_available() and hasattr(torch._C, "_cuda_clearCublasWorkspaces"):
+                torch._C._cuda_clearCublasWorkspaces()
+
+
 def transient_storage_context(core_storage):
-    """Return a strict CoreStorage.transient() context when core_storage is present."""
-    return nullcontext() if core_storage is None else core_storage.transient()
+    """Return a strict CoreStorage.transient() context that releases lazy cuBLAS workspaces on exit."""
+    if core_storage is None:
+        return nullcontext()
+    # Upstream CoreStorage.transient() (hyperflare-inference#948) releases ephemeral pre-capture
+    # cuBLAS workspaces directly; keep the inner cleanup fallback for older ignition builds.
+    if hasattr(core_storage, "_release_ephemeral_cublas_workspaces"):
+        return core_storage.transient()
+    return _strict_transient_with_cublas_cleanup(core_storage)
 
 
 def _is_cuda_tensor(value):

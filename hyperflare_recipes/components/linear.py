@@ -535,13 +535,18 @@ class QuantizedProjection:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        def selected_workspace(nbytes=None):
+        def selected_workspace(nbytes=None, *, retained: bool = False):
             if nbytes is None:
                 nbytes = self.plan.memory_requirements().scratch_nbytes
+            if retained and workspace is None and nbytes:
+                from .weights import retained_storage_context
+
+                with retained_storage_context():
+                    return scratch_storage(None, nbytes=nbytes, device=source.device)
             return scratch_storage(workspace, nbytes=nbytes, device=source.device)
 
         def prepare(state):
-            storage = selected_workspace(state.required_workspace)
+            storage = selected_workspace(state.required_workspace, retained=True)
             return PreparedCall(run=lambda: state.run(source, values, scales, gain,
                                                        out=output, workspace=storage, activation_scale=self.activation_scale),
                                 owners=prime_owners(workspace, storage) if storage is not None else ())
@@ -555,7 +560,11 @@ class QuantizedProjection:
                 activation_scale=self.activation_scale,
                 selected_workspace=selected_workspace),
         ),))
-        register_finalizer(session, lambda: setattr(self, "workspace", selected_workspace()), workspace=workspace)
+        register_finalizer(
+            session,
+            lambda: setattr(self, "workspace", selected_workspace(retained=True)) if self.output is not None else None,
+            workspace=workspace,
+        )
 
     def functional(self, *, session, release_weight=False):
         """Keep selected plans while moving private storage into the forward.

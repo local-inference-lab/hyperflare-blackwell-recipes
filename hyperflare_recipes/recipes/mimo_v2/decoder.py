@@ -210,7 +210,7 @@ class PreparedDecoder:
                                      dtype=torch.bfloat16, device=scratch.embedding.device)
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator,
-            name=name + ".prompt")
+            name=name + ".prompt", workspace=workspace)
         self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
             runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head")
 

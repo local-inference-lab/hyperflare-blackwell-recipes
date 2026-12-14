@@ -211,7 +211,7 @@ class _FunctionalPromptReduction:
 
 class PreparedPromptScoring:
     def __init__(self, source, weight, outputs, frame, *, vocabulary, valid_vocabulary=None, rank=0,
-                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16):
+                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16, workspace=None):
         local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=source.device)
@@ -227,7 +227,7 @@ class PreparedPromptScoring:
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:
-            projection_type, options = QuantizedProjection, dict(activation_mode="auto")
+            projection_type, options = QuantizedProjection, dict(activation_mode="auto", workspace=workspace)
         for start in range(0, source.shape[0], rows):
             count = min(rows, source.shape[0] - start)
             view = source[start:start + count]
@@ -296,11 +296,11 @@ class PromptScoring:
         return storage_ranges(self.outputs.buffers())
 
     def prepare(self, source, weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name,
-                logits_dtype=torch.bfloat16):
+                logits_dtype=torch.bfloat16, workspace=None):
         operation = PreparedPromptScoring(source, weight, self.outputs, self.frame, vocabulary=vocabulary,
             valid_vocabulary=valid_vocabulary,
             rank=self.rank, runtime=self.runtime, session=session, coordinator=coordinator,
-            name=name, logits_dtype=logits_dtype)
+            name=name, logits_dtype=logits_dtype, workspace=workspace)
         return operation.functional(session=session)
 
 

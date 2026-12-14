@@ -950,7 +950,8 @@ class PreparedDecoder:
                 [(w, a, m, r) for w, a, m, r, _, _ in self.layers], config.text["attn_res_block_size"],
                 self.auxiliary_layers if self.auxiliary_stream == "attn_res" else (), self.residual_blocks, rows=tokens)
         self.scoring = None if scoring is None else scoring.prepare(source, weights.head,
-            vocabulary=config.text["vocab_size"], session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=config.text["vocab_size"], session=session, coordinator=coordinator, name=name + ".prompt",
+            workspace=workspace)
         if self.sample:
             self.compact_head = scratch.hidden.shape[0] > tokens and scoring is None
             head_rows = tokens if self.compact_head else scratch.hidden.shape[0]

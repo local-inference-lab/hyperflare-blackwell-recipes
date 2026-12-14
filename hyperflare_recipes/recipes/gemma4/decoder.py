@@ -353,6 +353,7 @@ class PreparedDecoder:
                 session=session,
                 coordinator=coordinator,
                 name=name + ".prompt",
+                workspace=workspace,
             )
         )
         if self.sample:
