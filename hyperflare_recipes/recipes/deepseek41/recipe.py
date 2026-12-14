@@ -64,6 +64,7 @@ class DeepSeek41Checkpoint(Checkpoint):
     trellismx_sidecar_bytes: int | None = None
     exl3_codebook: str | None = None
     exl3_replicated_bytes: int = 0
+    exl3_draft_replicated_bytes: int = 0
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
@@ -259,8 +260,14 @@ class DeepSeek41Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if _is_exl3_checkpoint(context.checkpoint):
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                )
             if self.tiered_moe_offload.enabled:
                 raise UsageError("--enable-offload is not supported for DeepSeek V4.1 EXL3 checkpoints")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError("--offload-extents-dir is not supported for DeepSeek V4.1 EXL3 checkpoints")
             exl3_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
             if exl3_world is not None and 2304 % (exl3_world * 128) != 0:
                 raise UsageError(
@@ -367,6 +374,20 @@ class DeepSeek41Parameters(RecipeParameters):
             return max(0, headroom_bytes - planning.HEADROOM_BYTES)
         return headroom_bytes
 
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        if (
+            self.speculation is not None
+            and self.speculation.method == "dspark"
+            and context.checkpoint is not None
+            and context.checkpoint.ranks is not None
+            and context.world_size in context.checkpoint.ranks
+        ):
+            # Explicit --speculative-method dspark names the checkpoint integrated DSpark draft;
+            # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
+            return context.checkpoint.ranks[context.world_size]
+        return costs
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if (
             self.tiered_moe_offload.uses_shared_extents
@@ -387,9 +408,11 @@ class DeepSeek41Parameters(RecipeParameters):
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         replicated_exl3 = getattr(context.checkpoint, "exl3_replicated_bytes", 0)
+        if self.speculation is not None and self.speculation.method != "dfly2":
+            replicated_exl3 += getattr(context.checkpoint, "exl3_draft_replicated_bytes", 0)
         if replicated_exl3 and context.world_size is not None and context.world_size > 1:
             # Replicated EXL3 suh/svh tables are retained per rank rather than divided by world_size.
-            weights_bytes += replicated_exl3 * (context.world_size - 1) // context.world_size
+            weights_bytes += -(-(replicated_exl3 * (context.world_size - 1)) // context.world_size)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -506,14 +529,9 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     raw = json.loads(config_path.read_text())
     if not is_exl3_quantization(raw.get("quantization_config")):
         return None
-    routed_sharded, routed_replicated, draft_bytes = estimate_exl3_checkpoint_bytes(metadata, raw)
-    non_moe_backbone_bytes = max(
-        0,
-        replacement.device_bytes
-        - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes
-        - replacement.draft_bytes,
-    )
-    device_bytes = routed_sharded + routed_replicated + non_moe_backbone_bytes + draft_bytes
+    estimate = estimate_exl3_checkpoint_bytes(metadata, raw)
+    device_bytes = estimate.device_bytes
+    draft_bytes = estimate.draft_bytes
     base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     base_fields.update(
         device_bytes=device_bytes,
@@ -525,7 +543,8 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     return DeepSeek41Checkpoint(
         **base_fields,
         exl3_codebook=str(raw["quantization_config"]["codebook"]).strip().lower(),
-        exl3_replicated_bytes=routed_replicated,
+        exl3_replicated_bytes=estimate.backbone_routed_replicated_bytes,
+        exl3_draft_replicated_bytes=estimate.draft_replicated_bytes,
     )
 
 
@@ -569,7 +588,7 @@ RECIPE = Recipe(
     usage=usage,
     inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({
-        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=7_932_874_632),
+        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=None),
         "dfly2": SpeculativeMethod(
             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
         ),

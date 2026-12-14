@@ -341,10 +341,14 @@ class PreparationConfig(BasePreparationConfig):
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
         if self.is_exl3:
-            if self.tiered_moe_offload.enabled:
-                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload")
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                )
             if self.sm103 is not None:
-                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support reference SM103 preparation")
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
+            if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
         worlds = (
             (1,) if self.sm103 is not None
             else (
@@ -1594,13 +1598,33 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and max(config.prefill_capacities, default=0) >= 512
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
+    from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
+    is_exl3 = config.is_exl3
+    if not is_exl3:
+        cfg_file = metadata_path / "config.json"
+        if cfg_file.is_file():
+            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if is_exl3:
+        if is_sm103(device):
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+            )
+        if config.tiered_moe_offload.uses_shared_extents:
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+            )
     tmx_source = (
-        config.trellismx_source
-        if config.trellismx_source is not None
-        else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        None
+        if is_exl3
+        else (
+            config.trellismx_source
+            if config.trellismx_source is not None
+            else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        )
     )
     model_tag = trellismx_predictor_model_tag(tmx_source)
     offload_params = config.tiered_moe_offload

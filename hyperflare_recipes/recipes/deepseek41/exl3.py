@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 
 import torch
 from ignition.progress import phase
@@ -24,10 +26,13 @@ __all__ = [
     "EXL3_HADAMARD_BLOCK_SIZE",
     "EXL3_MUL1_SENTINEL",
     "EXL3_SLOT_CHANNELS",
+    "Exl3CheckpointBytes",
+    "Exl3DequantCache",
     "dequantize_mul1_linear",
     "dequantize_mul1_source_slice",
     "dequantize_mul1_tiles",
     "estimate_exl3_checkpoint_bytes",
+    "expected_exl3_linear_shape",
     "hadamard_128_matrix",
     "is_exl3_quantization",
     "load_exl3_attention_output",
@@ -46,9 +51,46 @@ EXL3_DENSE_BITS = (1, 2, 3, 4, 5, 6, 7, 8)
 _DEFAULT_CHUNK_N = 4096
 _EXPERT_COPY_BATCH = 64
 
-_MUL1_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
-_HAD128_CACHE: dict[torch.device, torch.Tensor] = {}
-_TILE_INDEX_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
+class Exl3DequantCache:
+    """Loader-scoped cache for EXL3 MUL1 dequantization helper tables.
+
+    Helper tensors are allocated inside ``CoreStorage.transient()`` during weight loading
+    and must be released before exiting the transient pool so no allocation stays pinned.
+    """
+
+    def __init__(self) -> None:
+        self._lut: dict[torch.device, torch.Tensor] = {}
+        self._had128: dict[torch.device, torch.Tensor] = {}
+        self._tile_indices: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
+
+    def clear(self) -> None:
+        self._lut.clear()
+        self._had128.clear()
+        self._tile_indices.clear()
+
+
+@dataclass(frozen=True)
+class Exl3CheckpointBytes:
+    """Resident device byte breakdown for a uniform EXL3 MUL1 DeepSeek V4.1 checkpoint."""
+
+    backbone_non_moe_bytes: int
+    backbone_routed_sharded_bytes: int
+    backbone_routed_replicated_bytes: int
+    draft_sharded_bytes: int
+    draft_replicated_bytes: int
+
+    @property
+    def draft_bytes(self) -> int:
+        return self.draft_sharded_bytes + self.draft_replicated_bytes
+
+    @property
+    def device_bytes(self) -> int:
+        return (
+            self.backbone_non_moe_bytes
+            + self.backbone_routed_sharded_bytes
+            + self.backbone_routed_replicated_bytes
+            + self.draft_bytes
+        )
 
 
 def is_exl3_quantization(quant: object) -> bool:
@@ -97,12 +139,17 @@ def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str) -> None:
         )
 
 
-def mul1_codebook_lut(device: torch.device | str) -> torch.Tensor:
+def mul1_codebook_lut(
+    device: torch.device | str,
+    *,
+    cache: Exl3DequantCache | None = None,
+) -> torch.Tensor:
     """Return the exact 65,536-entry FP16 LUT for ExLlamaV3 ``cb == 2`` (MUL1)."""
     dev = torch.device(device)
-    cached = _MUL1_LUT_CACHE.get(dev)
-    if cached is not None:
-        return cached
+    if cache is not None:
+        cached = cache._lut.get(dev)
+        if cached is not None:
+            return cached
     states = torch.arange(65536, dtype=torch.int64)
     product = (states * EXL3_MUL1_SENTINEL) & 0xFFFFFFFF
     byte_sum = (
@@ -123,29 +170,42 @@ def mul1_codebook_lut(device: torch.device | str) -> torch.Tensor:
         .to(torch.float64)[0]
     )
     lut = (acc_fp16.to(torch.float64) * k_inv + k_bias).to(torch.float16).to(dev)
-    _MUL1_LUT_CACHE[dev] = lut
+    if cache is not None:
+        cache._lut[dev] = lut
     return lut
 
 
-def hadamard_128_matrix(device: torch.device | str) -> torch.Tensor:
+def hadamard_128_matrix(
+    device: torch.device | str,
+    *,
+    cache: Exl3DequantCache | None = None,
+) -> torch.Tensor:
     """Return the orthonormal 128x128 Sylvester Hadamard matrix in FP32."""
     dev = torch.device(device)
-    cached = _HAD128_CACHE.get(dev)
-    if cached is not None:
-        return cached
+    if cache is not None:
+        cached = cache._had128.get(dev)
+        if cached is not None:
+            return cached
     h = torch.ones((1, 1), dtype=torch.float64)
     while h.shape[0] < EXL3_HADAMARD_BLOCK_SIZE:
         h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
     mat = (h / (EXL3_HADAMARD_BLOCK_SIZE**0.5)).to(device=dev, dtype=torch.float32)
-    _HAD128_CACHE[dev] = mat
+    if cache is not None:
+        cache._had128[dev] = mat
     return mat
 
 
-def _tile_index_tables(device: torch.device, bits: int) -> tuple[torch.Tensor, ...]:
+def _tile_index_tables(
+    device: torch.device,
+    bits: int,
+    *,
+    cache: Exl3DequantCache | None = None,
+) -> tuple[torch.Tensor, ...]:
     key = (device, bits)
-    cached = _TILE_INDEX_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cache is not None:
+        cached = cache._tile_indices.get(key)
+        if cached is not None:
+            return cached
     width = 8 * bits
     idx = torch.arange(256, device=device, dtype=torch.int64)
     end_bit = (idx + 257) * bits
@@ -160,7 +220,8 @@ def _tile_index_tables(device: torch.device, bits: int) -> tuple[torch.Tensor, .
     k_offsets = torch.stack((2 * r, 2 * r + 1, 2 * r + 8, 2 * r + 9), dim=-1)
     k_local = k_offsets[idx, j % 4]
     tables = (first_word, last_word, shift, k_local, n_local)
-    _TILE_INDEX_CACHE[key] = tables
+    if cache is not None:
+        cache._tile_indices[key] = tables
     return tables
 
 
@@ -169,6 +230,7 @@ def dequantize_mul1_tiles(
     trellis: torch.Tensor,
     *,
     lut: torch.Tensor | None = None,
+    cache: Exl3DequantCache | None = None,
 ) -> torch.Tensor:
     """Decode ``[K/16, N/16, 16*bits]`` int16 EXL3 MUL1 tiles to FP32 ``[K, N]``."""
     if trellis.ndim != 3 or trellis.dtype != torch.int16:
@@ -184,8 +246,10 @@ def dequantize_mul1_tiles(
     if bits not in EXL3_DENSE_BITS:
         raise ValueError(f"unsupported EXL3 MUL1 bitrate {bits}; expected 1..8")
     device = trellis.device
-    table = mul1_codebook_lut(device) if lut is None else lut
-    first_word, last_word, shift, k_local, n_local = _tile_index_tables(device, bits)
+    table = mul1_codebook_lut(device, cache=cache) if lut is None else lut
+    first_word, last_word, shift, k_local, n_local = _tile_index_tables(
+        device, bits, cache=cache
+    )
     width = 8 * bits
     words = (
         trellis.contiguous()
@@ -229,6 +293,7 @@ def dequantize_mul1_linear(
     name: str = "",
     out_dtype: torch.dtype = torch.bfloat16,
     chunk_n: int = _DEFAULT_CHUNK_N,
+    cache: Exl3DequantCache | None = None,
 ) -> torch.Tensor:
     """Dequantize one EXL3 MUL1 linear layer into a dense ``[N, K]`` weight matrix.
 
@@ -258,18 +323,97 @@ def dequantize_mul1_linear(
         raise ValueError("chunk_n must be a positive multiple of 128")
 
     device = trellis.device
-    lut = mul1_codebook_lut(device)
-    h128 = hadamard_128_matrix(device)
+    lut = mul1_codebook_lut(device, cache=cache)
+    h128 = hadamard_128_matrix(device, cache=cache)
     suh_dev = suh.to(device=device)
     svh_dev = svh.to(device=device)
     out = torch.empty((n_dim, k_dim), dtype=out_dtype, device=device)
     for n0 in range(0, n_dim, chunk_n):
         n1 = min(n0 + chunk_n, n_dim)
-        q_kn = dequantize_mul1_tiles(trellis[:, n0 // 16 : n1 // 16, :], lut=lut)
+        q_kn = dequantize_mul1_tiles(
+            trellis[:, n0 // 16 : n1 // 16, :], lut=lut, cache=cache
+        )
         w_nk = _apply_h128_and_scales(q_kn, suh_dev, svh_dev[n0:n1], h128)
         out[n0:n1].copy_(w_nk.to(out_dtype))
         del q_kn, w_nk
     return out
+
+
+_LAYER_PREFIX_RE = re.compile(r"^(layers|mtp)\.(\d+)\.(.+)$")
+
+
+def expected_exl3_linear_shape(config, prefix: str) -> tuple[int, int] | None:
+    """Return expected global ``(N, K)`` shape for a DeepSeek V4.1 EXL3 linear projection."""
+    text = getattr(config, "text", None)
+    if not isinstance(text, dict):
+        return None
+    hidden = int(text["hidden_size"])
+    if prefix == "head":
+        return (int(text["vocab_size"]), hidden)
+    if prefix == "mtp.0.main_proj":
+        targets = text.get("dspark_target_layer_ids")
+        if not targets:
+            return None
+        return (hidden, len(targets) * hidden)
+    match = _LAYER_PREFIX_RE.match(prefix)
+    if match is None:
+        return None
+    kind, _layer_idx, suffix = match.groups()
+    q_lora = int(text["q_lora_rank"])
+    num_heads = int(text["num_attention_heads"])
+    head_dim = int(text["head_dim"])
+    o_groups = int(text["o_groups"])
+    o_rank = int(text["o_lora_rank"])
+    inter = int(text["moe_intermediate_size"])
+    if suffix == "attn.wq_a":
+        return (q_lora, hidden)
+    if suffix == "attn.wkv":
+        return (head_dim, hidden)
+    if suffix == "attn.wq_b":
+        return (num_heads * head_dim, q_lora)
+    if suffix == "attn.wo_b":
+        return (hidden, o_groups * o_rank)
+    if suffix.startswith("attn.wo_a.slice."):
+        group_str = suffix[len("attn.wo_a.slice.") :]
+        if group_str.isdigit():
+            return (o_rank, num_heads * head_dim // o_groups)
+    if suffix in ("ffn.shared_experts.w1", "ffn.shared_experts.w3"):
+        return (inter, hidden)
+    if suffix == "ffn.shared_experts.w2":
+        return (hidden, inter)
+    if kind == "layers":
+        if suffix in ("attn.compressor.wkv", "attn.compressor.wgate"):
+            return (head_dim, hidden)
+        if suffix == "attn.indexer.wk":
+            return (int(text["index_head_dim"]), head_dim)
+        if suffix == "attn.indexer.wq_b":
+            return (int(text["index_n_heads"]) * int(text["index_head_dim"]), q_lora)
+        if suffix == "engram.wkv":
+            ngrams = int(text["engram_max_ngram_size"]) - 1
+            engram_in = ngrams * int(text["engram_n_heads"]) * int(text["engram_head_dim"])
+            engram_out = (int(text["hc_mult"]) + 1) * hidden
+            return (engram_out, engram_in)
+    if kind == "mtp" and suffix == "markov_head.head":
+        return (int(text["vocab_size"]), int(text["dspark_markov_rank"]))
+    return None
+
+
+def _validate_expected_exl3_shape(
+    loader,
+    prefix: str,
+    n_dim: int,
+    k_dim: int,
+    expected_shape: tuple[int, int] | None,
+) -> None:
+    expected = (
+        expected_shape
+        if expected_shape is not None
+        else expected_exl3_linear_shape(getattr(loader, "config", None), prefix)
+    )
+    if expected is not None and (n_dim, k_dim) != expected:
+        raise ValueError(
+            f"{prefix}: expected global EXL3 source shape {expected}, got {(n_dim, k_dim)}"
+        )
 
 
 def _inspect_exl3_linear_sources(loader, prefix: str):
@@ -323,6 +467,7 @@ def dequantize_mul1_source_slice(
     out_dtype: torch.dtype = torch.bfloat16,
     temporary: bool = False,
     chunk_n: int = _DEFAULT_CHUNK_N,
+    expected_shape: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Dequantize a requested ``(rows, columns)`` slice of an EXL3 MUL1 linear layer into dense storage.
 
@@ -333,6 +478,7 @@ def dequantize_mul1_source_slice(
     trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
         _inspect_exl3_linear_sources(loader, prefix)
     )
+    _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
     _validate_source_mul1(loader, mul1_src, prefix=prefix)
 
     r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
@@ -361,8 +507,9 @@ def dequantize_mul1_source_slice(
     loader._copy(suh_blk, suh_src[kb0:kb1], numeric=False)
     loader._session.flush()
 
-    lut = mul1_codebook_lut(loader.device)
-    h128 = hadamard_128_matrix(loader.device)
+    cache = getattr(loader, "_exl3_cache", None)
+    lut = mul1_codebook_lut(loader.device, cache=cache)
+    h128 = hadamard_128_matrix(loader.device, cache=cache)
     col_off = c0 - kb0
 
     for cn0 in range(nb0, nb1, chunk_n):
@@ -376,7 +523,7 @@ def dequantize_mul1_source_slice(
         loader._copy(svh_chunk, svh_src[cn0:cn1], numeric=False)
         loader._session.flush()
 
-        q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut)
+        q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut, cache=cache)
         del trellis_chunk
         w_nk = _apply_h128_and_scales(q_kn, suh_blk, svh_chunk, h128)
         del q_kn, svh_chunk
@@ -406,6 +553,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
     temporary: bool = True,
     k_alignment: int = 128,
     chunk_n: int = _DEFAULT_CHUNK_N,
+    expected_shape: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Dequantize an EXL3 MUL1 dense projection slice and quantize it to native ``(1, 32)`` MXFP8 blocks.
 
@@ -418,6 +566,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
     trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
         _inspect_exl3_linear_sources(loader, prefix)
     )
+    _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
     _validate_source_mul1(loader, mul1_src, prefix=prefix)
 
     r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
@@ -455,8 +604,9 @@ def quantize_mul1_source_to_mxfp8_blocks(
     loader._copy(suh_blk, suh_src[kb0:kb1], numeric=False)
     loader._session.flush()
 
-    lut = mul1_codebook_lut(loader.device)
-    h128 = hadamard_128_matrix(loader.device)
+    cache = getattr(loader, "_exl3_cache", None)
+    lut = mul1_codebook_lut(loader.device, cache=cache)
+    h128 = hadamard_128_matrix(loader.device, cache=cache)
     col_off = c0 - kb0
 
     for cn0 in range(nb0, nb1, chunk_n):
@@ -470,7 +620,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
         loader._copy(svh_chunk, svh_src[cn0:cn1], numeric=False)
         loader._session.flush()
 
-        q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut)
+        q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut, cache=cache)
         del trellis_chunk
         w_nk = _apply_h128_and_scales(q_kn, suh_blk, svh_chunk, h128)
         del q_kn, svh_chunk
@@ -538,13 +688,11 @@ def load_exl3_attention_output(
         r_stop = r_start + o_rank
         if grp < o_groups:
             vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-                loader, f"{prefix}.wo_a.slice.{grp}", temporary=True
+                loader,
+                f"{prefix}.wo_a.slice.{grp}",
+                temporary=True,
+                expected_shape=(o_rank, group_width),
             )
-            if tuple(vals.shape) != (o_rank, group_width):
-                raise ValueError(
-                    f"{prefix}.wo_a.slice.{grp}: expected shape {(o_rank, group_width)}, "
-                    f"got {tuple(vals.shape)}"
-                )
             a[r_start:r_stop].copy_(vals)
             sa[r_start:r_stop].copy_(sc)
             del vals, sc
@@ -553,7 +701,12 @@ def load_exl3_attention_output(
             sa[r_start:r_stop].fill_(127)
 
     b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-        loader, f"{prefix}.wo_b", columns=groups, pad=pad, temporary=False
+        loader,
+        f"{prefix}.wo_b",
+        columns=groups,
+        pad=pad,
+        temporary=False,
+        expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
     )
     return wo_projection.pack_weights(
         a,
@@ -882,12 +1035,14 @@ def load_exl3_mul1_experts(
         del codes, codes_i16, weights, input_scales, intermediate_scales, output_scales
 
     rep = getattr(prepared, "representation", None)
-    if rep is None or getattr(rep.value, "trellis_codebook", None) != "mul1":
+    rep_val = None if rep is None else getattr(rep, "value", None)
+    trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
+    if trellis is None or getattr(trellis, "codebook", None) != "mul1":
         raise ValueError(
-            f"{layer_label}: EXL3 MUL1 preparation did not retain MUL1 Trellis weights"
+            f"{layer_label}: EXL3 MUL1 preparation did not retain MUL1 TrellisWeightState"
         )
     for field in ("gate_suh", "up_suh", "intermediate_rotations", "down_svh"):
-        tensor = getattr(rep.value, field, None)
+        tensor = getattr(trellis, field, None)
         if isinstance(tensor, torch.Tensor):
             record_numeric_tensor(tensor)
     return prepared
@@ -952,14 +1107,20 @@ def _inspect_local_exl3_layer_bits(
     return backbone_bits, draft_bits
 
 
+def _mxfp8_resident_bytes(rows: int, cols: int) -> int:
+    """Resident byte size of a ``(1, 32)`` block-scaled MXFP8 dense projection."""
+    return rows * cols * 33 // 32
+
+
 def estimate_exl3_checkpoint_bytes(
     metadata: Path, raw_config: dict
-) -> tuple[int, int, int]:
-    """Estimate EXL3 resident routed expert bytes and DSpark draft bytes.
+) -> Exl3CheckpointBytes:
+    """Compute EXL3 resident device bytes directly from checkpoint geometry and shard headers.
 
-    Returns ``(backbone_routed_sharded_bytes, backbone_routed_replicated_bytes, draft_bytes)``.
-    Reads exact per-layer expert bitrates from local safetensors headers when shards are present
-    and falls back to ``quantization_config.avg_bits`` and ``mtp_bits`` for metadata-only inspection.
+    Avoids deriving non-MoE backbone or draft sizes from ``registry.py`` pre-scaled replacement
+    totals. Reads exact per-layer expert bitrates from local safetensors headers when shards are
+    present and falls back to ``quantization_config.avg_bits`` and ``mtp_bits`` for metadata-only
+    inspection.
     """
     text = raw_config["text_config"]
     quant = raw_config["quantization_config"]
@@ -967,10 +1128,74 @@ def estimate_exl3_checkpoint_bytes(
 
     hidden = int(text["hidden_size"])
     inter = int(text["moe_intermediate_size"])
+    vocab = int(text["vocab_size"])
     num_layers = int(text["num_hidden_layers"])
     num_experts = int(text["n_routed_experts"])
+    num_heads = int(text["num_attention_heads"])
+    head_dim = int(text["head_dim"])
+    q_lora = int(text["q_lora_rank"])
+    o_groups = int(text["o_groups"])
+    o_rank = int(text["o_lora_rank"])
+    group_width = num_heads * head_dim // o_groups
+    hc_mult = int(text.get("hc_mult", 4))
+    has_vision = raw_config.get("vision_config") is not None
     draft_layers = int(text.get("num_nextn_predict_layers", 3))
     draft_experts = int(text.get("dspark_n_routed_experts", 128))
+    draft_targets = len(text.get("dspark_target_layer_ids", (37, 38, 39)))
+    markov_rank = int(text.get("dspark_markov_rank", 256))
+
+    per_layer_mxfp8 = (
+        _mxfp8_resident_bytes(q_lora, hidden)
+        + _mxfp8_resident_bytes(head_dim, hidden)
+        + _mxfp8_resident_bytes(num_heads * head_dim, q_lora)
+        + o_groups * _mxfp8_resident_bytes(o_rank, group_width)
+        + _mxfp8_resident_bytes(hidden, o_groups * o_rank)
+        + 3 * _mxfp8_resident_bytes(inter, hidden)
+    )
+
+    def _per_layer_small(n_exp: int) -> int:
+        bias_count = 2 if has_vision else 1
+        hc_rows = hc_mult * 6
+        return (
+            n_exp * hidden * 2
+            + n_exp * 4 * bias_count
+            + num_heads * 4
+            + (q_lora + head_dim + 2 * hidden) * 2
+            + 2 * (hc_rows * hc_mult * hidden * 4 + hc_rows * 4 + 3 * 4)
+        )
+
+    engram_layers = text.get("engram_layer_ids", ())
+    engram_ngrams = int(text.get("engram_max_ngram_size", 4)) - 1
+    engram_in = engram_ngrams * int(text.get("engram_n_heads", 8)) * int(text.get("engram_head_dim", 256))
+    engram_out = (hc_mult + 1) * hidden
+    engram_bytes = len(engram_layers) * (
+        _mxfp8_resident_bytes(engram_out, engram_in) + hc_mult * hidden * 4
+    )
+
+    kv_source_layers = text.get("kv_source_layer_ids", ())
+    compress_ratios = text.get("compress_ratios", ())
+    index_heads = int(text.get("index_n_heads", 32))
+    index_dim = int(text.get("index_head_dim", 128))
+    kv_source_bytes = 0
+    for layer_id in kv_source_layers:
+        kv_source_bytes += head_dim * hidden * 2 + head_dim * 4
+        if layer_id < len(compress_ratios) and compress_ratios[layer_id] == 2:
+            kv_source_bytes += head_dim * hidden * 2
+        kv_source_bytes += index_dim * head_dim * 2 + index_dim * 2
+
+    index_source_layers = text.get("index_source_layer_ids", ())
+    index_source_bytes = len(index_source_layers) * (
+        _mxfp8_resident_bytes(index_heads * index_dim, q_lora) + index_heads * hidden * 2
+    )
+
+    root_bytes = 2 * vocab * hidden * 2 + hidden * 2
+    backbone_non_moe_bytes = (
+        num_layers * (per_layer_mxfp8 + _per_layer_small(num_experts))
+        + engram_bytes
+        + kv_source_bytes
+        + index_source_bytes
+        + root_bytes
+    )
 
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(
         metadata, num_layers, draft_layers
@@ -1002,9 +1227,19 @@ def estimate_exl3_checkpoint_bytes(
         )
     draft_inter_bytes = draft_layers * draft_experts * 3 * inter * 2
     draft_replicated_bytes = draft_layers * draft_experts * 3 * hidden * 2
-    # Standard DSpark non-MoE bytes (7_932_874_632 - 3*128*3*5120*2304*17/32 = 713_428_872).
-    draft_non_moe_bytes = 713_428_872
-    draft_total_bytes = (
-        draft_w_bytes + draft_inter_bytes + draft_replicated_bytes + draft_non_moe_bytes
+    draft_non_moe_bytes = (
+        draft_layers * (per_layer_mxfp8 + _per_layer_small(draft_experts))
+        + _mxfp8_resident_bytes(hidden, draft_targets * hidden)
+        + draft_layers * _mxfp8_resident_bytes(head_dim, hidden)
+        + 2 * hidden * 2
+        + 2 * vocab * markov_rank * 2
+        + hidden * 2
     )
-    return backbone_routed_sharded, routed_replicated_bytes, draft_total_bytes
+    draft_sharded_bytes = draft_w_bytes + draft_inter_bytes + draft_non_moe_bytes
+    return Exl3CheckpointBytes(
+        backbone_non_moe_bytes=backbone_non_moe_bytes,
+        backbone_routed_sharded_bytes=backbone_routed_sharded,
+        backbone_routed_replicated_bytes=routed_replicated_bytes,
+        draft_sharded_bytes=draft_sharded_bytes,
+        draft_replicated_bytes=draft_replicated_bytes,
+    )

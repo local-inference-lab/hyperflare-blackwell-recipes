@@ -833,7 +833,7 @@ def test_exl3_synthetic_dense_mxfp8_wo_slices_and_f16_promotions_cuda(
     tensors.update(
         _make_exl3_tensors(
             "layers.0.attn.wo_b",
-            in_features=2 * o_rank,
+            in_features=text["o_groups"] * o_rank,
             out_features=H,
             bits=5,
             gen=gen,
@@ -918,6 +918,10 @@ def test_exl3_synthetic_dense_mxfp8_wo_slices_and_f16_promotions_cuda(
             and torch.isfinite(idx_wk).all()
         )
 
+        # Narrow loader.config.text["vocab_size"] to the synthetic 256-row head/markov fixture
+        # so global shape validation checks exact equality against the synthetic vocab size while
+        # still exercising TP padding (256 -> 320).
+        loader.config.text["vocab_size"] = 256
         head = loader.load_padded_tensor("head.weight", rows=(0, 320))
         assert head.dtype == torch.bfloat16 and head.shape == (320, H)
         assert (head[256:] == 0).all()
@@ -1057,3 +1061,535 @@ def test_exl3_real_checkpoint_layer0_tp2_parity_cuda() -> None:
     rel = (y_tp2 - y_ref).norm().item() / max(y_ref.norm().item(), 1e-12)
     cos = F.cosine_similarity(y_tp2.flatten(), y_ref.flatten(), dim=0).item()
     assert cos > 0.9995 and rel < 0.02, f"real Layer0 TP=2: cos={cos}, rel={rel}"
+
+
+def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
+    tmp_path: Path,
+) -> None:
+    """Finding 2 & 3: registry.resolve must not clamp non-MoE backbone bytes to zero,
+    DSpark replicated suh/svh scales must be charged per rank, and explicit method='dspark'
+    must match default DSpark weights, graph_bytes, and KV pages exactly.
+    """
+    from ignition import registry
+    from hyperflare_recipes.recipes.deepseek41.exl3 import estimate_exl3_checkpoint_bytes
+
+    ckpt_dir = tmp_path / "exl3_registry_ckpt"
+    ckpt_dir.mkdir()
+    cfg = _base_exl3_config()
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg))
+    # Write a realistic small stored_bytes (~413.7 GB vs native 510.3 GB) so registry._replacement
+    # pre-scales replacement.device_bytes far below native offloaded_expert_bytes.
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 413_674_114_542},
+                "weight_map": {"embed.weight": "model-00001-of-00001.safetensors"},
+            }
+        )
+    )
+
+    resolved = registry.resolve(str(ckpt_dir), recipes=(recipe.RECIPE,))
+    ckpt = resolved.checkpoint
+    direct = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
+    est = estimate_exl3_checkpoint_bytes(ckpt_dir, cfg)
+
+    assert ckpt.device_bytes == direct.device_bytes == est.device_bytes
+    assert ckpt.draft_bytes == direct.draft_bytes == est.draft_bytes
+    assert est.backbone_non_moe_bytes > (9 << 30)
+    assert ckpt.exl3_replicated_bytes == est.backbone_routed_replicated_bytes
+    assert ckpt.exl3_draft_replicated_bytes == est.draft_replicated_bytes == 3 * 128 * 3 * 5120 * 2
+
+    gpus_2 = tuple(
+        planning.Gpu(i, "NVIDIA GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1), integrated=True)
+        for i in range(2)
+    )
+    params_plain = replace(recipe.RECIPE.parameters, speculation=None, reserve_bytes=6 << 30)
+    plan_plain = planning.plan(recipe.RECIPE, ckpt, gpus_2, parameters=params_plain)
+
+    params_dspark_default = replace(recipe.RECIPE.parameters, reserve_bytes=6 << 30)
+    plan_dspark_default = planning.plan(
+        recipe.RECIPE, ckpt, gpus_2, parameters=params_dspark_default
+    )
+
+    params_dspark_explicit = replace(
+        recipe.RECIPE.parameters,
+        speculation=replace(recipe.RECIPE.parameters.speculation, method="dspark"),
+        reserve_bytes=6 << 30,
+    )
+    plan_dspark_explicit = planning.plan(
+        recipe.RECIPE, ckpt, gpus_2, parameters=params_dspark_explicit
+    )
+
+    # Explicit --speculative-method dspark must preserve checkpoint-specific EXL3 costs identically.
+    assert plan_dspark_explicit.weights_bytes == plan_dspark_default.weights_bytes
+    assert plan_dspark_explicit.costs == plan_dspark_default.costs
+    assert plan_dspark_explicit.costs.graph_bytes == (4 << 30)
+    assert plan_dspark_explicit.pages == plan_dspark_default.pages
+
+    # DSpark delta over plain must include full replicated draft suh/svh scales (+5.625 MiB/rank at TP=2).
+    expected_draft_delta = (
+        est.draft_sharded_bytes // 2 + est.draft_replicated_bytes
+    )
+    actual_draft_delta = plan_dspark_default.weights_bytes - plan_plain.weights_bytes
+    assert abs(actual_draft_delta - expected_draft_delta) <= 1
+
+
+def test_exl3_rejects_sm103_and_offload_extents_dir_fail_closed(tmp_path: Path) -> None:
+    """Finding 5: EXL3 must reject SM103 unconditionally (even with plan.sm103=None)
+    and reject --offload-extents-dir even when offload is disabled.
+    """
+    meta = tmp_path / "exl3_meta"
+    meta.mkdir()
+    (meta / "config.json").write_text(json.dumps(_base_exl3_config()))
+    ckpt = recipe.RECIPE.inspect_replacement(meta, recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None
+
+    params_plain = replace(recipe.RECIPE.parameters, speculation=None, reserve_bytes=6 << 30)
+
+    # 2x SM103 with default plan.sm103=None must be rejected by both planning.plan and planning.fit.
+    sm103_2 = tuple(
+        planning.Gpu(i, "NVIDIA B300", f"GPU-SM103-{i}", 256 << 30, 240 << 30, (10, 3))
+        for i in range(2)
+    )
+    with pytest.raises(UsageError, match="SM103"):
+        planning.plan(recipe.RECIPE, ckpt, sm103_2, parameters=params_plain)
+    with pytest.raises(UsageError, match="SM103"):
+        planning.fit(recipe.RECIPE, ckpt, sm103_2, parameters=params_plain)
+
+    # --offload-extents-dir alone (enabled=False) must be rejected in planning and PreparationConfig.
+    gb10_2 = tuple(
+        planning.Gpu(i, "NVIDIA GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1), integrated=True)
+        for i in range(2)
+    )
+    params_extents = replace(
+        params_plain,
+        tiered_moe_offload=replace(
+            params_plain.tiered_moe_offload, enabled=False, extents_dir="/tmp/exl3-extents"
+        ),
+    )
+    with pytest.raises(UsageError, match="--offload-extents-dir"):
+        planning.plan(recipe.RECIPE, ckpt, gb10_2, parameters=params_extents)
+    with pytest.raises(UsageError, match="--offload-extents-dir"):
+        planning.fit(recipe.RECIPE, ckpt, gb10_2, parameters=params_extents)
+    with pytest.raises(ValueError, match="offload"):
+        bootstrap.PreparationConfig(devices=(0, 1), is_exl3=True, parameters=params_extents)
+
+
+def test_exl3_declared_views_and_mul1_annotations_for_backbone_and_dspark() -> None:
+    """Finding 4: Real rebuild_manifest.declared_views walker must enumerate every
+    TrellisWeightState scale/rotation tensor and _impl tensor for both backbone and DSpark,
+    with Replicated() on suh/svh/alphas and Opaque() on sharded codes and intermediate_rotations.
+    """
+    from b12x.moe._shared.kernels.w4a16.prepare import TrellisWeightState
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.deepseek41.weights import (
+        DSparkWeights,
+        ExpertWeights,
+        LayerWeights,
+        ModelWeights,
+    )
+    from ignition.preparation.rebuild_manifest import (
+        Opaque,
+        declare_weights,
+        declared_views,
+    )
+
+    class _FakeImpl:
+        __module__ = "b12x.moe.fused_moe._impl"
+        __qualname__ = "B12XFP4ExpertWeights"
+
+        def __init__(self, trellis: TrellisWeightState) -> None:
+            self.a1_gscale = torch.ones((2,), dtype=torch.float32)
+            self.w1_fp4 = torch.zeros((2, 16), dtype=torch.uint8)
+            self.w1_blockscale = torch.zeros((2, 4), dtype=torch.uint8)
+            self.w1_alphas = torch.ones((2,), dtype=torch.float32)
+            self.a2_gscale = torch.ones((2,), dtype=torch.float32)
+            self.w2_fp4 = torch.zeros((2, 16), dtype=torch.uint8)
+            self.w2_blockscale = torch.zeros((2, 4), dtype=torch.uint8)
+            self.w2_alphas = torch.ones((2,), dtype=torch.float32)
+            self.representation = SimpleNamespace(
+                value=SimpleNamespace(trellis_codebook="mul1", trellis=trellis)
+            )
+
+    class _FakePreparedExperts:
+        __module__ = "b12x.moe.fused_moe.weights"
+        __qualname__ = "PreparedExperts"
+
+        def __init__(self, impl: _FakeImpl) -> None:
+            self._impl = impl
+
+    def _make_layer() -> tuple[LayerWeights, _FakeImpl, TrellisWeightState]:
+        trellis = TrellisWeightState(
+            codebook="mul1",
+            bits=3,
+            gate_suh=torch.ones((2, 128), dtype=torch.float16),
+            up_suh=torch.ones((2, 128), dtype=torch.float16),
+            intermediate_rotations=torch.ones((2, 384), dtype=torch.float16),
+            down_svh=torch.ones((2, 128), dtype=torch.float16),
+        )
+        impl = _FakeImpl(trellis)
+        experts = _FakePreparedExperts(impl)
+        def _cpu_mxfp8(rows: int, cols: int):
+            return SimpleNamespace(
+                weight=SimpleNamespace(
+                    values=torch.zeros((rows, cols), dtype=torch.uint8),
+                    scale_rows=torch.zeros((rows, cols // 32), dtype=torch.uint8),
+                    scale_mma=torch.zeros((32, 4, max(1, rows // 128), 4, max(1, cols // 128), 1), dtype=torch.uint8),
+                )
+            )
+
+        def _cpu_wo():
+            return SimpleNamespace(
+                wo_a=_cpu_mxfp8(24, 64).weight,
+                wo_b=_cpu_mxfp8(64, 96).weight,
+                groups=4,
+            )
+
+        shared = MLPWeights(
+            gate_up=_cpu_mxfp8(48, 64),
+            down=_cpu_mxfp8(64, 96),
+        )
+        exp = ExpertWeights(
+            router=torch.zeros((2, 64), dtype=torch.bfloat16),
+            correction=torch.zeros((2,), dtype=torch.float32),
+            experts=experts,
+            shared=shared,
+            expert_trellis=trellis,
+        )
+        attn = {
+            "qkv_a": _cpu_mxfp8(24, 64),
+            "q_b": _cpu_mxfp8(24, 64),
+            "output": _cpu_wo(),
+            "q_norm": torch.zeros((16,), dtype=torch.bfloat16),
+            "kv_norm": torch.zeros((16,), dtype=torch.bfloat16),
+            "sink": torch.zeros((4,), dtype=torch.float32),
+        }
+        residual = {"attn_norm.weight": torch.ones((16,), dtype=torch.bfloat16)}
+        return LayerWeights(attn, exp, residual, None), impl, trellis
+
+    bb_layer, bb_impl, bb_trellis = _make_layer()
+    dr_layer, dr_impl, dr_trellis = _make_layer()
+
+    cfg = SimpleNamespace(
+        text={
+            **_base_exl3_config()["text_config"],
+            "vocab_size": 128,
+            "hidden_size": 128,
+            "moe_intermediate_size": 256,
+            "n_routed_experts": 2,
+        },
+        quantization={"quant_method": "exl3", "codebook": "mul1"},
+        is_exl3=True,
+    )
+    draft = DSparkWeights(
+        layers=(dr_layer,),
+        main_projection=SimpleNamespace(
+            weight=SimpleNamespace(
+                values=torch.zeros((64, 128), dtype=torch.uint8),
+                scale_rows=torch.zeros((64, 4), dtype=torch.uint8),
+                scale_mma=torch.zeros((32, 4, 1, 4, 1, 1), dtype=torch.uint8),
+            )
+        ),
+        context_kv=torch.zeros((16, 128), dtype=torch.bfloat16),
+        main_norm=torch.ones((128,), dtype=torch.bfloat16),
+        norm=torch.ones((128,), dtype=torch.bfloat16),
+        markov_embedding=torch.zeros((128, 16), dtype=torch.bfloat16),
+        markov_head=torch.zeros((128, 16), dtype=torch.bfloat16),
+        confidence_head=torch.zeros((128,), dtype=torch.bfloat16),
+    )
+    weights = ModelWeights(
+        config=cfg,
+        shard=TensorParallelShard(0, 2),
+        embedding=torch.zeros((128, 128), dtype=torch.bfloat16),
+        norm=torch.ones((128,), dtype=torch.bfloat16),
+        head=torch.zeros((64, 128), dtype=torch.bfloat16),
+        layers=(bb_layer,),
+        draft=draft,
+        allocated_bytes=0,
+    )
+
+    annotate_deepseek41_weights(weights, lcm_shards=6)
+
+    views = list(
+        declared_views(
+            declare_weights(weights, components=("embedding", "norm", "head", "vision", "draft"))
+        )
+    )
+    declared_ids = {id(tensor): name for name, _owner, tensor, _group, _storage in views}
+
+    for label, impl, trellis in (("backbone", bb_impl, bb_trellis), ("dspark", dr_impl, dr_trellis)):
+        for attr in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
+            t = getattr(impl, attr)
+            assert id(t) in declared_ids, f"{label} _impl.{attr} missing from declared_views"
+            assert lookup_partition(t) == Opaque(), f"{label} _impl.{attr} should be Opaque"
+        for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+            t = getattr(impl, attr)
+            assert id(t) in declared_ids, f"{label} _impl.{attr} missing from declared_views"
+            assert lookup_partition(t) == Replicated(), f"{label} _impl.{attr} should be Replicated"
+        for attr in ("gate_suh", "up_suh", "down_svh"):
+            t = getattr(trellis, attr)
+            assert id(t) in declared_ids, f"{label} trellis.{attr} missing from declared_views"
+            assert lookup_partition(t) == Replicated(), f"{label} trellis.{attr} should be Replicated"
+        inter_rot = trellis.intermediate_rotations
+        assert id(inter_rot) in declared_ids, f"{label} trellis.intermediate_rotations missing from declared_views"
+        assert lookup_partition(inter_rot) == Opaque(), f"{label} trellis.intermediate_rotations should be Opaque"
+
+
+def test_exl3_rejects_truncated_head_and_wo_b_before_tp_padding() -> None:
+    """Finding 6: Truncated global dimensions must fail closed before TP padding."""
+    from hyperflare_recipes.recipes.deepseek41.exl3 import (
+        dequantize_mul1_source_slice,
+        load_exl3_attention_output,
+        quantize_mul1_source_to_mxfp8_blocks,
+    )
+
+    cfg = SimpleNamespace(text=_base_exl3_config()["text_config"], is_exl3=True)
+
+    class _StubLoader:
+        def __init__(self, sources: dict[str, torch.Tensor]) -> None:
+            self._sources = sources
+            self.config = cfg
+            self.device = torch.device("cpu")
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src: torch.Tensor, **_kwargs) -> None:
+            dst.copy_(src)
+
+    # 1. Truncated head: 129,152 rows instead of vocab_size=129,280 with TP=2 pad=True.
+    trunc_head_sources = {
+        "head.trellis": torch.empty((5120 // 16, 129152 // 16, 96), dtype=torch.int16),
+        "head.suh": torch.empty((5120,), dtype=torch.float16),
+        "head.svh": torch.empty((129152,), dtype=torch.float16),
+        "head.mul1": torch.tensor(EXL3_MUL1_SENTINEL - (1 << 32), dtype=torch.int32),
+    }
+    with pytest.raises(ValueError, match=r"expected global EXL3 source shape \(129280, 5120\)"):
+        dequantize_mul1_source_slice(
+            _StubLoader(trunc_head_sources),
+            "head",
+            rows=(64640, 129280),
+            pad=True,
+        )
+
+    # 2. Truncated wo_b: 7 groups (7 * 1024 = 7168 columns) instead of 8 * 1024 = 8192 with pad=True.
+    trunc_wob_sources = {
+        "layers.0.attn.wo_b.trellis": torch.empty((7168 // 16, 5120 // 16, 80), dtype=torch.int16),
+        "layers.0.attn.wo_b.suh": torch.empty((7168,), dtype=torch.float16),
+        "layers.0.attn.wo_b.svh": torch.empty((5120,), dtype=torch.float16),
+        "layers.0.attn.wo_b.mul1": torch.tensor(EXL3_MUL1_SENTINEL - (1 << 32), dtype=torch.int32),
+    }
+    with pytest.raises(ValueError, match=r"expected global EXL3 source shape \(5120, 8192\)"):
+        quantize_mul1_source_to_mxfp8_blocks(
+            _StubLoader(trunc_wob_sources),
+            "layers.0.attn.wo_b",
+            columns=(0, 8192),
+            pad=True,
+        )
+
+    # 3. Truncated wo_a.slice.0 inside load_exl3_attention_output.
+    trunc_woa_sources = {
+        "layers.0.attn.wo_a.slice.0.trellis": torch.empty((3968 // 16, 1024 // 16, 80), dtype=torch.int16),
+        "layers.0.attn.wo_a.slice.0.suh": torch.empty((3968,), dtype=torch.float16),
+        "layers.0.attn.wo_a.slice.0.svh": torch.empty((1024,), dtype=torch.float16),
+        "layers.0.attn.wo_a.slice.0.mul1": torch.tensor(EXL3_MUL1_SENTINEL - (1 << 32), dtype=torch.int32),
+    }
+    with pytest.raises(ValueError, match=r"expected global EXL3 source shape \(1024, 4096\)"):
+        load_exl3_attention_output(
+            _StubLoader(trunc_woa_sources),
+            "layers.0.attn",
+            (0, 1024),
+            pad=True,
+        )
+
+
+def test_exl3_suppresses_trellismx_sidecar_rediscovery(tmp_path: Path) -> None:
+    """Finding 7: Existing trellismx_tp2/ sidecars must never hijack EXL3 checkpoints."""
+    cfg = _base_exl3_config()
+    gen = torch.Generator().manual_seed(77)
+    tensors = _make_exl3_tensors(
+        "layers.0.ffn.experts.0.w1", in_features=256, out_features=256, bits=3, gen=gen
+    )
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "exl3_with_tmx", cfg, tensors)
+
+    # Plant a valid-looking trellismx_tp2 sidecar directory inside the EXL3 checkpoint directory.
+    tmx_dir = ckpt_dir / "trellismx_tp2"
+    tmx_dir.mkdir()
+    (tmx_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "trellismx-v1",
+                "world_size": 2,
+                "num_layers": 1,
+                "layers": [{"layer": 0, "ranks": [{"rank": 0, "file": "layer_0_r0.safetensors", "bytes": 1024}]}],
+            }
+        )
+    )
+
+    inspected = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
+    assert inspected is not None
+    assert inspected.exl3_codebook == "mul1"
+    assert inspected.trellismx_sidecar_bytes is None
+
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+    loader = DeepSeekWeightLoader(
+        manifest,
+        torch.device("cpu"),
+        shard=TensorParallelShard(0, 2),
+    )
+    assert loader.trellismx_source is None
+    assert "layers.0.ffn.experts.0.w1.trellis" in loader._selected_names()
+
+    with pytest.raises(ValueError, match="TrellisMX sidecars"):
+        bootstrap.PreparationConfig(
+            devices=(0, 1), is_exl3=True, trellismx_sidecar_sha256="deadbeef"
+        )
+
+
+def test_exl3_loader_cache_is_scoped_and_cleared_on_exit(tmp_path: Path) -> None:
+    """Finding 1 (CPU): exl3 module keeps no global GPU tensor caches and loader clears
+    its helper cache on close / __exit__ even after an exception.
+    """
+    from hyperflare_recipes.recipes.deepseek41 import exl3 as exl3_mod
+
+    for stale_global in ("_MUL1_LUT_CACHE", "_HAD128_CACHE", "_TILE_INDEX_CACHE"):
+        assert not hasattr(exl3_mod, stale_global)
+
+    cfg = _base_exl3_config()
+    gen = torch.Generator().manual_seed(91)
+    tensors = _make_exl3_tensors(
+        "layers.0.attn.wq_a", in_features=256, out_features=128, bits=6, gen=gen
+    )
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "exl3_cache", cfg, tensors)
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+    loader = DeepSeekWeightLoader(manifest, torch.device("cpu"), shard=TensorParallelShard(0, 1))
+    exl3_mod.mul1_codebook_lut(torch.device("cpu"), cache=loader._exl3_cache)
+    exl3_mod.hadamard_128_matrix(torch.device("cpu"), cache=loader._exl3_cache)
+    exl3_mod._tile_index_tables(torch.device("cpu"), 6, cache=loader._exl3_cache)
+    assert loader._exl3_cache._lut and loader._exl3_cache._had128 and loader._exl3_cache._tile_indices
+    loader.close()
+    assert not loader._exl3_cache._lut
+    assert not loader._exl3_cache._had128
+    assert not loader._exl3_cache._tile_indices
+
+
+@pytest.mark.skipif(not _RUN_CUDA, reason="requires FLARE_RUN_CUDA_TESTS=1 on CUDA GPU")
+def test_exl3_strict_core_storage_transient_pool_zero_pinned_cuda(tmp_path: Path) -> None:
+    """Finding 1 (GPU): Real CoreStorage.transient() must exit with 0 pinned bytes after
+    loading EXL3 dense MXFP8, EXL3 wo_a/wo_b, EXL3 BF16 head, and EXL3 MUL1 routed experts.
+    """
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.deepseek41.weights import ExpertWeights, LayerWeights, ModelWeights
+
+    device = torch.device("cuda", 0)
+    gen = torch.Generator().manual_seed(404)
+    H, inter, E = 256, 256, 2
+    cfg = _base_exl3_config()
+    group_width = 256
+
+    tensors: dict[str, torch.Tensor] = {}
+    tensors.update(_make_exl3_tensors("layers.0.attn.wq_a", in_features=H, out_features=128, bits=6, gen=gen))
+    for g in range(2):
+        tensors.update(
+            _make_exl3_tensors(
+                f"layers.0.attn.wo_a.slice.{g}",
+                in_features=group_width,
+                out_features=128,
+                bits=5,
+                gen=gen,
+            )
+        )
+    tensors.update(_make_exl3_tensors("layers.0.attn.wo_b", in_features=256, out_features=H, bits=5, gen=gen))
+    tensors.update(_make_exl3_tensors("head", in_features=H, out_features=256, bits=6, gen=gen))
+    for e in range(E):
+        for proj, k_in, n_out in (("w1", H, inter), ("w3", H, inter), ("w2", inter, H)):
+            tensors.update(
+                _make_exl3_tensors(
+                    f"layers.0.ffn.experts.{e}.{proj}",
+                    in_features=k_in,
+                    out_features=n_out,
+                    bits=3,
+                    gen=gen,
+                )
+            )
+
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "exl3_transient", cfg, tensors)
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+    shard = TensorParallelShard(0, 1)
+
+    storage = CoreStorage(device=0)
+    wq_a = wo = head = experts = trellis = layer = mw = None
+    try:
+        with storage:
+            with storage.transient():
+                with DeepSeekWeightLoader(
+                    manifest,
+                    device,
+                    shard=shard,
+                    prefixes=("layers.0.", "head."),
+                ) as loader:
+                    loader.config.text.update(
+                        hidden_size=H,
+                        moe_intermediate_size=inter,
+                        vocab_size=256,
+                        q_lora_rank=128,
+                        head_dim=128,
+                        num_attention_heads=4,
+                        o_groups=2,
+                        o_lora_rank=128,
+                    )
+                    wq_a = loader.load_linear("layers.0.attn.wq_a")
+                    wo = loader.load_attention_output("layers.0.attn", (0, 256), pad=True)
+                    head = loader.load_padded_tensor("head.weight", rows=(0, 320))
+                    experts = loader.load_experts(
+                        [f"layers.0.ffn.experts.{e}" for e in range(E)],
+                        (0, inter),
+                        layer=0,
+                        draft=False,
+                    )
+                    assert loader._exl3_cache._lut
+                # Loader __exit__ must have cleared every transient helper tensor before leaving transient().
+                assert not loader._exl3_cache._lut
+                assert not loader._exl3_cache._had128
+                assert not loader._exl3_cache._tile_indices
+            # Reaching here confirms CoreStorage._assert_no_pinned_transient_allocations saw 0 pinned bytes.
+            assert wq_a is not None and wo is not None and head.shape == (320, H)
+            trellis = experts.representation.value.trellis
+            assert trellis is not None and trellis.codebook == "mul1"
+
+            # Confirm declared_views enumerates all real GPU Trellis scale tables as well.
+            layer = LayerWeights(
+                attention={"wq_a": wq_a, "wo": wo},
+                experts=ExpertWeights(
+                    router=torch.zeros((E, H), dtype=torch.bfloat16, device=device),
+                    correction=torch.zeros((E,), dtype=torch.float32, device=device),
+                    experts=experts,
+                    shared=MLPWeights(
+                        gate_up=torch.zeros((16, 16), dtype=torch.bfloat16, device=device),
+                        down=torch.zeros((16, 16), dtype=torch.bfloat16, device=device),
+                    ),
+                    expert_trellis=trellis,
+                ),
+                residual={},
+                engram=None,
+            )
+            mw = ModelWeights(
+                config=ModelConfig.load(ckpt_dir),
+                shard=shard,
+                embedding=torch.zeros((16, 16), dtype=torch.bfloat16, device=device),
+                norm=torch.ones((16,), dtype=torch.bfloat16, device=device),
+                head=head,
+                layers=(layer,),
+                draft=None,
+                allocated_bytes=0,
+            )
+            views = {id(t) for _, _, t, _, _ in declared_views(declare_weights(mw, components=("embedding", "norm", "head")))}
+            for attr in ("gate_suh", "up_suh", "intermediate_rotations", "down_svh"):
+                assert id(getattr(trellis, attr)) in views
+    finally:
+        del wq_a, wo, head, experts, trellis, layer, mw
+        storage.close()
+        torch.cuda.empty_cache()

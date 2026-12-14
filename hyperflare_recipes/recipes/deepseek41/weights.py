@@ -35,7 +35,7 @@ from ignition.preparation.rebuild_manifest import (
 _UNSET = object()
 
 
-@weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction'))
+@weight_container(('router', 'correction', 'experts', 'expert_trellis', 'shared', 'vision_correction'))
 @dataclass(frozen=True)
 class ExpertWeights:
     router: torch.Tensor
@@ -43,6 +43,7 @@ class ExpertWeights:
     experts: object
     shared: MLPWeights
     vision_correction: torch.Tensor | None = None
+    expert_trellis: object = None
 
 
 @weight_container(('attention', 'experts', 'residual', 'engram'))
@@ -182,9 +183,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        from .exl3 import Exl3DequantCache
+
+        self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
-        if trellismx_source is _UNSET:
+        if self.config.is_exl3:
+            self.trellismx_source = None
+        elif trellismx_source is _UNSET:
             from .trellismx import resolve_trellismx_source
 
             self.trellismx_source = resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
@@ -197,10 +203,21 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
         )
-        super().__init__(manifest, device, progress=progress, prefixes=prefixes)
-        self.config = ModelConfig.load(manifest.metadata_path)
         self.shard = shard
         self._expert_scale_scratch = {}
+        self._exl3_cache = Exl3DequantCache()
+        super().__init__(manifest, device, progress=progress, prefixes=prefixes)
+
+    def close(self) -> None:
+        """Release loader-scoped transient GPU helper caches."""
+        self._exl3_cache.clear()
+        self._expert_scale_scratch.clear()
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
 
     @property
     def block_size(self):
@@ -290,6 +307,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
             self._require_open()
             source = self._sources[name]
+            if name == "head.weight" or name.endswith(".markov_head.head.weight"):
+                expected_rows = int(self.config.text["vocab_size"])
+                if source.shape[0] != expected_rows:
+                    raise ValueError(
+                        f"{name}: expected {expected_rows} global rows before TP padding, got {source.shape[0]}"
+                    )
+            elif name.endswith(".attn_sink"):
+                expected_rows = int(self.config.text["num_attention_heads"])
+                if source.shape[0] != expected_rows:
+                    raise ValueError(
+                        f"{name}: expected {expected_rows} attention heads before TP padding, got {source.shape[0]}"
+                    )
             first, last = _aligned_range(rows, max(source.shape[0], rows[1]), 1)
             zeros = torch.zeros if temporary else persistent_zeros
             target = zeros((last - first, *source.shape[1:]), dtype=torch.bfloat16, device=self.device)
@@ -442,9 +471,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
             row_ranges=(interval, interval)), shared_down)
+        expert_trellis = None
+        if getattr(self.config, "is_exl3", False):
+            rep = getattr(experts, "representation", None)
+            rep_val = None if rep is None else getattr(rep, "value", None)
+            expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
+            if expert_trellis is None:
+                raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None)
+            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+            expert_trellis=expert_trellis)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
             "attn_norm.weight", "ffn_norm.weight")}
@@ -917,8 +954,38 @@ def annotate_deepseek41_weights(
             unpadded=unpadded_intermediate,
             expected_k=local_intermediate,
         )
+        def _annotate_mul1_trellis(expert_weights: ExpertWeights) -> bool:
+            impl = getattr(expert_weights.experts, "_impl", None)
+            rep = None if impl is None else getattr(impl, "representation", None)
+            rep_val = None if rep is None else getattr(rep, "value", None)
+            trellis = getattr(expert_weights, "expert_trellis", None)
+            if trellis is None and rep_val is not None:
+                trellis = getattr(rep_val, "trellis", None)
+            is_mul1 = (
+                getattr(trellis, "codebook", None) == "mul1"
+                or getattr(rep_val, "trellis_codebook", None) == "mul1"
+            )
+            if not is_mul1:
+                return False
+            _annotate_tree(expert_weights.experts, opaque)
+            if trellis is not None:
+                _annotate_tree(trellis, opaque)
+            if impl is not None:
+                for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+                    tensor = getattr(impl, attr, None)
+                    if isinstance(tensor, torch.Tensor):
+                        annotate_partition(tensor, replicated)
+            scale_owner = trellis if trellis is not None else rep_val
+            if scale_owner is not None:
+                for attr in ("gate_suh", "up_suh", "down_svh"):
+                    tensor = getattr(scale_owner, attr, None)
+                    if isinstance(tensor, torch.Tensor):
+                        annotate_partition(tensor, replicated)
+            return True
+
         if draft:
-            _annotate_tree(exp.experts, opaque)
+            if not _annotate_mul1_trellis(exp):
+                _annotate_tree(exp.experts, opaque)
         elif getattr(exp.experts, "_is_trellis_p8", False):
             _annotate_trellismx_experts(
                 exp.experts,
@@ -933,18 +1000,12 @@ def annotate_deepseek41_weights(
         else:
             # Resident backbone experts keep replicated unit per-expert scales while packed
             # weights and block scales follow TP-specific layouts or StridedInitializer.
-            _annotate_tree(exp.experts, opaque)
-            impl = getattr(exp.experts, "_impl", None)
-            if impl is not None:
-                for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
-                    tensor = getattr(impl, attr, None)
-                    if isinstance(tensor, torch.Tensor):
-                        annotate_partition(tensor, replicated)
-                rep = getattr(impl, "representation", None)
-                rep_val = None if rep is None else getattr(rep, "value", None)
-                if getattr(rep_val, "trellis_codebook", None) == "mul1":
-                    for attr in ("gate_suh", "up_suh", "down_svh"):
-                        tensor = getattr(rep_val, attr, None)
+            if not _annotate_mul1_trellis(exp):
+                _annotate_tree(exp.experts, opaque)
+                impl = getattr(exp.experts, "_impl", None)
+                if impl is not None:
+                    for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+                        tensor = getattr(impl, attr, None)
                         if isinstance(tensor, torch.Tensor):
                             annotate_partition(tensor, replicated)
             if _is_resident_trellismx_experts(exp.experts):
