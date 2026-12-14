@@ -175,7 +175,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   where supported).
 - **`--packed-prefill` (`PackedPrefillParameters`):** Opt-in text-only packed
   multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048`) on
-  `deepseek41`, `gemma4`, `qwen38_dense`, `inkling2`, and `inkling2_mini`.
+  `deepseek41`, `qwen38_dense`, `inkling2`, and `inkling2_mini`.
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
@@ -208,7 +208,7 @@ architecture, quirks, and qualification status):
 | [Step-5](models/step5.md) | `step5` (`step5-preview-nvfp4`) | 4, 8, 16 | 1,048,576 (128) | 32 / 4096 / 3 rect (128) | Y / Y / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [MiniMax M3](models/minimax_m3.md) | `minimax_m3` (`minimax-m3-1-flash`) | 4 | 1,048,576 (128) | 32 / 4096 / 5 packed (128, b=64) | Y / N / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations` |
-| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--packed-prefill`, `--mixed-prefill`, `--native-dense-activations` |
+| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
 
 `*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1); EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

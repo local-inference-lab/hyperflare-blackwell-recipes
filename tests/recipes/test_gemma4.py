@@ -274,8 +274,8 @@ def test_declared_checkpoints_match_pool_and_page_layouts(alias, raw_factory):
         assert all(view.dtype == torch.float8_e4m3fn for view in views)
         if config.is_sliding(layer):
             assert len(views) == 2
-            assert views[0].shape == (3, PAGE_TOKENS, config.layer_kv_heads(donor), 256)
-            assert views[1].shape == (3, PAGE_TOKENS, config.layer_kv_heads(donor), 256)
+            assert views[0].shape == (2, config.sliding_window, config.layer_kv_heads(donor), 256)
+            assert views[1].shape == (2, config.sliding_window, config.layer_kv_heads(donor), 256)
         else:
             assert len(views) == 3
             assert views[0].shape == (3, PAGE_TOKENS, config.layer_kv_heads(donor), 512)
@@ -1093,4 +1093,47 @@ def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
     assert len(seen_verify_kwargs) == 2
     assert all(kw.get("consume_inputs") is True for kw in seen_verify_kwargs)
 
+
+def test_rank_costs_match_circular_pool_for_all_variants_and_tp():
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.gemma4.pool import continuation_layout, page_bytes
+
+    factories = {
+        "gemma-4-e2b": _e2b_raw,
+        "gemma-4-e4b": _e4b_raw,
+        "gemma-4-12b": _gemma4_12b_raw,
+        "gemma-4-26b-a4b": _moe_26b_raw,
+        "gemma-4-31b": _dense_31b_raw,
+    }
+    by_alias = {cp.alias: cp for cp in RECIPE.checkpoints}
+    for alias, factory in factories.items():
+        config = ModelConfig.from_dict(factory())
+        cp = by_alias[alias]
+        for ws in (1, 2, 4):
+            shard = TensorParallelShard(0, ws)
+            costs = RECIPE.costs(ws, None, cp)
+            assert costs.state_row_bytes == continuation_layout(config, shard).row_bytes, f"{alias} TP{ws}"
+            assert costs.page_bytes == page_bytes(config, shard), f"{alias} TP{ws}"
+
+
+@pytest.mark.parametrize("flag", ["packed_prefill", "mixed_prefill"])
+def test_gemma4_parameters_reject_packed_and_mixed_prefill_with_usage_error(flag):
+    from ignition.parameters import ParameterContext, UsageError
+
+    model = resolve("gemma-4-31b-nvfp4")
+    group = replace(getattr(model.recipe.parameters, flag), enabled=True)
+    params = replace(model.recipe.parameters, **{flag: group})
+    context = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)
+    with pytest.raises(UsageError, match="circular sliding-window KV does not support"):
+        params.validate(context)
+    gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
+    with pytest.raises(UsageError, match="circular sliding-window KV does not support"):
+        planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+
+
+def test_gemma4_parameters_validate_allows_none_mixed_prefill():
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes.gemma4.recipe import Gemma4Parameters
+
+    Gemma4Parameters().validate(ParameterContext())
 

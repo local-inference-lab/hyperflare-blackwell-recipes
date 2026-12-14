@@ -21,9 +21,11 @@
 - **Templates:** Always fetches Google's canonical templates by hidden size
   rather than publisher-bundled templates (see
   [sampling and frontend assets](../model-development.md#sampling-and-frontend-assets)).
-- **Flags:** `--packed-prefill` (opt-in text-only packed `TERMINAL_PREFILL`),
-  `--mixed-prefill` (ordinary width-1 and speculative Assistant MTP `width > 1`
-  `MIXED` graphs), and `--native-dense-activations`.
+- **Flags and sliding KV storage:** Non-shared sliding-window layers store
+  history in fixed-size per-continuation circular FP8 E4M3 rings (`405 MiB`/row
+  on 31B TP1), keeping paged KV storage global-only. `--packed-prefill` and
+  `--mixed-prefill` are rejected with circular sliding-window KV;
+  `--native-dense-activations` remains available.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.

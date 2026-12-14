@@ -17,9 +17,11 @@ from ignition.declaration import (
 )
 from ignition.parameters import (
     MixedPrefillParameters,
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
+    UsageError,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -36,6 +38,13 @@ class Gemma4Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
 
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.packed_prefill.enabled or (self.mixed_prefill is not None and self.mixed_prefill.enabled):
+            raise UsageError(
+                "Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill"
+            )
+
 
 _GRAPH_BYTES = 4 << 30
 
@@ -48,11 +57,11 @@ def _ranks(tp1: tuple[int, int], tp2: tuple[int, int], tp4: tuple[int, int]):
     }
 
 
-_E2B_RANKS = _ranks((1_182_976, 1_179_648), (1_182_976, 1_179_648), (1_182_976, 1_179_648))
-_E4B_RANKS = _ranks((3_675_392, 3_670_016), (1_840_384, 1_835_008), (1_840_384, 1_835_008))
-_12B_RANKS = _ranks((22_028_032, 22_020_096), (11_542_272, 11_534_336), (6_299_392, 6_291_456))
-_26B_RANKS = _ranks((14_423_808, 14_417_920), (7_214_848, 7_208_960), (3_938_048, 3_932_160))
-_31B_RANKS = _ranks((57_682_688, 57_671_680), (28_846_848, 28_835_840), (14_428_928, 14_417_920))
+_E2B_RANKS = _ranks((3_542_272, 393_216), (3_542_272, 393_216), (3_542_272, 393_216))
+_E4B_RANKS = _ranks((11_539_712, 1_048_576), (5_772_544, 524_288), (5_772_544, 524_288))
+_12B_RANKS = _ranks((168_828_672, 1_048_576), (84_942_592, 1_048_576), (42_999_552, 1_048_576))
+_26B_RANKS = _ranks((106_174_208, 1_310_720), (53_090_048, 655_360), (26_875_648, 655_360))
+_31B_RANKS = _ranks((424_684_288, 5_242_880), (212_347_648, 2_621_440), (106_179_328, 1_310_720))
 
 
 def _assistant_for(snapshot, checkpoint):

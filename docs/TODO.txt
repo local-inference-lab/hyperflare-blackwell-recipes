@@ -542,3 +542,13 @@
     on discrete SM120 hardware (currently qualified on two-host SM121 GB10 TP2).
     Update `docs/models/deepseek.md` with the SM120 qualification result once
     exported cores pass the service suite on SM120.
+
+[ ] Support `--packed-prefill` and `--mixed-prefill` with Gemma 4 circular
+    sliding-window KV storage (`hyperflare_recipes/recipes/gemma4/`) by adding
+    packed sliding staging and `PreparedMixedRound` deferred sliding commits.
+    Close when packed/mixed-prefill SM120 parity tests and exported serving pass.
+
+[ ] Complete Gemma 4 TP2/TP4 multi-GPU `FLARE_RUN_TP_CUDA_TESTS=1` and
+    exported-core collective qualification across all variants (`E2B`, `E4B`,
+    `12B`, `26B-A4B`, `31B`) on SM120 and SM103. Close when TP2/TP4 CUDA tests
+    and exported-core serving match TP1 reference outputs.
