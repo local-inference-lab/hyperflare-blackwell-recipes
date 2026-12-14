@@ -51,8 +51,10 @@ class PreparedGeneration:
         self.completion = PreparedSampling(decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows])
         self.completion.prepare()
         if self.sample:
-            prepare_sampling_broadcast(self.completion, runtime=decoder.head.gather.runtime, session=session,
-                coordinator=coordinator, name=name + ".sampling")
+            head_gather = getattr(decoder.head, "gather", None)
+            if head_gather is not None:
+                prepare_sampling_broadcast(self.completion, runtime=head_gather.runtime, session=session,
+                    coordinator=coordinator, name=name + ".sampling")
         self.completion.functional(session=session)
         self.context = None
         if self.absorb_context and decoder.weights.draft is not None:

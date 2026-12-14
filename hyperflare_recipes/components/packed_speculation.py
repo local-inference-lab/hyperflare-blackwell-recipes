@@ -56,7 +56,11 @@ class PreparedPackedSpeculativeRound:
         self.validation = PreparedAllReduce(validation_input, torch.empty_like(validation_input),
             runtime=o.collectives["runtime"], coordinator=o.collectives["coordinator"],
             session=o.session, name=name + ".allocation_validation").functional(session=o.session)
-        self.world = o.weights.shard.world_size
+        self.world = (
+            1
+            if getattr(self.validation, "single", o.collectives["runtime"] is None)
+            else o.weights.shard.world_size
+        )
         slots = torch.empty((b,), dtype=torch.int64, device=device)
         submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))
         self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid,

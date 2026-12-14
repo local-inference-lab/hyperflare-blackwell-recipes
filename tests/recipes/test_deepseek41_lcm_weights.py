@@ -87,21 +87,21 @@ def _extract_part_bytes(raw: bytes, part: dict) -> bytes:
 
 
 def test_recipe_world_size_admission_and_tp1_offload_planning():
-    expected_worlds = {1, 2, 3, 4, 6}
+    expected_worlds = {1, 2, 3, 4, 6, 8}
     assert set(RECIPE.ranks) == expected_worlds
     assert set(RECIPE.plain_ranks) == expected_worlds
     for method in RECIPE.speculative_methods.values():
         assert set(method.ranks) == expected_worlds
 
-    sm120_ctx = ParameterContext(gpus=_sm120_gpus(6))
+    sm120_ctx = ParameterContext(gpus=_sm120_gpus(8))
     resident_params = RECIPE.parameters
-    assert resident_params.filter_world_sizes((1, 2, 3, 4, 6), sm120_ctx) == (3, 4, 6)
+    assert resident_params.filter_world_sizes((1, 2, 3, 4, 6, 8), sm120_ctx) == (3, 4, 6)
 
     offload_params = replace(
         RECIPE.parameters,
         tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True),
     )
-    assert offload_params.filter_world_sizes((1, 2, 3, 4, 6), sm120_ctx) == (1, 2, 3, 4, 6)
+    assert offload_params.filter_world_sizes((1, 2, 3, 4, 6, 8), sm120_ctx) == (1, 2, 3, 4, 6)
 
     one_gpu = _sm120_gpus(1)
     with pytest.raises(CapacityError):

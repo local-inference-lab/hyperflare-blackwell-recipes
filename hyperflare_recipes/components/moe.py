@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import lru_cache, partial
+import inspect
 
 import torch
 from b12x.moe import fused_moe
@@ -18,6 +19,35 @@ from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
+
+
+@lru_cache(maxsize=16)
+def _cached_has_parameter(target, parameter: str) -> bool:
+    try:
+        return parameter in inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _callable_has_parameter(target, parameter: str) -> bool:
+    """Return whether target's signature declares parameter, caching per hashable callable."""
+    try:
+        return _cached_has_parameter(target, parameter)
+    except TypeError:
+        try:
+            return parameter in inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+
+
+def supports_route_topk_ep_local() -> bool:
+    """True when installed b12x fused_moe.RouteTopKInvocation accepts ep_world_size."""
+    return _callable_has_parameter(fused_moe.RouteTopKInvocation, "ep_world_size")
+
+
+def supports_execution_ep_local() -> bool:
+    """True when installed b12x fused_moe.ExecutionCapacity accepts ep_local_world_size."""
+    return _callable_has_parameter(fused_moe.ExecutionCapacity, "ep_local_world_size")
 
 
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
@@ -120,7 +150,9 @@ class PreparedRouter:
     def __init__(self, logits: torch.Tensor, scratch: RouterScratch, *,
                  session: PreparationSession, name: str, score_func="softmax",
                  renormalize=True, routed_scaling_factor=1.0, correction_bias=None,
-                 image_correction_bias=None, image_mask=None, num_valid_tokens=None):
+                 image_correction_bias=None, image_mask=None, num_valid_tokens=None,
+                 ep_world_size: int = 1, ep_layout: str = "interleaved",
+                 ep_rank: torch.Tensor | None = None):
         if logits.ndim != 2 or logits.dtype not in (torch.bfloat16, torch.float32) or logits.stride(1) != 1:
             raise ValueError("router logits must be BF16 or FP32 [tokens, experts] with contiguous expert columns")
         tokens, experts = logits.shape
@@ -131,12 +163,40 @@ class PreparedRouter:
                               (scratch.ids, torch.int32), (scratch.weights, torch.float32)):
             if tensor.shape != shape or tensor.dtype != dtype or tensor.device != logits.device or tensor.stride(1) != 1:
                 raise ValueError("router outputs require matched shapes, native dtypes/device, and contiguous top-k columns")
+        if (
+            isinstance(ep_world_size, bool)
+            or not isinstance(ep_world_size, int)
+            or ep_world_size < 1
+        ):
+            raise ValueError("ep_world_size must be a positive integer")
+        if ep_layout not in ("interleaved", "contiguous"):
+            raise ValueError(f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_layout!r}")
         self.logits = logits
         self.scratch, self.device = scratch, logits.device
         self.dtype = logits.dtype
+        self.ep_local_fused = False
+        ep_inv_kwargs = {}
+        fused_ep_rank = None
+        if ep_world_size > 1:
+            if experts % ep_world_size != 0:
+                raise ValueError(
+                    f"ep_world_size ({ep_world_size}) must divide num_experts ({experts})"
+                )
+            if (
+                ep_rank is None
+                or ep_rank.shape != (1,)
+                or ep_rank.dtype != torch.int32
+                or ep_rank.device != logits.device
+            ):
+                raise ValueError("fused EP routing requires int32 [1] ep_rank on the logits device")
+            if supports_route_topk_ep_local():
+                self.ep_local_fused = True
+                ep_inv_kwargs = {"ep_world_size": ep_world_size, "ep_layout": ep_layout}
+                fused_ep_rank = ep_rank
         self.options = {key: value for key, value in (
             ("correction_bias", correction_bias), ("image_correction_bias", image_correction_bias),
-            ("image_mask", image_mask), ("num_valid_tokens", num_valid_tokens)) if value is not None}
+            ("image_mask", image_mask), ("num_valid_tokens", num_valid_tokens),
+            ("ep_rank", fused_ep_rank)) if value is not None}
         self.shape, self.stride = logits.shape, logits.stride()
         self.plan = fused_moe.plan_route_topk(fused_moe.RouteTopKInvocation(
             num_tokens=tokens, num_experts=experts, top_k=shape[1], logits_dtype=str(logits.dtype).removeprefix("torch."),
@@ -146,11 +206,13 @@ class PreparedRouter:
             has_image_mask=image_mask is not None,
             has_valid_tokens=num_valid_tokens is not None,
             logits_row_stride=logits.stride(0), topk_row_stride=scratch.selected_logits.stride(0),
-            ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0)))
+            ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0),
+            **ep_inv_kwargs))
         options = dict(self.options)
+        owners = (logits, scratch) + ((fused_ep_rank,) if fused_ep_rank is not None else ())
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
             run=lambda: state.run(logits, scratch.selected_logits, scratch.ids, scratch.weights, **options),
-            owners=(logits, scratch))),))
+            owners=owners)),))
 
     def functional(self, *, session):
         """Return route destinations allocated within the traced forward."""
@@ -205,6 +267,19 @@ def validate_a4_prefill_terms(a4_prefill_terms: int | None, *, a4_prefill: bool)
         raise ValueError("a4_prefill_terms requires a4_prefill=True")
 
 
+def _strip_unsupported_ep_local_kwargs(kwargs: dict, backend_label: str) -> dict:
+    """Reject ep_local_world_size != 1 and drop EP-local-only kwargs for backends without support."""
+    ep_local_world_size = kwargs.get("ep_local_world_size", 1)
+    if type(ep_local_world_size) is not int or ep_local_world_size != 1:
+        raise ValueError(
+            f"{backend_label} does not support ep_local_world_size={ep_local_world_size!r}"
+        )
+    return {
+        k: v for k, v in kwargs.items()
+        if k not in ("ep_local_world_size", "ep_expert_layout")
+    }
+
+
 class PreparedRoutedExperts:
     """Prepared native expert execution with fixed source and route storage.
 
@@ -220,7 +295,8 @@ class PreparedRoutedExperts:
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
 
         if isinstance(experts, Sm103Experts):
-            return Sm103RoutedExperts(source, experts, *args, **kwargs)
+            sm103_kwargs = _strip_unsupported_ep_local_kwargs(kwargs, "Sm103RoutedExperts")
+            return Sm103RoutedExperts(source, experts, *args, **sm103_kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,
@@ -229,15 +305,17 @@ class PreparedRoutedExperts:
             )
 
             if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
+                tiered_kwargs = _strip_unsupported_ep_local_kwargs(kwargs, "PreparedTieredRoutedExperts")
                 return PreparedTieredRoutedExperts.from_offloaded_scales(
-                    source, experts, *args, **kwargs,
+                    source, experts, *args, **tiered_kwargs,
                 )
         return super().__new__(cls)
 
     def __init__(self, source, experts, ids, weights, output, *, session: PreparationSession, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
-                 route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0):
+                 route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
+                 ep_local_world_size: int = 1, ep_expert_layout: str = "interleaved"):
         from b12x.moe.fused_moe import materialize_scale_templates
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
@@ -319,6 +397,8 @@ class PreparedRoutedExperts:
         self.router = router
         self.route_inputs = {}
         if router is not None and not self.prequantized_input:
+            if getattr(router, "ep_local_fused", False):
+                raise ValueError("integrated expert routing does not support fused EP-local routers")
             query = router.plan.query
             routing = replace(routing or fused_moe.RoutingSpec(),
                 logits_dtype=router.dtype, score_func=query.score_func,
@@ -328,10 +408,29 @@ class PreparedRoutedExperts:
                 has_image_mask=query.has_image_mask, has_valid_tokens=query.has_valid_tokens)
             self.route_inputs = dict(router_logits=router.logits,
                 selected_logits=router.scratch.selected_logits, **router.options)
+        if (
+            isinstance(ep_local_world_size, bool)
+            or not isinstance(ep_local_world_size, int)
+            or ep_local_world_size < 1
+        ):
+            raise ValueError("ep_local_world_size must be a positive integer")
+        if ep_expert_layout not in ("interleaved", "contiguous"):
+            raise ValueError(
+                f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_expert_layout!r}"
+            )
         integrated_query = router.plan.query if self.route_inputs else None
+        ep_invocation = (
+            {
+                "tuning_ep_local_world_size": ep_local_world_size,
+                "tuning_ep_local_layout": ep_expert_layout,
+            }
+            if ep_local_world_size > 1
+            else {}
+        )
         scale_invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
             "tuning_route_source": "b12x",
-            **({"tuning_execution": "cuda_graph"} if experts.has_csf_blocks else {})})
+            **({"tuning_execution": "cuda_graph"} if experts.has_csf_blocks else {}),
+            **ep_invocation})
         self.scale_plan = fused_moe.plan_scale_expansion(
             experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=scale_invocation,
         ) if experts.has_csf_blocks else None
@@ -340,6 +439,11 @@ class PreparedRoutedExperts:
             if a4_prefill_terms is None
             else FrozenMapping({**scale_invocation, "a4_prefill_terms": a4_prefill_terms})
         )
+        ep_capacity_kwargs = (
+            {"ep_local_world_size": ep_local_world_size}
+            if (ep_local_world_size > 1 and supports_execution_ep_local())
+            else {}
+        )
         self.plan = fused_moe.plan_execution(
             experts=experts,
             capacity=fused_moe.ExecutionCapacity(
@@ -347,7 +451,8 @@ class PreparedRoutedExperts:
                 route_num_experts=experts.num_experts if self.route_inputs else 0,
                 output_layout="routes" if output.ndim == 3 else "token",
                 input_format="mxfp8" if self.prequantized_input else "bf16",
-                reserve_sms=reserve_sms),
+                reserve_sms=reserve_sms,
+                **ep_capacity_kwargs),
             scale_expansion=self.scale_plan, invocation=invocation, routing=routing,
             activation_mode=activation_mode,
         )
@@ -383,13 +488,15 @@ class PreparedRoutedExperts:
             benchmark_call=partial(moe_fixtures.scale_expansion_benchmark_call,
                 source=source, experts=experts, top_k=ids.shape[1], session=session, name=name,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),)
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout)),)
         declare(session, (*scale_requests, self.plan.request(name=name, prepare_call=prepare_call,
             dependencies=tuple(request.name for request in scale_requests),
             benchmark_call=partial(moe_fixtures.benchmark_call, source=source, experts=experts,
                 top_k=ids.shape[1], session=session, name=name, workspace=workspace,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan, precision=precision,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),))
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout)),))
 
         def finalize():
             self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)
