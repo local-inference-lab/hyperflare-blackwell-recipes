@@ -485,10 +485,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 include_confidence_head=bool(
                     include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
                 ),
-                include_vision=bool(
-                    self.vision is not None
-                    and self.vision.effective_image_concurrency(self.max_concurrency) > 0
-                ),
+                include_vision=True,
             )
             if is_dfly2:
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
@@ -725,7 +722,7 @@ RECIPE = Recipe(
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(separable_encoder=True),
+        vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     max_images=4,

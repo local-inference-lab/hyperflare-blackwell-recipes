@@ -124,7 +124,7 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET, load_vision=True):
+             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -153,7 +153,7 @@ class ModelWeights:
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
             vision = ({name: loader.load_tensor(name) for name in loader._sources
                        if name.startswith(("vision.", "aligner.", "image_"))}
-                      if load_vision and config.vision is not None else None)
+                      if config.vision is not None else None)
             replicated_attention = (
                 {i: loader.load_replicated_attention(i)
                  for i in row_shard_attention_encoder_layers(config)}

@@ -2189,17 +2189,3 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     assert len(plan_110.gpus) == 3
     assert all(gpu.capability == (12, 0) for gpu in plan_110.gpus)
 
-    # vision=None produces zero effective image concurrency, so weights_bytes must omit vision weights.
-    est_with_vision = replace(ckpt.exl3_estimate, vision_replicated_bytes=970_536_960)
-    ckpt_with_vision = replace(ckpt, exl3_estimate=est_with_vision)
-    params_with_vision = recipe.RECIPE.parameters
-    params_no_vision = replace(recipe.RECIPE.parameters, vision=None)
-    params_lm_only = replace(
-        recipe.RECIPE.parameters,
-        vision=replace(recipe.RECIPE.parameters.vision, language_model_only=True, image_concurrency=None),
-    )
-    w_vis = recipe.RECIPE.weights_bytes(ckpt_with_vision, 2, params_with_vision)
-    w_none = recipe.RECIPE.weights_bytes(ckpt_with_vision, 2, params_no_vision)
-    w_lm = recipe.RECIPE.weights_bytes(ckpt_with_vision, 2, params_lm_only)
-    assert w_none == w_lm
-    assert w_vis - w_none == 970_536_960

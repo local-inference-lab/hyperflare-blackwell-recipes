@@ -1671,8 +1671,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
-                                    trellismx_source=tmx_source,
-                                    load_vision=config.image_concurrency > 0)
+                                    trellismx_source=tmx_source)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
