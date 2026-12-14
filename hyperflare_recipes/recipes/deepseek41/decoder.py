@@ -2740,7 +2740,8 @@ class PreparedDecoder:
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
                  suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
-                 row_shard_attention=False, lookahead_inputs=None, compact_logits=False):
+                 row_shard_attention=False, lookahead_inputs=None, compact_logits=False,
+                 head_chunk_rows: int | None = None):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -2757,6 +2758,8 @@ class PreparedDecoder:
         self.encoder_only = bool(encoder_only)
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
+        self._head_chunk_rows_requested = None if head_chunk_rows is None else int(head_chunk_rows)
+        self.head_chunk_rows = None
         self.vision = vision if mode == "prefill" and metadata.starts.numel() == 1 else None
         self.table_requests = PreparedTableRequests(
             tables, metadata, pool, session=session, name=name + ".table_requests",
@@ -3304,13 +3307,36 @@ class PreparedDecoder:
         head_rows = self.output_metadata.token_ids.numel() if self.compact_head else scratch.hidden.shape[0]
         self.head_hidden = scratch.hidden[:head_rows]
         self.compact_logits = bool(
-            getattr(self, "_compact_logits_requested", False) and vocabulary_parallel and self.compact_head
+            getattr(self, "_compact_logits_requested", False)
+            and (vocabulary_parallel or (vocabulary_runtime is None and weights.shard.world_size == 1))
+            and self.compact_head
         )
         if self.compact_logits:
             local_slice = scratch.local_logits[:head_rows]
             self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, local_slice,
-                local_slice, runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".head", row_indices=None, gather=False, workspace=workspace)
+                local_slice, runtime=vocabulary_runtime, coordinator=coordinator,
+                session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace)
+            self.local_logits = local_slice
+            self.head.functional(session=session, dynamic_indices=False)
+            return
+        chunk_rows = getattr(self, "_head_chunk_rows_requested", None)
+        if (
+            chunk_rows is not None
+            and chunk_rows >= 128
+            and not self.compact_head
+            and not vocabulary_parallel
+            and vocabulary_runtime is None
+            and weights.shard.world_size == 1
+            and head_rows > chunk_rows
+            and head_rows % chunk_rows == 0
+            and isinstance(weights.head, torch.Tensor)
+        ):
+            self.head_chunk_rows = chunk_rows
+            self.head_hidden = scratch.hidden[:chunk_rows]
+            local_slice = scratch.local_logits[:chunk_rows]
+            self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, local_slice,
+                local_slice, runtime=None, coordinator=coordinator,
+                session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace)
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
@@ -3376,6 +3402,14 @@ class PreparedDecoder:
             )
         )
 
+    @property
+    def head_weight(self) -> torch.Tensor | None:
+        head = getattr(self.weights, "head", None)
+        return head if isinstance(head, torch.Tensor) else None
+
+    def project_head(self, hidden_chunk: torch.Tensor, *, output: torch.Tensor | None = None) -> torch.Tensor:
+        return self.head.projection(hidden_chunk, output=output)
+
     def __call__(
         self,
         metadata,
@@ -3383,6 +3417,7 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        defer_head: bool = False,
     ):
         source_metadata = metadata
         if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
@@ -3585,8 +3620,16 @@ class PreparedDecoder:
         else:
             hidden = torch.empty_like(collapsed)
             normalize(collapsed, self.weights.norm, hidden, self.weights.config.text["rms_norm_eps"])
-        logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
-        if self.compact_head and not self.compact_logits:
+        if defer_head:
+            logits = None
+        elif getattr(self, "head_chunk_rows", None) is not None:
+            chunk = self.head_chunk_rows
+            logits = torch.empty((hidden.shape[0], self.weights.head.shape[0]), dtype=torch.float32, device=hidden.device)
+            for r0 in range(0, hidden.shape[0], chunk):
+                self.project_head(hidden[r0:r0 + chunk], output=logits[r0:r0 + chunk])
+        else:
+            logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
+        if not defer_head and self.compact_head and not self.compact_logits:
             hidden = hidden[samples]
         if aux_inputs is not None:
             parts = [_mean_four_streams_bf16(residual_in) for residual_in in aux_inputs]

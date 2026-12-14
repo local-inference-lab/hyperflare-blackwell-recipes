@@ -56,7 +56,8 @@ class PreparedCausalDraftRound:
         self.seed, self.offset, self.base_offset, self.sampled = (zeros((b,)) for _ in range(4))
         from ignition.preparation.scratch import bind_scratch
         layouts = {"target": PreparedSpeculativeDistributions.scratch_layout(b, w, o.requests.vocab_size),
-                   "verify": PreparedStochasticVerification.scratch_layout(b, w, o.requests.vocab_size)}
+                   "verify": PreparedStochasticVerification.scratch_layout(
+                       b, w, o.requests.vocab_size, direct_cuda=torch.device(device).type == "cuda")}
         if w > 1:
             layouts["proposal"] = PreparedDraftDistribution.scratch_layout(b, 1, o.requests.vocab_size)
         self.sampling_scratch = {stage: bind_scratch(layout, device=device) for stage, layout in layouts.items()}

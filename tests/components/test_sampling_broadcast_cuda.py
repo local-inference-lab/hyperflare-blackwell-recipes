@@ -33,7 +33,8 @@ class SamplingRound:
         self.verify_offset = torch.empty_like(verify.offset)
         self.acceptance = {name: torch.empty_like(value) for name, value in vars(verify.output).items()}
         self.safe = {name: torch.empty_like(getattr(verify, name))
-                     for name in ("safe_ids", "safe_draft_probs", "safe_target_probs")}
+                     for name in ("safe_ids", "safe_draft_probs", "safe_target_probs")
+                     if name in verify.layout}
 
     def __call__(self):
         ids = torch.zeros_like(self.ids)
@@ -221,8 +222,10 @@ def _rank(rank, world, rendezvous, result_channel=False, divergent_invalid=False
                 observed_round = owners[index]
                 if observed_round.ids.shape[1]:
                     indices = observed_round.safe["safe_ids"].long().unsqueeze(-1)
-                    draft = observed_round.safe["safe_draft_probs"].gather(-1, indices).squeeze(-1)
-                    target = observed_round.safe["safe_target_probs"][:, :-1].gather(-1, indices).squeeze(-1)
+                    draft_probs = observed_round.safe.get("safe_draft_probs", observed_round.probabilities)
+                    target_probs = observed_round.safe.get("safe_target_probs", observed_round.target)
+                    draft = draft_probs.gather(-1, indices).squeeze(-1)
+                    target = target_probs[:, :-1].gather(-1, indices).squeeze(-1)
                     expected = torch.where(draft > 0, (target / draft).clamp(max=1.), (target > 0).float()).cumprod(-1)
                     # The broadcast commits rank zero's survival law, even when
                     # the peers deliberately supply different local distributions.
