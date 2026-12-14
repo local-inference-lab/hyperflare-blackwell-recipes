@@ -11,7 +11,18 @@ import torch
 
 def test_proposal_gates_and_verification_reads_on_cpu():
     result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve())],
+        [sys.executable, str(Path(__file__).resolve()), "gates"],
+        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_batched_markov_proposal_prepare_and_execute_on_cpu():
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "batched_markov"],
         env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
         text=True,
         capture_output=True,
@@ -126,6 +137,176 @@ def _check_verification_masks_skipped_proposals():
         torch.testing.assert_close(records[:, 12:16], torch.tensor([[1., 0., 0., 0.], [0., 0., 0., 0.]]))
 
 
+def _check_packed_target_scores():
+    from hyperflare_recipes.components.vocabulary_sampling import _score_tiles
+
+    # This shard owns IDs 32..63. Graph lanes 0 and 1 map to slots 1 and 0.
+    scores = torch.arange(32).float().expand(2, 2, -1).contiguous()
+    retained = torch.full_like(scores, torch.nan)
+    partials = torch.empty(4, 6)
+    # Slot 1 allows only token 33 (bit 1) in the 2-D position-0 mask, while packed_grammar_mask
+    # allows tokens {33, 62} at position 0 and exclusively token 37 (bit 5, disjoint from slot 1)
+    # at position 1. Packed verification masks must replace the 2-D slot mask across all positions.
+    slot_words = torch.tensor([[-1, -1], [-1, 1 << 1]], dtype=torch.int32)
+    packed = torch.zeros(2, 3, 2, dtype=torch.int32)
+    packed[0, 0, 1] = (1 << 1) | (1 << 30)
+    packed[0, 1, 1] = 1 << 5
+    packed[1, 0, 1] = -(1 << 31)
+    epochs = torch.ones(2, dtype=torch.int64)
+    _score_tiles[(1, 4)](
+        torch.tensor([32], dtype=torch.int32), scores, retained, partials, None, None, None, None,
+        torch.zeros(2, 1, dtype=torch.int64), torch.zeros(2, 64, dtype=torch.int32),
+        torch.tensor([1, 0], dtype=torch.int32), epochs, torch.tensor([2], dtype=torch.int32),
+        epochs, torch.ones(2, dtype=torch.int32), torch.tensor([[1., 1., 0., 1., 0., 0.]] * 2),
+        torch.zeros(2, dtype=torch.int32), slot_words, torch.tensor([0, 1], dtype=torch.int32),
+        packed, None, None, torch.tensor([2, 1], dtype=torch.int32), None, None, None,
+        64, 32, 64, 2, LOCAL=32, VOCAB=64, WIDTH=2, DRAFTS=1, PREFIX=1, BLOCKS=1, CAPACITY=2,
+        BATCH=2, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=32,
+        HAS_LIMITS=True, GRAMMAR_WIDTH=3,
+    )
+    expected = torch.full((3, 32), -torch.inf)
+    expected[0, [1, 30]] = torch.tensor([1., 30.])
+    expected[1, 5] = 5.
+    expected[2, 31] = 31.
+    assert torch.equal(retained.view(-1, 32)[:3], expected)
+    assert retained[1, 1].isnan().all()
+    assert torch.equal(partials[:3, 0], expected.amax(-1))
+    assert partials[:3, 3].tolist() == [62., 37., 63.]
+
+
+def _check_batched_markov_prepare_and_execute():
+    import inspect
+    from types import SimpleNamespace
+
+    import triton
+    import triton.language as tl
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+
+    from hyperflare_recipes.components import markov_sampling as ms
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+
+    # Triton's interpreter resolves `tl` from the decorated function's module globals.
+    globals()["tl"] = tl
+
+    @triton.jit
+    def _interp_log1p(x):
+        return tl.log(1.0 + x)
+
+    torch.manual_seed(7)
+    batch, width, vocab, rank = 2, 2, 32, 64
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=4)
+    state.generation.fill_(5)
+    state.status.fill_(RUNNING)
+    state.parameters.copy_(torch.tensor([[1.0, 1.0, 0.0, 1.0, 0.0, 0.0]] * 4))
+    # Distinct per-slot grammar masks verify `mask_stride` (the final positional argument in
+    # _score_tiles_markov_batched's 27-arg ABI) reaches the kernel unshifted.
+    state.grammar_mask.zero_()
+    state.grammar_mask[0, 0] = (1 << 2) | (1 << 7)
+    state.grammar_mask[1, 0] = (1 << 5) | (1 << 13)
+    state.grammar_enabled.zero_()
+    state.grammar_enabled[:2] = 1
+
+    logits = torch.randn((batch, width, vocab), dtype=torch.float32)
+    # Use zero embeddings so Triton 3.8's CPU interpreter (whose bf16 tl.dot operates on raw
+    # uint16 bit patterns) contributes exact 0.0 bias while still executing the tl.dot loop,
+    # FP8 HeadScale load, grammar mask indexing, liveness, token limits, and _token_noise.
+    embedding = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head_bf16 = torch.randn((vocab, rank), dtype=torch.bfloat16)
+    head_fp8 = fp8_markov_head(head_bf16)
+    pending = torch.tensor([3, 11], dtype=torch.int64)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+    generations = torch.full((batch,), 5, dtype=torch.int64)
+    live_rows = torch.tensor([batch], dtype=torch.int32)
+    seeds = torch.tensor([17, 29], dtype=torch.int64)
+    offsets = torch.tensor([0, 4], dtype=torch.int64)
+    token_limits = torch.tensor([3, 2], dtype=torch.int32)
+
+    orig_prepare = vs.prepare_triton
+    orig_libdevice = ms.libdevice
+    try:
+        # Triton's CPU interpreter does not implement CUDA libdevice.log1p; substitute tl.log(1 + x)
+        # solely for CPU interpreter execution of _token_noise inside _score_tiles_markov_batched.
+        ms.libdevice = SimpleNamespace(log1p=_interp_log1p)
+        for head in (head_bf16, head_fp8):
+            probs = torch.full((batch, width, vocab), float("nan"), dtype=torch.float32)
+            valid = torch.zeros((batch, width), dtype=torch.bool)
+            candidates = torch.tensor([[5, 0], [9, 0]], dtype=torch.int64)
+            tokens = torch.zeros((batch, width), dtype=torch.int64)
+            recorded = []
+            step_partials = {}
+
+            def fake_prepare_triton(kernel, args, grid, **options):
+                recorded.append((kernel, args, grid, options))
+                if kernel is vs._score_tiles_markov_batched:
+                    params = list(inspect.signature(kernel.fn).parameters.values())
+                    runtime_params = [
+                        p.name for p in params if "constexpr" not in str(p.annotation)
+                    ]
+                    assert len(args) == len(runtime_params), (
+                        f"expected {len(runtime_params)} args ({runtime_params}), got {len(args)}"
+                    )
+                    assert args[runtime_params.index("Limits")] is token_limits
+                    assert args[runtime_params.index("mask_stride")] == state.grammar_mask.stride(0)
+                    run_opts = {
+                        k: v for k, v in options.items() if k not in ("num_warps", "enable_fp_fusion")
+                    }
+                    if run_opts.get("HAS_GATE"):
+                        args[runtime_params.index("Gate")].fill_(1)
+                    kernel[grid](*args, **run_opts)
+                    step_partials[run_opts["STEP"]] = args[runtime_params.index("Partials")].clone()
+                return (kernel, args, grid, options)
+
+            vs.prepare_triton = fake_prepare_triton
+            softmax = vs.PreparedVocabularySoftmax(
+                logits,
+                probs,
+                valid,
+                state,
+                slots,
+                generations,
+                live_rows,
+                candidates,
+                start=0,
+                runtime=None,
+                session=None,
+                coordinator=None,
+                name="batched-markov-test",
+                embedding=embedding,
+                head=head,
+                pending=pending,
+                seeds=seeds,
+                offsets=offsets,
+                tokens=tokens,
+                token_limits=token_limits,
+            )
+            softmax.prepare()
+            batched_calls = [entry for entry in recorded if entry[0] is vs._score_tiles_markov_batched]
+            assert len(batched_calls) == width
+            expected_step0 = torch.full((batch, vocab), -torch.inf, dtype=torch.float32)
+            expected_step0[0, [2, 7]] = logits[0, 0, [2, 7]]
+            expected_step0[1, [5, 13]] = logits[1, 0, [5, 13]]
+            assert torch.equal(probs[:, 0, :], expected_step0)
+            assert (step_partials[0][:, 4, 0] == 0.0).all()
+            assert torch.equal(step_partials[0][:, 0, 0], expected_step0.amax(-1))
+            # At step 1, token_limits=[3, 2] keeps row 0 active and gates off row 1
+            # (leaving probs[1, 1] untouched and invalid partial = 1.0).
+            expected_row0_step1 = torch.full((vocab,), -torch.inf, dtype=torch.float32)
+            expected_row0_step1[[2, 7]] = logits[0, 1, [2, 7]]
+            assert torch.equal(probs[0, 1, :], expected_row0_step1)
+            assert probs[1, 1].isnan().all()
+            assert step_partials[1][0, 4, 0].item() == 0.0
+            assert torch.isneginf(step_partials[1][1, 0, 0]) and step_partials[1][1, 4, 0].item() == 1.0
+    finally:
+        vs.prepare_triton = orig_prepare
+        ms.libdevice = orig_libdevice
+
+
 if __name__ == "__main__":
-    _check_proposal_gates()
-    _check_verification_masks_skipped_proposals()
+    mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if mode in ("all", "gates"):
+        _check_proposal_gates()
+        _check_verification_masks_skipped_proposals()
+        _check_packed_target_scores()
+    if mode in ("all", "batched_markov"):
+        _check_batched_markov_prepare_and_execute()

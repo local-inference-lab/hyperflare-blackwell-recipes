@@ -63,6 +63,9 @@ class SpeculativePreparation:
         logprob_runtime=None,
         block_size=None,
         logit_offset=0,
+        rng=None,
+        generation=None,
+        offset=None,
     ):
         self.forwards = forwards
         self.page_tokens = page_tokens
@@ -80,9 +83,9 @@ class SpeculativePreparation:
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
         device = pool.backing.device
-        self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
-        self.generation = torch.zeros_like(requests.generation)
-        self.offset = torch.zeros_like(requests.generation)
+        self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity) if rng is None else rng
+        self.generation = torch.zeros_like(requests.generation) if generation is None else generation
+        self.offset = torch.zeros_like(requests.generation) if offset is None else offset
         draft = weights.config.draft
         self.logit_offset = logit_offset
         self.block_size = max(1, draft_tokens) if block_size is None else block_size
@@ -90,7 +93,7 @@ class SpeculativePreparation:
         self.draft_scratch = forwards.scratch.allocate(
             tokens,
             tokens,
-            weights.shard.world_size,
+            1 if runtime is None else weights.shard.world_size,
             device,
             experts=draft.experts,
             top_k=draft.top_k,

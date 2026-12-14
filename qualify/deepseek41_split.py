@@ -338,6 +338,30 @@ def control_loop(driver, prompts, commands, output):
         print(json.dumps(dict(command=name, finished=True)), flush=True)
 
 
+def _load_prompts(snapshot: Path, requests_path: Path | None) -> tuple[dict, dict[str, list[int]]]:
+    from tokenizers import Tokenizer
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+    from qualify.deepseek41_dp_ep import load_deepseek41_chat_template
+
+    metadata_path = inspect_indexed_checkpoint(snapshot).metadata_path
+    tokenizer = Tokenizer.from_file(str(metadata_path / 'tokenizer.json'))
+    template = load_deepseek41_chat_template(metadata_path)
+    render = _compile_jinja_template(template)
+    prompts = {}
+    requests = {name: dict(messages=[dict(role='user', content=prompt)],
+                chat_template_kwargs=dict(thinking=True, enable_thinking=True,
+                                          thinking_mode='thinking', reasoning_effort='high'))
+                for name, prompt in PROMPTS.items()}
+    if requests_path is not None:
+        requests = json.loads(requests_path.read_text())
+    for workload, request in requests.items():
+        text = render.render(messages=request['messages'], add_generation_prompt=True,
+                             **request.get('chat_template_kwargs', {}))
+        prompts[workload] = tokenizer.encode(text, add_special_tokens=False).ids
+    return requests, prompts
+
+
 @torch.no_grad()
 def main(args):
     configuration = Configuration.load(None)
@@ -350,24 +374,7 @@ def main(args):
         compile_decoder=True, prefill_chunk_size=4096)
     print(json.dumps(dict(preparation=asdict(config), sampling=dict(temperature=1., top_p=.95, top_k=0),
                           embedding_table_storage='ram'), default=str), flush=True)
-    from tokenizers import Tokenizer
-    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-    tokenizer = Tokenizer.from_file(str(inspect_indexed_checkpoint(snapshot).metadata_path / 'tokenizer.json'))
-    from hyperflare_recipes.recipes.deepseek41 import bootstrap
-    template = Path(bootstrap.__file__).with_name('assets').joinpath('chat_template.jinja').read_text()
-    from transformers.utils.chat_template_utils import _compile_jinja_template
-    render = _compile_jinja_template(template)
-    prompts = {}
-    requests = {name: dict(messages=[dict(role='user', content=prompt)],
-                chat_template_kwargs=dict(thinking=True, enable_thinking=True,
-                                          thinking_mode='thinking', reasoning_effort='high'))
-                for name, prompt in PROMPTS.items()}
-    if args.requests is not None:
-        requests = json.loads(args.requests.read_text())
-    for workload, request in requests.items():
-        text = render.render(messages=request['messages'], add_generation_prompt=True,
-                             **request.get('chat_template_kwargs', {}))
-        prompts[workload] = tokenizer.encode(text, add_special_tokens=False).ids
+    requests, prompts = _load_prompts(snapshot, args.requests)
     torch.cuda.set_device(0)
     storage = CoreStorage(world=4)
     with storage:
