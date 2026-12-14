@@ -3304,13 +3304,15 @@ class PreparedDecoder:
         head_rows = self.output_metadata.token_ids.numel() if self.compact_head else scratch.hidden.shape[0]
         self.head_hidden = scratch.hidden[:head_rows]
         self.compact_logits = bool(
-            getattr(self, "_compact_logits_requested", False) and vocabulary_parallel and self.compact_head
+            getattr(self, "_compact_logits_requested", False)
+            and (vocabulary_parallel or (vocabulary_runtime is None and weights.shard.world_size == 1))
+            and self.compact_head
         )
         if self.compact_logits:
             local_slice = scratch.local_logits[:head_rows]
             self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, local_slice,
-                local_slice, runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".head", row_indices=None, gather=False, workspace=workspace)
+                local_slice, runtime=vocabulary_runtime, coordinator=coordinator,
+                session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace)
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
