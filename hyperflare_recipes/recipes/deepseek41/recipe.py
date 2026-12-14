@@ -178,6 +178,17 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    wide_packed_prefill: bool = param(
+        False,
+        flag="--wide-packed-prefill",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="also prepare wide per-request (w > 128, p <= 2048) packed multi-request terminal"
+             " prefill shapes using per-request bounded decoder suffix replay; requires --packed-prefill",
+        status_label=lambda v: "wide packed prefill" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
@@ -221,6 +232,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.wide_packed_prefill) is not bool:
+            raise TypeError("wide_packed_prefill must be a boolean")
+        if self.wide_packed_prefill and not self.packed_prefill:
+            raise ValueError("--wide-packed-prefill requires --packed-prefill")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -289,6 +304,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
+        if self.tiered_moe_offload.enabled and self.wide_packed_prefill and not self._is_unified_offload_export(context):
+            raise UsageError("--enable-offload cannot accompany --wide-packed-prefill")
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -309,7 +326,7 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None or not self.row_shard_prefill:
+        if entries is None or not (self.row_shard_prefill or self.wide_packed_prefill):
             return entries
         adjusted = []
         for entry in entries:
@@ -318,11 +335,13 @@ class DeepSeek41Parameters(RecipeParameters):
                     entry.parameters,
                     row_shard_prefill=False,
                     row_shard_attention=False,
+                    wide_packed_prefill=False,
                 )
                 strip_flags = tuple(dict.fromkeys((
                     *entry.strip_flags,
                     "--row-shard-prefill",
                     "--row-shard-attention",
+                    "--wide-packed-prefill",
                 )))
                 adjusted.append(replace(entry, parameters=child_params, strip_flags=strip_flags))
             else:
@@ -391,6 +410,9 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if not self.wide_packed_prefill:
+            # Omit default-off opt-in flag from manifest_parameters so default manifests remain compatible.
+            entries = [item for item in entries if item[0] != "wide_packed_prefill"]
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:

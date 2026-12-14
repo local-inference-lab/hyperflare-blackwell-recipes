@@ -567,6 +567,13 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
             self.packing = packing
             boundary_examples.append((target, kwargs.get("examples")))
 
+    class FakeVocabProjection:
+        def __init__(self, hidden, head, local_logits, output, **kwargs):
+            self.output = output
+
+        def functional(self, **kwargs):
+            return self
+
     monkeypatch.setattr(decoder, "PreparedRingCommit", CpuRingCommit)
     monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
     monkeypatch.setattr(decoder, "PreparedEmbedding",
@@ -574,8 +581,8 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
     monkeypatch.setattr(decoder, "Rotary", lambda *args, **kwargs: None)
     monkeypatch.setattr(decoder, "PreparedLayer", FakeLayer)
     monkeypatch.setattr(decoder, "PreparedDecoderBoundary", FakeBoundary)
+    monkeypatch.setattr(decoder, "PreparedVocabularyProjection", FakeVocabProjection)
     monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda *args, **kwargs: None)
 
     model_cfg = ModelConfig({
         "num_hidden_layers": 40,
@@ -657,12 +664,26 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
     shared_suffix = prefill_decoders[1024].output_scratch
     assert prefill_decoders[256].output_scratch is shared_suffix
     assert shared_suffix.embedding.shape == (128, 5120)
+    assert shared_suffix.engram is None
+    assert shared_suffix.engram_residual is shared_suffix.residual
+    assert shared_suffix.hidden.shape == (0, 5120)
+    assert shared_suffix.local_logits.numel() == 0
+    assert shared_suffix.logits.numel() == 0
     assert prefill_decoders[128].packing is None
     assert prefill_decoders[128].output_scratch.embedding.data_ptr() == prefill_storage.embedding.data_ptr()
-    for suffix_tensor, full_tensor in zip(
-        _flatten_scratch_tensors(shared_suffix), _flatten_scratch_tensors(prefill_storage), strict=True
-    ):
-        assert not _overlap(suffix_tensor, full_tensor)
+    suffix_tensors = tuple(_flatten_scratch_tensors(shared_suffix))
+    full_tensors = tuple(_flatten_scratch_tensors(prefill_storage))
+    assert all(
+        not _overlap(suffix_tensor, full_tensor)
+        for suffix_tensor in suffix_tensors
+        for full_tensor in full_tensors
+    )
+    for tokens in (1024, 256):
+        dec_tp = prefill_decoders[tokens]
+        assert dec_tp.head_hidden.nbytes > 0
+        assert dec_tp.local_logits.nbytes > 0
+        assert all(not _overlap(dec_tp.head_hidden, suffix_tensor) for suffix_tensor in suffix_tensors)
+        assert all(not _overlap(dec_tp.local_logits, suffix_tensor) for suffix_tensor in suffix_tensors)
 
     tp256_layers = [(idx, scr) for name, idx, scr, _ in layer_records if name.startswith("tp_256.")]
     assert len(tp256_layers) == 40

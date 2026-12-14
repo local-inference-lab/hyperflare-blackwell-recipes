@@ -609,3 +609,125 @@ def test_deepseek41_packed_prefill_global_kv_matches_serial_solo_cuda(layer_idx:
             )
     finally:
         session.__exit__(None, None, None)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "batch,max_q,packed_cap,lengths,starts",
+    [
+        (2, 1024, 2048, [1024, 17], [0, 300]),
+        (4, 512, 2048, [512, 0, 129, 128], [0, 99, 50, 4096]),
+        (8, 256, 2048, [256, 1, 0, 128, 129, 255, 64, 199], [0, 10, 0, 17, 127, 500, 1024, 2048]),
+    ],
+)
+def test_wide_packed_prefill_decoder_suffix_cuda_graph_replay_and_parity(
+    batch, max_q, packed_cap, lengths, starts
+):
+    from hyperflare_recipes.components.window_indices import PreparedWindowIndices
+    from hyperflare_recipes.recipes.deepseek41.decoder_prefill import PreparedDecoderSuffix
+
+    device = torch.device("cuda", 0)
+    blocks = 32
+    expected_cap = min(packed_cap, batch * 128)
+    source = Metadata.allocate(packed_cap, batch, blocks, device, max_query_tokens=max_q)
+    packing = PreparedDecoderSuffix(source, window=128).functional()
+    win_op = PreparedWindowIndices(
+        Metadata.allocate(expected_cap, batch, blocks, device, max_query_tokens=128),
+        mode="prefill", tokens=expected_cap, page_size=256, width=128,
+    ).functional()
+    values = torch.empty((packed_cap, 16), dtype=torch.bfloat16, device=device)
+    out_gathered = torch.empty((expected_cap, 16), dtype=torch.bfloat16, device=device)
+    out_positions = torch.empty((expected_cap,), dtype=torch.int64, device=device)
+    out_samples = torch.empty((batch,), dtype=torch.int64, device=device)
+    out_replay_start = torch.empty((batch,), dtype=torch.int64, device=device)
+    out_win_lengths = torch.empty((expected_cap,), dtype=torch.int32, device=device)
+
+    def step():
+        packed = packing.begin(source)
+        win = win_op(packed.metadata, replay_start=packed.replay_start)
+        out_gathered.copy_(packed.gather(values))
+        out_positions.copy_(packed.metadata.positions)
+        out_samples.copy_(packed.metadata.sample_indices)
+        out_replay_start.copy_(packed.replay_start)
+        out_win_lengths.copy_(win.window_lengths)
+
+    compiled = compile_forward(step)
+    compiled()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+
+    # Poison source values and outputs with NaN on pruned prefix & padding rows before replay.
+    values.fill_(float("nan"))
+    out_gathered.fill_(float("nan"))
+    source.page_table.copy_(torch.arange(batch * blocks, dtype=torch.int32, device=device).view(batch, blocks))
+    source.starts.copy_(torch.tensor(starts, dtype=torch.int64, device=device))
+    source.lengths.copy_(torch.tensor(lengths, dtype=torch.int32, device=device))
+    ends = source.lengths.cumsum(0, dtype=torch.int32)
+    source.query_start_loc[0] = 0
+    source.query_start_loc[1:].copy_(ends)
+    source.state_rows.copy_(torch.arange(batch, dtype=torch.int64, device=device) + 1)
+    total_src = int(ends[-1].item())
+    source.live_counts.copy_(
+        torch.tensor([total_src, sum(1 for x in lengths if x > 0)], dtype=torch.int32, device=device)
+    )
+    source.sample_indices.copy_((ends - 1).clamp(0, packed_cap - 1).to(torch.int64))
+    source.token_ids.zero_()
+    source.positions.fill_(-1)
+    cur = 0
+    for r, (ql, st) in enumerate(zip(lengths, starts)):
+        if ql > 0:
+            source.token_ids[cur : cur + ql] = torch.arange(ql, device=device) + 1000 * (r + 1)
+            source.positions[cur : cur + ql] = torch.arange(st, st + ql, device=device)
+            kept = min(ql, 128)
+            skipped = ql - kept
+            # Populate only retained suffix rows; pruned prefix rows remain NaN to prove zero leakage.
+            values[cur + skipped : cur + ql] = (
+                torch.arange(kept, dtype=torch.float32, device=device)[:, None] * 0.01 + (r + 1)
+            ).to(torch.bfloat16)
+        cur += ql
+
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+
+    expected_kept = [min(ql, 128) for ql in lengths]
+    expected_total = sum(expected_kept)
+    assert not torch.isnan(out_gathered).any()
+    assert torch.all(out_gathered[expected_total:] == 0)
+    assert torch.all(out_positions[expected_total:] == -1)
+
+    solo_meta = Metadata.allocate(max_q, 1, blocks, device, max_query_tokens=max_q)
+    solo_pack = PreparedDecoderSuffix(solo_meta, window=128).functional()
+    solo_win_op = PreparedWindowIndices(
+        Metadata.allocate(128, 1, blocks, device, max_query_tokens=128),
+        mode="prefill", tokens=128, page_size=256, width=128,
+    ).functional()
+    src_cur = 0
+    out_cur = 0
+    for r, (ql, st) in enumerate(zip(lengths, starts)):
+        k = expected_kept[r]
+        if k > 0:
+            assert int(out_samples[r].item()) == out_cur + k - 1
+            solo_meta.page_table.copy_(source.page_table[r : r + 1])
+            solo_meta.starts.fill_(st)
+            solo_meta.lengths.fill_(ql)
+            solo_meta.query_start_loc.copy_(torch.tensor([0, ql], dtype=torch.int32, device=device))
+            solo_meta.state_rows.fill_(r + 1)
+            solo_meta.live_counts.copy_(torch.tensor([ql, 1], dtype=torch.int32, device=device))
+            solo_meta.sample_indices.fill_(ql - 1)
+            solo_meta.positions.fill_(-1)
+            solo_meta.positions[:ql] = source.positions[src_cur : src_cur + ql]
+            solo_vals = torch.full((max_q, 16), float("nan"), dtype=torch.bfloat16, device=device)
+            solo_vals[:ql] = values[src_cur : src_cur + ql]
+            solo_res = solo_pack.begin(solo_meta)
+            solo_win = solo_win_op(solo_res.metadata, replay_start=solo_res.replay_start)
+            sl = slice(out_cur, out_cur + k)
+            assert torch.equal(out_gathered[sl], solo_res.gather(solo_vals)[:k])
+            assert torch.equal(out_positions[sl], solo_res.metadata.positions[:k])
+            assert int(out_replay_start[r].item()) == int(solo_res.replay_start.item())
+            assert torch.equal(out_win_lengths[sl], solo_win.window_lengths[:k])
+        src_cur += ql
+        out_cur += k

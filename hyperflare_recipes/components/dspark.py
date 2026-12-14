@@ -335,9 +335,18 @@ class PreparedContext:
         from hyperflare_recipes.components import collectives
 
         tokens, device = auxiliary.shape[0], auxiliary.device
-        self.compact = compact_prefill and metadata.starts.numel() == 1 and metadata.positions.numel() > 128
-        if self.compact and tokens != 128:
-            raise ValueError("compact prefill feedback must contain the retained 128-row suffix")
+        batch = metadata.starts.numel()
+        total_rows = metadata.positions.numel()
+        self.compact = (
+            compact_prefill
+            and total_rows > 128
+            and (batch == 1 or (batch > 1 and metadata.max_query_tokens > 128))
+        )
+        expected_compact_tokens = 128 if batch == 1 else min(total_rows, batch * 128)
+        if self.compact and tokens != expected_compact_tokens:
+            raise ValueError(
+                f"compact prefill feedback must contain the retained {expected_compact_tokens}-row suffix"
+            )
         hidden = weights.config.text["hidden_size"]
         main_weight = weights.draft.main_projection
         local_hidden = main_weight.shape[0] if isinstance(main_weight, torch.Tensor) else main_weight.out_features
@@ -611,14 +620,32 @@ class PreparedContext:
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
         if self.compact:
-            offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)
-            count = counts[0].long()
-            kept = count.clamp(max=128)
-            indices = (m.query_start_loc[0] + count - kept + offsets).clamp(0, m.positions.numel() - 1)
-            positions = m.positions[indices]
-            live = (offsets < kept) & (positions >= 0)
-            slots = torch.where(live, m.state_rows[0] * 128 + positions % 128, -1)
-            positions = torch.where(live, positions, -1)
+            batch = m.starts.numel()
+            cap = auxiliary.shape[0]
+            offsets = torch.arange(cap, dtype=torch.int64, device=auxiliary.device)
+            if batch == 1:
+                count = counts[0].long()
+                kept = count.clamp(max=128)
+                indices = (m.query_start_loc[0] + count - kept + offsets).clamp(0, m.positions.numel() - 1)
+                positions = m.positions[indices]
+                live = (offsets < kept) & (positions >= 0)
+                slots = torch.where(live, m.state_rows[0] * 128 + positions % 128, -1)
+                positions = torch.where(live, positions, -1)
+            else:
+                req_counts = counts.long().clamp_min(0)
+                kept = req_counts.clamp(max=128)
+                skipped = req_counts - kept
+                out_ends = kept.cumsum(0)
+                out_begins = out_ends - kept
+                total_kept = out_ends[-1]
+                requests = (offsets[:, None] >= out_ends[None, :]).sum(1).clamp(max=batch - 1)
+                within = offsets - out_begins[requests]
+                src_begins = m.query_start_loc[:-1].long() + skipped
+                indices = (src_begins[requests] + within).clamp(0, m.positions.numel() - 1)
+                positions = m.positions[indices]
+                live = (offsets < total_kept) & (positions >= 0)
+                slots = torch.where(live, m.state_rows[requests] * 128 + positions % 128, -1)
+                positions = torch.where(live, positions, -1)
         else:
             positions = m.positions
             offset = positions - m.starts[m.requests]

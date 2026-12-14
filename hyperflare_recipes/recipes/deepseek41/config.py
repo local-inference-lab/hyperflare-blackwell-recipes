@@ -11,6 +11,16 @@ from pathlib import Path
 from hyperflare_recipes.parameters import mxfp8_packed_bytes
 
 
+# DeepSeek V4.1 wide multi-request packed prefill shapes (per-request width > 128,
+# packed token capacity <= 2048) enabled via --wide-packed-prefill using bounded
+# 128-token per-request decoder suffix replay.
+WIDE_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
+    (2, 1024, 2048),
+    (4, 512, 2048),
+    (8, 256, 2048),
+)
+
+
 @dataclass(frozen=True)
 class CacheSource:
     layer: int

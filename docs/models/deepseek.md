@@ -45,6 +45,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
+    Adding opt-in `--wide-packed-prefill` (requires `--packed-prefill`; rejected
+    on standalone `--enable-offload` runs, and stripped from offloaded entries
+    while retained on resident entries during unified `--enable-offload`
+    exports) appends multi-request wide shapes `(2, 1024, 2048)`,
+    `(4, 512, 2048)`, and `(8, 256, 2048)` using bounded multi-request
+    decoder-suffix replay (`capacity = min(P, B * 128)`), leaving
+    single-request row-sharded DMA/RoCE prefill strictly gated to `batch == 1`.
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
     cross-host SM121 RoCE or when PCIe `DcpAllToAll` supports TP3; also admits

@@ -310,9 +310,12 @@ class EngramScratch:
     projected: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, device, *, world=1, needs_gathered=True):
+    def allocate(cls, tokens, device, *, world=1, needs_gathered=True, buffers=None):
         def zeros(shape, dtype):
+            if buffers is not None:
+                return buffers.zeros(shape, dtype)
             return torch.zeros(shape, dtype=dtype, device=device)
+        mask = zeros((tokens,), torch.bool)
         if needs_gathered or world == 1:
             gathered = zeros((tokens, 6144), torch.bfloat16)
             local = gathered if world == 1 else zeros((tokens, 6144 // world), torch.bfloat16)
@@ -321,7 +324,7 @@ class EngramScratch:
             local = zeros((tokens, 6144 // world), torch.bfloat16)
         partial = zeros((tokens, 25600), torch.bfloat16)
         projected = partial if world == 1 else zeros((tokens, 25600), torch.bfloat16)
-        return cls(zeros(tokens, torch.bool), gathered, local, partial, projected)
+        return cls(mask, gathered, local, partial, projected)
 
 
 class PreparedEngram:

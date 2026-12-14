@@ -42,7 +42,9 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
     paged global KV caches on SM120/SM121 128-token-page recipes)
   - `NativeDenseActivationsParameters` (`--native-dense-activations`)
   - `PackedPrefillParameters` (`--packed-prefill` / `--no-packed-prefill`,
-    default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog)
+    default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog;
+    `deepseek41` adds opt-in `--wide-packed-prefill` for bounded-suffix
+    `W_req > 128` shapes)
   - `StreamOverlapParameters` (`--no-stream-overlap`)
   - `ContextParallelParameters` (`--no-context-parallel`) and
     `HybridContextParallelParameters` (`--dcp-size`)
@@ -97,7 +99,8 @@ independently without a shared model framework:
     the single captured stream.
 - **Batching, speculation, and steering:** `paged_batch.py` (`PreparedBatch`,
   `RotaryBatch`), `packed_prefill.py` (shared `W_req = 128` packed
-  `TERMINAL_PREFILL` catalog and schema guards), `mixed_batch.py`
+  `TERMINAL_PREFILL` catalog and schema guards, extensible with recipe-local
+  candidate tuples such as `deepseek41`'s `WIDE_PACKED_PREFILL_CANDIDATES`), `mixed_batch.py`
   (`PreparedMixedBatch`, `PreparedMixedGeneration`, enforcing `cu[prefill_row]`
   indexing and cross-role duplicate-slot rejection), and `dspark.py`
   (`PreparedFeedbackCapture`, `PreparedContext`) support additive packed

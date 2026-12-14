@@ -204,9 +204,18 @@ class PreparedDFly2Context:
         del session, name, workspace
         self.pool = pool
         self.layers = len(weights.config.draft.target_index_layers)
-        self.compact = compact_prefill and metadata.starts.numel() == 1 and metadata.positions.numel() > 128
-        if self.compact and auxiliary.shape[0] != 128:
-            raise ValueError("compact prefill DFly2 index capture must contain the 128-row suffix")
+        batch = metadata.starts.numel()
+        total_rows = metadata.positions.numel()
+        self.compact = (
+            compact_prefill
+            and total_rows > 128
+            and (batch == 1 or (batch > 1 and metadata.max_query_tokens > 128))
+        )
+        expected_tokens = 128 if batch == 1 else min(total_rows, batch * 128)
+        if self.compact and auxiliary.shape[0] != expected_tokens:
+            raise ValueError(
+                f"compact prefill DFly2 index capture must contain the {expected_tokens}-row suffix"
+            )
 
     def functional(self):
         return self
@@ -214,8 +223,13 @@ class PreparedDFly2Context:
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
         if self.compact:
-            kept = counts[0].long().clamp(max=auxiliary.shape[0])
-            last = (kept - 1).clamp_min(0).view(1)
+            if m.starts.numel() == 1:
+                kept = counts[0].long().clamp(max=auxiliary.shape[0])
+                last = (kept - 1).clamp_min(0).view(1)
+            else:
+                kept = counts.long().clamp(0, 128)
+                out_ends = kept.cumsum(0)
+                last = torch.where(kept > 0, (out_ends - 1).clamp(0, auxiliary.shape[0] - 1), 0)
         else:
             last = (m.query_start_loc[:-1] + counts - 1).long().clamp(0, auxiliary.shape[0] - 1)
         active = counts > 0
