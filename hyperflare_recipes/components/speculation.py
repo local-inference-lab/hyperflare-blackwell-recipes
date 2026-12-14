@@ -1696,6 +1696,8 @@ class PreparedSpeculativeDistributions:
             )
             safe = slots_kernel.long().clamp(0, state.capacity - 1)
             return safe, state.parameters[safe]
+        if row_offset != 0:
+            raise ValueError("chunked row_offset != 0 requires CUDA")
         rows = self.rows if self.rows is not None else torch.arange(batch, device=logits.device)
         columns = torch.arange(col_offset, col_offset + width, device=logits.device)
         eff_total_width = width if total_width is None else total_width
@@ -2270,6 +2272,7 @@ class PreparedStochasticVerification:
         generations=None,
         live_rows=None,
         token_limits=None,
+        dummy=None,
     ):
         if not self._prepared:
             raise RuntimeError("chain verification requires prepare() before capture")
@@ -2339,9 +2342,10 @@ class PreparedStochasticVerification:
             survival=out.survival[b0:b1],
         )
         out_slice.valid.copy_(valid)
+        dummy_arg = (None if getattr(self, "_functional", False) else self.dummy) if dummy is None else dummy
         self._run_direct_cuda_verify(
             scratch, dp_c, target_probs, ids, valid, safe, gen_c,
-            lim_c, None, None, None, out_slice,
+            lim_c, None, None, dummy_arg, out_slice, slots=slots[b0:b1],
         )
         return out_slice
 

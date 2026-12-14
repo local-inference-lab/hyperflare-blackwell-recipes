@@ -650,7 +650,7 @@ def test_inplace_compact_prepare_no_clone_spike_and_prepare_scores_cuda():
 
     op = PreparedSpeculativeDistributions(
         logits, req, slots, gens, live_rows, drafts,
-        token_limits=lengths, filter_batch=16,
+        token_limits=lengths, filter_batch=tokens,
         compact_batch=batch, compact_width=width,
         token_requests=token_requests, query_start_loc=qstarts,
         sample_indices=sample_indices, sample_limits=lengths,
@@ -674,3 +674,25 @@ def test_inplace_compact_prepare_no_clone_spike_and_prepare_scores_cuda():
     del op, logits
     gc.collect()
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("vocab", [961, 992, 131072])
+def test_staged_logprobs_cand_tiles_trailing_vocab_cuda(vocab: int):
+    """PreparedStagedLogprobs must never truncate trailing [V - 32, V) tokens from top-k logprobs."""
+    device = torch.device("cuda")
+    comp = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 2), device=device)
+    comp.requested[0] = 1
+    slots = torch.tensor([0], dtype=torch.int32, device=device)
+    epochs = torch.tensor([1], dtype=torch.int64, device=device)
+    live = torch.tensor([1], dtype=torch.int32, device=device)
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    slp = PreparedStagedLogprobs(comp, slots, epochs, live, frame, batch=1, width=1, vocabulary=vocab)
+    logits = torch.full((1, 1, vocab), -10.0, dtype=torch.float32, device=device)
+    logits[0, 0, vocab - 1] = 25.0
+    logits[0, 0, 5] = 10.0
+    chosen = torch.tensor([[vocab - 1]], dtype=torch.int64, device=device)
+    staged = slp.allocate_staging(device)
+    scratch = slp.allocate_chunk_scratch(device)
+    slp.stage_chunk(logits, chosen, 0, staged, scratch)
+    assert int(staged[0, 0, 2].item()) == vocab - 1
+    assert int(staged[0, 0, 4].item()) == 5

@@ -403,6 +403,9 @@ def test_inplace_distributions_prepare_no_clone_and_prepare_scores_and_chunk_bro
     op.scores = torch.zeros((4, 32), dtype=torch.float32)
     op.logits = torch.zeros((16, 32), dtype=torch.float32)
     op.compact_rows = 16
+    op.batch = 4
+    op.width = 4
+    op.chunk_width = 4
     op.filter_batch = 4
     op.inplace_probabilities = True
     op.chunk_batch = None
@@ -424,6 +427,10 @@ def test_inplace_distributions_prepare_no_clone_and_prepare_scores_and_chunk_bro
 
     assert op() == "ok"
     assert seen_run["same_ptr"] is True
+    # filter_batch < row_bound fails closed; full-row filter_batch writes scores directly into self.logits.
+    with pytest.raises(ValueError, match="filter_batch"):
+        op.prepare_scores()
+    op.filter_batch = 16
     assert op.prepare_scores() == "scores_ok"
     assert seen_scores["same_ptr"] is True
 
@@ -490,6 +497,139 @@ got_lp = struct.unpack("<f", struct.pack("<i", int(output[0, 2, 0, 1])))[0]
 assert got_tok == 7, got_tok
 assert abs(got_lp - (-1.25)) < 1e-6, f"expected -1.25, got {got_lp}"
 """
-    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": "."}
-    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo_root)
+    )
+    proc = subprocess.run([sys.executable, "-c", script], cwd=repo_root, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_staged_logprobs_cand_tiles_preserves_trailing_vocab_tokens():
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from hyperflare_recipes.components.vocabulary_logprobs import PreparedStagedLogprobs
+
+    comp = CompletionOutputs.allocate((2, 4, VECTOR_TOKENS_FIELD + 2), device="cpu")
+    slots = torch.arange(2, dtype=torch.int32)
+    epochs = torch.ones(2, dtype=torch.int64)
+    live = torch.tensor([2], dtype=torch.int32)
+    frame = torch.zeros((1,), dtype=torch.int32)
+
+    for vocab, expected_tiles in ((512, 1), (961, 3), (992, 3), (129280, 270), (131072, 274)):
+        slp = PreparedStagedLogprobs(comp, slots, epochs, live, frame, batch=2, width=2, vocabulary=vocab)
+        assert slp.cand_tiles == expected_tiles
+        covered = 512 if slp.cand_tiles == 1 else slp.cand_tiles * 480
+        assert covered >= vocab
+
+    script = """
+import torch
+import triton
+import triton.language as tl
+from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components import vocabulary_logprobs
+from hyperflare_recipes.components.vocabulary_logprobs import PreparedStagedLogprobs
+
+# Triton 3.8 CPU interpreter lacks unary ~ on uint32; xor 0xFFFFFFFF is bitwise identical.
+@triton.jit
+def _interp_sort_key(value, ids):
+    bits = tl.where(value == 0., 0., value).to(tl.uint32, bitcast=True)
+    ordered = tl.where((bits & 0x80000000) != 0, bits ^ 0xFFFFFFFF, bits ^ 0x80000000)
+    return (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - ids.to(tl.uint32)).to(tl.uint64)
+
+@triton.jit
+def _interp_sort_pair(keys):
+    ordered = (keys >> 32).to(tl.uint32)
+    bits = tl.where((ordered & 0x80000000) != 0, ordered ^ 0x80000000, ordered ^ 0xFFFFFFFF)
+    return (0xFFFFFFFF - (keys & 0xFFFFFFFF)).to(tl.int32), bits.to(tl.float32, bitcast=True)
+
+vocabulary_logprobs._sort_key = _interp_sort_key
+vocabulary_logprobs._sort_pair = _interp_sort_pair
+
+for vocab in (961, 992):
+    comp = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 2), device="cpu")
+    comp.requested[0] = 1
+    slots = torch.tensor([0], dtype=torch.int32)
+    epochs = torch.tensor([1], dtype=torch.int64)
+    live = torch.tensor([1], dtype=torch.int32)
+    frame = torch.zeros((1,), dtype=torch.int32)
+    slp = PreparedStagedLogprobs(comp, slots, epochs, live, frame, batch=1, width=1, vocabulary=vocab)
+    logits = torch.full((1, 1, vocab), -10.0, dtype=torch.float32)
+    logits[0, 0, vocab - 1] = 25.0  # trailing token inside [960, vocab) must never be dropped
+    logits[0, 0, 5] = 10.0
+    chosen = torch.tensor([[vocab - 1]], dtype=torch.int64)
+    staged = slp.allocate_staging("cpu")
+    scratch = slp.allocate_chunk_scratch("cpu")
+    slp.stage_chunk(logits, chosen, 0, staged, scratch)
+    top1_id = int(staged[0, 0, 2])
+    top2_id = int(staged[0, 0, 4])
+    assert top1_id == vocab - 1, f"vocab={vocab}: expected top-1 token {vocab - 1}, got {top1_id}"
+    assert top2_id == 5, f"vocab={vocab}: expected top-2 token 5, got {top2_id}"
+"""
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo_root)
+    )
+    proc = subprocess.run([sys.executable, "-c", script], cwd=repo_root, env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_prepare_scores_rejects_chunk_batch_and_run_chunk_forwards_dummy(monkeypatch):
+    from hyperflare_recipes.components.speculation import (
+        PreparedStochasticVerification,
+        SpeculativeAcceptance,
+        SpeculativeRngState,
+    )
+
+    vocab = 32
+    state = _make_state(capacity=8, vocab=vocab)
+    slots = torch.arange(4, dtype=torch.int32)
+    epochs = torch.full((4,), 3, dtype=torch.int64)
+    live = torch.tensor([4], dtype=torch.int32)
+    cands = torch.zeros((4, 3), dtype=torch.int64)
+    chunk_logits = torch.zeros((2, 3, vocab), dtype=torch.float32)
+    dist = PreparedSpeculativeDistributions(
+        chunk_logits, state, slots, epochs, live, cands, chunk_batch=2,
+    )
+    with pytest.raises(ValueError, match="chunk_batch"):
+        dist.prepare_scores()
+
+    # Non-functional run_chunk forwards self.dummy (and explicit dummy= override) plus sliced slots.
+    op = object.__new__(PreparedStochasticVerification)
+    op._prepared = True
+    op._functional = False
+    op._direct_cuda = True
+    op.broadcast = None
+    op.chunk_batch = 2
+    op.batch_size = 2
+    op.full_batch = 4
+    op.verify_width = 3
+    op.vocab_size = vocab
+    op.state = state
+    op.slots = slots
+    op.generations = epochs
+    op.live_rows = live
+    op.token_limits = None
+    op._has_token_limits = False
+    op.drafts = torch.zeros((4, 2), dtype=torch.int64)
+    op.draft_valid = torch.ones((4, 2), dtype=torch.bool)
+    op.rows = torch.arange(4)
+    op.columns = torch.arange(3)
+    op.rng = SpeculativeRngState.allocate("cpu", capacity=8)
+    sentinel_dummy = torch.full((vocab,), 1.0 / vocab, dtype=torch.float32)
+    op.dummy = sentinel_dummy
+    monkeypatch.setattr(torch.library, "wrap_triton", lambda _k: type("_L", (), {"__getitem__": lambda s, g: lambda *a, **kw: None})())
+    seen = {}
+    op._run_direct_cuda_verify = lambda *args, **kwargs: seen.update(dummy=args[10], slots=kwargs.get("slots"))
+    out = SpeculativeAcceptance.allocate(4, 3, "cpu")
+    op.run_chunk(
+        {},
+        torch.full((4, 2, vocab), 1.0 / vocab),
+        torch.full((2, 3, vocab), 1.0 / vocab),
+        torch.ones((2, 3), dtype=torch.bool),
+        row_offset=2,
+        out=out,
+    )
+    assert seen["dummy"] is sentinel_dummy
+    assert torch.equal(seen["slots"], slots[2:4])

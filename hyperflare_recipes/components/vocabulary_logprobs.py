@@ -860,7 +860,7 @@ class PreparedStagedLogprobs:
         self.stat_tiles = triton.cdiv(self.vocabulary, _STAT_TILE)
         self.cand_tiles = (
             1 if self.vocabulary <= _CANDIDATE_TILE
-            else triton.cdiv(self.vocabulary - _CANDIDATES, _CANDIDATE_STEP)
+            else triton.cdiv(self.vocabulary, _CANDIDATE_STEP)
         )
         self.chunks = min(_MAX_CHUNKS, max(1, triton.cdiv(_TARGET_CTAS, cb * self.width)))
         self.stat_chunks = min(self.chunks, self.stat_tiles)
