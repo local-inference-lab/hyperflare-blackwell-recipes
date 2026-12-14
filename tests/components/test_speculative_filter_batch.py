@@ -426,3 +426,70 @@ def test_inplace_distributions_prepare_no_clone_and_prepare_scores_and_chunk_bro
     assert seen_run["same_ptr"] is True
     assert op.prepare_scores() == "scores_ok"
     assert seen_scores["same_ptr"] is True
+
+
+def test_finalize_staged_logprobs_duplicate_token_ids_in_interpreter():
+    """Duplicate requested token_ids must not sum chosen_lp multiple times."""
+    script = """
+import struct
+import torch
+from ignition.components.completion import (
+    EMITTED_COUNT_FIELD,
+    LOGPROB_FIELDS,
+    LOGPROB_PAIR_FIELDS,
+    MAX_LOGPROB_TOKEN_IDS,
+    MAX_TOP_LOGPROBS,
+    VECTOR_TOKENS_FIELD,
+)
+from hyperflare_recipes.components.vocabulary_logprobs import _finalize_staged_logprobs
+
+batch, width, slots_cap, out_tokens = 1, 2, 4, 2
+fields = VECTOR_TOKENS_FIELD + out_tokens
+records = torch.zeros((1, slots_cap, fields), dtype=torch.int64)
+records[0, 2, 0] = 11  # epoch
+records[0, 2, EMITTED_COUNT_FIELD] = 1
+records[0, 2, VECTOR_TOKENS_FIELD] = 7  # chosen token = 7
+
+frame = torch.tensor(0, dtype=torch.int32)
+requested = torch.zeros((slots_cap,), dtype=torch.int32)
+requested[2] = 1
+slots = torch.tensor([2], dtype=torch.int32)
+epochs = torch.tensor([11], dtype=torch.int64)
+live = torch.tensor(1, dtype=torch.int32)
+counts = torch.zeros((slots_cap,), dtype=torch.int32)
+counts[2] = 4  # 3 duplicates of token 7 plus an unrelated NaN lane
+
+staged = torch.zeros((batch, width, LOGPROB_FIELDS), dtype=torch.int32)
+lp_bits = struct.unpack("<i", struct.pack("<f", -1.25))[0]
+nan_bits = struct.unpack("<i", struct.pack("<f", float("nan")))[0]
+for lane, (tid, bits) in enumerate([(7, lp_bits), (9, nan_bits), (7, lp_bits), (7, lp_bits)]):
+    staged[0, 0, (1 + lane) * LOGPROB_PAIR_FIELDS] = tid
+    staged[0, 0, (1 + lane) * LOGPROB_PAIR_FIELDS + 1] = bits
+
+output = torch.zeros((1, slots_cap, out_tokens, LOGPROB_FIELDS), dtype=torch.int32)
+gate = torch.tensor([1], dtype=torch.int32)
+lse_out = torch.zeros((batch, width), dtype=torch.float32)
+drafts = torch.tensor([[3]], dtype=torch.int32)  # does not match chosen token 7
+draft_logits_out = torch.zeros((batch, width - 1), dtype=torch.float32)
+hidden = torch.zeros((1, 16), dtype=torch.float32)
+head_weight = torch.zeros((16, 16), dtype=torch.float32)
+sample_indices = torch.zeros((batch, width), dtype=torch.int32)
+
+_finalize_staged_logprobs[(batch, width)](
+    records, frame, requested, slots, epochs, live, counts,
+    staged, output, gate,
+    lse_out, drafts, draft_logits_out, hidden, head_weight, sample_indices,
+    WIDTH=width, SLOTS=slots_cap, FIELDS=fields,
+    TOP=MAX_TOP_LOGPROBS, IDS=MAX_LOGPROB_TOKEN_IDS,
+    OUTPUT_TOKENS=out_tokens, OUTPUT_FIELDS=LOGPROB_FIELDS, PAIR_FIELDS=LOGPROB_PAIR_FIELDS,
+    HIDDEN_DIM=16, COMPACT_ROWS=1, HAS_PRECOMPUTED_CHOSEN=False,
+)
+
+got_tok = int(output[0, 2, 0, 0])
+got_lp = struct.unpack("<f", struct.pack("<i", int(output[0, 2, 0, 1])))[0]
+assert got_tok == 7, got_tok
+assert abs(got_lp - (-1.25)) < 1e-6, f"expected -1.25, got {got_lp}"
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": "."}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

@@ -797,7 +797,8 @@ def _finalize_staged_logprobs(
             c_vals = tl.load(src + (1 + lane) * PAIR_FIELDS + 1, in_c, other=0).to(tl.float32, bitcast=True)
             hit = in_c & (c_ids == token.to(tl.int32))
             if tl.max(hit.to(tl.int32), 0) != 0:
-                chosen_lp = tl.sum(tl.where(hit, c_vals, 0.0), 0)
+                first_lane = tl.min(tl.where(hit, lane, IDS), 0)
+                chosen_lp = tl.sum(tl.where(lane == first_lane, c_vals, 0.0), 0)
                 found = True
         if not found:
             raw_lr = tl.load(SampleIndices + global_index).to(tl.int64)
