@@ -80,7 +80,11 @@ class Inputs:
             width = binding["indexed_indices"].shape[1]
             pages = max(1, (width + page_size - 1) // page_size)
             values = torch.randn((pages * page_size, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
-            self.indexed = pack(values, page_size, "indexed")
+            packed = pack(values, page_size, "indexed")
+            self.indexed = torch.empty_strided(
+                (pages, indexed.shape[1]), indexed.stride(), dtype=torch.uint8, device=device
+            )
+            self.indexed.copy_(packed)
             self.binding["indexed_indices"].copy_(torch.arange(width, dtype=torch.int32, device=device)[None])
             self.binding["indexed_lengths"].fill_(width)
             table = self.binding["indexed_page_table"]
@@ -92,9 +96,8 @@ class Inputs:
     @property
     def nbytes(self):
         extras = () if self.mxfp8_wo_bases is None else (*self.mxfp8_wo_bases, self.positions, self.cos_sin_cache)
-        return sum(value.nbytes for value in (*self.binding.values(), self.window, self.indexed, self.out,
-                                              self.sink, self.query_seed, *extras)
-                   if value is not None)
+        owned = (*self.binding.values(), self.window, self.indexed, self.out, self.sink, self.query_seed, *extras)
+        return sum(max(value.nbytes, value.untyped_storage().nbytes()) for value in owned if value is not None)
 
     def produce(self):
         self.binding["q"].copy_(self.query_seed)

@@ -10,6 +10,7 @@ from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from hyperflare_recipes.components.steering import bind_steering_contract
+from .pool import INTERLEAVED_KV_SLAB_NAME
 
 VOCABULARY = 129280
 INPUT_VOCABULARY = 129284
@@ -40,15 +41,94 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
+def _validate_plane_encoding(encoding, *, offset: int, length: int, label: str) -> int:
+    if not isinstance(encoding, c.CodecEncoding):
+        encoding = c.CodecEncoding(int(encoding))
+    if offset % encoding.offset_alignment != 0:
+        raise ValueError(
+            f"codec field {label} offset {offset} must align to {encoding.offset_alignment} bytes"
+        )
+    if length <= 0 or length % encoding.block_bytes != 0:
+        raise ValueError(
+            f"codec field {label} length {length} must be a positive multiple of {encoding.block_bytes} bytes"
+        )
+    return int(encoding)
+
+
+def _expand_plane_fields(buffer_name: str, base_offset: int, planes, dtype):
+    fields = []
+    for plane in planes:
+        offset = base_offset + plane.offset
+        encoding = _validate_plane_encoding(
+            checkpoint_encoding(plane.name, dtype, (plane.nbytes,)),
+            offset=offset,
+            length=plane.nbytes,
+            label=f"{buffer_name}:{plane.name}",
+        )
+        fields.append(dict(
+            buffer=buffer_name,
+            offset=offset,
+            length=plane.nbytes,
+            encoding=encoding,
+        ))
+    return fields
+
+
+def _expand_interleaved_codec_layout(codec_layout, pool):
+    """Expand single-slab KV codec fields into typed per-plane slices for Selene."""
+    kv_slab = getattr(pool, "kv_slab", None)
+    if codec_layout is None or kv_slab is None:
+        return codec_layout
+    planes = getattr(pool, "page_planes", ())
+    if not planes:
+        raise ValueError("interleaved KV slab pool requires non-empty page_planes")
+    slab_bytes = int(kv_slab.shape[1])
+    state_kv = pool.layout.region(INTERLEAVED_KV_SLAB_NAME)
+    if state_kv.nbytes != slab_bytes:
+        raise ValueError(
+            f"interleaved state region {INTERLEAVED_KV_SLAB_NAME!r} size {state_kv.nbytes}"
+            f" disagrees with slab width {slab_bytes}"
+        )
+    slab_buffer = "cache." + INTERLEAVED_KV_SLAB_NAME
+    expanded = []
+    expanded_state = False
+    expanded_cache = False
+    for entry in codec_layout["fields"]:
+        if (
+            entry["buffer"] == "state_pool"
+            and entry["offset"] == state_kv.offset
+            and entry["length"] == slab_bytes
+        ):
+            expanded.extend(_expand_plane_fields("state_pool", state_kv.offset, planes, kv_slab.dtype))
+            expanded_state = True
+        elif (
+            entry["buffer"] == slab_buffer
+            and entry["offset"] == 0
+            and entry["length"] == slab_bytes
+        ):
+            expanded.extend(_expand_plane_fields(slab_buffer, 0, planes, kv_slab.dtype))
+            expanded_cache = True
+        else:
+            expanded.append(entry)
+    if not (expanded_state and expanded_cache):
+        raise ValueError("interleaved KV codec layout did not cover both state_pool and cache.kv_pages")
+    return dict(codec_layout, fields=expanded)
+
+
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
             regions=(), steering=False):
     regions = list(regions)
-    for name, tensor in pool.pages.items():
-        layer = int(name.split(".")[0].removeprefix("layer"))
-        ratio = (pool.geometry.layers[layer].ratio if hasattr(pool, "geometry")
-                 else pool.config.text["compress_ratios"][layer])
-        regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
-            tokens_per_record=ratio))
+    kv_slab = getattr(pool, "kv_slab", None)
+    if kv_slab is not None:
+        regions.append(c.history_region(buffers, "cache." + INTERLEAVED_KV_SLAB_NAME, kv_slab,
+            p.PAGED_LATENT, tokens_per_record=page_tokens))
+    else:
+        for name, tensor in pool.pages.items():
+            layer = int(name.split(".")[0].removeprefix("layer"))
+            ratio = (pool.geometry.layers[layer].ratio if hasattr(pool, "geometry")
+                     else pool.config.text["compress_ratios"][layer])
+            regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
+                tokens_per_record=ratio))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
@@ -60,10 +140,14 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
     graphs = c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending,
         cursor=cursor, rows=rows, embedding_tables=embedding_tables)
     vision = any(s.kind == "vision" for s in signatures.values())
+    codec_layout = _expand_interleaved_codec_layout(
+        c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        pool,
+    )
     return c.model_contract(vocabulary=VOCABULARY, input_vocabulary=INPUT_VOCABULARY if vision else VOCABULARY,
         page_tokens=page_tokens, page_tables=[dict(buffer="page_tables", page_offset=0),
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
-        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        codec_layout=codec_layout,
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=graphs, vision={**VISION, "feature_slots": image_slots} if vision else TEXT_VISION,
         frontend=VISION_FRONTEND if vision else FRONTEND,

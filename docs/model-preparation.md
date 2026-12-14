@@ -179,6 +179,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
+- **`--interleaved-kv-pages` (`DeepSeek41Parameters`):** Opt-in (default off)
+  interleaved KV slab layout on `deepseek41` that packs all eight compressed KV
+  planes (`layer{2,8,14,20}.{latent_page,index_page}`) into one 256 B-aligned
+  contiguous slab (`cache.kv_pages`, `113,920` B/page on DeepSeek V4.1-Flash,
+  `tokens_per_record=128`), preserving `row_bytes`, `page_bytes`, and Selene
+  `codec_layout` encodings while collapsing eight per-plane transfers into one
+  contiguous slab transfer. Emitted in `PreparationManifest` `COMBINE`
+  parameters when enabled; rejected on SM103 GPUs (SM120/SM121 only).
 - **`--native-dense-activations`, `--no-stream-overlap`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.
@@ -195,7 +203,7 @@ architecture, quirks, and qualification status):
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
-| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
+| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--interleaved-kv-pages`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
 | [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--draft-projection-quantization`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi3` (`kimi-k3-mxfp4-csf`, `kimi-k3`, `kimi-k3-dspark`) | 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--online-mxfp8`, `--expert-scale-compression`, `--no-context-parallel` |

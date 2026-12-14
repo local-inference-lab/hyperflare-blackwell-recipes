@@ -116,6 +116,20 @@ class DeepSeek41Parameters(RecipeParameters):
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
     )
+    interleaved_kv_pages: bool = param(
+        False,
+        flag="--interleaved-kv-pages",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="pack all eight compressed latent and MXFP4 index KV planes into one"
+             " 256B-aligned contiguous KV slab (113,920 B/page on DeepSeek V4.1-Flash)"
+             " so host/NVMe page transfers and partial-page snapshots issue one"
+             " contiguous copy per page",
+        status_label=lambda v: "interleaved KV slab" if v else None,
+        in_dict=False,
+    )
     mla_compute_mode: str = param(
         "bf16",
         flag="--mla-compute-mode",
@@ -221,6 +235,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.interleaved_kv_pages) is not bool:
+            raise TypeError("interleaved_kv_pages must be a boolean")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -247,6 +263,12 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.interleaved_kv_pages and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError("--interleaved-kv-pages is not supported on SM103; select SM120 or SM121 GPUs")
+        if self.interleaved_kv_pages:
+            from .pool import require_interleaved_kv_pages_support
+
+            require_interleaved_kv_pages_support(UsageError)
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -391,6 +413,8 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if not self.interleaved_kv_pages:
+            entries = [item for item in entries if item[0] != "interleaved_kv_pages"]
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
@@ -400,6 +424,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 **result["speculation"],
                 "vocabulary_parallel_sampling": self.vocabulary_parallel_sampling,
             }
+        if self.interleaved_kv_pages:
+            result["interleaved_kv_pages"] = True
         return result
 
 

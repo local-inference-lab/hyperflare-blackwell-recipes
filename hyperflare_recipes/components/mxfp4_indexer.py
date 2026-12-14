@@ -129,6 +129,14 @@ class PreparedMXFP4Indexer:
         ):
             raise ValueError("token_pages must be int32 [rows, blocks] on the query device")
         self.token_pages = token_pages
+        from hyperflare_recipes.components.compressed_mla import (
+            _is_strided_page_cache,
+            supports_strided_kv_pages,
+        )
+        if _is_strided_page_cache(cache) and not supports_strided_kv_pages():
+            raise ValueError(
+                "strided index_k_cache views require a b12x build with strided interleaved KV slab support"
+            )
         self.query, self.cache, self.output = query, cache, output
         # Each call quantizes the query into these before selecting, so a graph's `buffers` may hold them.
         packed, scales = (*query.shape[:-1], 64), (*query.shape[:-1], 4)

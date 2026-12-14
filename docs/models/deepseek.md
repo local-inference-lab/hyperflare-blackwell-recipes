@@ -71,6 +71,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--interleaved-kv-pages`: opt-in (default off) contiguous KV slab layout
+    packing all eight compressed latent and MXFP4 index planes into one
+    256 B-aligned `[pages, 113_920]` slab (`cache.kv_pages`,
+    `tokens_per_record=128`, V4.1-Flash geometry) so host/NVMe page transfers
+    and partial-page snapshots issue one contiguous copy per page while
+    preserving Selene per-plane `codec_layout` encodings. Rejected on SM103
+    (SM120/SM121 only) and requires `b12x` strided interleaved KV slab support.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

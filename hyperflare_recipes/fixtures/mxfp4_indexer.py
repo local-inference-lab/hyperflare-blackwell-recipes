@@ -30,14 +30,21 @@ class Inputs:
         state.quantize_query(self.query, q_mxfp4=a["q_mxfp4"], q_scales=a["q_scales"])
         a["query_weights"].normal_(std=1 / 64, generator=generator)
         page_bytes = page_size * 68
+        cache_stride = tuple(int(s) for s in original["index_k_cache"].stride())
+        cache_row_bytes = max(page_bytes, cache_stride[0])
         num_requests = int(a["page_table"].shape[0])
         distinct_request_pages = a.get("request_ids") is not None and num_requests > 1
+        # Cap the synthetic tuning cache to _MAX_BENCHMARK_CACHE_BYTES in both
+        # branches so wide interleaved slabs stay within 96 MiB and wrap
+        # logical page-table columns modulo pool_pages below.
+        budget_pages = max(1, _MAX_BENCHMARK_CACHE_BYTES // cache_row_bytes)
         if distinct_request_pages:
-            max_pool_pages = max(pages, num_requests, _MAX_BENCHMARK_CACHE_BYTES // page_bytes)
-            pool_pages = min(num_requests * pages, max_pool_pages)
+            pool_pages = min(num_requests * pages, budget_pages)
         else:
-            pool_pages = pages
-        a["index_k_cache"] = torch.empty((pool_pages, page_bytes), dtype=torch.uint8, device=device)
+            pool_pages = min(pages, budget_pages)
+        a["index_k_cache"] = torch.empty_strided(
+            (pool_pages, page_bytes), cache_stride, dtype=torch.uint8, device=device
+        )
         chunk_pages = max(1, min(pool_pages, _KEYS_CHUNK_BYTES // (page_size * 128 * 2)))
         for start_page in range(0, pool_pages, chunk_pages):
             end_page = min(pool_pages, start_page + chunk_pages)
@@ -47,7 +54,7 @@ class Inputs:
             state.write_index_keys(keys, index_k_cache=a["index_k_cache"], slot_mapping=slots)
         self.expanded_page_table = None
         if distinct_request_pages:
-            step = pool_pages // num_requests
+            step = max(1, pool_pages // num_requests)
             req_bases = torch.arange(num_requests, dtype=torch.int32, device=device) * step
             a["page_table"].copy_(
                 (req_bases[:, None] + torch.arange(pages, dtype=torch.int32, device=device)[None]) % pool_pages
@@ -59,7 +66,7 @@ class Inputs:
             if num_requests != rows:
                 self.expanded_page_table = a["page_table"][a["request_ids"].long()].contiguous()
         else:
-            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None])
+            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None] % pool_pages)
             if a.get("request_ids") is not None:
                 a["request_ids"].zero_()
         a["active_width"].fill_(pages * page_size)
@@ -89,12 +96,15 @@ class Inputs:
     @property
     def nbytes(self):
         extra = 0 if self.expanded_page_table is None else self.expanded_page_table.nbytes
-        return self.query.nbytes + extra + sum(t.nbytes for t in self.arguments.values() if t is not None)
+        return self.query.nbytes + extra + sum(
+            max(t.nbytes, t.untyped_storage().nbytes()) for t in self.arguments.values() if t is not None
+        )
 
 
 def acquire_inputs(state, arguments, session):
     key = tuple((name, None if value is None else
-        (value.shape if name != "index_k_cache" else value.shape[1:], value.dtype, value.device))
+        (value.shape if name != "index_k_cache" else value.shape[1:],
+         tuple(value.stride()), value.dtype, value.device))
         for name, value in arguments.items())
     return benchmark_resource(session, ("mxfp4_indexer", key), lambda: Inputs(state, arguments))
 
