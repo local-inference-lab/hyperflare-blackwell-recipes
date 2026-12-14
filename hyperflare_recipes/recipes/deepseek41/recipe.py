@@ -268,7 +268,15 @@ class DeepSeek41Parameters(RecipeParameters):
                             if sum(
                                 1
                                 for gpu in eligible_gpus
-                                if gpu.free_bytes > context.recipe.weights_bytes(context.checkpoint, size, self)
+                                if gpu.free_bytes > (
+                                    context.recipe.weights_bytes(context.checkpoint, size, self)
+                                    + (
+                                        context.checkpoint.ranks[size].graph_bytes
+                                        if context.checkpoint.ranks is not None and size in context.checkpoint.ranks
+                                        else 0
+                                    )
+                                    + planning.HEADROOM_BYTES
+                                )
                             ) >= size
                         )
                         if viable:
@@ -353,7 +361,10 @@ class DeepSeek41Parameters(RecipeParameters):
                         f"--row-shard-prefill is not supported at TP{context.world_size} for {context.alias};"
                         f" supported tensor-parallel sizes: {supported}"
                     )
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not (_is_exl3_checkpoint(context.checkpoint) and self._is_single_gpu_probe(context.gpus))
+            ):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
     def unified_export_entries(
@@ -467,6 +478,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 draft_head_quantization=(
                     None if not include_dspark else self.draft_quantization.draft_head_quantization
                 ),
+                markov_head_quantization=(
+                    None if not include_dspark else self.draft_quantization.markov_head_quantization
+                ),
+                include_confidence_head=bool(
+                    include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
+                ),
+                include_vision=(self.vision is None or (not self.vision.language_model_only and self.vision.image_concurrency != 0)),
             )
             if is_dfly2:
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
@@ -703,7 +721,7 @@ RECIPE = Recipe(
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     max_images=4,

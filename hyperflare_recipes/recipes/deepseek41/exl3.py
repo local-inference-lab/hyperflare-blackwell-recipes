@@ -111,6 +111,8 @@ class Exl3CheckpointBytes:
     o_groups: int
     o_lora_rank: int
     group_width: int
+    vision_replicated_bytes: int = 0
+    draft_confidence_head_bytes: int = 0
 
     @property
     def backbone_non_moe_bytes(self) -> int:
@@ -143,6 +145,7 @@ class Exl3CheckpointBytes:
             + self.backbone_sharded_inter_bytes
             + self.backbone_sharded_engram_bytes
             + self.backbone_replicated_bytes
+            + self.vision_replicated_bytes
             + self.draft_bytes
         )
 
@@ -154,6 +157,9 @@ class Exl3CheckpointBytes:
         vocabulary_parallel_sampling: bool = False,
         include_engram_full: bool = False,
         draft_head_quantization: str | None = None,
+        markov_head_quantization: str | None = None,
+        include_confidence_head: bool = True,
+        include_vision: bool = True,
     ) -> int:
         """Return exact per-rank resident device weight bytes for ``world_size``."""
         if world_size < 1:
@@ -176,6 +182,7 @@ class Exl3CheckpointBytes:
             )
             + self.num_layers * wo_a_tiled
             + self.backbone_replicated_bytes
+            + (self.vision_replicated_bytes if include_vision else 0)
         )
         if not include_dspark:
             return backbone
@@ -186,11 +193,14 @@ class Exl3CheckpointBytes:
             if main_sharded
             else self.draft_main_proj_bytes
         )
-        markov_head_bytes = (
-            self.draft_markov_head_bytes * local_vocab // self.vocab_size
-            if vocabulary_parallel_sampling
-            else self.draft_markov_head_bytes
-        )
+        markov_rows = local_vocab if vocabulary_parallel_sampling else self.vocab_size
+        markov_rank = self.draft_markov_head_bytes // (self.vocab_size * 2)
+        if markov_head_quantization == "fp8":
+            markov_head_bytes = markov_rows * markov_rank + markov_rows * 4
+        elif markov_head_quantization == "nvfp4":
+            markov_head_bytes = markov_rows * markov_rank * 9 // 16
+        else:
+            markov_head_bytes = markov_rows * markov_rank * 2
         draft_head_extra = 0
         if draft_head_quantization == "mxfp8":
             draft_head_extra = local_vocab * self.hidden_size * 34 // 32
@@ -203,6 +213,7 @@ class Exl3CheckpointBytes:
             + markov_head_bytes
             + self.draft_layers * wo_a_tiled
             + self.draft_replicated_bytes
+            + (self.draft_confidence_head_bytes if include_confidence_head else 0)
             + draft_head_extra
         )
         return backbone + draft
@@ -1367,8 +1378,8 @@ def estimate_exl3_checkpoint_bytes(
         + engram_replicated_bytes
         + kv_source_bytes
         + index_source_bytes
-        + _vision_replicated_bytes(vision_cfg, hidden)
     )
+    vision_replicated_bytes = _vision_replicated_bytes(vision_cfg, hidden)
 
     if draft_bits is not None:
         draft_w_bytes = sum(
@@ -1395,8 +1406,8 @@ def estimate_exl3_checkpoint_bytes(
         + mxfp8_packed_bytes(draft_layers * head_dim, hidden)
         + 2 * hidden * 2
         + vocab * markov_rank * 2
-        + (hidden + markov_rank) * 2
     )
+    draft_confidence_head_bytes = (hidden + markov_rank) * 2
     return Exl3CheckpointBytes(
         backbone_sharded_group_bytes=backbone_sharded_group_bytes,
         backbone_sharded_head_bytes=backbone_sharded_head_bytes,
@@ -1411,6 +1422,8 @@ def estimate_exl3_checkpoint_bytes(
         draft_markov_head_bytes=draft_markov_head_bytes,
         draft_replicated_bytes=draft_replicated_bytes,
         draft_routed_replicated_bytes=draft_routed_replicated_bytes,
+        vision_replicated_bytes=vision_replicated_bytes,
+        draft_confidence_head_bytes=draft_confidence_head_bytes,
         num_layers=num_layers,
         draft_layers=draft_layers,
         hidden_size=hidden,

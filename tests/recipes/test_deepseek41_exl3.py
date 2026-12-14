@@ -2070,3 +2070,75 @@ def test_exl3_mixed_sm103_and_sm120_automatic_gpu_selection(tmp_path: Path) -> N
         planning.plan(recipe.RECIPE, ckpt, mixed_tail, selected=(2,), parameters=params_plain)
     with pytest.raises(UsageError, match="SM103"):
         planning.fit(recipe.RECIPE, ckpt, sm103_2, parameters=params_plain)
+
+
+def test_exl3_rank_weights_bytes_markov_quant_confidence_and_vision() -> None:
+    """Verify markov_head_quantization, confidence head, and vision toggle exact byte deltas."""
+    from hyperflare_recipes.recipes.deepseek41.exl3 import Exl3CheckpointBytes
+
+    vocab, hidden, markov_rank = 129280, 5120, 256
+    est = Exl3CheckpointBytes(
+        backbone_sharded_group_bytes=1024 * 64,
+        backbone_sharded_head_bytes=vocab * hidden * 2,
+        backbone_sharded_inter_bytes=1024 * 128,
+        backbone_sharded_engram_bytes=1024 * 256,
+        backbone_replicated_bytes=1024 * 32,
+        backbone_routed_sharded_bytes=1024 * 64,
+        backbone_routed_replicated_bytes=1024 * 16,
+        draft_sharded_group_bytes=1024 * 16,
+        draft_sharded_inter_bytes=1024 * 32,
+        draft_main_proj_bytes=1024 * 64,
+        draft_markov_head_bytes=vocab * markov_rank * 2,
+        draft_replicated_bytes=1024 * 8,
+        draft_routed_replicated_bytes=1024 * 4,
+        vision_replicated_bytes=800_000_000,
+        draft_confidence_head_bytes=(hidden + markov_rank) * 2,
+        num_layers=40,
+        draft_layers=3,
+        vocab_size=vocab,
+        hidden_size=hidden,
+        o_groups=64,
+        o_lora_rank=512,
+        group_width=128,
+    )
+    bf16 = est.rank_weights_bytes(2, include_dspark=True)
+    fp8 = est.rank_weights_bytes(2, include_dspark=True, markov_head_quantization="fp8")
+    assert bf16 - fp8 == 32_578_560
+    no_conf = est.rank_weights_bytes(2, include_dspark=True, include_confidence_head=False)
+    assert bf16 - no_conf == 10_752
+    no_vis = est.rank_weights_bytes(2, include_dspark=True, include_vision=False)
+    assert bf16 - no_vis == 800_000_000
+
+
+def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path: Path) -> None:
+    """Mixed SM120/SM103 hosts must select TP3 when 3x SM120 at 104 GiB cannot fit TP2+graph+headroom,
+    and --row-shard-prefill must not fail during single-GPU SM103 probes before selecting eligible SM120 GPUs.
+    """
+    meta = tmp_path / "exl3_mixed_tp3"
+    meta.mkdir()
+    (meta / "config.json").write_text(json.dumps(_base_exl3_config()))
+    ckpt = recipe.RECIPE.inspect_replacement(meta, recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None
+
+    # 3x SM120 at 104 GiB free + 1x SM103 at 280 GiB free -> TP2 needs > 104 GiB with graphs/headroom,
+    # so automatic selection must pick the 3 SM120 GPUs (TP3).
+    mixed_3 = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 110 << 30, 104 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 110 << 30, 104 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 110 << 30, 104 << 30, (12, 0)),
+        planning.Gpu(3, "B300", "GPU-3", 288 << 30, 280 << 30, (10, 3)),
+    )
+    plan_tp3 = planning.plan(recipe.RECIPE, ckpt, mixed_3)
+    assert len(plan_tp3.gpus) == 3
+    assert all(gpu.capability == (12, 0) for gpu in plan_tp3.gpus)
+
+    # --row-shard-prefill on 2x SM121 (120 GiB free) + 1x SM103 (280 GiB free) must select the 2 SM121 GPUs.
+    mixed_rs = (
+        planning.Gpu(0, "GB10", "GPU-0", 128 << 30, 120 << 30, (12, 1)),
+        planning.Gpu(1, "GB10", "GPU-1", 128 << 30, 120 << 30, (12, 1)),
+        planning.Gpu(2, "B300", "GPU-2", 288 << 30, 280 << 30, (10, 3)),
+    )
+    params_rs = replace(recipe.RECIPE.parameters, row_shard_prefill=True, max_concurrency=4)
+    plan_rs = planning.plan(recipe.RECIPE, ckpt, mixed_rs, parameters=params_rs, reserve_bytes=4 << 30)
+    assert len(plan_rs.gpus) == 2
+    assert all(gpu.capability == (12, 1) for gpu in plan_rs.gpus)

@@ -49,7 +49,8 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
-from ignition.preparation.host_memory import virtual_device_memory, release_unused
+from ignition.preparation import host_memory as _host_memory
+from ignition.preparation.host_memory import device_memory_info, release_unused, virtual_device_memory
 from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
@@ -1670,7 +1671,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
-                                    trellismx_source=tmx_source)
+                                    trellismx_source=tmx_source,
+                                    load_vision=config.image_concurrency > 0)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -2051,7 +2053,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if progress is not None:
         progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
-                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
+                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free, "
+                 f"{device_memory_info(device)[0] >> 20} MiB available")
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
     def materialize():
         if feature_pool is not None:
@@ -2061,7 +2064,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        growth_override = getattr(_host_memory, "tuning_growth_bytes_override", None)
+        growth_scope = (
+            growth_override(0)
+            if (
+                growth_override is not None
+                and weights.config.is_exl3
+                and torch.cuda.get_device_properties(device).is_integrated
+            )
+            else contextlib.nullcontext()
+        )
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(), growth_scope:
             tuning = session.tune(show_progress=progress is not None and rank == 0,
                                   console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
