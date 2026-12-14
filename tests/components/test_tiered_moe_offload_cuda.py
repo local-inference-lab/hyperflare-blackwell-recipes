@@ -2330,6 +2330,7 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_csf_resident_decode_and_prefill_parit
     cfg = TieredMoeConfig(
         num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
         extents_dir=tmp_path / "nvfp4_dp_csf_ext", predictor_mode="none",
+        checkpoint_key="sha256:fixture",
         s_active_decode=8, s_active_prefill=16, max_decode_tokens=4,
     )
     # 1. Resident export attaches CSF layers -> packs 2-tensor slabs + saves w1_csf/w2_csf.
@@ -2604,6 +2605,7 @@ def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(
     cfg = TieredMoeConfig(
         num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
         extents_dir=tmp_path / "nvfp4_staged_csf_ext", predictor_mode="none",
+        checkpoint_key="sha256:fixture",
         s_active_decode=8, s_active_prefill=16, max_decode_tokens=4,
     )
     packer_res = TieredExpertExtentPacker(cfg)
@@ -2614,7 +2616,12 @@ def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(
     assert packer_res.layout.b_w1s == 0 and packer_res.layout.b_w2s == 0
 
     packer = TieredExpertExtentPacker(cfg)
-    scales = [packer.load_or_ingest(l, lambda l=l: csf_experts[l], device=device) for l in range(L)]
+    load_calls = []
+    scales = [
+        packer.load_or_ingest(l, lambda l=l: (load_calls.append(l), csf_experts[l])[1], device=device)
+        for l in range(L)
+    ]
+    assert load_calls == [0]
     packer.finalize()
 
     routers = tuple(torch.randn((E, H), dtype=torch.bfloat16, device=device) * 0.05 for _ in range(L))

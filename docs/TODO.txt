@@ -530,3 +530,9 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Require content-based checkpoint keys for standalone and canonical
+    TrellisMX reuse in TieredExpertExtentPacker. Validate each directory
+    against its segments and publish replacement files in a fresh
+    generation. Cover a changed middle expert with the same sidecar
+    metadata and verify an earlier core still reads its original bytes.

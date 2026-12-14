@@ -1447,6 +1447,8 @@ class TieredExpertExtentPacker:
             if (
                 isinstance(loaded, dict)
                 and loaded.get("version") == SCALES_CACHE_VERSION
+                and loaded.get("generation") == self._dir_path.parent.name
+                and loaded.get("checkpoint_key") == self.config.checkpoint_key
                 and (a4_prefill_scales is None or loaded.get("a4_prefill_scales") is a4_prefill_scales)
                 and (
                     csf_resident_scales is None
@@ -1465,14 +1467,18 @@ class TieredExpertExtentPacker:
             self._cached_scales_cpu = None
 
     def _check_existing(self, layout: ExpertSlabLayout) -> bool:
-        if not (self._manifest_path.exists() and self._dir_path.exists()):
+        # A new single-slab export must not truncate files referenced by an earlier core.
+        self._dir_path = self.extents_dir / self._gen_id / "directory.bin"
+        if not _has_trustworthy_checkpoint_key(self.config.checkpoint_key):
             return False
         try:
             meta = json.loads(self._manifest_path.read_text())
         except Exception:
             return False
         if (
-            meta.get("format", "single_slab_v1") != "single_slab_v1"
+            not isinstance(meta, dict)
+            or meta.get("format") != "single_slab_v2"
+            or meta.get("checkpoint_key") != self.config.checkpoint_key
             or meta.get("num_layers") != self.config.num_layers
             or meta.get("num_experts") != self.config.num_experts
             or meta.get("intermediate_size", self.config.intermediate_size) != self.config.intermediate_size
@@ -1487,12 +1493,35 @@ class TieredExpertExtentPacker:
             or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
         ):
             return False
-        segs = [self.extents_dir / name for name in meta.get("segments", ())]
-        if not segs or not all(p.exists() for p in segs):
+        generation = _safe_rel_subdir(self.extents_dir, meta.get("generation"))
+        if generation is None:
+            return False
+        directory = generation / "directory.bin"
+        names = meta.get("segments")
+        if not isinstance(names, list) or not names or names != [f"seg_{i:03d}.bin" for i in range(len(names))]:
+            return False
+        segs = [generation / name for name in names]
+        if not directory.is_file() or not all(p.is_file() for p in segs):
             return False
         expected_dir_bytes = self.config.num_layers * self.config.num_experts * 24
-        if self._dir_path.stat().st_size != expected_dir_bytes:
+        if directory.stat().st_size != expected_dir_bytes:
             return False
+        entries = []
+        sizes = [path.stat().st_size for path in segs]
+        expected_seg = expected_offset = 0
+        for seg, _, offset, size in struct.iter_unpack("<IIQQ", directory.read_bytes()):
+            if (seg, offset, size) != (expected_seg, expected_offset, layout.slab_bytes):
+                return False
+            if seg >= len(sizes) or offset + size > sizes[seg]:
+                return False
+            entries.append((seg, offset, size))
+            expected_offset += size
+            if expected_offset == sizes[seg]:
+                expected_seg += 1
+                expected_offset = 0
+        if expected_seg != len(sizes):
+            return False
+        self._dir_path = directory
         if (
             self._scales_path.exists()
             and meta.get("scales_version") == SCALES_CACHE_VERSION
@@ -1506,11 +1535,7 @@ class TieredExpertExtentPacker:
                 w13_normalized=layout.template_w13_normalized,
             )
         self._seg_paths = segs
-        raw_dir = self._dir_path.read_bytes()
-        self._existing_dir_entries = [
-            (seg_idx, rel_off, nbytes)
-            for seg_idx, _pad, rel_off, nbytes in struct.iter_unpack("<IIQQ", raw_dir)
-        ]
+        self._existing_dir_entries = entries
         return True
 
     def _canonical_atom_manifest_path(self, atom_idx: int) -> Path:
@@ -2113,7 +2138,8 @@ class TieredExpertExtentPacker:
         if self._cur_seg_file is not None:
             self._cur_seg_file.close()
         self._cur_seg_idx += 1
-        seg_path = self.extents_dir / f"seg_{self._cur_seg_idx:03d}.bin"
+        self._dir_path.parent.mkdir(parents=True, exist_ok=True)
+        seg_path = self._dir_path.parent / f"seg_{self._cur_seg_idx:03d}.bin"
         self._seg_paths.append(seg_path)
         self._cur_seg_file = seg_path.open("wb")
         self._cur_seg_offset = 0
@@ -4007,6 +4033,9 @@ class TieredExpertExtentPacker:
         if self._canonical_mode:
             return self._finalize_canonical()
         manifest_data = {
+            "format": "single_slab_v2",
+            "checkpoint_key": self.config.checkpoint_key,
+            "generation": self._dir_path.parent.name,
             "num_layers": self.config.num_layers,
             "num_experts": self.config.num_experts,
             "intermediate_size": self.config.intermediate_size,
@@ -4031,10 +4060,12 @@ class TieredExpertExtentPacker:
             with self._dir_path.open("wb") as df:
                 for seg_idx, rel_off, nbytes in self._dir_entries:
                     df.write(struct.pack("<IIQQ", seg_idx, 0, rel_off, nbytes))
-            self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
         if len(self._scales_to_save) == self.config.num_layers:
-            torch.save(
+            _save_torch_atomic(
+                self._scales_path,
                 {
+                    "checkpoint_key": self.config.checkpoint_key,
+                    "generation": self._dir_path.parent.name,
                     "version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": self.layout.template_a4_prefill_scales,
                     "csf_resident_scales": bool(self.layout.csf_resident_scales),
@@ -4042,10 +4073,9 @@ class TieredExpertExtentPacker:
                     "num_experts": self.config.num_experts,
                     "layers": self._scales_to_save,
                 },
-                self._scales_path,
             )
-            if self._reuse_existing:
-                self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
+        if not self._reuse_existing or len(self._scales_to_save) == self.config.num_layers:
+            _write_json_atomic(self._manifest_path, manifest_data)
         self._scales_to_save.clear()
         self._cached_scales_cpu = None
         self._finalized = True

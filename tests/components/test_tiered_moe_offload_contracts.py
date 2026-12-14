@@ -432,6 +432,7 @@ def test_tiered_packer_scale_cache_transition_and_mixed_capability_rejection(tmp
 
     extents_dir = tmp_path / "extents"
     cfg = TieredMoeConfig(
+        checkpoint_key="sha256:fixture",
         num_layers=2,
         num_experts=2,
         hidden_size=64,
@@ -723,6 +724,7 @@ def test_packer_load_or_ingest_uses_cache_fast_path_or_streams_and_cleans_up(tmp
 def test_packer_ingest_finalize_and_reuse_existing_roundtrip(tmp_path):
     extents_dir = tmp_path / "extents"
     cfg = TieredMoeConfig(
+        checkpoint_key="sha256:fixture",
         num_layers=2, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
         extents_dir=extents_dir, s_active_decode=4, s_active_prefill=4,
     )
@@ -767,6 +769,16 @@ def test_packer_ingest_finalize_and_reuse_existing_roundtrip(tmp_path):
     assert dir_path2 == dir_path
     assert seg_paths2 == seg_paths
     assert layout2.slab_bytes == layout.slab_bytes
+
+    # A failed publication may leave the scales from a different generation.
+    scales_path = extents_dir / "layer_scales.pt"
+    scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    torch.save(dict(scales, generation="unpublished"), scales_path)
+    third = TieredExpertExtentPacker(cfg)
+    third.ingest_layer(0, l0, device=torch.device("cpu"))
+    assert third._reuse_existing
+    assert not third.can_reuse_cached_scales(1)
+    third.close()
 
 
 def test_tiered_moe_offload_parameters_validation_and_reproduction_args(tmp_path):
@@ -1341,7 +1353,8 @@ def test_tiered_moe_offload_deployment_scope_and_shared_resident_slabs(tmp_path)
 
     # 1. Pack via offload ingest_layer, then attach resident layers reusing those exact segments.
     ext_a = tmp_path / "ext_a"
-    cfg_a = TieredMoeConfig(2, E, 64, 32, 2, ext_a, s_active_decode=4, s_active_prefill=4)
+    cfg_a = TieredMoeConfig(2, E, 64, 32, 2, ext_a, s_active_decode=4, s_active_prefill=4,
+                            checkpoint_key="sha256:fixture")
     offload_packer = TieredExpertExtentPacker(cfg_a)
     for idx, layer in enumerate(layers):
         offload_packer.ingest_layer(idx, layer, device=torch.device("cpu"))
@@ -3132,6 +3145,7 @@ def test_packer_releases_cpu_scale_caches_after_load_finalize_and_close(tmp_path
     """Packer drops per-layer and full CPU scale caches (including CSF planes) once materialized or finalized."""
     L, E, H, I = 2, 4, 64, 64
     cfg = TieredMoeConfig(
+        checkpoint_key="sha256:fixture",
         num_layers=L,
         num_experts=E,
         hidden_size=H,
@@ -3875,6 +3889,7 @@ def test_tiered_packer_w13_normalized_manifest_reuse_and_mixed_layer_rejection(t
 
     def _cfg(extents_dir) -> TieredMoeConfig:
         return TieredMoeConfig(
+            checkpoint_key="sha256:fixture",
             num_layers=2,
             num_experts=2,
             hidden_size=64,
@@ -4203,3 +4218,43 @@ def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):
     digest_tp2 = _identity(manifest, 2, config=cfg)
     assert isinstance(digest_tp1, str) and len(digest_tp1) == 64
     assert digest_tp1 != digest_tp2
+
+
+@pytest.mark.parametrize("first_key,second_key", [
+    ("sha256:original", "sha256:replacement"),
+    (None, None),
+    ("hdr:same", "hdr:same"),
+])
+def test_single_slab_repack_preserves_earlier_export(tmp_path, first_key, second_key):
+    cfg = TieredMoeConfig(
+        num_layers=2, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
+        extents_dir=tmp_path, s_active_decode=4, s_active_prefill=4, checkpoint_key=first_key,
+    )
+    layers = [_fake_prepared_experts(num_experts=4, seed=seed) for seed in (11, 29)]
+    device = torch.device("cpu")
+    first = TieredExpertExtentPacker(cfg)
+    for layer, weights in enumerate(layers):
+        first.ingest_layer(layer, weights, device=device)
+    directory, segments, layout = first.finalize()
+    original = segments[0].read_bytes()
+    index = directory.read_bytes()
+    layers[1]._impl.w1_fp4[2].view(-1)[0] ^= 1
+    second = TieredExpertExtentPacker(dataclasses.replace(cfg, checkpoint_key=second_key))
+    second.ingest_layer(0, layers[0], device=device)
+    assert not second.can_reuse_cached_scales(1)
+    second.load_or_ingest(1, lambda: layers[1], device=device)
+    new_directory, new_segments, _ = second.finalize()
+    assert new_directory != directory
+    assert directory.read_bytes() == index
+    assert segments[0].read_bytes() == original
+    expected = bytearray(original)
+    expected[6 * layout.slab_bytes] ^= 1
+    assert new_segments[0].read_bytes() == expected
+
+
+def test_checkpoint_salt_cannot_promote_header_only_identity():
+    key = TieredMoeAttachment._resolve_checkpoint_key(
+        checkpoint_key="hdr:same", manifest=None, rank=0, world_size=1, group=None,
+        checkpoint_key_salt="variant",
+    )
+    assert key.startswith("hdr:")

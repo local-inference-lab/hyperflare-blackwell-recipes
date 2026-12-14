@@ -1422,7 +1422,7 @@ class TieredMoeAttachment:
                     resolved = cls.checkpoint_key_for(manifest)
             else:
                 resolved = cls.checkpoint_key_for(manifest)
-        if resolved is not None and checkpoint_key_salt:
+        if resolved and checkpoint_key_salt and not resolved.startswith("hdr:"):
             return f"sha256:{hashlib.sha256(f'{resolved}:{checkpoint_key_salt}'.encode()).hexdigest()[:16]}"
         return resolved
 
