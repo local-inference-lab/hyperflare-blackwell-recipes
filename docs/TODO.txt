@@ -552,3 +552,17 @@
     exported-core collective qualification across all variants (`E2B`, `E4B`,
     `12B`, `26B-A4B`, `31B`) on SM120 and SM103. Close when TP2/TP4 CUDA tests
     and exported-core serving match TP1 reference outputs.
+
+[ ] Complete isolated single-change TP4 qualification for DeepSeek V4.1 DSpark
+    auxiliary-tap post-mHC deferral (`can_defer_into_aux` and `aux_capture` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`): run
+    `FLARE_RUN_TP_CUDA_TESTS=1` multi-GPU `PreparedFusedMhcAllReducePostYNorm`
+    parity across `aux_layers = (37, 38, 39)` and matched baseline-versus-deferred
+    TP4 `ignition export` and `flare run` serving comparisons for decode/verify
+    latency and DSpark speculative acceptance rate. CPU/FX multi-rank parity,
+    single-GPU SM120 CUDA graph parity (decode/verify and bounded prefill), and
+    combined-stack 4x SM120 TP4 `DeepSeek-V4.1-Flash-1214` export and live
+    `flare run` functional serving are verified; isolated multi-GPU A/B and
+    `FLARE_RUN_TP_CUDA_TESTS=1` remain pending availability of unallocated TP
+    GPUs. Close once matched TP4 baseline-versus-deferred serving and multi-GPU
+    TP CUDA tests pass on SM120.
