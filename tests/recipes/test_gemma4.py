@@ -695,6 +695,109 @@ def test_gemma4_draft_config_and_donor_kv_sharing():
     assert draft_12b.architecture == "Gemma4UnifiedAssistantForCausalLM"
 
 
+def test_gemma4_per_layer_config_normalization_and_validation():
+    from hyperflare_recipes.recipes.gemma4.config import DraftConfig
+
+    target_raw = _dense_31b_raw()
+    target_text = dict(target_raw["text_config"])
+    target_text.pop("global_head_dim")
+    target_text.pop("num_global_key_value_heads")
+    full_layers = [
+        str(idx) for idx, kind in enumerate(target_text["layer_types"]) if kind == "full_attention"
+    ]
+    target_text["per_layer_config"] = {
+        idx: {"head_dim": 512, "num_key_value_heads": 4} for idx in full_layers
+    }
+    target_cfg = ModelConfig.from_dict({**target_raw, "text_config": target_text})
+    assert "global_head_dim" not in target_text
+    assert target_cfg.text["global_head_dim"] == 512
+    assert target_cfg.text["num_global_key_value_heads"] == 4
+    assert target_cfg.layer_head_dim(0) == 256 and target_cfg.layer_head_dim(5) == 512
+    assert target_cfg.layer_kv_heads(0) == 16 and target_cfg.layer_kv_heads(5) == 4
+
+    draft_text = {
+        "model_type": "gemma4_text",
+        "hidden_activation": "gelu_pytorch_tanh",
+        "attention_bias": False,
+        "attention_k_eq_v": True,
+        "head_dim": 256,
+        "hidden_size": 1024,
+        "intermediate_size": 8192,
+        "vocab_size": 262144,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 16,
+        "num_kv_shared_layers": 4,
+        "hidden_size_per_layer_input": 0,
+        "enable_moe_block": False,
+        "sliding_window": 1024,
+        "max_position_embeddings": 262144,
+        "rms_norm_eps": 1e-6,
+        "final_logit_softcapping": None,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "per_layer_config": {"3": {"head_dim": 512, "num_key_value_heads": 4}},
+        "rope_parameters": _rope_params(),
+    }
+    draft_raw = {
+        "architectures": ["Gemma4AssistantForCausalLM"],
+        "model_type": "gemma4_assistant",
+        "backbone_hidden_size": 5376,
+        "use_ordered_embeddings": False,
+        "text_config": draft_text,
+    }
+    draft_cfg = DraftConfig.from_dict(draft_raw, target_cfg)
+    assert "global_head_dim" not in draft_text
+    assert draft_cfg.text["global_head_dim"] == 512
+    assert draft_cfg.text["num_global_key_value_heads"] == 4
+    assert draft_cfg.layer_head_dim(0) == 256 and draft_cfg.layer_head_dim(3) == 512
+    assert draft_cfg.layer_kv_heads(0) == 16 and draft_cfg.layer_kv_heads(3) == 4
+    assert draft_cfg.rotary_inverse("full_attention", "cpu").shape == (256,)
+
+    # Conflicting top-level key
+    with pytest.raises(ValueError, match="conflicts with per_layer_config"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "global_head_dim": 256}},
+            target_cfg,
+        )
+
+    # Non-uniform full_attention geometry across target layers
+    partial_target_text = dict(target_text)
+    partial_target_text["per_layer_config"] = {full_layers[0]: {"head_dim": 512, "num_key_value_heads": 4}}
+    with pytest.raises(ValueError, match="uniform geometry"):
+        ModelConfig.from_dict({**target_raw, "text_config": partial_target_text})
+
+    # Sliding layer override rejected
+    with pytest.raises(ValueError, match="sliding_attention layer 0"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "per_layer_config": {**draft_text["per_layer_config"], "0": {"head_dim": 512}}}},
+            target_cfg,
+        )
+
+    # Out-of-range index and unsupported per-layer key rejected
+    with pytest.raises(ValueError, match="outside"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "per_layer_config": {"4": {"head_dim": 512}}}},
+            target_cfg,
+        )
+    with pytest.raises(ValueError, match="unsupported"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "per_layer_config": {"3": {"head_dim": 512, "num_key_value_heads": 4, "intermediate_size": 4096}}}},
+            target_cfg,
+        )
+
+    # Distinct global KV heads require attention_k_eq_v=True
+    e4b_raw = _e4b_raw()
+    e4b_text = dict(e4b_raw["text_config"])
+    e4b_text.pop("global_head_dim")
+    e4b_text["per_layer_config"] = {
+        str(idx): {"head_dim": 512, "num_key_value_heads": 1}
+        for idx, kind in enumerate(e4b_text["layer_types"])
+        if kind == "full_attention"
+    }
+    with pytest.raises(ValueError, match="attention_k_eq_v"):
+        ModelConfig.from_dict({**e4b_raw, "text_config": e4b_text})
+
+
 def test_gemma4_unsloth_compressed_tensors_quantization_parsing():
     raw = _e4b_raw()
     raw["quantization_config"] = {
