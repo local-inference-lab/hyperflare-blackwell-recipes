@@ -4,8 +4,11 @@
 
 """Checkpoint geometry and source ownership for DeepSeek V4.1 Flash."""
 
+import heapq
 import json
 from dataclasses import dataclass
+from fractions import Fraction
+from math import isqrt
 from pathlib import Path
 
 from hyperflare_recipes.parameters import mxfp8_packed_bytes
@@ -116,6 +119,711 @@ def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=Fa
     if not layers:
         return 0
     return len(layers) * replicated_attention_layer_bytes(config.text)
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return ((int(value) + alignment - 1) // alignment) * alignment
+
+
+def _shared_mlp_layer_bytes(text=TEXT_GEOMETRY) -> int:
+    """Per-rank device bytes for one layer's full MXFP8 shared MLP (`w1`, `w3`, `w2`)."""
+    return 3 * mxfp8_packed_bytes(text["moe_intermediate_size"], text["hidden_size"])
+
+
+def dp_ep_replicated_weights_bytes(
+    world_size: int,
+    *,
+    speculation: bool = True,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Additional per-rank weight bytes replicated under DP-Attention + EP-MoE relative to TP."""
+    if world_size < 2:
+        return 0
+    layer_bytes = replicated_attention_layer_bytes(text) + _shared_mlp_layer_bytes(text)
+    head_bytes = text["vocab_size"] * text["hidden_size"] * 2
+    total_replicated = text["num_hidden_layers"] * layer_bytes + head_bytes
+    if speculation:
+        draft_layers = 3
+        main_proj_bytes = mxfp8_packed_bytes(text["hidden_size"], text["hidden_size"])
+        total_replicated += draft_layers * layer_bytes + main_proj_bytes
+    return ((world_size - 1) * total_replicated + world_size - 1) // world_size
+
+
+EP_NUM_BANKS = 2
+
+
+def _ep_channel_bytes(
+    world_size: int,
+    *,
+    max_local_tokens: int,
+    hidden_size: int,
+    topk: int,
+    dispatch_codec: str,
+    combine_codec: str,
+    num_banks: int = EP_NUM_BANKS,
+) -> int:
+    """Persistent per-rank IPC slab and unpacked EP buffer bytes for one `EpAllToAll` runtime."""
+    if world_size < 2 or max_local_tokens <= 0:
+        return 0
+    route_words = _align_up(topk, 4)
+    route_bytes = route_words * 4
+    if dispatch_codec == "mxfp8":
+        d_val = hidden_size
+        d_sc = _align_up(hidden_size // 32, 16)
+    else:
+        d_val = hidden_size * 2
+        d_sc = 0
+    d_rec = _align_up(d_val + d_sc + route_bytes, 16)
+    if combine_codec == "mxfp8":
+        c_val = hidden_size
+        c_sc = _align_up(hidden_size // 32, 16)
+    else:
+        c_val = hidden_size * 2
+        c_sc = 0
+    c_rec = _align_up(c_val + c_sc, 16)
+    dispatch_recv = _align_up(world_size * max_local_tokens * d_rec, 256)
+    combine_recv = _align_up(world_size * max_local_tokens * c_rec, 256)
+    flags_bytes = _align_up(2 * world_size * 8, 256)
+    slab_bytes = num_banks * (dispatch_recv + combine_recv + flags_bytes)
+    max_ep = world_size * max_local_tokens
+    unpacked_bytes = (
+        max_ep * (d_val + (hidden_size // 32 if dispatch_codec == "mxfp8" else 0) + topk * 8)
+        + world_size * max_local_tokens * route_bytes
+        + max_local_tokens * world_size * 4
+    )
+    return slab_bytes + unpacked_bytes
+
+
+def dp_ep_collective_bytes(
+    world_size: int,
+    *,
+    max_local_tokens: int,
+    draft_max_local_tokens: int = 0,
+    dispatch_codec: str = "mxfp8",
+    combine_codec: str = "bf16",
+    num_banks: int = EP_NUM_BANKS,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Persistent per-rank device bytes for target (and optional DSpark draft) EP All-to-All runtimes."""
+    if world_size < 2:
+        return 0
+    hidden_size = text["hidden_size"]
+    total = _ep_channel_bytes(
+        world_size,
+        max_local_tokens=max_local_tokens,
+        hidden_size=hidden_size,
+        topk=text["num_experts_per_tok"],
+        dispatch_codec=dispatch_codec,
+        combine_codec=combine_codec,
+        num_banks=num_banks,
+    )
+    if draft_max_local_tokens > 0:
+        total += _ep_channel_bytes(
+            world_size,
+            max_local_tokens=draft_max_local_tokens,
+            hidden_size=hidden_size,
+            topk=3,
+            dispatch_codec=dispatch_codec,
+            combine_codec=combine_codec,
+            num_banks=num_banks,
+        )
+    return total
+
+
+QUALIFIED_ENGRAM_LAYER_IDS = (1, 14)
+
+_IPC_SLAB_ALIGNMENT = 256
+_IPC_SIGNAL_BYTES_ESTIMATE = 4096
+_DMA_FLAG_SLOTS = 256
+_DMA_FLAG_STRIDE = 128
+_DRAFT_BROADCAST_CANDIDATES = 64
+
+
+def _padded_partition_width(extent: int, world_size: int, alignment: int = 64) -> int:
+    return -(-extent // (world_size * alignment)) * alignment
+
+
+def _mxfp8_linear_bytes(rows: int, cols: int) -> int:
+    """Upper-bound packed MXFP8 linear weight bytes (values, ``scale_rows``, and swizzled ``scale_mma``)."""
+    padded_cols = _align_up(cols, 128)
+    values = rows * padded_cols
+    scale_rows = rows * (padded_cols // 32)
+    scale_mma = _align_up(rows, 128) * (padded_cols // 32)
+    return values + scale_rows + scale_mma
+
+
+def narrow_batch_capacities(max_fleet_concurrency: int) -> tuple[int, ...]:
+    """Canonical batch buckets covering ``1..=max_fleet_concurrency`` up to its ceiling capacity rung."""
+    from ignition.components.capacity import BATCH_CAPACITIES
+
+    if type(max_fleet_concurrency) is not int or not 1 <= max_fleet_concurrency <= 64:
+        raise ValueError("max_fleet_concurrency must be an integer in [1, 64]")
+    ceiling = next(batch for batch in BATCH_CAPACITIES if batch >= max_fleet_concurrency)
+    return tuple(batch for batch in BATCH_CAPACITIES if batch <= ceiling)
+
+
+def _narrow_verify_lower_bound(batch: int, width: int, upper: int) -> int:
+    """Smallest live draft-wave packed token count for ``batch`` concurrent narrow requests.
+
+    Each active request submits at least two rows (``2 * batch``), and multi-step verification
+    requires ``packed_tokens - batch >= width - 1`` so a full draft block fits in one verify
+    graph. Aligning the lower bound up to four tokens for ``batch >= 4`` avoids unreachable
+    ``batch + 1`` rungs and shares SM120 tile-aligned token counts across the narrow catalog.
+    """
+    if batch == 1:
+        return min(upper, 2)
+    if batch == 2:
+        return min(upper, max(3, min(4, width)))
+    raw = max(2 * batch, batch + width - 1)
+    aligned = ((raw + 3) // 4) * 4
+    if aligned <= upper:
+        return aligned
+    if raw <= upper:
+        return raw
+    return min(upper, batch + 1)
+
+
+def _narrow_aligned_midpoint(lower: int, upper: int, existing_tokens: set[int]) -> int:
+    """Choose a geometric midpoint, preferring tile-aligned and already-present token counts."""
+    root = isqrt(lower * upper)
+    exact = min(
+        (value for value in (root, root + 1) if lower < value < upper),
+        key=lambda value: (max(Fraction(value, lower), Fraction(upper, value)), value),
+    )
+    exact_ratio = max(Fraction(exact, lower), Fraction(upper, exact))
+    step = 16 if exact >= 40 else (8 if exact >= 16 else (4 if exact >= 10 else 1))
+    if step > 1:
+        first = ((lower // step) + 1) * step
+        aligned = [value for value in range(first, upper, step)]
+        if aligned:
+            existing_limit = exact_ratio * Fraction(6, 5)
+            new_limit = exact_ratio * Fraction(23, 20)
+            close = [
+                value
+                for value in aligned
+                if max(Fraction(value, lower), Fraction(upper, value))
+                <= (existing_limit if value in existing_tokens else new_limit)
+            ]
+            if close:
+                return min(
+                    close,
+                    key=lambda value: (
+                        0 if value in existing_tokens else 1,
+                        max(Fraction(value, lower), Fraction(upper, value)),
+                        value,
+                    ),
+                )
+    return exact
+
+
+def narrow_packed_speculative_shapes(
+    max_fleet_concurrency: int,
+    width: int,
+    token_capacity: int | None = None,
+    graph_budget: int | None = 24,
+) -> tuple[tuple[int, int], ...]:
+    """Compact tile-aligned packed verification shapes for dual-catalog narrow graphs."""
+    from ignition.components.capacity import speculative_token_capacity
+
+    batches = narrow_batch_capacities(max_fleet_concurrency)
+    if type(width) is not int or not 2 <= width < 1 << 31:
+        raise ValueError("narrow packed verification width must be an integer from two")
+    capacity = speculative_token_capacity(max(batches), width, token_capacity)
+    shapes, intervals = set(), []
+    existing_tokens: set[int] = set()
+    total = 0
+
+    def interval(batch, lower, upper):
+        if upper - lower > 1:
+            tier = 0 if (batch >= 4 and lower >= 4 * batch) else (1 if batch >= 4 else 2)
+            heapq.heappush(intervals, (-Fraction(upper, lower), tier, -batch, lower, upper))
+
+    for batch in batches:
+        upper = min(capacity, batch * width)
+        if batch + 1 <= upper:
+            lower = _narrow_verify_lower_bound(batch, width, upper)
+            shapes.update(((batch, lower), (batch, upper)))
+            existing_tokens.update((lower, upper))
+            total += upper - lower + 1
+            interval(batch, lower, upper)
+    narrow_cap = 24 + 4 * max(0, len(batches) - 6)
+    resolved_budget = 24 if graph_budget is None else int(graph_budget)
+    budget = max(len(shapes), min(resolved_budget, narrow_cap))
+    while len(shapes) < min(budget, total) and intervals:
+        _, _, neg_batch, lower, upper = heapq.heappop(intervals)
+        batch = -neg_batch
+        middle = _narrow_aligned_midpoint(lower, upper, existing_tokens)
+        shapes.add((batch, middle))
+        existing_tokens.add(middle)
+        interval(batch, lower, middle)
+        interval(batch, middle, upper)
+    return tuple(sorted(shapes))
+
+
+def narrow_prefill_capacities(capacities: tuple[int, ...], chunk_size: int) -> tuple[int, ...]:
+    """Power-of-two prefill ladder subset (plus ``chunk_size``) for compact narrow prefills."""
+    return tuple(
+        cap for cap in capacities if (cap > 0 and (cap & (cap - 1)) == 0) or cap == chunk_size
+    )
+
+
+def narrow_pcie_all_reduce_tokens(
+    *,
+    narrow_max_batch: int,
+    narrow_all_reduce_tokens: int,
+    narrow_packed_speculative_shapes: tuple[tuple[int, int], ...],
+    narrow_prefill_capacities: tuple[int, ...],
+    narrow_packed_prefill_shapes: tuple[tuple[int, int, int], ...],
+) -> int:
+    """Maximum BF16 token extent required for the narrow PCIe AllReduce channel.
+
+    Narrow graphs with at least 256 tokens use ``PreparedEngram.local_full_projection``
+    without Engram AllReduce, so the 5x Engram projection extent applies strictly to shapes
+    below 256 tokens.
+    """
+    engram_tokens = max(
+        (
+            tokens
+            for tokens in (
+                narrow_max_batch,
+                *(tokens for _, tokens in narrow_packed_speculative_shapes),
+                *narrow_prefill_capacities,
+                *(packed for _, _, packed in narrow_packed_prefill_shapes),
+            )
+            if tokens < 256
+        ),
+        default=0,
+    )
+    return max(narrow_all_reduce_tokens, 5 * engram_tokens)
+
+
+def dp_ep_narrow_weights_bytes(
+    world_size: int,
+    *,
+    speculation: bool = True,
+    draft_head_quantization: str | None = None,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Per-rank device bytes for tensor-parallel narrow weight repacks beside wide DP-EP storage.
+
+    Derived from checkpoint geometry matching ``DeepSeekWeightLoader.load_narrow_layer_repacks``
+    and ``ModelWeights.load``: per-layer sharded ``wo_a``, ``wo_b``, and shared MLP
+    (``w1``, ``w3``, ``w2``) across target and optional 3-layer DSpark draft stacks, sharded
+    Engram ``wkv`` projections (defaulting to ``QUALIFIED_ENGRAM_LAYER_IDS`` when omitted from
+    ``text``), a zero-padded BF16 target vocabulary head slice only when the 64-aligned partition
+    exceeds ``vocab_size`` (world size 8), and quantized narrow draft-head shards when requested.
+    Resident routed experts, 128-row-aligned ``q_b`` / ``mtp.0.main_proj``, unpadded head slices,
+    and consumed Markov head weights share wide DP-EP storage with zero copy.
+    """
+    if world_size < 2:
+        return 0
+    hidden = text["hidden_size"]
+    heads_dim = text["num_attention_heads"] * text["head_dim"]
+    group_width = heads_dim // text["o_groups"]
+    groups_rank = (text["o_groups"] * text["o_lora_rank"]) // world_size
+    local_intermediate = text["moe_intermediate_size"] // world_size
+    layer_bytes = (
+        _mxfp8_linear_bytes(groups_rank, group_width)
+        + _mxfp8_linear_bytes(hidden, groups_rank)
+        + _mxfp8_linear_bytes(2 * local_intermediate, hidden)
+        + _mxfp8_linear_bytes(hidden, local_intermediate)
+    )
+    engram_layers = len(text.get("engram_layer_ids", QUALIFIED_ENGRAM_LAYER_IDS))
+    engram_out_rows = (text["hc_mult"] + 1) * hidden
+    engram_full_cols = (text["engram_max_ngram_size"] - 1) * text["engram_n_heads"] * text["engram_head_dim"]
+    engram_bytes = engram_layers * _mxfp8_linear_bytes(engram_out_rows, engram_full_cols // world_size)
+    vocab = text["vocab_size"]
+    local_vocab = _padded_partition_width(vocab, world_size, alignment=64)
+    padded_head_bytes = local_vocab * hidden * 2 if local_vocab * world_size > vocab else 0
+    total = text["num_hidden_layers"] * layer_bytes + engram_bytes + padded_head_bytes
+    if speculation:
+        total += 3 * layer_bytes
+        if draft_head_quantization == "mxfp8":
+            total += _mxfp8_linear_bytes(local_vocab, hidden)
+        elif draft_head_quantization == "nvfp4":
+            total += local_vocab * (hidden // 2) + _align_up(local_vocab, 128) * (hidden // 16) + 4
+    return total
+
+
+def _packed_broadcast_bytes(field_bytes: tuple[int, ...]) -> int:
+    size = 0
+    for extent in field_bytes:
+        size = _align_up(size, 8) + extent
+    return size
+
+
+def _dcp_all_gather_slab_bytes(world_size: int, max_rows: int, columns: int) -> int:
+    total_heads = columns // 64
+    output_bytes = _align_up(max_rows * total_heads * 64 * 2, _IPC_SLAB_ALIGNMENT)
+    lse_bytes = _align_up(max_rows * total_heads * 4, _IPC_SLAB_ALIGNMENT)
+    slot_bytes = _align_up(output_bytes + lse_bytes, _IPC_SLAB_ALIGNMENT)
+    local_elements = (total_heads // world_size) * 64
+    exchange_words = (
+        min(8192 if world_size == 8 else 4096, max_rows * local_elements // 2)
+        if world_size in (2, 3, 4) or (world_size == 8 and local_elements <= 16384)
+        else 0
+    )
+    exchange_chunks = (exchange_words + 63) // 64
+    slot_bytes += exchange_chunks * world_size * 64 * 8
+    counter_bytes = _align_up(exchange_chunks * 4, _IPC_SLAB_ALIGNMENT) if exchange_chunks else 0
+    return _align_up(_IPC_SIGNAL_BYTES_ESTIMATE, _IPC_SLAB_ALIGNMENT) + 2 * slot_bytes + counter_bytes
+
+
+@dataclass(frozen=True)
+class NarrowCatalogSizing:
+    """Torch-free narrow catalog geometry shared by planning budgets and runtime allocation."""
+
+    batch_capacities: tuple[int, ...]
+    max_batch: int
+    prefill_capacities: tuple[int, ...]
+    packed_prefill_shapes: tuple[tuple[int, int, int], ...]
+    packed_speculative_shapes: tuple[tuple[int, int], ...]
+    decode_tokens: int
+    all_reduce_tokens: int
+    pcie_all_reduce_tokens: int
+    dma_prefill_max_tokens: int
+    verification_samples: int
+    max_prefill_samples: int
+    max_packed_prefill_tokens: int
+    vocab_rows_vp: int
+    sample_rows_non_vp: int
+    context_rows: int
+
+
+def narrow_catalog_sizing(
+    *,
+    max_fleet_concurrency: int,
+    prefill_chunk: int,
+    prefill_capacities: tuple[int, ...] | None = None,
+    packed_prefill: bool = False,
+    speculation: bool = True,
+    widths: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8),
+    draft_tokens: int = 7,
+    draft_block_size: int | None = None,
+    token_capacity: int | None = None,
+    graph_budget: int | None = None,
+) -> NarrowCatalogSizing:
+    """Derive all narrow catalog shape and collective row bounds without importing torch."""
+    from hyperflare_recipes.components.packed_prefill import packed_prefill_shapes
+    from hyperflare_recipes.components.prefill_capacity import aligned_prefill_capacities
+
+    batches = narrow_batch_capacities(max_fleet_concurrency)
+    max_batch = max(batches)
+    base_prefills = (
+        aligned_prefill_capacities(prefill_chunk, alignment=None)
+        if prefill_capacities is None
+        else tuple(prefill_capacities)
+    )
+    narrow_prefills = narrow_prefill_capacities(base_prefills, prefill_chunk)
+    allowed_prefill = set(narrow_prefills)
+    narrow_packed_prefills = tuple(
+        shape
+        for shape in packed_prefill_shapes(
+            enabled=packed_prefill,
+            max_active=max_fleet_concurrency,
+            request_capacity=max_batch,
+            prefill_chunk_size=prefill_chunk,
+        )
+        if shape[2] in allowed_prefill
+    )
+    max_width = max(widths) if speculation and widths else 1
+    draft_block = (max(1, draft_tokens) if speculation else 1) if draft_block_size is None else int(draft_block_size)
+    narrow_spec_shapes = (
+        narrow_packed_speculative_shapes(
+            max_fleet_concurrency,
+            max_width,
+            token_capacity,
+            graph_budget,
+        )
+        if speculation and draft_tokens > 0 and max_width > 1
+        else ()
+    )
+    decode_tokens = max(
+        max_batch,
+        max((tokens for _, tokens in narrow_spec_shapes), default=0),
+    )
+    all_reduce_tokens = max(
+        decode_tokens,
+        max_batch * draft_block,
+        *(cap for cap in narrow_prefills if cap < 512),
+    )
+    pcie_ar_tokens = narrow_pcie_all_reduce_tokens(
+        narrow_max_batch=max_batch,
+        narrow_all_reduce_tokens=all_reduce_tokens,
+        narrow_packed_speculative_shapes=narrow_spec_shapes,
+        narrow_prefill_capacities=narrow_prefills,
+        narrow_packed_prefill_shapes=narrow_packed_prefills,
+    )
+    dma_prefill_max = max((cap for cap in narrow_prefills if cap >= 512), default=0)
+    verification_samples = max_batch * max_width
+    max_prefill_samples = max((batch for batch, _, _ in narrow_packed_prefills), default=1)
+    max_packed_prefill_tokens = max((packed for _, _, packed in narrow_packed_prefills), default=0)
+    vocab_rows_vp = max(max_prefill_samples, max_batch, 1)
+    sample_rows_non_vp = max(verification_samples, max_batch * draft_block, max_prefill_samples)
+    context_rows = max(128, decode_tokens, max_packed_prefill_tokens)
+    return NarrowCatalogSizing(
+        batch_capacities=batches,
+        max_batch=max_batch,
+        prefill_capacities=narrow_prefills,
+        packed_prefill_shapes=narrow_packed_prefills,
+        packed_speculative_shapes=narrow_spec_shapes,
+        decode_tokens=decode_tokens,
+        all_reduce_tokens=all_reduce_tokens,
+        pcie_all_reduce_tokens=pcie_ar_tokens,
+        dma_prefill_max_tokens=dma_prefill_max,
+        verification_samples=verification_samples,
+        max_prefill_samples=max_prefill_samples,
+        max_packed_prefill_tokens=max_packed_prefill_tokens,
+        vocab_rows_vp=vocab_rows_vp,
+        sample_rows_non_vp=sample_rows_non_vp,
+        context_rows=context_rows,
+    )
+
+
+def dp_ep_narrow_collective_bytes(
+    world_size: int,
+    *,
+    max_fleet_concurrency: int,
+    prefill_chunk: int,
+    packed_prefill: bool = False,
+    speculation: bool = True,
+    widths: tuple[int, ...] = (1,),
+    draft_tokens: int = 0,
+    token_capacity: int | None = None,
+    graph_budget: int = 24,
+    vocabulary_parallel_sampling: bool = True,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Estimated per-rank PCIe IPC slab bytes for the narrow graph catalog's collective runtimes.
+
+    Mirrors the single-host PCIe channels allocated by ``_narrow_collective_runtimes`` in
+    ``bootstrap.py`` (AllReduce, prefill DMA AllReduce, vocabulary / sampling / logprob /
+    draft-vocabulary AllGathers, result broadcast, and draft context AllGather) using the default
+    b12x PCIe transport slab layouts.
+    """
+    if world_size < 2 or max_fleet_concurrency <= 0:
+        return 0
+    hidden = text["hidden_size"]
+    sizing = narrow_catalog_sizing(
+        max_fleet_concurrency=max_fleet_concurrency,
+        prefill_chunk=prefill_chunk,
+        packed_prefill=packed_prefill,
+        speculation=speculation,
+        widths=widths,
+        draft_tokens=draft_tokens,
+        token_capacity=token_capacity,
+        graph_budget=graph_budget,
+    )
+    max_width = max(widths) if speculation and widths else 1
+    base_shards = world_size if world_size in (4, 8) else 1
+    eager_storage_shards = base_shards + 2 * (world_size - 1)
+    ar_payload = sizing.pcie_all_reduce_tokens * hidden * 2
+    total = _align_up(_IPC_SIGNAL_BYTES_ESTIMATE, _IPC_SLAB_ALIGNMENT) + 2 * _align_up(
+        ar_payload * eager_storage_shards, _IPC_SLAB_ALIGNMENT
+    )
+    if sizing.dma_prefill_max_tokens > 0:
+        shard_cap = _align_up(
+            (sizing.dma_prefill_max_tokens * hidden * 2 + world_size - 1) // world_size,
+            _IPC_SLAB_ALIGNMENT,
+        )
+        total += _DMA_FLAG_SLOTS * _DMA_FLAG_STRIDE + 2 * (world_size - 1) * shard_cap
+    local_vocab = _padded_partition_width(text["vocab_size"], world_size, alignment=64)
+    if vocabulary_parallel_sampling:
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.vocab_rows_vp, local_vocab * world_size * 2)
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.verification_samples, 64 * world_size)
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.verification_samples, 512 * world_size)
+    else:
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.sample_rows_non_vp, local_vocab * world_size * 2)
+        if speculation:
+            total += _dcp_all_gather_slab_bytes(world_size, sizing.sample_rows_non_vp, local_vocab * world_size)
+    if speculation:
+        narrow_max_batch = sizing.max_batch
+        acceptance_bytes = _packed_broadcast_bytes((
+            narrow_max_batch * max_width * 8,
+            narrow_max_batch * 4,
+            narrow_max_batch * 4,
+            narrow_max_batch * 4,
+            narrow_max_batch,
+            narrow_max_batch * 8,
+            narrow_max_batch * (max_width - 1) * 4,
+        ))
+        broadcast_bytes = acceptance_bytes
+        if draft_tokens > 0:
+            block_items = narrow_max_batch * draft_tokens
+            broadcast_bytes = max(
+                broadcast_bytes,
+                _packed_broadcast_bytes((
+                    block_items * _DRAFT_BROADCAST_CANDIDATES * 8,
+                    block_items * _DRAFT_BROADCAST_CANDIDATES * 4,
+                    block_items * 8,
+                    block_items,
+                )),
+            )
+        result_rows = (broadcast_bytes + 511) // 512
+        total += _dcp_all_gather_slab_bytes(world_size, result_rows, 256 * world_size)
+        if hidden % (world_size * 64) == 0:
+            total += _dcp_all_gather_slab_bytes(world_size, sizing.context_rows, hidden)
+    return total
+
+
+def block_scaled_proposal_probabilities_enabled(
+    *,
+    is_dfly2: bool,
+    vocabulary_parallel_sampling: bool,
+    markov_head_quantization: str | None,
+) -> bool:
+    """Single source of truth for full-vocab DSpark block-scaled BF16 proposal probabilities."""
+    return (
+        not is_dfly2
+        and not vocabulary_parallel_sampling
+        and markov_head_quantization != "nvfp4"
+    )
+
+
+def _split_proposal_storage_bytes(
+    max_batch: int,
+    max_width: int,
+    vocab_shard: int,
+    *,
+    vocabulary_parallel_sampling: bool = False,
+    block_scaled_probabilities: bool = False,
+) -> int:
+    """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``."""
+    if max_batch <= 0 or max_width < 2 or vocab_shard <= 0:
+        return 0
+    depth = max_width - 1
+    use_block_scaled = block_scaled_proposal_probabilities_enabled(
+        is_dfly2=not block_scaled_probabilities,
+        vocabulary_parallel_sampling=vocabulary_parallel_sampling,
+        markov_head_quantization=None,
+    )
+    prob_elem_bytes = 2 if use_block_scaled else 4
+    total = (
+        max_batch * depth * vocab_shard * prob_elem_bytes  # probabilities (bfloat16 or float32)
+        + max_batch * max_width * 8                        # candidates (int64)
+        + max_batch * depth * 8                            # drafts (int64)
+        + max_batch * depth                                # valid (bool)
+        + max_batch * 8                                    # before (int64)
+        + max_batch                                        # active (bool)
+        + max_batch * depth * 4                            # confidence (float32)
+        + max_batch * 8                                    # slots (int64)
+        + max_batch * 8                                    # generations (int64)
+        + max_batch                                        # submitted (bool)
+        + max_batch                                        # source_valid (bool)
+        + 4                                                # live_rows (int32[1])
+        + 4                                                # proposal_batch (int32[1])
+    )
+    if vocabulary_parallel_sampling:
+        mass_blocks = (vocab_shard + 255) // 256
+        total += max_batch * depth * mass_blocks * 4
+    elif use_block_scaled:
+        scale_blocks = (vocab_shard + 127) // 128
+        total += max_batch * depth * scale_blocks * 4
+    return total
+
+
+def split_speculative_storage_bytes(
+    *,
+    world_size: int | None,
+    max_concurrency: int,
+    widths: tuple[int, ...],
+    draft_tokens: int,
+    token_capacity: int | None,
+    graph_budget: int,
+    speculative_schedule: str,
+    packed_grammar_mask: bool = False,
+    vocabulary_parallel_sampling: bool = False,
+    dp_ep: bool = False,
+    dp_ep_narrow_max_fleet_concurrency: int = 0,
+    narrow_vocabulary_parallel_sampling: bool = False,
+    block_scaled_probabilities: bool = False,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Persistent per-rank device bytes for split proposal bridge storage and shared packed grammar masks.
+
+    Matches ``SplitProposalStorage.allocate`` (one per active wide/narrow catalog) and the shared
+    zero-initialized device ``packed_grammar_mask`` tensor allocated in ``bootstrap.py``.
+    """
+    if speculative_schedule not in ("split", "both") or draft_tokens < 1 or not widths:
+        return 0
+    logical_width = max(widths)
+    if logical_width < 2:
+        return 0
+    from ignition.components.capacity import packed_speculative_shapes
+
+    vocab = text["vocab_size"]
+    effective_world = world_size if (world_size is not None and world_size > 0) else 1
+    wide_shapes = packed_speculative_shapes(
+        max_concurrency, logical_width, token_capacity, graph_budget,
+    )
+    wide_max_batch = max((batch for batch, _ in wide_shapes), default=0)
+    wide_vp = vocabulary_parallel_sampling and not dp_ep and effective_world > 1
+    wide_block_scaled = block_scaled_probabilities and not wide_vp
+    wide_vocab_shard = (
+        _padded_partition_width(vocab, effective_world, alignment=64) if wide_vp else vocab
+    )
+    wide_has_storage = wide_max_batch > 0
+    total = _split_proposal_storage_bytes(
+        wide_max_batch,
+        logical_width,
+        wide_vocab_shard,
+        vocabulary_parallel_sampling=wide_vp,
+        block_scaled_probabilities=wide_block_scaled,
+    ) if wide_has_storage else 0
+    wide_probs_bytes = (
+        wide_max_batch * (logical_width - 1) * wide_vocab_shard * (2 if wide_block_scaled else 4)
+        if wide_has_storage
+        else 0
+    )
+    wide_scales_bytes = (
+        wide_max_batch * (logical_width - 1) * ((wide_vocab_shard + 127) // 128) * 4
+        if (wide_has_storage and wide_block_scaled)
+        else 0
+    )
+    narrow_max_batch = 0
+    if dp_ep and dp_ep_narrow_max_fleet_concurrency > 0:
+        narrow_shapes = narrow_packed_speculative_shapes(
+            dp_ep_narrow_max_fleet_concurrency,
+            logical_width,
+            token_capacity,
+            graph_budget,
+        )
+        narrow_max_batch = max((batch for batch, _ in narrow_shapes), default=0)
+        narrow_vp = narrow_vocabulary_parallel_sampling and effective_world > 1
+        narrow_block_scaled = block_scaled_probabilities and not narrow_vp
+        narrow_vocab_shard = (
+            _padded_partition_width(vocab, effective_world, alignment=64)
+            if narrow_vp
+            else vocab
+        )
+        if narrow_max_batch > 0:
+            narrow_bytes = _split_proposal_storage_bytes(
+                narrow_max_batch,
+                logical_width,
+                narrow_vocab_shard,
+                vocabulary_parallel_sampling=narrow_vp,
+                block_scaled_probabilities=narrow_block_scaled,
+            )
+            narrow_probs_bytes = (
+                narrow_max_batch * (logical_width - 1) * narrow_vocab_shard * (2 if narrow_block_scaled else 4)
+            )
+            narrow_scales_bytes = (
+                narrow_max_batch * (logical_width - 1) * ((narrow_vocab_shard + 127) // 128) * 4
+                if narrow_block_scaled
+                else 0
+            )
+            if wide_probs_bytes >= narrow_probs_bytes:
+                # Matches _allocate_split_proposal_storage aliasing narrow probabilities onto wide.
+                narrow_bytes -= narrow_probs_bytes
+            if narrow_scales_bytes > 0 and wide_scales_bytes >= narrow_scales_bytes:
+                narrow_bytes -= narrow_scales_bytes
+            total += narrow_bytes
+    if packed_grammar_mask:
+        max_split_batch = max(wide_max_batch, narrow_max_batch)
+        if max_split_batch > 0:
+            mask_words = (vocab + 31) // 32
+            total += max_split_batch * logical_width * mask_words * 4
+    return total
 
 
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"

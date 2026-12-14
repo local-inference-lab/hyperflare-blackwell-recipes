@@ -8,9 +8,11 @@ import contextlib
 import ctypes
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import torch
 
@@ -45,7 +47,13 @@ from hyperflare_recipes.components.deepseek_vision import (PreparedVision, Visio
 from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    create_ep_all_to_all_runtime,
+    create_result_broadcast_runtime,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
@@ -54,7 +62,7 @@ from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
-from ignition.preparation.persistent import persistent_empty, persistent_zeros
+from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -69,9 +77,18 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
-from .recipe import DeepSeek41Parameters, RECIPE
+from .recipe import DeepSeek41Parameters, EP_MAX_LOCAL_TOKENS, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
-from .config import DFly2Config
+from .config import (
+    DFly2Config,
+    EP_NUM_BANKS,
+    NarrowCatalogSizing,
+    block_scaled_proposal_probabilities_enabled,
+    narrow_batch_capacities,
+    narrow_catalog_sizing,
+    narrow_packed_speculative_shapes,
+    narrow_prefill_capacities,
+)
 from .decoder import PreparedDecoder, Scratch, DraftScratch
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -118,7 +135,7 @@ def _default_parameters() -> DeepSeek41Parameters:
 def _context_gather_runtime(config, group, device, *, coordinator, core_storage, collective=None):
     """Allocate a BF16 column-gather channel for output-sharded ``mtp.0.main_proj``."""
     world = len(config.devices)
-    if not config.dspark or world < 2 or coordinator is None or 5120 % (world * 64) != 0:
+    if not config.dspark or config.dp_ep or world < 2 or coordinator is None or 5120 % (world * 64) != 0:
         return None
     if coordinator.spans_hosts:
         return collective
@@ -137,17 +154,35 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, examples=None,
-                       row_shard_prefill=False, row_shard_attention=False, dfly2=False):
+                       row_shard_prefill=False, row_shard_attention=False, dfly2=False,
+                       dp_ep: bool = False, ep_runtime=None, draft_ep_runtime=None,
+                       ep_dispatch_codec: str = "mxfp8",
+                       ep_hetero_recv_tokens: int = 0,
+                       ep_local_only: bool = False,
+                       ep_expert_layout: str = "interleaved",
+                       ep_rank_tensor: torch.Tensor | None = None):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
-                mla_compute_mode=mla_compute_mode, examples=examples)
+                mla_compute_mode=mla_compute_mode, examples=examples,
+                dp_ep=dp_ep, ep_runtime=draft_ep_runtime,
+                ep_dispatch_codec=ep_dispatch_codec,
+                ep_hetero_recv_tokens=ep_hetero_recv_tokens,
+                ep_local_only=ep_local_only,
+                ep_expert_layout=ep_expert_layout,
+                ep_rank_tensor=ep_rank_tensor)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention),
+                    row_shard_attention=row_shard_attention,
+                    dp_ep=dp_ep, ep_runtime=ep_runtime,
+                    ep_dispatch_codec=ep_dispatch_codec,
+                    ep_hetero_recv_tokens=ep_hetero_recv_tokens,
+                    ep_local_only=ep_local_only,
+                    ep_expert_layout=ep_expert_layout,
+                    ep_rank_tensor=ep_rank_tensor),
             draft_factory)
 
 
@@ -253,10 +288,58 @@ class PreparationConfig(BasePreparationConfig):
         return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
     @property
+    def speculative_schedule(self) -> str:
+        return self.parameters.speculative_schedule
+
+    @property
+    def packed_grammar_mask(self) -> bool:
+        return self.parameters.packed_grammar_mask
+
+    @property
     def draft_prefix_selection(self) -> str:
         if self.parameters.speculation is None:
             return "cpu"
         return self.parameters.speculation.draft_prefix_selection
+
+    @property
+    def dp_ep(self) -> bool:
+        return self.parameters.dp_ep
+
+    @property
+    def ep_dispatch_codec(self) -> str:
+        return self.parameters.ep_dispatch_codec
+
+    @property
+    def ep_combine_codec(self) -> str:
+        return self.parameters.ep_combine_codec
+
+    @property
+    def ep_expert_layout(self) -> str:
+        return self.parameters.ep_expert_layout
+
+    @property
+    def ep_max_local_tokens(self) -> int:
+        return self.parameters.effective_ep_max_local_tokens(len(self.devices))
+
+    @property
+    def ep_hetero_recv_tokens(self) -> int:
+        return self.parameters.ep_hetero_recv_tokens
+
+    @property
+    def dp_ep_narrow_max_fleet_concurrency(self) -> int:
+        return self.parameters.dp_ep_narrow_max_fleet_concurrency
+
+    @property
+    def dp_ep_narrow_enabled(self) -> bool:
+        return bool(self.dp_ep and self.dp_ep_narrow_max_fleet_concurrency > 0 and len(self.devices) > 1)
+
+    @property
+    def narrow_vocabulary_parallel_sampling(self) -> bool:
+        return bool(
+            self.dp_ep_narrow_enabled
+            and len(self.devices) in self.parameters.vocabulary_parallel_world_sizes
+            and self.markov_head_quantization != "nvfp4"
+        )
 
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek41Parameters):
@@ -270,6 +353,8 @@ class PreparationConfig(BasePreparationConfig):
                 or self.draft_body_quantization is not None) and (not self.dspark or self.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
         if self.is_dfly2:
+            if self.dp_ep:
+                raise ValueError("DeepSeek V4.1 DFly2 cannot accompany dp_ep")
             if not self.draft_tokens:
                 raise ValueError("DeepSeek V4.1 DFly2 requires positive draft depth")
             if max(self.speculative_widths) > 6:
@@ -308,6 +393,33 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
+        if self.speculative_schedule not in ("fused", "split", "both"):
+            raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+        if type(self.packed_grammar_mask) is not bool:
+            raise TypeError("packed_grammar_mask must be a boolean")
+        if self.speculative_schedule != "fused" and not drafting:
+            raise ValueError("--speculative-schedule requires positive learned draft depth")
+        if self.packed_grammar_mask and self.speculative_schedule == "fused":
+            raise ValueError("--packed-grammar-mask requires --speculative-schedule split or both")
+        if self.dp_ep:
+            if self.tiered_moe_offload.enabled:
+                raise ValueError("tiered_moe_offload cannot accompany dp_ep")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise ValueError("tiered_moe_offload extents_dir cannot accompany dp_ep")
+            if self.row_shard_prefill or self.row_shard_attention:
+                raise ValueError("row_shard_prefill and row_shard_attention cannot accompany dp_ep")
+            if self.vocabulary_parallel_sampling:
+                raise ValueError("vocabulary_parallel_sampling cannot accompany dp_ep")
+            if self.is_dfly2:
+                raise ValueError("DeepSeek V4.1 DFly2 cannot accompany dp_ep")
+            if self.parameters.multi_host or self.roce_ring or self.roce_chain:
+                raise ValueError("--dp-ep requires single-host PCIe GPUs and does not support multi-host or RoCE placements")
+            if self.lcm_shards is not None:
+                raise ValueError("lcm_shards cannot accompany dp_ep")
+            if self.sm103 is not None:
+                raise ValueError("reference SM103 preparation does not support --dp-ep")
+            if self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None:
+                raise ValueError("TrellisMX sidecars cannot accompany dp_ep")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -321,6 +433,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --row-shard-prefill")
             if self.packed_prefill:
                 raise ValueError("reference SM103 preparation does not support --packed-prefill")
+            if self.speculative_schedule != "fused":
+                raise ValueError("reference SM103 preparation does not support --speculative-schedule")
             if self.vocabulary_parallel_sampling:
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
@@ -341,8 +455,11 @@ class PreparationConfig(BasePreparationConfig):
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                self.parameters.dp_ep_world_sizes if self.dp_ep
+                else (
+                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                    else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                )
             )
         )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
@@ -351,11 +468,24 @@ class PreparationConfig(BasePreparationConfig):
                 or any(type(d) is not int or d < 0 for d in self.devices)):
             raise ValueError(
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
-                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
+                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, "
+                "2/4/8 GPUs with --dp-ep, or explicit SM103 TP1 preparation"
             )
         if self.is_dfly2 and len(self.devices) < 2:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        if self.dp_ep and spans_hosts:
+            raise ValueError("--dp-ep requires single-host PCIe GPUs and does not support multi-host or RoCE placements")
+        if self.dp_ep and self.ep_hetero_recv_tokens > len(self.devices) * EP_MAX_LOCAL_TOKENS:
+            max_recv = len(self.devices) * EP_MAX_LOCAL_TOKENS
+            raise ValueError(
+                f"--ep-hetero-recv-tokens ({self.ep_hetero_recv_tokens})"
+                f" exceeds world_size * {EP_MAX_LOCAL_TOKENS} ({max_recv})"
+            )
+        if self.dp_ep and not self.parameters._pcie_ep_all_to_all_available():
+            raise ValueError(
+                "--dp-ep requires b12x.comm.pcie.EpAllToAll support in the installed flashinfer package"
+            )
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
         ):
@@ -381,6 +511,14 @@ class PreparationConfig(BasePreparationConfig):
                 "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
             )
         request_capacity(self.max_active)
+        if self.dp_ep_narrow_max_fleet_concurrency > 0:
+            if self.dp_ep_narrow_max_fleet_concurrency > self.request_capacity:
+                raise ValueError(
+                    f"--dp-ep-narrow-max-fleet-concurrency ({self.dp_ep_narrow_max_fleet_concurrency})"
+                    f" cannot exceed prepared request capacity ({self.request_capacity})"
+                )
+            if self.is_dfly2:
+                raise ValueError("--dp-ep-narrow-max-fleet-concurrency does not support --speculative-method dfly2")
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
             raise ValueError("fixed verification width must belong to the prepared widths")
         if self.minimum_pages <= 0 or self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
@@ -474,6 +612,70 @@ class PreparationConfig(BasePreparationConfig):
     def completion_token_capacity(self):
         return max(self.speculative_widths) if self.dspark else 1
 
+    @property
+    def narrow_sizing(self) -> NarrowCatalogSizing | None:
+        if not self.dp_ep_narrow_enabled:
+            return None
+        return narrow_catalog_sizing(
+            max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
+            prefill_chunk=self.prefill_chunk_size,
+            prefill_capacities=self.prefill_capacities,
+            packed_prefill=self.packed_prefill,
+            speculation=self.dspark,
+            widths=self.speculative_widths,
+            draft_tokens=self.draft_tokens,
+            draft_block_size=self.draft_block_size,
+            token_capacity=self.speculative_token_capacity,
+            graph_budget=self.speculative_graph_budget,
+        )
+
+    @property
+    def narrow_batch_capacities(self) -> tuple[int, ...]:
+        sizing = self.narrow_sizing
+        return () if sizing is None else tuple(reversed(sizing.batch_capacities))
+
+    @property
+    def narrow_max_batch(self) -> int:
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.max_batch
+
+    @property
+    def narrow_prefill_capacities(self) -> tuple[int, ...]:
+        sizing = self.narrow_sizing
+        return () if sizing is None else sizing.prefill_capacities
+
+    @property
+    def narrow_packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        sizing = self.narrow_sizing
+        return () if sizing is None else sizing.packed_prefill_shapes
+
+    @property
+    def narrow_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        sizing = self.narrow_sizing
+        if sizing is None or not self.dspark:
+            return ()
+        return tuple((batch, 1) for batch in sizing.batch_capacities)
+
+    @property
+    def narrow_packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        sizing = self.narrow_sizing
+        return () if sizing is None else sizing.packed_speculative_shapes
+
+    @property
+    def narrow_decode_tokens(self) -> int:
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.decode_tokens
+
+    @property
+    def narrow_all_reduce_tokens(self) -> int:
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.all_reduce_tokens
+
+    @property
+    def narrow_pcie_all_reduce_tokens(self) -> int:
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.pcie_all_reduce_tokens
+
 
 def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
     if batch < 1 or packed_tokens <= batch or max_drafts < 1:
@@ -481,85 +683,560 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
     return min(max_drafts, packed_tokens - 1)
 
 
-def _prepare_speculation_catalog(config, speculation, *, add, buffers,
-                                 forward_inputs, host_allocate, device):
+@dataclass(frozen=True)
+class _SpeculativePackedSchedule:
+    """Unified graph-emission plan for fused and/or split packed speculative catalogs."""
+
+    emit_fused: bool
+    emit_split: bool
+    sorted_packed: tuple[tuple[int, int], ...]
+    proposal_batches: tuple[int, ...]
+    proposal_depths_by_batch: dict[int, tuple[int, ...]]
+
+    @property
+    def graph_count(self) -> int:
+        if not self.sorted_packed:
+            return 0
+        count = 0
+        if self.emit_fused:
+            count += len(self.sorted_packed)
+        if self.emit_split:
+            count += len(self.proposal_batches) + len(self.sorted_packed)
+        return count
+
+
+def _plan_speculative_packed_schedule(
+    packed_shapes: tuple[tuple[int, int], ...],
+    schedule: str,
+    *,
+    draft_tokens: int = 0,
+    is_dfly2: bool = False,
+) -> _SpeculativePackedSchedule:
+    """Resolve schedule flags, proposal depths, and exact graph count in one place."""
+    if schedule not in ("fused", "split", "both"):
+        raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+    emit_fused = schedule in ("fused", "both")
+    emit_split = schedule in ("split", "both")
+    sorted_packed = tuple(sorted(packed_shapes, key=lambda shape: (shape[1], shape[0]), reverse=True))
+    proposal_batches = tuple(sorted({batch for batch, _ in sorted_packed}, reverse=True))
+    depths_by_batch: dict[int, tuple[int, ...]] = {}
+    if draft_tokens > 0 and sorted_packed:
+        for batch in proposal_batches:
+            depth_set: set[int] = set()
+            if emit_fused:
+                if is_dfly2:
+                    depth_set.add(draft_tokens)
+                else:
+                    depth_set.update(
+                        _packed_proposal_depth(batch, packed_tokens, draft_tokens)
+                        for b, packed_tokens in sorted_packed
+                        if b == batch
+                    )
+            if emit_split:
+                depth_set.add(draft_tokens)
+            depths_by_batch[batch] = tuple(sorted(depth_set, reverse=True))
+    return _SpeculativePackedSchedule(
+        emit_fused=emit_fused,
+        emit_split=emit_split,
+        sorted_packed=sorted_packed,
+        proposal_batches=proposal_batches,
+        proposal_depths_by_batch=depths_by_batch,
+    )
+
+
+def _speculative_packed_graph_count(
+    packed_shapes: tuple[tuple[int, int], ...],
+    schedule: str,
+) -> int:
+    """Return the count of fused, proposal, and verification packed speculative graphs."""
+    return _plan_speculative_packed_schedule(packed_shapes, schedule).graph_count
+
+
+@dataclass
+class _SharedSplitBuffers:
+    """Shared host-visible and persistent bridge storage across one or both speculation catalogs."""
+
+    confidence: object = None
+    prefix_limits: torch.Tensor | None = None
+    grammar_drafts: torch.Tensor | None = None
+    grammar_mask: torch.Tensor | None = None
+    storages: list = field(default_factory=list)
+    host_resources: list = field(default_factory=list)
+
+    @property
+    def device_resources(self) -> list:
+        resources = list(self.storages)
+        if self.grammar_mask is not None:
+            resources.append(self.grammar_mask)
+        return resources
+
+    @property
+    def split_proposal_storage_bytes(self) -> int:
+        """Deduplicated persistent device bytes across split storages (never double-counting aliased views)."""
+        ranges_by_storage: dict[tuple, list[tuple[int, int]]] = {}
+        fallback_total = 0
+        for storage in self.storages:
+            tensors = getattr(storage, "tensors", ())
+            if not tensors:
+                fallback_total += int(getattr(storage, "nbytes", 0))
+                continue
+            for tensor in tensors:
+                if tensor.nbytes == 0:
+                    continue
+                untyped = tensor.untyped_storage()
+                try:
+                    ptr = untyped.data_ptr() if tensor.device.type != "meta" else 0
+                except Exception:
+                    ptr = 0
+                key = (tensor.device, "ptr", ptr) if ptr else (tensor.device, "cdata", untyped._cdata)
+                start = tensor.storage_offset() * tensor.element_size()
+                ranges_by_storage.setdefault(key, []).append((start, start + tensor.nbytes))
+        total = fallback_total
+        for spans in ranges_by_storage.values():
+            spans.sort()
+            cur_start, cur_end = spans[0]
+            for start, end in spans[1:]:
+                if start <= cur_end:
+                    if end > cur_end:
+                        cur_end = end
+                else:
+                    total += cur_end - cur_start
+                    cur_start, cur_end = start, end
+            total += cur_end - cur_start
+        return total
+
+    @property
+    def packed_grammar_mask_bytes(self) -> int:
+        return 0 if self.grammar_mask is None else self.grammar_mask.nbytes
+
+
+def _validate_shared_packed_grammar_buffers(
+    grammar_drafts: torch.Tensor | None,
+    grammar_mask: torch.Tensor | None,
+    *,
+    max_split_batch: int,
+    draft_tokens: int,
+    logical_width: int,
+    mask_words: int,
+) -> None:
+    if (grammar_drafts is None) != (grammar_mask is None):
+        raise ValueError("shared packed grammar drafts and mask buffers must be provided together")
+    if grammar_drafts is None:
+        return
+    if (
+        grammar_drafts.ndim != 2
+        or grammar_drafts.shape[0] < max_split_batch
+        or grammar_drafts.shape[1] != draft_tokens
+        or grammar_drafts.dtype != torch.int32
+        or not grammar_drafts.is_contiguous()
+    ):
+        raise ValueError("shared packed_grammar_drafts must be contiguous int32[max_batch, draft_tokens]")
+    if (
+        grammar_mask.ndim != 3
+        or grammar_mask.shape[0] < max_split_batch
+        or grammar_mask.shape[1] != logical_width
+        or grammar_mask.shape[2] != mask_words
+        or grammar_mask.dtype != torch.int32
+        or not grammar_mask.is_contiguous()
+    ):
+        raise ValueError(
+            "shared packed_grammar_mask must be contiguous int32[max_batch, width, mask_words]"
+        )
+
+
+def _allocate_shared_split_buffers(
+    config,
+    *,
+    all_packed: tuple[tuple[int, int], ...],
+    requests,
+    host_allocate,
+    buffers: dict,
+    device,
+    shared: _SharedSplitBuffers | None = None,
+) -> _SharedSplitBuffers:
+    """Allocate shared confidence, prefix-limit, and optional packed-grammar buffers once."""
+    state = _SharedSplitBuffers() if shared is None else shared
+    if not (config.draft_tokens and all_packed):
+        return state
+    slots = config.request_capacity
+    if state.confidence is None:
+        state.confidence = host_allocate("proposal_confidence", (2, slots, config.draft_tokens), torch.float32)
+        buffers["proposal_confidence"] = state.confidence.device_view
+    if state.prefix_limits is None:
+        state.prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
+        buffers["speculative_prefix_limits"] = state.prefix_limits
+    schedule = getattr(config, "speculative_schedule", "fused")
+    if schedule in ("split", "both") and getattr(config, "packed_grammar_mask", False):
+        max_split_batch = max(batch for batch, _ in all_packed)
+        logical_width = max(config.speculative_widths)
+        mask_words = requests.grammar_mask.shape[1]
+        _validate_shared_packed_grammar_buffers(
+            state.grammar_drafts,
+            state.grammar_mask,
+            max_split_batch=max_split_batch,
+            draft_tokens=config.draft_tokens,
+            logical_width=logical_width,
+            mask_words=mask_words,
+        )
+        if state.grammar_drafts is None:
+            drafts_handle = host_allocate("packed_grammar_drafts", (max_split_batch, config.draft_tokens), torch.int32)
+            state.grammar_drafts = drafts_handle.device_view
+            # Zero-initialize to deny all tokens until the runtime stages rows for each verification replay.
+            state.grammar_mask = torch.zeros((max_split_batch, logical_width, mask_words), dtype=torch.int32, device=device)
+            buffers.update(
+                packed_grammar_drafts=state.grammar_drafts,
+                packed_grammar_mask=state.grammar_mask,
+            )
+            state.host_resources.append(drafts_handle)
+    return state
+
+
+def _allocate_split_proposal_storage(
+    storage_cls,
+    max_batch: int,
+    max_width: int,
+    vocab_shard: int,
+    *,
+    device,
+    mass_blocks: int | None = None,
+    has_rotary_offsets: bool = False,
+    probability_dtype: torch.dtype = torch.float32,
+    scale_blocks: int | None = None,
+    existing_storages=(),
+):
+    """Allocate split proposal storage, aliasing probabilities across serialized wide/narrow catalogs."""
+    if probability_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("split proposal storage probabilities must be float32 or bfloat16")
+    if scale_blocks is not None and (type(scale_blocks) is not int or scale_blocks < 1):
+        raise ValueError("split proposal storage scale block count must be positive")
+    if (probability_dtype == torch.bfloat16) != (scale_blocks is not None):
+        raise ValueError("bfloat16 split proposal storage requires scale_blocks and vice versa")
+    if scale_blocks is not None and mass_blocks is not None:
+        raise ValueError("block-scaled split proposal storage cannot be combined with tile masses")
+    depth = max_width - 1
+    needed = max_batch * depth * vocab_shard
+    needed_bytes = needed * probability_dtype.itemsize
+    shared_probs = None
+    aliased_owners = []
+    for existing in existing_storages:
+        probs = getattr(existing, "probabilities", None)
+        if (
+            isinstance(probs, torch.Tensor)
+            and probs.device == torch.device(device)
+            and probs.is_contiguous()
+            and probs.nbytes >= needed_bytes
+            and probs.data_ptr() % probability_dtype.itemsize == 0
+        ):
+            if probs.dtype == probability_dtype:
+                shared_probs = probs.view(-1)[:needed].view(max_batch, depth, vocab_shard)
+            else:
+                shared_probs = (
+                    probs.view(torch.uint8)
+                    .reshape(-1)[:needed_bytes]
+                    .view(probability_dtype)
+                    .view(max_batch, depth, vocab_shard)
+                )
+            aliased_owners.append(existing)
+            break
+    shared_scales = None
+    if scale_blocks is not None:
+        needed_scales = max_batch * depth * scale_blocks
+        for existing in existing_storages:
+            scales = getattr(existing, "probability_block_scales", None)
+            if (
+                isinstance(scales, torch.Tensor)
+                and scales.dtype == torch.float32
+                and scales.device == torch.device(device)
+                and scales.is_contiguous()
+                and scales.numel() >= needed_scales
+            ):
+                shared_scales = scales.view(-1)[:needed_scales].view(max_batch, depth, scale_blocks)
+                if not any(owner is existing for owner in aliased_owners):
+                    aliased_owners.append(existing)
+                break
+    alloc_extra: dict = {}
+    if probability_dtype != torch.float32 or scale_blocks is not None:
+        alloc_extra["probability_dtype"] = probability_dtype
+        alloc_extra["scale_blocks"] = scale_blocks
+    if shared_probs is not None:
+        alloc_extra["probabilities"] = shared_probs
+    if shared_scales is not None:
+        alloc_extra["probability_block_scales"] = shared_scales
+    storage = storage_cls.allocate(
+        max_batch,
+        max_width,
+        vocab_shard,
+        device=device,
+        mass_blocks=mass_blocks,
+        has_rotary_offsets=has_rotary_offsets,
+        **alloc_extra,
+    )
+    register_alias = getattr(storage, "register_alias", None)
+    if callable(register_alias):
+        for owner in aliased_owners:
+            register_alias(owner)
+    return storage
+def _prepare_speculation_catalog(
+    config,
+    speculation,
+    *,
+    add,
+    buffers,
+    forward_inputs,
+    host_allocate,
+    device,
+    name_prefix: str = "",
+    speculative_shapes=None,
+    packed_speculative_shapes=None,
+    shared_buffers: _SharedSplitBuffers | None = None,
+):
     if speculation is None:
-        return None
+        return None if shared_buffers is None else shared_buffers.confidence
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
-    confidence = None
-    if config.draft_tokens:
+    schedule = getattr(config, "speculative_schedule", "fused")
+    packed_grammar_mask = getattr(config, "packed_grammar_mask", False)
+    raw_width1 = config.speculative_shapes if speculative_shapes is None else speculative_shapes
+    raw_packed = config.packed_speculative_shapes if packed_speculative_shapes is None else packed_speculative_shapes
+    plan = _plan_speculative_packed_schedule(
+        tuple(raw_packed),
+        schedule,
+        draft_tokens=config.draft_tokens,
+        is_dfly2=config.is_dfly2,
+    )
+    shared = _SharedSplitBuffers() if shared_buffers is None else shared_buffers
+    if config.draft_tokens and plan.sorted_packed:
+        if shared_buffers is None or shared.confidence is None or shared.prefix_limits is None:
+            raise ValueError(
+                "_prepare_speculation_catalog requires pre-allocated shared_buffers "
+                "from _prepare_speculation_catalogs()"
+            )
+        if schedule in ("split", "both") and packed_grammar_mask:
+            requests = getattr(speculation, "requests", None)
+            _validate_shared_packed_grammar_buffers(
+                shared.grammar_drafts,
+                shared.grammar_mask,
+                max_split_batch=max(batch for batch, _ in plan.sorted_packed),
+                draft_tokens=config.draft_tokens,
+                logical_width=max(config.speculative_widths),
+                mask_words=requests.grammar_mask.shape[1],
+            )
+            if shared.grammar_drafts is None or shared.grammar_mask is None:
+                raise ValueError(
+                    "_prepare_speculation_catalog requires pre-allocated packed_grammar_drafts "
+                    "and packed_grammar_mask from _prepare_speculation_catalogs()"
+                )
+    if config.draft_tokens and plan.sorted_packed:
         from ignition.components.capacity import proposal_shapes
-        from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+        from hyperflare_recipes.components.packed_speculation import (
+            PreparedPackedSpeculativeRound,
+            PreparedSplitProposalRound,
+            PreparedSplitVerifyRound,
+            SplitProposalStorage,
+        )
 
-        slots = config.request_capacity
-        confidence = host_allocate("proposal_confidence", (2, slots, config.draft_tokens), torch.float32)
-        buffers["proposal_confidence"] = confidence.device_view
-        prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
-        buffers["speculative_prefix_limits"] = prefix_limits
         packed_inputs = (
             *(field for field in forward_inputs if field != "query_lengths"),
             "speculative_prefix_limits",
         )
-        packed_batches = {batch for batch, _ in config.packed_speculative_shapes}
+        packed_batches = set(plan.proposal_batches)
         proposals = {}
         if config.is_dfly2:
             for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
                 if batch not in packed_batches:
                     continue
-                name = f"proposal{batch}x{depth + 1}"
+                if not plan.emit_fused and depth != config.draft_tokens:
+                    continue
+                name = f"{name_prefix}proposal{batch}x{depth + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                     proposal_only=True)
                 source.prepare()
                 proposals[(batch, depth)] = source
         else:
-            for batch in sorted(packed_batches, reverse=True):
-                depths = sorted(
-                    {
-                        _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
-                        for b, packed_tokens in config.packed_speculative_shapes
-                        if b == batch
-                    },
-                    reverse=True,
-                )
+            for batch in plan.proposal_batches:
+                depths = plan.proposal_depths_by_batch[batch]
                 widest = depths[0]
-                widest_name = f"proposal{batch}x{widest + 1}"
+                widest_name = f"{name_prefix}proposal{batch}x{widest + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
                     proposal_only=True)
                 source.prepare()
                 proposals[(batch, widest)] = source
                 backbone = getattr(source, "draft", None)
                 for eff_drafts in depths[1:]:
-                    name = f"proposal{batch}x{eff_drafts + 1}"
+                    name = f"{name_prefix}proposal{batch}x{eff_drafts + 1}"
                     narrower = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
                         proposal_only=True, draft_backbone=backbone)
                     narrower.prepare()
                     proposals[(batch, eff_drafts)] = narrower
-    for batch, _ in reversed(config.speculative_shapes):
-        name = f"speculative{batch}x1"
+    for batch, _ in reversed(raw_width1):
+        name = f"{name_prefix}speculative{batch}x1"
         forward = PreparedParallelDraftRound(speculation, batch, 1, name)
         forward.prepare()
         add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
-    for batch, packed_tokens in sorted(config.packed_speculative_shapes,
-            key=lambda shape: (shape[1], shape[0]), reverse=True):
+    # Fused and unmasked split verification graphs sharing (batch, packed_tokens) reuse one target forward.
+    fused_targets = {}
+    if plan.emit_fused and config.draft_tokens and plan.sorted_packed:
         logical_width = max(config.speculative_widths)
-        eff_drafts = (
-            config.draft_tokens
-            if config.is_dfly2
-            else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+        for batch, packed_tokens in plan.sorted_packed:
+            eff_drafts = (
+                config.draft_tokens
+                if config.is_dfly2
+                else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+            )
+            eff_width = eff_drafts + 1
+            target_name = f"{name_prefix}verification{batch}x{eff_width}-tokens{packed_tokens}"
+            target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
+                generate_proposals=False, target_token_capacity=packed_tokens,
+                reported_verification_width=logical_width)
+            target.prepare()
+            fused_targets[(batch, packed_tokens)] = target
+            name = f"{name_prefix}packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+            forward = PreparedPackedSpeculativeRound(
+                proposals[(batch, eff_drafts)], target, shared.prefix_limits, shared.confidence.device_view,
+                name=name,
+            )
+            add(name, forward, "speculative", batch, logical_width, packed_inputs,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
+    if plan.emit_split and config.draft_tokens and plan.sorted_packed:
+        from hyperflare_recipes.components.paged_batch import RotaryBatch
+
+        logical_width = max(config.speculative_widths)
+        max_split_batch = plan.proposal_batches[0]
+        sample_source = proposals[(max_split_batch, config.draft_tokens)]
+        vocab_shard = sample_source.probability_shape[-1]
+        prob_dtype = getattr(sample_source, "probability_dtype", torch.float32)
+        scale_shape = getattr(sample_source, "probability_scale_shape", None)
+        scale_blocks = None if scale_shape is None else scale_shape[-1]
+        expected_block_scaled = getattr(speculation, "block_scaled_probabilities", None)
+        if expected_block_scaled is not None:
+            expected_prob_dtype = torch.bfloat16 if expected_block_scaled else torch.float32
+            if prob_dtype != expected_prob_dtype or (scale_blocks is not None) != bool(expected_block_scaled):
+                raise ValueError(
+                    f"realized proposal probability contract ({prob_dtype}, scale_blocks={scale_blocks}) "
+                    f"diverged from block_scaled_probabilities={expected_block_scaled}"
+                )
+        mass_blocks = (
+            sample_source.draft_mass_shape[-1]
+            if getattr(sample_source, "vocabulary_parallel", False)
+            else None
         )
-        eff_width = eff_drafts + 1
-        target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
-        target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
-            generate_proposals=False, target_token_capacity=packed_tokens,
-            reported_verification_width=logical_width)
-        target.prepare()
-        name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
-        forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
-            name=name)
-        add(name, forward, "speculative", batch, logical_width, packed_inputs,
-            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
-    return confidence
+        has_rotary = isinstance(getattr(sample_source, "validator", None), RotaryBatch)
+        split_storage = _allocate_split_proposal_storage(
+            SplitProposalStorage,
+            max_split_batch,
+            logical_width,
+            vocab_shard,
+            device=device,
+            mass_blocks=mass_blocks,
+            has_rotary_offsets=has_rotary,
+            probability_dtype=prob_dtype,
+            scale_blocks=scale_blocks,
+            existing_storages=shared.storages,
+        )
+        shared.storages.append(split_storage)
+        grammar_drafts = shared.grammar_drafts if packed_grammar_mask else None
+        grammar_mask = shared.grammar_mask if packed_grammar_mask else None
+        verify_inputs = (*packed_inputs, "packed_grammar_mask") if packed_grammar_mask else packed_inputs
+        for batch in plan.proposal_batches:
+            prop_name = f"{name_prefix}packed-proposal{batch}x{logical_width}-drafts{config.draft_tokens}"
+            prop_forward = PreparedSplitProposalRound(
+                proposals[(batch, config.draft_tokens)],
+                shared.prefix_limits,
+                shared.confidence.device_view,
+                split_storage,
+                name=prop_name,
+                packed_grammar_drafts=None if grammar_drafts is None else grammar_drafts[:batch],
+            )
+            add(prop_name, prop_forward, "speculative", batch, logical_width, packed_inputs,
+                enabled=True, packed_tokens=batch, draft_tokens=config.draft_tokens,
+                confidence_width=config.draft_tokens)
+        for batch, packed_tokens in plan.sorted_packed:
+            eff_drafts = (
+                config.draft_tokens
+                if config.is_dfly2
+                else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+            )
+            eff_width = eff_drafts + 1
+            if (grammar_mask is not None or not plan.emit_fused) and batch > 1:
+                # Keep the full published SplitProposalStorage row stride on batched
+                # split verifiers (all masked verifiers, and unmasked split-only verifiers
+                # where no fused target is reused) so PreparedSplitVerifyRound's
+                # .contiguous() stays zero-copy on SplitProposalStorage.probabilities/drafts.
+                eff_width = logical_width
+            target = fused_targets.get((batch, packed_tokens)) if grammar_mask is None else None
+            if target is None:
+                target_name = f"{name_prefix}split-verification{batch}x{eff_width}-tokens{packed_tokens}"
+                target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
+                    generate_proposals=False, target_token_capacity=packed_tokens,
+                    reported_verification_width=logical_width,
+                    packed_grammar_mask=None if grammar_mask is None else grammar_mask[:batch])
+                target.prepare()
+            verify_name = f"{name_prefix}packed-verify{batch}x{logical_width}-drafts{config.draft_tokens}-tokens{packed_tokens}"
+            verify_forward = PreparedSplitVerifyRound(
+                target,
+                shared.prefix_limits,
+                split_storage,
+                proposal_width=logical_width,
+                name=verify_name,
+            )
+            add(verify_name, verify_forward, "speculative", batch, logical_width, verify_inputs,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=config.draft_tokens,
+                confidence_width=0)
+    return shared.confidence
+
+
+def _prepare_speculation_catalogs(
+    config,
+    speculation,
+    narrow_speculation,
+    *,
+    add,
+    buffers,
+    requests,
+    forward_inputs,
+    host_allocate,
+    device,
+    shared_buffers: _SharedSplitBuffers | None = None,
+):
+    """Register wide and optional dual-catalog narrow speculation graphs sharing host-visible split buffers."""
+    all_packed = (
+        *(config.packed_speculative_shapes if speculation is not None else ()),
+        *(config.narrow_packed_speculative_shapes if narrow_speculation is not None else ()),
+    )
+    shared = _allocate_shared_split_buffers(
+        config,
+        all_packed=all_packed,
+        requests=requests,
+        host_allocate=host_allocate,
+        buffers=buffers,
+        device=device,
+        shared=shared_buffers,
+    )
+    confidence = _prepare_speculation_catalog(
+        config,
+        speculation,
+        add=add,
+        buffers=buffers,
+        forward_inputs=forward_inputs,
+        host_allocate=host_allocate,
+        device=device,
+        shared_buffers=shared,
+    )
+    if narrow_speculation is None:
+        return confidence
+    return _prepare_speculation_catalog(
+        config,
+        narrow_speculation,
+        add=add,
+        buffers=buffers,
+        forward_inputs=forward_inputs,
+        host_allocate=host_allocate,
+        device=device,
+        name_prefix="narrow-",
+        speculative_shapes=config.narrow_speculative_shapes,
+        packed_speculative_shapes=config.narrow_packed_speculative_shapes,
+        shared_buffers=shared,
+    )
 
 
 def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> bool:
@@ -573,6 +1250,27 @@ def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> boo
         if ((capacity // 2) * 5120) % align != 0:
             return False
     return True
+
+
+def _peer_storage_owned_bytes(peer_storage) -> int:
+    owned = getattr(peer_storage, "owned", None)
+    return sum(owned.values()) if isinstance(owned, Mapping) else 0
+
+
+def _prepare_narrow_resume_catalog(
+    config, weights, requests, pool, inputs, completion, frame, sequence, *,
+    runtime, vocabulary_runtime, coordinator, session, workspace, add, resume_inputs,
+):
+    """Construct cached-prefix resume graphs with the narrow TP vocabulary layout."""
+    for capacity in config.narrow_batch_capacities:
+        name = f"narrow-resume{capacity}"
+        forward = PreparedResume(
+            weights, requests, pool, inputs, completion, frame, sequence,
+            rows=capacity, runtime=runtime, vocabulary_runtime=vocabulary_runtime,
+            coordinator=coordinator, session=session, name=name,
+            logits_dtype=torch.float32, workspace=workspace,
+        )
+        add(name, forward, "resume", capacity, 1, resume_inputs, enabled=True)
 
 
 def _prefill_dma_tokens(config) -> int:
@@ -618,7 +1316,7 @@ def _prefill_dma_tokens(config) -> int:
 
 def _collective_runtimes(config, group, device, *, coordinator, core_storage, verification_samples):
     """Share one RoCE channel across ordered graph collectives on separate hosts."""
-    if len(config.devices) == 1:
+    if len(config.devices) == 1 or config.dp_ep:
         return None, None, None, None, None
     tokens = max(config.prefill_chunk_size, config.decode_tokens, config.request_capacity * config.draft_block_size)
     sample_rows = max(verification_samples, config.request_capacity * config.draft_block_size)
@@ -681,6 +1379,138 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         columns=local_vocab * len(config.devices), ipc=ipc) if (config.dspark and not config.is_dfly2) else None)
     result = create_result_broadcast_runtime(group, device, layouts=layouts, ipc=ipc) if layouts else None
     return collective, prefill, vocabulary, result, draft_vocabulary
+
+
+class NarrowCollectiveRuntimes(NamedTuple):
+    """Compact TP-Attention and sampling PCIe collectives for dual-mode ``narrow-*`` graphs."""
+
+    collective: Any = None
+    prefill: Any = None
+    vocabulary: Any = None
+    result: Any = None
+    draft_vocabulary: Any = None
+    context: Any = None
+    sampling: Any = None
+    logprob: Any = None
+
+    def resources(self) -> tuple[Any, ...]:
+        """Return runtimes in the retention order expected by ``PreparedModel.resources``."""
+        return (
+            self.collective,
+            self.prefill,
+            self.vocabulary,
+            self.draft_vocabulary,
+            self.result,
+            self.sampling,
+            self.logprob,
+            self.context,
+        )
+
+    def close_resources(self) -> tuple[Any, ...]:
+        """Return runtimes in the teardown order expected by ``PreparedModel.close_resources``."""
+        return (
+            self.sampling,
+            self.logprob,
+            self.result,
+            self.prefill,
+            self.context,
+            self.vocabulary,
+            self.draft_vocabulary,
+            self.collective,
+        )
+
+
+def _narrow_collective_runtimes(
+    config,
+    group,
+    device,
+    *,
+    coordinator,
+    core_storage,
+    verification_samples: int,
+    max_prefill_samples: int = 1,
+    max_packed_prefill_tokens: int = 0,
+) -> NarrowCollectiveRuntimes:
+    """Allocate compact TP-Attention + VP-sampling collectives for dual-mode ``narrow-*`` graphs."""
+    if not config.dp_ep_narrow_enabled:
+        return NarrowCollectiveRuntimes()
+    world = len(config.devices)
+    narrow_vp = config.narrow_vocabulary_parallel_sampling
+    narrow_batch = config.narrow_max_batch
+    layouts = ()
+    if config.dspark and narrow_batch > 0:
+        from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast
+        from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+        layouts = (SpeculativeAcceptance.broadcast_layout(narrow_batch, max(config.speculative_widths)),)
+        if config.draft_tokens:
+            layouts += (PreparedDraftBlockBroadcast.broadcast_layout(narrow_batch, config.draft_tokens),)
+    _, local_vocab = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
+    if coordinator is not None and coordinator.spans_hosts:
+        raise ValueError("--dp-ep narrow collectives require single-host PCIe GPUs")
+    sizing = config.narrow_sizing
+    assert sizing is not None
+    ipc = core_storage.peer_storage
+    collective = create_all_reduce_runtime(
+        group, device, max_tokens=sizing.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc
+    )
+    prefill = (
+        create_dma_all_reduce_runtime(
+            group, device, max_tokens=sizing.dma_prefill_max_tokens, hidden_size=5120, ipc=ipc
+        )
+        if sizing.dma_prefill_max_tokens > 0 else None
+    )
+    eff_verification_samples = max(verification_samples, sizing.verification_samples)
+    eff_prefill_samples = max(max_prefill_samples, sizing.max_prefill_samples)
+    eff_packed_prefill_tokens = max(max_packed_prefill_tokens, sizing.max_packed_prefill_tokens)
+    sampling = logprob = None
+    if narrow_vp:
+        vocab_rows = max(sizing.vocab_rows_vp, eff_prefill_samples)
+        vocabulary = create_all_gather_runtime(
+            group, device, max_rows=vocab_rows,
+            columns=local_vocab * world * 2, ipc=ipc,
+        )
+        draft_vocabulary = None
+        sampling = create_all_gather_runtime(
+            group, device, max_rows=eff_verification_samples,
+            columns=64 * world, ipc=ipc,
+        )
+        logprob = create_all_gather_runtime(
+            group, device, max_rows=eff_verification_samples,
+            columns=512 * world, ipc=ipc,
+        )
+    else:
+        sample_rows = max(sizing.sample_rows_non_vp, eff_verification_samples, eff_prefill_samples)
+        vocabulary = create_all_gather_runtime(
+            group, device, max_rows=sample_rows,
+            columns=local_vocab * world * 2, ipc=ipc,
+        )
+        draft_vocabulary = (
+            create_all_gather_runtime(
+                group, device, max_rows=sample_rows,
+                columns=local_vocab * world, ipc=ipc,
+            )
+            if config.dspark else None
+        )
+    result = create_result_broadcast_runtime(group, device, layouts=layouts, ipc=ipc) if layouts else None
+    context = (
+        create_all_gather_runtime(
+            group, device,
+            max_rows=max(sizing.context_rows, eff_packed_prefill_tokens),
+            columns=5120, ipc=ipc,
+        )
+        if config.dspark and 5120 % (world * 64) == 0 else None
+    )
+    return NarrowCollectiveRuntimes(
+        collective=collective,
+        prefill=prefill,
+        vocabulary=vocabulary,
+        result=result,
+        draft_vocabulary=draft_vocabulary,
+        context=context,
+        sampling=sampling,
+        logprob=logprob,
+    )
 
 
 def _release_dynamic_regions(core_storage, unbacked_dynamic):
@@ -1566,6 +2396,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if lcm_shards is None:
         lcm_shards = core_snapshot.current_lcm_shards()
     if lcm_shards is not None:
+        if config.dp_ep:
+            raise ValueError("lcm_shards cannot accompany dp_ep")
         from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 
         EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
@@ -1577,8 +2409,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
     coordinator = CollectivePreparation(group) if group is not None else None
+    if config.dp_ep and coordinator is not None and coordinator.spans_hosts:
+        raise ValueError("--dp-ep requires single-host PCIe GPUs and does not support multi-host or RoCE placements")
     load_engram_full = (
         shard.world_size > 1
+        and not config.dp_ep
         and not config.tiered_moe_offload.enabled
         and max(config.prefill_capacities, default=0) >= 512
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
@@ -1591,6 +2426,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if config.trellismx_source is not None
         else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
     )
+    if config.dp_ep and tmx_source is not None:
+        raise ValueError("TrellisMX sidecars cannot accompany dp_ep")
     model_tag = trellismx_predictor_model_tag(tmx_source)
     offload_params = config.tiered_moe_offload
     if tmx_source is not None and offload_params.enabled:
@@ -1635,7 +2472,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
-                                    trellismx_source=tmx_source)
+                                    trellismx_source=tmx_source,
+                                    dp_ep=config.dp_ep,
+                                    ep_expert_layout=config.ep_expert_layout,
+                                    dp_ep_narrow=config.dp_ep_narrow_enabled,
+                                    narrow_vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -1691,9 +2532,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
     frame = torch.zeros(1, dtype=torch.int32, device=device)
+    tables_shard = TensorParallelShard(0, 1) if config.dp_ep else shard
     tables = Tables.prepare(manifest, weights.config, tokens=max(config.prefill_chunk_size, config.decode_tokens),
         device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress,
-        shard=shard, lcm_shards=lcm_shards)
+        shard=tables_shard, lcm_shards=None if config.dp_ep else lcm_shards)
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -1742,12 +2584,56 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             logprob_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=core_storage.peer_storage))
+        ep_max_local = config.ep_max_local_tokens
+        ep_collective = (
+            create_ep_all_to_all_runtime(
+                group,
+                device,
+                max_local_tokens=ep_max_local,
+                hidden_size=weights.config.text["hidden_size"],
+                local_experts=weights.config.text["n_routed_experts"] // shard.world_size,
+                topk=weights.config.text["num_experts_per_tok"],
+                dispatch_codec=config.ep_dispatch_codec,
+                combine_codec=config.ep_combine_codec,
+                expert_layout=config.ep_expert_layout,
+                num_banks=EP_NUM_BANKS,
+                ipc=core_storage.peer_storage,
+            )
+            if (config.dp_ep and shard.world_size > 1)
+            else None
+        )
+        draft_ep_collective = (
+            create_ep_all_to_all_runtime(
+                group,
+                device,
+                max_local_tokens=min(max(1, config.request_capacity * config.draft_block_size), EP_MAX_LOCAL_TOKENS),
+                hidden_size=weights.config.text["hidden_size"],
+                local_experts=weights.config.draft.experts // shard.world_size,
+                topk=weights.config.draft.top_k,
+                dispatch_codec=config.ep_dispatch_codec,
+                combine_codec=config.ep_combine_codec,
+                expert_layout=config.ep_expert_layout,
+                num_banks=EP_NUM_BANKS,
+                ipc=core_storage.peer_storage,
+            )
+            if (config.dp_ep and config.dspark and not config.is_dfly2 and shard.world_size > 1)
+            else None
+        )
         tables = replace(tables, readiness_runtime=collective)
         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
         if tmx_source is not None:
             tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
+        if config.dp_ep:
+            tuning_payload["dp_ep"] = True
+            tuning_payload["ep_dispatch_codec"] = config.ep_dispatch_codec
+            tuning_payload["ep_combine_codec"] = config.ep_combine_codec
+            tuning_payload["ep_expert_layout"] = config.ep_expert_layout
+            if config.ep_hetero_recv_tokens > 0:
+                tuning_payload["ep_hetero_recv_tokens"] = config.ep_hetero_recv_tokens
+            if config.dp_ep_narrow_max_fleet_concurrency > 0:
+                tuning_payload["dp_ep_narrow_max_fleet_concurrency"] = config.dp_ep_narrow_max_fleet_concurrency
         if dfly_identity is not None:
             tuning_payload["speculative_method"] = "dfly2"
             tuning_payload["dfly2"] = dfly_identity
@@ -1767,16 +2653,86 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
         examples = {}
+        scratch_examples = {} if config.dp_ep_narrow_enabled else None
         candidate_tokens = config.prefill_chunk_size
         if (weights.config.decoder_start is not None
                 and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
             candidate_tokens = max(min(candidate_tokens, 128), config.packed_prefill_max_tokens)
+        scratch_world = 1 if config.dp_ep else shard.world_size
         prefill_storage = Scratch.allocate(config.prefill_chunk_size, config.packed_prefill_max_batch,
-            shard.world_size, device, candidate_tokens=candidate_tokens)
-        scored_storage = (Scratch.allocate(config.prefill_chunk_size, 1, shard.world_size, device,
+            scratch_world, device, candidate_tokens=candidate_tokens, examples=scratch_examples)
+        scored_storage = (Scratch.allocate(config.prefill_chunk_size, 1, scratch_world, device,
             candidate_tokens=config.prefill_chunk_size)
             if config.prompt_logprobs else None)
-        decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, shard.world_size, device)
+        decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, scratch_world, device,
+            examples=scratch_examples)
+        narrow_weights = (
+            weights.for_narrow(vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling)
+            if config.dp_ep_narrow_enabled else None
+        )
+        narrow_packed_prefill_catalog = config.narrow_packed_prefill_shapes
+        max_narrow_prefill_samples = max(
+            (batch for batch, _, _ in narrow_packed_prefill_catalog),
+            default=1,
+        )
+        max_narrow_packed_prefill_tokens = max(
+            (packed for _, _, packed in narrow_packed_prefill_catalog),
+            default=0,
+        )
+        narrow_verification_samples = (
+            config.narrow_max_batch * max(config.speculative_widths)
+            if config.dp_ep_narrow_enabled else 0
+        )
+        narrow_peer_before = _peer_storage_owned_bytes(core_storage.peer_storage)
+        narrow_collectives = _narrow_collective_runtimes(
+            config, group, device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            verification_samples=narrow_verification_samples,
+            max_prefill_samples=max_narrow_prefill_samples,
+            max_packed_prefill_tokens=max_narrow_packed_prefill_tokens,
+        )
+        narrow_collective_slab_bytes = max(
+            0, _peer_storage_owned_bytes(core_storage.peer_storage) - narrow_peer_before
+        )
+        narrow_tables = None
+        narrow_ep_rank = None
+        if config.dp_ep_narrow_enabled:
+            from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+
+            narrow_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size)
+            narrow_columns = persistent_copy(torch.tensor(
+                [head * 256 + column for head in narrow_heads for column in range(256)],
+                dtype=torch.int64,
+                device=device,
+            ))
+            record_numeric_tensor(narrow_columns)
+            narrow_ep_rank = persistent_copy(
+                torch.tensor([shard.rank], dtype=torch.int32, device=device)
+            )
+            record_numeric_tensor(narrow_ep_rank)
+            narrow_tables = replace(
+                tables,
+                shard=shard,
+                columns=narrow_columns,
+                readiness_runtime=narrow_collectives.collective,
+            )
+        narrow_examples = {}
+        narrow_prefill_storage = narrow_decoder_storage = None
+        if config.dp_ep_narrow_enabled:
+            narrow_candidate_tokens = config.prefill_chunk_size
+            if (weights.config.decoder_start is not None
+                    and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
+                narrow_candidate_tokens = max(min(narrow_candidate_tokens, 128), max_narrow_packed_prefill_tokens)
+            # Wide and narrow graphs are declared serially; share scratch backing, not operator examples.
+            narrow_prefill_storage = Scratch.allocate(
+                config.prefill_chunk_size, max_narrow_prefill_samples, shard.world_size, device,
+                candidate_tokens=narrow_candidate_tokens, examples=scratch_examples,
+            )
+            narrow_decoder_storage = Scratch.allocate(
+                config.narrow_decode_tokens, narrow_verification_samples, shard.world_size, device,
+                examples=scratch_examples,
+            )
         vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = feature_pool = None
         if weights.vision is not None and config.image_concurrency > 0:
             vision_inputs = VisionInputs.allocate(device, patches=max(PATCH_CAPACITIES))
@@ -1795,7 +2751,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             kv_runtime=kv_collective, examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
-            dfly2=config.is_dfly2)
+            dfly2=config.is_dfly2,
+            dp_ep=config.dp_ep,
+            ep_runtime=ep_collective,
+            draft_ep_runtime=draft_ep_collective,
+            ep_dispatch_codec=config.ep_dispatch_codec,
+            ep_hetero_recv_tokens=config.ep_hetero_recv_tokens)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -1818,8 +2779,29 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             partial(PreparedContext, runtime=context_collective, coordinator=coordinator)
             if context_collective is not None else PreparedContext
         )
+        narrow_decoder_factory = narrow_draft_factory = narrow_context_factory = None
+        if config.dp_ep_narrow_enabled:
+            narrow_decoder_factory, narrow_draft_factory = _forward_factories(
+                config.mla_compute_mode,
+                vision=vision_state,
+                draft_vocabulary_runtime=narrow_collectives.draft_vocabulary,
+                kv_runtime=None,
+                examples=narrow_examples,
+                row_shard_prefill=False,
+                row_shard_attention=False,
+                dfly2=False,
+                dp_ep=False,
+                ep_local_only=True,
+                ep_expert_layout=config.ep_expert_layout,
+                ep_rank_tensor=narrow_ep_rank,
+            )
+            narrow_context_factory = (
+                partial(_CONTEXT, runtime=narrow_collectives.context, coordinator=coordinator)
+                if narrow_collectives.context is not None else _CONTEXT
+            )
         forwards, signatures, metadata, scratch = {}, {}, {}, {}
         speculation = None
+        narrow_speculation = None
         if config.dspark:
             from hyperflare_recipes.components.dspark import DSparkForwards, SpeculativePreparation
 
@@ -1831,6 +2813,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
                 vocabulary_parallel_sampling=use_vp_sampling,
+                block_scaled_probabilities=block_scaled_proposal_probabilities_enabled(
+                    is_dfly2=config.is_dfly2,
+                    vocabulary_parallel_sampling=use_vp_sampling,
+                    markov_head_quantization=config.markov_head_quantization,
+                ),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,
@@ -1840,8 +2827,37 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
                 logit_offset=1 if config.is_dfly2 else 0)
+            if config.dp_ep_narrow_enabled:
+                narrow_speculation = SpeculativePreparation(
+                    narrow_weights, narrow_tables, pool, requests, inputs, narrow_decoder_storage,
+                    draft_tokens=config.draft_tokens,
+                    completion=completion, frame=frame, sequence=sequence,
+                    session=session, workspace=arena,
+                    runtime=narrow_collectives.collective, vocabulary_runtime=narrow_collectives.vocabulary,
+                    markov_runtime=None, coordinator=coordinator, result_runtime=narrow_collectives.result,
+                    block_proposal_broadcast=True,
+                    vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling,
+                    block_scaled_probabilities=block_scaled_proposal_probabilities_enabled(
+                        is_dfly2=config.is_dfly2,
+                        vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling,
+                        markov_head_quantization=config.markov_head_quantization,
+                    ),
+                    sampling_runtime=narrow_collectives.sampling, logprob_runtime=narrow_collectives.logprob,
+                    forwards=DSparkForwards(
+                        narrow_decoder_factory, DraftScratch,
+                        narrow_context_factory,
+                        narrow_draft_factory,
+                        PreparedMarkov,
+                    ),
+                    block_size=None,
+                    logit_offset=0,
+                    rng=speculation.rng,
+                    generation=speculation.generation,
+                    offset=speculation.offset,
+                )
 
-    scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
+    scoring = PromptScoring.allocate(config, device, buffers, frame=frame,
+        group=None if config.dp_ep else group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     del manifest
     modes = serving_modes(config.dspark, config.mtp_only)
@@ -1854,31 +2870,63 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     terminal_capacities = frozenset(
         terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
     )
+    narrow_terminal_capacities = (
+        frozenset(terminal_prefill_capacities(config.narrow_prefill_capacities, has_terminal_op=has_terminal_prefill))
+        if config.dp_ep_narrow_enabled else frozenset()
+    )
+    wide_packed_graph_count = _speculative_packed_graph_count(
+        config.packed_speculative_shapes if config.draft_tokens else (),
+        config.speculative_schedule,
+    )
+    narrow_packed_graph_count = _speculative_packed_graph_count(
+        config.narrow_packed_speculative_shapes if config.draft_tokens else (),
+        config.speculative_schedule,
+    )
+    narrow_count = (
+        len(config.narrow_batch_capacities)
+        + len(config.narrow_prefill_capacities)
+        + len(narrow_terminal_capacities)
+        + len(narrow_packed_prefill_catalog)
+        + len(config.narrow_speculative_shapes)
+        + narrow_packed_graph_count
+        if config.dp_ep_narrow_enabled else 0
+    )
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
                            + len(terminal_capacities)
                            + len(config.packed_prefill_shapes)
                            + 4 * len(config.batch_capacities))
-             + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
-             + (len(config.batch_capacities) if False in modes else 0))
+             + len(config.speculative_shapes) + wide_packed_graph_count
+             + (len(config.batch_capacities) if False in modes else 0)
+             + narrow_count)
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
+    split_buffers = _SharedSplitBuffers()
     with phase(progress, "Construct graph catalog", total=count) as stage:
-        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None):
+        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None,
+                confidence_width=None):
             nonlocal catalog_previous
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
             forwards[name] = forward
+            resolved_confidence_width = (
+                (draft_tokens if "speculative_prefix_limits" in fields else 0)
+                if confidence_width is None
+                else confidence_width
+            )
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,
-                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0)
+                confidence_width=resolved_confidence_width)
             allocated = torch.cuda.memory_allocated(device)
             catalog_bytes[kind] = catalog_bytes.get(kind, 0) + allocated - catalog_previous
             catalog_previous = allocated
             stage.update(advance=1)
 
+        batch_shard = TensorParallelShard(0, 1) if config.dp_ep else shard
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -1919,7 +2967,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             coordinator=coordinator, session=session, name=name, workspace=arena,
                             encoder_only=encoder_only,
                             lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
-                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
+                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=batch_shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
                             )
@@ -1964,7 +3012,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     lookahead_inputs=None,
                 )
                 batch = PreparedBatch(
-                    inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
+                    inputs, requests, metadata[name], mode="prefill", shard=batch_shard, pool=pool,
                     input_vocabulary=None,
                     validate_prefill=None,
                 )
@@ -1979,9 +3027,102 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     name, forward, "terminal_prefill", batch_rows, req_tokens,
                     forward_inputs, enabled=enabled, packed_tokens=packed_tokens,
                 )
-        confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
+        if config.dp_ep_narrow_enabled:
+            _prepare_narrow_resume_catalog(
+                config, narrow_weights, requests, pool, inputs, completion, frame, sequence,
+                runtime=narrow_collectives.collective, vocabulary_runtime=narrow_collectives.vocabulary,
+                coordinator=coordinator, session=session, workspace=arena, add=add,
+                resume_inputs=resume_inputs,
+            )
+            for capacity in config.narrow_prefill_capacities:
+                variants = (
+                    (("prefill", True, False), ("terminal_prefill", False, True))
+                    if capacity in narrow_terminal_capacities
+                    else (("prefill", False, True),)
+                )
+                for graph_kind, encoder_only, sample in variants:
+                    name = f"narrow-{graph_kind}{capacity}"
+                    metadata[name] = Metadata.allocate(
+                        capacity, 1, blocks, device, steering=has_steering,
+                    )
+                    scratch[name] = narrow_prefill_storage.rows(capacity, 1)
+                    use_narrow_prefill_collective = (
+                        narrow_collectives.prefill is not None and capacity >= 512
+                    )
+                    decoder = narrow_decoder_factory(
+                        narrow_weights, narrow_tables, scratch[name], metadata[name], pool,
+                        mode="prefill",
+                        scoring=None,
+                        runtime=narrow_collectives.prefill if use_narrow_prefill_collective else narrow_collectives.collective,
+                        suffix_runtime=narrow_collectives.collective if use_narrow_prefill_collective else None,
+                        vocabulary_runtime=narrow_collectives.vocabulary,
+                        coordinator=coordinator, session=session, name=name, workspace=arena,
+                        encoder_only=encoder_only,
+                        lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                    )
+                    batch = PreparedBatch(
+                        inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
+                        input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                        validate_prefill=vision_state.validate_prefill if vision_state is not None else None,
+                    )
+                    forward = PreparedGeneration(
+                        decoder, batch, completion, frame, sequence, runtime=narrow_collectives.collective,
+                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                        context_factory=narrow_context_factory,
+                        sample=sample,
+                    )
+                    fields = (
+                        (*forward_inputs, "vision_token_indices", "vision_feature_slot")
+                        if vision_state is not None
+                        else forward_inputs
+                    )
+                    if graph_kind == "prefill" and lookahead_inputs is not None:
+                        fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                    add(name, forward, graph_kind, 1, capacity, fields, enabled=True)
+            for batch_rows, req_tokens, packed_tokens in narrow_packed_prefill_catalog:
+                name = f"narrow-{packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens)}"
+                metadata[name] = Metadata.allocate(
+                    packed_tokens, batch_rows, blocks, device, max_query_tokens=req_tokens,
+                    steering=has_steering,
+                )
+                scratch[name] = narrow_prefill_storage.rows(packed_tokens, batch_rows)
+                decoder = narrow_decoder_factory(
+                    narrow_weights, narrow_tables, scratch[name], metadata[name], pool,
+                    mode="prefill",
+                    scoring=None,
+                    runtime=(
+                        narrow_collectives.prefill
+                        if (narrow_collectives.prefill is not None and packed_tokens >= 512)
+                        else narrow_collectives.collective
+                    ),
+                    suffix_runtime=None,
+                    vocabulary_runtime=narrow_collectives.vocabulary,
+                    coordinator=coordinator, session=session, name=name, workspace=arena,
+                    encoder_only=False,
+                    lookahead_inputs=None,
+                )
+                batch = PreparedBatch(
+                    inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
+                    input_vocabulary=None,
+                    validate_prefill=None,
+                )
+                forward = PreparedGeneration(
+                    decoder, batch, completion, frame, sequence, runtime=narrow_collectives.collective,
+                    coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                    context_factory=narrow_context_factory,
+                    sample=True,
+                )
+                add(
+                    name, forward, "terminal_prefill", batch_rows, req_tokens,
+                    forward_inputs, enabled=True, packed_tokens=packed_tokens,
+                )
+        confidence = _prepare_speculation_catalogs(
+            config, speculation, narrow_speculation,
+            add=add, buffers=buffers, requests=requests,
             forward_inputs=forward_inputs,
-            host_allocate=core_storage.host_allocate, device=device)
+            host_allocate=core_storage.host_allocate, device=device,
+            shared_buffers=split_buffers,
+        )
         if vision_state is not None:
             vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
             for capacity in reversed(PATCH_CAPACITIES):
@@ -1991,8 +3132,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     session=session, workspace=arena, name=name)
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
-        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -2001,7 +3140,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, logits_dtype=torch.float32,
-                    workspace=arena)
+                    workspace=arena, gather=not config.dp_ep)
                 add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
@@ -2031,15 +3170,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         if speculation is not None:
             speculation.release_examples()
+        if narrow_speculation is not None:
+            narrow_speculation.release_examples()
         metadata.clear()
         scratch.clear()
         examples.clear()
+        if scratch_examples is not None:
+            scratch_examples.clear()
+        narrow_examples.clear()
         vision_max = vision_storage = None
         prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+        narrow_prefill_storage = narrow_decoder_storage = None
         arena.release_preparation()
         release_unused()
+        capture_collective = collective if collective is not None else narrow_collectives.collective
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-            pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
+            pool=graph_pool, collective=capture_collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
             compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
@@ -2083,6 +3229,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
+    ep_runtimes = tuple(c for c in (ep_collective, draft_ep_collective) if c is not None)
+    if ep_runtimes:
+        for runtime in ep_runtimes:
+            if hasattr(runtime, "reset_state"):
+                runtime.reset_state()
+        torch.cuda.synchronize(device)
+        if group is not None:
+            torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
@@ -2104,6 +3258,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "mla_compute_mode": config.mla_compute_mode,
         "row_shard_prefill": config.row_shard_prefill,
         "row_shard_attention": config.row_shard_attention,
+        "dp_ep": config.dp_ep,
+        "ep_dispatch_codec": config.ep_dispatch_codec if config.dp_ep else None,
+        "ep_combine_codec": config.ep_combine_codec if config.dp_ep else None,
+        "ep_expert_layout": config.ep_expert_layout if config.dp_ep else None,
+        "ep_max_local_tokens": ep_max_local if config.dp_ep else 0,
+        "ep_hetero_recv_tokens": config.ep_hetero_recv_tokens if config.dp_ep else 0,
+        "dp_ep_narrow_max_fleet_concurrency": config.dp_ep_narrow_max_fleet_concurrency if config.dp_ep else 0,
+        "ep_slab_bytes": sum(getattr(r, "slab_bytes", 0) for r in ep_runtimes),
+        "narrow_collective_slab_bytes": narrow_collective_slab_bytes,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -2111,7 +3274,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "vocabulary_parallel_sampling": use_vp_sampling,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
-        "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * 264
+        "proposal_probabilities_dtype": (
+            ("bfloat16" if getattr(speculation, "block_scaled_probabilities", False) else "float32")
+            if config.dspark else None
+        ),
+        "offloaded_bytes": sum(tables.partition(ordinal, tables_shard.rank).rows * 264
                                for ordinal in range(len(tables.sources))),
         "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
@@ -2127,6 +3294,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if scoring is not None:
         memory.update(scoring.memory_report())
     memory["draft_prefix_selection"] = config.draft_prefix_selection
+    memory["speculative_schedule"] = config.speculative_schedule
+    memory["packed_grammar_mask"] = config.packed_grammar_mask
+    memory["split_proposal_storage_bytes"] = split_buffers.split_proposal_storage_bytes
+    memory["packed_grammar_mask_bytes"] = split_buffers.packed_grammar_mask_bytes
     if config.dspark:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(
@@ -2136,7 +3307,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             packed_speculative_shapes=config.packed_speculative_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
             packed_speculative_graphs=len(config.packed_speculative_shapes))
-    disposable = [tables.buffers()]
+        if config.dp_ep_narrow_enabled:
+            memory.update(
+                narrow_graphs=sum(1 for name in graphs if name.startswith("narrow-")),
+                narrow_prefill_capacities=config.narrow_prefill_capacities,
+                narrow_packed_prefill_shapes=config.narrow_packed_prefill_shapes,
+                narrow_speculative_shapes=config.narrow_speculative_shapes,
+                narrow_packed_speculative_shapes=config.narrow_packed_speculative_shapes,
+            )
+    split_device_resources = split_buffers.device_resources
+    disposable = [tables.buffers(), *split_device_resources]
     if repack_scratch is not None:
         disposable.append(repack_scratch)
     if vision_state is not None:
@@ -2149,20 +3329,29 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     weight_components = ("embedding", "norm", "head", "vision", "draft")
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    if weights.narrow is not None:
+        weight_components += ("narrow",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges()),
+                           *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges(),
+                           *(z for r in ep_runtimes if hasattr(r, "zero_ranges") for z in r.zero_ranges())),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
-        resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
+        resources=(scoring, weights, narrow_weights, tables, narrow_tables, narrow_ep_rank, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, coordinator, speculation, confidence,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective,
+            *narrow_collectives.resources(),
+            coordinator, speculation, narrow_speculation, confidence,
+            *split_device_resources, *split_buffers.host_resources,
+            *ep_runtimes,
             vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective,
+             *narrow_collectives.close_resources(),
+             collective, *ep_runtimes, *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model

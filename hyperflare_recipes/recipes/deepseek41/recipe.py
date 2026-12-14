@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, ClassVar
 
 from ignition import planning
 from ignition.declaration import (
@@ -17,6 +17,7 @@ from ignition.declaration import (
 )
 from ignition.errors import UsageError
 from ignition.parameters import (
+    EXPLICIT_FLAGS_ATTR,
     ParameterContext,
     ParameterScope,
     PromptLogprobsParameters,
@@ -34,11 +35,23 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .config import (
+    DFLY2_ALLOW_PATTERNS,
+    DFLY2_DRAFT_DIRECTORY,
+    DFLY2_REPOSITORY,
+    DFLY2_REVISION,
+    block_scaled_proposal_probabilities_enabled,
+    dp_ep_collective_bytes,
+    dp_ep_narrow_collective_bytes,
+    dp_ep_narrow_weights_bytes,
+    dp_ep_replicated_weights_bytes,
+    replicated_attention_bytes,
+    split_speculative_storage_bytes,
+)
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
-_DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
+_DS41_WORLD_SIZES = (1, 2, 3, 4, 6, 8)
 
 
 def _rank_costs_table(
@@ -65,6 +78,10 @@ class DeepSeek41Checkpoint(Checkpoint):
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
+
+
+EP_MAX_LOCAL_TOKENS = 4096
+_DP_EP_STATUS_LABEL = "DP-Attn + EP-MoE"
 
 
 def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
@@ -137,6 +154,33 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
         in_dict=False,
     )
+    speculative_schedule: str = param(
+        "fused",
+        flag="--speculative-schedule",
+        group="advanced options",
+        choices=("fused", "split", "both"),
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="fused",
+        help="export schedule for adaptive packed speculative graphs: 'fused' emits combined"
+             " packed-speculative graphs, 'split' emits paired packed-proposal and packed-verify"
+             " graphs, and 'both' emits fused and split graphs side by side",
+        status_label=lambda v: None if v == "fused" else f"speculative schedule ({v})",
+        in_dict=False,
+    )
+    packed_grammar_mask: bool = param(
+        False,
+        flag="--packed-grammar-mask",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="off",
+        help="publish split proposal draft token IDs to packed_grammar_drafts and require a"
+             " per-position packed_grammar_mask buffer on split verification graphs; requires"
+             " --speculative-schedule split or both",
+        status_label=lambda v: "per-position split grammar mask" if v else None,
+        in_dict=False,
+    )
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -178,17 +222,119 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    dp_ep: bool = param(
+        False,
+        flag="--dp-ep",
+        group="advanced options",
+        scope=ParameterScope.NONE,
+        help="run DP-Attention (replicated 64-head attention, rank-local KV/DSA/Engram/head)"
+             " + EP-MoE (token-deduplicated PCIe All-to-All); set concurrency with --max-concurrency-per-rank",
+        status_label=lambda v: _DP_EP_STATUS_LABEL if v else None,
+        in_dict=False,
+    )
+    max_concurrency_per_rank: int | None = param(
+        None,
+        flag="--max-concurrency-per-rank",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        min_value=1,
+        max_attr="max_concurrency_limit",
+        scope=ParameterScope.NONE,
+        help="maximum simultaneously active requests per DP rank under --dp-ep"
+             " (total fleet slots = N * world_size; required instead of --max-concurrency with --dp-ep)",
+        in_dict=False,
+    )
+    ep_dispatch_codec: str = param(
+        "mxfp8",
+        flag="--ep-dispatch-codec",
+        group="advanced options",
+        choices=("mxfp8", "bf16"),
+        scope=ParameterScope.NONE,
+        help="PCIe EP All-to-All dispatch wire codec under --dp-ep (mxfp8 matches W4A8_MX, bf16 is lossless)",
+        in_dict=False,
+    )
+    ep_combine_codec: str = param(
+        "bf16",
+        flag="--ep-combine-codec",
+        group="advanced options",
+        choices=("bf16", "mxfp8"),
+        scope=ParameterScope.NONE,
+        help="PCIe EP All-to-All combine wire codec under --dp-ep (bf16 is lossless default, mxfp8 cuts combine wire ~1.94x)",
+        in_dict=False,
+    )
+    ep_expert_layout: str = param(
+        "interleaved",
+        flag="--ep-expert-layout",
+        group="advanced options",
+        choices=("interleaved", "contiguous"),
+        scope=ParameterScope.NONE,
+        help="EP routed expert partitioning across ranks under --dp-ep (interleaved balances hot experts)",
+        in_dict=False,
+    )
+    ep_hetero_recv_tokens: int = param(
+        0,
+        flag="--ep-hetero-recv-tokens",
+        group="advanced options",
+        value_type=int,
+        min_value=0,
+        max_value=32768,
+        scope=ParameterScope.NONE,
+        help="minimum cross-rank total EP MoE receive token capacity per rank graph under --dp-ep"
+             " for heterogeneous waves (summed across all ranks, at most world_size * 4096; 0=off)",
+        status_label=lambda v: f"EP hetero-recv>={v}" if v > 0 else None,
+        in_dict=False,
+    )
+    dp_ep_narrow_max_fleet_concurrency: int = param(
+        0,
+        flag="--dp-ep-narrow-max-fleet-concurrency",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        min_value=0,
+        max_value=64,
+        scope=ParameterScope.NONE,  # Emitted as ParameterScope.DEPLOYMENT by _active_dp_ep_parameters() when > 0.
+        requires_speculation=True,
+        help="maximum fleet-wide concurrent requests served by embedded TP-Attention + EP-local-MoE"
+             " (narrow-*) graphs inside a --dp-ep package (0=off, recommended 32, cap min(64,"
+             " per-rank concurrency); fleet demand above N switches to wide DP-EP up to"
+             " world_size * per-rank concurrency)",
+        status_label=lambda v: f"narrow TP<={v} fleet" if v > 0 else None,
+        in_dict=False,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
+    dp_ep_world_sizes: tuple[int, ...] = (2, 4, 8)
+    _DP_EP_CONCURRENCY_ERROR: ClassVar[str] = (
+        "--max-concurrency is ambiguous with --dp-ep because each DP rank owns independent"
+        " request slots and KV cache; pass --max-concurrency-per-rank N instead"
+        " (fleet slots = N * world_size; e.g., on 4 GPUs use 16 for 64 fleet slots"
+        " or 64 for 256 fleet slots)"
+    )
+    _DP_EP_DEPENDENT_OPTIONS: ClassVar[tuple[tuple[str, str, Any], ...]] = (
+        ("ep_dispatch_codec", "--ep-dispatch-codec", "mxfp8"),
+        ("ep_combine_codec", "--ep-combine-codec", "bf16"),
+        ("ep_expert_layout", "--ep-expert-layout", "interleaved"),
+        ("ep_hetero_recv_tokens", "--ep-hetero-recv-tokens", 0),
+        ("dp_ep_narrow_max_fleet_concurrency", "--dp-ep-narrow-max-fleet-concurrency", 0),
+    )
 
     @staticmethod
     def _pcie_dcp_supports_tp3() -> bool:
         try:
             from b12x.comm.pcie.pcie_dcp_a2a import SUPPORTED_WORLD_SIZES
             return 3 in SUPPORTED_WORLD_SIZES
+        except Exception:
+            return False
+
+    @staticmethod
+    def _pcie_ep_all_to_all_available() -> bool:
+        try:
+            from b12x.comm import pcie
+            return getattr(pcie, "EpAllToAll", None) is not None
         except Exception:
             return False
 
@@ -221,6 +367,60 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.dp_ep) is not bool:
+            raise TypeError("dp_ep must be a boolean")
+        if self.speculative_schedule not in ("fused", "split", "both"):
+            raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+        if type(self.packed_grammar_mask) is not bool:
+            raise TypeError("packed_grammar_mask must be a boolean")
+        if self.speculative_schedule != "fused" and (
+            self.speculation is None or self.speculation.draft_tokens < 1
+        ):
+            raise ValueError("--speculative-schedule requires positive learned draft depth")
+        if self.packed_grammar_mask and self.speculative_schedule == "fused":
+            raise ValueError("--packed-grammar-mask requires --speculative-schedule split or both")
+        if self.max_concurrency_per_rank is not None:
+            if (
+                type(self.max_concurrency_per_rank) is not int
+                or not 1 <= self.max_concurrency_per_rank <= self.max_concurrency_limit
+            ):
+                raise ValueError(
+                    f"max_concurrency_per_rank must be an integer in [1, {self.max_concurrency_limit}]"
+                )
+            if not self.dp_ep:
+                raise ValueError("--max-concurrency-per-rank requires --dp-ep")
+            object.__setattr__(self, "max_concurrency", self.max_concurrency_per_rank)
+            object.__setattr__(self, "max_concurrency_per_rank", None)
+        if self.ep_dispatch_codec not in ("mxfp8", "bf16"):
+            raise ValueError("ep_dispatch_codec must be 'mxfp8' or 'bf16'")
+        if self.ep_combine_codec not in ("bf16", "mxfp8"):
+            raise ValueError("ep_combine_codec must be 'bf16' or 'mxfp8'")
+        if self.ep_expert_layout not in ("interleaved", "contiguous"):
+            raise ValueError("ep_expert_layout must be 'interleaved' or 'contiguous'")
+        if type(self.ep_hetero_recv_tokens) is not int or not 0 <= self.ep_hetero_recv_tokens <= 32768:
+            raise ValueError("ep_hetero_recv_tokens must be an integer in [0, 32768]")
+        if (
+            type(self.dp_ep_narrow_max_fleet_concurrency) is not int
+            or not 0 <= self.dp_ep_narrow_max_fleet_concurrency <= 64
+        ):
+            raise ValueError("dp_ep_narrow_max_fleet_concurrency must be an integer in [0, 64]")
+        if not self.dp_ep:
+            for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
+                if getattr(self, dest) != default:
+                    raise ValueError(f"{flag} requires --dp-ep")
+        if self.dp_ep_narrow_max_fleet_concurrency > 0 and (
+            self.speculation is None or self.speculation.draft_tokens < 1
+        ):
+            raise ValueError("--dp-ep-narrow-max-fleet-concurrency requires positive learned draft depth")
+        if self.dp_ep_narrow_max_fleet_concurrency > self.max_concurrency:
+            raise ValueError(
+                f"--dp-ep-narrow-max-fleet-concurrency ({self.dp_ep_narrow_max_fleet_concurrency})"
+                f" cannot exceed per-rank concurrency ({self.max_concurrency})"
+            )
+        if self.dp_ep and (self.row_shard_prefill or self.row_shard_attention):
+            raise ValueError("--dp-ep cannot be combined with --row-shard-prefill or --row-shard-attention")
+        if self.dp_ep and self.vocabulary_parallel_sampling:
+            raise ValueError("--dp-ep already uses full rank-local vocabulary without --vocabulary-parallel-sampling")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -230,8 +430,11 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.dp_ep:
+            return tuple(size for size in sizes if size in self.dp_ep_world_sizes)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+        sizes = tuple(size for size in sizes if size != 8)
         if not self.tiered_moe_offload.enabled:
             if not is_sm103:
                 sizes = tuple(size for size in sizes if size != 1)
@@ -245,8 +448,182 @@ class DeepSeek41Parameters(RecipeParameters):
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
         return sizes
 
+    @staticmethod
+    def _option_explicit(args: Any, dest: str, flag: str) -> bool:
+        recorded = getattr(args, EXPLICIT_FLAGS_ATTR, None)
+        if isinstance(recorded, dict):
+            return dest in recorded or flag in recorded.values()
+        return getattr(args, dest, None) is not None
+
+    def resolve(
+        self,
+        args: Any,
+        configuration: Any,
+        alias: str,
+        context: ParameterContext,
+    ) -> DeepSeek41Parameters:
+        def _resolve_with_usage_errors(resolved_args: Any) -> DeepSeek41Parameters:
+            try:
+                return super(DeepSeek41Parameters, self).resolve(
+                    resolved_args, configuration, alias, context,
+                )
+            except (ValueError, TypeError) as exc:
+                raise UsageError(str(exc)) from exc
+
+        dp_ep = bool(getattr(args, "dp_ep", False)) or self.dp_ep
+        per_rank_explicit = self._option_explicit(args, "max_concurrency_per_rank", "--max-concurrency-per-rank")
+        max_conc_explicit = self._option_explicit(args, "max_concurrency", "--max-concurrency")
+        if not dp_ep:
+            if per_rank_explicit:
+                raise UsageError("--max-concurrency-per-rank requires --dp-ep")
+            for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
+                if self._option_explicit(args, dest, flag) or getattr(self, dest) != default:
+                    raise UsageError(f"{flag} requires --dp-ep")
+        if dp_ep:
+            if max_conc_explicit:
+                raise UsageError(self._DP_EP_CONCURRENCY_ERROR)
+            if per_rank_explicit:
+                raw_per_rank = getattr(args, "max_concurrency_per_rank", None)
+                limit = (
+                    context.defaults.max_concurrency_limit
+                    if context.defaults is not None
+                    else self.max_concurrency_limit
+                )
+                if type(raw_per_rank) is not int or not 1 <= raw_per_rank <= limit:
+                    raise UsageError(f"--max-concurrency-per-rank for {alias} must be 1 through {limit}")
+                raw_narrow = getattr(args, "dp_ep_narrow_max_fleet_concurrency", None)
+                effective_narrow = (
+                    raw_narrow if raw_narrow is not None else self.dp_ep_narrow_max_fleet_concurrency
+                )
+                if type(effective_narrow) is int and effective_narrow > raw_per_rank:
+                    raise UsageError(
+                        f"--dp-ep-narrow-max-fleet-concurrency ({effective_narrow})"
+                        f" cannot exceed per-rank concurrency ({raw_per_rank})"
+                    )
+                # Forward into canonical per-rank max_concurrency on a shallow copy so
+                # RecipeParameters.resolve() propagates it into composed subgroups without
+                # mutating the caller's parsed namespace.
+                forwarded = SimpleNamespace(**vars(args))
+                forwarded.max_concurrency = raw_per_rank
+                forwarded.max_concurrency_per_rank = None
+                recorded = getattr(args, EXPLICIT_FLAGS_ATTR, None)
+                if isinstance(recorded, dict):
+                    forwarded_recorded = {
+                        dest: opt for dest, opt in recorded.items() if dest != "max_concurrency_per_rank"
+                    }
+                    forwarded_recorded["max_concurrency"] = "--max-concurrency"
+                    setattr(forwarded, EXPLICIT_FLAGS_ATTR, forwarded_recorded)
+                return _resolve_with_usage_errors(forwarded)
+            if configuration is not None:
+                setting = configuration.max_concurrency(alias, self.max_concurrency)
+                if setting.source != "recipe":
+                    raise UsageError(
+                        f"{setting.source} max_concurrency={setting.value} is ambiguous with --dp-ep;"
+                        " pass --max-concurrency-per-rank N explicitly (fleet slots = N * world_size)"
+                    )
+            raw_narrow = getattr(args, "dp_ep_narrow_max_fleet_concurrency", None)
+            effective_narrow = (
+                raw_narrow if raw_narrow is not None else self.dp_ep_narrow_max_fleet_concurrency
+            )
+            if type(effective_narrow) is int and effective_narrow > self.max_concurrency:
+                raise UsageError(
+                    f"--dp-ep-narrow-max-fleet-concurrency ({effective_narrow})"
+                    f" cannot exceed per-rank concurrency ({self.max_concurrency})"
+                )
+        return _resolve_with_usage_errors(args)
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        if not (self.dp_ep and self.dp_ep_narrow_max_fleet_concurrency > 0):
+            return super().capacity_relief_options(attempt, context)
+        ctx = replace(context, root=self)
+        options: list[str] = []
+        for limit in range(self.max_concurrency - 1, 0, -1):
+            narrow = min(self.dp_ep_narrow_max_fleet_concurrency, limit)
+            candidate = replace(
+                self,
+                max_concurrency=limit,
+                dp_ep_narrow_max_fleet_concurrency=narrow,
+            )
+            if candidate.vision is not None and candidate.vision.image_concurrency is not None:
+                candidate = replace(
+                    candidate,
+                    vision=replace(candidate.vision, image_concurrency=min(candidate.vision.image_concurrency, limit)),
+                )
+            if attempt(candidate) is not None:
+                suggestion = f"--max-concurrency-per-rank {limit}"
+                if narrow < self.dp_ep_narrow_max_fleet_concurrency:
+                    suggestion += f" --dp-ep-narrow-max-fleet-concurrency {narrow}"
+                options.append(suggestion)
+                break
+        if attempt(replace(self, dp_ep_narrow_max_fleet_concurrency=0)) is not None:
+            options.append("--dp-ep-narrow-max-fleet-concurrency 0")
+        if self.vision is not None:
+            options.extend(self.vision.capacity_relief_options(attempt, ctx))
+        if self.speculation is not None:
+            options.extend(self.speculation.capacity_relief_options(attempt, ctx))
+        for dc_field, subgroup in self._subgroups():
+            if dc_field.name not in ("vision", "speculation"):
+                options.extend(subgroup.capacity_relief_options(attempt, ctx))
+        return options
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.dp_ep:
+            if "--max-concurrency" in context.explicit_flags:
+                raise UsageError(self._DP_EP_CONCURRENCY_ERROR)
+            if self.multi_host or self.roce_ring or self.roce_chain:
+                raise UsageError(
+                    "--dp-ep requires single-host PCIe GPUs and does not support multi-host or RoCE placements"
+                )
+            if self.speculation is not None and self.speculation.method == "dfly2":
+                raise UsageError("--dp-ep does not support --speculative-method dfly2")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload cannot accompany --dp-ep")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError("--offload-extents-dir cannot accompany --dp-ep")
+            if _trellismx_sidecar_bytes(context.checkpoint) is not None:
+                raise UsageError("--dp-ep does not support TrellisMX sidecar checkpoints")
+            if context.world_size is not None and context.world_size not in self.dp_ep_world_sizes:
+                supported = ", ".join(map(str, self.dp_ep_world_sizes))
+                raise UsageError(
+                    f"--dp-ep is not supported at world size {context.world_size}; supported sizes: {supported}"
+                )
+            if (
+                context.world_size is not None
+                and self.ep_hetero_recv_tokens > context.world_size * EP_MAX_LOCAL_TOKENS
+            ):
+                max_recv = context.world_size * EP_MAX_LOCAL_TOKENS
+                raise UsageError(
+                    f"--ep-hetero-recv-tokens ({self.ep_hetero_recv_tokens})"
+                    f" exceeds world_size * {EP_MAX_LOCAL_TOKENS} ({max_recv})"
+                )
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("--dp-ep is not qualified on SM103; select SM120 GPUs")
+            if not self._pcie_ep_all_to_all_available():
+                raise UsageError(
+                    "--dp-ep requires b12x.comm.pcie.EpAllToAll support in the installed flashinfer package"
+                )
+        else:
+            if "--max-concurrency-per-rank" in context.explicit_flags:
+                raise UsageError("--max-concurrency-per-rank requires --dp-ep")
+            for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
+                if flag in context.explicit_flags or getattr(self, dest) != default:
+                    raise UsageError(f"{flag} requires --dp-ep")
+        if self.dp_ep_narrow_max_fleet_concurrency > 0:
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("--dp-ep-narrow-max-fleet-concurrency requires positive learned draft depth")
+            if self.dp_ep_narrow_max_fleet_concurrency > self.max_concurrency:
+                raise UsageError(
+                    f"--dp-ep-narrow-max-fleet-concurrency ({self.dp_ep_narrow_max_fleet_concurrency})"
+                    f" cannot exceed per-rank concurrency ({self.max_concurrency})"
+                )
+        if self.speculative_schedule != "fused":
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("--speculative-schedule requires positive learned draft depth")
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --speculative-schedule")
+        if self.packed_grammar_mask and self.speculative_schedule == "fused":
+            raise UsageError("--packed-grammar-mask requires --speculative-schedule split or both")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -376,7 +753,61 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-        if self.row_shard_attention and context.world_size is not None:
+        spec_enabled = self.speculation is not None and self.speculation.draft_tokens > 0
+        effective_world = self._effective_world_size(context)
+        narrow_vp = (
+            effective_world in self.vocabulary_parallel_world_sizes
+            and self.draft_quantization.markov_head_quantization != "nvfp4"
+        )
+        if self.dp_ep and context.world_size is not None and context.world_size > 1:
+            replicated = dp_ep_replicated_weights_bytes(
+                context.world_size,
+                speculation=spec_enabled,
+            )
+            ep_max_local = self.effective_ep_max_local_tokens(context.world_size)
+            draft_max_local = 0
+            if spec_enabled:
+                from ignition.components.capacity import request_capacity
+
+                draft_max_local = min(
+                    max(1, request_capacity(self.max_concurrency) * self.speculation.draft_tokens),
+                    EP_MAX_LOCAL_TOKENS,
+                )
+            ep_buffers = dp_ep_collective_bytes(
+                context.world_size,
+                max_local_tokens=ep_max_local,
+                draft_max_local_tokens=draft_max_local,
+                dispatch_codec=self.ep_dispatch_codec,
+                combine_codec=self.ep_combine_codec,
+            )
+            narrow_bytes = 0
+            if self.dp_ep_narrow_max_fleet_concurrency > 0:
+                narrow_weight_bytes = dp_ep_narrow_weights_bytes(
+                    context.world_size,
+                    speculation=spec_enabled,
+                    draft_head_quantization=self.draft_quantization.draft_head_quantization,
+                )
+                narrow_coll_bytes = dp_ep_narrow_collective_bytes(
+                    context.world_size,
+                    max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
+                    prefill_chunk=self.prefill_chunk,
+                    packed_prefill=self.packed_prefill,
+                    speculation=spec_enabled,
+                    widths=self.speculation.widths if spec_enabled else (1,),
+                    draft_tokens=self.speculation.draft_tokens if spec_enabled else 0,
+                    token_capacity=(
+                        self.speculation.effective_token_capacity(self.max_concurrency)
+                        if spec_enabled else None
+                    ),
+                    graph_budget=(
+                        self.speculation.effective_graph_budget(self.max_concurrency)
+                        if spec_enabled else 24
+                    ),
+                    vocabulary_parallel_sampling=narrow_vp,
+                )
+                narrow_bytes = narrow_weight_bytes + narrow_coll_bytes
+            weights_bytes += replicated + ep_buffers + narrow_bytes
+        elif self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
                 prompt_logprobs=bool(self.prompt_logprobs and self.prompt_logprobs.enabled),
@@ -384,14 +815,148 @@ class DeepSeek41Parameters(RecipeParameters):
             )
             if type(replicated) is not int or replicated < 0:
                 raise ValueError("replicated_attention_bytes must return a non-negative integer")
-            return weights_bytes + replicated
+            weights_bytes += replicated
+        if spec_enabled and self.speculative_schedule in ("split", "both"):
+            weights_bytes += split_speculative_storage_bytes(
+                world_size=effective_world,
+                max_concurrency=self.max_concurrency,
+                widths=self.speculation.widths,
+                draft_tokens=self.speculation.draft_tokens,
+                token_capacity=self.speculation.effective_token_capacity(self.max_concurrency),
+                graph_budget=self.speculation.effective_graph_budget(self.max_concurrency),
+                speculative_schedule=self.speculative_schedule,
+                packed_grammar_mask=self.packed_grammar_mask,
+                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+                dp_ep=self.dp_ep,
+                dp_ep_narrow_max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
+                narrow_vocabulary_parallel_sampling=narrow_vp,
+                block_scaled_probabilities=block_scaled_proposal_probabilities_enabled(
+                    is_dfly2=(self.speculation.method == "dfly2"),
+                    vocabulary_parallel_sampling=False,
+                    markov_head_quantization=self.draft_quantization.markov_head_quantization,
+                ),
+            )
         return weights_bytes
+
+    def _effective_world_size(self, context: ParameterContext | None) -> int | None:
+        if context is not None:
+            if context.world_size is not None:
+                return context.world_size
+            if context.gpus:
+                return len(context.gpus)
+        return self.tensor_parallel
+
+    def effective_ep_max_local_tokens(self, world_size: int | None = None) -> int:
+        """Per-rank single-strip local token capacity for DP-EP MoE All-to-All."""
+        if not self.dp_ep:
+            return 0
+        from ignition.components.capacity import packed_speculative_shapes, request_capacity
+
+        from hyperflare_recipes.components.packed_prefill import (
+            packed_prefill_max_tokens,
+            packed_prefill_shapes,
+        )
+
+        req_cap = request_capacity(self.max_concurrency)
+        decode_tokens = req_cap
+        if self.speculation is not None:
+            widths = self.speculation.widths
+            if max(widths) > 1:
+                spec_shapes = packed_speculative_shapes(
+                    self.max_concurrency,
+                    max(widths),
+                    self.speculation.effective_token_capacity(self.max_concurrency),
+                    self.speculation.effective_graph_budget(self.max_concurrency),
+                )
+                decode_tokens = max(decode_tokens, max((tokens for _, tokens in spec_shapes), default=0))
+        packed_prefill_max = packed_prefill_max_tokens(
+            packed_prefill_shapes(
+                enabled=self.packed_prefill,
+                max_active=self.max_concurrency,
+                request_capacity=req_cap,
+                prefill_chunk_size=self.prefill_chunk,
+            )
+        )
+        ep_hetero_local = (
+            (self.ep_hetero_recv_tokens + world_size - 1) // world_size
+            if self.ep_hetero_recv_tokens > 0 and world_size is not None and world_size > 0
+            else 0
+        )
+        return min(
+            max(self.prefill_chunk, decode_tokens, packed_prefill_max, ep_hetero_local),
+            EP_MAX_LOCAL_TOKENS,
+        )
+
+    def _active_dp_ep_parameters(
+        self, context: ParameterContext | None = None,
+    ) -> tuple[tuple[str, ParameterScope, Any], ...]:
+        if not self.dp_ep:
+            return ()
+        entries: list[tuple[str, ParameterScope, Any]] = [
+            ("dp_ep", ParameterScope.DEPLOYMENT, True),
+            ("ep_dispatch_codec", ParameterScope.COMBINE, self.ep_dispatch_codec),
+            ("ep_combine_codec", ParameterScope.COMBINE, self.ep_combine_codec),
+            ("ep_expert_layout", ParameterScope.TARGET_WEIGHT, self.ep_expert_layout),
+            (
+                "ep_max_local_tokens",
+                ParameterScope.DEPLOYMENT,
+                self.effective_ep_max_local_tokens(self._effective_world_size(context)),
+            ),
+            ("ep_hetero_recv_tokens", ParameterScope.DEPLOYMENT, self.ep_hetero_recv_tokens),
+        ]
+        if self.dp_ep_narrow_max_fleet_concurrency > 0:
+            entries.append((
+                "dp_ep_narrow_max_fleet_concurrency",
+                ParameterScope.DEPLOYMENT,
+                self.dp_ep_narrow_max_fleet_concurrency,
+            ))
+        return tuple(entries)
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if self.speculative_schedule == "fused":
+            entries = [item for item in entries if item[0] != "speculative_schedule"]
+        if not self.packed_grammar_mask:
+            entries = [item for item in entries if item[0] != "packed_grammar_mask"]
+        entries.extend(self._active_dp_ep_parameters(context))
         return entries
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        args = super().reproduction_args(context)
+        if not self.dp_ep:
+            return args
+        rewritten: list[str] = []
+        index = 0
+        while index < len(args):
+            if args[index] == "--max-concurrency" and index + 1 < len(args):
+                rewritten.extend(["--max-concurrency-per-rank", args[index + 1]])
+                index += 2
+                continue
+            rewritten.append(args[index])
+            index += 1
+        return rewritten
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        parts = super().status_parts(context)
+        if not self.dp_ep:
+            return parts
+        bare_concurrency = f"concurrency {self.max_concurrency}"
+        world_size = self._effective_world_size(context)
+        if world_size is not None and world_size >= 2:
+            concurrency_label = f"concurrency {self.max_concurrency * world_size} fleet ({self.max_concurrency}/rank)"
+            topology_label = f"DP{world_size}-EP{world_size} · {world_size} independent KV pools"
+        else:
+            concurrency_label = f"concurrency {self.max_concurrency}/rank"
+            topology_label = _DP_EP_STATUS_LABEL
+        rewritten = list(parts)
+        if rewritten and rewritten[0] == bare_concurrency:
+            rewritten[0] = concurrency_label
+        for idx, part in enumerate(rewritten):
+            if part == _DP_EP_STATUS_LABEL:
+                rewritten[idx] = topology_label
+        return rewritten
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         result = super().to_dict(context)
@@ -400,6 +965,12 @@ class DeepSeek41Parameters(RecipeParameters):
                 **result["speculation"],
                 "vocabulary_parallel_sampling": self.vocabulary_parallel_sampling,
             }
+        if self.speculative_schedule != "fused":
+            result["speculative_schedule"] = self.speculative_schedule
+        if self.packed_grammar_mask:
+            result["packed_grammar_mask"] = True
+        for key, _, value in self._active_dp_ep_parameters(context):
+            result[key] = value
         return result
 
 

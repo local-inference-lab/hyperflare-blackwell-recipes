@@ -221,7 +221,8 @@ class PreparedRound:
         device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
         self.sampling_layouts = {
             "target": PreparedSpeculativeDistributions.scratch_layout(b, w, o.requests.vocab_size),
-            "verify": PreparedStochasticVerification.scratch_layout(b, w, o.requests.vocab_size),
+            "verify": PreparedStochasticVerification.scratch_layout(
+                b, w, o.requests.vocab_size, direct_cuda=torch.device(device).type == "cuda"),
         }
         if w > 1:
             self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(b, 1, o.requests.vocab_size)

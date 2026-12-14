@@ -71,6 +71,142 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--dp-ep` (with `--max-concurrency-per-rank N`, `--ep-dispatch-codec
+    mxfp8|bf16`, `--ep-combine-codec bf16|mxfp8`, `--ep-expert-layout
+    interleaved|contiguous`, and `--ep-hetero-recv-tokens N`): switches
+    DeepSeek V4.1 from tensor parallelism to Data-Parallel Attention plus
+    Expert-Parallel MoE on 2, 4, or 8 single-host SM120 PCIe GPUs. Each rank
+    replicates 64-head MLA attention, KV/DSA caches, 24-head Engram lookup
+    (coalesced into one zero-copy segment per plane), shared MLP, and the full
+    vocabulary head while sharding the 384 target and 128 DSpark draft routed
+    experts over `b12x.comm.pcie.EpAllToAll`. Because each DP rank holds its own
+    independent request slots and KV pool (total fleet slots = `N * world_size`),
+    `--dp-ep` rejects bare `--max-concurrency` (and `[defaults]` / `[models.*]`
+    `max_concurrency` unless overridden via `--max-concurrency-per-rank N`),
+    defaults to `32` slots per rank when neither is configured, and emits
+    `--max-concurrency-per-rank` in `reproduction_args` while keeping the single
+    canonical per-rank `max_concurrency` deployment parameter in
+    `PreparationManifest`. `--max-concurrency-per-rank`, `--ep-dispatch-codec`,
+    `--ep-combine-codec`, `--ep-expert-layout`, and `--ep-hetero-recv-tokens`
+    all require `--dp-ep`. By default, `PreparedEpAllToAll` dispatches on the
+    auxiliary stream concurrently with the non-cooperative shared MLP; SM120
+    auxiliary-stream SM co-residency profiling remains open (see
+    [docs/TODO.txt](../TODO.txt)), so pass `--no-stream-overlap` to serialize
+    dispatch onto the main stream if contention appears.
+    `--ep-hetero-recv-tokens N` sets the minimum cross-rank total EP MoE receive
+    token capacity per rank graph for heterogeneous waves (summed across all
+    ranks, at most `world_size * 4,096`; `0` disables the floor). Defaults
+    preserve checkpoint precision (`mxfp8` dispatch matching `W4A8_MX` MoE
+    activations, lossless `bf16` combine, `interleaved` expert layout, and `0`
+    heterogeneous receive floor) and record derived `ep_max_local_tokens`
+    (capped at `4,096`) in signed `PreparationManifest` deployment parameters.
+    Adding `--dp-ep-narrow-max-fleet-concurrency K` (`0` = off, recommended
+    `32`, bounded by `min(64, per-rank concurrency)`, requires `--dp-ep` and
+    positive learned draft depth) embeds compact `narrow-*` graphs executing
+    tensor-parallel attention and rank-local EP MoE in lockstep across all
+    ranks for up to `K` simultaneous fleet-wide requests; fleet demand above
+    `K` runs on wide DP-EP graphs up to `world_size * per-rank concurrency`.
+    Planning budgets derive narrow weight-repack bytes and PCIe collective IPC
+    slab bytes from checkpoint geometry (`dp_ep_narrow_weights_bytes()` and
+    `dp_ep_narrow_collective_bytes()` in
+    `hyperflare_recipes/recipes/deepseek41/config.py`) rather than fixed
+    literals: at world size `4` with 3-layer DSpark speculation, the budgeted
+    repack upper bound (full checkpoint precision across target and draft
+    `wo_a`/`wo_b`, shared MLP, and the two Engram projections) is `1,301.8 MiB`
+    per rank with an unquantized draft head, `1,390.6 MiB` per rank with
+    `--draft-head-quantization nvfp4`, and `1,469.5 MiB` per rank with
+    `--draft-head-quantization mxfp8` (`2,575.1` / `2,752.6` / `2,910.5 MiB` at
+    world size `2`; `823.7` / `868.2` / `907.8 MiB` at world size `8`, which
+    includes a 64-aligned zero-padded BF16 target-head copy of `165,806,080`
+    bytes and omits `narrow_markov_head` because narrow vocabulary-parallel
+    sampling is disabled at world size `8`). With `K = 32`, `prefill_chunk =
+    4096`, and speculative token capacity `128` (`256`), the budgeted narrow
+    PCIe collective IPC slabs add `224.9 MiB` (`274.3 MiB`) per rank at world
+    size `4` without `--packed-prefill`, or `263.5 MiB` (`310.4 MiB`) with
+    `--packed-prefill`; `prepare_rank()` records the realized peer-storage
+    delta in `memory_report["narrow_collective_slab_bytes"]` and graph count in
+    `memory_report["narrow_graphs"]`. Wide and `narrow-*` graphs share
+    `core_storage.graph_pool`, whose incremental CUDA graph-pool footprint is
+    not separately budgeted before capture. Recorded verbatim as
+    `dp_ep_narrow_max_fleet_concurrency` in signed `PreparationManifest`
+    deployment parameters when positive and omitted when `0`. Cores carrying
+    `narrow-*` graphs require companion Helios dual-catalog contract support
+    because pinned Helios (`main`) indexes serving graphs in a single flat
+    namespace and treats equal-shape wide and `narrow-*` graphs as duplicates;
+    when the flag is `0`, no `narrow-*` graphs or manifest key are emitted.
+    `--ep-hetero-recv-tokens` is bounded by `world_size * 4,096` during
+    validation so the signed manifest matches the runtime receive capacity.
+    Rejects `--enable-offload`, `--offload-extents-dir`, TrellisMX sidecar
+    checkpoints, `--row-shard-prefill`, `--row-shard-attention`,
+    `--vocabulary-parallel-sampling`, `--speculative-method dfly2`, SM103, and
+    multi-host or RoCE placements (`--ranks > 1`, `--roce-ring`, `--roce-chain`).
+    Requires `b12x.comm.pcie.EpAllToAll` in FlashInfer, Ignition view
+    realization at `flare::storage_call` boundaries, and companion Helios DP-EP
+    native serving support. The Layer 2 multi-GPU replay and parity driver lives
+    at `qualify/deepseek41_dp_ep.py` (`python -m qualify.deepseek41_dp_ep --gpus
+    0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --max-hidden-rel-l2 <bound>
+    --min-hidden-cosine <bound> --output /tmp/deepseek41-dp-ep.json`, supporting
+    `--mode all|ep-ops|model` and `--record-only` for initial un-gated trace
+    capture, which records `"passed": null`);
+    locked-environment export, execution of that SM120 replay/parity run,
+    auxiliary-stream SM co-residency profiling, and
+    2-GPU/8-GPU/alternate-codec/layout qualification remain open in
+    [docs/TODO.txt](../TODO.txt).
+  - **Split speculation and packed grammar masks (`--speculative-schedule`,
+    `--packed-grammar-mask`):** `--speculative-schedule {fused,split,both}`
+    (default `fused`, requires positive learned draft depth, rejected on
+    single-GPU reference SM103) splits adaptive packed speculative rounds into
+    paired `packed-proposal{B}x{W}-drafts{D}` (`packed_token_capacity = B`,
+    `confidence_width = D`) and
+    `packed-verify{B}x{W}-drafts{D}-tokens{P}` (`confidence_width = 0`) graphs
+    (plus matching `narrow-` graphs when `--dp-ep-narrow-max-fleet-concurrency`
+    is positive). Wide and narrow catalogs each allocate a zero-initialized
+    `SplitProposalStorage` (declared in `export_zero_ranges` so the exporter
+    omits disposable bridge tensors from the serialized core image and zeroes
+    them at load); full-vocabulary fused Markov catalogs store proposal
+    probabilities as block-scaled BF16 mantissas (`MARKOV_SCALE_BLOCK = 128`,
+    dominant term `max_split_batch * D * (vocab * 2 + ceil(vocab / 128) * 4)`
+    bytes; vocabulary-parallel sampling, DFly2, and NVFP4 Markov heads fall
+    back to FP32 `max_split_batch * D * vocab_shard * 4` bytes). Under
+    dual-catalog `--dp-ep`, narrow split proposal probability (and block-scale)
+    buffers alias wide storage across strictly serialized rounds, so
+    `memory_report["split_proposal_storage_bytes"]` counts deduplicated unique
+    device bytes without double-counting aliased views. With `--speculative-schedule both` and
+    `--packed-grammar-mask` disabled, split verification graphs reuse each fused
+    twin's prepared target forward. Enabling `--packed-grammar-mask` (default
+    off, requires `--speculative-schedule` in `{split, both}`) allocates one
+    shared host-mapped `packed_grammar_drafts` output buffer
+    (`int32[max_split_batch, D]`, omitted from graph `inputs`) populated by split
+    proposal graphs and one shared zero-initialized device `packed_grammar_mask`
+    buffer (`int32[max_split_batch, W, ceil(vocab / 32)]`, declared in
+    `export_zero_ranges`, emitted in `ExecutionManifest.graphs[].input_bindings`
+    on split verification graphs only and intentionally omitted from
+    `ModelContract.graphs[].inputs` like transport-level `frame_index`,
+    `submission_sequence`, and `logprob_*` bindings so the Protobuf
+    `InputSource` schema stays unchanged). Because `packed_grammar_mask` is
+    zero-initialized on device, an unstaged mask scores every token `-inf` and
+    invalidates every masked verification row (including rows with
+    `grammar_enabled == 0`) until the runtime populates allowed token bits (or
+    all-ones `-1` for unconstrained, padded, and zero-live rows) for every live
+    submission row. When bound on a
+    verification round, `packed_grammar_mask` applies unconditionally by
+    submission row and verification position in both full-vocabulary and
+    vocabulary-parallel target scoring, replacing the 2-D per-slot
+    `sampling_grammar_mask` across all verification positions. Persistent
+    `SplitProposalStorage` (including one-shot cohort replay stamps checked by
+    `PreparedSplitVerifyRound` enforcing whole-batch cohort stability — no
+    per-row churn between paired proposal and verify launches — so mispaired,
+    stale, or duplicate verify replays fail closed) and `packed_grammar_mask` device bytes are accounted
+    for in `DeepSeek41Parameters.adjust_weights_bytes()` and reported as
+    `split_proposal_storage_bytes` and `packed_grammar_mask_bytes` in
+    `memory_report`. Both non-default
+    values are emitted in `PreparationManifest` `COMBINE` parameters and omitted
+    at defaults. Serving cores exported with split speculative graphs or packed
+    grammar masks requires companion Helios split-speculative runtime support,
+    and the paired speculative graph / packed-grammar serving contract requires
+    project-owner approval prior to upstream merge. Exported `--packed-prefill`
+    graphs follow the text-only `terminal_prefill` contract with
+    `token_capacity = max_query_tokens` (`128`) and no vision metadata bindings.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

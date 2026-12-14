@@ -170,6 +170,116 @@ def test_deepseek41_packed_prefill_decoder_rejects_lanes_above_128(monkeypatch, 
             session=None, name="packed-wide", workspace=None,
         )
 
+def test_split_proposal_storage_aliases_narrow_probabilities_onto_wide():
+    from hyperflare_recipes.components.packed_speculation import SplitProposalStorage
+
+    wide = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        128,
+        8,
+        129280,
+        device="cpu",
+        existing_storages=(),
+    )
+    narrow = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        32,
+        8,
+        32320,
+        device="cpu",
+        existing_storages=(wide,),
+    )
+    assert narrow.probabilities.shape == (32, 7, 32320)
+    assert narrow.probabilities.dtype == torch.float32
+    assert narrow.probabilities.is_contiguous()
+    assert narrow.probabilities.data_ptr() == wide.probabilities.data_ptr()
+    # Metadata buffers remain independent between wide and narrow catalogs.
+    assert narrow.drafts.data_ptr() != wide.drafts.data_ptr()
+    assert narrow.candidates.data_ptr() != wide.candidates.data_ptr()
+
+    # Block-scaled BF16 wide storage aliases both narrow FP32 VP probabilities (raw byte view)
+    # and narrow BF16 full-vocab probabilities + FP32 block scales.
+    wide_bf16 = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        64,
+        8,
+        129280,
+        device="cpu",
+        probability_dtype=torch.bfloat16,
+        scale_blocks=1010,
+        existing_storages=(),
+    )
+    narrow_vp = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        32,
+        8,
+        32320,
+        device="cpu",
+        mass_blocks=127,
+        existing_storages=(wide_bf16,),
+    )
+    assert narrow_vp.probabilities.shape == (32, 7, 32320)
+    assert narrow_vp.probabilities.dtype == torch.float32
+    assert narrow_vp.probabilities.is_contiguous()
+    assert narrow_vp.probabilities.data_ptr() == wide_bf16.probabilities.data_ptr()
+    assert narrow_vp.probability_block_scales is None
+
+    narrow_bf16 = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        16,
+        8,
+        129280,
+        device="cpu",
+        probability_dtype=torch.bfloat16,
+        scale_blocks=1010,
+        existing_storages=(wide_bf16,),
+    )
+    assert narrow_bf16.probabilities.dtype == torch.bfloat16
+    assert narrow_bf16.probabilities.data_ptr() == wide_bf16.probabilities.data_ptr()
+    assert narrow_bf16.probability_block_scales is not None
+    assert narrow_bf16.probability_block_scales.data_ptr() == wide_bf16.probability_block_scales.data_ptr()
+    assert narrow_bf16.drafts.data_ptr() != wide_bf16.drafts.data_ptr()
+
+    # _SharedSplitBuffers.split_proposal_storage_bytes must NOT double-count aliased narrow tensors.
+    vp_shared = bootstrap._SharedSplitBuffers(storages=[wide_bf16, narrow_vp])
+    expected_vp = wide_bf16.nbytes + narrow_vp.nbytes - narrow_vp.probabilities.nbytes
+    assert vp_shared.split_proposal_storage_bytes == expected_vp
+    assert vp_shared.split_proposal_storage_bytes < wide_bf16.nbytes + narrow_vp.nbytes
+
+    bf16_shared = bootstrap._SharedSplitBuffers(storages=[wide_bf16, narrow_bf16])
+    expected_bf16 = (
+        wide_bf16.nbytes
+        + narrow_bf16.nbytes
+        - narrow_bf16.probabilities.nbytes
+        - narrow_bf16.probability_block_scales.nbytes
+    )
+    assert bf16_shared.split_proposal_storage_bytes == expected_bf16
+    assert bf16_shared.split_proposal_storage_bytes < wide_bf16.nbytes + narrow_bf16.nbytes
+
+    # Cross-catalog aliasing links both storages' proposal_batch stamps bidirectionally.
+    assert any(t is narrow.proposal_batch for t in wide.aliased_proposal_batches)
+    assert any(t is wide.proposal_batch for t in narrow.aliased_proposal_batches)
+    assert any(t is narrow_vp.proposal_batch for t in wide_bf16.aliased_proposal_batches)
+    assert any(t is wide_bf16.proposal_batch for t in narrow_vp.aliased_proposal_batches)
+    assert any(t is narrow_bf16.proposal_batch for t in wide_bf16.aliased_proposal_batches)
+    assert any(t is wide_bf16.proposal_batch for t in narrow_bf16.aliased_proposal_batches)
+
+    # Single-source block-scaled eligibility helper agrees across config/recipe/bootstrap.
+    from hyperflare_recipes.recipes.deepseek41.config import block_scaled_proposal_probabilities_enabled
+
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=False, vocabulary_parallel_sampling=False, markov_head_quantization="fp8"
+    ) is True
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=False, vocabulary_parallel_sampling=True, markov_head_quantization="fp8"
+    ) is False
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=True, vocabulary_parallel_sampling=False, markov_head_quantization="fp8"
+    ) is False
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=False, vocabulary_parallel_sampling=False, markov_head_quantization="nvfp4"
+    ) is False
+
 
 def test_packed_prefill_swa_window_matches_solo_at_128_and_diverges_above_128():
     """At length <= 128, packed SWA window indices match solo suffix replay; > 128 resets replay_start."""
