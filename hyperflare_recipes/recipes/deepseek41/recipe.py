@@ -65,6 +65,7 @@ class DeepSeek41Checkpoint(Checkpoint):
     exl3_codebook: str | None = None
     exl3_replicated_bytes: int = 0
     exl3_draft_replicated_bytes: int = 0
+    exl3_estimate: Any | None = None
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
@@ -236,6 +237,11 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.vocabulary_parallel_sampling and self.draft_quantization.markov_head_quantization == "nvfp4":
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
 
+    @staticmethod
+    def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
+        """Return whether ``gpus`` is Ignition auto-selection probing one device (replicated or TP=1)."""
+        return bool(gpus) and len({gpu.index for gpu in gpus}) == 1
+
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
@@ -244,6 +250,29 @@ class DeepSeek41Parameters(RecipeParameters):
         if is_exl3:
             # EXL3 MUL1 Hadamard blocks (128 channels) require moe_intermediate_size (2304) % (size * 128) == 0.
             sizes = tuple(size for size in sizes if 2304 % (size * 128) == 0)
+            if context.gpus:
+                eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+                if not eligible_gpus:
+                    raise UsageError(
+                        "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if len(eligible_gpus) < len(context.gpus):
+                    # On mixed SM103 + SM120/SM121 hosts, cap automatic world sizes to the eligible
+                    # non-SM103 devices and skip smaller sizes that cannot fit on any eligible subset
+                    # so Ignition does not fall back to mixing an SM103 device into a smaller group.
+                    sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
+                    if context.recipe is not None and context.checkpoint is not None:
+                        viable = tuple(
+                            size
+                            for size in sizes
+                            if sum(
+                                1
+                                for gpu in eligible_gpus
+                                if gpu.free_bytes > context.recipe.weights_bytes(context.checkpoint, size, self)
+                            ) >= size
+                        )
+                        if viable:
+                            sizes = viable
         if not self.tiered_moe_offload.enabled:
             if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
@@ -260,7 +289,14 @@ class DeepSeek41Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if _is_exl3_checkpoint(context.checkpoint):
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
+            # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
+            # SM120/SM121 + SM103 hosts can still select eligible GPUs; homogeneous or explicit
+            # single-GPU SM103 selections are rejected in filter_world_sizes and prepare().
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
                 raise UsageError(
                     "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
                 )
@@ -349,6 +385,12 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
+            _is_exl3_checkpoint(context.checkpoint)
+            and any(gpu.capability == (10, 3) for gpu in context.gpus)
+        ):
+            # Mark SM103 probes non-fitting during automatic selection on mixed hosts.
+            return max(headroom_bytes, max(gpu.free_bytes for gpu in context.gpus) + 1)
+        if (
             not self.tiered_moe_offload.enabled
             and context.world_size == 2
             and _trellismx_sidecar_bytes(context.checkpoint) is not None
@@ -407,12 +449,29 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-        replicated_exl3 = getattr(context.checkpoint, "exl3_replicated_bytes", 0)
-        if self.speculation is not None and self.speculation.method != "dfly2":
-            replicated_exl3 += getattr(context.checkpoint, "exl3_draft_replicated_bytes", 0)
-        if replicated_exl3 and context.world_size is not None and context.world_size > 1:
-            # Replicated EXL3 suh/svh tables are retained per rank rather than divided by world_size.
-            weights_bytes += -(-(replicated_exl3 * (context.world_size - 1)) // context.world_size)
+        exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
+        if exl3_estimate is not None and context.world_size is not None:
+            is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
+            include_dspark = self.speculation is not None and not is_dfly2
+            include_engram_full = (
+                context.world_size > 1
+                and not self.tiered_moe_offload.enabled
+                and self.prefill_chunk >= 512
+                and (not self.multi_host or self.row_shard_prefill)
+            )
+            weights_bytes = exl3_estimate.rank_weights_bytes(
+                context.world_size,
+                include_dspark=include_dspark,
+                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling and context.world_size > 1,
+                include_engram_full=include_engram_full,
+                draft_head_quantization=(
+                    None if not include_dspark else self.draft_quantization.draft_head_quantization
+                ),
+            )
+            if is_dfly2:
+                dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
+                assert dfly2_draft is not None
+                weights_bytes += -(-dfly2_draft // context.world_size)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -471,6 +530,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if cfg_file.is_file():
             import json
             is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if is_exl3 and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+        raise UsageError(
+            "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+        )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
@@ -543,8 +606,9 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     return DeepSeek41Checkpoint(
         **base_fields,
         exl3_codebook=str(raw["quantization_config"]["codebook"]).strip().lower(),
-        exl3_replicated_bytes=estimate.backbone_routed_replicated_bytes,
+        exl3_replicated_bytes=estimate.backbone_replicated_bytes,
         exl3_draft_replicated_bytes=estimate.draft_replicated_bytes,
+        exl3_estimate=estimate,
     )
 
 

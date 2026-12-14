@@ -17,6 +17,7 @@ from hyperflare_recipes.components.weights import (
     _aligned_range,
     prepare_experts_weights,
 )
+from hyperflare_recipes.parameters import mxfp8_packed_bytes
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -69,15 +70,66 @@ class Exl3DequantCache:
         self._tile_indices.clear()
 
 
+def _wo_a_tiled_layer_bytes(
+    local_groups: int, o_lora_rank: int, group_width: int
+) -> int:
+    """Extra resident bytes retained by ``b12x`` tiled WO-A decode storage for one layer."""
+    # Matches b12x/gemm/_shared/wo_mxfp8.py:pack_fp8_block_scaled_weight_mxfp8.
+    if (local_groups, o_lora_rank, group_width) == (4, 1024, 4096):
+        return local_groups * o_lora_rank * group_width
+    return 0
+
+
 @dataclass(frozen=True)
 class Exl3CheckpointBytes:
-    """Resident device byte breakdown for a uniform EXL3 MUL1 DeepSeek V4.1 checkpoint."""
+    """Resident device byte breakdown for a uniform EXL3 MUL1 DeepSeek V4.1 checkpoint.
 
-    backbone_non_moe_bytes: int
+    Separates tensors partitioned across tensor-parallel ranks (group-sharded attention,
+    vocabulary-sharded output head, intermediate-sharded shared and routed experts, and
+    head-sharded Engram projection) from tensors replicated on every rank (embeddings,
+    norms, ``qkv_a``, routers, hyper-connection tables, KV compressors, indexers, vision
+    encoder and aligner weights, and routed EXL3 Hadamard scale tables).
+    """
+
+    backbone_sharded_group_bytes: int
+    backbone_sharded_head_bytes: int
+    backbone_sharded_inter_bytes: int
+    backbone_sharded_engram_bytes: int
+    backbone_replicated_bytes: int
     backbone_routed_sharded_bytes: int
     backbone_routed_replicated_bytes: int
-    draft_sharded_bytes: int
+    draft_sharded_group_bytes: int
+    draft_sharded_inter_bytes: int
+    draft_main_proj_bytes: int
+    draft_markov_head_bytes: int
     draft_replicated_bytes: int
+    draft_routed_replicated_bytes: int
+    num_layers: int
+    draft_layers: int
+    hidden_size: int
+    vocab_size: int
+    o_groups: int
+    o_lora_rank: int
+    group_width: int
+
+    @property
+    def backbone_non_moe_bytes(self) -> int:
+        return (
+            self.backbone_sharded_group_bytes
+            + self.backbone_sharded_head_bytes
+            + (self.backbone_sharded_inter_bytes - self.backbone_routed_sharded_bytes)
+            + self.backbone_sharded_engram_bytes
+            + (self.backbone_replicated_bytes - self.backbone_routed_replicated_bytes)
+        )
+
+    @property
+    def draft_sharded_bytes(self) -> int:
+        return (
+            self.draft_sharded_group_bytes
+            + self.draft_sharded_inter_bytes
+            + self.draft_main_proj_bytes
+            + self.draft_markov_head_bytes
+        )
 
     @property
     def draft_bytes(self) -> int:
@@ -86,11 +138,74 @@ class Exl3CheckpointBytes:
     @property
     def device_bytes(self) -> int:
         return (
-            self.backbone_non_moe_bytes
-            + self.backbone_routed_sharded_bytes
-            + self.backbone_routed_replicated_bytes
+            self.backbone_sharded_group_bytes
+            + self.backbone_sharded_head_bytes
+            + self.backbone_sharded_inter_bytes
+            + self.backbone_sharded_engram_bytes
+            + self.backbone_replicated_bytes
             + self.draft_bytes
         )
+
+    def rank_weights_bytes(
+        self,
+        world_size: int,
+        *,
+        include_dspark: bool,
+        vocabulary_parallel_sampling: bool = False,
+        include_engram_full: bool = False,
+        draft_head_quantization: str | None = None,
+    ) -> int:
+        """Return exact per-rank resident device weight bytes for ``world_size``."""
+        if world_size < 1:
+            raise ValueError(f"world_size must be positive, got {world_size}")
+        local_groups = -(-self.o_groups // world_size)
+        local_vocab = -(-self.vocab_size // (world_size * 64)) * 64
+        wo_a_tiled = _wo_a_tiled_layer_bytes(
+            local_groups, self.o_lora_rank, self.group_width
+        )
+
+        backbone = (
+            self.backbone_sharded_group_bytes * local_groups // self.o_groups
+            + self.backbone_sharded_head_bytes * local_vocab // self.vocab_size
+            + -(-self.backbone_sharded_inter_bytes // world_size)
+            + -(-self.backbone_sharded_engram_bytes // world_size)
+            + (
+                self.backbone_sharded_engram_bytes
+                if world_size > 1 and include_engram_full
+                else 0
+            )
+            + self.num_layers * wo_a_tiled
+            + self.backbone_replicated_bytes
+        )
+        if not include_dspark:
+            return backbone
+
+        main_sharded = world_size > 1 and self.hidden_size % (world_size * 64) == 0
+        main_bytes = (
+            -(-self.draft_main_proj_bytes // world_size)
+            if main_sharded
+            else self.draft_main_proj_bytes
+        )
+        markov_head_bytes = (
+            self.draft_markov_head_bytes * local_vocab // self.vocab_size
+            if vocabulary_parallel_sampling
+            else self.draft_markov_head_bytes
+        )
+        draft_head_extra = 0
+        if draft_head_quantization == "mxfp8":
+            draft_head_extra = local_vocab * self.hidden_size * 34 // 32
+        elif draft_head_quantization == "nvfp4":
+            draft_head_extra = local_vocab * self.hidden_size * 9 // 16
+        draft = (
+            self.draft_sharded_group_bytes * local_groups // self.o_groups
+            + -(-self.draft_sharded_inter_bytes // world_size)
+            + main_bytes
+            + markov_head_bytes
+            + self.draft_layers * wo_a_tiled
+            + self.draft_replicated_bytes
+            + draft_head_extra
+        )
+        return backbone + draft
 
 
 def is_exl3_quantization(quant: object) -> bool:
@@ -1107,9 +1222,29 @@ def _inspect_local_exl3_layer_bits(
     return backbone_bits, draft_bits
 
 
-def _mxfp8_resident_bytes(rows: int, cols: int) -> int:
-    """Resident byte size of a ``(1, 32)`` block-scaled MXFP8 dense projection."""
-    return rows * cols * 33 // 32
+def _vision_replicated_bytes(vision_cfg: dict | None, hidden: int) -> int:
+    """Resident device bytes for replicated ViT, spatial aligner, and image sentinel tensors."""
+    if vision_cfg is None:
+        return 0
+    v_layers = int(vision_cfg["num_hidden_layers"])
+    v_hidden = int(vision_cfg["hidden_size"])
+    v_inter = int(vision_cfg["intermediate_size"])
+    v_patch = int(vision_cfg["patch_size"])
+    v_down = int(vision_cfg["downsample_ratio"])
+    patch_in = 3 * v_patch * v_patch
+    patch_bytes = (v_hidden * patch_in + v_hidden) * 2
+    block_bytes = (
+        2 * v_hidden
+        + (3 * v_hidden * v_hidden + 3 * v_hidden)
+        + (v_hidden * v_hidden + v_hidden)
+        + (2 * v_inter * v_hidden)
+        + (v_hidden * v_inter)
+    ) * 2
+    norm_bytes = v_hidden * 2
+    align_in = v_down * v_down * v_hidden
+    align_bytes = ((hidden * align_in + hidden) + (hidden * hidden + hidden)) * 2
+    sentinel_bytes = 3 * hidden * 2
+    return patch_bytes + v_layers * block_bytes + norm_bytes + align_bytes + sentinel_bytes
 
 
 def estimate_exl3_checkpoint_bytes(
@@ -1118,9 +1253,11 @@ def estimate_exl3_checkpoint_bytes(
     """Compute EXL3 resident device bytes directly from checkpoint geometry and shard headers.
 
     Avoids deriving non-MoE backbone or draft sizes from ``registry.py`` pre-scaled replacement
-    totals. Reads exact per-layer expert bitrates from local safetensors headers when shards are
-    present and falls back to ``quantization_config.avg_bits`` and ``mtp_bits`` for metadata-only
-    inspection.
+    totals. Uses ``mxfp8_packed_bytes`` (``34/32``, covering E4M3 values plus both ``scale_rows``
+    and ``scale_mma`` UE8M0 layouts), charges every replicated tensor at full per-rank size,
+    reads exact per-layer expert bitrates from local safetensors headers when shards are
+    present, and falls back to ``quantization_config.avg_bits`` and ``mtp_bits`` for
+    metadata-only inspection.
     """
     text = raw_config["text_config"]
     quant = raw_config["quantization_config"]
@@ -1138,39 +1275,47 @@ def estimate_exl3_checkpoint_bytes(
     o_rank = int(text["o_lora_rank"])
     group_width = num_heads * head_dim // o_groups
     hc_mult = int(text.get("hc_mult", 4))
-    has_vision = raw_config.get("vision_config") is not None
+    hc_rows = hc_mult * 6
+    vision_cfg = raw_config.get("vision_config")
+    has_vision = vision_cfg is not None
     draft_layers = int(text.get("num_nextn_predict_layers", 3))
     draft_experts = int(text.get("dspark_n_routed_experts", 128))
     draft_targets = len(text.get("dspark_target_layer_ids", (37, 38, 39)))
     markov_rank = int(text.get("dspark_markov_rank", 256))
 
-    per_layer_mxfp8 = (
-        _mxfp8_resident_bytes(q_lora, hidden)
-        + _mxfp8_resident_bytes(head_dim, hidden)
-        + _mxfp8_resident_bytes(num_heads * head_dim, q_lora)
-        + o_groups * _mxfp8_resident_bytes(o_rank, group_width)
-        + _mxfp8_resident_bytes(hidden, o_groups * o_rank)
-        + 3 * _mxfp8_resident_bytes(inter, hidden)
+    # Group-sharded attention projections (partitioned across o_groups via padded_partition).
+    per_layer_group_sharded = (
+        mxfp8_packed_bytes(num_heads * head_dim, q_lora)
+        + mxfp8_packed_bytes(o_groups * o_rank, group_width)
+        + mxfp8_packed_bytes(hidden, o_groups * o_rank)
+        + num_heads * 4
+    )
+    # Intermediate-sharded shared expert projections (w1, w3, w2).
+    per_layer_shared_inter = (
+        2 * mxfp8_packed_bytes(inter, hidden) + mxfp8_packed_bytes(hidden, inter)
     )
 
-    def _per_layer_small(n_exp: int) -> int:
+    def _per_layer_replicated_non_moe(n_exp: int) -> int:
         bias_count = 2 if has_vision else 1
-        hc_rows = hc_mult * 6
         return (
-            n_exp * hidden * 2
+            mxfp8_packed_bytes(q_lora + head_dim, hidden)
+            + (q_lora + head_dim) * 2
+            + n_exp * hidden * 2
             + n_exp * 4 * bias_count
-            + num_heads * 4
-            + (q_lora + head_dim + 2 * hidden) * 2
             + 2 * (hc_rows * hc_mult * hidden * 4 + hc_rows * 4 + 3 * 4)
+            + 2 * hidden * 2
         )
 
     engram_layers = text.get("engram_layer_ids", ())
     engram_ngrams = int(text.get("engram_max_ngram_size", 4)) - 1
-    engram_in = engram_ngrams * int(text.get("engram_n_heads", 8)) * int(text.get("engram_head_dim", 256))
-    engram_out = (hc_mult + 1) * hidden
-    engram_bytes = len(engram_layers) * (
-        _mxfp8_resident_bytes(engram_out, engram_in) + hc_mult * hidden * 4
+    engram_in = (
+        engram_ngrams
+        * int(text.get("engram_n_heads", 8))
+        * int(text.get("engram_head_dim", 256))
     )
+    engram_out = (hc_mult + 1) * hidden
+    engram_sharded_bytes = len(engram_layers) * mxfp8_packed_bytes(engram_out, engram_in)
+    engram_replicated_bytes = len(engram_layers) * (hc_mult * hidden * 4)
 
     kv_source_layers = text.get("kv_source_layer_ids", ())
     compress_ratios = text.get("compress_ratios", ())
@@ -1185,16 +1330,7 @@ def estimate_exl3_checkpoint_bytes(
 
     index_source_layers = text.get("index_source_layer_ids", ())
     index_source_bytes = len(index_source_layers) * (
-        _mxfp8_resident_bytes(index_heads * index_dim, q_lora) + index_heads * hidden * 2
-    )
-
-    root_bytes = 2 * vocab * hidden * 2 + hidden * 2
-    backbone_non_moe_bytes = (
-        num_layers * (per_layer_mxfp8 + _per_layer_small(num_experts))
-        + engram_bytes
-        + kv_source_bytes
-        + index_source_bytes
-        + root_bytes
+        mxfp8_packed_bytes(index_heads * index_dim, q_lora) + index_heads * hidden * 2
     )
 
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(
@@ -1212,9 +1348,27 @@ def estimate_exl3_checkpoint_bytes(
 
     # intermediate_rotations: [E, 3*I] fp16 (sharded across TP ranks).
     routed_inter_bytes = num_layers * num_experts * 3 * inter * 2
-    # gate_suh, up_suh, down_svh: 3 * [E, H] fp16 (replicated per rank).
-    routed_replicated_bytes = num_layers * num_experts * 3 * hidden * 2
+    # gate_suh, up_suh, down_svh: 3 * [E, H] fp16 plus per-expert global scale and unit tensors.
+    routed_replicated_bytes = num_layers * (
+        num_experts * 3 * hidden * 2 + num_experts * 4 + 8
+    )
     backbone_routed_sharded = routed_w_bytes + routed_inter_bytes
+
+    backbone_sharded_group_bytes = num_layers * per_layer_group_sharded
+    backbone_sharded_head_bytes = vocab * hidden * 2
+    backbone_sharded_inter_bytes = (
+        num_layers * per_layer_shared_inter + backbone_routed_sharded
+    )
+    backbone_replicated_bytes = (
+        vocab * hidden * 2
+        + hidden * 2
+        + num_layers * _per_layer_replicated_non_moe(num_experts)
+        + routed_replicated_bytes
+        + engram_replicated_bytes
+        + kv_source_bytes
+        + index_source_bytes
+        + _vision_replicated_bytes(vision_cfg, hidden)
+    )
 
     if draft_bits is not None:
         draft_w_bytes = sum(
@@ -1226,20 +1380,42 @@ def estimate_exl3_checkpoint_bytes(
             round(draft_layers * 3 * draft_experts * hidden * inter * mtp_bits / 8.0)
         )
     draft_inter_bytes = draft_layers * draft_experts * 3 * inter * 2
-    draft_replicated_bytes = draft_layers * draft_experts * 3 * hidden * 2
-    draft_non_moe_bytes = (
-        draft_layers * (per_layer_mxfp8 + _per_layer_small(draft_experts))
-        + _mxfp8_resident_bytes(hidden, draft_targets * hidden)
-        + draft_layers * _mxfp8_resident_bytes(head_dim, hidden)
-        + 2 * hidden * 2
-        + 2 * vocab * markov_rank * 2
-        + hidden * 2
+    draft_routed_replicated_bytes = draft_layers * (
+        draft_experts * 3 * hidden * 2 + draft_experts * 4 + 8
     )
-    draft_sharded_bytes = draft_w_bytes + draft_inter_bytes + draft_non_moe_bytes
+    draft_sharded_group_bytes = draft_layers * per_layer_group_sharded
+    draft_sharded_inter_bytes = (
+        draft_layers * per_layer_shared_inter + draft_w_bytes + draft_inter_bytes
+    )
+    draft_main_proj_bytes = mxfp8_packed_bytes(hidden, draft_targets * hidden)
+    draft_markov_head_bytes = vocab * markov_rank * 2
+    draft_replicated_bytes = (
+        draft_layers * _per_layer_replicated_non_moe(draft_experts)
+        + draft_routed_replicated_bytes
+        + mxfp8_packed_bytes(draft_layers * head_dim, hidden)
+        + 2 * hidden * 2
+        + vocab * markov_rank * 2
+        + (hidden + markov_rank) * 2
+    )
     return Exl3CheckpointBytes(
-        backbone_non_moe_bytes=backbone_non_moe_bytes,
+        backbone_sharded_group_bytes=backbone_sharded_group_bytes,
+        backbone_sharded_head_bytes=backbone_sharded_head_bytes,
+        backbone_sharded_inter_bytes=backbone_sharded_inter_bytes,
+        backbone_sharded_engram_bytes=engram_sharded_bytes,
+        backbone_replicated_bytes=backbone_replicated_bytes,
         backbone_routed_sharded_bytes=backbone_routed_sharded,
         backbone_routed_replicated_bytes=routed_replicated_bytes,
-        draft_sharded_bytes=draft_sharded_bytes,
+        draft_sharded_group_bytes=draft_sharded_group_bytes,
+        draft_sharded_inter_bytes=draft_sharded_inter_bytes,
+        draft_main_proj_bytes=draft_main_proj_bytes,
+        draft_markov_head_bytes=draft_markov_head_bytes,
         draft_replicated_bytes=draft_replicated_bytes,
+        draft_routed_replicated_bytes=draft_routed_replicated_bytes,
+        num_layers=num_layers,
+        draft_layers=draft_layers,
+        hidden_size=hidden,
+        vocab_size=vocab,
+        o_groups=o_groups,
+        o_lora_rank=o_rank,
+        group_width=group_width,
     )

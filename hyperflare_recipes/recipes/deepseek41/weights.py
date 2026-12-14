@@ -279,6 +279,32 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             dtype = torch.float32 if name.endswith((".bias", ".bias_vl")) else torch.bfloat16
         return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
 
+    def _validate_padded_source_shape(self, name: str, source) -> None:
+        if name == "head.weight":
+            expected = (
+                int(self.config.text["vocab_size"]),
+                int(self.config.text["hidden_size"]),
+            )
+            if tuple(source.shape) != expected:
+                raise ValueError(
+                    f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
+                )
+        elif name.endswith(".markov_head.head.weight"):
+            expected = (
+                int(self.config.text["vocab_size"]),
+                int(self.config.text.get("dspark_markov_rank", 256)),
+            )
+            if tuple(source.shape) != expected:
+                raise ValueError(
+                    f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
+                )
+        elif name.endswith(".attn_sink"):
+            expected_rows = int(self.config.text["num_attention_heads"])
+            if len(source.shape) != 1 or int(source.shape[0]) != expected_rows:
+                raise ValueError(
+                    f"{name}: expected {expected_rows} attention heads before TP padding, got {tuple(source.shape)}"
+                )
+
     def load_padded_tensor(self, name: str, *, rows: tuple[int, int], temporary=False) -> torch.Tensor:
         if (
             getattr(self.config, "is_exl3", False)
@@ -296,6 +322,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 out_dtype=torch.bfloat16,
                 temporary=temporary,
             )
+        if name in self._sources:
+            self._validate_padded_source_shape(name, self._sources[name])
         if (
             getattr(self.config, "is_exl3", False)
             and name in self._sources
@@ -307,18 +335,6 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
             self._require_open()
             source = self._sources[name]
-            if name == "head.weight" or name.endswith(".markov_head.head.weight"):
-                expected_rows = int(self.config.text["vocab_size"])
-                if source.shape[0] != expected_rows:
-                    raise ValueError(
-                        f"{name}: expected {expected_rows} global rows before TP padding, got {source.shape[0]}"
-                    )
-            elif name.endswith(".attn_sink"):
-                expected_rows = int(self.config.text["num_attention_heads"])
-                if source.shape[0] != expected_rows:
-                    raise ValueError(
-                        f"{name}: expected {expected_rows} attention heads before TP padding, got {source.shape[0]}"
-                    )
             first, last = _aligned_range(rows, max(source.shape[0], rows[1]), 1)
             zeros = torch.zeros if temporary else persistent_zeros
             target = zeros((last - first, *source.shape[1:]), dtype=torch.bfloat16, device=self.device)

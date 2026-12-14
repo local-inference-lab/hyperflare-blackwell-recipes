@@ -1096,8 +1096,10 @@ def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
     assert ckpt.device_bytes == direct.device_bytes == est.device_bytes
     assert ckpt.draft_bytes == direct.draft_bytes == est.draft_bytes
     assert est.backbone_non_moe_bytes > (9 << 30)
-    assert ckpt.exl3_replicated_bytes == est.backbone_routed_replicated_bytes
-    assert ckpt.exl3_draft_replicated_bytes == est.draft_replicated_bytes == 3 * 128 * 3 * 5120 * 2
+    assert ckpt.exl3_replicated_bytes == est.backbone_replicated_bytes
+    assert ckpt.exl3_draft_replicated_bytes == est.draft_replicated_bytes
+    assert est.draft_routed_replicated_bytes == 3 * (128 * 3 * 5120 * 2 + 128 * 4 + 8)
+    assert ckpt.exl3_replicated_bytes > (129280 * 5120 * 2 + 40 * 384 * 3 * 5120 * 2)
 
     gpus_2 = tuple(
         planning.Gpu(i, "NVIDIA GB10", f"GPU-{i}", 128 << 30, 120 << 30, (12, 1), integrated=True)
@@ -1126,12 +1128,15 @@ def test_exl3_registry_resolve_preserves_backbone_and_dspark_budgets(
     assert plan_dspark_explicit.costs.graph_bytes == (4 << 30)
     assert plan_dspark_explicit.pages == plan_dspark_default.pages
 
-    # DSpark delta over plain must include full replicated draft suh/svh scales (+5.625 MiB/rank at TP=2).
+    # DSpark delta over plain must include replicated draft tables plus 3 x 16 MiB tiled WO-A at TP=2.
     expected_draft_delta = (
-        est.draft_sharded_bytes // 2 + est.draft_replicated_bytes
+        est.rank_weights_bytes(2, include_dspark=True)
+        - est.rank_weights_bytes(2, include_dspark=False)
     )
     actual_draft_delta = plan_dspark_default.weights_bytes - plan_plain.weights_bytes
-    assert abs(actual_draft_delta - expected_draft_delta) <= 1
+    assert actual_draft_delta == expected_draft_delta
+    assert plan_plain.weights_bytes == est.rank_weights_bytes(2, include_dspark=False)
+    assert plan_dspark_default.weights_bytes == est.rank_weights_bytes(2, include_dspark=True)
 
 
 def test_exl3_rejects_sm103_and_offload_extents_dir_fail_closed(tmp_path: Path) -> None:
@@ -1593,3 +1598,475 @@ def test_exl3_strict_core_storage_transient_pool_zero_pinned_cuda(tmp_path: Path
         del wq_a, wo, head, experts, trellis, layer, mw
         storage.close()
         torch.cuda.empty_cache()
+
+
+def test_exl3_planned_weights_match_exact_resident_loader_allocations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify planned weights_bytes matches every resident tensor allocated by DeepSeekWeightLoader.
+
+    Covers TP=1, TP=2, and TP=3 across plain and DSpark configurations with full DeepSeek V4.1
+    dimensions, Engram projections, vision/aligner/image tensors, MXFP8 34/32 scale storage,
+    replicated non-MoE tensors, and TP=2 retained tiled WO-A storage (640 MiB backbone, 688 MiB
+    with DSpark), using meta-device tensors so the full 40-layer model audit runs on CPU.
+    """
+    from dataclasses import fields as dc_fields, is_dataclass
+
+    from b12x.moe._shared.kernels.w4a16.prepare import TrellisWeightState
+    from hyperflare_recipes.recipes.deepseek41.exl3 import estimate_exl3_checkpoint_bytes
+    from hyperflare_recipes.recipes.deepseek41.weights import ModelWeights
+    from ignition.preparation.rebuild_manifest import CONTAINER_FIELDS
+
+    cfg = _base_exl3_config()
+    cfg["text_config"]["engram_layer_ids"] = [1, 15]
+    cfg["vision_config"] = {
+        "num_hidden_layers": 32,
+        "hidden_size": 1024,
+        "num_attention_heads": 16,
+        "intermediate_size": 2816,
+        "patch_size": 14,
+        "rope_theta": 10000,
+        "downsample_ratio": 3,
+        "max_image_tokens": 1024,
+        "min_pixels": 295936,
+        "max_wh_ratio": None,
+    }
+    cfg["image_token_id"] = 129264
+    cfg["quantization_config"]["avg_bits"] = 3.0
+    cfg["quantization_config"]["mtp_bits"] = 4.0
+
+    meta_dir = tmp_path / "full_exl3_meta"
+    meta_dir.mkdir()
+    (meta_dir / "config.json").write_text(json.dumps(cfg))
+
+    ckpt = recipe.RECIPE.inspect_replacement(meta_dir, recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None
+    est = estimate_exl3_checkpoint_bytes(meta_dir, cfg)
+    assert ckpt.exl3_estimate == est
+
+    text = cfg["text_config"]
+    hidden = int(text["hidden_size"])
+    inter = int(text["moe_intermediate_size"])
+    vocab = int(text["vocab_size"])
+    num_layers = int(text["num_hidden_layers"])
+    num_experts = int(text["n_routed_experts"])
+    num_heads = int(text["num_attention_heads"])
+    head_dim = int(text["head_dim"])
+    q_lora = int(text["q_lora_rank"])
+    o_groups = int(text["o_groups"])
+    o_rank = int(text["o_lora_rank"])
+    group_width = num_heads * head_dim // o_groups
+    hc_mult = int(text["hc_mult"])
+    hc_rows = hc_mult * 6
+    draft_layers = int(text["num_nextn_predict_layers"])
+    draft_experts = int(text["dspark_n_routed_experts"])
+    markov_rank = int(text["dspark_markov_rank"])
+
+    def _meta_mxfp8_rows(rows: int, cols: int, *, num_groups: int = 1):
+        # Match b12x MXFP8Rows + wo_mxfp8 tiled WO-A trigger exactly.
+        if num_groups == 1:
+            values = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device="meta")
+            scale_rows = torch.empty((1, rows, cols // 32), dtype=torch.float8_e8m0fnu, device="meta")
+        else:
+            values = torch.empty((rows, cols, num_groups), dtype=torch.float8_e4m3fn, device="meta")
+            scale_rows = torch.empty((num_groups, rows, cols // 32), dtype=torch.float8_e8m0fnu, device="meta")
+        scale_mma = torch.empty(
+            (32, 4, rows // 128, 4, cols // 128, num_groups),
+            dtype=torch.float8_e8m0fnu,
+            device="meta",
+        )
+        values_tiled = (
+            torch.empty((num_groups, rows // 64, cols // 128, 64, 128), dtype=torch.float8_e4m3fn, device="meta")
+            if (num_groups, rows, cols) == (4, 1024, 4096)
+            else None
+        )
+        return SimpleNamespace(
+            values=values,
+            scale_rows=scale_rows,
+            scale_mma=scale_mma,
+            values_tiled=values_tiled,
+        )
+
+    def _meta_linear_weight(rows: int, cols: int):
+        return SimpleNamespace(
+            weight=_meta_mxfp8_rows(rows, cols, num_groups=1),
+            in_features=cols,
+            padded_in_features=cols,
+            out_features=rows,
+        )
+
+    def _meta_source_shapes() -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+        sources: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+            "embed.weight": ((vocab, hidden), torch.bfloat16),
+            "norm.weight": ((hidden,), torch.bfloat16),
+            "head.weight": ((vocab, hidden), torch.bfloat16),
+            "vision.patch_embed.proj.weight": ((1024, 588), torch.bfloat16),
+            "vision.patch_embed.proj.bias": ((1024,), torch.bfloat16),
+            "vision.norm.weight": ((1024,), torch.bfloat16),
+            "aligner.w1.weight": ((hidden, 9 * 1024), torch.bfloat16),
+            "aligner.w1.bias": ((hidden,), torch.bfloat16),
+            "aligner.w2.weight": ((hidden, hidden), torch.bfloat16),
+            "aligner.w2.bias": ((hidden,), torch.bfloat16),
+            "image_start": ((hidden,), torch.bfloat16),
+            "image_end": ((hidden,), torch.bfloat16),
+            "image_newline": ((hidden,), torch.bfloat16),
+        }
+        for i in range(32):
+            p = f"vision.blocks.{i}"
+            sources[f"{p}.norm1.weight"] = ((1024,), torch.bfloat16)
+            sources[f"{p}.attn.wqkv.weight"] = ((3072, 1024), torch.bfloat16)
+            sources[f"{p}.attn.wqkv.bias"] = ((3072,), torch.bfloat16)
+            sources[f"{p}.attn.wo.weight"] = ((1024, 1024), torch.bfloat16)
+            sources[f"{p}.attn.wo.bias"] = ((1024,), torch.bfloat16)
+            sources[f"{p}.norm2.weight"] = ((1024,), torch.bfloat16)
+            sources[f"{p}.mlp.w1.weight"] = ((2 * 2816, 1024), torch.bfloat16)
+            sources[f"{p}.mlp.w2.weight"] = ((1024, 2816), torch.bfloat16)
+
+        def _add_layer(prefix: str, n_exp: int, *, is_draft: bool, layer_id: int) -> None:
+            attn = f"{prefix}.attn"
+            sources[f"{attn}.q_norm.weight"] = ((q_lora,), torch.bfloat16)
+            sources[f"{attn}.kv_norm.weight"] = ((head_dim,), torch.bfloat16)
+            sources[f"{attn}.attn_sink"] = ((num_heads,), torch.float32)
+            if not is_draft and layer_id in text["kv_source_layer_ids"]:
+                sources[f"{attn}.compressor.wkv.weight"] = ((head_dim, hidden), torch.bfloat16)
+                sources[f"{attn}.compressor.norm.weight"] = ((head_dim,), torch.float32)
+                if text["compress_ratios"][layer_id] == 2:
+                    sources[f"{attn}.compressor.wgate.weight"] = ((head_dim, hidden), torch.bfloat16)
+                sources[f"{attn}.indexer.wk.weight"] = ((128, head_dim), torch.bfloat16)
+                sources[f"{attn}.indexer.k_norm.weight"] = ((128,), torch.bfloat16)
+            if not is_draft and layer_id in text["index_source_layer_ids"]:
+                sources[f"{attn}.indexer.weights_proj.weight"] = ((32, hidden), torch.bfloat16)
+            ffn = f"{prefix}.ffn"
+            sources[f"{ffn}.gate.weight"] = ((n_exp, hidden), torch.bfloat16)
+            sources[f"{ffn}.gate.bias"] = ((n_exp,), torch.float32)
+            sources[f"{ffn}.gate.bias_vl"] = ((n_exp,), torch.float32)
+            for sub in ("hc_attn", "hc_ffn"):
+                sources[f"{prefix}.{sub}_fn"] = ((hc_rows, hc_mult * hidden), torch.float32)
+                sources[f"{prefix}.{sub}_base"] = ((hc_rows,), torch.float32)
+                sources[f"{prefix}.{sub}_scale"] = ((3,), torch.float32)
+            sources[f"{prefix}.attn_norm.weight"] = ((hidden,), torch.bfloat16)
+            sources[f"{prefix}.ffn_norm.weight"] = ((hidden,), torch.bfloat16)
+            if not is_draft and layer_id in text["engram_layer_ids"]:
+                sources[f"{prefix}.engram.q_weight"] = ((hc_mult, hidden), torch.float32)
+                sources[f"{prefix}.engram.k_weight"] = ((hc_mult, hidden), torch.float32)
+
+        for i in range(num_layers):
+            _add_layer(f"layers.{i}", num_experts, is_draft=False, layer_id=i)
+        for i in range(draft_layers):
+            _add_layer(f"mtp.{i}", draft_experts, is_draft=True, layer_id=i)
+        last = f"mtp.{draft_layers - 1}"
+        sources["mtp.0.main_norm.weight"] = ((hidden,), torch.bfloat16)
+        sources[f"{last}.norm.weight"] = ((hidden,), torch.bfloat16)
+        sources[f"{last}.markov_head.embed.weight"] = ((vocab, markov_rank), torch.bfloat16)
+        sources[f"{last}.markov_head.head.weight"] = ((vocab, markov_rank), torch.bfloat16)
+        sources[f"{last}.confidence_head.proj.weight"] = ((1, hidden + markov_rank), torch.bfloat16)
+        return sources
+
+    source_shapes = _meta_source_shapes()
+
+    def _linear_dims(prefix: str) -> tuple[int, int]:
+        if prefix.endswith(".attn.wq_a"):
+            return q_lora, hidden
+        if prefix.endswith(".attn.wkv"):
+            return head_dim, hidden
+        if prefix.endswith(".attn.wq_b"):
+            return num_heads * head_dim, q_lora
+        if prefix.endswith(".attn.indexer.wq_b"):
+            return 32 * 128, q_lora
+        if prefix.endswith((".shared_experts.w1", ".shared_experts.w3")):
+            return inter, hidden
+        if prefix.endswith(".shared_experts.w2"):
+            return hidden, inter
+        if prefix.endswith(".engram.wkv"):
+            return (hc_mult + 1) * hidden, 3 * 8 * 256
+        if prefix == "mtp.0.main_proj":
+            return hidden, 3 * hidden
+        raise AssertionError(f"unexpected linear prefix: {prefix}")
+
+    def _fake_init_direct(self, manifest, device, *, progress=None, prefixes=None):
+        del manifest, progress, prefixes
+        self.device = device
+        self._sources = {
+            k: SimpleNamespace(shape=sh, dtype=dt) for k, (sh, dt) in source_shapes.items()
+        }
+        self._session = SimpleNamespace(flush=lambda: None)
+
+    def _fake_enter(self):
+        return self
+
+    def _fake_exit(self, *exc):
+        self.close()
+        return False
+
+    def _fake_load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+        del extent, temporary
+        sh, dt = source_shapes[name]
+        return torch.empty(sh, dtype=dt if dtype is None else dtype, device="meta")
+
+    def _fake_load_tensors(self, names, *, extents=None, temporary=False):
+        del extents, temporary
+        return tuple(_fake_load_tensor(self, n) for n in names)
+
+    def _fake_load_padded(self, name, *, rows, temporary=False):
+        del temporary
+        sh, dt = source_shapes[name]
+        return torch.empty((rows[1] - rows[0], *sh[1:]), dtype=dt, device="meta")
+
+    def _fake_load_linear_group(
+        self, prefixes, *, row_ranges=None, column_range=None, pad=False, temporary=False, k_alignment=128
+    ):
+        del pad, temporary, k_alignment
+        ranges = (None,) * len(prefixes) if row_ranges is None else row_ranges
+        total_rows = 0
+        cols = 0
+        for pfx, rr in zip(prefixes, ranges, strict=True):
+            n_dim, k_dim = _linear_dims(pfx)
+            total_rows += n_dim if rr is None else (rr[1] - rr[0])
+            cols = k_dim if column_range is None else (column_range[1] - column_range[0])
+        return _meta_linear_weight(total_rows, cols)
+
+    def _fake_load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+        return _fake_load_linear_group(
+            self, (prefix,), row_ranges=None if rows is None else (rows,), column_range=columns, temporary=temporary
+        )
+
+    def _fake_load_linear_columns(self, prefix, column_ranges, *, rows=None):
+        n_dim, _ = _linear_dims(prefix)
+        out_rows = n_dim if rows is None else (rows[1] - rows[0])
+        out_cols = sum(c1 - c0 for c0, c1 in column_ranges)
+        return _meta_linear_weight(out_rows, out_cols)
+
+    def _fake_load_attention_output(self, prefix, groups, *, pad=False):
+        del prefix, pad
+        local_groups = (groups[1] - groups[0]) // o_rank
+        return SimpleNamespace(
+            wo_a=_meta_mxfp8_rows(o_rank, group_width, num_groups=local_groups),
+            wo_b=_meta_mxfp8_rows(hidden, local_groups * o_rank, num_groups=1),
+            groups=local_groups,
+        )
+
+    def _fake_load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
+        del scale_compression, layer
+        n_exp = len(prefixes)
+        local_inter = interval[1] - interval[0]
+        bits = 4 if draft else 3
+        w13 = torch.empty((2 * n_exp * hidden * local_inter * bits // 8,), dtype=torch.uint8, device="meta")
+        w2 = torch.empty((n_exp * hidden * local_inter * bits // 8,), dtype=torch.uint8, device="meta")
+        dummy = torch.empty((4,), dtype=torch.uint8, device="meta")
+        unit = torch.empty((), dtype=torch.float32, device="meta")
+        alphas = torch.empty((n_exp,), dtype=torch.float32, device="meta")
+        trellis = TrellisWeightState(
+            codebook="mul1",
+            bits=bits,
+            gate_suh=torch.empty((n_exp, hidden), dtype=torch.float16, device="meta"),
+            up_suh=torch.empty((n_exp, hidden), dtype=torch.float16, device="meta"),
+            intermediate_rotations=torch.empty((n_exp, 3 * local_inter), dtype=torch.float16, device="meta"),
+            down_svh=torch.empty((n_exp, hidden), dtype=torch.float16, device="meta"),
+        )
+        impl = SimpleNamespace(
+            a1_gscale=unit,
+            a2_gscale=unit,
+            w1_fp4=w13,
+            w2_fp4=w2,
+            w1_blockscale=dummy,
+            w2_blockscale=dummy,
+            w1_alphas=alphas,
+            w2_alphas=alphas,
+            representation=SimpleNamespace(value=SimpleNamespace(trellis=trellis)),
+        )
+        return SimpleNamespace(_impl=impl, representation=impl.representation)
+
+    from hyperflare_recipes.components.weights import DirectWeightLoader
+    from hyperflare_recipes.recipes.deepseek41 import weights as ds_weights
+
+    monkeypatch.setattr(DirectWeightLoader, "__init__", _fake_init_direct)
+    monkeypatch.setattr(DirectWeightLoader, "__enter__", _fake_enter)
+    monkeypatch.setattr(DeepSeekWeightLoader, "__exit__", _fake_exit)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_tensor", _fake_load_tensor)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_tensors", _fake_load_tensors)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_padded_tensor", _fake_load_padded)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_linear_group", _fake_load_linear_group)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_linear", _fake_load_linear)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_linear_columns", _fake_load_linear_columns)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_attention_output", _fake_load_attention_output)
+    monkeypatch.setattr(DeepSeekWeightLoader, "load_experts", _fake_load_experts)
+    monkeypatch.setattr(ds_weights, "allocated_tensor_bytes", lambda _dev: 0)
+    monkeypatch.setattr(ds_weights, "persistent_copy", lambda t: t)
+    monkeypatch.setattr(ds_weights, "should_pack_unpadded_k64", lambda *_a, **_kw: False)
+
+    def _sum_resident_bytes(root) -> int:
+        seen_objs: set[int] = set()
+        seen_tensors: set[int] = set()
+        total = 0
+
+        def _walk(obj) -> None:
+            nonlocal total
+            if obj is None or isinstance(obj, (int, float, str, bytes, bool)):
+                return
+            if isinstance(obj, torch.Tensor):
+                if id(obj) not in seen_tensors:
+                    seen_tensors.add(id(obj))
+                    total += obj.numel() * obj.element_size()
+                return
+            oid = id(obj)
+            if oid in seen_objs:
+                return
+            seen_objs.add(oid)
+            if isinstance(obj, dict):
+                for v in obj.values():
+                    _walk(v)
+            elif isinstance(obj, (tuple, list)):
+                for v in obj:
+                    _walk(v)
+            elif isinstance(obj, SimpleNamespace):
+                for v in vars(obj).values():
+                    _walk(v)
+            elif is_dataclass(obj) and not isinstance(obj, type):
+                type_key = f"{type(obj).__module__}.{type(obj).__qualname__}"
+                names = CONTAINER_FIELDS.get(type_key) or tuple(f.name for f in dc_fields(obj))
+                for name in names:
+                    if hasattr(obj, name):
+                        _walk(getattr(obj, name))
+
+        _walk(root)
+        return total
+
+    fake_manifest = SimpleNamespace(metadata_path=meta_dir, snapshot=meta_dir)
+    for world_size in (1, 2, 3):
+        for include_dspark in (False, True):
+            params = replace(
+                recipe.RECIPE.parameters,
+                speculation=recipe.RECIPE.parameters.speculation if include_dspark else None,
+            )
+            planned = recipe.RECIPE.weights_bytes(ckpt, world_size, params)
+            loaded = ModelWeights.load(
+                fake_manifest,
+                torch.device("meta"),
+                shard=TensorParallelShard(0, world_size),
+                dspark=include_dspark,
+                confidence=include_dspark,
+                vocabulary_parallel_sampling=False,
+                engram_full_projection=(world_size > 1),
+            )
+            actual = _sum_resident_bytes(loaded)
+            assert planned >= actual, (
+                f"TP={world_size} dspark={include_dspark}: planned {planned:,} undercharged actual {actual:,}"
+            )
+            assert planned == actual, (
+                f"TP={world_size} dspark={include_dspark}: planned {planned:,} != actual {actual:,} "
+                f"(delta={planned - actual:+,})"
+            )
+
+    # Confirm TP=2 explicitly charges the 640 MiB backbone / 688 MiB total tiled WO-A copy
+    # and does not divide replicated embed.weight (1,262.5 MiB) across ranks.
+    tp1_plain = recipe.RECIPE.weights_bytes(ckpt, 1, replace(recipe.RECIPE.parameters, speculation=None))
+    tp2_plain = recipe.RECIPE.weights_bytes(ckpt, 2, replace(recipe.RECIPE.parameters, speculation=None))
+    assert tp2_plain > tp1_plain // 2 + (129280 * 5120 * 2 // 2) + (640 << 20)
+
+
+def test_exl3_bf16_head_and_markov_global_shape_validation(tmp_path: Path) -> None:
+    """Global row and column validation must reject truncated BF16 heads before TP zero-fill."""
+    cfg = _base_exl3_config()
+    ckpt_dir = tmp_path / "bf16_head_validation"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg))
+
+    class _StubBf16Loader(DeepSeekWeightLoader):
+        def __init__(self, sources: dict[str, SimpleNamespace]) -> None:
+            self.config = ModelConfig.load(ckpt_dir)
+            self.device = torch.device("cpu")
+            self._sources = sources
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src: torch.Tensor, **_kwargs) -> None:
+            dst.copy_(src)
+
+    # Truncated 129,152-row BF16 head.weight must raise ValueError instead of silently zero-filling.
+    truncated_loader = _StubBf16Loader(
+        {"head.weight": torch.empty((129_152, 5120), dtype=torch.bfloat16, device="meta")}
+    )
+    with pytest.raises(ValueError, match=r"expected global shape \(129280, 5120\)"):
+        truncated_loader.load_padded_tensor("head.weight", rows=(0, 64_640))
+
+    # Wrong hidden width on BF16 head.weight must also raise ValueError.
+    wrong_width_loader = _StubBf16Loader(
+        {"head.weight": torch.empty((129_280, 4096), dtype=torch.bfloat16, device="meta")}
+    )
+    with pytest.raises(ValueError, match=r"expected global shape \(129280, 5120\)"):
+        wrong_width_loader.load_padded_tensor("head.weight", rows=(0, 64_640))
+
+    # Truncated BF16 markov head must raise ValueError before TP zero-fill.
+    bad_markov_loader = _StubBf16Loader(
+        {"mtp.2.markov_head.head.weight": torch.empty((129_152, 256), dtype=torch.bfloat16, device="meta")}
+    )
+    with pytest.raises(ValueError, match=r"expected global shape \(129280, 256\)"):
+        bad_markov_loader.load_padded_tensor("mtp.2.markov_head.head.weight", rows=(0, 64_640))
+
+    # Exact global (vocab_size, hidden_size) BF16 head passes validation and pads tail cleanly.
+    valid_head = torch.ones((192, 128), dtype=torch.bfloat16)
+    valid_loader = _StubBf16Loader({"head.weight": valid_head})
+    valid_loader.config.text["vocab_size"] = 192
+    valid_loader.config.text["hidden_size"] = 128
+    padded = valid_loader.load_padded_tensor("head.weight", rows=(128, 256), temporary=True)
+    assert padded.shape == (128, 128) and padded.dtype == torch.bfloat16
+    assert (padded[:64] == 1).all() and (padded[64:] == 0).all()
+
+
+def test_exl3_mixed_sm103_and_sm120_automatic_gpu_selection(tmp_path: Path) -> None:
+    """Mixed SM120 + SM103 hosts auto-select eligible SM120 GPUs while SM103-only hosts fail closed."""
+    ckpt_dir = tmp_path / "exl3_mixed_gpus"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps(_base_exl3_config()))
+    ckpt = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None
+    params_plain = replace(
+        recipe.RECIPE.parameters, max_concurrency=4, speculation=None, reserve_bytes=6 << 30
+    )
+
+    # Mixed (SM120, SM120, SM103) must auto-select (SM120, SM120) cleanly.
+    mixed_tail = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-SM120-0", 128 << 30, 120 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-SM120-1", 128 << 30, 120 << 30, (12, 0)),
+        planning.Gpu(2, "NVIDIA B300", "GPU-SM103-2", 256 << 30, 240 << 30, (10, 3)),
+    )
+    selected_tail = planning.plan(recipe.RECIPE, ckpt, mixed_tail, parameters=params_plain)
+    assert tuple(gpu.index for gpu in selected_tail.gpus) == (0, 1)
+    assert all(gpu.capability == (12, 0) for gpu in selected_tail.gpus)
+
+    # Mixed (SM103, SM120, SM120) with SM103 at index 0 must skip index 0 and select (1, 2).
+    mixed_head = (
+        planning.Gpu(0, "NVIDIA B300", "GPU-SM103-0", 256 << 30, 240 << 30, (10, 3)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-SM120-1", 128 << 30, 120 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-SM120-2", 128 << 30, 120 << 30, (12, 0)),
+    )
+    selected_head = planning.plan(recipe.RECIPE, ckpt, mixed_head, parameters=params_plain)
+    assert tuple(gpu.index for gpu in selected_head.gpus) == (1, 2)
+
+    # Mixed (3x 96 GiB SM120 + 1x 240 GiB SM103) must auto-select the 3x SM120 group.
+    mixed_96g = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-SM120-0", 96 << 30, 92 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-SM120-1", 96 << 30, 92 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-SM120-2", 96 << 30, 92 << 30, (12, 0)),
+        planning.Gpu(3, "NVIDIA B300", "GPU-SM103-3", 256 << 30, 240 << 30, (10, 3)),
+    )
+    selected_96g = planning.plan(recipe.RECIPE, ckpt, mixed_96g, parameters=params_plain)
+    assert tuple(gpu.index for gpu in selected_96g.gpus) == (0, 1, 2)
+
+    # Homogeneous SM103 (TP=2 and TP=1) and explicit SM103 selections must still fail closed.
+    sm103_2 = (
+        planning.Gpu(0, "NVIDIA B300", "GPU-SM103-0", 256 << 30, 240 << 30, (10, 3)),
+        planning.Gpu(1, "NVIDIA B300", "GPU-SM103-1", 256 << 30, 240 << 30, (10, 3)),
+    )
+    with pytest.raises(UsageError, match="SM103"):
+        planning.plan(recipe.RECIPE, ckpt, sm103_2, parameters=params_plain)
+    with pytest.raises(UsageError, match="SM103"):
+        planning.plan(recipe.RECIPE, ckpt, sm103_2[:1], parameters=params_plain)
+    with pytest.raises(UsageError, match="SM103"):
+        planning.plan(recipe.RECIPE, ckpt, mixed_tail, selected=(0, 2), parameters=params_plain)
+    with pytest.raises(UsageError, match="SM103"):
+        planning.plan(recipe.RECIPE, ckpt, mixed_tail, selected=(2,), parameters=params_plain)
+    with pytest.raises(UsageError, match="SM103"):
+        planning.fit(recipe.RECIPE, ckpt, sm103_2, parameters=params_plain)
