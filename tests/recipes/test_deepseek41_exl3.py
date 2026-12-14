@@ -2108,6 +2108,29 @@ def test_exl3_rank_weights_bytes_markov_quant_confidence_and_vision() -> None:
     assert bf16 - no_conf == 10_752
     no_vis = est.rank_weights_bytes(2, include_dspark=True, include_vision=False)
     assert bf16 - no_vis == 800_000_000
+    # Aggregate draft_bytes and device_bytes must include the confidence head and vision weights.
+    assert est.draft_bytes == (
+        est.draft_sharded_bytes + est.draft_replicated_bytes + est.draft_confidence_head_bytes
+    )
+    assert est.device_bytes == (
+        est.backbone_sharded_group_bytes
+        + est.backbone_sharded_head_bytes
+        + est.backbone_sharded_inter_bytes
+        + est.backbone_sharded_engram_bytes
+        + est.backbone_replicated_bytes
+        + est.vision_replicated_bytes
+        + est.draft_bytes
+    )
+    # NVFP4 Markov head includes the 4-byte FP32 global gain; TP6 draft head includes 128-row scale padding + 4-byte gain.
+    nvfp4_markov = est.rank_weights_bytes(2, include_dspark=True, markov_head_quantization="nvfp4")
+    assert (bf16 - nvfp4_markov) == vocab * markov_rank * 2 - (vocab * markov_rank * 9 // 16 + 4)
+    tp6_base = est.rank_weights_bytes(6, include_dspark=True)
+    tp6_nvfp4 = est.rank_weights_bytes(6, include_dspark=True, draft_head_quantization="nvfp4")
+    local_vocab_tp6 = -(-vocab // (6 * 64)) * 64
+    padded_scale_rows_tp6 = -(-local_vocab_tp6 // 128) * 128
+    assert tp6_nvfp4 - tp6_base == (
+        local_vocab_tp6 * (hidden // 2) + padded_scale_rows_tp6 * (hidden // 16) + 4
+    )
 
 
 def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path: Path) -> None:
@@ -2142,3 +2165,41 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     plan_rs = planning.plan(recipe.RECIPE, ckpt, mixed_rs, parameters=params_rs, reserve_bytes=4 << 30)
     assert len(plan_rs.gpus) == 2
     assert all(gpu.capability == (12, 1) for gpu in plan_rs.gpus)
+
+
+    # 3x SM120 at 108 GiB free (0 reserve) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
+    # TP2 cannot fit with live state, min KV pages, and configured reserve, so planning.fit must select TP3.
+    mixed_108 = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 112 << 30, 108 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 112 << 30, 108 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 112 << 30, 108 << 30, (12, 0)),
+        planning.Gpu(3, "B300", "GPU-3", 288 << 30, 280 << 30, (10, 3)),
+    )
+    plan_108 = planning.plan(recipe.RECIPE, ckpt, mixed_108, reserve_bytes=0)
+    assert len(plan_108.gpus) == 3
+    assert all(gpu.capability == (12, 0) for gpu in plan_108.gpus)
+
+    mixed_110 = (
+        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 114 << 30, 110 << 30, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 114 << 30, 110 << 30, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 114 << 30, 110 << 30, (12, 0)),
+        planning.Gpu(3, "B300", "GPU-3", 288 << 30, 280 << 30, (10, 3)),
+    )
+    plan_110 = planning.plan(recipe.RECIPE, ckpt, mixed_110, reserve_bytes=4 << 30)
+    assert len(plan_110.gpus) == 3
+    assert all(gpu.capability == (12, 0) for gpu in plan_110.gpus)
+
+    # vision=None produces zero effective image concurrency, so weights_bytes must omit vision weights.
+    est_with_vision = replace(ckpt.exl3_estimate, vision_replicated_bytes=970_536_960)
+    ckpt_with_vision = replace(ckpt, exl3_estimate=est_with_vision)
+    params_with_vision = recipe.RECIPE.parameters
+    params_no_vision = replace(recipe.RECIPE.parameters, vision=None)
+    params_lm_only = replace(
+        recipe.RECIPE.parameters,
+        vision=replace(recipe.RECIPE.parameters.vision, language_model_only=True, image_concurrency=None),
+    )
+    w_vis = recipe.RECIPE.weights_bytes(ckpt_with_vision, 2, params_with_vision)
+    w_none = recipe.RECIPE.weights_bytes(ckpt_with_vision, 2, params_no_vision)
+    w_lm = recipe.RECIPE.weights_bytes(ckpt_with_vision, 2, params_lm_only)
+    assert w_none == w_lm
+    assert w_vis - w_none == 970_536_960

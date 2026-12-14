@@ -262,25 +262,26 @@ class DeepSeek41Parameters(RecipeParameters):
                     # so Ignition does not fall back to mixing an SM103 device into a smaller group.
                     sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
                     if context.recipe is not None and context.checkpoint is not None:
-                        viable = tuple(
-                            size
-                            for size in sizes
-                            if sum(
-                                1
-                                for gpu in eligible_gpus
-                                if gpu.free_bytes > (
-                                    context.recipe.weights_bytes(context.checkpoint, size, self)
-                                    + (
-                                        context.checkpoint.ranks[size].graph_bytes
-                                        if context.checkpoint.ranks is not None and size in context.checkpoint.ranks
-                                        else 0
-                                    )
-                                    + planning.HEADROOM_BYTES
-                                )
-                            ) >= size
-                        )
+                        viable: list[int] = []
+                        for size in sizes:
+                            fitting_count = 0
+                            for gpu in eligible_gpus:
+                                try:
+                                    if planning.fit(
+                                        context.recipe,
+                                        context.checkpoint,
+                                        (gpu,) * size,
+                                        parameters=self,
+                                        explicit_flags=context.explicit_flags,
+                                    ).fits:
+                                        fitting_count += 1
+                                        if fitting_count >= size:
+                                            viable.append(size)
+                                            break
+                                except UsageError:
+                                    continue
                         if viable:
-                            sizes = viable
+                            sizes = tuple(viable)
         if not self.tiered_moe_offload.enabled:
             if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
@@ -484,7 +485,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 include_confidence_head=bool(
                     include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
                 ),
-                include_vision=(self.vision is None or (not self.vision.language_model_only and self.vision.image_concurrency != 0)),
+                include_vision=bool(
+                    self.vision is not None
+                    and self.vision.effective_image_concurrency(self.max_concurrency) > 0
+                ),
             )
             if is_dfly2:
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes

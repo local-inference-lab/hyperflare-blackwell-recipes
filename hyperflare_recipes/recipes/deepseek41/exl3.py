@@ -70,6 +70,20 @@ class Exl3DequantCache:
         self._tile_indices.clear()
 
 
+def _nvfp4_head_bytes(rows: int, columns: int) -> int:
+    """Return resident bytes for an NVFP4-packed [rows, columns] head (values + swizzled E4M3 scales + FP32 gain)."""
+    scale_rows = -(-rows // 128) * 128
+    scale_cols = -(-(columns // 16) // 4) * 4
+    return rows * (columns // 2) + scale_rows * scale_cols + 4
+
+
+def _mxfp8_head_bytes(rows: int, columns: int) -> int:
+    """Return resident bytes for an MXFP8-packed [rows, columns] head (values + row scales + swizzled MMA scales)."""
+    scale_rows = -(-rows // 128) * 128
+    scale_cols = -(-(columns // 32) // 4) * 4
+    return rows * columns + rows * (columns // 32) + scale_rows * scale_cols
+
+
 def _wo_a_tiled_layer_bytes(
     local_groups: int, o_lora_rank: int, group_width: int
 ) -> int:
@@ -135,7 +149,11 @@ class Exl3CheckpointBytes:
 
     @property
     def draft_bytes(self) -> int:
-        return self.draft_sharded_bytes + self.draft_replicated_bytes
+        return (
+            self.draft_sharded_bytes
+            + self.draft_replicated_bytes
+            + self.draft_confidence_head_bytes
+        )
 
     @property
     def device_bytes(self) -> int:
@@ -198,14 +216,14 @@ class Exl3CheckpointBytes:
         if markov_head_quantization == "fp8":
             markov_head_bytes = markov_rows * markov_rank + markov_rows * 4
         elif markov_head_quantization == "nvfp4":
-            markov_head_bytes = markov_rows * markov_rank * 9 // 16
+            markov_head_bytes = _nvfp4_head_bytes(markov_rows, markov_rank)
         else:
             markov_head_bytes = markov_rows * markov_rank * 2
         draft_head_extra = 0
         if draft_head_quantization == "mxfp8":
-            draft_head_extra = local_vocab * self.hidden_size * 34 // 32
+            draft_head_extra = _mxfp8_head_bytes(local_vocab, self.hidden_size)
         elif draft_head_quantization == "nvfp4":
-            draft_head_extra = local_vocab * self.hidden_size * 9 // 16
+            draft_head_extra = _nvfp4_head_bytes(local_vocab, self.hidden_size)
         draft = (
             self.draft_sharded_group_bytes * local_groups // self.o_groups
             + -(-self.draft_sharded_inter_bytes // world_size)
