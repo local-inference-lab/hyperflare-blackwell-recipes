@@ -530,3 +530,92 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Complete locked-environment qualification for DeepSeek V4.1 `--dp-ep`
+    (DP-Attention + EP-MoE): verify against `pyproject.toml` once
+    `local-inference-lab/flashinfer#275` (`b12x.comm.pcie.EpAllToAll`)
+    and companion Helios DP-EP contract and
+    native serving support land on upstream `main`, expose a public
+    `dispatch_buffers()` accessor on `PCIeEpAllToAll` to retire private `_ep_*`
+    zero-copy attribute reads in `PreparedEpAllToAll` (wrapper-synthesized
+    fallback buffers are already removed), run the Layer 2 multi-GPU DP-EP
+    replay/parity harness (`qualify/deepseek41_dp_ep.py`) and
+    `FLARE_RUN_TP_CUDA_TESTS=1` (covering post-capture
+    `EpAllToAll.reset_state()` storage preservation on
+    replay, multi-strip padded-tail parity, and verifying `combine()` zeroes
+    inactive rows `[live_local, max_local_tokens)` on NaN-initialized output
+    buffers) plus Layer 3 `ignition export --dp-ep --max-concurrency-per-rank`
+    and live `flare run` qualification across 2-GPU,
+    4-GPU, and 8-GPU SM120 topologies and alternative options
+    (`--ep-combine-codec mxfp8`, `--ep-dispatch-codec bf16`,
+    `--ep-expert-layout contiguous`, and chunks exceeding `ep_max_local_tokens`),
+    and profile auxiliary-stream SM co-residency between `PreparedEpAllToAll`
+    and `PreparedMLP` shared experts. Close when locked multi-GPU replay,
+    export, and native serving pass on qualified SM120 topologies.
+
+[ ] Complete contract approval, companion runtime wiring, and SM120
+    qualification for DeepSeek V4.1 dual-catalog DP-EP narrow graphs
+    (`--dp-ep-narrow-max-fleet-concurrency`): record explicit project-owner
+    approval (Luke Alonso) for the signed `dp_ep_narrow_max_fleet_concurrency`
+    deployment parameter and embedded `narrow-*` graph catalog, align and lock
+    companion `NVIDIA/hyperflare-inference#901` (dual-catalog contract) and
+    `NVIDIA/hyperflare-inference#902` (dual-mode serving; pinned Helios
+    `main` treats equal-shape wide and `narrow-*` graphs in a flat
+    namespace as duplicates when `K > 0`), validate `split_mhc` combined with `--dp-ep` sharing
+    `workspace.auxiliary_stream` under CUDA Graph capture and TorchInductor
+    (confirming `fn_sinkhorn` finishes before cooperative
+    `PreparedRoutedExperts` via the `pending_ffn_hc.pre_out` dependency edge
+    threaded into `PreparedLayer._run_dp_ep_ffn()`, and profiling aux-stream
+    serialization and `PreparedMLP` SM co-residency alongside
+    `--no-stream-overlap`), pin or track optional
+    `local-inference-lab/flashinfer#306` (fused `b12x` `route_topk` EP-local
+    filtering, keeping `filter_local_ep_routes()` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py` as fallback until
+    pinned) and paired `local-inference-lab/flashinfer#307` (sparse `nvfp4_csf`
+    `mode=2` warp-ballot compaction), replace the mirrored `b12x.comm.pcie`
+    staging/IPC slab-layout formulas in
+    `hyperflare_recipes/recipes/deepseek41/config.py`
+    (`_dcp_all_gather_slab_bytes()` and `dp_ep_narrow_collective_bytes()`) and
+    the private `b12x.comm.pcie.pcie_dcp_a2a._staging_layout` parity check in
+    `tests/recipes/test_deepseek41_dp_ep_narrow.py` once `b12x` exposes a
+    public slab-budget helper, run Layer 2 multi-GPU CUDA replay and numerical
+    parity (`FLARE_RUN_TP_CUDA_TESTS=1`, including `narrow-*` and wide
+    transitions, inactive rows, and fused `b12x` `route_topk` EP-local
+    filtering versus `filter_local_ep_routes()` fallback), run Layer 3
+    `ignition export` (default TP, wide `--dp-ep` with `K = 0`, and
+    dual-catalog `K > 0`) plus live `flare run` fleet-concurrency ladder
+    qualification across 2-GPU, 4-GPU, and 8-GPU SM120 topologies, and measure
+    realized narrow weight repacks, `narrow_collective_slab_bytes`, and
+    incremental `core_storage.graph_pool` bytes across
+    `--draft-head-quantization` modes (`none`, `nvfp4`, `mxfp8`) to confirm the
+    geometry-derived planning formulas in `recipes/deepseek41/config.py` and
+    fold any non-trivial narrow graph-pool overhead into planning budgets.
+    Close when owner approval is recorded, the companion Helios and tracked
+    FlashInfer PRs are locked, the public `b12x` slab-budget helper replaces
+    the mirrored formulas, and 2/4/8-GPU export, replay parity, memory
+    measurements, and native serving pass.
+
+[ ] Complete contract approval, companion runtime wiring, and SM120
+    qualification for DeepSeek V4.1 split speculative schedules and per-position
+    packed grammar masks (`--speculative-schedule {split,both}`,
+    `--packed-grammar-mask`): record explicit project-owner approval (Luke
+    Alonso) for paired `packed-proposal*` / `packed-verify*` graph families,
+    host-mapped `packed_grammar_drafts`, device `packed_grammar_mask`, and
+    unconditional replacement masking semantics; land the open companion
+    `NVIDIA/hyperflare-inference` split-speculative contract and runtime PRs
+    (`#913`, `#914`, `#915`, `#916`, which validate `packed_grammar_mask` via
+    `ExecutionManifest.graphs[].input_bindings` while intentionally leaving
+    `ModelContract.graphs[].inputs` / the Protobuf `InputSource` enum
+    unchanged); run
+    Layer 2 GPU tests (`FLARE_RUN_CUDA_TESTS=1` covering
+    `_publish_packed_grammar_drafts`, `_target_scores_kernel` / `_score_tiles`
+    with `packed_grammar_mask` including disjoint position-0 vs. position-`j`
+    transitions in `test_conditional_scores_cuda.py`,
+    `_score_tiles_markov_batched`, split proposal-to-verify transitions, and
+    `SplitProposalStorage` persistence); and run Layer 3 `ignition export` plus
+    live `flare run` on SM120 (single-catalog TP and dual-catalog `--dp-ep`),
+    verifying realized `split_proposal_storage_bytes` and
+    `packed_grammar_mask_bytes` in `memory_report` against
+    `DeepSeek41Parameters.adjust_weights_bytes()`. Close when owner approval is
+    recorded, the companion Helios PRs are linked and locked, and Layer 2/3
+    SM120 qualification passes.

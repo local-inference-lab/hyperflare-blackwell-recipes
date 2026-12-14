@@ -38,6 +38,17 @@ def _supports_advisory_prefetch() -> bool:
     return hasattr(PreparedEngramRequests, "publish_lookahead")
 
 
+def _coalesce_row_ranges(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+    """Merge adjacent checkpoint row intervals so contiguous partitions stay single-span."""
+    merged: list[tuple[int, int]] = []
+    for first, last in ranges:
+        if merged and merged[-1][1] == first:
+            merged[-1] = (merged[-1][0], last)
+        else:
+            merged.append((first, last))
+    return tuple(merged)
+
+
 @dataclass(frozen=True)
 class LookaheadInputs:
     """Upcoming prefill-chunk token window consumed by graph-driven advisory prefetch."""
@@ -158,7 +169,7 @@ class Tables:
             {"planes": [{"segments": [
                             {"path": str(source.path), "offset": source.offset + first * row_bytes,
                              "nbytes": (last - first) * row_bytes}
-                            for first, last in partition.source_rows], "row_bytes": row_bytes}
+                            for first, last in _coalesce_row_ranges(partition.source_rows)], "row_bytes": row_bytes}
                         for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)],
              "heads": staged_heads, "weights": f"engram_{layer}_weights", "scales": f"engram_{layer}_scales",
              "hashes": f"engram_{layer}_hashes", "event": f"engram_{layer}_ready",
@@ -195,10 +206,11 @@ class Tables:
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
+                row_ranges = _coalesce_row_ranges(partition.source_rows)
                 for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
                     planes[name] = [dict(path=str(source.path), offset=source.offset + start * width,
                                          nbytes=(end - start) * width)
-                                    for start, end in partition.source_rows]
+                                    for start, end in row_ranges]
                 if buckets == 1:
                     table.update(weights=planes["weights"], scales=planes["scales"])
                 else:
@@ -351,8 +363,19 @@ class PreparedEngram:
         # partial sum to BF16 before the all-reduce. The two paths share identical
         # weights/precision but are not bit-identical across the 512-token boundary.
         is_dma = isinstance(runtime, pcie.DmaAllReduce)
-        use_roce_gather = (
+        # Dual-mode narrow graphs share DP-EP's full 24-head Engram lookup table in natural
+        # head order alongside the wide 24-head projection (`projection_full_local`). At
+        # >= 256 tokens, projecting all 24 local heads directly avoids both AllGather and
+        # AllReduce while staying bit-identical to the wide natural-order projection.
+        self.local_full_projection = (
             self.sharded
+            and not self.compact_lookup
+            and "projection_full_local" in weights
+            and tokens >= 256
+        )
+        use_roce_gather = (
+            not self.local_full_projection
+            and self.sharded
             and not is_dma
             and row_shard is not None
             and row_shard_surfaces(runtime)
@@ -360,7 +383,8 @@ class PreparedEngram:
             and tokens >= 512
         )
         self.use_all_gather = (
-            self.sharded
+            not self.local_full_projection
+            and self.sharded
             and "projection_full" in weights
             and tokens >= 512
             and (is_dma or use_roce_gather)
@@ -421,7 +445,13 @@ class PreparedEngram:
             mix_tokens = tokens
         self.gather_parts = ()
         self.gather_bounds = ()
-        if self.use_all_gather:
+        if self.local_full_projection:
+            self.projection = QuantizedProjection(
+                self.gathered, weights["projection_full_local"], self.projected,
+                session=session, name=name + ".projection", workspace=workspace, activation_mode="auto",
+                examples=examples, example_role="engram.projection").functional(session=session)
+            self.reduce = None
+        elif self.use_all_gather:
             if type(min_gather_chunks) is not int or min_gather_chunks < 1:
                 raise ValueError("Engram min_gather_chunks must be a positive integer")
             world = self.world_size
@@ -522,7 +552,9 @@ class PreparedEngram:
 
     def lookup_local(self, source, metadata):
         gathered = self.lookup(source, metadata.live_counts[:1])
-        return gathered if (not self.sharded or getattr(self, "compact_lookup", False)) else torch.index_select(gathered, 1, self.columns)
+        if not self.sharded or getattr(self, "compact_lookup", False) or getattr(self, "local_full_projection", False):
+            return gathered
+        return torch.index_select(gathered, 1, self.columns)
 
     def prepare_all_to_all_chunk(self, local, begin, end):
         """Pack peer-targeted owner-row slice [world, end - begin, local_cols] for AllToAll."""
@@ -582,6 +614,9 @@ class PreparedEngram:
         return output
 
     def __call__(self, source, metadata):
+        if getattr(self, "local_full_projection", False):
+            projected = self.project(source, metadata)
+            return self.mix(source, projected, metadata)
         if self.use_all_gather:
             local = self.lookup_local(source, metadata)
             chunks = [

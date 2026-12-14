@@ -50,12 +50,13 @@ _LOGPROB_GATHER_BLOCK = 1024
 def _target_scores_kernel(
     Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
     TokenLimits, SampleIndices,
-    Scores, BlockMax,
+    Scores, BlockMax, PackedGrammar,
     hist_stride, mask_row_stride, mask_col_stride, candidate_stride, packed_rows,
+    packed_row_stride, packed_col_stride,
     CAPACITY: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
     PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
-    HAS_SAMPLE_INDICES: tl.constexpr, COL_OFFSET: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, HAS_PACKED_GRAMMAR: tl.constexpr,
+    HAS_TOKEN_LIMITS: tl.constexpr, HAS_SAMPLE_INDICES: tl.constexpr, COL_OFFSET: tl.constexpr,
     BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
@@ -98,7 +99,16 @@ def _target_scores_kernel(
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-    if tl.load(GrammarEnabled + safe) != 0:
+    if HAS_PACKED_GRAMMAR:
+        # Packed verification masks supply complete per-position allowances by submission row,
+        # replacing the 2-D position-0 slot mask across all verification positions.
+        word = tl.load(
+            PackedGrammar + row.to(tl.int64) * packed_row_stride + prefix.to(tl.int64) * packed_col_stride
+            + token // 32,
+            mask=inside, other=0,
+        )
+        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    elif tl.load(GrammarEnabled + safe) != 0:
         if HAS_3D_GRAMMAR:
             word = tl.load(
                 GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
@@ -127,7 +137,8 @@ def _target_scores_finish(
     Params, GrammarEnabled, GrammarMaskCount, TokenLimits, Maximum, Valid, PackedTopK, PackedTopP,
     candidate_stride, CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr,
     V: tl.constexpr, PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_PACKED_GRAMMAR: tl.constexpr,
+    HAS_TOKEN_LIMITS: tl.constexpr,
     BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
     COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0,
 ):
@@ -161,7 +172,8 @@ def _target_scores_finish(
     if HAS_3D_GRAMMAR:
         cnt = tl.load(GrammarMaskCount + safe)
         valid &= (~gram_en) | ((prefix < cnt) & (cnt <= GRAMMAR_ROWS))
-    elif eff_width > 1:
+    elif not HAS_PACKED_GRAMMAR and eff_width > 1:
+        # Without per-position grammar planes, only position 0 matches the single slot mask.
         valid &= (~gram_en) | (prefix == 0)
     tl.store(Maximum + pid0, maximum)
     tl.store(Valid + pid0, valid)
@@ -642,6 +654,9 @@ class PreparedSpeculativeDistributions:
     Row j includes candidate IDs before j+prefix_offset in its penalty counts.
     The committed histogram already contains the incoming pending token.
     Optional physical-slot grammar masks describe each conditional prefix.
+    An optional submission-row packed grammar mask `[B, W, words]` unconditionally
+    masks each verification position `j` for its drafted prefix, replacing the
+    2-D per-slot `grammar_mask` across all positions.
     """
 
     _needs_vocab_ids = True
@@ -658,8 +673,8 @@ class PreparedSpeculativeDistributions:
             top_p_workspace=((probability_filter_workspace_size(batch * cw, vocab),), torch.uint8))
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
-                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
-                 workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None):
+                 *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, packed_grammar_mask=None,
+                 token_limits=None, workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None):
         device = logits.device
         if sample_indices is not None:
             if logits.ndim != 2 or logits.shape[0] < 1:
@@ -701,6 +716,19 @@ class PreparedSpeculativeDistributions:
             if width + prefix_offset > grammar_masks.shape[1]:
                 raise ValueError("conditional grammar prefix exceeds prepared mask rows")
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
+        if packed_grammar_mask is not None:
+            if grammar_masks is not None:
+                raise ValueError("packed grammar masks cannot accompany per-slot conditional grammar masks")
+            if packed_grammar_mask.ndim != 3 or packed_grammar_mask.shape[1] < width + prefix_offset:
+                raise ValueError("packed grammar mask must cover every verification position")
+            _tensor(
+                packed_grammar_mask,
+                (batch, packed_grammar_mask.shape[1], (vocab + 31) // 32),
+                torch.int32,
+                device,
+                "packed grammar mask",
+            )
+        self.packed_grammar_mask = packed_grammar_mask
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
         self.vocab_ids = requests.vocab_ids if (self._needs_vocab_ids and device.type != "cuda") else None
@@ -815,17 +843,22 @@ class PreparedSpeculativeDistributions:
             g_row_stride = gmask.stride(0)
             g_col_stride = gmask.stride(1) if has_3d else 0
             g_rows = gmask.shape[1] if has_3d else 0
+            has_packed = self.packed_grammar_mask is not None
+            packed = self.packed_grammar_mask if has_packed else slots
+            packed_strides = (packed.stride(0), packed.stride(1)) if has_packed else (0, 0)
             block_max = torch.empty((batch * width, blocks), dtype=torch.float32, device=logits.device)
             torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
                 logits, state.histogram, candidates, slots, state.parameters,
                 gmask, state.grammar_enabled,
                 slots if token_limits is None else token_limits,
                 slots if sample_indices is None else sample_indices,
-                scratch["scores"], block_max,
+                scratch["scores"], block_max, packed,
                 state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0), packed_rows,
+                *packed_strides,
                 CAPACITY=state.capacity, WIDTH=width, V=vocab,
                 PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
-                HAS_3D_GRAMMAR=has_3d, HAS_TOKEN_LIMITS=token_limits is not None,
+                HAS_3D_GRAMMAR=has_3d, HAS_PACKED_GRAMMAR=has_packed,
+                HAS_TOKEN_LIMITS=token_limits is not None,
                 HAS_SAMPLE_INDICES=sample_indices is not None, COL_OFFSET=col_offset,
                 BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                 enable_fp_fusion=False,
@@ -840,7 +873,7 @@ class PreparedSpeculativeDistributions:
                 candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
                 WIDTH=width, V=vocab, PREFIX_OFFSET=eff_prefix_offset,
                 MAX_PREFIX=max_prefix, HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
-                HAS_TOKEN_LIMITS=token_limits is not None,
+                HAS_PACKED_GRAMMAR=has_packed, HAS_TOKEN_LIMITS=token_limits is not None,
                 BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
             )
@@ -875,11 +908,15 @@ class PreparedSpeculativeDistributions:
         scores = scores - (counts > 0) * params[:, None, 4:5] - counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
         scores = scores / torch.where(temperature > 0, temperature, 1)
-        if self.grammar_masks is None:
-            words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
+        if self.packed_grammar_mask is not None:
+            planes = self.packed_grammar_mask[rows][:, prefix][:, :, self.vocab_ids // 32]
+            allowed = ((planes >> (self.vocab_ids % 32)) & 1).bool()
         else:
-            words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
-        allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
+            if self.grammar_masks is None:
+                words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
+            else:
+                words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
+            allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
         scratch["scores"].copy_(torch.where(allowed, scores, -torch.inf))
         scratch["maximum"].copy_(_sliced(scratch["scores"]).amax(-1).amax(-1))
         scratch["valid"].copy_(live[:, None] & prefix_valid & torch.isfinite(scratch["maximum"]))
@@ -889,7 +926,7 @@ class PreparedSpeculativeDistributions:
             count = self.grammar_mask_count[safe, None]
             scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool()
                                     | ((prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])))
-        elif eff_total_width > 1:
+        elif eff_total_width > 1 and self.packed_grammar_mask is None:
             scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
         scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(scratch["valid"]).reshape(-1))
         scratch["packed_top_p"].copy_(params[:, 1:2].expand_as(scratch["valid"]).reshape(-1))

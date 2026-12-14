@@ -113,6 +113,7 @@ def _score_tiles(
     TopK,
     Grammar,
     GrammarEnabled,
+    PackedGrammar,
     Seeds,
     Offsets,
     Limits,
@@ -141,6 +142,7 @@ def _score_tiles(
     HAS_LIMITS: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
     HAS_GATE: tl.constexpr = False,
+    GRAMMAR_WIDTH: tl.constexpr = 0,
 ):
     if HAS_GATE:
         if tl.load(Gate) == 0:
@@ -201,7 +203,15 @@ def _score_tiles(
         value -= (count > 0).to(tl.float32) * presence
         value -= count.to(tl.float32) * frequency
     value = tl.div_rn(value, tl.where(temperature > 0, temperature, 1.0))
-    if tl.load(GrammarEnabled + slot) != 0:
+    if GRAMMAR_WIDTH:
+        # Compact logit rows and request slots can differ from the proposal row;
+        # index conditional per-position allowances strictly by request_row,
+        # replacing the 2-D position-0 slot mask across all verification positions.
+        words: tl.constexpr = (VOCAB + 31) // 32
+        plane = (request_row.to(tl.int64) * GRAMMAR_WIDTH + position) * words
+        allowed = tl.load(PackedGrammar + plane + global_id // 32, present, other=0)
+        present &= ((allowed >> (global_id % 32)) & 1) != 0
+    elif tl.load(GrammarEnabled + slot) != 0:
         allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
         present &= ((allowed >> (global_id % 32)) & 1) != 0
     value = tl.where(present, value, -float("inf"))
@@ -869,6 +879,10 @@ class PreparedVocabularySoftmax:
     Top-k, top-p and min-p filters must be disabled in the declared serving
     policy. Unexpected device filter state invalidates the row. Penalties,
     temperature and grammar use global token IDs and the committed histogram.
+    Optional packed grammar masks `[batch, width, words]` unconditionally
+    mask each submission row and verification position (replacing the 2-D
+    per-slot `sampling_grammar_mask` across all positions), including the
+    position preceding the bonus token.
     """
 
     def __init__(
@@ -900,6 +914,7 @@ class PreparedVocabularySoftmax:
         sample_indices=None,
         sample_limits=None,
         active_steps=None,
+        packed_grammar_mask=None,
     ):
         sample = tokens is not None
         has_indices = sample_indices is not None
@@ -939,6 +954,19 @@ class PreparedVocabularySoftmax:
         _tensor(probabilities, prob_shape, torch.float32, device, "local probabilities")
         _tensor(valid, (b, w), torch.bool, device, "distribution validity")
         _tensor(candidates, (b, w if sample else w - 1), torch.int64, device, "candidate prefix IDs")
+        self.packed_grammar_mask = packed_grammar_mask
+        if packed_grammar_mask is not None:
+            if sample:
+                raise ValueError("packed grammar masks apply only to the target distribution")
+            if packed_grammar_mask.ndim != 3 or packed_grammar_mask.shape[1] < w:
+                raise ValueError("packed grammar mask must cover every verification position")
+            _tensor(
+                packed_grammar_mask,
+                (b, packed_grammar_mask.shape[1], triton.cdiv(requests.vocab_size, 32)),
+                torch.int32,
+                device,
+                "packed grammar mask",
+            )
         if has_indices:
             _tensor(sample_indices, (b * w,), torch.int64, device, "sample indices")
             _tensor(sample_limits, (b,), torch.int32, device, "sample limits")
@@ -1092,10 +1120,8 @@ class PreparedVocabularySoftmax:
                 state.top_k,
                 state.grammar_mask,
                 state.grammar_enabled,
-                self.seeds,
-                self.offsets,
-                self.limits,
             )
+            stream_args = (self.seeds, self.offsets, self.limits)
             score_stride_args = (
                 self.logits.stride(0),
                 logit_step_stride,
@@ -1126,7 +1152,7 @@ class PreparedVocabularySoftmax:
             if use_batched_markov:
                 score = prepare_triton(
                     _score_tiles_markov_batched,
-                    (*score_prefix_args, step_gate_arg, *score_stride_args),
+                    (*score_prefix_args, *stream_args, step_gate_arg, *score_stride_args),
                     (blocks, triton.cdiv(b, rows_per_cta), 1),
                     ROWS_PER_CTA=rows_per_cta,
                     **score_kwargs,
@@ -1134,9 +1160,11 @@ class PreparedVocabularySoftmax:
             else:
                 score = prepare_triton(
                     _score_tiles,
-                    (*score_prefix_args, self.sample_indices, self.sample_limits, step_gate_arg, *score_stride_args),
+                    (*score_prefix_args, self.packed_grammar_mask, *stream_args, self.sample_indices,
+                     self.sample_limits, step_gate_arg, *score_stride_args),
                     (blocks, summary_rows, 1),
                     HAS_INDICES=self.has_indices,
+                    GRAMMAR_WIDTH=0 if self.packed_grammar_mask is None else self.packed_grammar_mask.shape[1],
                     **score_kwargs,
                 )
             summary = prepare_triton(
@@ -1200,7 +1228,8 @@ class PreparedVocabularySoftmax:
             valid=self.valid, candidates=self.candidates, pending=self.pending,
             seeds=self.seeds, offsets=self.offsets, tokens=self.tokens,
             tile_masses=self.tile_masses, limits=self.limits, confidence=self.confidence,
-            sample_indices=self.sample_indices, sample_limits=self.sample_limits)
+            sample_indices=self.sample_indices, sample_limits=self.sample_limits,
+            packed_grammar_mask=self.packed_grammar_mask)
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()
                              if value is not None}
         names = {id(value): name for name, value in values.items() if value is not None}
@@ -1219,7 +1248,7 @@ class PreparedVocabularySoftmax:
         self.gather.functional(session=session)
         self.logits = self.probabilities = self.valid = self.candidates = self.pending = None
         self.seeds = self.offsets = self.tokens = self.scratch = self.tile_masses = self.limits = self.confidence = None
-        self.sample_indices = self.sample_limits = None
+        self.sample_indices = self.sample_limits = self.packed_grammar_mask = None
         self._step_gate_views = ()
         return self
 
@@ -1255,13 +1284,13 @@ class PreparedVocabularySoftmax:
     def run(self, logits, candidates, *, pending=None, seeds=None, offsets=None,
             probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
             confidence=None, sample_indices=None, sample_limits=None,
-            step_gates=None):
+            step_gates=None, packed_grammar_mask=None):
         return self._run_steps(self.steps, logits, candidates, pending=pending, seeds=seeds,
             offsets=offsets, probabilities=probabilities, valid=valid, tokens=tokens,
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
-            step_gates=step_gates, start_step=0)
+            step_gates=step_gates, start_step=0, packed_grammar_mask=packed_grammar_mask)
 
     def run_step(self, step, logits, candidates, *, pending=None, seeds=None, offsets=None,
                  probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
@@ -1279,7 +1308,17 @@ class PreparedVocabularySoftmax:
 
     def _run_steps(self, steps, logits, candidates, *, pending, seeds, offsets, probabilities, valid, tokens,
                    tile_masses=None, token_limits=None, confidence=None,
-                   sample_indices=None, sample_limits=None, step_gates=None, start_step=0):
+                   sample_indices=None, sample_limits=None, step_gates=None, start_step=0, packed_grammar_mask=None):
+        if (packed_grammar_mask is not None) != ("packed_grammar_mask" in self.local_layout):
+            raise ValueError("packed grammar mask must match the prepared target distribution")
+        if packed_grammar_mask is not None:
+            _tensor(
+                packed_grammar_mask,
+                self.local_layout["packed_grammar_mask"][0],
+                torch.int32,
+                logits.device,
+                "packed grammar mask",
+            )
         if (token_limits is not None) != self.has_token_limits:
             raise ValueError("vocabulary distribution token limits must match the prepared mask contract")
         if self.has_masses and tile_masses is None:
@@ -1293,7 +1332,7 @@ class PreparedVocabularySoftmax:
         skip = {
             "logits", "candidates", "pending", "seeds", "offsets", "limits",
             "tile_masses", "confidence",
-            "sample_indices", "sample_limits",
+            "sample_indices", "sample_limits", "packed_grammar_mask",
         }
         if step_gates is not None:
             skip.add("step_gates")
@@ -1301,7 +1340,7 @@ class PreparedVocabularySoftmax:
                  for name, (shape, dtype) in self.local_layout.items()
                  if name not in skip}
         local.update(logits=logits, candidates=candidates, pending=pending, seeds=seeds, offsets=offsets,
-                     limits=token_limits,
+                     limits=token_limits, packed_grammar_mask=packed_grammar_mask,
                      sample_indices=sample_indices, sample_limits=sample_limits)
         for name, value in (("probabilities", probabilities), ("valid", valid), ("tokens", tokens),
                             ("tile_masses", tile_masses), ("confidence", confidence)):

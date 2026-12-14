@@ -16,13 +16,14 @@ import inspect
 import itertools
 from math import prod
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import triton
 import triton.language as tl
 from b12x.preparation import CollectiveRequirement, PreparedCall
 
+from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
@@ -2708,4 +2709,425 @@ class AsyncOrderedCollective:
     def finish(self, pending, dependency):
         source, output = pending
         stream_event_wait([output], [source, dependency], self.done_ev.handle)
+        return output
+
+
+def create_ep_all_to_all_runtime(
+    group,
+    device,
+    *,
+    max_local_tokens: int,
+    hidden_size: int,
+    local_experts: int,
+    topk: int,
+    dispatch_codec: str = "mxfp8",
+    combine_codec: str = "bf16",
+    expert_layout: str = "interleaved",
+    num_banks: int = 2,
+    ipc=None,
+):
+    """Create a zero-sync SM120 PCIe EP All-to-All runtime for DP-Attn + EP-MoE."""
+    from b12x.comm import pcie
+
+    ep_cls = getattr(pcie, "EpAllToAll", None)
+    if ep_cls is None:
+        raise RuntimeError(
+            "--dp-ep requires b12x.comm.pcie.EpAllToAll support in the installed flashinfer package"
+        )
+    return ep_cls(
+        group,
+        device,
+        max_local_tokens=int(max_local_tokens),
+        hidden_size=int(hidden_size),
+        local_experts=int(local_experts),
+        topk=int(topk),
+        dispatch_codec=dispatch_codec,
+        combine_codec=combine_codec,
+        expert_layout=expert_layout,
+        num_banks=int(num_banks),
+        ipc=ipc,
+    )
+
+
+@dataclass
+class _EpRuntimeState:
+    """Per-runtime persistent tensors and prime tracking shared across prepared layers."""
+
+    primed_addend: set[bool] = field(default_factory=set)
+    channel_token: torch.Tensor | None = None
+    dummy_scale: torch.Tensor | None = None
+    live_counts: dict[int, torch.Tensor] = field(default_factory=dict)
+
+
+_EP_RUNTIME_STATE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_EP_SESSION_RUNTIME_STATE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def ep_runtime_max_local_tokens(runtime) -> int:
+    """Return the EP runtime's declared per-rank token capacity, failing closed if absent or invalid."""
+    layout = getattr(runtime, "layout", None)
+    raw = getattr(layout, "max_local_tokens", None) if layout is not None else None
+    if raw is None:
+        raw = getattr(runtime, "max_local_tokens", None)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(
+            "EpAllToAll runtime must declare a positive integer layout.max_local_tokens "
+            "or max_local_tokens capacity"
+        )
+    return raw
+
+
+def _ep_runtime_state(runtime, session=None) -> _EpRuntimeState:
+    if _can_weakref_key(runtime):
+        state = _EP_RUNTIME_STATE.get(runtime)
+        if state is None:
+            state = _EpRuntimeState()
+            _EP_RUNTIME_STATE[runtime] = state
+        return state
+    if _can_weakref_key(session):
+        per_session = _EP_SESSION_RUNTIME_STATE.get(session)
+        if per_session is None:
+            per_session = {}
+            _EP_SESSION_RUNTIME_STATE[session] = per_session
+            register = getattr(session, "register_finalizer", None)
+            if callable(register):
+                session_ref = weakref.ref(session)
+
+                def _release_ep_session_state():
+                    target_session = session_ref()
+                    if target_session is not None:
+                        _EP_SESSION_RUNTIME_STATE.pop(target_session, None)
+
+                register(_release_ep_session_state)
+        key = id(runtime)
+        entry = per_session.get(key)
+        if entry is None or entry[0] is not runtime:
+            state = _EpRuntimeState()
+            per_session[key] = (runtime, state)
+            return state
+        return entry[1]
+    raise TypeError(
+        "PreparedEpAllToAll requires a weakrefable runtime or weakrefable session "
+        "to share per-runtime channel state across layers"
+    )
+
+
+def _resolve_ep_dispatch_buffers(
+    runtime,
+    *,
+    max_ep_tokens: int,
+    dispatch_codec: str,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Return runtime-owned persistent `(values, scales, topk_ids, topk_weights)` views sized to `max_ep_tokens`."""
+    accessor = getattr(runtime, "dispatch_buffers", None)
+    if callable(accessor):
+        vals, scales, ids, weights = accessor(max_ep_tokens)
+        if dispatch_codec == "mxfp8" and scales is None:
+            raise ValueError(
+                "EpAllToAll runtime dispatch_buffers() returned scales=None for dispatch_codec='mxfp8'"
+            )
+        return vals, scales if dispatch_codec == "mxfp8" else None, ids, weights
+
+    raw_vals = getattr(runtime, "_ep_values", None)
+    raw_scales = getattr(runtime, "_ep_scales", None)
+    raw_ids = getattr(runtime, "_ep_topk_ids", None)
+    raw_weights = getattr(runtime, "_ep_topk_weights", None)
+    if raw_vals is not None and raw_ids is not None and raw_weights is not None:
+        if dispatch_codec == "mxfp8" and raw_scales is None:
+            raise ValueError(
+                "EpAllToAll runtime is missing _ep_scales (or dispatch_buffers() scales) "
+                "for dispatch_codec='mxfp8'"
+            )
+        scales = raw_scales[:max_ep_tokens] if dispatch_codec == "mxfp8" else None
+        return raw_vals[:max_ep_tokens], scales, raw_ids[:max_ep_tokens], raw_weights[:max_ep_tokens]
+
+    required = "_ep_values, _ep_topk_ids, _ep_topk_weights"
+    if dispatch_codec == "mxfp8":
+        required += ", and _ep_scales"
+    raise ValueError(
+        f"EpAllToAll runtime must expose dispatch_buffers(max_ep_tokens) (or persistent {required} buffers)"
+    )
+
+
+@torch.library.custom_op("flare::ep_dispatch_start", mutates_args=("token",))
+def _ep_dispatch_start(
+    source: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    live_local: torch.Tensor,
+    token: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+    stream: int,
+    handoff_ev: int,
+    done_ev: int,
+) -> None:
+    # dependencies anchors TorchInductor graph ordering and is intentionally unread in eager execution.
+    op = _OWNERS[handle]
+    if stream >= 0 and handoff_ev >= 0:
+        main = torch.cuda.current_stream(source.device)
+        aux = torch.cuda.ExternalStream(stream, device=source.device)
+        ev = _EVENTS[handoff_ev].get()
+        ev.record(main)
+        aux.wait_event(ev)
+        with torch.cuda.stream(aux):
+            op.runtime.dispatch_start(
+                source,
+                topk_ids,
+                topk_weights,
+                live_local_tokens=live_local,
+                max_local_tokens=op.max_local_tokens,
+            )
+            if done_ev >= 0:
+                _EVENTS[done_ev].get().record(aux)
+    else:
+        op.runtime.dispatch_start(
+            source,
+            topk_ids,
+            topk_weights,
+            live_local_tokens=live_local,
+            max_local_tokens=op.max_local_tokens,
+        )
+
+
+@_ep_dispatch_start.register_fake
+def _fake_ep_dispatch_start(
+    source, topk_ids, topk_weights, live_local, token, dependencies, handle, stream, handoff_ev, done_ev
+):
+    pass
+
+
+def _copy_ep_dispatch_output(name: str, src: torch.Tensor, dst: torch.Tensor) -> None:
+    if src.shape != dst.shape:
+        raise RuntimeError(
+            f"EpAllToAll dispatch_wait() returned {name} with shape {tuple(src.shape)}, "
+            f"expected {tuple(dst.shape)}"
+        )
+    if src.data_ptr() != dst.data_ptr():
+        dst.copy_(src)
+
+
+@torch.library.custom_op(
+    "flare::ep_dispatch_wait",
+    mutates_args=("token", "values_out", "scales_out", "ids_out", "weights_out"),
+)
+def _ep_dispatch_wait(
+    live_local: torch.Tensor,
+    token: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    values_out: torch.Tensor,
+    scales_out: torch.Tensor,
+    ids_out: torch.Tensor,
+    weights_out: torch.Tensor,
+    handle: int,
+    done_ev: int,
+) -> None:
+    # dependencies anchors TorchInductor graph ordering and is intentionally unread in eager execution.
+    op = _OWNERS[handle]
+    if done_ev >= 0:
+        main = torch.cuda.current_stream(live_local.device)
+        main.wait_event(_EVENTS[done_ev].get())
+    res = op.runtime.dispatch_wait(
+        live_local_tokens=live_local,
+        max_local_tokens=op.max_local_tokens,
+        max_ep_tokens=op.max_ep_tokens,
+    )
+    _copy_ep_dispatch_output("values", res.values, values_out)
+    if op.uses_prequantized_scales:
+        if res.scales is None:
+            raise RuntimeError(
+                "EpAllToAll dispatch_wait() returned scales=None for dispatch_codec='mxfp8'"
+            )
+        _copy_ep_dispatch_output("scales", res.scales, scales_out)
+    _copy_ep_dispatch_output("topk_ids", res.topk_ids, ids_out)
+    _copy_ep_dispatch_output("topk_weights", res.topk_weights, weights_out)
+
+
+@_ep_dispatch_wait.register_fake
+def _fake_ep_dispatch_wait(
+    live_local, token, dependencies, values_out, scales_out, ids_out, weights_out, handle, done_ev
+):
+    pass
+
+
+@torch.library.custom_op("flare::ep_combine", mutates_args=("output", "token"))
+def _ep_combine(
+    ep_out: torch.Tensor,
+    addend: torch.Tensor | None,
+    live_local: torch.Tensor,
+    token: torch.Tensor,
+    output: torch.Tensor,
+    handle: int,
+) -> None:
+    op = _OWNERS[handle]
+    op.runtime.combine(
+        ep_out,
+        out=output,
+        addend=addend,
+        live_local_tokens=live_local,
+        max_local_tokens=op.max_local_tokens,
+        max_ep_tokens=op.max_ep_tokens,
+    )
+
+
+@_ep_combine.register_fake
+def _fake_ep_combine(ep_out, addend, live_local, token, output, handle):
+    pass
+
+
+class PreparedEpAllToAll:
+    """Graph-capturable EP All-to-All wrapper with async Dispatch/Shared-MLP overlap."""
+
+    def __init__(
+        self,
+        runtime,
+        *,
+        max_local_tokens: int,
+        hidden_size: int,
+        topk: int,
+        dispatch_codec: str = "mxfp8",
+        has_addend: bool = True,
+        max_ep_tokens: int | None = None,
+        session=None,
+        workspace=None,
+    ):
+        self.runtime = runtime
+        self.world_size = int(getattr(runtime, "world_size", 1))
+        self.max_local_tokens = int(max_local_tokens)
+        runtime_local_cap = ep_runtime_max_local_tokens(runtime)
+        if self.max_local_tokens <= 0:
+            raise ValueError(f"PreparedEpAllToAll max_local_tokens must be positive, got {self.max_local_tokens}")
+        if self.max_local_tokens > runtime_local_cap:
+            raise ValueError(
+                f"PreparedEpAllToAll max_local_tokens ({self.max_local_tokens}) "
+                f"exceeds runtime capacity ({runtime_local_cap})"
+            )
+        default_max_ep = self.world_size * self.max_local_tokens
+        runtime_cap = self.world_size * runtime_local_cap
+        if max_ep_tokens is not None and int(max_ep_tokens) > 0:
+            resolved_max_ep = max(default_max_ep, min(int(max_ep_tokens), runtime_cap))
+        else:
+            resolved_max_ep = default_max_ep
+        self.max_ep_tokens = resolved_max_ep
+        self.hidden_size = int(hidden_size)
+        self.topk = int(topk)
+        self.dispatch_codec = dispatch_codec
+        self.has_addend = bool(has_addend)
+        self.handle = next(_HANDLES)
+        _OWNERS[self.handle] = self
+
+        aux_stream = (
+            getattr(workspace, "auxiliary_stream", None)
+            if workspace is not None and getattr(workspace, "overlap", True)
+            else None
+        )
+        self.stream_handle = int(aux_stream.cuda_stream) if aux_stream is not None else -1
+        self.handoff_ev = StreamEventSlot() if self.stream_handle >= 0 else None
+        self.done_ev = StreamEventSlot() if self.stream_handle >= 0 else None
+
+        self._state = _ep_runtime_state(runtime, session=session)
+        if self.has_addend not in self._state.primed_addend and hasattr(runtime, "prime"):
+            runtime.prime(has_addend=self.has_addend)
+            self._state.primed_addend.add(self.has_addend)
+
+        self._device = torch.device(getattr(runtime, "device", "cpu"))
+        self.ep_values, self.ep_scales, self.ep_topk_ids, self.ep_topk_weights = (
+            _resolve_ep_dispatch_buffers(
+                runtime,
+                max_ep_tokens=self.max_ep_tokens,
+                dispatch_codec=self.dispatch_codec,
+            )
+        )
+        self._dummy_scale: torch.Tensor | None = None
+        if self.ep_scales is None:
+            if self._state.dummy_scale is None:
+                self._state.dummy_scale = persistent_zeros((1,), torch.uint8, self._device)
+            self._dummy_scale = self._state.dummy_scale
+        if self._state.channel_token is None:
+            self._state.channel_token = persistent_zeros((1,), torch.uint8, self._device)
+        self._token = self._state.channel_token
+        self._default_live = self.live_count_tensor(self.max_local_tokens)
+
+    def live_count_tensor(self, count: int) -> torch.Tensor:
+        """Return a cached persistent 1-element int32 tensor holding `count`."""
+        count = int(count)
+        tensor = self._state.live_counts.get(count)
+        if tensor is None:
+            tensor = persistent_empty((1,), torch.int32, self._device).fill_(count)
+            self._state.live_counts[count] = tensor
+        return tensor
+
+    @property
+    def uses_prequantized_scales(self) -> bool:
+        return self.dispatch_codec == "mxfp8"
+
+    def start_dispatch(
+        self,
+        source: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        live_local: torch.Tensor | None = None,
+        dependencies=(),
+    ):
+        live = self._default_live if live_local is None else live_local
+        _ep_dispatch_start(
+            source,
+            topk_ids,
+            topk_weights,
+            live,
+            self._token,
+            list(dependencies),
+            self.handle,
+            self.stream_handle,
+            self.handoff_ev.handle if self.handoff_ev is not None else -1,
+            self.done_ev.handle if self.done_ev is not None else -1,
+        )
+        if self.stream_handle >= 0:
+            order_barrier(source, [self._token])
+        return (source, topk_ids, topk_weights, live, self._token)
+
+    def finish_dispatch(self, pending, *, dependencies=()):
+        source, topk_ids, topk_weights, live, token = pending
+        scales_arg = self.ep_scales if self.ep_scales is not None else self._dummy_scale
+        _ep_dispatch_wait(
+            live,
+            token,
+            [source, topk_ids, topk_weights, *dependencies],
+            self.ep_values,
+            scales_arg,
+            self.ep_topk_ids,
+            self.ep_topk_weights,
+            self.handle,
+            self.done_ev.handle if self.done_ev is not None else -1,
+        )
+        return (
+            self.ep_values,
+            self.ep_scales if self.uses_prequantized_scales else None,
+            self.ep_topk_ids,
+            self.ep_topk_weights,
+        )
+
+    def combine(
+        self,
+        ep_out: torch.Tensor,
+        *,
+        addend: torch.Tensor | None = None,
+        live_local: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Combine local and remote routed-expert outputs into a `[max_local_tokens, hidden_size]` tensor.
+
+        Runtime contract: `runtime.combine()` must overwrite all `max_local_tokens` rows,
+        populating `[0, live_local)` and zeroing inactive padding rows
+        `[live_local, max_local_tokens)` (guaranteed by `b12x.comm.pcie.EpAllToAll`
+        `_EpCombineWaitReduceLaunch` for both `bf16` and `mxfp8` combine codecs), so
+        uninitialized graph-pool storage never leaks into downstream residual mixing.
+        """
+        live = self._default_live if live_local is None else live_local
+        output = torch.empty(
+            (self.max_local_tokens, self.hidden_size),
+            dtype=ep_out.dtype,
+            device=ep_out.device,
+        )
+        _ep_combine(ep_out, addend, live, self._token, output, self.handle)
         return output
