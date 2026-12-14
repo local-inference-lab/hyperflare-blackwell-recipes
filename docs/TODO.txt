@@ -157,13 +157,15 @@
     before changing shared storage lowering.
 
 [ ] Qualify the 2048-row MXFP4 selector in DeepSeek V4.1 after advancing
-    FlashInfer to include the partitioned merge barriers and public
-    request-ID binding. Compare exact selected IDs across indexer batch
-    boundaries, partial packed verification rows, and dense and
-    hierarchical single-request width-eight verification. Measure matched
-    TP4 SM120 PCIe export and serving. Close when the advanced FlashInfer
-    pin and matched TP4 SM120 PCIe export and serving pass parity and
-    timing checks.
+    FlashInfer to include the partitioned merge barriers, public request-ID
+    binding, and CSR `query_start_loc` support (`local-inference-lab/flashinfer#493`).
+    Compare exact selected IDs across indexer batch boundaries, partial packed
+    verification rows, packed multi-request prefill (`query_start_loc` dense and
+    hierarchical, including `run_prefix`), and dense and hierarchical
+    single-request width-eight verification. Measure matched TP4 SM120 PCIe
+    export and serving. Close when the advanced FlashInfer pin, Layer-2 CUDA
+    parity (`tests/components/test_mxfp4_indexer_request_ids_cuda.py`), and
+    matched TP4 SM120 PCIe export and serving pass parity and timing checks.
 
 [ ] Measure direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE;
     pooled add-then-copy expressions can retain an extra device copy. Check

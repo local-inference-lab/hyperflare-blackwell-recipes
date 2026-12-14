@@ -31,12 +31,13 @@ class Inputs:
         a["query_weights"].normal_(std=1 / 64, generator=generator)
         page_bytes = page_size * 68
         num_requests = int(a["page_table"].shape[0])
-        distinct_request_pages = a.get("request_ids") is not None and num_requests > 1
+        has_request_map = a.get("request_ids") is not None or a.get("query_start_loc") is not None
+        distinct_request_pages = has_request_map and num_requests > 1
+        budget_pages = max(1, _MAX_BENCHMARK_CACHE_BYTES // page_bytes)
         if distinct_request_pages:
-            max_pool_pages = max(pages, num_requests, _MAX_BENCHMARK_CACHE_BYTES // page_bytes)
-            pool_pages = min(num_requests * pages, max_pool_pages)
+            pool_pages = min(num_requests * pages, budget_pages)
         else:
-            pool_pages = pages
+            pool_pages = min(pages, budget_pages)
         a["index_k_cache"] = torch.empty((pool_pages, page_bytes), dtype=torch.uint8, device=device)
         chunk_pages = max(1, min(pool_pages, _KEYS_CHUNK_BYTES // (page_size * 128 * 2)))
         for start_page in range(0, pool_pages, chunk_pages):
@@ -46,22 +47,31 @@ class Inputs:
             slots = torch.arange(start_page * page_size, end_page * page_size, device=device)
             state.write_index_keys(keys, index_k_cache=a["index_k_cache"], slot_mapping=slots)
         self.expanded_page_table = None
+        rows = int(a["q_mxfp4"].shape[0])
         if distinct_request_pages:
-            step = pool_pages // num_requests
+            step = max(1, pool_pages // num_requests)
             req_bases = torch.arange(num_requests, dtype=torch.int32, device=device) * step
             a["page_table"].copy_(
                 (req_bases[:, None] + torch.arange(pages, dtype=torch.int32, device=device)[None]) % pool_pages
             )
-            rows = a["request_ids"].shape[0]
-            a["request_ids"].copy_(
-                (torch.arange(rows, dtype=torch.int32, device=device) * num_requests) // max(rows, 1)
-            )
+            row_reqs = (torch.arange(rows, dtype=torch.int32, device=device) * num_requests) // max(rows, 1)
+            if a.get("request_ids") is not None:
+                a["request_ids"].copy_(row_reqs)
+            if a.get("query_start_loc") is not None:
+                starts = (
+                    torch.arange(num_requests + 1, dtype=torch.int32, device=device) * rows + num_requests - 1
+                ) // num_requests
+                a["query_start_loc"].copy_(starts)
             if num_requests != rows:
-                self.expanded_page_table = a["page_table"][a["request_ids"].long()].contiguous()
+                self.expanded_page_table = a["page_table"][row_reqs.long()].contiguous()
         else:
-            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None])
+            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None] % pool_pages)
             if a.get("request_ids") is not None:
                 a["request_ids"].zero_()
+            if a.get("query_start_loc") is not None:
+                starts = torch.zeros(num_requests + 1, dtype=torch.int32, device=device)
+                starts[1:] = rows
+                a["query_start_loc"].copy_(starts)
         a["active_width"].fill_(pages * page_size)
         if a["candidate_indices"] is not None:
             width = a["candidate_indices"].shape[1]
@@ -73,7 +83,7 @@ class Inputs:
         self.producers[-1]()
 
     def bind_arguments(self, state):
-        if self.arguments.get("request_ids") is None:
+        if self.arguments.get("request_ids") is None and self.arguments.get("query_start_loc") is None:
             return self.arguments
         uses_multiquery = (
             getattr(state, "multiquery_dense", None) is not None
@@ -81,7 +91,11 @@ class Inputs:
         )
         if uses_multiquery:
             return self.arguments
-        adapted = {key: value for key, value in self.arguments.items() if key != "request_ids"}
+        adapted = {
+            key: value
+            for key, value in self.arguments.items()
+            if key not in ("request_ids", "query_start_loc")
+        }
         if self.expanded_page_table is not None:
             adapted["page_table"] = self.expanded_page_table
         return adapted

@@ -261,3 +261,138 @@ def test_mxfp4_indexer_prefill_query_rows_tunes_without_deadlock():
         assert res.shape == (rows, 512)
         assert int(res.min().item()) >= 0
         assert int(res.max().item()) < records
+
+
+@pytest.mark.skipif(
+    not mxfp4_indexer.supports_mxfp4_query_start_loc(),
+    reason="requires public b12x dsa.bind query_start_loc support",
+)
+@pytest.mark.parametrize("hierarchical", [False, True], ids=["qstart_dense", "qstart_hier"])
+@torch.no_grad()
+def test_mxfp4_indexer_query_start_loc_cudagraph_zero_hidden_allocs(hierarchical):
+    """Packed prefill MXFP4 selection with query_start_loc runs zero-alloc CUDA graphs across ragged schedules."""
+    torch._dynamo.reset()
+    device = torch.device("cuda:0")
+    rows, num_requests, page_size, width = 64, 4, 64, 2048
+    blocks = width // page_size
+    total_pages = num_requests * blocks
+    heads, head_dim = 32, 128
+
+    request_pages = torch.stack(
+        [torch.arange((num_requests - 1 - r) * blocks, (num_requests - r) * blocks, dtype=torch.int32, device=device)
+         for r in range(num_requests)],
+        dim=0,
+    ).contiguous()
+    qstart = torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32, device=device)
+    token_pages = torch.empty((rows, blocks), dtype=torch.int32, device=device)
+    for r in range(num_requests):
+        token_pages[r * 16 : (r + 1) * 16] = request_pages[r]
+
+    index_cache = torch.empty((total_pages, page_size * 68), dtype=torch.uint8, device=device)
+    query = torch.full((rows, heads, head_dim), 0.5, dtype=torch.bfloat16, device=device)
+    weights = torch.full((rows, heads), 1.0 / heads, dtype=torch.bfloat16, device=device)
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+
+    cand_kwargs = {}
+    if hierarchical:
+        cand_kwargs = dict(
+            candidates_out=torch.empty((rows, 16384), dtype=torch.int32, device=device),
+            counts_out=torch.empty((rows,), dtype=torch.int32, device=device),
+        )
+
+    arena = ScratchArena(device, overlap=False)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"mxfp4-qstart-{'hier' if hierarchical else 'dense'}",
+        workload_schema="mxfp4-qstart",
+        numerical_policy="default",
+        autotune_effort="default",
+    ) as session:
+        session.register_scratch(arena)
+        selector = PreparedMXFP4Indexer(
+            query, weights, index_cache, request_pages, lengths, active_width,
+            torch.empty((rows, 512), dtype=torch.int32, device=device),
+            page_size=page_size, session=session, name="qstart_cand", workspace=arena,
+            mode="prefill", query_start_loc=qstart, token_pages=token_pages, **cand_kwargs,
+        )
+        selector.functional(session=session)
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        assert selector.uses_multiquery
+
+        keys = torch.full((total_pages * page_size, head_dim), -0.25, dtype=torch.bfloat16, device=device)
+        for r in range(num_requests):
+            phys_start = (num_requests - 1 - r) * blocks * page_size
+            keys[phys_start + r * 512 : phys_start + (r + 1) * 512].fill_(1.0)
+        selector.write_keys(keys, torch.arange(total_pages * page_size, device=device))
+
+        out_cand = torch.empty((rows, 512), dtype=torch.int32, device=device)
+        cand_out = torch.empty_like(cand_kwargs["candidates_out"]) if hierarchical else None
+        cnt_out = torch.empty_like(cand_kwargs["counts_out"]) if hierarchical else None
+
+        def forward_cand():
+            res = selector(
+                query, weights, request_pages, lengths, active_width,
+                query_start_loc=qstart,
+            )
+            if hierarchical:
+                out_cand.copy_(res[0])
+                cand_out.copy_(res[1])
+                cnt_out.copy_(res[2])
+            else:
+                out_cand.copy_(res)
+
+        compiled_cand = compile_forward(forward_cand)
+        compiled_cand()
+        torch.cuda.synchronize()
+
+        g_cand = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(g_cand):
+            compiled_cand()
+        session.freeze()
+        try:
+            # Replay across ragged, empty-request, and shrinking live-row schedules.
+            schedules = [
+                [0, 16, 32, 48, 64],
+                [0, 3, 21, 21, 55],
+                [0, 1, 2, 19, 25],
+            ]
+            for starts in schedules:
+                qstart.copy_(torch.tensor(starts, dtype=torch.int32, device=device))
+                lengths.zero_()
+                for r in range(num_requests):
+                    lengths[starts[r] : starts[r + 1]] = width
+                out_cand.fill_(-7)
+                if hierarchical:
+                    cand_out.fill_(-7)
+                    cnt_out.fill_(-7)
+                torch.cuda.synchronize()
+                before = torch.cuda.memory_stats()
+                g_cand.replay()
+                torch.cuda.synchronize()
+                after = torch.cuda.memory_stats()
+                for field in (
+                    "allocation.all.allocated",
+                    "allocation.all.freed",
+                    "segment.all.allocated",
+                    "segment.all.freed",
+                ):
+                    assert after[field] == before[field]
+                got = out_cand.cpu().tolist()
+                got_cand = cand_out.cpu().tolist() if hierarchical else None
+                got_cnt = cnt_out.cpu().tolist() if hierarchical else None
+                for r in range(num_requests):
+                    expected = set(range(r * 512, (r + 1) * 512))
+                    for row_i in range(starts[r], starts[r + 1]):
+                        assert set(got[row_i]) == expected
+                        if hierarchical:
+                            assert got_cnt[row_i] >= 512
+                            assert expected <= set(got_cand[row_i][: got_cnt[row_i]])
+                for pad_i in range(starts[-1], rows):
+                    assert all(x == -1 for x in got[pad_i])
+                    if hierarchical:
+                        assert got_cnt[pad_i] == 0
+                        assert all(x == -1 for x in got_cand[pad_i])
+        finally:
+            g_cand.reset()
