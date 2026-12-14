@@ -139,11 +139,12 @@ def _advance(Packet, Search, COUNT: tl.constexpr, WORLD: tl.constexpr, RANK_PAD:
 @triton.jit
 def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.constexpr,
           WIDTH: tl.constexpr, CAPACITY: tl.constexpr, LOCAL: tl.constexpr,
-          BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
+          BLOCKS: tl.constexpr, BLOCK: tl.constexpr, HAS_CONFIDENCE: tl.constexpr = False):
     tile, row = tl.program_id(0), tl.program_id(1)
     state = Search + row * 10
     live = tl.load(state + 3)
-    base = Partials + row * 6 * BLOCKS + tile
+    PARTIAL_WORDS: tl.constexpr = 6 if HAS_CONFIDENCE else 5
+    base = Partials + row * PARTIAL_WORDS * BLOCKS + tile
     if live < 0:
         tl.store(base + 4 * BLOCKS, 1.0)
     if live <= 0:
@@ -172,7 +173,8 @@ def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.cons
     origin = tl.load(base)
     weights = tl.exp(score - tl.where(origin > -float("inf"), origin, 0.0))
     tl.store(base + BLOCKS, tl.sum(weights, 0))
-    tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
+    if HAS_CONFIDENCE:
+        tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
 
 
 def _launch(kernel, grid, *args, **options):
@@ -181,16 +183,24 @@ def _launch(kernel, grid, *args, **options):
     kernel[grid](*args, **options, enable_fp_fusion=False)
 
 
-def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *, width, vocabulary, world):
+def filter_scores(scores, indices, partials, records, slots, params, top_k, gather, *,
+                  width, vocabulary, world, block=256):
     """Mask local scores and refresh tile masses before the ordinary softmax reduction.
 
     Returns a one-element int32 device gate that is non-zero when at least one
     row requires post-filter summary reduction and all-gather (active top-k,
     top-p, min-p, or out-of-range filter invalidation).
     """
-    rows, _, blocks = partials.shape
+    rows, partial_words, blocks = partials.shape
+    if partial_words not in (5, 6):
+        raise ValueError(f"filter_scores expects partials with 5 or 6 words, got {partial_words}")
+    has_confidence = partial_words == 6
     local = scores.shape[-1]
-    chunks = min(blocks, 64)
+    if type(block) is not int or block <= 0 or (block & (block - 1)) != 0 or blocks != triton.cdiv(local, block):
+        raise ValueError(
+            f"filter_scores block={block!r} is inconsistent with local={local} and partials.shape[2]={blocks}"
+        )
+    chunks = min(triton.cdiv(local, 256), 64)
     ranks = triton.next_power_of_2(world)
     capacity = params.shape[0]
     has_indices = indices is not None
@@ -212,5 +222,6 @@ def filter_scores(scores, indices, partials, records, slots, params, top_k, gath
             _launch(_advance, (rows,), gathered.view(torch.float64), search, COUNT=count,
                     WORLD=world, RANK_PAD=ranks, num_warps=1)
     _launch(_mask, (blocks, rows), scores, indices_arg, search, partials, params, slots,
-            HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local, BLOCKS=blocks, BLOCK=256)
+            HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local, BLOCKS=blocks, BLOCK=block,
+            HAS_CONFIDENCE=has_confidence, num_warps=8 if block >= 1024 else 4)
     return gates[2, :1]

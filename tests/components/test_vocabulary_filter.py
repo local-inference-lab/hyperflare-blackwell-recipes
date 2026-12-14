@@ -228,7 +228,7 @@ def _rank(rank, world, pipe):
     top_k = torch.tensor([k for k, _, _, _ in reversed(policy)], dtype=torch.int32)
     grammar = torch.zeros(rows, dtype=torch.int32)
     scores = torch.empty_like(raw)
-    partials = torch.empty(rows, 6, 2)
+    partials = torch.empty(rows, 5, 2)
     summary = torch.empty(rows, 32)
     valid = torch.zeros(rows, dtype=torch.bool)
     masses = torch.empty(rows, 2)
@@ -238,18 +238,18 @@ def _rank(rank, world, pipe):
         None, None, None, None, local, local, vocabulary, 1,
         LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
         BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256)
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     records = exchange(summary)
     records_before = records.clone()
     active_gate = filter_scores(scores, None, partials, records, slots, params, top_k, exchange,
                                 width=1, vocabulary=vocabulary, world=world)
     assert bool(active_gate[0]) is True
     assert torch.equal(records.view(torch.int32), records_before.view(torch.int32))
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     post_records = exchange(summary, output=records, gate=active_gate)
     v._finish_distribution[(2, rows)](
         offset, scores, post_records, valid, None, masses, None, None, slots, epochs,
-        live, epochs, status, params, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
+        live, epochs, status, params, None, None, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
         STEP=0, WORLD=world, CAPACITY=rows, BATCH=rows, RUNNING=1, SAMPLE=False, BLOCK=256,
         BLOCKS=2, RANK_PAD=world, HAS_MASSES=True)
     assert valid.tolist() == [True] * (rows - 2) + [False, False]
@@ -275,7 +275,7 @@ def _rank(rank, world, pipe):
         None, None, None, None, local, local, vocabulary, 1,
         LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
         BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256)
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     records = exchange(summary)
     records_before = records.clone()
     active_gate = filter_scores(scores, None, partials, records, slots, unfiltered_params, unfiltered_top_k,
@@ -395,8 +395,117 @@ def _glm_target(width):
             torch.testing.assert_close(tile_masses[0, step, 0].double(), expected.sum(), rtol=4e-6, atol=0.)
 
 
+def test_vocabulary_filter_validation():
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+    from hyperflare_recipes.components.vocabulary_filter import filter_scores
+    from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
+
+    b, width, vocab = 2, 1, 600
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=b)
+    state.generation.fill_(1)
+    state.status.fill_(RUNNING)
+    slots = torch.arange(b, dtype=torch.int32)
+    epochs = state.generation.clone()
+    live = torch.tensor([b], dtype=torch.int32)
+    logits = torch.zeros((b, width, vocab), dtype=torch.bfloat16)
+    probs = torch.empty((b, width, vocab), dtype=torch.float32)
+    valid = torch.empty((b, width), dtype=torch.bool)
+    drafts = torch.empty((b, 0), dtype=torch.int64)
+
+    with pytest.raises(ValueError, match="fused_summary"):
+        PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, epochs, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None,
+            name="filtered.fused", apply_filters=True, fused_summary=True,
+        )
+
+    scores = torch.zeros((b, vocab), dtype=torch.float32)
+    records = torch.zeros((b, 32), dtype=torch.float32)
+    for bad_words in (4, 7):
+        with pytest.raises(ValueError, match="5 or 6 words"):
+            filter_scores(
+                scores, None, torch.empty((b, bad_words, 1)), records, slots,
+                state.parameters, state.top_k, lambda p, output=None, gate=None: p,
+                width=width, vocabulary=vocab, world=1, block=2048,
+            )
+    with pytest.raises(ValueError, match="inconsistent"):
+        filter_scores(
+            scores, None, torch.empty((b, 5, 1)), records, slots,
+            state.parameters, state.top_k, lambda p, output=None, gate=None: p,
+            width=width, vocabulary=vocab, world=1, block=256,
+        )
+
+
+def _wide_filtered_target():
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+    from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
+
+    # Exercise score_block=2048 (default verify block > 256) with multiple rows, columns > 256,
+    # both partial-word layouts (5 without confidence, 6 with confidence), and multi-tile tile_masses.
+    b, width, vocab = 2, 2, 600
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=b)
+    state.generation.fill_(5)
+    state.status.fill_(RUNNING)
+    state.parameters[:] = torch.tensor([1., .5, 0., 1., 0., 0.])
+    state.top_k.fill_(-1)
+    slots = torch.arange(b, dtype=torch.int32)
+    epochs = state.generation.clone()
+    live = torch.tensor([b], dtype=torch.int32)
+    logits = torch.full((b, width, vocab), -20.0, dtype=torch.bfloat16)
+    logits[0, 0, [5, 255, 256, 400, 599]] = torch.tensor([2.0, 2.0, 4.0, 4.0, 3.0], dtype=torch.bfloat16)
+    logits[0, 1, [10, 300, 512]] = torch.tensor([5.0, 5.0, 5.0], dtype=torch.bfloat16)
+    logits[1, 0, [0, 350, 590]] = torch.tensor([1.0, 3.0, 3.0], dtype=torch.bfloat16)
+    logits[1, 1, [20, 260, 520]] = torch.tensor([4.0, 4.0, 2.0], dtype=torch.bfloat16)
+    drafts = torch.zeros((b, width - 1), dtype=torch.int64)
+    tile_masses = torch.empty((b, width, 3), dtype=torch.float32)
+
+    target = PreparedVocabularySoftmax(
+        logits, torch.empty_like(logits, dtype=torch.float32),
+        torch.empty((b, width), dtype=torch.bool), state, slots, epochs, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None,
+        name="wide_target", apply_filters=True, score_block=2048, tile_masses=tile_masses,
+    )
+    target.prepare()
+    assert target.scratch["partials"].shape == (b * width, 5, 1)
+    for kernel in target.steps[0]:
+        kernel.compiled = _InterpreterLaunch(kernel)
+    target.functional(session=None)
+    probs, valid, _ = target.run(logits, drafts, tile_masses=tile_masses)
+    assert valid.all()
+    for row in range(b):
+        for step in range(width):
+            expected = _reference(logits[row, step].float(), -1, .5, 0.)
+            torch.testing.assert_close(probs[row, step].double(), expected, rtol=4e-6, atol=1e-9)
+            assert (probs[row, step] > 0).equal(expected > 0)
+            for tile_idx in range(3):
+                lo, hi = tile_idx * 256, min((tile_idx + 1) * 256, vocab)
+                torch.testing.assert_close(tile_masses[row, step, tile_idx].double(), expected[lo:hi].sum(), rtol=4e-6, atol=1e-9)
+
+    confidence = torch.empty((b, 1), dtype=torch.float32)
+    logits_conf = logits[:, :1, :].contiguous()
+    drafts_conf = torch.zeros((b, 0), dtype=torch.int64)
+    target_conf = PreparedVocabularySoftmax(
+        logits_conf, torch.empty_like(logits_conf, dtype=torch.float32),
+        torch.empty((b, 1), dtype=torch.bool), state, slots, epochs, live, drafts_conf,
+        start=0, runtime=None, session=None, coordinator=None,
+        name="wide_target_conf", apply_filters=True, score_block=512, confidence=confidence,
+    )
+    target_conf.prepare()
+    assert target_conf.scratch["partials"].shape == (b, 6, 2)
+    for kernel in target_conf.steps[0]:
+        kernel.compiled = _InterpreterLaunch(kernel)
+    target_conf.functional(session=None)
+    probs_c, valid_c, _ = target_conf.run(logits_conf, drafts_conf, confidence=confidence)
+    assert valid_c.all()
+    for row in range(b):
+        expected = _reference(logits_conf[row, 0].float(), -1, .5, 0.)
+        torch.testing.assert_close(probs_c[row, 0].double(), expected, rtol=4e-6, atol=1e-9)
+        torch.testing.assert_close(confidence[row, 0].double(), (expected * expected).sum(), rtol=4e-6, atol=1e-9)
+
+
 if __name__ == "__main__":
     _distributed(2)
     _distributed(4)
     _glm_target(1)
     _glm_target(3)
+    _wide_filtered_target()

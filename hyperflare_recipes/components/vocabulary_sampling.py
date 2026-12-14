@@ -2488,6 +2488,8 @@ class PreparedVocabularySoftmax:
             )
         if type(fused_summary) is not bool:
             raise TypeError("fused_summary must be a boolean")
+        if not sample and apply_filters and fused_summary:
+            raise ValueError("filtered vocabulary softmax does not support fused_summary=True")
         blocks = triton.cdiv(local, 256)
         if tile_masses is not None and norm_stats is not None:
             raise ValueError("vocabulary distribution accepts either tile_masses or norm_stats, not both")
@@ -3107,7 +3109,7 @@ class PreparedVocabularySoftmax:
         active_gate = filter_scores(
             scores, indices, scratch["partials"], records, self.slots, self.state.parameters,
             self.state.top_k, self.filter_gather, width=self.width,
-            vocabulary=self.state.vocab_size, world=self.world,
+            vocabulary=self.state.vocab_size, world=self.world, block=self.score_block,
         )
         launch(summary)
         self.filter_gather(scratch["summary"], output=scratch["gathered"], gate=active_gate)
