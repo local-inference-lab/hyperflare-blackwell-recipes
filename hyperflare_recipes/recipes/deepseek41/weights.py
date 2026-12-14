@@ -202,8 +202,119 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.shard = shard
         self._expert_scale_scratch = {}
 
+    @property
+    def block_size(self):
+        if getattr(self.config, "is_exl3", False):
+            return 32
+        return super().block_size
+
+    def _has_exl3_linear(self, prefix: str) -> bool:
+        return getattr(self.config, "is_exl3", False) and f"{prefix}.trellis" in self._sources
+
+    def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
+        if getattr(self.config, "is_exl3", False) and f"{prefix}.weight" not in self._sources and self._has_exl3_linear(prefix):
+            from .exl3 import quantize_mul1_source_to_mxfp8_blocks
+
+            return quantize_mul1_source_to_mxfp8_blocks(
+                self,
+                prefix,
+                rows=rows,
+                columns=columns,
+                pad=pad,
+                temporary=temporary,
+                k_alignment=k_alignment,
+            )
+        return super()._dense_blocks(
+            prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
+        )
+
+    def load_attention_output(self, prefix, groups, *, pad=False):
+        if getattr(self.config, "is_exl3", False) and f"{prefix}.wo_a.slice.0.trellis" in self._sources:
+            from .exl3 import load_exl3_attention_output
+
+            return load_exl3_attention_output(self, prefix, groups, pad=pad)
+        return super().load_attention_output(prefix, groups, pad=pad)
+
+    def load_tensor(self, name: str, *, dtype: torch.dtype | None = None, extent=None, temporary=False) -> torch.Tensor:
+        if (
+            getattr(self.config, "is_exl3", False)
+            and name.endswith(".weight")
+            and name not in self._sources
+            and extent is None
+            and self._has_exl3_linear(name[:-7])
+        ):
+            from .exl3 import dequantize_mul1_source_slice
+
+            return dequantize_mul1_source_slice(
+                self,
+                name[:-7],
+                out_dtype=torch.bfloat16 if dtype is None else dtype,
+                temporary=temporary,
+            )
+        if (
+            getattr(self.config, "is_exl3", False)
+            and dtype is None
+            and name in self._sources
+            and self._sources[name].dtype == torch.float16
+        ):
+            # EXL3 community checkpoints store small FP16 router/indexer weights and biases;
+            # promote them to the BF16/FP32 dtypes required by UnquantizedProjection and PreparedRouter.
+            dtype = torch.float32 if name.endswith((".bias", ".bias_vl")) else torch.bfloat16
+        return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+
+    def load_padded_tensor(self, name: str, *, rows: tuple[int, int], temporary=False) -> torch.Tensor:
+        if (
+            getattr(self.config, "is_exl3", False)
+            and name.endswith(".weight")
+            and name not in self._sources
+            and self._has_exl3_linear(name[:-7])
+        ):
+            from .exl3 import dequantize_mul1_source_slice
+
+            return dequantize_mul1_source_slice(
+                self,
+                name[:-7],
+                rows=rows,
+                pad=True,
+                out_dtype=torch.bfloat16,
+                temporary=temporary,
+            )
+        if (
+            getattr(self.config, "is_exl3", False)
+            and name in self._sources
+            and self._sources[name].dtype == torch.float16
+        ):
+            # Load FP16 padded projection rows directly as BF16 to match native DeepSeek V4.1 contracts.
+            from hyperflare_recipes.components.weights import _aligned_range
+            from ignition.preparation.persistent import persistent_zeros
+
+            self._require_open()
+            source = self._sources[name]
+            first, last = _aligned_range(rows, max(source.shape[0], rows[1]), 1)
+            zeros = torch.zeros if temporary else persistent_zeros
+            target = zeros((last - first, *source.shape[1:]), dtype=torch.bfloat16, device=self.device)
+            count = max(0, min(last, source.shape[0]) - first)
+            if count:
+                self._copy(target[:count], source[first:first + count])
+            self._session.flush()
+            return target
+        return super().load_padded_tensor(name, rows=rows, temporary=temporary)
+
     def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
+        if getattr(self.config, "is_exl3", False):
+            from .exl3 import load_exl3_mul1_experts
+
+            return load_exl3_mul1_experts(
+                self,
+                prefixes,
+                hidden_size=text["hidden_size"],
+                intermediate_size=text["moe_intermediate_size"],
+                intermediate_range=interval,
+                swiglu_limit=text["swiglu_limit"],
+                layer=layer,
+                draft=draft,
+            )
         if not draft and self.trellismx_source is not None:
             if layer is None:
                 raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
@@ -242,7 +353,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return {name for name in super()._selected_names()
                 if (name.startswith("layers.") or (self.dspark and name.startswith("mtp."))
                     or name.startswith(("vision.", "aligner.", "image_"))
-                    or name in ("embed.weight", "norm.weight", "head.weight"))
+                    or name in ("embed.weight", "norm.weight", "head.weight",
+                                "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
@@ -828,6 +940,13 @@ def annotate_deepseek41_weights(
                     tensor = getattr(impl, attr, None)
                     if isinstance(tensor, torch.Tensor):
                         annotate_partition(tensor, replicated)
+                rep = getattr(impl, "representation", None)
+                rep_val = None if rep is None else getattr(rep, "value", None)
+                if getattr(rep_val, "trellis_codebook", None) == "mul1":
+                    for attr in ("gate_suh", "up_suh", "down_svh"):
+                        tensor = getattr(rep_val, attr, None)
+                        if isinstance(tensor, torch.Tensor):
+                            annotate_partition(tensor, replicated)
             if _is_resident_trellismx_experts(exp.experts):
                 _annotate_trellismx_experts(
                     exp.experts,

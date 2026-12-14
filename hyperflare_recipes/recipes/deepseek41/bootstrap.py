@@ -169,6 +169,7 @@ class PreparationConfig(BasePreparationConfig):
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
+    is_exl3: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -339,11 +340,19 @@ class PreparationConfig(BasePreparationConfig):
 
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
+        if self.is_exl3:
+            if self.tiered_moe_offload.enabled:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload")
+            if self.sm103 is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support reference SM103 preparation")
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                (1, 2, 3, 6) if self.is_exl3
+                else (
+                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                    else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                )
             )
         )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
@@ -352,7 +361,8 @@ class PreparationConfig(BasePreparationConfig):
                 or any(type(d) is not int or d < 0 for d in self.devices)):
             raise ValueError(
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
-                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
+                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, TP1/TP2/TP3/TP6 with EXL3, "
+                "or explicit SM103 TP1 preparation"
             )
         if self.is_dfly2 and len(self.devices) < 2:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")

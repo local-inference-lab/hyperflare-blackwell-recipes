@@ -45,6 +45,7 @@ def _rank_costs_table(
     state_row_bytes: int,
     *,
     low_overhead_worlds: tuple[int, ...] = (1,),
+    worlds: tuple[int, ...] = _DS41_WORLD_SIZES,
 ) -> MappingProxyType[int, RankCosts]:
     return MappingProxyType({
         world: RankCosts(
@@ -52,19 +53,25 @@ def _rank_costs_table(
             113_920,
             _TRELLISMX_HEADROOM_OVERHEAD if world in low_overhead_worlds else _STANDARD_HEADROOM_OVERHEAD,
         )
-        for world in _DS41_WORLD_SIZES
+        for world in worlds
     })
 
 
 @dataclass(frozen=True)
 class DeepSeek41Checkpoint(Checkpoint):
-    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX sidecar metadata."""
+    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX sidecar or EXL3 metadata."""
 
     trellismx_sidecar_bytes: int | None = None
+    exl3_codebook: str | None = None
+    exl3_replicated_bytes: int = 0
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
+
+
+def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    return getattr(checkpoint, "exl3_codebook", None) is not None
 
 
 def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
@@ -231,11 +238,15 @@ class DeepSeek41Parameters(RecipeParameters):
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
+        is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+        if is_exl3:
+            # EXL3 MUL1 Hadamard blocks (128 channels) require moe_intermediate_size (2304) % (size * 128) == 0.
+            sizes = tuple(size for size in sizes if 2304 % (size * 128) == 0)
         if not self.tiered_moe_offload.enabled:
-            if not is_sm103:
+            if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
-            if not is_trellismx:
+            if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
@@ -247,6 +258,15 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if _is_exl3_checkpoint(context.checkpoint):
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for DeepSeek V4.1 EXL3 checkpoints")
+            exl3_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if exl3_world is not None and 2304 % (exl3_world * 128) != 0:
+                raise UsageError(
+                    f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
+                    f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
+                )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -366,6 +386,10 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        replicated_exl3 = getattr(context.checkpoint, "exl3_replicated_bytes", 0)
+        if replicated_exl3 and context.world_size is not None and context.world_size > 1:
+            # Replicated EXL3 suh/svh tables are retained per rank rather than divided by world_size.
+            weights_bytes += replicated_exl3 * (context.world_size - 1) // context.world_size
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -415,9 +439,16 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
     else:
         draft_checkpoint, draft_is_embedded = None, False
+    from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
-    tmx_source = resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    is_exl3 = _is_exl3_checkpoint(plan.checkpoint)
+    if not is_exl3:
+        cfg_file = Path(snapshot) / "config.json"
+        if cfg_file.is_file():
+            import json
+            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -445,7 +476,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "trellismx_source": tmx_source,
         }
         if tmx_source is not None
-        else {}
+        else ({"is_exl3": True} if is_exl3 else {})
     )
     config = PreparationConfig(
         **prep_kwargs,
@@ -464,7 +495,44 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    import json
+
+    from .exl3 import estimate_exl3_checkpoint_bytes, is_exl3_quantization
+
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    if not is_exl3_quantization(raw.get("quantization_config")):
+        return None
+    routed_sharded, routed_replicated, draft_bytes = estimate_exl3_checkpoint_bytes(metadata, raw)
+    non_moe_backbone_bytes = max(
+        0,
+        replacement.device_bytes
+        - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes
+        - replacement.draft_bytes,
+    )
+    device_bytes = routed_sharded + routed_replicated + non_moe_backbone_bytes + draft_bytes
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    base_fields.update(
+        device_bytes=device_bytes,
+        draft_bytes=draft_bytes,
+        scale_compressed_device_bytes={"csf": device_bytes},
+        ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
+        plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
+    )
+    return DeepSeek41Checkpoint(
+        **base_fields,
+        exl3_codebook=str(raw["quantization_config"]["codebook"]).strip().lower(),
+        exl3_replicated_bytes=routed_replicated,
+    )
+
+
 def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    exl3 = _inspect_exl3_replacement(metadata, replacement)
+    if exl3 is not None:
+        return exl3
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)
