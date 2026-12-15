@@ -49,7 +49,7 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, strided_a: bool = False):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
         if source.ndim != 2 or intermediate.ndim != 2:
@@ -62,7 +62,7 @@ class PreparedMLP:
                     or tensor.device != source.device or not tensor.is_contiguous()):
                 raise ValueError("MLP buffers require contiguous BF16 storage with matching geometry and device")
 
-        def projection(input, weight, out, suffix, bias, *, preencoded=None):
+        def projection(input, weight, out, suffix, bias, *, preencoded=None, allow_strided_a=False):
             from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight
 
             if isinstance(weight, BlockFP8Weight):
@@ -75,9 +75,13 @@ class PreparedMLP:
                 return UnquantizedProjection(input, weight, out, session=session, name=f"{name}.{suffix}", bias=bias)
             return QuantizedProjection(input, weight, out, session=session,
                                        name=f"{name}.{suffix}", workspace=workspace,
-                                       activation_mode=activation_mode, bias=bias, encoded=preencoded)
+                                       activation_mode=activation_mode, bias=bias, encoded=preencoded,
+                                       **({"strided_a": True} if allow_strided_a else {}))
 
-        self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
+        self.up_projection = projection(
+            source, weights.gate_up, gate_up, "gate_up", gate_up_bias,
+            preencoded=encoded, allow_strided_a=strided_a,
+        )
         if supports_fused_swiglu_down(
             intermediate, weights.down, output,
             activation_mode=activation_mode, down_bias=down_bias, session=session,

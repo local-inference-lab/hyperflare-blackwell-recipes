@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 
@@ -13,9 +13,11 @@ from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     SpeculationParameters,
     VisionParameters,
+    param,
 )
 
 from hyperflare_recipes.parameters import (
@@ -34,6 +36,8 @@ from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY
 
 # Three replicated BF16 projection matrices and two LayerNorm vectors per DSA layer.
 _REPLICATED_INDEXER_BYTES = 24 * 2 * (4096 * 1536 + 128 * 7168 + 32 * 7168 + 2 * 128)
+# Each full-context draft page has five layers of 128 unit-scale E4M3 latent records.
+_DRAFT_PAGE_BYTES = 5 * 128 * 576
 
 
 @dataclass(frozen=True)
@@ -58,23 +62,30 @@ class Kimi31Parameters(Kimi3Parameters):
         markov_head_choices=("fp8",),
     )
 
+    draft_kv_dtype: str | None = param(
+        None, flag="--draft-kv-dtype", choices=("fp8", "bf16"), default_label="bf16",
+        group="advanced options", scope=ParameterScope.DEPLOYMENT, requires_speculation=True,
+        help="store accepted full-context MLA draft records in unit-scale E4M3 or BF16",
+    )
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype == "fp8":
+            # Unit-scale E4M3 halves each full-context draft page and its continuation partial-page copy.
+            costs = replace(costs, page_bytes=costs.page_bytes - _DRAFT_PAGE_BYTES,
+                            state_row_bytes=costs.state_row_bytes - _DRAFT_PAGE_BYTES)
+        return super().adjust_rank_costs(costs, context)
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-        if (
-            context.checkpoint is not None
-            and context.checkpoint.scale_compressed_device_bytes
-            and context.world_size is not None
-            and context.world_size > 1
-        ):
-            # Stock K3.1 checkpoints include one copy of the replicated BF16 DSA indexer in
-            # stored/device_bytes (EXL3 replacements clear scale_compressed_device_bytes and
-            # already include their replicated indexer allowance).
-            # Add the remaining (world_size - 1) copies so every rank budgets one full indexer.
+        if context.world_size is not None and context.world_size > 1:
+            # Every K3.1 checkpoint stores one BF16 indexer, but each rank loads a full copy.
             weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size
         return weights_bytes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_kv_dtype is not None and (self.speculation is None or self.speculation.method is not None):
+            raise UsageError("--draft-kv-dtype requires the full-context MLA draft")
         if self.speculation is not None:
             method = self.speculation.method
             dq = self.draft_quantization
@@ -169,8 +180,8 @@ RECIPE = Recipe(
     b12x_environment=KIMI3.b12x_environment,
     # Graph storage is a planning allowance; actual graph memory is reported after preparation.
     ranks=MappingProxyType({
-        8: RankCosts(state_row_bytes=63_181_056, page_bytes=2_912_256, graph_bytes=3 << 29, page_tokens=128 * 8),
-        16: RankCosts(state_row_bytes=33_238_272, page_bytes=2_912_256, graph_bytes=9 << 29, page_tokens=128 * 16),
+        8: RankCosts(state_row_bytes=63_549_696, page_bytes=2_174_976 + 2 * _DRAFT_PAGE_BYTES, graph_bytes=3 << 29, page_tokens=128 * 8),
+        16: RankCosts(state_row_bytes=33_238_272, page_bytes=2_174_976 + 2 * _DRAFT_PAGE_BYTES, graph_bytes=9 << 29, page_tokens=128 * 16),
     }),
     plain_ranks=MappingProxyType({
         8: RankCosts(state_row_bytes=58_361_088, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),

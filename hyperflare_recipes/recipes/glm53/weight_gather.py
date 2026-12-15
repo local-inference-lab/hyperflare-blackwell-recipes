@@ -13,6 +13,7 @@ non-pooled auxiliary stream.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from weakref import WeakValueDictionary, ref
 
 import torch
 
@@ -31,7 +32,29 @@ from hyperflare_recipes.components.collectives import (
 from hyperflare_recipes.components.linear import mxfp8_scale_mma_storage
 from hyperflare_recipes.components.weights import GroupedLinearWeights
 from ignition.preparation.scratch import ScratchArena
-from ignition.preparation.tuning import register_finalizer
+from ignition.preparation.tuning import RecordedPreparationSession, register_finalizer
+
+
+_GATHER_POOLS = WeakValueDictionary()
+
+
+def _pcie_declaration_pool(session, runtime, device, world, max_bytes):
+    # One DMA channel serializes its calls. Only declaration operands share
+    # storage; captured gathers use their own forward-local destinations.
+    recorded = isinstance(session, RecordedPreparationSession)
+    if recorded:
+        key = (session.session_id, ref(runtime))
+        pool = _GATHER_POOLS.get(key)
+        if pool is not None:
+            return pool
+
+    # The widest transfer is the BF16 MLA output projection. Reserve one
+    # shard and one gathered result, bounded by the channel's 16-byte packs.
+    shard = min(4096 * 16384, max_bytes // 2) // world // 8 * 8
+    pool = torch.zeros((world + 1) * shard, dtype=torch.bfloat16, device=device)
+    if recorded:
+        _GATHER_POOLS[key] = pool
+    return pool
 
 
 def _is_mxfp8_weight(weight) -> bool:
@@ -194,7 +217,7 @@ class AttentionWeightGatherer:
 
         self._dummy_pool: torch.Tensor | None = (
             None if (runtime is None or self.is_roce)
-            else torch.zeros(96 << 20, dtype=torch.bfloat16, device=device)
+            else _pcie_declaration_pool(session, runtime, device, self.world, self.max_gather_bytes)
         )
         self._roce_gather: PreparedGatherShards | None = None
         if self.is_roce:
@@ -282,8 +305,9 @@ class AttentionWeightGatherer:
         dst_n = dst_shape[0] * dst_shape[1]
         src_aligned = (src_n + 7) & ~7
         if self._dummy_pool is not None and src_aligned + dst_n <= self._dummy_pool.numel():
+            # Keep every output disjoint from even the largest input shard.
             src_ex = self._dummy_pool[:src_n].view(src_shape)
-            dst_ex = self._dummy_pool[src_aligned:src_aligned + dst_n].view(dst_shape)
+            dst_ex = self._dummy_pool[-dst_n:].view(dst_shape)
         else:
             src_ex = torch.zeros(src_shape, dtype=torch.bfloat16, device=self.device)
             dst_ex = torch.zeros(dst_shape, dtype=torch.bfloat16, device=self.device)

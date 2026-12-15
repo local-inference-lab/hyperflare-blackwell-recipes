@@ -186,10 +186,11 @@ def _residual_checkpoint(Source, Saved, Rope, SavedRope, Slots, Active, Cu,
     src_row = 0 if SINGLE_ROW else (end - 1)
     value = tl.load(Source + src_row * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
     tl.store(Saved + state_row * SAVED_STRIDE + channel, value, active & (channel < RESIDUAL))
-    if tile == 0:
-        axes = tl.arange(0, 4)
-        rope = tl.load(Rope + (end - 1) * 3 + axes, active & (axes < 3), other=-1)
-        tl.store(SavedRope + state_row * ROPE_STRIDE + axes, rope, active & (axes < 3))
+    if SavedRope is not None:
+        if tile == 0:
+            axes = tl.arange(0, 4)
+            rope = tl.load(Rope + (end - 1) * 3 + axes, active & (axes < 3), other=-1)
+            tl.store(SavedRope + state_row * ROPE_STRIDE + axes, rope, active & (axes < 3))
 
 
 
@@ -342,11 +343,12 @@ class PreparedDecoderState:
             raise ValueError("single-row residual checkpoint requires a single-row prefill state")
         if self.pool.layout.speculative_tokens and self.maintain_draft_state:
             residual_width = self.pool.layout.geometry.residual_width
-            saved = self.pool.region("target_residual")
-            rope = self.pool.region("target_residual_position")
+            saved = self.pool.reserved_region("target_residual")
+            # Only the MTP ring needs the previous residual's three rotary coordinates.
+            rope = self.pool.reserved_region("target_residual_position") if self.pool.layout.draft_ring_capacity else None
             self._residual = compile_kernel(_residual_checkpoint,
                 (residual, saved, self.qsa.rope_positions, rope, self.inputs.row_slot_ids, self.token_state.active,
-                 self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), rope.stride(0), 1024,
+                 self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), 0 if rope is None else rope.stride(0), 1024,
                  self.requests.capacity, residual_width, single_row), (self.rows, triton.cdiv(residual_width, 1024), 1))
 
     def functional(self, *, dynamic_inputs=False):

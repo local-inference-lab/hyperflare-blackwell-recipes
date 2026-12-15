@@ -27,6 +27,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     PackedPrefillParameters,
+    mxfp8_packed_bytes,
 )
 
 # Image feature slot: 16,384 BF16 vectors at the language-model width 5,120.
@@ -58,6 +59,20 @@ class Qwen38DenseParameters(RecipeParameters):
                 "--mixed-prefill on qwen38_dense requires --no-speculation;"
                 " DFlash2 requires separate prefill and verification graphs"
             )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        head = self.draft_quantization.draft_head_quantization
+        if head is None or self.speculation is None:
+            return weights_bytes
+
+        from .draft_config import PROFILE
+
+        rows, cols = PROFILE["vocab_size"], PROFILE["hidden_size"]
+        if head == "mxfp8":
+            return weights_bytes + mxfp8_packed_bytes(rows, cols)
+        # NVFP4 keeps packed values, one E4M3 scale per 16 values and one FP32 gain.
+        return weights_bytes + rows * (cols // 2 + cols // 16) + 4
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -124,7 +139,8 @@ RECIPE = Recipe(
             alias="qwen3.8-27b-qad", repository="local-inference-lab/Qwen3.8-27B-NVFP4-QAD",
             revision="b9389787cbb5a09fbcf3517bdf673b5a56b16b02", architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=25_578_292_192, device_bytes=27_761_099_776, draft_bytes=3_953_666_560,
-            expansion_bytes=1_619_001_344,
+            # Target expansion only. DFlash2 shares the BF16 head unless conversion is requested.
+            expansion_bytes=307_871_744,
         ),
     ),
     context=262144,

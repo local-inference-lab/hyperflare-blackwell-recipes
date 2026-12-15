@@ -30,7 +30,8 @@ from hyperflare_recipes.components.rotary import _rotate_grouped
 # Measured SM120 row-count cutoffs for DenseGemmKernel tail-64 Q-RoPE.
 # Beyond these thresholds the epilogue proxy-fence and shared-memory read-modify-write
 # cost more than a standalone Triton grouped rotary kernel.
-DENSE_ROPE_MAX_ROWS_QB = 1024
+# 1280 covers TP3 PREFILL=7680 row-sharded attention shards (st = 7680 / (2 * 3) = 1280).
+DENSE_ROPE_MAX_ROWS_QB = 1280
 DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 
 # In auto activation mode, M <= 28 uses MXFP8 A16 TC-GEMV without quantizing activations.
@@ -187,8 +188,10 @@ def register_dense_gemm_rope(
             _DENSE_ROPE_RUNNERS.pop(key, None)
         return False
     lowering = blockscaled.dense_rope_lowering(plan)
-    if lowering is None or not should_fuse_dense_rope(
-        int(lowering.m), head_dim=head_dim, rope_dim=rope_dim
+    if (
+        lowering is None
+        or tuple(getattr(lowering, "mma_tiler_mn", ()) or ()) == (128, 256)
+        or not should_fuse_dense_rope(int(lowering.m), head_dim=head_dim, rope_dim=rope_dim)
     ):
         if key is not None:
             _DENSE_ROPE_RUNNERS.pop(key, None)
@@ -388,6 +391,7 @@ def run_encoded_projection_rope(
     head_dim: int,
     rope_dim: int = 64,
     rope_split: bool = True,
+    weight=None,
 ) -> torch.Tensor:
     """Run a functional preencoded MXFP8 projection with fused Q-RoPE when registered."""
     shape, stride, dtype = projection.output_layout
@@ -395,11 +399,21 @@ def run_encoded_projection_rope(
     workspace = torch.empty(
         projection.workspace_nbytes, dtype=torch.uint8, device=values_base.device
     )
+    if weight is None:
+        w_values, w_scales = projection.parts[0], projection.parts[1]
+    else:
+        from hyperflare_recipes.components.linear import mxfp8_scale_mma_storage
+
+        packed = weight.weight
+        w_values = packed.values
+        w_scales = mxfp8_scale_mma_storage(packed.scale_mma)
+        if not w_scales.is_contiguous():
+            raise ValueError("dense MXFP8 MMA scales must be contiguous in F8_128x4 layout")
     _mxfp8_encoded_projection_rope(
         values_base,
         mma_base,
-        projection.parts[0],
-        projection.parts[1],
+        w_values,
+        w_scales,
         output,
         workspace,
         projection.plan.handle,
@@ -622,6 +636,30 @@ def allocate_mxfp8_activation_bases(
     return values, scale_rows, scale_mma
 
 
+def allocate_zeroed_mxfp8_dense_rows(
+    rows: int,
+    columns: int,
+    device: torch.device,
+    *,
+    buffers=None,
+):
+    """Allocate zeroed MXFP8 dense rows with UE8M0 1.0 (127) scales for preparation examples."""
+    from b12x.quantization import mxfp8
+
+    shapes = mxfp8.dense_rows_storage_shapes(rows, columns)
+    bases = tuple(
+        torch.zeros(shape, dtype=dtype, device=device)
+        if buffers is None
+        else buffers.zeros(shape, dtype)
+        for shape, dtype in zip(
+            shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True
+        )
+    )
+    bases[1].fill_(127)
+    bases[2].fill_(127)
+    return mxfp8.dense_rows_from_bases(*bases)
+
+
 def _mxfp8_activation_bases_nbytes(
     encoded_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
 ) -> int:
@@ -721,12 +759,15 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, row_shape, mma_shape = dense_rows_storage_shapes_aligned(
+        # Discard the row-scale shape: downstream DenseGemm consumes scale_mma
+        # exclusively and write_scale_rows=False (flashinfer#342) leaves the
+        # scale_rows slot untouched, so a minimal (1, 1) placeholder suffices.
+        val_shape, _unused_row_shape, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
-            (row_shape, torch.uint8),
+            ((1, 1), torch.uint8),  # Intentional placeholder for write_scale_rows=False.
             (mma_shape, torch.uint8),
         )
         device = gate_up.device
@@ -747,6 +788,7 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
+            write_scale_rows=False,
         )
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes
@@ -791,21 +833,26 @@ class PreparedFusedSwiGLUDown:
                 raise RuntimeError(
                     "fused SwiGLU down declaration examples were already released"
                 )
+            bench_residual = self.supports_residual and ref_output.is_contiguous()
 
             def make_inputs():
                 trial_gate_up = torch.empty_like(ref_gate_up)
                 trial_output = torch.empty_like(ref_output)
-                return trial_gate_up, trial_output
+                trial_residual = torch.empty_like(ref_output) if bench_residual else None
+                return trial_gate_up, trial_output, trial_residual
 
-            trial_gate_up, trial_output = benchmark_resource(
+            trial_gate_up, trial_output, trial_residual = benchmark_resource(
                 session, ("fused_swiglu_down", name), make_inputs
             )
             active_bases = _mxfp8_bases_from_workspace(
                 ref_workspace, encoded_layout, rows, device
             )
+            run_kw = {"residual": trial_residual} if trial_residual is not None else {}
 
             def produce():
                 trial_gate_up.fill_(0.25)
+                if trial_residual is not None:
+                    trial_residual.fill_(0.25)
 
             return PreparedCall(
                 run=lambda: state.run(
@@ -816,12 +863,14 @@ class PreparedFusedSwiGLUDown:
                     ref_parts[0],
                     ref_parts[1],
                     trial_output,
+                    **run_kw,
                 ),
                 produce=produce,
                 output=trial_output,
                 owners=(
                     trial_gate_up,
                     trial_output,
+                    *((trial_residual,) if trial_residual is not None else ()),
                     *prime_owners(
                         ref_workspace,
                         *active_bases,

@@ -76,5 +76,5 @@ class PreparedResumeState:
         active &= (self.epochs == r.generation[safe]) & (r.status[safe] == RUNNING)
         hidden = torch.empty(self.hidden_shape, dtype=torch.bfloat16, device=self.saved_hidden.device)
         gather_rows(self.saved_hidden, self.state_rows[safe, 0], hidden)
-        hidden.masked_fill_(~active[:, None], 0)
+        hidden = torch.where(active[:, None], hidden, hidden.new_zeros(()))
         return hidden

@@ -22,7 +22,10 @@ SPDX-License-Identifier: Apache-2.0 #}
     {%- if value is string -%}{{- emit(value) -}}
     {%- elif value is not none -%}
         {%- for part in value -%}
-            {%- if part.type in ['image', 'image_url'] -%}{{- emit('<|media_pad|>', true) -}}
+            {%- if part.type in ['image', 'image_url'] -%}
+                {%- if part.image_index is defined -%}
+                    {%- set ns.segments = ns.segments + [{'text': '<|media_pad|>', 'allow_special': true, 'image_index': part.image_index}] -%}
+                {%- else -%}{{- emit('<|media_pad|>', true) -}}{%- endif -%}
             {%- else -%}{{- emit(part.text) -}}{%- endif -%}
         {%- endfor -%}
     {%- endif -%}

@@ -85,7 +85,8 @@ class PreparedKDACommit:
 class SpeculativePreparation:
     def __init__(self, weights, pool, requests, inputs, scratch, prefill_scratch, *, session,
                  workspace, completion, frame, sequence, runtime, vocabulary_runtime, coordinator, max_cache_pages=None,
-                 prefill_tokens=None, decode_tokens=None, context=None, prefill_runtime=None):
+                 prefill_tokens=None, decode_tokens=None, context=None, prefill_runtime=None,
+                 sampling_runtime=None, logprob_runtime=None):
         self.weights, self.pool, self.requests, self.inputs = weights, pool, requests, inputs
         self.max_cache_pages, self.context = max_cache_pages, context
         self.shards = ContextShards() if context is None else context.shards
@@ -101,6 +102,8 @@ class SpeculativePreparation:
         self.completion, self.frame, self.sequence = completion, frame, sequence
         self.collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator)
         self.prefill_runtime = prefill_runtime
+        self.sampling_runtime, self.logprob_runtime = sampling_runtime, logprob_runtime
+        self.vocabulary_parallel = sampling_runtime is not None
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
         self.draft_tables = torch.full_like(inputs.page_tables, -1)
         self.draft_generation = torch.zeros_like(requests.generation)
@@ -130,7 +133,7 @@ class SpeculativePreparation:
         return PreparedMTP(self.weights, self.pool.draft, metadata, mode=mode,
             session=self.session, name=name, workspace=self.workspace, cache_only=cache_only,
             max_cache_pages=self.max_cache_pages, scratch=scratch, context=self.context,
-            row_shard_runtime=row_shard_runtime, **self.collectives)
+            row_shard_runtime=row_shard_runtime, vocabulary_parallel=self.vocabulary_parallel, **self.collectives)
 
 
 class PreparedPrefill:
@@ -213,17 +216,19 @@ class PreparedPrefill:
 
 
 class PreparedRound:
-    """Rank zero's proposal and acceptance decisions are broadcast before dependent work."""
+    """Verify local distributions with shared summaries or broadcast rank zero's decisions."""
 
     def __init__(self, owner, batch, width, name):
         self.owner, self.batch, self.width = owner, batch, width
         o, b, w = owner, batch, width
         device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
-        self.sampling_layouts = {
+        self.vocabulary_parallel = o.vocabulary_parallel
+        self.columns = o.scratch.local_logits.shape[1] if self.vocabulary_parallel else o.requests.vocab_size
+        self.sampling_layouts = {} if self.vocabulary_parallel else {
             "target": PreparedSpeculativeDistributions.scratch_layout(b, w, o.requests.vocab_size),
             "verify": PreparedStochasticVerification.scratch_layout(b, w, o.requests.vocab_size),
         }
-        if w > 1:
+        if w > 1 and not self.vocabulary_parallel:
             self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(b, 1, o.requests.vocab_size)
         self.sampling_scratch = self._sampling_scratch(device)
         self.convolution_regions = o.convolution
@@ -245,15 +250,14 @@ class PreparedRound:
         self.decoder = PreparedDecoder(o.weights, o.scratch.rows(b * w, "decode", sample_rows=b * w),
             o.pool.decoder, self.metadata, mode="decode", session=o.session, name=f"{name}.target",
             workspace=o.workspace, max_cache_pages=o.max_cache_pages, context=o.context,
-            kda_records=o.kda_records, **o.collectives)
+            kda_records=o.kda_records, vocabulary_parallel=self.vocabulary_parallel, **o.collectives)
         first = self.decoder.layers[o.kda_records.layers[0]].attention
         self.kda_commit = PreparedKDACommit(o.pool, o.kda_records, first.recurrent_plan,
             self.metadata.recurrent.state_indices[:, 0], self.metadata.recurrent.num_seqs,
             session=o.session, workspace=o.workspace)
         self.draft_metadata = DraftMetadata(b, b, blocks, device, shards=o.shards)
         self.draft = o.draft(self.draft_metadata, f"{name}.draft") if w > 1 else None
-        self.draft_logits = (torch.zeros(self.draft.logits.shape, dtype=self.draft.logits.dtype, device=device)
-                             if self.draft is not None else None)
+        self.draft_logits = self.draft.logits if self.draft is not None else None
         self.absorb_metadata = DraftMetadata(b * w, b, blocks, device, shards=o.shards)
         self.absorb = o.draft(self.absorb_metadata, f"{name}.absorb", cache_only=True)
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
@@ -262,16 +266,61 @@ class PreparedRound:
         self.active = torch.zeros(b, dtype=torch.bool, device=device)
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
         self.drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        self.probabilities = torch.zeros((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=device)
+        self.probabilities = torch.zeros((b, w - 1, self.columns), dtype=torch.float32, device=device)
         self.valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         self.seed, self.offset, self.base_offset, self.sampled = (torch.zeros_like(self.before) for _ in range(4))
         self.tail_backup = torch.empty_like(o.pool.draft.index.tail[:b])
         self.name = name
         self.operations = None
 
-    def prepare(self):
-        if self.operations is not None:
-            return
+    def _prepare_sharded_sampling(self):
+        from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+        from hyperflare_recipes.components.vocabulary_sampling import (
+            PreparedVocabularyBlockVerification, PreparedVocabularySoftmax,
+            sampling_policy_uses_filters,
+        )
+        from .recipe import RECIPE
+
+        o, b, w = self.owner, self.batch, self.width
+        rows = (o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
+        limits = o.inputs.query_lengths[:b]
+        start = o.weights.shard.rank * self.columns
+        shared = dict(session=o.session, coordinator=o.collectives["coordinator"])
+        options = dict(start=start, runtime=o.sampling_runtime, token_limits=limits, **shared)
+        logits = self.decoder.scratch.local_logits.view(b, w, -1)
+        blocks = triton.cdiv(self.columns, 256)
+        draft_tile_masses = torch.zeros((b, w - 1, blocks), dtype=torch.float32, device=logits.device)
+        target_tile_masses = torch.empty((b, w, blocks), dtype=torch.float32, device=logits.device)
+        # One recurrent draft projection supplies one step at a time. Its step
+        # stride is zero; retained conditional probabilities have distinct rows.
+        proposals = ()
+        if w > 1:
+            proposal = PreparedVocabularySoftmax(
+                self.draft_logits[:, None, :].expand(b, w - 1, -1), self.probabilities, self.valid,
+                o.requests, *rows, self.drafts, seeds=self.seed, offsets=self.base_offset, tokens=self.drafts,
+                tile_masses=draft_tile_masses, name=self.name + ".proposal", **options)
+            proposal.prepare()
+            proposals = (proposal,)
+        target = PreparedVocabularySoftmax(
+            logits, torch.empty_like(logits, dtype=torch.float32),
+            torch.empty((b, w), dtype=torch.bool, device=logits.device), o.requests, *rows, self.drafts,
+            apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
+            tile_masses=target_tile_masses, name=self.name + ".target", **options)
+        target.prepare()
+        verify = PreparedVocabularyBlockVerification(
+            self.probabilities, self.drafts, target.probabilities, o.requests, *rows,
+            rng=o.rng, draft_valid=self.valid, target_valid=target.valid,
+            draft_tile_masses=draft_tile_masses, target_tile_masses=target_tile_masses,
+            name=self.name + ".verification", **options)
+        verify.prepare()
+        logprobs = PreparedVocabularyParallelLogprobs(
+            logits, o.completion, *rows, o.frame, vocabulary=o.requests.vocab_size, offset=start,
+            runtime=o.logprob_runtime, name=self.name + ".logprobs", **shared)
+        commit = PreparedSpeculativeCommit(o.requests, verify.output, self.candidates, *rows,
+            o.completion, o.frame, o.sequence, logprobs=logprobs, rng=o.rng, token_limits=limits)
+        return target, proposals, verify, commit
+
+    def _prepare_replicated_sampling(self):
         o, b, w = self.owner, self.batch, self.width
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
@@ -294,6 +343,15 @@ class PreparedRound:
         commit = PreparedSpeculativeCommit(o.requests, verify.output, self.candidates,
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
             o.completion, o.frame, o.sequence, logits=self.decoder.scratch.logits.view(b, w, -1), rng=o.rng, token_limits=o.inputs.query_lengths[:b])
+        return target, proposals, verify, commit
+
+    def prepare(self):
+        if self.operations is not None:
+            return
+        o = self.owner
+        target, proposals, verify, commit = (
+            self._prepare_sharded_sampling() if self.vocabulary_parallel else self._prepare_replicated_sampling()
+        )
         commit.prepare()
         self.operations = target, proposals, verify, commit
         target.functional(session=o.session)
@@ -392,7 +450,7 @@ class PreparedRound:
 
     def __call__(self):
         o, b, w = self.owner, self.batch, self.width
-        target, proposals, verify, commit = self.operations
+        _, proposals, _, _ = self.operations
         device = o.inputs.token_ids.device
         scratch = self._sampling_scratch(device)
         slots = o.inputs.row_slot_ids[:b].long()
@@ -420,11 +478,18 @@ class PreparedRound:
         base_offset = torch.where(o.draft_generation[safe] == o.requests.generation[safe], o.draft_offset[safe], 0)
         seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        probabilities = torch.zeros((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=device)
+        probabilities = torch.zeros((b, w - 1, self.columns), dtype=torch.float32, device=device)
         valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
-        sampled = torch.zeros_like(before)
+        draft_tile_masses = (
+            torch.zeros((b, w - 1, triton.cdiv(self.columns, 256)), dtype=torch.float32, device=device)
+            if self.vocabulary_parallel else None
+        )
+        if self.vocabulary_parallel and w > 1:
+            gates = proposals[0].prepare_proposal_step_gates(limits, valid=valid, tokens=drafts)
+        else:
+            sampled = torch.zeros_like(before)
         draft_hidden = previous
-        for i, proposal in enumerate(proposals):
+        for i in range(w - 1):
             token = pending if i == 0 else drafts[:, i - 1]
             proposing = active & (i < limits - 1)
             draft_metadata = DraftMetadata.pack(slots, proposing.long(), before - 1 + i,
@@ -433,26 +498,56 @@ class PreparedRound:
             hidden, logits = self.draft(draft_metadata)
             draft_hidden = hidden[draft_metadata.output_indices]
             draft_logits = logits[draft_metadata.output_indices].view(b, 1, -1)
-            proposal.run(scratch['proposal'], draft_logits, candidates=drafts,
-                         seed=seed, offset=base_offset + 4 * i, sampled=sampled)
-            probabilities[:, i].copy_(scratch['proposal']['probabilities'][:, 0])
-            drafts[:, i].copy_(sampled)
-            valid[:, i].copy_(scratch['proposal']['valid'][:, 0] & proposing)
+            if self.vocabulary_parallel:
+                proposals[0].run_step(i, draft_logits.expand(b, w - 1, -1), drafts,
+                    seeds=seed, offsets=base_offset, tokens=drafts, probabilities=probabilities,
+                    valid=valid, tile_masses=draft_tile_masses, token_limits=limits, step_gates=gates)
+            else:
+                proposals[i].run(scratch['proposal'], draft_logits, candidates=drafts,
+                                 seed=seed, offset=base_offset + 4 * i, sampled=sampled)
+                probabilities[:, i].copy_(scratch['proposal']['probabilities'][:, 0])
+                drafts[:, i].copy_(sampled)
+                valid[:, i].copy_(scratch['proposal']['valid'][:, 0] & proposing)
         match = active[None, :] & (slots[None, :] == slot_ids[:, None])
         matched = match.any(1)
         base = torch.where(match, base_offset[None, :], 0).sum(1)
         o.draft_offset.copy_(torch.where(matched, base + 4 * (w - 1), o.draft_offset))
         o.draft_generation.copy_(torch.where(matched, o.requests.generation, o.draft_generation))
         candidates = torch.cat((pending[:, None], drafts), dim=1)
+        committed, hidden, records, metadata = self._verify(
+            slots, limits, active, before, candidates, drafts, probabilities, valid, scratch,
+            draft_tile_masses=draft_tile_masses)
+        self.commit_state(slots, committed.emitted_count, records, metadata.recurrent, hidden)
+        self._absorb(slots, safe, active, before, previous, candidates, hidden, committed, tail_backup)
+
+    def _verify(self, slots, limits, active, before, candidates, drafts, probabilities, valid, scratch,
+                *, draft_tile_masses=None):
+        o, b, w = self.owner, self.batch, self.width
+        target, _, verify, commit = self.operations
         metadata = self.target_metadata(slots, limits, active, before, candidates)
         records = o.records()
         hidden, logits, _, _ = self.decoder(metadata, records=records)
+        if self.vocabulary_parallel:
+            local = logits.view(b, w, -1)
+            target_tile_masses = torch.empty(
+                (b, w, triton.cdiv(self.columns, 256)), dtype=torch.float32, device=local.device
+            )
+            p, target_valid, _ = target.run(local, drafts, tile_masses=target_tile_masses, token_limits=limits)
+            acceptance = verify.run(
+                probabilities, drafts, p, valid, target_valid, token_limits=limits,
+                draft_tile_masses=draft_tile_masses, target_tile_masses=target_tile_masses,
+            )
+            committed = commit(local, acceptance=acceptance, inputs=candidates)
+            return committed, hidden, records, metadata
         logits = logits.view(b, w, -1)
         target.run(scratch['target'], logits, candidates=drafts)
         acceptance = verify.run(scratch['verify'], probabilities, scratch['target']['probabilities'],
             scratch['target']['valid'], drafts=drafts, draft_valid=valid)
         committed = commit(logits, acceptance=acceptance, inputs=candidates)
-        self.commit_state(slots, committed.emitted_count, records, metadata.recurrent, hidden)
+        return committed, hidden, records, metadata
+
+    def _absorb(self, slots, safe, active, before, previous, candidates, hidden, committed, tail_backup):
+        o, b, w = self.owner, self.batch, self.width
         tail = o.pool.draft.index.tail
         save_hidden(tail_backup.view(b, -1), tail.view(tail.shape[0], -1),
                     o.inputs.request_state_rows[safe, 0], active)

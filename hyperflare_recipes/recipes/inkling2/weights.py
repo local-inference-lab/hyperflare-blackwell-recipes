@@ -5,10 +5,14 @@
 
 from dataclasses import dataclass, replace
 from functools import cached_property
+import gc
+from types import MappingProxyType
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, retained_storage_context
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader, quantize_bf16_linear_as, retained_storage_context,
+)
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 from .attention import AttentionWeights, attention_weights
@@ -18,6 +22,53 @@ from ignition.preparation.rebuild_manifest import weight_container
 
 def scaled_query(query, hidden):
     return persistent_copy(query.float().reshape(-1, hidden) * hidden ** -0.5)
+
+
+@dataclass(frozen=True)
+class ConversionScope:
+    """Which target tensor groups an `--online-mxfp8-scope` value converts, and to what.
+
+    The attention group is the fused attention projections and the attention
+    output; the head is the target vocabulary head. The token embedding, the
+    router, and the routed experts keep the checkpoint's own representation.
+    Only MXFP8 attention scopes (`all`, `with-vocabulary-head`) implicitly
+    convert the DFlash2 drafter body to MXFP8; `q8*` scopes leave the drafter
+    body in checkpoint precision unless `--draft-body-quantization mxfp8` is
+    set. Without `--draft-head-quantization`, DSpark and DFlash2 reuse the
+    target `weights.head` for proposals (so `with-vocabulary-head` uses MXFP8
+    and `q8-head`/`q8-all` use Q8_0), while DSpark's Markov head folds from the
+    BF16 checkpoint head unless `--markov-head-quantization` is set.
+    """
+
+    attention: str | None
+    head: str | None
+
+
+CONVERSION_SCOPES = MappingProxyType({
+    "all": ConversionScope("mxfp8", None),
+    "with-vocabulary-head": ConversionScope("mxfp8", "mxfp8"),
+    "q8": ConversionScope("q8_0", None),
+    "q8-head": ConversionScope(None, "q8_0"),
+    # Q8_0 for the attention group and the target head together: each is read
+    # once per decoded token, and no single-scope value above converts both.
+    "q8-all": ConversionScope("q8_0", "q8_0"),
+})
+
+
+def conversion_scope(name):
+    """Return the conversion group `name` selects, or raise for an unknown name."""
+    try:
+        return CONVERSION_SCOPES[name]
+    except KeyError:
+        raise ValueError(f"unsupported online conversion scope: {name!r}") from None
+
+
+def pack_vocabulary_head(codec, head):
+    """Convert a rank's BF16 target vocabulary head to the storage `codec` names."""
+    if codec == "mxfp8":
+        from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+        return mxfp8_draft_head(head)
+    return quantize_bf16_linear_as(head, codec=codec)
 
 
 @weight_container(('attention', 'experts', 'router', 'correction', 'attention_convolution', 'mlp_convolution', 'input_norms', 'mlp_norm', 'attention_query', 'mlp_query', 'controllers', 'message_queries'))
@@ -74,14 +125,15 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, drafting=True, vision=True, layers=None,
              draft_head_quantization=None, markov_head_quantization=None,
              speculative_method="dspark", draft_snapshot=None, draft_body_quantization=None,
-             online_mxfp8=False, mxfp8_vocabulary_head=False, expert_scale_compression=None):
+             online_mxfp8=False, online_mxfp8_scope="all", expert_scale_compression=None):
         before = torch.cuda.memory_allocated(device)
+        scope = conversion_scope(online_mxfp8_scope) if online_mxfp8 else ConversionScope(None, None)
         loader_type = InklingWeightLoader
         if "model.llm.embed.weight" in manifest.tensors:
             from .mini_weights import MiniWeightLoader
             loader_type = MiniWeightLoader
         with loader_type(manifest, device, shard=shard, progress=progress, vision=vision,
-                         online_mxfp8=online_mxfp8,
+                         attention_codec=scope.attention,
                          expert_scale_compression=expert_scale_compression) as loader:
             c = loader.config
             count = c.text.layers if layers is None else layers
@@ -96,7 +148,7 @@ class ModelWeights:
                 loader._session.flush()
                 return value
             embedding = vocabulary_rows(TEXT_PREFIX + ".embed_tokens.weight")
-            head = vocabulary_rows("lm_head.weight", temporary=mxfp8_vocabulary_head)
+            head = vocabulary_rows("lm_head.weight", temporary=scope.head is not None)
             scale_scratch = loader.scale_scratch
             loaded = tuple(loader.load_layer(index) for index in range(count))
             norm = loader.load_tensor(TEXT_PREFIX + ".norm.weight")
@@ -115,7 +167,21 @@ class ModelWeights:
                 tower = VisionWeights.load(module, loader)
         draft = None
         draft_head = None
-        shared = mxfp8_vocabulary_head and draft_head_quantization == "mxfp8"
+        # Convert the target head before the drafter loads. The conversion holds FP32
+        # working tensors of the head's size, and the caching allocator keeps the blocks
+        # it releases reserved for the rest of the load: that reservation measured
+        # 11.5 GiB of the 32 GiB card during a q8-all export, and the drafter's weight
+        # read, which allocates through VMM, could not use it. Converting first and
+        # returning the released blocks to the driver keeps the load peak inside the
+        # card. The drafter still reads the checkpoint BF16 head, which is the input of
+        # its proposal-head quantization and of its recurrent output fold, so that head
+        # stays alive until the drafter has loaded.
+        bf16_head = head
+        if scope.head is not None:
+            head = pack_vocabulary_head(scope.head, head)
+            gc.collect()
+            torch.cuda.empty_cache()
+        shared = scope.head == "mxfp8" and draft_head_quantization == "mxfp8"
         if drafting:
             if speculative_method == "dflash2":
                 from hyperflare_recipes.components.dflash2_weights import DraftWeights as DFlashWeights
@@ -127,19 +193,17 @@ class ModelWeights:
                 draft = DFlashWeights.load(
                     draft_snapshot, dflash_config, device, shard,
                     progress=progress,
-                    online_mxfp8=(draft_body_quantization == "mxfp8" or online_mxfp8),
+                    online_mxfp8=(draft_body_quantization == "mxfp8" or scope.attention == "mxfp8"),
                 )
                 if draft_head_quantization is not None and not shared:
-                    draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](head)
+                    draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](bf16_head)
             else:
                 from .dspark_weights import DraftWeights
-                draft = DraftWeights.load(manifest.snapshot, c, device, shard, target_head=head, progress=progress,
+                draft = DraftWeights.load(manifest.snapshot, c, device, shard, target_head=bf16_head, progress=progress,
                                           draft_head_quantization=None if shared else draft_head_quantization,
                                           markov_head_quantization=markov_head_quantization,
                                           draft_body_quantization=draft_body_quantization)
-        if mxfp8_vocabulary_head:
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
-            head = mxfp8_draft_head(head)
+        del bf16_head
         cross_pass_queries_t = None
         if c.text.loop is not None and count >= c.text.loop.core_end:
             core = range(c.text.loop.core_start, c.text.loop.core_end)
@@ -153,14 +217,14 @@ class ModelWeights:
 
 class InklingWeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, vision=True,
-                 online_mxfp8=False, expert_scale_compression=None):
+                 attention_codec=None, expert_scale_compression=None):
         super().__init__(manifest, device, progress=progress)
         self.config = ModelConfig.load(manifest.snapshot)
         self.config.validate_shard(shard)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Inkling 2 expert scale compression must be None or 'csf'")
         self.shard, self.vision = shard, vision
-        self.online_mxfp8 = bool(online_mxfp8)
+        self.attention_codec = attention_codec
         self.expert_scale_compression = expert_scale_compression
 
     @cached_property
@@ -204,7 +268,8 @@ class InklingWeightLoader(DirectWeightLoader):
                                    ("relative_query", "r_proj", (q0 * c.relative_width, q1 * c.relative_width)),
                                    ("sink", "sink_proj", (q0, q1))):
             placed[role] = self.load_linear(a + "." + name, rows=extent, temporary=True)
-        placed["output"] = self.load_linear(a + ".o_proj", columns=query_rows, temporary=self.online_mxfp8)
+        placed["output"] = self.load_linear(a + ".o_proj", columns=query_rows,
+                                            temporary=self.attention_codec is not None)
         for role, name in (("query_clip_scale", "q_l2_clip.scale"),
                            ("relative_clip_scale", "rel_l2_clip.scale")):
             placed[role] = self.load_tensor(a + "." + name, extent=slice(q0, q1))
@@ -227,7 +292,7 @@ class InklingWeightLoader(DirectWeightLoader):
         attention = attention_weights(placed, local=c.local(index), heads=q1 - q0, kv_heads=k1 - k0,
                                       dim=c.head_dim, width=c.convolution_width,
                                       separate_inputs=c.loop is not None and c.loop.core_start <= index < c.loop.core_end,
-                                      online_mxfp8=self.online_mxfp8)
+                                      projection_codec=self.attention_codec)
         attention_query = None if index == 0 else scaled_query(
             self.load_tensor(prefix + ".attention_input.query"), c.hidden)
         router = self.load_tensor(prefix + ".mlp.gate.weight", temporary=True)

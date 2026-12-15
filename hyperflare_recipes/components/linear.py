@@ -168,8 +168,11 @@ class BatchedUnquantizedProjection:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
         if release_weight:
-            register_finalizer(session, lambda: setattr(self, "weight", None))
+            register_finalizer(session, self._release_weight)
         return self
+
+    def _release_weight(self):
+        self.weight = self.expanded = None
 
     def __call__(self, source, output=None, *, weight=None):
         if output is not None:
@@ -214,15 +217,20 @@ class UnquantizedProjection:
         session: PreparationSession,
         name: str,
         bias: torch.Tensor | None = None,
+        alpha: float = 1.0,
+        plan_override=None,
     ) -> None:
         if any(t.dtype not in (torch.bfloat16, torch.float32) for t in (source, weight, output)):
             raise TypeError("unquantized projections require BF16 or FP32 operands")
         for tensor in (weight, bias):
             if tensor is not None:
                 record_numeric_tensor(tensor)
+        self.alpha = float(alpha)
+        self._device = source.device
+        self.persistent_flags: torch.Tensor | None = None
         # FlashInfer's GEMMs read and write contiguous rows; column slices of wider rows keep b12x's GEMV.
         rows = source.numel() // source.shape[-1]
-        self.dense = (sm103_projection.is_sm103(source.device) and bias is None
+        self.dense = (sm103_projection.is_sm103(source.device) and bias is None and self.alpha == 1.0
                       and source.dtype == weight.dtype == torch.bfloat16
                       and source.is_contiguous() and output.is_contiguous()
                       and sm103_projection.dense_serves(rows, output.shape[-1]))
@@ -244,7 +252,11 @@ class UnquantizedProjection:
         # once per launch, where b12x's one-column-per-CTA plan leaves each CTA
         # nearly empty; see `decode_gemv` for the measured comparison. Every
         # other projection stays on b12x's plan.
-        self.fused = decode_gemv.decode_gemv_supported(source, weight, output, bias)
+        self.fused = (
+            self.alpha == 1.0
+            and plan_override is None
+            and decode_gemv.decode_gemv_supported(source, weight, output, bias)
+        )
         if self.fused:
             self.weight, self.bias, self.output, self.plan = weight, bias, output, None
             self.grid = decode_gemv.decode_gemv_grid(output.shape[1])
@@ -255,18 +267,51 @@ class UnquantizedProjection:
                 (source, weight, output, output if bias is None else bias),
                 self.grid, **self.options).compiled
             return
-        query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias)
-        self.plan = bf16_gemv.plan(query)
+        query_extra = {"alpha": self.alpha} if self.alpha != 1.0 else {}
+        query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias, **query_extra)
+        self.plan = _overridden(bf16_gemv.plan, query, plan_override)
         self.weight = weight
         self.bias = bias
         self.output = output
+
+        def _prepare_call(state):
+            def _run():
+                call_extra = dict(query_extra)
+                flags = bf16_fixtures.candidate_flags(state, source.device)
+                if flags is not None:
+                    call_extra["flags"] = flags
+                return state.run(source, weight, out=output, bias=bias, **call_extra)
+
+            return PreparedCall(run=_run)
+
         declare(session, (self.plan.request(
             name=name,
-            prepare_call=lambda state: PreparedCall(run=lambda: state.run(source, weight, out=output, bias=bias)),
+            prepare_call=_prepare_call,
             benchmark_call=partial(bf16_fixtures.benchmark_call,
                 inputs=input_factory(source, output, storage=getattr(session, "benchmark_storage", None), session=session),
-                                   weight=weight, bias=bias),
+                                   weight=weight, bias=bias, alpha=self.alpha),
         ),))
+        register_finalizer(session, self._finalize_persistent_flags)
+
+    def _finalize_persistent_flags(self) -> None:
+        """Allocate a dedicated per-instance pre-zeroed persistent flags buffer for split-K TC-GEMV."""
+        if (
+            self.dense
+            or self.fused
+            or self.persistent_flags is not None
+            or self._device.type != "cuda"
+        ):
+            return
+        from b12x.preparation.types import require_prepared
+        from ignition.preparation.persistent import persistent_zeros
+
+        state = require_prepared(self.plan, "gemm.bf16_gemv", self._device)
+        nbytes = int(getattr(state, "persistent_flags_bytes", 0))
+        if nbytes <= 0:
+            return
+        if nbytes % 4 != 0:
+            raise ValueError(f"persistent_flags_bytes must be a multiple of 4, got {nbytes}")
+        self.persistent_flags = persistent_zeros((nbytes // 4,), torch.uint32, self._device)
 
     def functional(self, *, session, release_weight=False):
         """Allocate the selected projection's output inside each forward."""
@@ -282,11 +327,13 @@ class UnquantizedProjection:
         state.pop("_program", None)
         return state
 
-    def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
-                 *, weight: torch.Tensor | None = None) -> torch.Tensor:
-        output = _resolve_projection_output(
-            self.output, getattr(self, "output_layout", None), output, source.device
-        )
+    def allocate(self, device):
+        """Return a functional call's output buffer for ``run_into`` elsewhere."""
+        shape, stride, dtype = self.output_layout
+        return torch.empty_strided(shape, stride, dtype=dtype, device=device)
+
+    def run_into(self, source: torch.Tensor, output: torch.Tensor, *, weight: torch.Tensor | None = None) -> torch.Tensor:
+        """Launch the selected projection into ``output`` on the current stream."""
         rhs = self.weight if weight is None else weight
         if self.dense:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
@@ -320,7 +367,58 @@ class UnquantizedProjection:
                     self._program = program
                 launch_triton(decode_gemv._decode_gemv, program, args, self.grid, **self.options)
             return output
-        return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias)
+        extra = {}
+        if getattr(self, "persistent_flags", None) is not None:
+            extra["flags"] = self.persistent_flags
+        if getattr(self, "alpha", 1.0) != 1.0:
+            extra["alpha"] = self.alpha
+        return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, **extra)
+
+    def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
+                 *, weight: torch.Tensor | None = None) -> torch.Tensor:
+        output = _resolve_projection_output(
+            self.output, getattr(self, "output_layout", None), output, source.device
+        )
+        return self.run_into(source, output, weight=weight)
+
+
+def mxfp8_dense_bases(layout, device):
+    """Invocation-local bases for ``mxfp8.quantize_dense_rows``: values, compact scales, MMA scales."""
+    (values_shape, values_dtype), (rows_shape, rows_dtype), (mma_shape, mma_dtype) = layout
+    rows = values_shape[0]
+    mma = torch.empty if rows % 128 == 0 else torch.zeros
+    return (
+        torch.empty(values_shape, dtype=values_dtype, device=device),
+        torch.empty(rows_shape, dtype=rows_dtype, device=device),
+        mma(mma_shape, dtype=mma_dtype, device=device),
+    )
+
+
+def _same_declaration_except_override(plan, override) -> bool:
+    """Return True when two Plans share the same operator declaration modulo launch-config override."""
+    if type(plan) is not type(override) or plan.contract != override.contract:
+        return False
+    if hasattr(plan, "device") and hasattr(override, "device") and plan.device != override.device:
+        return False
+    return (
+        plan.query == override.query
+        and plan.invocation == override.invocation
+    )
+
+
+def _overridden(factory, query, payload):
+    """Return ``factory(query)``, optionally applying an explicit launch-config override."""
+    plan = factory(query)
+    if payload is None:
+        return plan
+    from collections.abc import Mapping
+
+    if not isinstance(payload, Mapping):
+        raise TypeError("a projection plan override is a launch-config mapping")
+    override = factory(query, override=plan.contract.decode_config(dict(payload)))
+    if not _same_declaration_except_override(plan, override):
+        raise ValueError("a projection plan override must not change the operator declaration")
+    return override
 
 
 class QuantizedProjection:
@@ -345,6 +443,8 @@ class QuantizedProjection:
         buffers=None,
         examples=None,
         example_role=None,
+        plan_override=None,
+        strided_a: bool = False,
     ) -> None:
         from b12x.gemm.blockscaled import (
             MXFP8LinearWeight,
@@ -387,6 +487,8 @@ class QuantizedProjection:
         self.preparation_arena = workspace if isinstance(workspace, ScratchArena) else None
         self.encoded = self.quantizer_plan = None
         self.encoded_layout = None
+        self.mxfp8_min_amax = mxfp8_min_amax
+        self.strided_a = bool(strided_a)
         self.sm103 = sm103_projection.is_sm103(source.device)
         if source_activation != "identity":
             supported = (
@@ -435,17 +537,25 @@ class QuantizedProjection:
             packed = weight.weight
             self.parts = packed.values, mxfp8.dense_scale_storage(packed.scale_mma), None
             for tensor in (packed.values, packed.scale_rows, packed.scale_mma):
-                record_numeric_tensor(tensor)
-            raw_source = encoded.values.view(rows, columns, 1), encoded.scale_mma
+                if tensor is not None:
+                    record_numeric_tensor(tensor)
+            from b12x import gemm as _b12x_gemm
+
+            use_strided = self.strided_a and bool(
+                getattr(_b12x_gemm, "MXFP8_MM_BASES_SUPPORTS_STRIDED_A", False)
+            )
+            raw_source = (encoded.values.unsqueeze(-1) if use_strided else encoded.values.view(rows, columns, 1)), encoded.scale_mma
             raw_weight = packed.values.view(weight.out_features, columns, 1), packed.scale_mma
             raw_output = output.view(rows, weight.out_features, 1)
+            query_extra = {"strided_a": True} if use_strided else {}
             query = blockscaled.query_from_call(raw_source, raw_weight, out=raw_output,
                 ab_dtype="float8_e4m3fn", sf_dtype="float8_e8m0fnu", sf_vec_size=32,
                 rhs_prefetch_ready=rhs_prefetch_ready,
-                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction)
+                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+                **query_extra)
             if isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)
-            self.plan = blockscaled.plan(query)
+            self.plan = _overridden(blockscaled.plan, query, plan_override)
 
             def selected_workspace(nbytes=None):
                 if nbytes is None:
@@ -520,7 +630,7 @@ class QuantizedProjection:
                                                **({} if self.activation_scale is None else {"activation_global_scale": self.activation_scale}))
             if workspace is None or isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)
-            self.plan = blockscaled.plan(query)
+            self.plan = _overridden(blockscaled.plan, query, plan_override)
         values, scales, gain, _ = _weight_parts(weight)
         if self.sm103 and scales.dtype == torch.float8_e8m0fnu:
             # Operators receive UE8M0 scales as bytes, as b12x's own packed operators do.
@@ -584,7 +694,7 @@ class QuantizedProjection:
             self.parts = None
 
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
-                 *, encoded_bases=None, weight=None) -> torch.Tensor:
+                 *, encoded_bases=None, prequantized: bool = False, weight=None) -> torch.Tensor:
         if self.output is None:
             if self.workspace_nbytes is None:
                 raise RuntimeError("functional projection requires preparation before execution")
@@ -601,30 +711,57 @@ class QuantizedProjection:
                 and output.device.type != "meta" and self.bias.device.type != "meta"
                 and blockscaled.overlap(output, self.bias)):
             raise ValueError("projection output must not overlap bias")
+        return self.run_into(
+            source, output, workspace, encoded_bases=encoded_bases,
+            prequantized=prequantized, weight=weight,
+        )
+
+    def allocate(self, device):
+        """Return a functional call's invocation-local buffers: ``(output, workspace, bases)``."""
+        if self.workspace_nbytes is None:
+            raise RuntimeError("functional projection requires preparation before execution")
+        shape, stride, dtype = self.output_layout
+        output = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+        workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=device)
+        bases = mxfp8_dense_bases(self.encoded_layout, device) if self.allocates_bases else None
+        return output, workspace, bases
+
+    @property
+    def allocates_bases(self):
+        return self.encoded is None and self.encoded_layout is not None and self.quantizer_plan is not None
+
+    def run_into(self, source: torch.Tensor, output: torch.Tensor, workspace: torch.Tensor,
+                 *, encoded_bases=None, prequantized: bool = False, weight=None) -> torch.Tensor:
         if self.encoded is not None or self.encoded_layout is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8
 
             if encoded_bases is None:
+                if prequantized:
+                    raise ValueError("prequantized=True requires caller-supplied encoded_bases")
                 if self.encoded is not None:
                     encoded_bases = self.encoded_bases
                 elif self.quantizer_plan is not None:
-                    encoded_bases = tuple(torch.zeros(shape, dtype=dtype, device=source.device)
-                                          for shape, dtype in self.encoded_layout)
+                    encoded_bases = mxfp8_dense_bases(self.encoded_layout, source.device)
                 else:
                     raise ValueError("functional preencoded projection requires encoded_bases")
-            if self.quantizer_plan is not None:
+            if self.quantizer_plan is not None and not prequantized:
                 mxfp8.quantize_dense_rows(source, *encoded_bases, plan=self.quantizer_plan)
             if weight is None:
                 w_values, w_scales = self.parts[0], self.parts[1]
             else:
                 packed = weight.weight
-                w_values, w_scales = packed.values, mxfp8_scale_mma_storage(packed.scale_mma)
+                w_values = packed.values
+                w_scales = mxfp8_scale_mma_storage(packed.scale_mma)
+                if not w_scales.is_contiguous():
+                    raise ValueError("dense MXFP8 MMA scales must be contiguous in F8_128x4 layout")
             gemm.mxfp8_mm_bases(encoded_bases[0], encoded_bases[2],
                 w_values, w_scales, output, workspace, plan=self.plan)
             return output
         if encoded_bases is not None:
             raise ValueError("encoded_bases requires a prepared MXFP8 activation projection")
+        if prequantized:
+            raise ValueError("prequantized=True requires a prepared MXFP8 activation projection")
         if self.sm103:
             if weight is None:
                 values, scales, gain = self.parts
@@ -718,8 +855,11 @@ class BatchedQuantizedProjection:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
         if release_weight:
-            register_finalizer(session, lambda: setattr(self, "weight", None))
+            register_finalizer(session, self._release_weight)
         return self
+
+    def _release_weight(self):
+        self.weight = self.expanded = None
 
     def __call__(self, source, output=None, *, weight=None):
         from b12x import gemm

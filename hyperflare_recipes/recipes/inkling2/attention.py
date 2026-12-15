@@ -35,7 +35,7 @@ from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_
 from hyperflare_recipes.components.native_operator import is_sm120
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
-from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+from hyperflare_recipes.components.weights import quantize_bf16_linear_as
 from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -110,14 +110,18 @@ class AttentionWeights:
     output: object
 
 
-def fuse_projections(placed, columns: Columns, *, local, online_mxfp8=False):
-    """Concatenate a rank's projection rows in `Columns` order; padding rows are zero."""
+def fuse_projections(placed, columns: Columns, *, local, projection_codec=None):
+    """Concatenate a rank's projection rows in `Columns` order; padding rows are zero.
+
+    `projection_codec` converts each fused stream to that block-scaled storage
+    instead of keeping it in checkpoint precision.
+    """
     from ignition.preparation.persistent import persistent_zeros
 
     names = {"query": "query", "gate": "output_gate", "key": "key", "value": "value", "relative": "relative_query",
              "sink": "sink", "key_lags": "key_convolution_dynamic", "value_lags": "value_convolution_dynamic"}
     fused = []
-    allocate = torch.zeros if online_mxfp8 else persistent_zeros
+    allocate = torch.zeros if projection_codec is not None else persistent_zeros
     for stream, width in zip(columns.streams, columns.widths(), strict=True):
         hidden = placed["query"].shape[1]
         weight = allocate((width, hidden), dtype=torch.bfloat16, device=placed["query"].device)
@@ -128,11 +132,12 @@ def fuse_projections(placed, columns: Columns, *, local, online_mxfp8=False):
                 raise ValueError(f"{names[name]} has {tuple(source.shape)} rows, the fused projection requires {rows}")
             weight[offset:offset + rows].copy_(source)
             offset += rows
-        fused.append(quantize_bf16_linear_as_mxfp8(weight) if online_mxfp8 else weight)
+        fused.append(weight if projection_codec is None
+                     else quantize_bf16_linear_as(weight, codec=projection_codec))
     return tuple(fused)
 
 
-def attention_weights(placed, *, local, heads, kv_heads, dim, width, separate_inputs=False, online_mxfp8=False):
+def attention_weights(placed, *, local, heads, kv_heads, dim, width, separate_inputs=False, projection_codec=None):
     """Serving attention tensors from one rank's placed checkpoint roles (`weights.checkpoint_layout`)."""
     from ignition.preparation.persistent import persistent_copy
 
@@ -142,8 +147,9 @@ def attention_weights(placed, *, local, heads, kv_heads, dim, width, separate_in
         key, value = placed["key_convolution"], placed["value_convolution"]
     else:
         key, value = placed["key_convolution_static"], placed["value_convolution_static"]
-    output = quantize_bf16_linear_as_mxfp8(placed["output"]) if online_mxfp8 else placed["output"]
-    return AttentionWeights(fuse_projections(placed, columns, local=local, online_mxfp8=online_mxfp8),
+    output = (placed["output"] if projection_codec is None
+              else quantize_bf16_linear_as(placed["output"], codec=projection_codec))
+    return AttentionWeights(fuse_projections(placed, columns, local=local, projection_codec=projection_codec),
         placed["query_clip_scale"], placed["relative_clip_scale"], projection,
         persistent_copy(projection.t().contiguous()), key, value, output)
 

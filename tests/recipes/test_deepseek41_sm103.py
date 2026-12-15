@@ -13,7 +13,7 @@ import pytest
 
 from hyperflare_recipes.components.expert_placement import ExpertPlacement, PrefillExpertStaging
 from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _collective_runtimes
-from hyperflare_recipes.recipes.deepseek41.sm103 import SM103Config
+from hyperflare_recipes.recipes.deepseek41.sm103 import DynamicExpertMoverConfig, SM103Config
 from .test_deepseek41_pool import config
 from .test_deepseek41_csf_config import configuration
 
@@ -1091,6 +1091,7 @@ def test_sm103_inline_csf_and_host_embed_config_and_numpy_packer(options, snapsh
         execution="reference",
         context=262144,
         prefill_staging=PrefillExpertStaging(256, 8),
+        dynamic_mover=DynamicExpertMoverConfig(),
         inline_csf=True,
         host_embed_tokens=True,
     )

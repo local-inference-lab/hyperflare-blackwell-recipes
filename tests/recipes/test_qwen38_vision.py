@@ -98,11 +98,11 @@ def manifest():
     return inspect_qwen38_checkpoint(path)
 
 
-def _module(manifest):
+def _module(manifest, *, attn_implementation: str = "eager"):
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
     config = Qwen4ExpVisionConfig.from_dict(json.loads((manifest.snapshot / "config.json").read_text())["vision_config"])
-    config._attn_implementation = "eager"
+    config._attn_implementation = attn_implementation
     with torch.device("meta"):
         module = Qwen4ExpVisionModel(config)
     return module.eval().requires_grad_(False)
@@ -120,9 +120,9 @@ class _ReferenceProjection(torch.nn.Module):
         return ((source @ self.weight.T) * self.scale).bfloat16() + self.bias
 
 
-def _reference(manifest, weights, device):
+def _reference(manifest, weights, device, *, attn_implementation: str = "eager"):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionRotaryEmbedding
-    module = _module(manifest)
+    module = _module(manifest, attn_implementation=attn_implementation)
     for path, value in weights.parameters.items():
         parent, _, attribute = path.rpartition(".")
         setattr(module.get_submodule(parent), attribute, torch.nn.Parameter(value, requires_grad=False))
@@ -192,23 +192,235 @@ def _dense_reference(manifest, weights, device):
     return module
 
 
-@CUDA
+# Limits of the prepared Qwen3.8 Flash-Next quantized vision encoder (MXFP8 attention qkv/proj,
+# NVFP4 a16 MLP/merger, BF16 patch_embed, b12x varlen flash attention) against the Transformers
+# SDPA forward of the same decoded weights.
+#
+# Measured on SM120 across all 27 blocks on identical inputs (137 contracted ops + RoPE table):
+#   patch_embed + pos_embed: <= 0.000175 | rotary_pos_emb tables: exact match
+#   all 108 MXFP8/NVFP4 block projections: <= 0.000225 | merger: <= 0.000157
+#   all 27 b12x.attention.varlen layers vs FP32-score / BF16-probability attention: 0.00149..0.00205
+#
+# End-to-end across 27 blocks (54 MXFP8-quantized attention projections), small attention
+# rounding differences amplify across depth to ~0.06..0.12 whole-output relative L2 even between
+# pure-CPU PyTorch attention references (variant-0 unrounded FP32 scores vs eager BF16-rounded
+# QK: 0.095164; tiled online_64 vs unrounded FP32 scores: 0.0713 / 0.0811; PyTorch GPU SDPA
+# vs eager: 0.0877 / 0.0783), while per-token cosine similarity remains >= 0.976 (mean >= 0.997).
+#
+# Measured on SM120 for synthetic variants 0 and 1 at 256 patches against the SDPA reference.
+# These measurements do not qualify the other shipped capacities or SM121. Tuples contain
+# (relative_l2, token_relative_l2_max, cosine_mean, cosine_min).
+#   prepared vs SDPA:
+#     variant 0: (0.101760, 0.349126, 0.997940, 0.983795)
+#     variant 1: (0.058999, 0.226775, 0.998666, 0.976289)
+#   faults (rotated / shifted / exchanged):
+#     variant 0: (0.805966, 4.449375, 0.765429, 0.371900) /
+#                (0.237140, 0.824840, 0.978918, 0.736770) /
+#                (0.186995, 0.756955, 0.989826, 0.829525)
+#     variant 1: (0.815388, 4.218157, 0.754117, 0.432161) /
+#                (0.252588, 0.856247, 0.978462, 0.677783) /
+#                (0.184329, 1.088547, 0.990255, 0.754058)
+# Per-operator contracts catch kernel/weight/bias regressions at 1e-3..3e-3, while the end-to-end
+# SDPA + cosine + per-token relative L2 + fault-injection gates catch spatial, magnitude, and
+# graph-wiring regressions.
+_FLASH_OP_GEMM_RELATIVE_L2 = 0.001
+_FLASH_OP_ATTN_RELATIVE_L2 = 0.003
+_FLASH_RELATIVE_L2 = 0.13
+_FLASH_TOKEN_RELATIVE_L2_MAX = 0.55
+_FLASH_COSINE_MEAN = 0.995
+_FLASH_COSINE_MIN = 0.95
+
+
+def _measure_vision_agreement(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, object]:
+    actual_f, expected_f = actual.float(), expected.float()
+    expected_token_norms = expected_f.norm(dim=1)
+    cosine = (actual_f * expected_f).sum(1) / (
+        actual_f.norm(dim=1) * expected_token_norms
+    ).clamp_min(1e-12)
+    token_rel_l2 = (actual_f - expected_f).norm(dim=1) / expected_token_norms.clamp_min(1e-12)
+    return dict(
+        relative_l2=float((actual_f - expected_f).norm() / expected_f.norm().clamp_min(1e-12)),
+        token_relative_l2_max=float(token_rel_l2.max()),
+        max_absolute=float((actual_f - expected_f).abs().max()),
+        cosine_mean=float(cosine.mean()),
+        cosine_min=float(cosine.min()),
+        below={floor: float((cosine < floor).float().mean()) for floor in (0.999, 0.99, 0.9)},
+    )
+
+
+def _flash_agreement_violates(measured: dict[str, object]) -> bool:
+    import math
+
+    gated = ("relative_l2", "token_relative_l2_max", "cosine_mean", "cosine_min")
+    if not all(isinstance(measured[key], (int, float)) and math.isfinite(measured[key]) for key in gated):
+        return True
+    return (
+        measured["relative_l2"] > _FLASH_RELATIVE_L2
+        or measured["token_relative_l2_max"] > _FLASH_TOKEN_RELATIVE_L2_MAX
+        or measured["cosine_mean"] < _FLASH_COSINE_MEAN
+        or measured["cosine_min"] < _FLASH_COSINE_MIN
+    )
+
+
 @torch.no_grad()
-def test_actual_vision_encoder_native_replay(manifest, record_property):
+def _verify_flash_operator_contracts(prepared, reference, pixels, metadata) -> dict[str, float]:
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb_vision
+
+    def rel_l2(a, b):
+        af, bf = a.float(), b.float()
+        return float((af - bf).norm() / bf.norm().clamp_min(1e-12))
+
+    module = prepared.module
+    h_ref = reference.patch_embed(pixels)
+    h_nat = prepared.patch_embed(pixels.to(torch.bfloat16))
+    pos_ref = (reference.pos_embed(metadata.interpolation_indices) * metadata.interpolation_weights[:, :, None]).sum(1)
+    h_ref = h_ref + pos_ref.to(h_ref.dtype)
+    pos_nat = (module.pos_embed(metadata.interpolation_indices) * metadata.interpolation_weights[:, :, None]).sum(1)
+    h_nat = h_nat + pos_nat.to(h_nat.dtype)
+    patch_err = rel_l2(h_nat, h_ref)
+    assert patch_err < _FLASH_OP_GEMM_RELATIVE_L2, f"patch+pos rel_l2={patch_err}"
+
+    rope_ref = reference.rotary_pos_emb(h_ref, metadata.position_ids)
+    rope_nat = module.rotary_pos_emb(h_nat, metadata.position_ids)
+    assert torch.equal(rope_nat[0], rope_ref[0]) and torch.equal(rope_nat[1], rope_ref[1])
+
+    cu = metadata.cu_seqlens
+    cu_ref = torch.tensor([0, pixels.shape[0]], dtype=torch.int32, device=pixels.device)
+    max_qkv = max_raw_attn = max_proj = max_fc1 = max_fc2 = 0.0
+    for idx, (bn, br) in enumerate(zip(module.blocks, reference.blocks, strict=True)):
+        n1 = br.norm1(h_ref)
+        qkv_r = br.attn.qkv(n1)
+        qkv_n = bn.attn.qkv(n1)
+        e_qkv = rel_l2(qkv_n, qkv_r)
+        assert e_qkv < _FLASH_OP_GEMM_RELATIVE_L2, f"block {idx} qkv rel_l2={e_qkv}"
+        max_qkv = max(max_qkv, e_qkv)
+
+        q_r, k_r, v_r = qkv_r.reshape(pixels.shape[0], 3, 16, 72).permute(1, 0, 2, 3).unbind(0)
+        q_r, k_r = apply_rotary_pos_emb_vision(q_r, k_r, *rope_ref)
+        raw_n = bn.attn.attention(q_r.contiguous(), k_r.contiguous(), v_r.contiguous(), cu).view(pixels.shape[0], 1152)
+        scores = torch.matmul(q_r.transpose(0, 1).float(), k_r.transpose(0, 1).float().transpose(-1, -2)) * (72 ** -0.5)
+        probs = torch.softmax(scores, dim=-1).to(v_r.dtype)
+        raw_r = torch.matmul(probs, v_r.transpose(0, 1)).transpose(0, 1).contiguous().view(pixels.shape[0], 1152)
+        e_raw = rel_l2(raw_n, raw_r)
+        assert e_raw < _FLASH_OP_ATTN_RELATIVE_L2, f"block {idx} varlen_attn rel_l2={e_raw}"
+        max_raw_attn = max(max_raw_attn, e_raw)
+
+        proj_r = br.attn.proj(raw_r)
+        proj_n = bn.attn.proj(raw_r)
+        e_proj = rel_l2(proj_n, proj_r)
+        assert e_proj < _FLASH_OP_GEMM_RELATIVE_L2, f"block {idx} proj rel_l2={e_proj}"
+        max_proj = max(max_proj, e_proj)
+
+        res = h_ref + br.attn(n1, cu_seqlens=cu_ref, position_embeddings=rope_ref)
+        n2 = br.norm2(res)
+        fc1_r = br.mlp.linear_fc1(n2)
+        fc1_n = bn.mlp.linear_fc1(n2)
+        e_fc1 = rel_l2(fc1_n, fc1_r)
+        assert e_fc1 < _FLASH_OP_GEMM_RELATIVE_L2, f"block {idx} fc1 rel_l2={e_fc1}"
+        max_fc1 = max(max_fc1, e_fc1)
+
+        act = br.mlp.act_fn(fc1_r)
+        fc2_r = br.mlp.linear_fc2(act)
+        fc2_n = bn.mlp.linear_fc2(act)
+        e_fc2 = rel_l2(fc2_n, fc2_r)
+        assert e_fc2 < _FLASH_OP_GEMM_RELATIVE_L2, f"block {idx} fc2 rel_l2={e_fc2}"
+        max_fc2 = max(max_fc2, e_fc2)
+
+        h_ref = br(h_ref, cu_seqlens=cu_ref, position_embeddings=rope_ref)
+
+    merger_err = rel_l2(module.merger(h_ref), reference.merger(h_ref))
+    assert merger_err < _FLASH_OP_GEMM_RELATIVE_L2, f"merger rel_l2={merger_err}"
+    return dict(
+        patch_pos=patch_err,
+        max_qkv=max_qkv,
+        max_varlen_attn=max_raw_attn,
+        max_proj=max_proj,
+        max_fc1=max_fc1,
+        max_fc2=max_fc2,
+        merger=merger_err,
+    )
+
+
+def test_flash_vision_agreement_limits():
+    import math
+
+    # Equal-norm unit tokens let each of the four numeric gates be tripped strictly in isolation.
+    base = torch.zeros((64, 16), dtype=torch.float32)
+    base[:, 0] = 1.0
+    exact = _measure_vision_agreement(base, base)
+    assert exact["relative_l2"] == 0.0 and exact["token_relative_l2_max"] == 0.0
+    assert exact["cosine_mean"] == pytest.approx(1.0) and exact["cosine_min"] == pytest.approx(1.0)
+    assert not _flash_agreement_violates(exact)
+
+    # 1. relative_l2-only violation (uniform +15% scale: cosines stay 1.0, token_rel_l2=0.15 <= 0.55).
+    m_rel = _measure_vision_agreement(base * 1.15, base)
+    assert m_rel["relative_l2"] > _FLASH_RELATIVE_L2
+    assert m_rel["token_relative_l2_max"] <= _FLASH_TOKEN_RELATIVE_L2_MAX
+    assert m_rel["cosine_mean"] >= _FLASH_COSINE_MEAN and m_rel["cosine_min"] >= _FLASH_COSINE_MIN
+    assert _flash_agreement_violates(m_rel)
+
+    # 2. token_relative_l2_max-only controls immediately below and above the limit. Changing
+    # one of 64 equal-norm tokens keeps whole-output relative L2 at 0.0675 / 0.0700 and all
+    # cosines at 1.0, so these controls isolate the localized-token gate in both directions.
+    for delta, violated in ((0.54, False), (0.56, True)):
+        scaled_one = base.clone()
+        scaled_one[0] *= 1.0 + delta
+        m_tok = _measure_vision_agreement(scaled_one, base)
+        assert m_tok["relative_l2"] <= _FLASH_RELATIVE_L2
+        assert m_tok["token_relative_l2_max"] == pytest.approx(delta)
+        assert m_tok["cosine_mean"] >= _FLASH_COSINE_MEAN and m_tok["cosine_min"] >= _FLASH_COSINE_MIN
+        assert _flash_agreement_violates(m_tok) is violated
+
+    # 3. cosine_min-only violation (rotating 1 of 64 tokens by 18.5 deg: cos_min=0.9483 < 0.95, all other gates pass).
+    theta_min = math.radians(18.5)
+    rot_one = base.clone()
+    rot_one[0, 0], rot_one[0, 1] = math.cos(theta_min), math.sin(theta_min)
+    m_cmin = _measure_vision_agreement(rot_one, base)
+    assert m_cmin["relative_l2"] <= _FLASH_RELATIVE_L2
+    assert m_cmin["token_relative_l2_max"] <= _FLASH_TOKEN_RELATIVE_L2_MAX
+    assert m_cmin["cosine_mean"] >= _FLASH_COSINE_MEAN and m_cmin["cosine_min"] < _FLASH_COSINE_MIN
+    assert _flash_agreement_violates(m_cmin)
+
+    # 4. cosine_mean-only violation (rotating all 64 tokens by 6.5 deg: cos_mean=0.9936 < 0.995, all other gates pass).
+    theta_mean = math.radians(6.5)
+    rot_all = base.clone()
+    rot_all[:, 0], rot_all[:, 1] = math.cos(theta_mean), math.sin(theta_mean)
+    m_cmean = _measure_vision_agreement(rot_all, base)
+    assert m_cmean["relative_l2"] <= _FLASH_RELATIVE_L2
+    assert m_cmean["token_relative_l2_max"] <= _FLASH_TOKEN_RELATIVE_L2_MAX
+    assert m_cmean["cosine_mean"] < _FLASH_COSINE_MEAN and m_cmean["cosine_min"] >= _FLASH_COSINE_MIN
+    assert _flash_agreement_violates(m_cmean)
+
+    # 5. Non-finite metrics (NaN, +Inf, -Inf) must always violate the gate, including NaN reference outputs.
+    for key in ("relative_l2", "token_relative_l2_max", "cosine_mean", "cosine_min"):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            poisoned = dict(exact, **{key: bad})
+            assert _flash_agreement_violates(poisoned), (key, bad)
+    nan_ref = base.clone()
+    nan_ref[0, 0] = float("nan")
+    assert _flash_agreement_violates(_measure_vision_agreement(base, nan_ref))
+
+
+@torch.no_grad()
+def _run_flash_vision_qualification(manifest, *, use_native_worker: bool, record_property) -> None:
     from b12x.preparation import PreparationSession
     from transformers.vision_utils import (
         get_vision_position_ids, get_vision_interpolation_indices_and_weights,
     )
     if not os.environ.get("CUDA_VISIBLE_DEVICES"):
         pytest.fail("assign a CUDA device explicitly")
+    if use_native_worker:
+        flare_heliopause = pytest.importorskip("flare_heliopause")
+        if not hasattr(flare_heliopause, "GraphReplayWorker"):
+            pytest.skip("raw native worker replay requires the flare_heliopause qualification Cargo feature")
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     assert torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
     torch.backends.cuda.matmul.allow_tf32 = False
-    module = _module(manifest)
+    module = _module(manifest, attn_implementation="sdpa")
     with QwenWeightLoader(manifest, device, prefixes=("model.visual.",)) as loader:
         weights = VisionWeights.load(module, loader)
-    reference = _reference(manifest, weights, device)
+    reference = _reference(manifest, weights, device, attn_implementation="sdpa")
     scratch = VisionScratch.allocate(256, device)
     metadata = VisionMetadata.allocate(256, 2, device)
     pixels = torch.zeros((256, 1536), dtype=torch.float32, device=device)
@@ -218,17 +430,22 @@ def test_actual_vision_encoder_native_replay(manifest, record_property):
         session.freeze()
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
+
         def forward():
             scratch.output.copy_(prepared(pixels, metadata))
+
         with torch.cuda.stream(stream):
             forward()
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             forward()
-        worker = PreparedGraphBundle(device=0, graphs={"vision": graph},
-            buffers={"pixels": pixels, "embeddings": scratch.output},
-            resources=(prepared, weights, session, stream)).start_worker()
+        worker = (
+            PreparedGraphBundle(device=0, graphs={"vision": graph},
+                buffers={"pixels": pixels, "embeddings": scratch.output},
+                resources=(prepared, weights, session, stream)).start_worker()
+            if use_native_worker else None
+        )
         errors = []
         try:
             for variant in (0, 1):
@@ -239,28 +456,77 @@ def test_actual_vision_encoder_native_replay(manifest, record_property):
                     grid, num_grid_per_side=48, mode="bilinear", align_corners=True, spatial_merge_size=2)
                 metadata.interpolation_indices.copy_(indices)
                 metadata.interpolation_weights.copy_(weights_ref)
-                metadata.position_ids.copy_(get_vision_position_ids(grid, 2))
+                positions = get_vision_position_ids(grid, 2).to(device)
+                metadata.position_ids.copy_(positions)
                 metadata.cu_seqlens.copy_(torch.tensor([0, 256, 256], dtype=torch.int32))
                 metadata.num_patches.fill_(256)
-                pixels.copy_(inputs.pixel_values)
-                expected = reference(inputs.pixel_values.to(device), grid.to(device)).pooler_output.float()
-                torch.cuda.synchronize(device)
-                scratch.output.fill_(float("nan"))
-                torch.cuda.synchronize(device)
-                allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-                ticket = worker.submit(0)
-                completion = worker.poll(timeout_ms=30000)
-                assert completion is not None and completion.ticket == ticket and completion.error is None
-                assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
-                actual = scratch.output.float()
-                relative = float((actual - expected).norm() / expected.norm().clamp_min(1e-12))
-                errors.append({"variant": variant, "relative_l2": relative,
-                               "max_absolute": float((actual - expected).abs().max())})
-                assert relative < .03, errors
-                torch.testing.assert_close(actual, expected, rtol=.05, atol=float(expected.abs().max()) * .03)
+                values = inputs.pixel_values.to(device)
+
+                op_contracts = _verify_flash_operator_contracts(prepared, reference, values, metadata)
+                expected = reference(values, grid.to(device)).pooler_output.float()
+
+                def replay(patch_values=values, position_ids=positions, *, check_allocs=False):
+                    pixels.copy_(patch_values)
+                    metadata.position_ids.copy_(position_ids)
+                    torch.cuda.synchronize(device)
+                    scratch.output.fill_(float("nan"))
+                    torch.cuda.synchronize(device)
+                    allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                    if worker is not None:
+                        ticket = worker.submit(0)
+                        completion = worker.poll(timeout_ms=30000)
+                        assert completion is not None and completion.ticket == ticket and completion.error is None
+                    else:
+                        with torch.cuda.stream(stream):
+                            graph.replay()
+                        stream.synchronize()
+                    if check_allocs:
+                        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
+                    return scratch.output.float().clone()
+
+                first = replay(check_allocs=True)
+                second = replay(check_allocs=True)
+                shifted_positions = positions.clone()
+                shifted_positions[128:, 0] += 1
+                exchanged = values.clone()
+                exchanged[:4], exchanged[4:8] = values[4:8], values[:4]
+                faults = {
+                    "rotated": replay(patch_values=values.roll(4, 0)),
+                    "shifted": replay(position_ids=shifted_positions),
+                    "exchanged": replay(patch_values=exchanged),
+                }
+                restored = replay(check_allocs=True)
+
+                assert torch.equal(first, second) and torch.equal(restored, first)
+                measured = {
+                    "variant": variant,
+                    "operator_contracts": op_contracts,
+                    "prepared": _measure_vision_agreement(first, expected),
+                    **{name: _measure_vision_agreement(output, expected) for name, output in faults.items()},
+                }
+                errors.append(measured)
+                assert not _flash_agreement_violates(measured["prepared"]), measured
+                undetected = [name for name in faults if not _flash_agreement_violates(measured[name])]
+                assert not undetected, measured
         finally:
-            worker.close()
+            if worker is not None:
+                worker.close()
+            else:
+                torch.cuda.synchronize(device)
+                graph.reset()
         record_property("numerical_errors", json.dumps(errors))
+
+
+@CUDA
+@torch.no_grad()
+def test_actual_vision_encoder_cuda_graph_agreement(manifest, record_property):
+    _run_flash_vision_qualification(manifest, use_native_worker=False, record_property=record_property)
+
+
+@CUDA
+@torch.no_grad()
+def test_actual_vision_encoder_native_replay(manifest, record_property):
+    _run_flash_vision_qualification(manifest, use_native_worker=True, record_property=record_property)
 
 
 # Limits of the prepared 27B vision encoder against the Transformers BF16 forward of the

@@ -30,6 +30,104 @@ DRAFT_DIRECTORY = "assistant"
 PAGE_TOKENS = 128
 
 
+_PER_LAYER_OVERRIDE_KEYS = frozenset({"head_dim", "num_key_value_heads"})
+
+
+def _parse_layer_index(key, num_layers: int, *, kind_label: str) -> int:
+    if type(key) is int:
+        index = key
+    elif isinstance(key, str) and key.isascii() and key.isdigit() and str(int(key)) == key:
+        index = int(key)
+    else:
+        raise ValueError(f"{kind_label} per_layer_config key {key!r} must be a non-negative integer layer index")
+    if not 0 <= index < num_layers:
+        raise ValueError(f"{kind_label} per_layer_config layer index {index} is outside [0, {num_layers})")
+    return index
+
+
+def _normalize_per_layer_text_config(text: dict, *, kind_label: str) -> dict:
+    """Fold uniform Transformers >= 5.24 ``per_layer_config`` global geometry into legacy keys."""
+    if "per_layer_config" not in text or text["per_layer_config"] is None:
+        return text
+    raw_per_layer = text["per_layer_config"]
+    if not isinstance(raw_per_layer, dict):
+        raise ValueError(f"{kind_label} per_layer_config must be a mapping")
+    if not raw_per_layer:
+        return text
+
+    num_layers = text.get("num_hidden_layers")
+    layers = text.get("layer_types")
+    if (
+        type(num_layers) is not int
+        or num_layers <= 0
+        or not isinstance(layers, list)
+        or len(layers) != num_layers
+        or any(kind not in ("sliding_attention", "full_attention") for kind in layers)
+    ):
+        raise ValueError(f"{kind_label} layer_types must describe every layer when per_layer_config is set")
+
+    base_head_dim = text.get("head_dim")
+    base_kv_heads = text.get("num_key_value_heads")
+    if type(base_head_dim) is not int or base_head_dim <= 0 or type(base_kv_heads) is not int or base_kv_heads <= 0:
+        raise ValueError(f"{kind_label} requires positive integer head_dim and num_key_value_heads")
+
+    parsed_layers: dict[int, dict] = {}
+    for raw_key, entry in raw_per_layer.items():
+        index = _parse_layer_index(raw_key, num_layers, kind_label=kind_label)
+        if index in parsed_layers:
+            raise ValueError(f"{kind_label} per_layer_config contains duplicate layer index {index}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"{kind_label} per_layer_config[{raw_key!r}] must be a mapping")
+        for key, value in entry.items():
+            if key in _PER_LAYER_OVERRIDE_KEYS:
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"{kind_label} per_layer_config[{raw_key!r}].{key} must be a positive integer")
+            elif value != text.get(key):
+                raise ValueError(f"{kind_label} per_layer_config[{raw_key!r}].{key} override is unsupported")
+        parsed_layers[index] = entry
+
+    full_head_dims: set[int] = set()
+    full_kv_heads: set[int] = set()
+    full_kv_overridden = False
+    for index, layer_kind in enumerate(layers):
+        entry = parsed_layers.get(index, {})
+        eff_head_dim = entry.get("head_dim", base_head_dim)
+        eff_kv_heads = entry.get("num_key_value_heads", base_kv_heads)
+        if layer_kind == "sliding_attention":
+            if eff_head_dim != base_head_dim or eff_kv_heads != base_kv_heads:
+                raise ValueError(f"{kind_label} per_layer_config cannot override sliding_attention layer {index}")
+        else:
+            full_head_dims.add(eff_head_dim)
+            full_kv_heads.add(eff_kv_heads)
+            if "num_key_value_heads" in entry:
+                full_kv_overridden = True
+
+    if len(full_head_dims) > 1 or len(full_kv_heads) > 1:
+        raise ValueError(f"{kind_label} per_layer_config must assign uniform geometry across full_attention layers")
+
+    normalized = dict(text)
+    if full_head_dims:
+        derived_global_head_dim = next(iter(full_head_dims))
+        existing_global_head_dim = text.get("global_head_dim")
+        if existing_global_head_dim is not None and existing_global_head_dim != derived_global_head_dim:
+            raise ValueError(f"{kind_label} global_head_dim conflicts with per_layer_config")
+        normalized["global_head_dim"] = derived_global_head_dim
+
+    if full_kv_heads:
+        derived_global_kv_heads = next(iter(full_kv_heads))
+        existing_global_kv_heads = text.get("num_global_key_value_heads")
+        if existing_global_kv_heads is not None:
+            if existing_global_kv_heads != derived_global_kv_heads:
+                raise ValueError(f"{kind_label} num_global_key_value_heads conflicts with per_layer_config")
+        elif full_kv_overridden:
+            k_eq_v = bool(text.get("attention_k_eq_v", False))
+            if derived_global_kv_heads != base_kv_heads and not k_eq_v:
+                raise ValueError(f"{kind_label} distinct global num_key_value_heads requires attention_k_eq_v=True")
+            if k_eq_v:
+                normalized["num_global_key_value_heads"] = derived_global_kv_heads
+    return normalized
+
+
 def validate_modeling_overrides(raw: dict) -> None:
     """Reject checkpoint modeling semantics that the causal Gemma 4 recipe cannot preserve."""
     overrides = raw.get("baseten_modeling_overrides")
@@ -69,6 +167,7 @@ class DraftConfig:
         text = raw.get("text_config")
         if not isinstance(text, dict) or text.get("model_type") not in ("gemma4_text", "gemma4_unified_text"):
             raise ValueError("Gemma 4 Assistant requires a gemma4_text text_config")
+        text = _normalize_per_layer_text_config(text, kind_label="Gemma 4 Assistant")
         if text.get("vocab_size") != target.vocabulary:
             raise ValueError("Gemma 4 Assistant vocab_size must match target vocabulary")
         if text.get("head_dim") != target.text["head_dim"] or text.get("global_head_dim") != target.text["global_head_dim"]:
@@ -245,6 +344,7 @@ class ModelConfig:
             raise ValueError(
                 f"unsupported Gemma 4 text model_type: {None if not isinstance(text, dict) else text.get('model_type')!r}"
             )
+        text = _normalize_per_layer_text_config(text, kind_label="Gemma 4")
         required = {
             "hidden_activation": "gelu_pytorch_tanh",
             "attention_bias": False,

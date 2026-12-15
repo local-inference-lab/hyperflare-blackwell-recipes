@@ -129,3 +129,29 @@ def test_inkling2_mini_dflash2_uses_configured_hub_cache(monkeypatch, tmp_path, 
     config = recipe.prepare(tmp_path / "target", plan, compile_forwards=True, kernel_cache=None, progress=None)
     assert config.draft_snapshot == (snapshot if method == "dflash2" else None)
     assert downloads == ([dflash.REPOSITORY] if method == "dflash2" else [])
+
+
+def test_resolve_draft_snapshot_skips_incomplete_indexed_peer_copy(tmp_path):
+    import json
+    import shutil
+
+    import torch
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "config.json").write_text("{}")
+    weights = {"embed": "model.safetensors", "head": "model-head.safetensors"}
+    (shared / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+    save_file({"embed": torch.ones(1)}, shared / weights["embed"])
+    peer = shutil.copytree(shared, tmp_path / "peer")
+    save_file({"head": torch.ones(1)}, shared / weights["head"])
+
+    selected = resolve_draft_snapshot(
+        shared, repository="org/draft", revision="rev1", rank=1, hosts=("primary", "peer"),
+        allow_sharded=True, local_subdir=peer, expect_local_subdir=True,
+    )
+    assert set(inspect_indexed_checkpoint(selected).tensors) == {"embed", "head"}

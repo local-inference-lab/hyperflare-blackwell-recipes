@@ -224,6 +224,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_projection_quantization
 
     @property
+    def vocabulary_parallel_sampling(self) -> bool:
+        return self.parameters.vocabulary_parallel_sampling
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -244,6 +248,15 @@ class PreparationConfig(BasePreparationConfig):
         if (self.draft_head_quantization is not None or self.draft_projection_quantization is not None) and (
                 not self.mtp or self.parameters.speculation.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
+        if type(self.vocabulary_parallel_sampling) is not bool:
+            raise TypeError("vocabulary_parallel_sampling must be a boolean")
+        if self.vocabulary_parallel_sampling:
+            if not self.mtp or self.parameters.speculation.draft_tokens < 1:
+                raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
+            if len(self.devices) not in (2, 4):
+                raise ValueError("GLM vocabulary-parallel sampling requires TP2 or TP4")
+            if self.hosts is not None and len(set(self.hosts)) > 1:
+                raise ValueError("GLM vocabulary-parallel sampling requires a single host")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -494,6 +507,15 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         # One rank holds whole sums and vocabularies: it prepares no collectives.
         coordinator = CollectivePreparation(group) if group is not None else None
+        use_vp_sampling = config.vocabulary_parallel_sampling
+        if use_vp_sampling:
+            if (not config.mtp or shard.world_size not in (2, 4)
+                    or coordinator is None or coordinator.spans_hosts
+                    or torch.cuda.get_device_capability(device) != (12, 0)):
+                raise ValueError(
+                    "GLM vocabulary-parallel sampling requires single-host SM120 TP2/TP4 with positive learned draft depth"
+                )
+        sampling_collective = logprob_collective = None
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = None
         sample_rows = max(b * w for b, w in config.speculative_shapes) if config.mtp else config.request_capacity
@@ -540,8 +562,9 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             dma_tokens = _pcie_prefill_dma_tokens(config, shard.world_size)
             prefill_collective = create_dma_all_reduce_runtime(group, device, max_tokens=dma_tokens,
                                                                hidden_size=4096, ipc=ipc)
+            vocab_gather_rows = config.request_capacity if use_vp_sampling else sample_rows
             vocabulary_collective = create_all_gather_runtime(group, device,
-                max_rows=sample_rows, columns=154880, ipc=ipc)
+                max_rows=vocab_gather_rows, columns=154880, ipc=ipc)
         tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
@@ -550,6 +573,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             forward_namespace["draft_head_quantization"] = config.draft_head_quantization
         if config.draft_projection_quantization is not None:
             forward_namespace["draft_projection_quantization"] = config.draft_projection_quantization
+        if use_vp_sampling:
+            forward_namespace["vocabulary_parallel_sampling"] = True
         if weights.steering is not None:
             forward_namespace["steering_sidecar_sha256"] = weights.steering.sha256.hex()
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -615,15 +640,23 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             shard=shard, sample_rows=1, context_ranks=context_ranks, remote=remote, gather_context=tune_context or config.row_shard_attention)
         decode_rows = max(config.request_capacity,
                           max((b * w for b, w in config.speculative_shapes), default=1) if config.mtp else 1)
+        logit_rows = (0 if config.mtp_only else config.request_capacity) if use_vp_sampling else None
         decoder_storage = DecoderScratch.allocate(decode_rows, blocks, "decode", device,
-            shard=shard, sample_rows=sample_rows, context_ranks=context_ranks, remote=remote)
+            shard=shard, sample_rows=sample_rows, context_ranks=context_ranks, remote=remote,
+            logit_rows=logit_rows)
 
         speculation = None
         if config.mtp:
             from .speculative import SpeculativePreparation
 
+            if use_vp_sampling:
+                sampling_collective = create_all_gather_runtime(group, device,
+                    max_rows=sample_rows, columns=64 * shard.world_size, ipc=ipc)
+                logprob_collective = create_all_gather_runtime(group, device,
+                    max_rows=sample_rows, columns=512 * shard.world_size, ipc=ipc)
             speculation = SpeculativePreparation(weights, pool, requests, inputs, decoder_storage, prefill_storage,
                 session=session, workspace=arena, completion=completion, frame=frame,
+                sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 sequence=sequence, runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
                 max_cache_pages=max_cache_pages, prefill_tokens=config.prefill_chunk_size,
                 decode_tokens=decode_rows, context=context, prefill_runtime=prefill_collective)
@@ -948,6 +981,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                             *tiered.zero_ranges()),
         close_resources=(*((scoring,) if scoring is not None else ()),
                          *tiered.close_resources(),
+                         *(runtime for runtime in (sampling_collective, logprob_collective) if runtime is not None),
                          *(() if context is None else (context.heads, context.candidates)),
                          *(() if context is None or context.records is None else (context.records,)),
                          *shared_pages,

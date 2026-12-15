@@ -38,8 +38,11 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   `ignition.parameters` when supported, or leave them `None`.
 - Compose reusable recipe-domain groups from
   [`hyperflare_recipes/parameters.py`](../hyperflare_recipes/parameters.py):
-  - `KvCacheDtypeParameters` (`--kv-cache-dtype fp8|nvfp4`, block-16 `nvfp4_4o6k`
-    paged global KV caches on SM120/SM121 128-token-page recipes)
+  - `KvCacheDtypeParameters` (`--kv-cache-dtype fp8|nvfp4|bf16`; per-recipe
+    choices come from `supported_dtypes`, covering block-16 `nvfp4_4o6k`
+    paged global KV caches on SM120/SM121 128-token-page recipes and native
+    BF16 KV caches when a picklable `bf16_rank_costs_fn` is supplied, failing
+    closed with `UsageError` when unset)
   - `NativeDenseActivationsParameters` (`--native-dense-activations`)
   - `PackedPrefillParameters` (`--packed-prefill` / `--no-packed-prefill`,
     default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog)
@@ -105,7 +108,10 @@ independently without a shared model framework:
   [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
   and shared `MIXED` prompt/decode batching. `steering.py` implements
   per-request subspace steering sidecars driven by
-  `core_parameters.steering_scale` in `[0, 1]`.
+  `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
+  orthonormal write bases with scalar or per-direction vector `strength` and an
+  optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
+  Projection-input reads through `pre_o_proj` are designed, not implemented.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

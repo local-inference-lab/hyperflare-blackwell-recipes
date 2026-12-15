@@ -200,6 +200,28 @@ def test_pinned_checkpoint_metadata_rejects_precision_and_non_square_shape_error
         validate_metadata(replace(manifest, tensors=tensors), config.draft)
 
 
+def test_qad_plan_reserves_only_the_selected_proposal_head(target):
+    from ignition import planning
+
+    model = resolve("qwen3.8-27b-qad")
+    base = model.recipe.parameters
+    gpu = planning.Gpu(0, "SM120", "GPU-0", 48 << 30, 32 << 30, (12, 0))
+
+    def plan(head):
+        params = replace(
+            base, max_concurrency=1, vision=replace(base.vision, language_model_only=True),
+            draft_quantization=replace(base.draft_quantization, draft_head_quantization=head),
+        )
+        return planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+
+    shared, nvfp4, mxfp8 = plan(None), plan("nvfp4"), plan("mxfp8")
+    # With 32 GiB free, the target and draft fit only if they share the BF16 head.
+    assert shared.fits and not nvfp4.fits and not mxfp8.fits
+    elements = target.vocabulary * target.hidden
+    assert nvfp4.weights_bytes - shared.weights_bytes == elements // 2 + elements // 16 + 4
+    assert mxfp8.weights_bytes - shared.weights_bytes == elements + 2 * (elements // 32)
+
+
 @pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize("head", [None, "mxfp8", "nvfp4"])
 def test_qad_precision_options_reach_preparation_plan(online, head):

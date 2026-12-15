@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tests for GLM-5.3 per-request rank-1 and rank-2 subspace steering sidecars."""
+"""CPU tests for GLM-5.3 per-request schema-v2 subspace steering sidecars."""
 
 from __future__ import annotations
 
@@ -17,18 +17,13 @@ from safetensors.torch import save_file
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.steering import STEERING_BUFFER, STEERING_PARAMETER
+from hyperflare_recipes.components.steering import MAX_SUBSPACE_RANK, STEERING_BUFFER, STEERING_PARAMETER
 from hyperflare_recipes.recipes.glm53 import contract as glm_contract
 from hyperflare_recipes.recipes.glm53 import decoder as glm_decoder
 from hyperflare_recipes.recipes.glm53 import stack as glm_stack
 from hyperflare_recipes.recipes.glm53.batch import BatchInputs, PreparedBatch
 from hyperflare_recipes.recipes.glm53.speculative import PreparedRound
-from hyperflare_recipes.recipes.glm53.steering import (
-    MAX_SUBSPACE_RANK,
-    LayerSteering,
-    SteeringSidecar,
-    steer_attention,
-)
+from hyperflare_recipes.recipes.glm53.steering import LayerSteering, SteeringSidecar, steer_attention
 from ignition.components.sampling import DeviceRequestState
 from ignition.components.state import StateLayout
 from ignition.errors import UsageError
@@ -109,7 +104,7 @@ def test_glm53_parameters_validate_steering_sidecar(tmp_path: Path) -> None:
         Glm53Parameters(steering_sidecar="   ")
 
 
-@pytest.mark.parametrize("rank", [1, MAX_SUBSPACE_RANK])
+@pytest.mark.parametrize("rank", [1, 2, 3])
 @pytest.mark.parametrize("basis_dtype", [torch.float32, torch.bfloat16])
 def test_glm53_steering_sidecar_load_and_projection(
     tmp_path: Path,
@@ -176,6 +171,7 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="outside the GLM-5.3 decoder"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
+    assert MAX_SUBSPACE_RANK == 3
     # Rank > MAX_SUBSPACE_RANK.
     p = _write_sidecar(
         tmp_path / "big_rank.safetensors",
@@ -222,15 +218,6 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="all-zero basis"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
-    # Rank > MAX_SUBSPACE_RANK (2) is rejected so every sidecar hits the fused Triton kernel.
-    assert MAX_SUBSPACE_RANK == 2
-    p = _write_sidecar(
-        tmp_path / "bad_rank3.safetensors",
-        {"layers.1.strength": torch.tensor(1.0), "layers.1.basis": _orthonormal_basis(3, hidden, seed=19)},
-    )
-    with pytest.raises(ValueError, match="1 <= rank <= 2"):
-        SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
-
     # Zero effective layers.
     p = _write_sidecar(
         tmp_path / "zero_strength.safetensors",
@@ -238,6 +225,72 @@ def test_glm53_steering_sidecar_validation_rejects_malformed(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="at least one positive-strength layer"):
         SteeringSidecar.load(p, torch.device("cpu"), hidden_size=hidden, layer_count=45)
+
+
+def test_glm53_post_projection_read_basis_and_vector_strength(tmp_path: Path) -> None:
+    hidden = 64
+    basis = _orthonormal_basis(3, hidden, seed=31)
+    gen = torch.Generator().manual_seed(32)
+    read = torch.randn((3, hidden), generator=gen) * 0.25
+    strength = torch.tensor([0.25, 0.5, 1.5], dtype=torch.float32)
+    path = tmp_path / "post_projection.safetensors"
+    save_file(
+        {"layers.3.basis": basis, "layers.3.read_basis": read, "layers.3.strength": strength},
+        path,
+        metadata={
+            "schema_version": "2",
+            "format": "flare-runtime-steering-v2",
+            "read_site": "post_o_proj",
+            "read_basis_norm_convention": "unnormalized_oblique_projection",
+        },
+    )
+    loaded = SteeringSidecar.load(path, torch.device("cpu"), hidden_size=hidden, layer_count=45)
+    layer = loaded.layers[3]
+    torch.testing.assert_close(layer.read_basis, read, atol=0, rtol=0)
+    torch.testing.assert_close(layer.strength, strength, atol=0, rtol=0)
+
+    x = torch.randn((4, hidden), generator=gen, dtype=torch.float32)
+    x[0, 0] = -0.0
+    x[1, 0].view(torch.int32).fill_(0x7FC01234)
+    original = x.clone()
+    scales = torch.tensor([[0.0], [-0.0], [0.5], [1.0]], dtype=torch.float32)
+    expected = original.clone()
+    expected[2:] -= ((original[2:] @ read.T) * (scales[2:] * strength)) @ basis
+    result = steer_attention(x, layer, scales)
+    assert result is not x
+    assert torch.equal(x.view(torch.int32), original.view(torch.int32))
+    assert torch.equal(result.view(torch.int32), expected.view(torch.int32))
+
+    declaration = declare_weights({"steering": loaded}, components={"steering": "steering"})
+    views = {name: tensor for name, _, tensor, _, _ in declared_views(declaration)}
+    assert views.keys() == {
+        "steering.layers[3].basis",
+        "steering.layers[3].read_basis",
+        "steering.layers[3].strength",
+    }
+    for field, tensor in views.items():
+        assert tensor is getattr(layer, field.rsplit(".", 1)[1])
+
+
+def test_glm53_sidecar_rejects_unimplemented_or_ambiguous_read_sites(tmp_path: Path) -> None:
+    hidden = 32
+    tensors = {
+        "layers.0.basis": _orthonormal_basis(1, hidden, seed=41),
+        "layers.0.strength": torch.tensor(1.0),
+        "layers.0.read_basis": torch.ones((1, 2 * hidden)),
+    }
+    pre_path = tmp_path / "pre_projection.safetensors"
+    save_file(
+        tensors,
+        pre_path,
+        metadata={"schema_version": "2", "format": "flare-runtime-steering-v2", "read_site": "pre_o_proj"},
+    )
+    with pytest.raises(ValueError, match="pre_o_proj steering is designed, not implemented"):
+        SteeringSidecar.load(pre_path, torch.device("cpu"), hidden_size=hidden, layer_count=45)
+
+    ambiguous_path = _write_sidecar(tmp_path / "ambiguous_projection.safetensors", tensors)
+    with pytest.raises(ValueError, match=rf"read_basis requires \[R,{hidden}\] for post_o_proj"):
+        SteeringSidecar.load(ambiguous_path, torch.device("cpu"), hidden_size=hidden, layer_count=45)
 
 
 def test_glm53_batch_inputs_speculative_metadata_and_contract_bindings() -> None:

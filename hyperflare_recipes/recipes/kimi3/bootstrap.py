@@ -97,6 +97,12 @@ def _effective_scale_compression(
     return configured, configured
 
 
+def _draft_forward_fields(config, drafting):
+    if drafting and config.draft.window is None and config.draft.kv_dtype != "bf16":
+        return {"draft_kv_dtype": config.draft.kv_dtype}
+    return {}
+
+
 def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None,
                            expert_scale_compression="csf", extra_fields=None):
     """Scope kernel selections to target geometry, independently of attached drafts.
@@ -402,6 +408,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
+                                    draft_kv_dtype=getattr(config.parameters, "draft_kv_dtype", None),
                                     expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
@@ -590,14 +597,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression)
+        forward_namespace = dict(tiered.identity_fields())
+        forward_namespace.update(_draft_forward_fields(weights.config, drafting))
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
-            extra_fields=tiered.identity_fields())
+            extra_fields=forward_namespace)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            device=device, checkpoint=tuning_identity, forward_namespace=forward_namespace,
             workload_schema="kimi3", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()

@@ -618,6 +618,11 @@ class SpeculativeAcceptance:
         return cls(**{name: torch.full(shape, -1 if name in ("token_ids", "survival") else 0, dtype=dtype, device=device)
                       for name, (shape, dtype) in cls.storage_layout(batch, width).items()})
 
+    @classmethod
+    def allocate_empty(cls, batch, width, device):
+        return cls(**{name: torch.empty(shape, dtype=dtype, device=device)
+                      for name, (shape, dtype) in cls.storage_layout(batch, width).items()})
+
     def validate(self, batch, width, device):
         for name, (shape, dtype) in self.storage_layout(batch, width).items():
             _tensor(getattr(self, name), shape, dtype, device, name)
@@ -1443,17 +1448,18 @@ class PreparedSpeculativeStateCommit:
         self._functional = True
         return self
 
-    def _publish_logprobs(self, logits, *, slots, generations, live_rows, sample_indices):
+    def _publish_logprobs(self, logits, *, slots, generations, live_rows, sample_indices, raw_lse=None):
+        extra = {"raw_lse": raw_lse} if raw_lse is not None else {}
         if self._replicated_compact_logits:
             gathered = self._gather_compact_logprobs(logits, slots, live_rows, sample_indices)
-            self.logprobs.run(gathered, slots=slots, generations=generations, live_rows=live_rows)
+            self.logprobs.run(gathered, slots=slots, generations=generations, live_rows=live_rows, **extra)
         elif logits is None:
             self.logprobs()
         elif sample_indices is not None:
             self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
-                              sample_indices=sample_indices)
+                              sample_indices=sample_indices, **extra)
         else:
-            self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+            self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows, **extra)
 
     def _gather_compact_logprobs(self, logits, slots, live_rows, sample_indices):
         """Materialize the dense [batch, width, vocab] reduction input from compact rows.
@@ -1500,10 +1506,10 @@ class PreparedSpeculativeStateCommit:
             return False
         return bool((self.requested[active_slots[valid].long()] != 0).any().item())
 
-    def _run_logprobs(self, logits, slots, generations, live_rows, sample_indices):
+    def _run_logprobs(self, logits, slots, generations, live_rows, sample_indices, raw_lse=None):
         if self.records is not None and self._logprobs_requested(slots, live_rows):
             self._publish_logprobs(logits, slots=slots, generations=generations,
-                                   live_rows=live_rows, sample_indices=sample_indices)
+                                   live_rows=live_rows, sample_indices=sample_indices, raw_lse=raw_lse)
 
     def _can_fuse_triton(self, state, inputs, out) -> bool:
         batch, width = inputs.shape
@@ -1532,7 +1538,8 @@ class PreparedSpeculativeStateCommit:
         )
 
     def __call__(self, logits=None, *, acceptance=None, inputs=None,
-                 slots=None, generations=None, live_rows=None, token_limits=None, sample_indices=None):
+                 slots=None, generations=None, live_rows=None, token_limits=None,
+                 sample_indices=None, raw_lse=None):
         functional = getattr(self, "_functional", False)
         state = self.state
         slots = self.slots if slots is None else slots
@@ -1620,7 +1627,7 @@ class PreparedSpeculativeStateCommit:
                     int(self.token_capacity),
                     -1 if self.draft_context_lag is None else int(self.draft_context_lag),
                 )
-                self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+                self._run_logprobs(logits, slots, generations, live_rows, sample_indices, raw_lse=raw_lse)
                 return out
         if self._can_fuse_triton(state, inputs, out):
             batch, width = inputs.shape
@@ -1705,7 +1712,7 @@ class PreparedSpeculativeStateCommit:
                 state.consumed_tokens.copy_(consumed_stage)
                 if has_history:
                     self.history.copy_(history_stage)
-            self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+            self._run_logprobs(logits, slots, generations, live_rows, sample_indices, raw_lse=raw_lse)
             return out
         if functional:
             if self.history is None:
@@ -1873,7 +1880,7 @@ class PreparedSpeculativeStateCommit:
             self.history.copy_(history_after)
         if self.records is not None:
             self.records.index_copy_(0, self.frame.long(), record_output.unsqueeze(0))
-            self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+            self._run_logprobs(logits, slots, generations, live_rows, sample_indices, raw_lse=raw_lse)
         return out
 
 

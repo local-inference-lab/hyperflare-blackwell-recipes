@@ -273,7 +273,7 @@ def test_roce_prepared_all_reduce_fused_addend_capability(monkeypatch, case, exp
     assert torch.equal(output, source)
     if expect_fused:
         assert prime_calls == [("addend", True)]
-        assert len(prepared.owners) == 2 and prepared.owners[0] is runtime
+        assert prepared.owners == (runtime,)
     else:
         assert prime_calls == ([("legacy",)] if case == "legacy_no_addend" else [("addend", False)])
         assert prepared.owners == (runtime,)

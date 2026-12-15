@@ -7,6 +7,7 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from typing import Any
 
 from ignition.declaration import (
     Checkpoint,
@@ -17,24 +18,19 @@ from ignition.declaration import (
 )
 from ignition.parameters import (
     MixedPrefillParameters,
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
+    UsageError,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
 )
-
-
-@dataclass(frozen=True)
-class Gemma4Parameters(RecipeParameters):
-    """Preparation parameters for Gemma 4 checkpoints."""
-
-    native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
-    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
 
 
 _GRAPH_BYTES = 4 << 30
@@ -48,11 +44,61 @@ def _ranks(tp1: tuple[int, int], tp2: tuple[int, int], tp4: tuple[int, int]):
     }
 
 
-_E2B_RANKS = _ranks((1_182_976, 1_179_648), (1_182_976, 1_179_648), (1_182_976, 1_179_648))
-_E4B_RANKS = _ranks((3_675_392, 3_670_016), (1_840_384, 1_835_008), (1_840_384, 1_835_008))
-_12B_RANKS = _ranks((22_028_032, 22_020_096), (11_542_272, 11_534_336), (6_299_392, 6_291_456))
-_26B_RANKS = _ranks((14_423_808, 14_417_920), (7_214_848, 7_208_960), (3_938_048, 3_932_160))
-_31B_RANKS = _ranks((57_682_688, 57_671_680), (28_846_848, 28_835_840), (14_428_928, 14_417_920))
+_E2B_RANKS = _ranks((3_542_272, 393_216), (3_542_272, 393_216), (3_542_272, 393_216))
+_E4B_RANKS = _ranks((11_539_712, 1_048_576), (5_772_544, 524_288), (5_772_544, 524_288))
+_12B_RANKS = _ranks((168_828_672, 1_048_576), (84_942_592, 1_048_576), (42_999_552, 1_048_576))
+_26B_RANKS = _ranks((106_174_208, 1_310_720), (53_090_048, 655_360), (26_875_648, 655_360))
+_31B_RANKS = _ranks((424_684_288, 5_242_880), (212_347_648, 2_621_440), (106_179_328, 1_310_720))
+
+_FP8_TO_BF16_COSTS: dict[tuple[int, int], tuple[int, int]] = {
+    (fp8[tp].state_row_bytes, fp8[tp].page_bytes): bf16_pair
+    for fp8, bf16_by_tp in (
+        (_E2B_RANKS, ((7_081_216, 786_432), (7_081_216, 786_432), (7_081_216, 786_432))),
+        (_E4B_RANKS, ((23_074_048, 2_097_152), (11_539_712, 1_048_576), (11_539_712, 1_048_576))),
+        (_12B_RANKS, ((337_649_408, 2_097_152), (169_877_248, 2_097_152), (85_991_168, 2_097_152))),
+        (_26B_RANKS, ((212_342_528, 2_621_440), (106_174_208, 1_310_720), (53_745_408, 1_310_720))),
+        (_31B_RANKS, ((849_357_568, 10_485_760), (424_684_288, 5_242_880), (212_347_648, 2_621_440))),
+    )
+    for tp, bf16_pair in zip((1, 2, 4), bf16_by_tp)
+}
+
+
+def _gemma4_bf16_rank_costs(costs: Any, context: ParameterContext) -> tuple[int, int]:
+    """Resolve BF16 rank costs from declared mappings or conservatively double replacement FP8 costs."""
+    mapped = _FP8_TO_BF16_COSTS.get((costs.state_row_bytes, costs.page_bytes))
+    if mapped is not None:
+        return mapped
+    if (
+        type(costs.state_row_bytes) is not int
+        or type(costs.page_bytes) is not int
+        or costs.state_row_bytes <= 0
+        or costs.page_bytes <= 0
+    ):
+        raise UsageError(
+            f"--kv-cache-dtype bf16 requires positive FP8 rank costs for {context.alias}"
+            f" (state_row_bytes={costs.state_row_bytes}, page_bytes={costs.page_bytes})"
+        )
+    # Page bytes are pure KV; doubling row bytes is exact for KV and conservatively covers the fixed tail.
+    return costs.state_row_bytes * 2, costs.page_bytes * 2
+
+
+@dataclass(frozen=True)
+class Gemma4Parameters(RecipeParameters):
+    """Preparation parameters for Gemma 4 checkpoints."""
+
+    native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+    kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
+        supported_dtypes=("fp8", "bf16"),
+        bf16_rank_costs_fn=_gemma4_bf16_rank_costs,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.packed_prefill.enabled or (self.mixed_prefill is not None and self.mixed_prefill.enabled):
+            raise UsageError(
+                "Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill"
+            )
 
 
 def _assistant_for(snapshot, checkpoint):

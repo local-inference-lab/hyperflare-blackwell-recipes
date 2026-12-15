@@ -180,6 +180,9 @@ class PreparedSparseAttention:
     ``partial_lse`` rows, which layers can share.
     """
 
+    fuses_gate = False
+    outputs_mxfp8 = False
+
     def __init__(self, query, key_cache, value_cache, selected, block_table, requests, positions, output, *,
                  partial=None, partial_lse=None):
         rows, q_heads, dim = query.shape

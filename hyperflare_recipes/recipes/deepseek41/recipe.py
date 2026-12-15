@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -45,6 +46,7 @@ def _rank_costs_table(
     state_row_bytes: int,
     *,
     low_overhead_worlds: tuple[int, ...] = (1,),
+    worlds: tuple[int, ...] = _DS41_WORLD_SIZES,
 ) -> MappingProxyType[int, RankCosts]:
     return MappingProxyType({
         world: RankCosts(
@@ -52,19 +54,32 @@ def _rank_costs_table(
             113_920,
             _TRELLISMX_HEADROOM_OVERHEAD if world in low_overhead_worlds else _STANDARD_HEADROOM_OVERHEAD,
         )
-        for world in _DS41_WORLD_SIZES
+        for world in worlds
     })
 
 
 @dataclass(frozen=True)
 class DeepSeek41Checkpoint(Checkpoint):
-    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX sidecar metadata."""
+    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX, EXL3, or pre-encoded MXFP4 CSF metadata."""
 
     trellismx_sidecar_bytes: int | None = None
+    preencoded_mxfp4_csf: bool = False
+    exl3_codebook: str | None = None
+    exl3_replicated_bytes: int = 0
+    exl3_draft_replicated_bytes: int = 0
+    exl3_estimate: Any | None = None
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
+
+
+def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    return getattr(checkpoint, "exl3_codebook", None) is not None
+
+
+def _preencoded_mxfp4_csf(checkpoint: Checkpoint | None) -> bool:
+    return bool(getattr(checkpoint, "preencoded_mxfp4_csf", False))
 
 
 def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
@@ -101,12 +116,26 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
 
 
 @dataclass(frozen=True)
+class _DeepSeek41ScaleCompressionParameters(ExpertScaleCompressionParameters):
+    """Clear the implicit CSF default only when the checkpoint declares no scale-compressed encoding (EXL3)."""
+
+    def is_implicit_default(self, context: ParameterContext) -> bool:
+        return (
+            super().is_implicit_default(context)
+            and context.checkpoint is not None
+            and not context.checkpoint.scale_compressed_device_bytes
+        )
+
+
+@dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
+    expert_scale_compression: ExpertScaleCompressionParameters = _DeepSeek41ScaleCompressionParameters(
+        encoding="csf", implicit_default=True,
+    )
     tiered_moe_offload: TieredMoeOffloadParameters = _DeepSeek41OffloadParameters(
         offloaded_expert_bytes=288_777_830_400,
         default_predictor_model="deepseek41",
@@ -179,8 +208,9 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "packed prefill" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
-    # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
-    # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
+    # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
+    # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
+    # TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
@@ -194,7 +224,11 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
         sizes = list(self.vocabulary_parallel_world_sizes)
-        if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
+        if (
+            self.multi_host
+            or (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus))
+            or self._pcie_dcp_supports_tp3()
+        ):
             sizes.append(3)
         if self.tiered_moe_offload.enabled and not (
             self.speculation is not None and self.speculation.method == "dfly2"
@@ -203,7 +237,11 @@ class DeepSeek41Parameters(RecipeParameters):
         return tuple(sorted(set(sizes)))
 
     def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
-        if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
+        if (
+            self.multi_host
+            or (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus))
+            or self._pcie_dcp_supports_tp3()
+        ):
             return tuple(sorted({3, *self.row_shard_prefill_world_sizes}))
         return self.row_shard_prefill_world_sizes
 
@@ -228,14 +266,55 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.vocabulary_parallel_sampling and self.draft_quantization.markov_head_quantization == "nvfp4":
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
 
+    @staticmethod
+    def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
+        """Return whether ``gpus`` is Ignition auto-selection probing one device (replicated or TP=1)."""
+        return bool(gpus) and len({gpu.index for gpu in gpus}) == 1
+
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
+        is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+        if is_exl3:
+            # EXL3 MUL1 Hadamard blocks (128 channels) require moe_intermediate_size (2304) % (size * 128) == 0.
+            sizes = tuple(size for size in sizes if 2304 % (size * 128) == 0)
+            if context.gpus:
+                eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+                if not eligible_gpus:
+                    raise UsageError(
+                        "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if len(eligible_gpus) < len(context.gpus):
+                    # On mixed SM103 + SM120/SM121 hosts, cap automatic world sizes to the eligible
+                    # non-SM103 devices and skip smaller sizes that cannot fit on any eligible subset
+                    # so Ignition does not fall back to mixing an SM103 device into a smaller group.
+                    sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
+                    if context.recipe is not None and context.checkpoint is not None:
+                        viable: list[int] = []
+                        for size in sizes:
+                            fitting_count = 0
+                            for gpu in eligible_gpus:
+                                try:
+                                    if planning.fit(
+                                        context.recipe,
+                                        context.checkpoint,
+                                        (gpu,) * size,
+                                        parameters=self,
+                                        explicit_flags=context.explicit_flags,
+                                    ).fits:
+                                        fitting_count += 1
+                                        if fitting_count >= size:
+                                            viable.append(size)
+                                            break
+                                except UsageError:
+                                    continue
+                        if viable:
+                            sizes = tuple(viable)
         if not self.tiered_moe_offload.enabled:
-            if not is_sm103:
+            if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
-            if not is_trellismx:
+            if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
@@ -247,6 +326,28 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if _is_exl3_checkpoint(context.checkpoint):
+            # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
+            # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
+            # SM120/SM121 + SM103 hosts can still select eligible GPUs; homogeneous or explicit
+            # single-GPU SM103 selections are rejected in filter_world_sizes and prepare().
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
+                raise UsageError(
+                    "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                )
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for DeepSeek V4.1 EXL3 checkpoints")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError("--offload-extents-dir is not supported for DeepSeek V4.1 EXL3 checkpoints")
+            exl3_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if exl3_world is not None and 2304 % (exl3_world * 128) != 0:
+                raise UsageError(
+                    f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
+                    f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
+                )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -263,22 +364,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
             if self.draft_quantization.markov_head_quantization == "nvfp4":
                 raise UsageError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
-            if context.recipe is not None:
-                sampling = context.recipe.sampling_defaults
-                if (
-                    sampling.top_p != 1 or sampling.top_k > 0 or sampling.min_p != 0
-                    or {"top_p", "top_k", "min_p"} & sampling.ranges.keys()
-                ):
+            if context.world_size is not None:
+                allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
+                if context.world_size not in allowed_vocab:
+                    allowed = " or ".join(map(str, allowed_vocab))
                     raise UsageError(
-                        "--vocabulary-parallel-sampling requires a sampling policy without"
-                        " top-k, top-p, or min-p filtering"
+                        f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
                     )
-            allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
-            if context.world_size is not None and context.world_size not in allowed_vocab:
-                allowed = " or ".join(map(str, allowed_vocab))
-                raise UsageError(
-                    f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
-                )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
@@ -300,8 +392,40 @@ class DeepSeek41Parameters(RecipeParameters):
                         f"--row-shard-prefill is not supported at TP{context.world_size} for {context.alias};"
                         f" supported tensor-parallel sizes: {supported}"
                     )
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not (_is_exl3_checkpoint(context.checkpoint) and self._is_single_gpu_probe(context.gpus))
+            ):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+        if _preencoded_mxfp4_csf(context.checkpoint):
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")
+            lcm_shards = getattr(context, "lcm_shards", None)
+            if self.tiered_moe_offload.extents_dir is not None and (lcm_shards is None or int(lcm_shards) <= 1):
+                raise UsageError("--offload-extents-dir is not supported for pre-encoded MXFP4 CSF checkpoints")
+
+    def _supports_shared_extents_gpus(self, context: ParameterContext) -> bool:
+        """True when context GPUs are unspecified or all support SM120/SM121 shared extents."""
+        gpus = tuple(getattr(context, "gpus", None) or ())
+        return not gpus or self.tiered_moe_offload.supports_gpus(gpus)
+
+    def _uses_canonical_resident_csf(self, context: ParameterContext) -> bool:
+        """True when resident canonical LCM shared-extent MXFP4 keeps per-TP CSF scales."""
+        lcm_shards = getattr(context, "lcm_shards", None)
+        is_resident_budget = (
+            not self.tiered_moe_offload.enabled
+            or self._is_unified_offload_export(context)
+        )
+        return (
+            is_resident_budget
+            and self.tiered_moe_offload.uses_shared_extents
+            and self._supports_shared_extents_gpus(context)
+            and lcm_shards is not None
+            and int(lcm_shards) > 1
+            and self.expert_scale_compression.encoding == "csf"
+            and not _is_exl3_checkpoint(getattr(context, "checkpoint", None))
+            and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
+        )
 
     def unified_export_entries(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
@@ -332,6 +456,12 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
+            _is_exl3_checkpoint(context.checkpoint)
+            and any(gpu.capability == (10, 3) for gpu in context.gpus)
+        ):
+            # Mark SM103 probes non-fitting during automatic selection on mixed hosts.
+            return max(headroom_bytes, max(gpu.free_bytes for gpu in context.gpus) + 1)
+        if (
             not self.tiered_moe_offload.enabled
             and context.world_size == 2
             and _trellismx_sidecar_bytes(context.checkpoint) is not None
@@ -343,6 +473,8 @@ class DeepSeek41Parameters(RecipeParameters):
             not self.tiered_moe_offload.enabled
             and context.world_size == 4
             and self.tiered_moe_offload.uses_shared_extents
+            and not self._uses_canonical_resident_csf(context)
+            and not _preencoded_mxfp4_csf(context.checkpoint)
             and context.gpus
             and all(
                 gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
@@ -357,15 +489,34 @@ class DeepSeek41Parameters(RecipeParameters):
             return max(0, headroom_bytes - planning.HEADROOM_BYTES)
         return headroom_bytes
 
-    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         if (
+            self.speculation is not None
+            and self.speculation.method == "dspark"
+            and context.checkpoint is not None
+            and context.checkpoint.ranks is not None
+            and context.world_size in context.checkpoint.ranks
+        ):
+            # Explicit --speculative-method dspark names the checkpoint integrated DSpark draft;
+            # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
+            costs = context.checkpoint.ranks[context.world_size]
+        return super().adjust_rank_costs(costs, context)
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        shared_extents_active = (
             self.tiered_moe_offload.uses_shared_extents
+            and self._supports_shared_extents_gpus(context)
+        )
+        if (
+            shared_extents_active
+            and not self._uses_canonical_resident_csf(context)
+            and not _preencoded_mxfp4_csf(context.checkpoint)
             and context.recipe is not None
             and context.checkpoint is not None
             and context.world_size is not None
         ):
-            # Shared-slab and offloaded backbone routed experts bypass CSF scale compression;
-            # start from native device bytes so CSF backbone scale savings are not subtracted.
+            # Single-slab shared and offloaded backbone routed experts bypass CSF scale
+            # compression; start from native device bytes so CSF backbone scale savings are not subtracted.
             base = context.recipe.base_weights_bytes(
                 context.checkpoint, context.world_size, self.speculation,
             )
@@ -376,6 +527,36 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
+        if exl3_estimate is not None and context.world_size is not None:
+            is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
+            include_dspark = self.speculation is not None and not is_dfly2
+            include_engram_full = (
+                context.world_size > 1
+                and not self.tiered_moe_offload.enabled
+                and self.prefill_chunk >= 512
+                and (not self.multi_host or self.row_shard_prefill)
+            )
+            weights_bytes = exl3_estimate.rank_weights_bytes(
+                context.world_size,
+                include_dspark=include_dspark,
+                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling and context.world_size > 1,
+                include_engram_full=include_engram_full,
+                draft_head_quantization=(
+                    None if not include_dspark else self.draft_quantization.draft_head_quantization
+                ),
+                markov_head_quantization=(
+                    None if not include_dspark else self.draft_quantization.markov_head_quantization
+                ),
+                include_confidence_head=bool(
+                    include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
+                ),
+                include_vision=True,
+            )
+            if is_dfly2:
+                dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
+                assert dfly2_draft is not None
+                weights_bytes += -(-dfly2_draft // context.world_size)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -389,6 +570,19 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
+        if self.steering_sidecar is not None:
+            from hashlib import file_digest
+
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            # Weight reuse compares target-weight parameters, not the sidecar path or tuning identity.
+            try:
+                with sidecar_path.open("rb") as sidecar:
+                    digest = file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
+            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         return entries
@@ -412,9 +606,20 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
     else:
         draft_checkpoint, draft_is_embedded = None, False
+    from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
-    tmx_source = resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    is_exl3 = _is_exl3_checkpoint(plan.checkpoint)
+    if not is_exl3:
+        cfg_file = Path(snapshot) / "config.json"
+        if cfg_file.is_file():
+            import json
+            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if is_exl3 and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+        raise UsageError(
+            "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+        )
+    tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -442,7 +647,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "trellismx_source": tmx_source,
         }
         if tmx_source is not None
-        else {}
+        else ({"is_exl3": True} if is_exl3 else {})
     )
     config = PreparationConfig(
         **prep_kwargs,
@@ -461,18 +666,61 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    import json
+
+    from .exl3 import estimate_exl3_checkpoint_bytes, is_exl3_quantization
+
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    if not is_exl3_quantization(raw.get("quantization_config")):
+        return None
+    estimate = estimate_exl3_checkpoint_bytes(metadata, raw)
+    device_bytes = estimate.device_bytes
+    draft_bytes = estimate.draft_bytes
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    base_fields.update(
+        device_bytes=device_bytes,
+        draft_bytes=draft_bytes,
+        scale_compressed_device_bytes={},
+        ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
+        plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
+    )
+    return DeepSeek41Checkpoint(
+        **base_fields,
+        exl3_codebook=str(raw["quantization_config"]["codebook"]).strip().lower(),
+        exl3_replicated_bytes=estimate.backbone_replicated_bytes,
+        exl3_draft_replicated_bytes=estimate.draft_replicated_bytes,
+        exl3_estimate=estimate,
+    )
+
+
 def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    exl3 = _inspect_exl3_replacement(metadata, replacement)
+    if exl3 is not None:
+        return exl3
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     if source is None:
+        config_path = Path(metadata) / "config.json"
+        if config_path.is_file():
+            try:
+                raw = json.loads(config_path.read_text())
+            except Exception:
+                raw = None
+            quant = raw.get("quantization_config") if isinstance(raw, dict) else None
+            if isinstance(quant, dict) and str(quant.get("quant_method", "")).lower() == "mxfp4_csf":
+                return DeepSeek41Checkpoint(**base_fields, preencoded_mxfp4_csf=True)
         return None
     non_moe_bytes = max(
         0,
         replacement.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
     )
     device_bytes = source.total_sidecar_bytes + non_moe_bytes
-    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     base_fields.update(
         device_bytes=device_bytes,
         draft_bytes=replacement.draft_bytes,
@@ -498,12 +746,14 @@ RECIPE = Recipe(
     usage=usage,
     inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({
-        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=7_932_874_632),
+        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=None),
         "dfly2": SpeculativeMethod(
             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
         ),
     }),
-    # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
+    # Recommended sampling, including top-p 1.0:
+    # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference and
+    # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference.
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=1., top_k=-1,
@@ -514,6 +764,17 @@ RECIPE = Recipe(
             alias="deepseek-v4.1-flash",
             repository="deepseek-ai/DeepSeek-V4.1-Flash-1017",
             revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+            architecture="DeepseekV41ForCausalLM",
+            stored_bytes=510_286_023_000,
+            device_bytes=306_557_453_640,
+            draft_bytes=7_932_874_632,
+            # Estimate half of backbone scale bytes saved; retain the full draft budget.
+            scale_compressed_device_bytes={"csf": 298_063_988_040},
+        ),
+        Checkpoint(
+            alias="deepseek-v4.1-flash-1214",
+            repository="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            revision="8108c1f477ea07125394e8be834696f6f9b13cfe",
             architecture="DeepseekV41ForCausalLM",
             stored_bytes=510_286_023_000,
             device_bytes=306_557_453_640,

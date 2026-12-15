@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -336,7 +337,7 @@ class ExpertScaleCompressionParameters(ParameterGroup):
 
 @dataclass(frozen=True)
 class OnlineMXFP8Parameters(ParameterGroup):
-    """On-load conversion of eligible BF16 projections to MXFP8."""
+    """On-load conversion of eligible BF16 projections to MXFP8 or Q8_0."""
 
     default_group: ClassVar[str | None] = "advanced options"
 
@@ -347,7 +348,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
         dict_key="online_mxfp8",
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="store the recipe's eligible BF16 projections as MXFP8 while loading",
+        help="store the recipe's eligible BF16 projections as MXFP8 (or another scope-selected format) while loading",
     )
     scope: str | None = param(
         None,
@@ -358,7 +359,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
         manifest_key="online_mxfp8_scope",
         dict_key="online_mxfp8_scope",
         scope=ParameterScope.TARGET_WEIGHT,
-        help="select the recipe's online MXFP8 conversion group",
+        help="select the recipe's online conversion group",
     )
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
@@ -655,6 +656,44 @@ class TieredMoeOffloadParameters(ParameterGroup):
     default_max_concurrency: int = 4
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
+    auto_extents_dir: bool = False
+    SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
+
+    @property
+    def _has_user_extents_dir(self) -> bool:
+        """True when ``extents_dir`` was explicitly supplied by the user rather than auto-staged."""
+        return self.extents_dir is not None and not self.auto_extents_dir
+
+    @classmethod
+    def supports_gpus(cls, gpus) -> bool:
+        """True when at least one GPU is present and every GPU is SM120 or SM121."""
+        return bool(gpus) and all(gpu.capability in cls.SUPPORTED_GPU_CAPABILITIES for gpu in gpus)
+
+    def resolve_extents_dir(
+        self, context: ParameterContext, *, kernel_cache, staging_dir=None,
+    ) -> str:
+        """Resolve the shared 4 KiB-aligned routed-expert extents directory for export."""
+        import hashlib
+        from pathlib import Path
+
+        if self.extents_dir is not None:
+            return self.extents_dir
+        if staging_dir is not None:
+            return str(Path(staging_dir) / "tiered-moe-extents")
+        model_tag = context.recipe.name if context.recipe is not None else "model"
+        parts = [model_tag]
+        checkpoint = context.checkpoint
+        if checkpoint is not None:
+            key = hashlib.sha256(
+                f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
+            ).hexdigest()[:16]
+            parts.append(key)
+        lcm_shards = getattr(context, "lcm_shards", None)
+        if lcm_shards is not None:
+            parts.append(f"lcm{lcm_shards}")
+        elif context.world_size is not None:
+            parts.append(f"tp{context.world_size}")
+        return str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
 
     def __post_init__(self) -> None:
         if self.default_multi_gpu_predictor not in (None, "learned", "direct", "none"):
@@ -756,7 +795,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "require --enable-offload"
                 )
             if self.extents_dir is not None and any(
-                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
+                gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
@@ -769,7 +808,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "--offload-predictor learned requires --offload-predictor-weights PATH "
                 "for models without a published predictor"
             )
-        if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+        if any(gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus):
             raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
         root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
@@ -781,30 +820,14 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled or self.offload_only:
             return None
         from dataclasses import replace
-        import hashlib
-        from pathlib import Path
         from ignition.parameters import UnifiedExportVariant
 
         lcm_shards = getattr(context, "lcm_shards", None)
-        if self.extents_dir is not None:
-            extents_dir = self.extents_dir
-        elif staging_dir is not None:
-            extents_dir = str(Path(staging_dir) / "tiered-moe-extents")
-        else:
-            model_tag = context.recipe.name if context.recipe is not None else "model"
-            parts = [model_tag]
-            checkpoint = context.checkpoint
-            if checkpoint is not None:
-                key = hashlib.sha256(
-                    f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
-                ).hexdigest()[:16]
-                parts.append(key)
-            if lcm_shards is not None:
-                parts.append(f"lcm{lcm_shards}")
-            elif context.world_size is not None:
-                parts.append(f"tp{context.world_size}")
-            extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        extents_dir = self.resolve_extents_dir(
+            context, kernel_cache=kernel_cache, staging_dir=staging_dir,
+        )
         optional_resident = lcm_shards is not None
+        auto_extents_dir = self.extents_dir is None
         resident = replace(
             self,
             enabled=False,
@@ -812,12 +835,14 @@ class TieredMoeOffloadParameters(ParameterGroup):
             predictor_mode="auto",
             predictor_weights=None,
             extents_dir=extents_dir,
+            auto_extents_dir=auto_extents_dir,
         )
         offload = replace(
             self,
             enabled=True,
             offload_only=True,
             extents_dir=extents_dir,
+            auto_extents_dir=auto_extents_dir,
         )
         return (
             UnifiedExportVariant(
@@ -856,7 +881,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
-            return ["--offload-extents-dir", self.extents_dir] if self.extents_dir is not None else []
+            return ["--offload-extents-dir", self.extents_dir] if self._has_user_extents_dir else []
         args = ["--enable-offload"]
         if self.offload_only:
             args.append("--offload-only")
@@ -864,13 +889,13 @@ class TieredMoeOffloadParameters(ParameterGroup):
             args.extend(["--offload-predictor", self.predictor_mode])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
-        if self.extents_dir is not None:
+        if self._has_user_extents_dir:
             args.extend(["--offload-extents-dir", self.extents_dir])
         return args
 
     def status_parts(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
-            return ["shared slab extents"] if self.extents_dir is not None else []
+            return ["shared slab extents"] if self._has_user_extents_dir else []
         mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
@@ -893,13 +918,16 @@ class KvCacheDtypeParameters(ParameterGroup):
         dict_key="kv_cache_dtype",
         scope=ParameterScope.DEPLOYMENT,
         default_label="fp8",
-        help="precision of paged global KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
-             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity)",
+        help="precision of KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
+             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity);"
+             " bf16 uses native 16-bit BF16 KV storage",
         status_label=lambda v: f"KV cache {v.upper()}" if v != "fp8" else None,
     )
     supported_dtypes: tuple[str, ...] = ("fp8", "nvfp4")
     # Per-rank FP8 byte counts of the global target KV planes quantized to nvfp4_4o6k, keyed by world_size.
     nvfp4_global_page_bytes: tuple[tuple[int, int], ...] = ()
+    # Picklable callback mapping (fp8_costs, ParameterContext) -> (bf16_state_row_bytes, bf16_page_bytes).
+    bf16_rank_costs_fn: Callable[[Any, ParameterContext], tuple[int, int]] | None = None
 
     def __post_init__(self):
         if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
@@ -911,6 +939,8 @@ class KvCacheDtypeParameters(ParameterGroup):
             if world_size in seen_worlds:
                 raise ValueError(f"duplicate nvfp4_global_page_bytes entry for world_size={world_size}")
             seen_worlds.add(world_size)
+        if self.bf16_rank_costs_fn is not None and not callable(self.bf16_rank_costs_fn):
+            raise TypeError("bf16_rank_costs_fn must be callable or None")
 
     def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
         assert context.world_size is not None
@@ -922,8 +952,28 @@ class KvCacheDtypeParameters(ParameterGroup):
             )
         return global_fp8_bytes
 
+    def _require_bf16_rank_costs_fn(self, context: ParameterContext) -> Callable[[Any, ParameterContext], tuple[int, int]]:
+        if self.bf16_rank_costs_fn is None:
+            raise UsageError(
+                f"--kv-cache-dtype bf16 has no declared BF16 cost mapping for {context.alias}"
+            )
+        return self.bf16_rank_costs_fn
+
+    def _bf16_costs_for(self, costs: Any, context: ParameterContext) -> tuple[int, int]:
+        fn = self._require_bf16_rank_costs_fn(context)
+        bf16_row, bf16_page = fn(costs, context)
+        if type(bf16_row) is not int or type(bf16_page) is not int or bf16_row <= 0 or bf16_page <= 0:
+            raise ValueError(
+                f"bf16_rank_costs_fn must return positive (state_row_bytes, page_bytes) ints,"
+                f" got ({bf16_row!r}, {bf16_page!r})"
+            )
+        return bf16_row, bf16_page
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.dtype == "bf16":
+            self._require_bf16_rank_costs_fn(context)
+            return
         if self.dtype != "nvfp4":
             return
         if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
@@ -938,6 +988,9 @@ class KvCacheDtypeParameters(ParameterGroup):
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         costs = super().adjust_rank_costs(costs, context)
+        if self.dtype == "bf16":
+            bf16_row, bf16_page = self._bf16_costs_for(costs, context)
+            return replace(costs, state_row_bytes=bf16_row, page_bytes=bf16_page)
         if self.dtype != "nvfp4" or context.world_size is None:
             return costs
         saved = self._global_fp8_page_bytes(context) * 7 // 16

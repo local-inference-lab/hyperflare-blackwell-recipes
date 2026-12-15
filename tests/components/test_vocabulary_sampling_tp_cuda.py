@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
                                reason="requires two explicitly assigned CUDA devices")
 
 
-def _rank(rank, rendezvous, fp8):
+def _rank(rank, rendezvous, fp8, use_worker=True):
     from ignition.components.sampling import DeviceRequestState, RUNNING
     from hyperflare_recipes.components.speculation import DRAFT_RNG_DOMAIN, SpeculativeRngState
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax, PreparedVocabularyBlockVerification
@@ -78,7 +78,7 @@ def _rank(rank, rendezvous, fp8):
                 **options, name="proposal", embedding=embedding, head=local_head, pending=pending,
                 seeds=seeds, offsets=offsets, tokens=tokens)
             target = PreparedVocabularySoftmax(logits, p, pvalid, state, slots, epochs, live, tokens,
-                **options, name="target")
+                **options, name="target", apply_filters=True)
             verify = PreparedVocabularyBlockVerification(q, tokens, p, state, slots, epochs, live,
                 **options, name="verify", rng=rng, draft_valid=qvalid, target_valid=pvalid)
             proposal.prepare()
@@ -104,11 +104,26 @@ def _rank(rank, rendezvous, fp8):
             graph = torch.cuda.CUDAGraph()
             with session.capture(), torch.cuda.graph(graph, stream=stream):
                 call()
-            bundle = PreparedGraphBundle(device=rank, graphs={"sampling": graph}, buffers={},
-                                         resources=(proposal, target, verify, call, session, runtime))
-            worker = bundle.start_worker()
-            for iteration in range(4):
-                state.status[1] = 0 if iteration == 2 else RUNNING
+            if use_worker:
+                bundle = PreparedGraphBundle(device=rank, graphs={"sampling": graph}, buffers={},
+                                             resources=(proposal, target, verify, call, session, runtime))
+                worker = bundle.start_worker()
+            cases = [
+                # (row1_running, row0 (k, p, m, temp), row1 (k, p, m, temp))
+                (True, (-1, 1., 0., 1.), (-1, 1., 0., 1.)),
+                (True, (-1, .95, 0., 1.), (-1, .95, 0., 1.)),
+                (False, (129, .8, .1, 1.), (129, .8, .1, 1.)),
+                (True, (9, 0., 0., 1.), (9, 0., 0., 1.)),
+                (True, (9, .5, .1, 0.), (-1, -.1, 0., 0.)),
+            ]
+            for iteration, (row1_running, r0, r1) in enumerate(cases):
+                state.status[0] = RUNNING
+                state.status[1] = RUNNING if row1_running else 0
+                for row_idx, (k, top_p, minimum, temp) in enumerate((r0, r1)):
+                    state.top_k[row_idx] = k
+                    state.parameters[row_idx, 0] = temp
+                    state.parameters[row_idx, 1] = top_p
+                    state.parameters[row_idx, 2] = minimum
                 offsets.add_(8)
                 rng.target_offset.add_(verify.draw_reservation)
                 q.fill_(float("nan"))
@@ -116,18 +131,43 @@ def _rank(rank, rendezvous, fp8):
                 torch.cuda.synchronize()
                 allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
                 dist.barrier()
-                ticket = worker.submit(0)
-                result = worker.poll(10000)
-                assert result is not None and result.error is None and result.ticket == ticket
+                if use_worker:
+                    ticket = worker.submit(0)
+                    result = worker.poll(10000)
+                    assert result is not None and result.error is None and result.ticket == ticket
+                else:
+                    with torch.cuda.stream(stream):
+                        graph.replay()
+                    torch.cuda.synchronize()
                 assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
-                assert verify.output.valid.tolist() == [True, iteration != 2]
-                expected_p = full_target.double().softmax(-1)
+                row1_ok = row1_running and (0. <= r1[1] <= 1.) and (0. <= r1[2] <= 1.)
+                assert verify.output.valid.tolist() == [True, row1_ok]
+                k, top_p, minimum, temp = r0
+                scores = full_target.double()
+                if temp <= 0.:
+                    expected_p = torch.zeros_like(scores)
+                    expected_p.scatter_(-1, scores.argmax(-1, keepdim=True), 1.0)
+                else:
+                    if k > 0:
+                        scores = scores.masked_fill(scores < scores.topk(k).values[..., -1:], -torch.inf)
+                    expected_p = scores.softmax(-1)
+                    if top_p < 1:
+                        ordered = expected_p.sort(descending=True).values
+                        last = (ordered.cumsum(-1) < top_p).sum(-1, keepdim=True)
+                        expected_p.masked_fill_(expected_p < ordered.gather(-1, last), 0.)
+                    expected_p.masked_fill_(expected_p < minimum * expected_p.amax(-1, keepdim=True), 0.)
+                    expected_p /= expected_p.sum(-1, keepdim=True)
                 torch.testing.assert_close(p[0, :, :covered].double(), expected_p[0, :, start:start + covered],
                                            rtol=3e-6, atol=1e-9)
                 previous = pending
                 for step in range(d):
                     score = full_base[:, step].double() + embedding[previous].double() @ head.double().T
-                    expected_q = score.softmax(-1)
+                    if temp <= 0.:
+                        expected_q = torch.zeros_like(score)
+                        expected_q.scatter_(-1, score.argmax(-1, keepdim=True), 1.0)
+                        assert int(tokens[0, step].item()) == int(score[0].argmax(-1).item())
+                    else:
+                        expected_q = score.softmax(-1)
                     torch.testing.assert_close(q[0, step, :covered].double(), expected_q[0, start:start + covered],
                                                rtol=3e-5, atol=1e-8)
                     previous = tokens[:, step]
@@ -145,7 +185,14 @@ def _rank(rank, rendezvous, fp8):
 
 
 @pytest.mark.parametrize("fp8", [False, True])
+def test_two_rank_filtered_vocabulary_sampling_cuda_graph_parity(tmp_path, fp8):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two explicitly assigned CUDA devices")
+    mp.spawn(_rank, args=((tmp_path / "rendezvous").as_uri(), fp8, False), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
 def test_two_rank_vocabulary_sampling_native_replay(tmp_path, fp8):
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two explicitly assigned CUDA devices")
-    mp.spawn(_rank, args=((tmp_path / "rendezvous").as_uri(), fp8), nprocs=2, join=True)
+    mp.spawn(_rank, args=((tmp_path / "rendezvous").as_uri(), fp8, True), nprocs=2, join=True)

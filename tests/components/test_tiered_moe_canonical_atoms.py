@@ -77,8 +77,6 @@ class _FakeW4A8Impl:
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.nvfp4_csf = None
-        self.mxfp4_csf = None
-        self.mxfp4_csf_inline = None
         self.plan = SimpleNamespace(
             num_experts=num_experts,
             quant_modes=("w4a8_mx",),
@@ -466,6 +464,31 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
             row = n_t * 256 + n8c * 32 + n8i * 8 + r8
             col = k_t * 16 + k32 * 4 + cgrp
             assert int(dst_flat[idx].item()) == int(src_i32[row, col].item())
+
+
+@pytest.mark.parametrize("group_rows", [None, 384])
+def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
+    from flashinfer.experimental.b12x.moe.fused_moe._impl import _copy_qweight_to_w4a8_rp_inplace
+
+    hidden, inter = 384, 352
+    gen = torch.Generator().manual_seed(42)
+    w13 = torch.randint(256, (2, 2 * inter, hidden // 2), dtype=torch.uint8, generator=gen)
+    w2 = torch.randint(256, (2, hidden, inter // 2), dtype=torch.uint8, generator=gen)
+    packed13 = repack_w4a8_weight(w13, size_n=2 * inter, size_k=hidden, n64_repack=False, group_rows=inter)
+    packed2 = repack_w4a8_weight(w2, size_n=hidden, size_k=inter, n64_repack=False, group_rows=group_rows)
+
+    # The b12x CPU reference takes complete 256 x 128 tiles. Only W13 splits its row padding.
+    padded = torch.nn.functional.pad(w2, (0, (384 - inter) // 2, 0, 512 - hidden))
+    expected = torch.empty_like(packed2)
+    for dst, src in zip(expected, padded, strict=True):
+        _copy_qweight_to_w4a8_rp_inplace(dst, src.view(torch.int32), size_n=512, size_k=384)
+    assert torch.equal(packed2, expected)
+    up, gate, down = unrepack_w4a8_to_logical(
+        packed13, packed2, hidden_size=hidden, intermediate_size=inter, n64_repack=False,
+    )
+    assert torch.equal(up, w13[:, :inter])
+    assert torch.equal(gate, w13[:, inter:])
+    assert torch.equal(down, w2)
 
 
 def test_canonical_multi_extent_packing_across_tp4_tp2_tp1_and_manifest_reuse(tmp_path: Path):
@@ -954,7 +977,7 @@ def test_attachment_canonical_properties_zero_ranges_and_legacy_fallback(tmp_pat
 
 
 def test_canonical_w13_layout_enforcement_repack_flag_identity_and_close(tmp_path: Path):
-    from hyperflare_recipes.components.tiered_moe.packer import _is_w4a8_mxfp4_layer
+    from hyperflare_recipes.components.tiered_moe.packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer
 
     L, E, H, I_full, M = 2, 2, 256, 512, 4
     I_tp4 = I_full // 4
@@ -980,6 +1003,31 @@ def test_canonical_w13_layout_enforcement_repack_flag_identity_and_close(tmp_pat
     w13_prep = _make_layer(I_tp4, n64=True, w13_layout="w13")
     assert _is_w4a8_mxfp4_layer(w31_prep._impl) is False
     assert _is_w4a8_mxfp4_layer(w13_prep._impl) is True
+    assert _is_mxfp4_layer(w31_prep._impl) is True
+    assert _is_mxfp4_layer(w13_prep._impl) is True
+
+    # Explicit None attributes on representation/value must fall back cleanly to plan.
+    none_attr_impl = SimpleNamespace(
+        representation=SimpleNamespace(
+            quant_mode=None,
+            value=SimpleNamespace(
+                source_format=None,
+                w13_rp=w13_prep._impl.representation.value.w13_rp,
+                w2_rp=w13_prep._impl.representation.value.w2_rp,
+                w13_sfb=w13_prep._impl.representation.value.w13_sfb,
+                w2_sfb=w13_prep._impl.representation.value.w2_sfb,
+            ),
+        ),
+        plan=SimpleNamespace(quant_mode="w4a8_mx", source_format="fp4_e8m0_k32", w13_layout=None),
+    )
+    assert _is_mxfp4_layer(none_attr_impl) is True
+    assert _is_w4a8_mxfp4_layer(none_attr_impl) is True
+    all_none_impl = SimpleNamespace(
+        representation=SimpleNamespace(quant_mode=None, value=SimpleNamespace(source_format=None)),
+        plan=SimpleNamespace(quant_mode=None, source_format=None, w13_layout=None),
+    )
+    assert _is_mxfp4_layer(all_none_impl) is False
+    assert _is_w4a8_mxfp4_layer(all_none_impl) is False
 
     cfg_w31 = TieredMoeConfig(
         num_layers=1, num_experts=E, hidden_size=H, intermediate_size=I_tp4, top_k=2,
@@ -1712,6 +1760,391 @@ def test_canonical_dir_w13_normalized_manifest_and_scales_invalidation(tmp_path:
     )
     p2.finalize()
     p2.close()
+
+
+def _make_fake_w4a8_csf_prepared(
+    *,
+    w3_u8: torch.Tensor,
+    w1_u8: torch.Tensor,
+    w2_u8: torch.Tensor,
+    hidden_size: int,
+    intermediate_size: int,
+    n64_repack: bool,
+    w13_layout: str = "w13",
+    shared_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> fused_moe.PreparedExperts:
+    """Build a fake resident MXFP4 CSF ``PreparedExperts`` matching real b12x ``impl.nvfp4_csf`` layout."""
+    num_experts = int(w3_u8.shape[0])
+    w13_logical = (
+        torch.cat((w3_u8, w1_u8), dim=1).contiguous()
+        if w13_layout == "w13"
+        else torch.cat((w1_u8, w3_u8), dim=1).contiguous()
+    )
+    w13_rp = repack_w4a8_weight(
+        w13_logical,
+        size_n=2 * intermediate_size,
+        size_k=hidden_size,
+        n64_repack=n64_repack,
+        group_rows=intermediate_size,
+    )
+    w2_rp = repack_w4a8_weight(
+        w2_u8,
+        size_n=hidden_size,
+        size_k=intermediate_size,
+        n64_repack=n64_repack,
+        group_rows=hidden_size,
+    )
+    if shared_scratch is not None:
+        w13_sfb, w2_sfb = shared_scratch
+    else:
+        # Real b12x MXFP4 CSF aliases impl.w{1,2}_blockscale & rep.value.w{13,2}_sfb to shared scratch.
+        w13_sfb = torch.full((1, 32), 0x5A, dtype=torch.uint8)
+        w2_sfb = torch.full((1, 32), 0xA5, dtype=torch.uint8)
+    impl = _FakeW4A8Impl(
+        w13_rp=w13_rp,
+        w2_rp=w2_rp,
+        w13_sfb=w13_sfb,
+        w2_sfb=w2_sfb,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        n64_repack=n64_repack,
+    )
+    impl.plan.w13_layout = w13_layout
+    impl.nvfp4_csf = SimpleNamespace(first="csf_w1", second="csf_w2")
+    impl.plan.csf_inline_scales = True
+    outer_plan = SimpleNamespace(
+        geometry=SimpleNamespace(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        ),
+        _impl=impl.plan,
+    )
+    prepared = object.__new__(fused_moe.PreparedExperts)
+    object.__setattr__(prepared, "plan", outer_plan)
+    object.__setattr__(prepared, "_impl", impl)
+    return prepared
+
+
+def test_canonical_lcm12_mxfp4_csf_resident_packing_across_tp3_and_tp4(tmp_path: Path):
+    """Canonical LCM=12 resident MXFP4 CSF shares 12 FP4 atoms across TP=4 (C=3, n64) and TP=3 (C=4) with zero SFB or rank artifacts."""
+    H = 256
+    I_full = 2304  # Exact DS41 moe_intermediate_size: LCM=12 -> I_atom=192, TP=4 -> 576 (n64), TP=3 -> 768.
+    M = 12
+    E = 4
+    L = 2
+    gen = torch.Generator().manual_seed(20260411)
+    full_layers = [
+        (
+            torch.randint(0, 256, (E, I_full, H // 2), generator=gen, dtype=torch.uint8),
+            torch.randint(0, 256, (E, I_full, H // 2), generator=gen, dtype=torch.uint8),
+            torch.randint(0, 256, (E, H, I_full // 2), generator=gen, dtype=torch.uint8),
+        )
+        for _ in range(L)
+    ]
+
+    base_extents_dir = tmp_path / "lcm12_csf"
+    payload_names_by_tp: dict[int, set[str]] = {}
+    shared_scratch = (
+        torch.full((1, 64), 0x3C, dtype=torch.uint8),
+        torch.full((1, 64), 0xC3, dtype=torch.uint8),
+    )
+
+    for world_size, n64_repack, expect_reuse in ((4, True, False), (3, False, True)):
+        I_local = I_full // world_size
+        C = M // world_size
+        tp_atom_payloads: set[str] = set()
+        for rank in range(world_size):
+            rank_extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}"
+            cfg = TieredMoeConfig(
+                num_layers=L,
+                num_experts=E,
+                hidden_size=H,
+                intermediate_size=I_local,
+                top_k=2,
+                extents_dir=rank_extents_dir,
+                shared_base_dir=base_extents_dir,
+                rank=rank,
+                world_size=world_size,
+                checkpoint_key="sha256:" + "a" * 64,
+            )
+            packer = TieredExpertExtentPacker(cfg, lcm_shards=M)
+            prepared_layers = []
+            for l_idx in range(L):
+                w3_full, w1_full, w2_full = full_layers[l_idx]
+                row0, row1 = rank * I_local, (rank + 1) * I_local
+                col0, col1 = rank * (I_local // 2), (rank + 1) * (I_local // 2)
+                prep = _make_fake_w4a8_csf_prepared(
+                    w3_u8=w3_full[:, row0:row1, :].contiguous(),
+                    w1_u8=w1_full[:, row0:row1, :].contiguous(),
+                    w2_u8=w2_full[:, :, col0:col1].contiguous(),
+                    hidden_size=H,
+                    intermediate_size=I_local,
+                    n64_repack=n64_repack,
+                    shared_scratch=shared_scratch,
+                )
+                packer.attach_resident_layer(l_idx, prep)
+                prepared_layers.append(prep)
+
+            assert packer.layout is not None
+            assert packer.layout.csf_resident_scales is True
+            assert packer.layout.b_w1s == 0
+            assert packer.layout.b_w2s == 0
+            assert packer.layout.sfb_aligned_bytes == 0
+            assert packer.layout.w1s_shape == ()
+            assert packer.layout.w2s_shape == ()
+            assert packer.layout.atoms_per_expert == C
+            assert packer.layout.i_atom == I_full // M
+            assert packer._sfb_recs_per_seg is None
+            for j in range(C):
+                c = rank * C + j
+                assert packer._atom_reuse[c] is expect_reuse
+
+            repack_flag = torch.zeros((1,), dtype=torch.int32)
+            specs = packer.build_strided_initializers(repack_flag=repack_flag)
+            dir_path, seg_paths, layout = packer.finalize()
+            assert dir_path is None
+            assert packer.finalize()[0] is None
+            assert layout.csf_resident_scales is True
+            # No SFB segments, no ABI-invalid directory.bin, no incomplete layer_scales.pt, and no rank manifest.
+            assert not packer.sfb_dir.exists()
+            assert not packer._manifest_path.exists()
+            assert not (rank_extents_dir / "directory.bin").exists()
+            assert list(rank_extents_dir.iterdir()) == []
+            assert len(seg_paths) == C
+            assert all("sfb" not in name for name in packer.segment_names)
+            sfb_specs = [s for s in specs if "sfb" in (s.payload_name or "")]
+            assert sfb_specs == []
+            atom_specs = [s for s in specs if (s.payload_name or "").startswith("shard-")]
+            assert len(atom_specs) == L * C
+            for s in atom_specs:
+                tp_atom_payloads.add(s.payload_name)
+
+            # resident_zero_ranges must cover ONLY w1_fp4 and w2_fp4 (never CSF scales / shared scratch).
+            zero_ranges = packer.resident_zero_ranges()
+            expected_ptrs = {
+                int(p._impl.w1_fp4.data_ptr()) for p in prepared_layers
+            } | {
+                int(p._impl.w2_fp4.data_ptr()) for p in prepared_layers
+            }
+            assert {ptr for ptr, _ in zero_ranges} == expected_ptrs
+            assert int(shared_scratch[0].data_ptr()) not in {ptr for ptr, _ in zero_ranges}
+            assert int(shared_scratch[1].data_ptr()) not in {ptr for ptr, _ in zero_ranges}
+
+            # Simulate strided loading into zeroed resident buffers and verify bit-exact reconstruction.
+            target_bufs: dict[int, tuple[torch.Tensor, int]] = {
+                int(repack_flag.data_ptr()): (repack_flag, 4),
+            }
+            for prep in prepared_layers:
+                impl = prep._impl
+                impl.w1_fp4.zero_()
+                impl.w2_fp4.zero_()
+                target_bufs[int(impl.w1_fp4.data_ptr())] = (impl.w1_fp4, impl.w1_fp4.numel())
+                target_bufs[int(impl.w2_fp4.data_ptr())] = (impl.w2_fp4, impl.w2_fp4.numel())
+            _simulate_strided_initializers(specs, target_bufs)
+            assert int(repack_flag.item()) == 1
+
+            for l_idx, prep in enumerate(prepared_layers):
+                w3_full, w1_full, w2_full = full_layers[l_idx]
+                row0, row1 = rank * I_local, (rank + 1) * I_local
+                col0, col1 = rank * (I_local // 2), (rank + 1) * (I_local // 2)
+                w13_loaded = prep._impl.w1_fp4.view(torch.uint8).reshape(E, 2 * I_local, H // 2)
+                w2_loaded = prep._impl.w2_fp4.view(torch.uint8).reshape(E, H, I_local // 2)
+                assert torch.equal(w13_loaded[:, :I_local, :], w3_full[:, row0:row1, :])
+                assert torch.equal(w13_loaded[:, I_local:, :], w1_full[:, row0:row1, :])
+                assert torch.equal(w2_loaded, w2_full[:, :, col0:col1])
+            packer.close()
+
+        payload_names_by_tp[world_size] = tp_atom_payloads
+
+    # Both TP=4 (4 ranks x 3 atoms) and TP=3 (3 ranks x 4 atoms) reference the exact same 12 canonical atoms!
+    assert payload_names_by_tp[4] == {f"shard-{c:02d}/extents-experts-seg-000" for c in range(M)}
+    assert payload_names_by_tp[3] == payload_names_by_tp[4]
+
+
+def test_canonical_mxfp4_csf_rejections_and_recs_per_seg_guard(tmp_path: Path):
+    """Offload, non-canonical, and real w31 MXFP4 CSF layers are rejected; _expected_segment_record_counts guards <=0."""
+    H = 256
+    I_local = 576
+    M = 12
+    E = 2
+    gen = torch.Generator().manual_seed(77)
+    w3 = torch.randint(0, 256, (E, I_local, H // 2), generator=gen, dtype=torch.uint8)
+    w1 = torch.randint(0, 256, (E, I_local, H // 2), generator=gen, dtype=torch.uint8)
+    w2 = torch.randint(0, 256, (E, H, I_local // 2), generator=gen, dtype=torch.uint8)
+
+    cfg = TieredMoeConfig(
+        num_layers=1, num_experts=E, hidden_size=H, intermediate_size=I_local,
+        top_k=2, extents_dir=tmp_path / "guard", rank=0, world_size=4,
+        checkpoint_key="sha256:" + "b" * 64,
+    )
+
+    # 1. _expected_segment_record_counts must reject recs_per_seg <= 0 rather than infinite-looping.
+    p_guard = TieredExpertExtentPacker(cfg, lcm_shards=M)
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="recs_per_seg must be positive"):
+            p_guard._expected_segment_record_counts(bad)
+    p_guard.close()
+
+    # 2. Both w13 and pre-encoded w31 real b12x MXFP4 CSF (nvfp4_csf != None) are rejected in offload
+    #    ingest_layer() and non-canonical attach_resident_layer(), and w31 is also rejected in canonical attach.
+    prep_w13_csf = _make_fake_w4a8_csf_prepared(
+        w3_u8=w3, w1_u8=w1, w2_u8=w2,
+        hidden_size=H, intermediate_size=I_local, n64_repack=True, w13_layout="w13",
+    )
+    prep_w31_csf = _make_fake_w4a8_csf_prepared(
+        w3_u8=w3, w1_u8=w1, w2_u8=w2,
+        hidden_size=H, intermediate_size=I_local, n64_repack=True, w13_layout="w31",
+    )
+
+    for label, prep in (("w13", prep_w13_csf), ("w31", prep_w31_csf)):
+        p_off = TieredExpertExtentPacker(replace(cfg, extents_dir=tmp_path / f"off_{label}"), lcm_shards=M)
+        with pytest.raises(ValueError, match="MXFP4 CSF"):
+            p_off.ingest_layer(0, prep, device=torch.device("cpu"))
+        p_off.close()
+
+        p_off_nc = TieredExpertExtentPacker(replace(cfg, extents_dir=tmp_path / f"off_nc_{label}"), lcm_shards=None)
+        with pytest.raises(ValueError, match="MXFP4 CSF"):
+            p_off_nc.ingest_layer(0, prep, device=torch.device("cpu"))
+        p_off_nc.close()
+
+        p_non_canon = TieredExpertExtentPacker(replace(cfg, extents_dir=tmp_path / f"nc_{label}"), lcm_shards=None)
+        with pytest.raises(ValueError, match="MXFP4 CSF"):
+            p_non_canon.attach_resident_layer(0, prep)
+        p_non_canon.close()
+
+    # Pre-encoded w31 MXFP4 CSF MUST raise the MXFP4 CSF error even when lcm_shards > 1 (never misclassified as NVFP4).
+    p_w31_canon = TieredExpertExtentPacker(replace(cfg, extents_dir=tmp_path / "canon_w31"), lcm_shards=M)
+    with pytest.raises(ValueError, match="MXFP4 CSF"):
+        p_w31_canon.attach_resident_layer(0, prep_w31_csf)
+    p_w31_canon.close()
+
+
+def test_canonical_resident_csf_offload_coexistence_preserves_rank_dir_and_cached_scales(tmp_path: Path):
+    """Multi-TP resident(CSF) -> offload -> resident(CSF) -> offload preserves offload rank dir & can_reuse_cached_scales."""
+    H = 256
+    I_local = 576
+    M = 12
+    C = M // 4
+    E = 2
+    L = 2
+    gen = torch.Generator().manual_seed(91)
+    layers = [
+        (
+            torch.randint(0, 256, (E, I_local, H // 2), generator=gen, dtype=torch.uint8),
+            torch.randint(0, 256, (E, I_local, H // 2), generator=gen, dtype=torch.uint8),
+            torch.randint(0, 256, (E, H, I_local // 2), generator=gen, dtype=torch.uint8),
+            torch.randint(1, 200, (E, 2 * I_local, H // 32), generator=gen, dtype=torch.uint8),
+            torch.randint(1, 200, (E, H, I_local // 32), generator=gen, dtype=torch.uint8),
+        )
+        for _ in range(L)
+    ]
+
+    shared_base = tmp_path / "shared_extents"
+    rank_dir = shared_base / "tp4_rank0"
+    cfg = TieredMoeConfig(
+        num_layers=L,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I_local,
+        top_k=2,
+        extents_dir=rank_dir,
+        shared_base_dir=shared_base,
+        rank=0,
+        world_size=4,
+        checkpoint_key="sha256:" + "e" * 64,
+    )
+
+    csf_layers = [
+        _make_fake_w4a8_csf_prepared(
+            w3_u8=w3, w1_u8=w1, w2_u8=w2,
+            hidden_size=H, intermediate_size=I_local, n64_repack=True,
+        )
+        for w3, w1, w2, _, _ in layers
+    ]
+    dense_layers = [
+        _make_fake_w4a8_prepared(
+            w3_u8=w3, w1_u8=w1, w2_u8=w2, w13_sfb=w13_sfb, w2_sfb=w2_sfb,
+            hidden_size=H, intermediate_size=I_local, n64_repack=True,
+        )
+        for w3, w1, w2, w13_sfb, w2_sfb in layers
+    ]
+
+    # Step 1: Variant 0 (resident canonical MXFP4 CSF) writes ONLY canonical_mxfp4_atoms/.
+    p_res1 = TieredExpertExtentPacker(cfg, lcm_shards=M)
+    for l_idx, prep in enumerate(csf_layers):
+        p_res1.attach_resident_layer(l_idx, prep)
+    res1_dir, res1_segs, res1_layout = p_res1.finalize()
+    assert res1_dir is None
+    assert p_res1.finalize()[0] is None
+    assert res1_layout.csf_resident_scales is True
+    assert not p_res1.sfb_dir.exists()
+    assert not p_res1._manifest_path.exists()
+    assert not (rank_dir / "directory.bin").exists()
+    assert list(rank_dir.iterdir()) == []
+    assert len(res1_segs) == C
+    p_res1.close()
+
+    # Step 2: Variant 1 (offload) reuses all canonical atoms and publishes ABI-valid rank dir + SFB.
+    p_off1 = TieredExpertExtentPacker(cfg, lcm_shards=M)
+    off1_scales = []
+    for l_idx, prep in enumerate(dense_layers):
+        off1_scales.append(p_off1.ingest_layer(l_idx, prep, device=torch.device("cpu")))
+    assert all(p_off1._atom_reuse[c] is True for c in range(C))
+    assert p_off1._sfb_reuse is False
+    off1_dir, _, off1_layout = p_off1.finalize()
+    assert off1_layout.csf_resident_scales is False
+    assert off1_layout.sfb_aligned_bytes > 0
+    assert off1_dir.is_file()
+    assert off1_dir.stat().st_size == L * E * (C + 1) * 24
+    off1_gen_dir = off1_dir.parent
+    off1_manifest_bytes = p_off1._manifest_path.read_bytes()
+    off1_dir_bytes = off1_dir.read_bytes()
+    off1_scales_path = off1_gen_dir / "layer_scales.pt"
+    assert off1_scales_path.is_file()
+    off1_scales_bytes = off1_scales_path.read_bytes()
+    off1_manifest = json.loads(off1_manifest_bytes)
+    assert off1_manifest["csf_resident_scales"] is False
+    assert off1_manifest["sfb_aligned_bytes"] == off1_layout.sfb_aligned_bytes
+    assert torch.load(off1_scales_path, weights_only=True)["csf_resident_scales"] is False
+    p_off1.close()
+
+    # Step 3: Variant 0 (resident canonical MXFP4 CSF) runs AGAIN on the exact same tp4_rank0/ dir:
+    #         reuses canonical atoms and leaves offload's rank dir, manifest, directory.bin, and layer_scales.pt untouched.
+    p_res2 = TieredExpertExtentPacker(cfg, lcm_shards=M)
+    for l_idx, prep in enumerate(csf_layers):
+        p_res2.attach_resident_layer(l_idx, prep)
+    assert all(p_res2._atom_reuse[c] is True for c in range(C))
+    assert p_res2._reuse_existing is True
+    assert p_res2._rank_old_gen_dir is None
+    p_res2.build_strided_initializers()
+    res2_dir, _, _ = p_res2.finalize()
+    assert res2_dir is None
+    p_res2.close()
+
+    assert off1_gen_dir.is_dir()
+    assert p_off1._manifest_path.read_bytes() == off1_manifest_bytes
+    assert off1_dir.read_bytes() == off1_dir_bytes
+    assert off1_scales_path.read_bytes() == off1_scales_bytes
+
+    # Step 4: Variant 1 (offload) runs AGAIN -> full reuse, can_reuse_cached_scales(1) is True,
+    #         and load_cached_layer(1) succeeds without reloading layer 1!
+    p_off2 = TieredExpertExtentPacker(cfg, lcm_shards=M)
+    p_off2.ingest_layer(0, dense_layers[0], device=torch.device("cpu"))
+    assert all(p_off2._atom_reuse[c] is True for c in range(C))
+    assert p_off2._sfb_reuse is True
+    assert p_off2._reuse_existing is True
+    assert p_off2.can_reuse_cached_scales(1) is True
+    cached_l1 = p_off2.load_cached_layer(1, device=torch.device("cpu"))
+    assert torch.equal(cached_l1.a1_gscale, off1_scales[1].a1_gscale)
+    assert torch.equal(cached_l1.w1_alphas, off1_scales[1].w1_alphas)
+    assert torch.equal(cached_l1.a2_gscale, off1_scales[1].a2_gscale)
+    assert torch.equal(cached_l1.w2_alphas, off1_scales[1].w2_alphas)
+    off2_dir, _, _ = p_off2.finalize()
+    assert off2_dir == off1_dir
+    assert off1_gen_dir.is_dir()
+    p_off2.close()
 
 
 

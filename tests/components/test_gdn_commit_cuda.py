@@ -47,7 +47,8 @@ def _reference_commit(
             cur = state[slot]
             for pos in range(limit):
                 cur = cur * decay_layer[req, :, pos][:, None, None]
-                cur = cur + delta_layer[req, :, pos, :][:, :, None] * keys_layer[req, :, pos, :].repeat_interleave(group, dim=0)[:, None, :]
+                key = keys_layer[req, :, pos, :].repeat_interleave(group, dim=0)
+                cur = torch.addcmul(cur, delta_layer[req, :, pos, :, None], key[:, None, :])
             state[slot] = cur
     return expected
 
@@ -119,7 +120,7 @@ def test_commit_matches_fp32_reference_across_counts_null_slots_and_inactive_row
     commit()
     torch.cuda.synchronize()
     for layer in layers:
-        torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(states[layer], expected[layer], rtol=0, atol=0)
         assert torch.equal(states[layer][0], torch.zeros_like(states[layer][0]))
         assert torch.equal(states[layer][num_slots - 1], initial_states[layer][num_slots - 1])
         for req in range(live, batch):
@@ -144,7 +145,7 @@ def test_commit_exact_counts_single_request_with_poisoned_tail(count):
     PreparedGDNCommit(backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)()
     torch.cuda.synchronize()
     for layer in layers:
-        torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(states[layer], expected[layer], rtol=0, atol=0)
         assert not torch.isnan(states[layer]).any()
 
 
@@ -218,7 +219,7 @@ def test_functional_dynamic_metadata_compiled_and_graph_captured(batch, num_laye
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated() == alloc_before
             for layer in layers:
-                torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
+                torch.testing.assert_close(states[layer], expected[layer], rtol=0, atol=0)
         graph.reset()
 
 

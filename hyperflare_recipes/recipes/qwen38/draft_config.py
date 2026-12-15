@@ -7,7 +7,8 @@ from dataclasses import dataclass
 
 REPOSITORY = "incoai/Qwen3.8-Flash-Next-DFlash2"
 REVISION = "a22a1744e85c17364dcc54a6a420af7135d4c7f6"
-WEIGHT_BYTES = 1_206_140_008
+# BF16 tensor payload plus the stacked context KV projection retained alongside layer QKV.
+WEIGHT_BYTES = 1_206_131_200 + 52_428_800
 
 EXPECTED = dict(hidden_size=2560, intermediate_size=7680, num_hidden_layers=5,
     num_attention_heads=32, num_key_value_heads=8, head_dim=128, vocab_size=248320,
@@ -20,7 +21,7 @@ EXPECTED = dict(hidden_size=2560, intermediate_size=7680, num_hidden_layers=5,
 
 QWEN4_35B_REPOSITORY = "RadixArk/Qwen4-35B-A3B-Dflash2"
 QWEN4_35B_REVISION = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
-QWEN4_35B_WEIGHT_BYTES = 790_330_000
+QWEN4_35B_WEIGHT_BYTES = 790_317_568 + 10_485_760
 
 # RadixArk Qwen4-35B DFlash2 draft uses causal block attention (is_causal=True).
 QWEN4_35B_EXPECTED = dict(hidden_size=2048, intermediate_size=6144, num_hidden_layers=5, is_causal=True,

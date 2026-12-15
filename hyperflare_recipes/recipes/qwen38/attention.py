@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 
 import torch
 from b12x.attention import paged_kv_write, qsa
@@ -16,6 +16,7 @@ from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
+from hyperflare_recipes.components.dense_epilogues import allocate_zeroed_mxfp8_dense_rows
 from hyperflare_recipes.components.head_norm_rope import (
     k_head_norm_mrope,
     k_head_norm_mrope_kv_write,
@@ -24,6 +25,7 @@ from hyperflare_recipes.components.head_norm_rope import (
 )
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
+from hyperflare_recipes.components.sm121_fp8_sparse_attention import PreparedFp8SparseAttention
 from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
@@ -205,7 +207,7 @@ class QSAState:
         """
         if type(pages) is not int or pages <= 0:
             raise ValueError("QSA page capacity must be positive")
-        def pages_like(value, name):
+        def pages_like(value, name, **options):
             if metadata_mode is not None:
                 from ignition.preparation.deferred import deferred_tensor
 
@@ -213,11 +215,11 @@ class QSAState:
                                        device=value.device, mode=metadata_mode)
             if storage is not None:
                 return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
-                    group="KV_PAGES", maximum=pages, units=backed_pages)
+                    group="KV_PAGES", maximum=pages, units=backed_pages, **options)
             return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
         return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
-            pages_like(self.compressed_k_cache, "selector"), self.raw_k_ring, self.raw_logical_positions,
-            self.raw_rope_positions, self.raw_interval_start_positions)
+            pages_like(self.compressed_k_cache, "selector", pin_in_device=True), self.raw_k_ring,
+            self.raw_logical_positions, self.raw_rope_positions, self.raw_interval_start_positions)
 
 
 @dataclass(frozen=True)
@@ -292,6 +294,11 @@ class QSAScratch:
                    zeros(tokens, local_q * 256), zeros(tokens, hidden_size) if output is None else output, qkv,
                    zeros(partial_rows, local_q, 256, dtype=torch.float32),
                    zeros(partial_rows, local_q, dtype=torch.float32))
+
+    @cached_property
+    def mxfp8_output(self):
+        rows, columns = self.gated.shape
+        return allocate_zeroed_mxfp8_dense_rows(rows, columns, self.gated.device)
 
     def rows(self, tokens: int) -> QSAScratch:
         whole = ("partial", "partial_lse")
@@ -503,8 +510,6 @@ class PreparedAttention:
                 self.index_query = flat_index[self.tokens * 128 :].view(self.tokens, 4, 128)
                 self._index_k_only_proj = True
 
-        from b12x.gemm.blockscaled import MXFP8LinearWeight
-
         self._input_encoded_keys: frozenset[str] = frozenset()
         if (
             input_encoded is not None
@@ -516,19 +521,43 @@ class PreparedAttention:
         self.accepts_input_encoded = bool(self._input_encoded_keys)
         self.all_inputs_encoded = len(self._input_encoded_keys) == 2
 
-        def projection(source, weight, output, key):
+        def projection(source, weight, output, key, *, encoded=None):
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(source, weight, output, session=session, name=f"{name}.{key}")
+            preencoded = encoded if encoded is not None else (
+                input_encoded if key in self._input_encoded_keys else None
+            )
             return QuantizedProjection(source, weight, output, session=session,
                                        name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace,
-                                       encoded=input_encoded if key in self._input_encoded_keys else None)
+                                       encoded=preencoded)
 
         self.projections["qkv_proj"] = projection(source, qkv_weight, qkv_output, "qkv_proj")
         self.projections["indexer.index_qk_proj"] = projection(
             source, index_weight, index_output, "indexer.index_qk_proj"
         )
+        use_sm121_fp8_sparse = (
+            not cache_only
+            and not use_sharded
+            and state.main_k_cache.dtype == torch.float8_e4m3fn
+            and state.main_v_cache.dtype == torch.float8_e4m3fn
+            and source.device.type == "cuda"
+            and torch.cuda.get_device_capability(source.device) == (12, 1)
+            and self.tokens > _SPARSE_ATTENTION_MIN_ROWS
+        )
+        o_proj_encoding = (
+            scratch.mxfp8_output
+            if (
+                use_sm121_fp8_sparse
+                and projection_workspace is not None
+                and isinstance(weights["o_proj"], MXFP8LinearWeight)
+            )
+            else None
+        )
         if not cache_only:
-            self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
+            self.projections["o_proj"] = projection(
+                scratch.gated, weights["o_proj"], scratch.output, "o_proj",
+                encoded=o_proj_encoding,
+            )
         self.binding_kwargs = {
             **{field: getattr(state, field) for field in state.__dataclass_fields__},
             **{field: getattr(metadata, field) for field in
@@ -587,6 +616,8 @@ class PreparedAttention:
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
         # run the same kernels serially.
         self.sparse = None
+        self._qsa_groups_only = False
+        self._qsa_topk_offset_bytes = 0
         if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
                 and sm103.is_sm103(source.device)
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
@@ -594,6 +625,47 @@ class PreparedAttention:
                 scratch.selected_positions, metadata.main_block_table, metadata.request_ids,
                 metadata.query_positions, scratch.attended, partial=scratch.partial,
                 partial_lse=scratch.partial_lse)
+        elif use_sm121_fp8_sparse and not concurrent:
+            from hyperflare_recipes.components.sm121_fp8_sparse_attention import _BQ4_GROUP_BUDGET
+
+            gate_example = scratch.projected_qkv[:, :q_width].view(self.tokens, self.q_heads, 512)[..., 256:]
+            self._qsa_groups_only = (
+                self.tokens >= 2048
+                and self.tokens % 4 == 0
+                and self.q_heads // self.kv_heads == 8
+                and page_size >= 4
+                and int(caps.group_budget) == _BQ4_GROUP_BUDGET
+                and int(caps.max_q_rows) == self.tokens
+            )
+            if self._qsa_groups_only:
+                from b12x.attention.qsa._contract import _scratch_layout
+
+                qsa_layout = _scratch_layout(caps)[0]
+                offset = int(qsa_layout.topk_indices_offset_bytes)
+                required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
+                total_bytes = int(qsa_layout.total_nbytes)
+                topk_nbytes = int(qsa_layout.topk_indices_nbytes)
+                if offset < 0 or offset % 16 != 0 or topk_nbytes != required or offset + required > total_bytes:
+                    raise ValueError(
+                        f"QSA topk_indices scratch slice [{offset}, {offset + required}) "
+                        f"must be 16-byte aligned, match exact topk_indices size ({topk_nbytes} == {required}), "
+                        f"and fit within layout size ({total_bytes})"
+                    )
+                self._qsa_topk_offset_bytes = offset
+                if not scratch.selected_positions.is_contiguous():
+                    raise ValueError("QSA selected_positions scratch must be contiguous for direct-group BQ=4 attention")
+                selected_example = scratch.selected_positions.view(-1)[: self.tokens * _BQ4_GROUP_BUDGET].view(
+                    self.tokens, _BQ4_GROUP_BUDGET
+                )
+            else:
+                selected_example = scratch.selected_positions
+            self.sparse = PreparedFp8SparseAttention(
+                scratch.query, state.main_k_cache, state.main_v_cache,
+                selected_example, metadata.main_block_table, metadata.request_ids,
+                metadata.query_positions, scratch.attended, gate=gate_example,
+                k_descale=self.binding_kwargs["k_descale"], v_descale=self.binding_kwargs["v_descale"],
+                encoded=o_proj_encoding,
+            )
         self.sharded = (
             PreparedShardedQSA(
                 self, mode=qsa_shard_mode, rank=shard.rank, world_size=shard.world_size,
@@ -667,6 +739,16 @@ class PreparedAttention:
 
     def _finalize_functional(self):
         self.workspace_bytes = self.workspace.numel()
+        if self._qsa_groups_only:
+            from hyperflare_recipes.components.sm121_fp8_sparse_attention import _BQ4_GROUP_BUDGET
+
+            required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
+            if self._qsa_topk_offset_bytes + required > self.workspace_bytes:
+                raise ValueError(
+                    f"QSA topk_indices scratch slice "
+                    f"[{self._qsa_topk_offset_bytes}, {self._qsa_topk_offset_bytes + required}) "
+                    f"exceeds finalized workspace size {self.workspace_bytes}"
+                )
         self.constants = {name: value for name, value in self.binding_kwargs.items()
             if name not in ("main_block_table", "compressed_block_table", "raw_state_slot_ids",
                             "output", "selected_positions")}
@@ -947,6 +1029,8 @@ class PreparedAttention:
                 pending_sharded, query, metadata, self.workspace_bytes,
             )
         else:
+            # Transient output and selected_positions placeholders satisfy qsa.bind's non-aliasing
+            # ABI slots in functional_qsa even when self.sparse or _qsa_groups_only bypasses them.
             attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
             selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
             bindings = {**self.constants, "main_block_table": metadata.main_block_table,
@@ -962,10 +1046,39 @@ class PreparedAttention:
             elif self.concurrent is None or projection_workspaces is None:
                 workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=source.device)
                 self.functional_qsa(source, bindings, dynamic, workspace)
+                if self._qsa_groups_only:
+                    from hyperflare_recipes.components.sm121_fp8_sparse_attention import _BQ4_GROUP_BUDGET
+
+                    off = self._qsa_topk_offset_bytes
+                    required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
+                    selected = workspace[off : off + required].view(torch.int32).view(self.tokens, _BQ4_GROUP_BUDGET)
             else:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)
-        if self.sparse is not None:
-            attended = self.sparse(self.state.main_k_cache, self.state.main_v_cache, query=query,
+        if self.sparse is not None and (self.sparse.outputs_mxfp8 or self.sparse.fuses_gate):
+            gate = projected_qkv[:, : self.q_heads * 512].view(self.tokens, self.q_heads, 512)[..., 256:]
+            if self.sparse.outputs_mxfp8:
+                o_encoded = self.sparse(
+                    self.state.main_k_cache, self.state.main_v_cache, query=query,
+                    selected=selected, block_table=metadata.main_block_table,
+                    requests=metadata.request_ids, positions=metadata.query_positions,
+                    gate=gate, k_descale=self.constants["k_descale"],
+                    v_descale=self.constants["v_descale"],
+                )
+                return self.projections["o_proj"](query, encoded_bases=o_encoded)
+            gated = self.sparse(
+                self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
-                requests=metadata.request_ids, positions=metadata.query_positions)
+                requests=metadata.request_ids, positions=metadata.query_positions,
+                gate=gate, k_descale=self.constants["k_descale"],
+                v_descale=self.constants["v_descale"],
+            ).flatten(1)
+            output = self.projections["o_proj"](gated)
+            output.masked_fill_((metadata.request_ids < 0)[:, None], 0)
+            return output
+        if self.sparse is not None:
+            attended = self.sparse(
+                self.state.main_k_cache, self.state.main_v_cache, query=query,
+                selected=selected, block_table=metadata.main_block_table,
+                requests=metadata.request_ids, positions=metadata.query_positions,
+            )
         return self._project_output_runtime(attended, projected_qkv, metadata)

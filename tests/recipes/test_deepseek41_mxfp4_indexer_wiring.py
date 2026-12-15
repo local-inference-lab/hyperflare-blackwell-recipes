@@ -243,8 +243,11 @@ def test_mxfp4_indexer_validates_request_ids_and_fixture_bind_arguments(monkeypa
     assert plain_args["page_table"].shape == (rows, blocks)
 
     # Capped cache budget still guarantees zero cross-request page collisions at every column.
-    monkeypatch.setattr(mxfp4_fixture, "_MAX_BENCHMARK_CACHE_BYTES", blocks * 64 * 68)
-    capped_inputs = mxfp4_fixture.Inputs(fake_state, original)
+    cap_bytes = blocks * 64 * 68
+    capped_inputs = mxfp4_fixture.Inputs(fake_state, original, max_cache_bytes=cap_bytes)
+    assert mxfp4_fixture.resolve_benchmark_cache_bytes(
+        SimpleNamespace(indexer_bench_cap_bytes=cap_bytes)
+    ) == cap_bytes
     cpt = capped_inputs.arguments["page_table"]
     pool_pages = capped_inputs.arguments["index_k_cache"].shape[0]
     assert pool_pages == blocks
@@ -841,7 +844,11 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
         hier_512_1m_bytes = h1m_sel.plan.memory_requirements().scratch_nbytes
         assert dense_bytes <= 20 * 1024 * 1024, f"dense M={dense_rows} scratch too large: {dense_bytes}"
         assert hier_512_256k_bytes <= 40 * 1024 * 1024, f"hier M=512 256K scratch bloated: {hier_512_256k_bytes}"
-        assert hier_512_1m_bytes <= 16 * 1024 * 1024, f"hier M=512 1M scratch bloated: {hier_512_1m_bytes}"
+        # Direct multi-query hierarchical 1M path uses bounded <=128 MiB uint16 block-max scratch
+        # (+ metadata, <=140 MiB total); streaming fallback stays <=16 MiB.
+        h1m_direct_mq = getattr(getattr(getattr(h1m_sel.plan, "_prepared", None), "state", None), "multiquery_hierarchical", None) is not None
+        h1m_limit = (140 if h1m_direct_mq else 16) * 1024 * 1024
+        assert hier_512_1m_bytes <= h1m_limit, f"hier M=512 1M scratch bloated: {hier_512_1m_bytes}"
 
         # Populate caches and verify parity for dense, hier M=512 (256K & 1M), and B1_W8.
         dense_keys = (torch.randn((dense_vis_pages * dense_ps, 128), dtype=torch.bfloat16, device=device, generator=gen) * 0.2).contiguous()

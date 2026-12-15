@@ -207,6 +207,39 @@ class DraftMetadata:
         m.token_slots.copy_(torch.where(active, self.shards.token_slots(position, m.block_table[row]), -1))
 
 
+@triton.jit
+def _draft_input_norm(Embedded, Hidden, Positions, ENorm, HNorm, Joined, EPS: tl.constexpr):
+    row = tl.program_id(0)
+    half = tl.program_id(1)
+    cols = tl.arange(0, 4096)
+    offsets = row * 4096 + cols
+    if half == 0:
+        x = tl.load(Embedded + offsets, mask=tl.load(Positions + row) != 0, other=0.).to(tl.float32)
+        weight = tl.load(ENorm + cols).to(tl.float32)
+    else:
+        x = tl.load(Hidden + offsets).to(tl.float32)
+        weight = tl.load(HNorm + cols).to(tl.float32)
+    # Each half has independent FP32 statistics. GLM rounds before applying the gain.
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / 4096 + EPS)
+    normalized = (x * inv_rms).to(tl.bfloat16).to(tl.float32)
+    tl.store(Joined + row * 8192 + half * 4096 + cols, normalized * weight)
+
+
+def _draft_inputs(embedded, hidden, positions, weights, eps, *, fused):
+    joined = embedded.new_empty((embedded.shape[0], 8192))
+    if fused:
+        from .dcp import _launch
+
+        _launch(_draft_input_norm, (embedded.shape[0], 2),
+                (embedded, hidden, positions, weights["enorm"], weights["hnorm"], joined),
+                EPS=eps, num_warps=16)
+    else:
+        embedded = embedded.masked_fill((positions == 0)[:, None], 0)
+        rms_norm(embedded, weights["enorm"], joined[:, :4096], eps, round_before_weight=True)
+        rms_norm(hidden, weights["hnorm"], joined[:, 4096:], eps, round_before_weight=True)
+    return joined
+
+
 class PreparedMTP:
     """Shared embedding, normalized feedback, MLA, residual MoE and shared head.
 
@@ -217,7 +250,7 @@ class PreparedMTP:
 
     def __init__(self, weights, state, metadata, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, cache_only=False, max_cache_pages=None, scratch=None,
-                 context=None, row_shard_runtime=None):
+                 context=None, row_shard_runtime=None, vocabulary_parallel=False):
         from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention, Glm5NextTextMoE
 
         config = deepcopy(weights.tree.config.text_config)
@@ -228,6 +261,8 @@ class PreparedMTP:
         self.metadata, self.weights, self.cache_only = metadata, weights.mtp, cache_only
         self.eps = config.rms_norm_eps
         rows, device = metadata.token_ids.numel(), metadata.hidden.device
+        self.fused_input_norm = (mode == "decode" and rows <= 8 and device.type == "cuda"
+                                 and torch.cuda.get_device_capability(device) == (12, 0))
         def buffer(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
         if scratch is None:
@@ -300,10 +335,11 @@ class PreparedMTP:
                     runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce",
                     has_addend=True)
             self.local_logits = buffer(rows, 154880 // weights.shard.world_size)
-            self.logits = buffer(rows, 154880)
+            self.logits = self.local_logits if vocabulary_parallel else buffer(rows, 154880)
             head = weights.mtp.draft_head if weights.mtp.draft_head is not None else weights.head
             self.head = PreparedVocabularyProjection(self.hidden, head,
-                self.local_logits, self.logits, runtime=vocabulary_runtime, coordinator=coordinator,
+                self.local_logits, self.logits, gather=not vocabulary_parallel,
+                runtime=vocabulary_runtime, coordinator=coordinator,
                 session=session, name=f"{name}.lm_head", workspace=workspace)
 
     def rebind_pages(self):
@@ -332,10 +368,7 @@ class PreparedMTP:
     def __call__(self, metadata):
         w, m = self.weights.tensors, metadata
         embedded = self.embedding(token_ids=m.token_ids, num_rows=m.num_tokens)
-        embedded = embedded.masked_fill((m.indexed.positions == 0)[:, None], 0)
-        joined = torch.empty((embedded.shape[0], 8192), dtype=embedded.dtype, device=embedded.device)
-        rms_norm(embedded, w["enorm"], joined[:, :4096], self.eps, round_before_weight=True)
-        rms_norm(m.hidden, w["hnorm"], joined[:, 4096:], self.eps, round_before_weight=True)
+        joined = _draft_inputs(embedded, m.hidden, m.indexed.positions, w, self.eps, fused=self.fused_input_norm)
         residual = self.projection(joined)
         normalized = torch.empty_like(residual)
         rms_norm(residual, w["input_layernorm"], normalized, self.eps, round_before_weight=True)
@@ -380,10 +413,7 @@ class PreparedMTP:
         rows = token_ids_sh.shape[0]
         device = token_ids_sh.device
         embedded = self.embedding(token_ids=token_ids_sh, num_rows=num_tokens_sh)
-        embedded = embedded.masked_fill((positions_sh == 0)[:, None], 0)
-        joined = torch.empty((rows, 8192), dtype=embedded.dtype, device=device)
-        rms_norm(embedded, w["enorm"], joined[:, :4096], self.eps, round_before_weight=True)
-        rms_norm(hidden_sh, w["hnorm"], joined[:, 4096:], self.eps, round_before_weight=True)
+        joined = _draft_inputs(embedded, hidden_sh, positions_sh, w, self.eps, fused=False)
         residual = self.projection(joined)
         normalized = torch.empty_like(residual)
         rms_norm(residual, w["input_layernorm"], normalized, self.eps, round_before_weight=True)

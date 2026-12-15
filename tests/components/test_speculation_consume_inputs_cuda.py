@@ -24,8 +24,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("init_consume_inputs", [False, True])
 @torch.no_grad()
-def test_consume_inputs_matches_reference_compiled_and_captured(limited):
+def test_consume_inputs_matches_reference_compiled_and_captured(limited, init_consume_inputs):
     batch, width, vocab = 4, 4, 256
     device = torch.device("cuda:0")
     state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
@@ -71,9 +72,31 @@ def test_consume_inputs_matches_reference_compiled_and_captured(limited):
     expected = {name: tensor.cpu().clone() for name, tensor in vars(ref.output).items()}
 
     op = PreparedStochasticVerification(
-        q.clone(), ids, p.clone(), state, slots, epochs, live, rng=rng, token_limits=limits
+        q.clone(),
+        ids,
+        p.clone(),
+        state,
+        slots,
+        epochs,
+        live,
+        rng=rng,
+        token_limits=limits,
+        consume_inputs=init_consume_inputs,
     )
+    if init_consume_inputs:
+        assert "safe_draft_probs" not in op.layout
+        assert "safe_target_probs" not in op.layout
+        assert op.inplace_mask is True
+        assert op.dummy is None
     op.prepare()
+    if init_consume_inputs:
+        torch.cuda.synchronize(device)
+        for name, expected_tensor in expected.items():
+            actual_tensor = getattr(op.output, name).cpu()
+            if actual_tensor.is_floating_point():
+                torch.testing.assert_close(actual_tensor, expected_tensor, atol=1e-6, rtol=1e-6)
+            else:
+                assert torch.equal(actual_tensor, expected_tensor), (limited, name)
     op.functional()
     scratch = {
         name: torch.empty(shape, device=device, dtype=dtype)

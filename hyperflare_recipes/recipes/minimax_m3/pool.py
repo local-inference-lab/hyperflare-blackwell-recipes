@@ -46,8 +46,11 @@ class ContinuationPool(PagedStateStorage):
     @classmethod
     def for_model(cls, config, shard, slots, pages, device, **kwargs):
         config.validate_shard(shard)
-        backing = PagedStateStorage.allocate(continuation_layout(config, shard), page_specs(config, shard),
-            slots, pages, device, **kwargs)
+        specs = tuple(page_specs(config, shard))
+        backing = PagedStateStorage.allocate(
+            continuation_layout(config, shard), specs, slots, pages, device,
+            pinned_pages=(name for name, _ in specs if name.endswith(".index")), **kwargs,
+        )
         return cls(backing.backing, backing.layout, backing.memory_capacity, backing.pages,
                    backing.reserved_backing, config, shard)
 

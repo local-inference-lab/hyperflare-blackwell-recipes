@@ -16,35 +16,76 @@ def plan():
 
 def test_varlen_releases_templates_and_preserves_strided_output(monkeypatch):
     from hyperflare_recipes.components import varlen_attention as module
-    op = object.__new__(module.PreparedVarlenAttention)
+    captured_scales = []
+
+    def fake_plan(*args, **kwargs):
+        return SimpleNamespace(
+            handle=7,
+            scratch_specs=plan().scratch_specs,
+            request=lambda **kw: captured_scales.append(kw["benchmark_call"].keywords["arguments"]["softmax_scale"]),
+        )
+
+    monkeypatch.setattr(module.varlen, "plan", fake_plan)
+    monkeypatch.setattr(module, "declare", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module.fixtures, "input_factory", lambda *args, **kwargs: None)
+
+    workspace = torch.zeros(64, dtype=torch.uint8)
     template = torch.zeros(4, 2, 3)
     reference = weakref.ref(template)
-    op.q = op.k = op.v = template
-    op.cu = torch.tensor([0, 4], dtype=torch.int32)
-    op.out = torch.empty_strided((4, 2, 3), (8, 3, 1))
-    op.workspace = op.scratch = torch.zeros(64, dtype=torch.uint8)
-    op.plan, op.sink, op.max_seqlen = plan(), None, 4
-    op.functional(session=None)
+    cu_template = torch.tensor([0, 4], dtype=torch.int32)
+    op = module.PreparedVarlenAttention(
+        template, template, template, cu_template, torch.empty_strided((4, 2, 3), (8, 3, 1)),
+        session=None, workspace=workspace, name="varlen.default",
+    ).functional(session=None)
     del template
     assert reference() is None
     seen = []
 
     def execute(q, k, v, cu, *, out, scratch, **kwargs):
-        seen.append((cu.clone(), scratch))
+        seen.append((cu.clone(), scratch, kwargs.get("softmax_scale")))
         out[:2].copy_((q + k + v)[:2])
 
     monkeypatch.setattr(module.varlen, "run_out", execute)
     q = torch.ones(4, 2, 3)
     first = op(q, q * 2, q * 3, torch.tensor([0, 2], dtype=torch.int32))
-    second = op(q * 4, q * 2, q, torch.tensor([0, 1], dtype=torch.int32))
+    unit_scale = module.PreparedVarlenAttention(
+        torch.zeros(4, 2, 3), torch.zeros(4, 2, 3), torch.zeros(4, 2, 3), cu_template,
+        torch.empty_strided((4, 2, 3), (8, 3, 1)), session=None, workspace=workspace,
+        name="varlen.unit", softmax_scale=1.0,
+    ).functional(session=None)
+    second = unit_scale(q * 4, q * 2, q, torch.tensor([0, 1], dtype=torch.int32))
     assert first.stride() == second.stride() == (8, 3, 1)
     assert torch.equal(first[:2], torch.full((2, 2, 3), 6.))
     assert torch.equal(second[:2], torch.full((2, 2, 3), 7.))
     assert not first[2:].count_nonzero() and not second[2:].count_nonzero()
     assert first.data_ptr() != second.data_ptr()
     assert seen[0][1].data_ptr() != seen[1][1].data_ptr()
+    assert captured_scales[0] == pytest.approx(3 ** -0.5)
+    assert captured_scales[1] == 1.0
+    assert seen[0][2] == pytest.approx(3 ** -0.5)
+    assert seen[1][2] == 1.0
     op._finalize_functional()
+    unit_scale._finalize_functional()
     assert op.q is op.out is op.scratch is None
+    assert unit_scale.q is unit_scale.out is unit_scale.scratch is None
+
+
+def test_varlen_validates_max_seqlen_and_softmax_scale():
+    from hyperflare_recipes.components import varlen_attention as module
+
+    q = torch.zeros(4, 2, 3, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    out = torch.empty_like(q)
+    for bad_seqlen in (0, 5, True):
+        with pytest.raises(ValueError, match="maximum attention sequence"):
+            module.PreparedVarlenAttention(
+                q, q, q, cu, out, session=None, workspace=None, name="v", max_seqlen=bad_seqlen
+            )
+    for bad_scale in (0.0, -1.0, float("inf"), float("nan"), True, 1):
+        with pytest.raises(ValueError, match="softmax_scale"):
+            module.PreparedVarlenAttention(
+                q, q, q, cu, out, session=None, workspace=None, name="v", softmax_scale=bad_scale
+            )
 
 
 def test_dense_attention_runtime_cache_lengths_and_lse(monkeypatch):
@@ -99,11 +140,29 @@ def test_window_attention_consumes_runtime_metadata_and_proposals(monkeypatch):
     monkeypatch.setattr(module, "_execute", execute)
     out = op(q, q * 2, q * 3, m, proposal=proposal)
     torch.testing.assert_close(out, q)
+    torch.testing.assert_close(seen[0][0], q)
     torch.testing.assert_close(proposal[0][:, 1], q * 2)
     torch.testing.assert_close(proposal[1][:, 1], q * 3)
     assert seen[0][5] is m.requests and seen[0][9] is m.state_rows
     assert seen[0][1].shape == (6, 1, 4)
+    assert len(seen[0]) == 15
     assert op.arguments is op.proposal is None
+
+    # Explicit softmax_scale scales queries ahead of _execute without changing Query/CONTRACT.
+    op.softmax_scale = 1.0
+    out_unit = op(q, q * 2, q * 3, m, proposal=proposal)
+    torch.testing.assert_close(seen[1][0], q * 2.0)
+    torch.testing.assert_close(out_unit, q * 2.0)
+    assert module.CONTRACT.query_fields == frozenset({"operands", "first_position", "output_gate"})
+
+    bf16_q = torch.ones(2, 1, 256, dtype=torch.bfloat16)
+    bf16_history = torch.zeros(3, 8, 1, 256, dtype=torch.bfloat16)
+    for bad in (0.0, -1.0, float("inf"), float("nan"), True, 1):
+        with pytest.raises(ValueError, match="circular GQA softmax_scale"):
+            module.PreparedWindowAttention(
+                bf16_q, bf16_q, bf16_q, bf16_history, bf16_history, m, bf16_q.clone(),
+                softmax_scale=bad, session=None, workspace=None, name="w",
+            )
 
 
 def test_projection_pending_keeps_every_operand_through_join(monkeypatch):

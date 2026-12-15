@@ -58,7 +58,7 @@ def _ord_u16_to_bf16_u16(ord_u16):
 
 
 @triton.jit
-def _f32_u32_to_ord(u32):
+def f32_u32_to_ord(u32):
     """Map raw FP32 bits to a monotonic uint32 key with +-NaN > +inf and -0.0 == +0.0."""
     is_nan = (u32 & 0x7FFFFFFF) > 0x7F800000
     is_neg = (u32 & 0x80000000) != 0
@@ -66,6 +66,9 @@ def _f32_u32_to_ord(u32):
     ord_val = tl.where(is_neg, u32 ^ 0xFFFFFFFF, u32 ^ 0x80000000)
     ord_val = tl.where(is_neg_zero, 0x80000000, ord_val)
     return tl.where(is_nan, 0xFFFFFFFF, ord_val)
+
+
+_f32_u32_to_ord = f32_u32_to_ord
 
 
 @triton.jit

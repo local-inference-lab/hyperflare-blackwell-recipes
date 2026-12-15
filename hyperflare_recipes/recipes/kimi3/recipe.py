@@ -227,19 +227,6 @@ def _exl3_mxfp8_savings(raw: dict) -> dict[str, int]:
     }
 
 
-def _replicated_dsa_indexer_bytes(raw: dict) -> int:
-    """Per-rank BF16 byte size of replicated DSA indexer weights, or 0 for non-DSA checkpoints."""
-    c = raw.get("text_config", {})
-    if not isinstance(c, dict) or not c.get("index_n_heads"):
-        return 0
-    linear = c.get("linear_attn_config", {})
-    kda_layers = len(linear.get("kda_layers", ())) if isinstance(linear, dict) else 0
-    dsa_layers = max(0, int(c["num_hidden_layers"]) - kda_layers)
-    heads, dim = int(c["index_n_heads"]), int(c["index_head_dim"])
-    hidden, q_lora = int(c["hidden_size"]), int(c["q_lora_rank"])
-    return dsa_layers * 2 * (heads * dim * q_lora + dim * hidden + heads * hidden + 2 * dim)
-
-
 _EXL3_SCOPE_SAVINGS: dict[tuple[str, str], dict[str, int]] = {}
 
 
@@ -312,12 +299,10 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint, *, native: Che
     stored = _exl3_stored_bytes(metadata, quant, replacement.stored_bytes)
     savings = _exl3_mxfp8_savings(raw)
     _EXL3_SCOPE_SAVINGS[(replacement.repository, replacement.revision)] = savings
-    # Indexer tensors are replicated on every rank without sharding; stored counts one copy.
-    extra_replicated_indexer = 7 * _replicated_dsa_indexer_bytes(raw)
     return replace(
         replacement,
         stored_bytes=stored,
-        device_bytes=stored + extra_replicated_indexer + replacement.draft_bytes,
+        device_bytes=stored + replacement.draft_bytes,
         mapped_host_bytes=0,
         expansion_bytes=0,
         scale_compressed_device_bytes={},

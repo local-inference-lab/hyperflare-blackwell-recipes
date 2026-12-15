@@ -86,6 +86,10 @@ def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, targe
     )
 
 
+def tether_nvfp4_head(method, quantization):
+    return method == "tether" and quantization == "nvfp4"
+
+
 def _geometry_for_context(context: ParameterContext):
     if ((context.checkpoint is not None and context.checkpoint.architecture == QWEN4_35B_GEOMETRY.architecture)
             or (context.recipe is not None and context.recipe.name == QWEN4_35B_GEOMETRY.name)):
@@ -105,6 +109,7 @@ class Qwen38Checkpoint(Checkpoint):
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
     mxfp8_lm_head: bool = False
+    fp8_ple: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,6 +219,30 @@ class Qwen38Parameters(RecipeParameters):
             self.tiered_moe_offload.enabled and self.max_concurrency <= 4 and spec.graph_budget is None
         ))
 
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        spec = self.speculation
+        if spec is None:
+            return ()
+        from ignition.components.capacity import parallel_speculative_shapes, speculative_shapes
+
+        slots = self.max_concurrency
+        capacity = spec.effective_token_capacity(slots)
+        if self.packed_verification:
+            return parallel_speculative_shapes(
+                slots, spec.widths, capacity, spec.effective_graph_budget(slots), fixed_width=spec.fixed_width,
+            )
+        return tuple((b, w, b * w) for b, w in speculative_shapes(slots, spec.widths, capacity))
+
+    @property
+    def separate_token_capacity(self) -> int:
+        """Largest standalone prefill, decode or verification graph, excluding mixed graphs."""
+        if self.speculation is None:
+            from ignition.components.capacity import request_capacity
+
+            return max(self.prefill_chunk, request_capacity(self.max_concurrency))
+        return max(self.prefill_chunk, max(p for _, _, p in self.speculative_round_shapes))
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         geometry = _geometry_for_context(context)
@@ -259,10 +288,11 @@ class Qwen38Parameters(RecipeParameters):
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None
-        ) and (self.speculation is None or self.speculation.method != "dflash2"):
-            raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        ) and (self.speculation is None or self.speculation.method not in ("dflash2", "tether")):
+            raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2 or tether")
         if (
             self.draft_quantization.draft_head_quantization is not None
+            and not tether_nvfp4_head(self.speculation.method, self.draft_quantization.draft_head_quantization)
             and isinstance(context.checkpoint, Qwen38Checkpoint)
             and context.checkpoint.mxfp8_lm_head
         ):
@@ -378,6 +408,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
         ))
+    elif speculation is not None and speculation.method == "tether":
+        draft_snapshot = Path(plan.parameters.draft_checkpoint).expanduser().resolve(strict=True)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -495,6 +527,7 @@ def inspect_replacement(metadata, replacement):
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
         mxfp8_lm_head=mxfp8_lm_head,
+        fp8_ple=ple_fp8,
     )
 
 
@@ -571,6 +604,70 @@ RECIPE = Recipe(
     image_bytes=32 << 20,
 )
 
+
+@dataclass(frozen=True)
+class Qwen4Parameters(Qwen38Parameters):
+    """Tether reads full, unsharded target KV and recurrent state on Qwen4."""
+
+    draft_checkpoint: str | None = param(
+        None, flag="--draft-checkpoint", metavar="PATH", value_type=str,
+        group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True, help="local Qwen4 Tether checkpoint directory (set proposal count with --mtp-draft-tokens)",
+    )
+    draft_projection_quantization: str | None = param(
+        None, flag="--draft-projection-quantization", choices=("nvfp4",),
+        group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True, help="pack Tether backbone projections as NVFP4 during preparation",
+    )
+    tether_ple: bool = param(
+        False, flag="--tether-ple", group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True, help="read the target n-gram embeddings for the pending Tether token",
+    )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        size = super().adjust_weights_bytes(weights_bytes, context)
+        if self.speculation is None or self.speculation.method != "tether":
+            return size
+        g = QWEN4_35B_GEOMETRY
+        if self.tether_ple:
+            # Helios validates every table against the largest packed graph,
+            # even when the draft lookup needs only one row per request.
+            fp8 = isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.fp8_ple
+            size += g.ple_staging_bytes(self.separate_token_capacity, fp8=fp8)
+        if self.draft_quantization.draft_head_quantization == "nvfp4":
+            # TP1 has 128-aligned vocabulary rows, one scale per 16 values and one FP32 gain.
+            size += g.vocab_size * (g.hidden_size // 2 + g.hidden_size // 16) + 4
+        return size
+
+    def filter_world_sizes(self, world_sizes, context):
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if self.speculation is not None and self.speculation.method == "tether":
+            return tuple(n for n in sizes if n == 1)
+        return sizes
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.speculation is None or self.speculation.method != "tether":
+            if self.draft_checkpoint is not None or self.draft_projection_quantization or self.tether_ple:
+                raise UsageError("Tether draft options require --speculative-method tether")
+            return
+        from hyperflare_recipes.components.tether_geometry import TetherConfig
+
+        try:
+            TetherConfig.validate_world_size(context.world_size)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
+        if not self.draft_checkpoint:
+            raise UsageError("Tether requires --draft-checkpoint PATH")
+        directory = Path(self.draft_checkpoint).expanduser()
+        from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
+        if not has_draft_checkpoint_files(directory):
+            raise UsageError("Tether requires config.json and model.safetensors in --draft-checkpoint")
+        if self.online_mxfp8.enabled and self.draft_projection_quantization:
+            raise UsageError("choose one Tether projection format with --online-mxfp8 or --draft-projection-quantization")
+
+
 QWEN4_35B_RECIPE = Recipe(
     name="qwen4_35b",
     served_model_name="Qwen4-35B-A3B",
@@ -597,7 +694,7 @@ QWEN4_35B_RECIPE = Recipe(
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,
     page_tokens=64,
-    parameters=Qwen38Parameters(
+    parameters=Qwen4Parameters(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
@@ -608,7 +705,7 @@ QWEN4_35B_RECIPE = Recipe(
             packed_verification=True,
             graph_budget=64,
             method="mtp",
-            supported_methods=("mtp", "dflash2"),
+            supported_methods=("mtp", "dflash2", "tether"),
         ),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
@@ -641,6 +738,13 @@ QWEN4_35B_RECIPE = Recipe(
                   vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
     }),
     speculative_methods=MappingProxyType({
+        # Ignition requires a cost row for every recipe TP size. Tether admits only TP1.
+        "tether": SpeculativeMethod(MappingProxyType({
+            n: _costs(row, page, _GRAPH_BYTES_QWEN4_35B[n] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=n)
+            for n, row, page in ((1, 68_860_672, 69_632), (2, 34_618_112, 36_864), (4, 17_660_672, 36_864))
+        }), draft_bytes=1_040_874_144, label="Tether", mixed_prefill=False),
         "dflash2": SpeculativeMethod(MappingProxyType({
             1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10,
                       vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,

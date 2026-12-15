@@ -63,7 +63,8 @@ def test_method_costs_and_rebuild_metadata(monkeypatch):
     assert dflash.costs.state_row_bytes == 142_821_120
     assert dflash.costs.page_bytes == 12 * 69_632
     assert mtp.costs.page_bytes == 13 * 69_632
-    assert dflash.weights_bytes - mtp.weights_bytes == 1_206_140_008 - model.checkpoint.draft_bytes
+    draft_bytes = model.recipe.speculative_methods["dflash2"].draft_bytes
+    assert dflash.weights_bytes - mtp.weights_bytes == draft_bytes - model.checkpoint.draft_bytes
     assert replace(dflash, parameters=replace(dflash.parameters, force_moe_decode_a16=True)).parameters.force_moe_decode_a16
     assert dflash.to_dict()["speculation"]["method"] == "dflash2"
     monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")

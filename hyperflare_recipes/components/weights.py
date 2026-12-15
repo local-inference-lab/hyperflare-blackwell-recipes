@@ -196,10 +196,30 @@ class SharedColumnReads:
         self.rank, self.world = dist.get_rank(group), dist.get_world_size(group)
         self.capacity = capacity
         self.pointer = peer_storage.cudaMalloc(capacity)
-        handles = [None] * self.world
-        dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
-        self.bases = [self.pointer if rank == self.rank else peer_storage.cudaIpcOpenMemHandleBytes(handle)
-                      for rank, handle in enumerate(handles)]
+        opened: list[int] = []
+        try:
+            handles = [None] * self.world
+            dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
+            self.bases = []
+            for rank, handle in enumerate(handles):
+                if rank == self.rank:
+                    self.bases.append(self.pointer)
+                else:
+                    peer_ptr = peer_storage.cudaIpcOpenMemHandleBytes(handle)
+                    opened.append(peer_ptr)
+                    self.bases.append(peer_ptr)
+        except BaseException:
+            for peer_ptr in opened:
+                try:
+                    peer_storage.cudaIpcCloseMemHandle(peer_ptr)
+                except Exception:
+                    pass
+            try:
+                peer_storage.cudaFree(self.pointer)
+            finally:
+                self.pointer = None
+                self.bases = []
+            raise
 
     def reader(self, index):
         return index % self.world
@@ -241,7 +261,8 @@ class SharedColumnReads:
                 if begin >= rows:
                     break
                 count = min(block, rows - begin)
-                out[begin:begin + count].copy_(self.view(reader, 0, (count, width), source.dtype)[:, first:last])
+                if last > first:
+                    out[begin:begin + count].copy_(self.view(reader, 0, (count, width), source.dtype)[:, first:last])
             self.exchange()
         record_numeric_tensor(out)
         return out
@@ -255,12 +276,17 @@ class SharedColumnReads:
         dist.barrier(group=self.group)
 
     def close(self):
+        if self.pointer is None and not self.bases:
+            return
         self.exchange()
-        for rank, base in enumerate(self.bases):
-            if rank != self.rank:
+        bases, self.bases = self.bases, []
+        for rank, base in enumerate(bases):
+            if rank != self.rank and base is not None:
                 self.peer_storage.cudaIpcCloseMemHandle(base)
         self.exchange()
-        self.peer_storage.cudaFree(self.pointer)
+        pointer, self.pointer = self.pointer, None
+        if pointer is not None:
+            self.peer_storage.cudaFree(pointer)
 
 
 def _record_nvfp4_linear_provenance(values, prefix, *, r0, r1, c0, c1):
@@ -681,6 +707,72 @@ def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
     padded = (columns + 127) // 128 * 128
     source = weight if columns == padded else torch.nn.functional.pad(weight, (0, padded - columns))
     return MXFP8LinearWeight(quantize_mxfp8_rows_torch(source, retain_scale_rows=retain_scale_rows, allocate=persistent_empty), columns, padded, rows)
+
+
+def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):
+    """Convert a BF16 projection to b12x Q8_0 block storage during loading.
+
+    b12x's ``q8_0`` weight stores GGML blocks of one FP16 scale and 32 INT8
+    values per 32 input columns. The installed b12x exposes no BF16 block
+    encoder, so this function encodes those blocks and delegates the resident
+    packed layout to :func:`b12x.gemm.blockscaled.pack_weight`, which owns the
+    retiling and the packed-weight class.
+
+    Each block scale is ``max(abs(block)) / 127`` rounded to FP16, and the
+    stored values are rounded against that stored scale, so decoding the block
+    reproduces the quantization the GEMM consumes. Blocks whose stored scale is
+    zero, including FP16 underflow, carry zero values. The packed weight keeps
+    the logical geometry: b12x's Q8_0 storage has no input-width padding.
+
+    ``chunk_rows`` bounds the conversion's FP32 working tensors, which are four
+    times the BF16 source. A whole-matrix conversion of Mini's 201,024 x 2,304
+    vocabulary head reaches about 6 GiB of FP32 temporaries, and the caching
+    allocator keeps the blocks of the released conversion reserved for the rest
+    of the load: that reservation measured 11.5 GiB of the 32 GiB card during a
+    q8-all export, and ``torch.cuda.empty_cache()`` returned none of it, so the
+    raw VMM allocations of the loader could not use it. Every step below is
+    elementwise or per-block, so a chunk boundary cannot change a stored scale
+    or value.
+    """
+    import torch
+    from b12x.gemm.blockscaled import pack_weight
+
+    if (weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda
+            or min(weight.shape) <= 0 or weight.shape[1] % 32 or weight.shape[0] % 8):
+        raise ValueError("Q8_0 conversion requires a BF16 CUDA matrix with a 32-aligned input width"
+                         f" and an 8-aligned output row count, got {tuple(weight.shape)}")
+    if type(chunk_rows) is not int or chunk_rows < 1:
+        raise ValueError("Q8_0 conversion requires a positive integer chunk_rows")
+    if not bool(torch.isfinite(weight).all()):
+        raise ValueError("Q8_0 conversion requires finite BF16 weights")
+    rows, columns = weight.shape
+    per_row = columns // 32
+    blocks = torch.empty((rows, per_row, 34), dtype=torch.uint8, device=weight.device)
+    for start in range(0, rows, chunk_rows):
+        stop = min(start + chunk_rows, rows)
+        count = stop - start
+        source = weight[start:stop].float().reshape(count, per_row, 32)
+        amax = source.abs().amax(-1)
+        scale = (amax / 127).to(torch.float16)
+        if not bool(torch.isfinite(scale).all()):
+            raise ValueError("Q8_0 conversion requires block scales representable in FP16")
+        stored = scale.float()
+        divisor = torch.where(stored > 0, stored, torch.ones_like(stored))
+        scaled = source / divisor[..., None]
+        values = (torch.sign(scaled) * torch.floor(scaled.abs() + .5)).clamp(-127, 127)
+        values = torch.where(stored[..., None] > 0, values, torch.zeros_like(values))
+        blocks[start:stop, ..., :2] = scale.view(torch.uint8).reshape(count, per_row, 2)
+        blocks[start:stop, ..., 2:] = values.to(torch.int8).view(torch.uint8)
+    return pack_weight(blocks, recipe="q8_0", allocate=persistent_empty if allocate is None else allocate)
+
+
+def quantize_bf16_linear_as(weight, *, codec):
+    """Convert a BF16 projection to the block storage `codec` names."""
+    if codec == "mxfp8":
+        return quantize_bf16_linear_as_mxfp8(weight)
+    if codec == "q8_0":
+        return quantize_bf16_linear_as_q8_0(weight)
+    raise ValueError(f"unsupported online conversion codec: {codec!r}")
 
 
 def _read_mode():
@@ -1865,6 +1957,7 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
+        shared_columns=None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -1897,7 +1990,7 @@ class DirectWeightLoader:
                         scale_name=scale_name)
         if not any(encoded) and scale_compression is None:
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
-                                         projection_names=projection_names)
+                                         projection_names=projection_names, shared_columns=shared_columns)
         if any(encoded) and not all(encoded):
             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
@@ -1912,7 +2005,7 @@ class DirectWeightLoader:
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
-                scale_scratch=scale_scratch[key])
+                scale_scratch=scale_scratch[key], shared_columns=shared_columns)
         up, gate, down = projection_names
         return self.load_mxfp4_csf_experts(prefixes, **geometry,
             scale_scratch=scale_scratch[key], projection_names=(gate, up, down))

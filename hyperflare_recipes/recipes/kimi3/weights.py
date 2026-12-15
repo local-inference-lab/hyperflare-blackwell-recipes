@@ -42,6 +42,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
              online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
+             draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
              replicate_routers=False):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
@@ -115,6 +116,8 @@ class ModelWeights:
                 from hyperflare_recipes.recipes.kimi31.dspark_weights import DraftWeights
 
                 draft_spec = MLADraftConfig.load(draft_checkpoint, config)
+                if draft_kv_dtype is not None:
+                    draft_spec = replace(draft_spec, kv_dtype=draft_kv_dtype)
                 draft_args = dict(target_embedding=embedding)
             config = replace(config, draft=draft_spec)
             draft = DraftWeights.load(draft_checkpoint, config, device, shard, target_head=head, progress=progress,

@@ -217,7 +217,15 @@ def create_result_broadcast_runtime(group, device, *, layouts, ipc=None):
         columns=256 * dist.get_world_size(group), ipc=ipc)
 
 
-def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=None, element_bytes=2):
+def create_dma_all_reduce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    ipc=None,
+    element_bytes=2,
+):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
     from b12x.comm.pcie import DmaAllReduce
 
@@ -225,7 +233,12 @@ def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
+    return DmaAllReduce(
+        exchange_group=group,
+        device=device,
+        max_bytes=max_tokens * hidden_size * element_bytes,
+        ipc=ipc,
+    )
 
 
 def create_prefill_dma_all_reduce_runtime(
@@ -1758,9 +1771,21 @@ class PreparedChunkedAllReduce:
 
             if isinstance(runtime, pcie.DmaAllReduce):
                 row_bytes = source[0].numel() * source.element_size()
-                step = min(rows, runtime.max_bytes // row_bytes)
+                ar_max = getattr(runtime, "all_reduce_max_bytes", None)
+                ar_max_bytes = runtime.max_bytes if ar_max is None else ar_max
+                if ar_max_bytes <= 0:
+                    raise ValueError(
+                        f"DmaAllReduce runtime does not support all_reduce (all_reduce_max_bytes={ar_max_bytes})"
+                    )
+                step = min(rows, ar_max_bytes // row_bytes)
+                if step < 1:
+                    raise ValueError(
+                        f"one reduction row ({row_bytes} bytes) exceeds DmaAllReduce all_reduce capacity ({ar_max_bytes} bytes)"
+                    )
                 while step > 1 and not runtime.should_allreduce(source[:step]):
                     step -= 1
+                if not runtime.should_allreduce(source[:step]):
+                    raise ValueError("DmaAllReduce runtime rejected even a single reduction row")
             else:
                 # One-shot pools answer through their stream channel; hierarchical runtimes directly.
                 accepts = (runtime.for_stream().should_allreduce

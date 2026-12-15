@@ -19,11 +19,14 @@ from hyperflare_recipes.recipes.kimi31.recipe import RECIPE as KIMI31
 
 def _write_exl3_dir(directory, *, weight_file_bytes=796_967_521_440, bad_manifest=False):
     directory.mkdir(parents=True, exist_ok=True)
+    dsa_layers = [*range(4, 93, 4), 93]
     (directory / "config.json").write_text(json.dumps({
         "architectures": ["KimiK31ForConditionalGeneration"],
+        "model_type": "kimi_k31",
         "text_config": {
             "quantization_config": {
                 "quant_method": "exl3",
+                "dense_format": "bf16",
                 "exl3": {
                     "manifest": "exl3-manifest.json",
                     "weight_file_bytes": weight_file_bytes,
@@ -33,14 +36,23 @@ def _write_exl3_dir(directory, *, weight_file_bytes=796_967_521_440, bad_manifes
             "num_hidden_layers": 93,
             "num_attention_heads": 64,
             "q_lora_rank": 1536,
-            "index_n_heads": 32,
-            "index_head_dim": 128,
+            "dsa_config": {
+                "index_num_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+                "dsa_layers": dsa_layers,
+            },
             "first_k_dense_replace": 1,
             "num_shared_experts": 1,
             "moe_intermediate_size": 1024,
             "linear_attn_config": {
                 "num_heads": 64,
-                "kda_layers": list(range(69)),
+                "kda_layers": [i for i in range(1, 94) if i not in dsa_layers],
+                "full_attn_layers": dsa_layers,
             },
         },
     }))
@@ -56,6 +68,22 @@ def _write_exl3_dir(directory, *, weight_file_bytes=796_967_521_440, bad_manifes
             "kind": "exl3-manifest",
             "layers": {"1": {"file": "exl3-experts-layer-001.safetensors"}},
         }))
+
+
+def test_kimi31_exl3_plan_keeps_one_bf16_indexer_per_rank(tmp_path):
+    _write_exl3_dir(tmp_path)
+    checkpoint = registry.resolve(str(tmp_path), recipes=(KIMI31,)).checkpoint
+    gpus = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i:04d}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(8)
+    )
+    params = replace(KIMI31.parameters, max_concurrency=4, speculation=None)
+    plan = planning.fit(KIMI31, checkpoint, gpus, parameters=params, reserve_bytes=0)
+
+    # Each sparse layer keeps the query, key and score projections and both key norm vectors.
+    indexer = 24 * 2 * (4096 * 1536 + 128 * 7168 + 32 * 7168 + 2 * 128)
+    sharded = checkpoint.stored_bytes - indexer
+    assert plan.weights_bytes == -(-sharded // len(gpus)) + indexer
 
 
 def test_kimi31_exl3_replacement_inspection_and_csf_rejection(tmp_path):

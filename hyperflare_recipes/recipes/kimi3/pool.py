@@ -24,8 +24,9 @@ def page_specs(config):
             if kind == "dsa":
                 yield f"layer{index}.indexer", (PAGE_TOKENS * (config.dsa.head_dim + 4),)
     if config.draft is not None and config.draft.window is None:
+        element_bytes = {"fp8": 1, "bf16": 2}[config.draft.kv_dtype]
         for index in range(config.draft.layers):
-            yield f"draft{index}.latent", (PAGE_TOKENS * RECORD_BYTES * 2,)
+            yield f"draft{index}.latent", (PAGE_TOKENS * RECORD_BYTES * element_bytes,)
 
 
 def page_bytes(config):
@@ -61,8 +62,11 @@ def continuation_layout(config, world_size, *, speculative_tokens=0):
 class ContinuationPool(PagedStateStorage):
     @classmethod
     def for_model(cls, config, world_size, slots, pages, device, *, speculative_tokens=0, **kwargs):
-        return cls.allocate(continuation_layout(config, world_size, speculative_tokens=speculative_tokens),
-                            page_specs(config), slots, pages, device, **kwargs)
+        specs = tuple(page_specs(config))
+        return cls.allocate(
+            continuation_layout(config, world_size, speculative_tokens=speculative_tokens), specs, slots, pages, device,
+            pinned_pages=(name for name, _ in specs if name.endswith(".indexer")), **kwargs,
+        )
 
     def recurrent(self, layer):
         return DeltaState(self.reserved_region(f"layer{layer}.convolution"), self.reserved_region(f"layer{layer}.recurrent"))
@@ -75,7 +79,10 @@ class ContinuationPool(PagedStateStorage):
         return self.pages[f"layer{layer}.indexer"].view(-1, 64, 132)
 
     def draft_attention(self, layer):
-        return self.pages[f"draft{layer}.latent"].view(torch.bfloat16).view(-1, PAGE_TOKENS, RECORD_BYTES)
+        page = self.pages[f"draft{layer}.latent"]
+        dtype = {PAGE_TOKENS * RECORD_BYTES: torch.float8_e4m3fn,
+                 PAGE_TOKENS * RECORD_BYTES * 2: torch.bfloat16}[page.shape[1]]
+        return page.view(dtype).view(page.shape[0], PAGE_TOKENS, RECORD_BYTES)
 
     def share_pages(self, storage, group):
         """Every rank's address of each MLA layer's page pool, {layer: [world] int64}, mapped through CUDA IPC.

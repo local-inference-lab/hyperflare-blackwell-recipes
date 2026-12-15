@@ -320,10 +320,12 @@ def test_prequantized_wo_prepare_owners_respects_scratch_arena(monkeypatch, use_
         assert weights in prepare_call.owners
 
     benchmark_call = captured["benchmark_call"](fake_state)
-    # Benchmark trials keep their allocated inputs and output alive until trial close.
+    # Benchmark trials keep their shared fixture holder (and its tensors) alive until trial close.
     assert weights in benchmark_call.owners
-    assert any(isinstance(o, torch.Tensor) and o.shape == val_shape for o in benchmark_call.owners)
-    assert any(isinstance(o, torch.Tensor) and o.shape == (tokens, hidden) for o in benchmark_call.owners)
+    holder = benchmark_call.owners[0]
+    assert isinstance(holder, attention_output._BenchmarkFixture)
+    assert any(isinstance(o, torch.Tensor) and o.shape == val_shape for o in holder.items)
+    assert any(isinstance(o, torch.Tensor) and o.shape == (tokens, hidden) for o in holder.items)
 
 
 @pytest.mark.parametrize("missing_attr", ["run_prequantized_out", "input_rows_from_bases", "input_storage_shapes"])

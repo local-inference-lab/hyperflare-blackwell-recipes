@@ -12,6 +12,9 @@ from hyperflare_recipes.components.linear import QuantizedProjection, Unquantize
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+from hyperflare_recipes.components.wide_paged_decode import PreparedWidePagedDecode
+from hyperflare_recipes.components.window_attention import PreparedWindowAttention, commit_circular_kv
+from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 
@@ -81,33 +84,33 @@ class PreparedAttention:
         cache_metadata,
         unit_scale: torch.Tensor,
         k_descale: torch.Tensor,
+        frozen_kv: bool = False,
     ):
         self.layer = layer
         self.config = config
+        self.mode = mode
+        self.frozen_kv = frozen_kv
         self.eps = config.rms_norm_eps
         self.is_sliding = config.is_sliding(layer)
         self.shared_kv = config.is_kv_shared(layer)
+        self.is_sliding_donor = self.is_sliding and not self.shared_kv and layer == config.sliding_donor_layer
+        self.window = config.sliding_window
         self.heads = config.local_heads(shard)
         self.kv_heads = config.local_kv_heads(layer, shard)
         self.dim = config.layer_head_dim(layer)
         tokens = source.shape[0]
 
         batch = metadata.lengths.numel()
+        if mode not in ("prefill", "extend") and tokens % batch != 0:
+            raise ValueError("Gemma 4 decode/verify attention requires tokens divisible by batch")
         width = 1 if mode in ("prefill", "extend") else tokens // batch
-        gqa_group = self.heads // self.kv_heads
-        q_cap = (
-            tokens
-            if self.is_sliding or mode in ("prefill", "extend")
-            else batch * max(width, (32 // gqa_group) + 1, 2)
-        )
 
         def zeros(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "attention." + role, shape, dtype, source.device)
 
         self.q_norm = weights["q_norm"]
         self.q_raw = zeros("q_raw", (tokens, self.heads * self.dim))
-        self.q_full = zeros("q_full", (q_cap, self.heads, self.dim))
-        self.q = self.q_full[:tokens]
+        self.q = zeros("q", (tokens, self.heads, self.dim))
         self.attended = zeros("attended", (tokens, self.heads * self.dim))
         self.partial_output = zeros("partial_output", (tokens, config.hidden))
         self.output = zeros("output", (tokens, config.hidden))
@@ -148,42 +151,85 @@ class PreparedAttention:
             else:
                 self.v_raw = self.k_raw
 
+        self.staging = None
+        self.staged_pages = None
+        self.history_key = None
+        self.history_value = None
+        kv_dtype = pool.kv_dtype
+        is_bf16_kv = kv_dtype == torch.bfloat16
+        k_descale_arg = None if is_bf16_kv else k_descale
+        unit_scale_arg = None if is_bf16_kv else unit_scale
+        self.prefill_query_scale = math.sqrt(self.dim) if is_bf16_kv else None
         if self.is_sliding:
-            key_cache, value_cache = pool.attention(layer, config, shard=shard)
-            self.writer = None
-            if not self.shared_kv:
-                self.value = zeros("value", (tokens, self.kv_heads, self.dim))
-                self.writer = PreparedPagedKVWriter(
-                    self.key,
-                    self.value,
-                    key_cache,
-                    value_cache,
-                    cache_metadata.slots,
-                    session=session,
-                    name=name + ".cache_write",
-                    k_scale=unit_scale,
-                    v_scale=unit_scale,
-                    caller_owned_placeholders=True,
+            history_key, history_value = pool.attention(layer, config, shard=shard)
+            self.history_key, self.history_value = history_key, history_value
+            if mode == "prefill":
+                from .config import PAGE_TOKENS
+
+                if batch != 1:
+                    raise ValueError("Gemma 4 sliding prefill requires batch size 1")
+                pages = (tokens + self.window + PAGE_TOKENS - 1) // PAGE_TOKENS
+                staged_key = zeros("staged_key", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=kv_dtype)
+                staged_value = zeros("staged_value", (pages, PAGE_TOKENS, self.kv_heads, self.dim), dtype=kv_dtype)
+                staged_lengths = zeros("staged_lengths", (batch,), dtype=torch.int32)
+                self.staged_pages = persistent_copy(
+                    torch.arange(pages, dtype=torch.int32, device=source.device).view(batch, -1)
                 )
-            self.attention = PreparedPagedAttention(
-                self.q,
-                key_cache,
-                value_cache,
-                metadata.page_table,
-                cache_metadata.lengths,
-                metadata.query_start_loc,
-                self.attended.view(tokens, self.heads, self.dim),
-                mode=mode,
-                window=config.sliding_window - 1,
-                width=width,
-                session=session,
-                name=name + ".attention",
-                workspace=workspace,
-                caller_owned_placeholders=True,
-                tuning_page_count=int(pool.memory_capacity[1].item()),
-                k_descale=k_descale,
-                v_descale=unit_scale,
-            )
+                if not self.shared_kv:
+                    self.value = zeros("value", (tokens, self.kv_heads, self.dim))
+                    self.staging = PreparedWindowStaging(
+                        history_key,
+                        history_value,
+                        self.key,
+                        self.value,
+                        staged_key,
+                        staged_value,
+                        metadata,
+                        session=session,
+                        name=name + ".window_stage",
+                    )
+                self.attention = PreparedPagedAttention(
+                    self.q,
+                    staged_key,
+                    staged_value,
+                    self.staged_pages,
+                    staged_lengths,
+                    metadata.query_start_loc,
+                    self.attended.view(tokens, self.heads, self.dim),
+                    mode="prefill",
+                    window=self.window - 1,
+                    width=1,
+                    session=session,
+                    name=name + ".attention",
+                    workspace=workspace,
+                    caller_owned_placeholders=True,
+                    tuning_page_count=pages,
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
+                )
+            elif mode in ("decode", "verify"):
+                if not self.shared_kv:
+                    self.value = zeros("value", (tokens, self.kv_heads, self.dim))
+                    key_decl, value_decl = self.key, self.value
+                else:
+                    shared_key = zeros("shared_key", (tokens, self.kv_heads, self.dim))
+                    shared_value = zeros("shared_value", (tokens, self.kv_heads, self.dim))
+                    key_decl, value_decl = shared_key, shared_value
+                self.attention = PreparedWindowAttention(
+                    self.q,
+                    key_decl,
+                    value_decl,
+                    history_key,
+                    history_value,
+                    metadata,
+                    self.attended.view(tokens, self.heads, self.dim),
+                    softmax_scale=1.0,
+                    session=session,
+                    workspace=workspace,
+                    name=name + ".attention",
+                )
+            else:
+                raise ValueError(f"Gemma 4 circular sliding attention does not support mode={mode!r}")
         else:
             key_cache, value_lo_cache, value_hi_cache = pool.attention(layer, config, shard=shard)
             half_dim = self.dim // 2
@@ -200,8 +246,8 @@ class PreparedAttention:
                     cache_metadata.slots,
                     session=session,
                     name=name + ".cache_write_v",
-                    k_scale=unit_scale,
-                    v_scale=unit_scale,
+                    k_scale=unit_scale_arg,
+                    v_scale=unit_scale_arg,
                     caller_owned_placeholders=True,
                 )
                 self.writer_k = PreparedPagedKVWriter(
@@ -212,101 +258,181 @@ class PreparedAttention:
                     cache_metadata.slots,
                     session=session,
                     name=name + ".cache_write_k",
-                    k_scale=unit_scale,
-                    v_scale=unit_scale,
+                    k_scale=unit_scale_arg,
+                    v_scale=unit_scale_arg,
                     caller_owned_placeholders=True,
                 )
-            self.attended_lo_full = zeros("attended_lo_full", (q_cap, self.heads, half_dim))
-            self.attended_hi_full = zeros("attended_hi_full", (q_cap, self.heads, half_dim))
-            self.attended_lo = self.attended_lo_full[:tokens]
-            self.attended_hi = self.attended_hi_full[:tokens]
-            self.attention_lo = PreparedPagedAttention(
-                self.q_full,
-                key_cache,
-                value_lo_cache,
-                metadata.page_table,
-                cache_metadata.lengths,
-                metadata.query_start_loc,
-                self.attended_lo_full,
-                mode="prefill",
-                window=-1,
-                width=1,
-                session=session,
-                name=name + ".attention_lo",
-                workspace=workspace,
-                caller_owned_placeholders=True,
-                tuning_page_count=int(pool.memory_capacity[1].item()),
-                k_descale=k_descale,
-                v_descale=unit_scale,
-            )
-            self.attention_hi = PreparedPagedAttention(
-                self.q_full,
-                key_cache,
-                value_hi_cache,
-                metadata.page_table,
-                cache_metadata.lengths,
-                metadata.query_start_loc,
-                self.attended_hi_full,
-                mode="prefill",
-                window=-1,
-                width=1,
-                session=session,
-                name=name + ".attention_hi",
-                workspace=workspace,
-                caller_owned_placeholders=True,
-                tuning_page_count=int(pool.memory_capacity[1].item()),
-                k_descale=k_descale,
-                v_descale=unit_scale,
-            )
+            self.attention = None
+            self.attention_lo = None
+            self.attention_hi = None
+            if mode in ("prefill", "extend"):
+                self.attended_lo = zeros("attended_lo", (tokens, self.heads, half_dim))
+                self.attended_hi = zeros("attended_hi", (tokens, self.heads, half_dim))
+                self.attention_lo = PreparedPagedAttention(
+                    self.q,
+                    key_cache,
+                    value_lo_cache,
+                    metadata.page_table,
+                    cache_metadata.lengths,
+                    metadata.query_start_loc,
+                    self.attended_lo,
+                    mode="prefill",
+                    window=-1,
+                    width=1,
+                    session=session,
+                    name=name + ".attention_lo",
+                    workspace=workspace,
+                    caller_owned_placeholders=True,
+                    tuning_page_count=int(pool.memory_capacity[1].item()),
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
+                )
+                self.attention_hi = PreparedPagedAttention(
+                    self.q,
+                    key_cache,
+                    value_hi_cache,
+                    metadata.page_table,
+                    cache_metadata.lengths,
+                    metadata.query_start_loc,
+                    self.attended_hi,
+                    mode="prefill",
+                    window=-1,
+                    width=1,
+                    session=session,
+                    name=name + ".attention_hi",
+                    workspace=workspace,
+                    caller_owned_placeholders=True,
+                    tuning_page_count=int(pool.memory_capacity[1].item()),
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
+                )
+            else:
+                self.attention = PreparedWidePagedDecode(
+                    self.q,
+                    key_cache,
+                    value_lo_cache,
+                    value_hi_cache,
+                    metadata.page_table,
+                    cache_metadata.lengths,
+                    metadata.query_start_loc,
+                    self.attended.view(tokens, self.heads, self.dim),
+                    width=width,
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
+                    softmax_scale=1.0 if is_bf16_kv else None,
+                    session=session,
+                    workspace=workspace,
+                    name=name + ".attention",
+                    tuning_page_count=int(pool.memory_capacity[1].item()),
+                )
 
-        self.q_cap = q_cap
         for projection in (self.q_proj, self.o_proj, self.k_proj, self.v_proj):
             if projection is not None:
                 projection.functional(session=session)
         self.reduce.functional(session=session)
-        for field in ("writer", "writer_v", "writer_k"):
+        if self.staging is not None:
+            self.staging = self.staging.functional(session=session)
+        for field in ("writer_v", "writer_k"):
             operation = getattr(self, field, None)
             if operation is not None:
                 setattr(self, field, operation.functional())
-        for field in ("attention", "attention_lo", "attention_hi"):
+        if getattr(self, "attention", None) is not None:
+            if isinstance(self.attention, PreparedWindowAttention):
+                self.attention = self.attention.functional(session=session)
+            elif self.is_sliding:
+                self.attention = self.attention.functional(
+                    session=session,
+                    k_cache=None,
+                    v_cache=None,
+                    page_table=None,
+                    cache_seqlens=None,
+                    cu_seqlens_q=None,
+                )
+            else:
+                self.attention = self.attention.functional(
+                    session=session,
+                    page_table=None,
+                    cache_seqlens=None,
+                    cu_seqlens_q=None,
+                )
+        for field in ("attention_lo", "attention_hi"):
             operation = getattr(self, field, None)
             if operation is not None:
                 setattr(self, field, operation.functional(session=session, page_table=None,
                     cache_seqlens=None, cu_seqlens_q=None))
-        for field in ("q_raw", "q_full", "q", "attended", "partial_output", "output", "k_raw", "key",
-                      "v_raw", "value", "value_lo", "value_hi", "attended_lo_full", "attended_hi_full",
-                      "attended_lo", "attended_hi"):
+        for field in ("q_raw", "q", "attended", "partial_output", "output", "k_raw", "key",
+                      "v_raw", "value", "value_lo", "value_hi", "attended_lo", "attended_hi"):
             if hasattr(self, field):
                 setattr(self, field, None)
 
-    def __call__(self, source, cos, sin, *, metadata, cache_metadata):
+    def _project_kv(self, source, cos, sin, tokens):
+        k_raw = self.k_proj(source)
+        v_raw = k_raw if self.v_proj is None else self.v_proj(source)
+        k = rms_norm(k_raw.view(tokens, self.kv_heads, self.dim), self.k_norm, self.eps)
+        key = apply_rotary_pos_emb(k, cos, sin)
+        value = rms_norm_no_scale(v_raw.view(tokens, self.kv_heads, self.dim), self.eps)
+        return key, value
+
+    def __call__(self, source, cos, sin, *, metadata, cache_metadata, sliding_donor=None, deferred_sliding=None):
         tokens = source.shape[0]
         raw = self.q_proj(source)
         q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
         query = apply_rotary_pos_emb(q, cos, sin)
-        if not self.shared_kv:
-            k_raw = self.k_proj(source)
-            v_raw = k_raw if self.v_proj is None else self.v_proj(source)
-            k = rms_norm(k_raw.view(tokens, self.kv_heads, self.dim), self.k_norm, self.eps)
-            key = apply_rotary_pos_emb(k, cos, sin)
-            value = rms_norm_no_scale(v_raw.view(tokens, self.kv_heads, self.dim), self.eps)
-            if self.is_sliding:
-                self.writer(key, value, cache_metadata.slots)
+        if self.is_sliding:
+            if self.mode == "prefill":
+                if not self.shared_kv:
+                    key, value = self._project_kv(source, cos, sin, tokens)
+                    staged_key, staged_value = self.staging(key, value, metadata=metadata)
+                else:
+                    staged_key, staged_value = sliding_donor[0], sliding_donor[1]
+                staged_lengths = torch.where(
+                    metadata.lengths > 0, metadata.starts.clamp(max=self.window).int() + metadata.lengths, 0
+                )
+                paged_query = query if self.prefill_query_scale is None else query * self.prefill_query_scale
+                attended = self.attention(
+                    paged_query,
+                    k_cache=staged_key,
+                    v_cache=staged_value,
+                    page_table=self.staged_pages,
+                    cache_seqlens=staged_lengths,
+                    cu_seqlens_q=metadata.query_start_loc,
+                )
+                if not self.shared_kv:
+                    commit_circular_kv(key, value, self.history_key, self.history_value, metadata, metadata.lengths)
+                if self.is_sliding_donor and sliding_donor is not None:
+                    sliding_donor[:] = [staged_key, staged_value]
             else:
+                if not self.shared_kv:
+                    key, value = self._project_kv(source, cos, sin, tokens)
+                elif self.frozen_kv:
+                    key = torch.empty((tokens, self.kv_heads, self.dim), dtype=query.dtype, device=query.device)
+                    value = key
+                else:
+                    key, value = sliding_donor[0], sliding_donor[1]
+                attended = self.attention(query, key, value, metadata)
+                if not self.shared_kv:
+                    if self.mode == "verify" and deferred_sliding is not None:
+                        deferred_sliding.append((self.history_key, self.history_value, key, value))
+                    else:
+                        commit_circular_kv(key, value, self.history_key, self.history_value, metadata, metadata.lengths)
+                if self.is_sliding_donor and sliding_donor is not None:
+                    sliding_donor[:] = [key, value]
+        else:
+            if not self.shared_kv:
+                key, value = self._project_kv(source, cos, sin, tokens)
                 half_dim = self.dim // 2
                 lo, hi = value[:, :, :half_dim].contiguous(), value[:, :, half_dim:].contiguous()
                 self.writer_v(lo, hi, cache_metadata.slots)
                 self.writer_k(key, hi, cache_metadata.slots)
-        arguments = dict(page_table=metadata.page_table, cache_seqlens=cache_metadata.lengths,
-                         cu_seqlens_q=metadata.query_start_loc)
-        if self.is_sliding:
-            attended = self.attention(query, **arguments)
-        else:
-            full_query = torch.zeros((self.q_cap, self.heads, self.dim), dtype=query.dtype, device=query.device)
-            full_query[:tokens].copy_(query)
-            lo = self.attention_lo(full_query, **arguments)[:tokens]
-            hi = self.attention_hi(full_query, **arguments)[:tokens]
-            attended = torch.cat((lo, hi), dim=-1)
+            arguments = dict(page_table=metadata.page_table, cache_seqlens=cache_metadata.lengths,
+                             cu_seqlens_q=metadata.query_start_loc)
+            if self.attention is not None:
+                attended = self.attention(query, **arguments)
+            else:
+                paged_query = query if self.prefill_query_scale is None else query * self.prefill_query_scale
+                lo = self.attention_lo(paged_query, **arguments)
+                hi = self.attention_hi(paged_query, **arguments)
+                attended = torch.cat((lo, hi), dim=-1)
         return self.reduce(self.o_proj(attended.reshape(tokens, -1)))
 
 

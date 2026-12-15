@@ -289,12 +289,13 @@ def test_feature_probes_fall_back_cleanly_on_unmodified_base_b12x(monkeypatch):
 @pytest.mark.parametrize(
     ("rows", "head_dim", "expected"),
     [
-        # q_b (head_dim=512): ON for M <= 1024, OFF for M > 1024
+        # q_b (head_dim=512): ON for M <= 1280, OFF for M > 1280
         (32, 512, True),
         (128, 512, True),
         (512, 512, True),
         (1024, 512, True),
-        (1025, 512, False),
+        (1280, 512, True),
+        (1281, 512, False),
         (2048, 512, False),
         (4096, 512, False),
         # index_q (head_dim=128): ON for M <= 128, OFF for M > 128
@@ -424,6 +425,93 @@ def test_register_dense_gemm_rope_respects_regimes_and_rejects_incompatible_lowe
         (32, 128),
         (128, 128),
     ]
+
+
+def test_encoded_dense_rope_numerical_parity_at_1280_rows(monkeypatch):
+    """Dense Q-RoPE at rows=1280 (DENSE_ROPE_MAX_ROWS_QB) matches unfused MXFP8 GEMM + rotary bit-for-bit."""
+    rows, k, head_dim, heads, rope_dim = dense_epilogues.DENSE_ROPE_MAX_ROWS_QB, 128, 512, 2, 64
+    assert rows == 1280
+    assert dense_epilogues.should_fuse_dense_rope(rows, head_dim=head_dim, rope_dim=rope_dim) is True
+    n = heads * head_dim
+
+    gen = torch.Generator().manual_seed(1280)
+    a_bf16 = (torch.randn((rows, k), dtype=torch.float32, generator=gen) * 0.5).to(torch.bfloat16)
+    w_bf16 = (torch.randn((n, k), dtype=torch.float32, generator=gen) * 0.25).to(torch.bfloat16)
+    a_fp8, a_scale = _reference_quantize_mxfp8_cpu(a_bf16, k)
+    w_fp8, w_scale = _reference_quantize_mxfp8_cpu(w_bf16, k)
+    theta = torch.randn((rows, rope_dim // 2), dtype=torch.float32, generator=gen)
+    angles = torch.cat((torch.cos(theta), torch.sin(theta)), dim=-1).contiguous()
+
+    unfused_gemm = (
+        _reference_dequantize_mxfp8_cpu(a_fp8, a_scale)
+        @ _reference_dequantize_mxfp8_cpu(w_fp8, w_scale).T
+    ).to(torch.bfloat16)
+    expected = _reference_rotate_tail_split(
+        unfused_gemm, angles, head_dim=head_dim, rope_dim=rope_dim
+    )
+
+    mma_a = _pack_mxfp8_scale_mma_cpu(a_scale)
+    mma_w = _pack_mxfp8_scale_mma_cpu(w_scale)
+    seen_shapes = []
+
+    def fake_runner(
+        *,
+        a_tensor_gpu,
+        b_tensor_gpu,
+        sfa_tensor_gpu,
+        sfb_tensor_gpu,
+        c_tensor_gpu,
+        rope_cos_sin_gpu,
+        **_kwargs,
+    ):
+        seen_shapes.append((tuple(a_tensor_gpu.shape), tuple(c_tensor_gpu.shape), tuple(rope_cos_sin_gpu.shape)))
+        a_2d = a_tensor_gpu.squeeze(-1)
+        b_2d = b_tensor_gpu.squeeze(-1)
+        sfa_decoded = _unpack_mxfp8_scale_mma_cpu(
+            sfa_tensor_gpu, a_2d.shape[0], a_2d.shape[1] // 32
+        )
+        sfb_decoded = _unpack_mxfp8_scale_mma_cpu(
+            sfb_tensor_gpu, b_2d.shape[0], b_2d.shape[1] // 32
+        )
+        out = _reference_rotate_tail_split(
+            (
+                _reference_dequantize_mxfp8_cpu(a_2d, sfa_decoded)
+                @ _reference_dequantize_mxfp8_cpu(b_2d, sfb_decoded).T
+            ).to(torch.bfloat16),
+            rope_cos_sin_gpu,
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+        )
+        c_tensor_gpu.squeeze(-1).copy_(out)
+
+    plan_handle = 128077
+    dense_epilogues._DENSE_ROPE_RUNNERS[
+        (plan_handle, head_dim, rope_dim, True, False)
+    ] = DenseRopeRunner(
+        runner=fake_runner,
+        alpha_one=torch.ones((1,), dtype=torch.float32),
+        lowering=_mock_lowering(rows, n, k),
+        rows=rows,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        rope_split=True,
+        rope_inverse=False,
+    )
+    out = torch.empty((rows, n), dtype=torch.bfloat16)
+    dense_epilogues.run_encoded_dense_rope(
+        a_fp8,
+        mma_a,
+        w_fp8,
+        mma_w,
+        out,
+        plan_handle,
+        angles,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+    )
+    assert seen_shapes == [((1280, k, 1), (1280, n, 1), (1280, rope_dim))]
+    assert out.shape == (1280, n)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
 def test_encoded_dense_rope_skips_standalone_rotary_and_matches_zero_ulp(monkeypatch):
@@ -880,7 +968,8 @@ def test_prepared_mlp_fused_swiglu_down_zero_ulp_residual_and_make_fx(monkeypatc
             )
             q, s = _reference_quantize_mxfp8_cpu(mid, query.padded_k)
             values.copy_(q)
-            scale_rows.copy_(s)
+            if getattr(query, "write_scale_rows", True):
+                scale_rows.copy_(s)
             scale_mma.copy_(_pack_mxfp8_scale_mma_cpu(s).view(-1))
 
         def _gemm(a_tensor_gpu, b_tensor_gpu, sfa_tensor_gpu, sfb_tensor_gpu):
@@ -984,6 +1073,7 @@ def test_prepared_mlp_fused_swiglu_down_zero_ulp_residual_and_make_fx(monkeypatc
         swiglu_alpha=1.0,
         swiglu_beta=0.0,
         residual_capable=True,
+        write_scale_rows=False,
     )
     cpu_state = fake_materialize(query, torch.device("cpu"))
     plan._install(
@@ -1578,6 +1668,9 @@ def test_prepared_fused_swiglu_down_uses_scratch_arena_and_releases_decl_refs(
         name="shared.down",
         workspace=arena,
     )
+    # write_scale_rows=False is declared explicitly and shrinks row_shape to (1, 1) on BOTH CPU and CUDA.
+    assert fused.plan.query.write_scale_rows is False
+    assert fused.encoded_layout[1] == ((1, 1), torch.uint8)
     expected_nbytes = dense_epilogues._mxfp8_activation_bases_nbytes(
         fused.encoded_layout
     )
@@ -1662,7 +1755,7 @@ def test_prepared_fused_swiglu_down_provides_benchmark_call_for_multicandidate_r
     assert callable(req.benchmark_call)
 
     observed = []
-    state = SimpleNamespace(run=lambda *args: observed.append(args))
+    state = SimpleNamespace(run=lambda *args, **_kwargs: observed.append(args))
     call1 = req.benchmark_call(state)
     call2 = req.benchmark_call(state)
     assert call1.produce is not None

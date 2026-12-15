@@ -143,7 +143,8 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
 def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, Delta, Keys, Decay, Queries, Beta,
             mixed_stride, a_stride, b_stride, state_stride, slot_stride,
             KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
-            WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr, IN_PLACE: tl.constexpr, PRECOMPUTED: tl.constexpr):
+            WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr,
+            IN_PLACE: tl.constexpr, PRECOMPUTED: tl.constexpr, EVICT_STATE: tl.constexpr = False):
     tile, request_head = tl.program_id(0), tl.program_id(1)
     request = request_head // VALUE_HEADS
     head = request_head % VALUE_HEADS
@@ -163,7 +164,10 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                              tl.zeros((ROWS,), tl.bfloat16))
         else:
             offsets = slot * state_stride + head * (128 * 128) + rows[:, None] * 128 + keys[None, :]
-            state = tl.load(State + offsets)
+            if EVICT_STATE:
+                state = tl.load(State + offsets, eviction_policy="evict_first")
+            else:
+                state = tl.load(State + offsets)
             if not PRECOMPUTED:
                 a_scale = tl.exp(tl.load(ALog + head).to(tl.float32))
                 bias = tl.load(DtBias + head).to(tl.float32)
@@ -171,10 +175,22 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                 if position < end - start:
                     token = (start + position).to(tl.int64)
                     if PRECOMPUTED:
-                        q = tl.load(Queries + ((request * KEY_HEADS + key_head) * WINDOW + position) * 128 + keys)
-                        k = tl.load(Keys + ((request * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys)
-                        decay = tl.load(Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position)
-                        beta = tl.load(Beta + (request * VALUE_HEADS + head) * WINDOW + position).to(tl.float32)
+                        q = tl.load(
+                            Queries + ((request * KEY_HEADS + key_head) * WINDOW + position) * 128 + keys,
+                            eviction_policy="evict_last",
+                        )
+                        k = tl.load(
+                            Keys + ((request * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys,
+                            eviction_policy="evict_last",
+                        )
+                        decay = tl.load(
+                            Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position,
+                            eviction_policy="evict_last",
+                        )
+                        beta = tl.load(
+                            Beta + (request * VALUE_HEADS + head) * WINDOW + position,
+                            eviction_policy="evict_last",
+                        ).to(tl.float32)
                     else:
                         q = tl.load(Mixed + token * mixed_stride + key_head * 128 + keys).to(tl.float32)
                         k = tl.load(Mixed + token * mixed_stride + KEY_HEADS * 128 + key_head * 128 + keys).to(tl.float32)
@@ -188,7 +204,7 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                     value = tl.load(Mixed + token * mixed_stride + 2 * KEY_HEADS * 128 + head * 128 + rows).to(tl.float32)
                     state = state * decay
                     delta = (value - tl.sum(state * k[None, :], 1)) * beta
-                    state = state + delta[:, None] * k[None, :]
+                    state = tl.fma(delta[:, None], k[None, :], state)
                     output = tl.sum(state * q[None, :], 1)
                     tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, output.to(tl.bfloat16))
                     if not IN_PLACE:
@@ -246,8 +262,10 @@ def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeq
             k0 = tl.load(KeyRecords + k_base * 128 + keys, eviction_policy="evict_last")
             delta0 = tl.load(Delta + d_base * 128 + rows, eviction_policy="evict_last")
             decay0 = tl.load(Decay + d_base, eviction_policy="evict_last")
+            # Verification rounds the decayed state before computing delta. Fuse the
+            # correction explicitly so replay cannot contract the decay instead.
             state = state * decay0
-            state = state + delta0[:, None] * k0[None, :]
+            state = tl.fma(delta0[:, None], k0[None, :], state)
             position = 1
             while position + 1 < limit:
                 ka = tl.load(KeyRecords + (k_base + position) * 128 + keys, eviction_policy="evict_last")
@@ -257,16 +275,16 @@ def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeq
                 db = tl.load(Delta + (d_base + position + 1) * 128 + rows, eviction_policy="evict_last")
                 gb = tl.load(Decay + d_base + position + 1, eviction_policy="evict_last")
                 state = state * ga
-                state = state + da[:, None] * ka[None, :]
+                state = tl.fma(da[:, None], ka[None, :], state)
                 state = state * gb
-                state = state + db[:, None] * kb[None, :]
+                state = tl.fma(db[:, None], kb[None, :], state)
                 position += 2
             if position < limit:
                 k = tl.load(KeyRecords + (k_base + position) * 128 + keys, eviction_policy="evict_last")
                 delta = tl.load(Delta + (d_base + position) * 128 + rows, eviction_policy="evict_last")
                 decay = tl.load(Decay + d_base + position, eviction_policy="evict_last")
                 state = state * decay
-                state = state + delta[:, None] * k[None, :]
+                state = tl.fma(delta[:, None], k[None, :], state)
             tl.store(ptrs, state)
 
 
@@ -428,11 +446,19 @@ class PreparedRecoveredRecurrence:
                      output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),
                      b.stride(0), state.stride(0), metadata.state_indices.stride(0))
         verify_rows = 8 if precomputed or sequences * value_heads >= 192 else 4
+        state_bytes = sequences * value_heads * (128 * 128 * 4)
+        evict_state = bool(
+            records is not None
+            and state.device.type == "cuda"
+            and state_bytes * 8 >= torch.cuda.get_device_properties(state.device).L2_cache_size
+        )
         self.options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
-                        "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows, "IN_PLACE": records is None, "PRECOMPUTED": precomputed}
+                        "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows,
+                        "IN_PLACE": records is None, "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state}
         self.grid = (128 // verify_rows, sequences * value_heads, 1)
-        self.compiled = warmup_triton(_verify.fn, self.args, self.grid, num_warps=_CONFIG.num_warps,
-                                      num_stages=_CONFIG.num_stages, **self.options)
+        self.compiled = warmup_triton(_verify.fn, self.args, self.grid,
+                                      num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages,
+                                      **self.options)
 
     def functional(self, *, dynamic_metadata=False):
         """Receive correction records from the enclosing round instead of retaining them."""

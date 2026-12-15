@@ -74,11 +74,11 @@ class ContinuationPool(StateStorage):
         maximum = pages if page_storage is None else maximum_pages
         if maximum is None or maximum < pages:
             raise ValueError("GLM virtual page capacity must cover prepared pages on every rank")
-        def page_tensor(name, shape):
+        def page_tensor(name, shape, **options):
             if page_storage is None:
                 return torch.zeros((pages, *shape), dtype=torch.uint8, device=device)
             return page_storage.device_allocate(name, (maximum, *shape), torch.uint8,
-                group="KV_PAGES", maximum=maximum, units=pages)
+                group="KV_PAGES", maximum=maximum, units=pages, **options)
         layers = []
         for index, kind in enumerate(layer_types):
             if kind == "linear_attention":
@@ -86,14 +86,14 @@ class ContinuationPool(StateStorage):
                                          storage.region(f"layer{index}.recurrent")))
             else:
                 cache = page_tensor(f"kv-{index}-latent", (4, 64, 528)).view(-1, 64, 528)
-                index_cache = page_tensor(f"kv-{index}-index", (64, 132))
+                index_cache = page_tensor(f"kv-{index}-index", (64, 132), pin_in_device=True)
                 peers = (torch.full((context_ranks,), cache.data_ptr(), dtype=torch.int64, device=device)
                          if context_ranks > 1 else None)
                 layers.append(MLAState(cache, IndexState(index_cache, storage.region(f"layer{index}.index_tail")), peers))
         draft = None
         if mtp:
             draft = MLAState(page_tensor("kv-draft-latent", (4, 64, 528)).view(-1, 64, 528),
-                IndexState(page_tensor("kv-draft-index", (64, 132)),
+                IndexState(page_tensor("kv-draft-index", (64, 132), pin_in_device=True),
                            storage.region("draft.index_tail")))
         storage.memory_capacity[1] = pages
         return cls(storage.backing, storage.layout, storage.memory_capacity, DecoderState(tuple(layers)),

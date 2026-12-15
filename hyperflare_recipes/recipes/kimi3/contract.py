@@ -38,7 +38,7 @@ def checkpoint_encoding(name, dtype, shape):
     dtype_name = str(dtype)
     dims = tuple(shape)
     if dtype_name == "torch.uint8":
-        if base.startswith("layer") and base.endswith(".latent") and dims == (PAGE_TOKENS * 576,):
+        if base.startswith(("layer", "draft")) and base.endswith(".latent") and dims == (PAGE_TOKENS * 576,):
             return c.CodecEncoding.LATENT_576
         if base.startswith("layer") and base.endswith(".indexer") and dims == (PAGE_TOKENS * 132,):
             return c.CodecEncoding.INDEX_132

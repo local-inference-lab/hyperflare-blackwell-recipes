@@ -71,9 +71,12 @@ def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_
                 workspace, ("none", "multiplier", "reciprocal")[scale_kinds[index]], None, plans[index], "any")
 
     gate_up, intermediate, projected = outputs[:3]
+    fused_down = is_fused_swiglu_down_plan(plans[1])
+    if not fused_down and plans[-1] == 0:
+        raise ValueError("missing shared-expert activation plan")
     with torch.cuda.stream(auxiliary):
         project(source, 0, gate_up)
-        if is_fused_swiglu_down_plan(plans[1]):
+        if fused_down:
             bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
             run_fused_swiglu_down(
                 gate_up, bases[0], bases[1], bases[2], weights[1], scales[1],

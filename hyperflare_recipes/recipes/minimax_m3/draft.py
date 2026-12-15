@@ -33,6 +33,13 @@ PREFIX = "language_model.model.dspark"
 FP8 = torch.float8_e4m3fn
 
 
+def _draft_directory(snapshot):
+    """Prefer the embedded draft even when the target directory is itself named dspark."""
+    root = Path(snapshot)
+    embedded = root / "dspark"
+    return embedded if root.name != "dspark" or embedded.is_dir() else root
+
+
 @dataclass(frozen=True)
 class DraftConfig:
     text: dict
@@ -41,9 +48,7 @@ class DraftConfig:
 
     @classmethod
     def load(cls, snapshot, target_config):
-        path = Path(snapshot)
-        if path.name != "dspark":
-            path /= "dspark"
+        path = _draft_directory(snapshot)
         c = json.loads((path / "config.json").read_text())
         t = dict(c["text_config"])
         if c.get("architectures") != ["DSparkMiniMaxDraftModel"]:
@@ -144,8 +149,7 @@ class DraftWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, target_embedding, target_head, config=None,
              progress=None, target_config=None):
-        path = Path(manifest.snapshot if hasattr(manifest, "snapshot") else manifest)
-        path = path if path.name == "dspark" else path / "dspark"
+        path = _draft_directory(getattr(manifest, "snapshot", manifest))
         manifest = inspect_indexed_checkpoint(path)
         d = config if isinstance(config, DraftConfig) else config.draft if config is not None else DraftConfig.load(path, target_config)
         d.validate_shard(shard)

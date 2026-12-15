@@ -175,6 +175,17 @@ def normalize(source, weight, out, eps):
     out.copy_((value * torch.rsqrt(value.square().mean(-1, keepdim=True) + eps)) * weight.float())
 
 
+def _slice_shard_page_table(
+    table: torch.Tensor,
+    shard_tokens: int,
+    shard_rows: torch.Tensor,
+) -> torch.Tensor:
+    """Return a zero-copy prefix view for broadcast (0, 1)-stride page tables; gather otherwise."""
+    if table.stride() == (0, 1) and table.shape[0] >= shard_tokens:
+        return table[:shard_tokens]
+    return torch.index_select(table, 0, shard_rows)
+
+
 @triton.jit
 def _q_kv_norm_rope_kernel(X, QW, KW, ANGLES, Q_OUT, KV_OUT, EPS: tl.constexpr):
     """Fused Q RMSNorm (1280) + KV RMSNorm (512) + KV RoPE (last 64), bit-exact BF16 seam."""
@@ -1392,7 +1403,7 @@ class PreparedAttention:
             pt_sh = (
                 shard_inputs.page_table[half_idx]
                 if shard_inputs is not None and shard_inputs.page_table is not None
-                else torch.index_select(m.token_page_table, 0, shard_rows)
+                else _slice_shard_page_table(m.token_page_table, self.shard_tokens, shard_rows)
             )
         else:
             idx_sel = idx_len = pt_sh = None
@@ -1432,7 +1443,7 @@ class PreparedAttention:
             pt_sh = (
                 shard_inputs.page_table[half_idx]
                 if shard_inputs is not None and shard_inputs.page_table is not None
-                else torch.index_select(metadata.token_page_table, 0, shard_rows)
+                else _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, shard_rows)
             )
             len_sh = (
                 shard_inputs.compressed_lengths[half_idx]
@@ -1601,18 +1612,20 @@ class PreparedAttention:
         rows_index = getattr(self, "shard_rows", None)
         def rank_rows(full):
             return full if rows_index is None else full.index_select(0, rows_index)
+        def rank_page_table(table):
+            return table if rows_index is None else _slice_shard_page_table(table, rows_index.shape[0], rows_index)
         if shard_inputs is not None:
             window_indices = shard_inputs.window_indices
             window_lengths = shard_inputs.window_lengths
             page_table = (
                 shard_inputs.page_table
                 if shard_inputs.page_table is not None
-                else (rank_rows(m.token_page_table) if (self.ratio or self.dfly_indexed) else None)
+                else (rank_page_table(m.token_page_table) if (self.ratio or self.dfly_indexed) else None)
             )
         else:
             window_indices = rank_rows(indices.window_indices)
             window_lengths = rank_rows(indices.window_lengths)
-            page_table = rank_rows(m.token_page_table) if (self.ratio or self.dfly_indexed) else None
+            page_table = rank_page_table(m.token_page_table) if (self.ratio or self.dfly_indexed) else None
         if window_cache is None:
             window_cache = self.window if self.mode == "decode" else torch.empty(
                 (m.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=source.device)

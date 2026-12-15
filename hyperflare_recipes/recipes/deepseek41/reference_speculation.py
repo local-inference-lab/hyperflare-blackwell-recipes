@@ -142,7 +142,9 @@ class ReferenceSpeculation:
         if self.use_vocab_block_sampling:
             from hyperflare_recipes.components.vocabulary_sampling import (
                 PreparedVocabularyBlockVerification, PreparedVocabularySoftmax,
+                sampling_policy_uses_filters,
             )
+            from .recipe import RECIPE
 
             target_probs = torch.zeros((rows, width, vocab), dtype=torch.float32, device=device)
             target_valid = torch.zeros((rows, width), dtype=torch.bool, device=device)
@@ -151,7 +153,8 @@ class ReferenceSpeculation:
                 logits, target_probs, target_valid, *args, drafts,
                 start=0, runtime=None, session=session, coordinator=None,
                 name=f"reference.target.{rows}x{width}.t{self.target_tokens}",
-                workspace=None, tile_masses=target_tile_masses, token_limits=b.query_lengths[:rows],
+                workspace=None, apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
+                tile_masses=target_tile_masses, token_limits=b.query_lengths[:rows],
             )
             self.verification = PreparedVocabularyBlockVerification(
                 probabilities, drafts, target_probs, *args,

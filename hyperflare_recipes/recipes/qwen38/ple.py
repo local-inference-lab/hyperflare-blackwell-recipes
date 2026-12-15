@@ -22,6 +22,7 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from ignition.progress import phase
 from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
+from .geometry import QWEN38_GEOMETRY
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.triton import warmup_triton
@@ -614,6 +615,15 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1, 
     if raw_config is None:
         raw_config = json.loads((manifest.snapshot / "config.json").read_text())
     config = raw_config["text_config"]
+    # Only Flash Next shares both n-gram defaults with Qwen4ExpTextConfig.
+    if g == QWEN38_GEOMETRY and (
+        "ngram_vocab_size_base" not in config or "make_ngram_vocab_size_divisible_by" not in config
+    ):
+        config = {
+            "ngram_vocab_size_base": g.ple_base_table_size,
+            "make_ngram_vocab_size_divisible_by": g.ple_table_alignment,
+            **config,
+        }
     caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size,
                  quant_mode="fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
     geometry = ple_embedding.compute_geometry(

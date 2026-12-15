@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -217,7 +218,10 @@ class TieredMoeRuntime:
         self.config = config
         self.device = torch.device(device)
         self.cache_dir = str(Path(kernel_cache).resolve())
-        self.dir_path, self.seg_paths, self.layout = packer.finalize()
+        dir_path, self.seg_paths, self.layout = packer.finalize()
+        if dir_path is None:
+            raise RuntimeError("TieredMoeRuntime requires a finalized directory.bin artifact")
+        self.dir_path = dir_path
         self.seg_names: tuple[str, ...] = packer.segment_names
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer, ...] = (
@@ -1426,6 +1430,61 @@ class TieredMoeAttachment:
             return f"sha256:{hashlib.sha256(f'{resolved}:{checkpoint_key_salt}'.encode()).hexdigest()[:16]}"
         return resolved
 
+    @staticmethod
+    def _manifest_has_preencoded_mxfp4_csf(manifest: Any) -> bool:
+        """Return True when ``manifest`` metadata indicates pre-encoded MXFP4 CSF (``w31``) experts.
+
+        Inspects only already-loaded safetensors headers and ``config.json`` without reading or
+        hashing any shard payload bytes.
+        """
+        if manifest is None:
+            return False
+        tensors = getattr(manifest, "tensors", None)
+        tensor_names = tensors.keys() if isinstance(tensors, Mapping) else ()
+        has_csf32_tensor = False
+        for name in tensor_names:
+            if not isinstance(name, str):
+                continue
+            if name.endswith((".mxfp4_csf_fixed", ".mxfp4_csf_exceptions")):
+                return True
+            if name.endswith(".csf32_bases"):
+                has_csf32_tensor = True
+        metadata_path = getattr(manifest, "metadata_path", None)
+        if metadata_path is not None:
+            cfg_path = Path(metadata_path) / "config.json"
+            if cfg_path.is_file():
+                try:
+                    raw = json.loads(cfg_path.read_text())
+                except Exception:
+                    raw = None
+                if isinstance(raw, Mapping):
+                    text_cfg = raw.get("text_config")
+                    for qcfg in (
+                        raw.get("quantization_config"),
+                        text_cfg.get("quantization_config") if isinstance(text_cfg, Mapping) else None,
+                    ):
+                        if not isinstance(qcfg, Mapping):
+                            continue
+                        if str(qcfg.get("quant_method", "")).lower() == "mxfp4_csf":
+                            return True
+                        is_mxfp4_cfg = (
+                            str(qcfg.get("format", "")).lower() == "mxfp4-pack-quantized"
+                            or str(qcfg.get("scale_fmt", "")).lower() == "ue8m0"
+                            or (
+                                str(qcfg.get("expert_dtype", "")).lower() == "fp4"
+                                and qcfg.get("weight_block_size") == [32, 32]
+                            )
+                        )
+                        if is_mxfp4_cfg:
+                            encoding = qcfg.get("weight_scale_encoding")
+                            if (
+                                (isinstance(encoding, str) and encoding.lower().startswith("csf"))
+                                or bool(getattr(manifest, "compressed_scales", None))
+                                or has_csf32_tensor
+                            ):
+                                return True
+        return False
+
     @classmethod
     def configure(
         cls,
@@ -1443,6 +1502,7 @@ class TieredMoeAttachment:
         manifest: Any = None,
         group: Any = None,
         checkpoint_key_salt: str | None = None,
+        external_experts: bool = False,
         s_active_decode: int = 64,
         s_active_prefill: int = 64,
         max_decode_tokens: int = 8,
@@ -1460,6 +1520,14 @@ class TieredMoeAttachment:
         )
         if not needs_extents:
             return cls(params)
+        if not external_experts and cls._manifest_has_preencoded_mxfp4_csf(manifest):
+            if params.enabled:
+                raise ValueError("tiered MoE offload does not support pre-encoded MXFP4 CSF checkpoints")
+            if lcm_shards is not None and lcm_shards > 1:
+                # Pre-encoded MXFP4 CSF checkpoints use w13_layout="w31" and cannot share canonical
+                # w13 atoms; fall back to unshared resident weights before hashing checkpoint shards.
+                return cls(params)
+            raise ValueError("shared slab extents do not support pre-encoded MXFP4 CSF checkpoints")
         checkpoint_key = cls._resolve_checkpoint_key(
             checkpoint_key=checkpoint_key,
             manifest=manifest,
@@ -1645,6 +1713,31 @@ class TieredMoeAttachment:
                     raise ValueError(
                         f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
                     )
+                if (
+                    self.slab_packer.lcm_shards is not None
+                    and self.slab_packer.lcm_shards > 1
+                    and resident
+                ):
+                    from .packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer, _trellismx_p8_runtime
+
+                    def _is_non_canonical_mxfp4_csf(experts: fused_moe.PreparedExperts) -> bool:
+                        if _trellismx_p8_runtime(experts) is not None:
+                            return False
+                        impl = getattr(experts, "_impl", None)
+                        return (
+                            impl is not None
+                            and getattr(impl, "nvfp4_csf", None) is not None
+                            and _is_mxfp4_layer(impl)
+                            and not _is_w4a8_mxfp4_layer(impl, allow_missing_sfb=True)
+                        )
+
+                    if any(_is_non_canonical_mxfp4_csf(experts) for experts in resident):
+                        # Pre-encoded MXFP4 CSF checkpoints (for example w13_layout="w31")
+                        # cannot share canonical w13 MXFP4 atoms; fall back cleanly to unshared
+                        # resident weights rather than failing after loading all layers.
+                        self.slab_packer.close()
+                        self.slab_packer = None
+                        return None
                 for layer_idx, experts in enumerate(resident):
                     self.slab_packer.attach_resident_layer(layer_idx, experts)
                 self.slab_packer.finalize()

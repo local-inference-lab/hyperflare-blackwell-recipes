@@ -2730,15 +2730,20 @@ __global__ void issue_prefetch_kernel(
     // 4-layer-ahead precision and wastes PCIe bandwidth if allowed to prefetch far.
     const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
-    const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(s_vcap, s_rcap, E);
+    const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
+        hdr, dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
+    const bool varrate_disjoint = vr_flags.varrate_disjoint;
+    const bool varrate_full_fit = vr_flags.varrate_full_fit;
+    const bool exclusive_ram = vr_flags.exclusive_ram;
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
-    const bool use_bypass_prefetch = (!is_varrate_pool) && (!do_nvme_to_ram) && (!ram_far_dma)
-        && (bypass_cap >= 64) && (exclusive_ram || !has_ram_tier);
+    const bool partial_varrate_ram = varrate_disjoint && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
+    const bool use_bypass_prefetch = (!do_nvme_to_ram) && (!ram_far_dma) && (bypass_cap >= 64)
+        && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || partial_varrate_ram);
     const uint64_t total_pending = do_nvme_to_ram
         ? s_active_inflight
         : (s_active_inflight + s_ring_queued);
-    const bool single_tok_excl = (n_tok == 1 && exclusive_ram);
+    const bool single_tok_excl = (n_tok == 1 && exclusive_ram && !varrate_full_fit);
     const int disk_cmds = static_cast<int>(canonical_disk_cmds(atom_cfg));
     const int nvme_cap_exp = (E >= 512)
         ? min(max_bg_inflight, single_tok_excl ? 8 : 20)
@@ -2751,7 +2756,12 @@ __global__ void issue_prefetch_kernel(
     // and, on the H2D/2-tier branch, fresh ring-queued demand misses so speculative prefetch backs
     // off before saturating NVMe or PCIe behind demand reads without H2D bursts starving NVMe warm.
     if (do_nvme_to_ram) {
-        if (layer_no_nvme_needed(s_vcap, s_rcap, E)) return;
+        const bool no_nvme = is_varrate_pool
+            ? (varrate_disjoint
+                ? varrate_full_fit
+                : (s_vcap >= static_cast<int64_t>(E) || s_rcap >= static_cast<int64_t>(E)))
+            : layer_no_nvme_needed(s_vcap, s_rcap, E);
+        if (no_nvme) return;
         if (total_pending >= static_cast<uint64_t>(nvme_cap)) return;
     } else {
         if (s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;
@@ -3169,7 +3179,11 @@ __global__ void issue_prefetch_kernel(
 
     const uint64_t ring_cap = s_ring_cap;
 
-    const bool excl_d2h_mode = exclusive_ram && (s_vcap >= 8) && (bypass_cap >= 64);
+    const bool excl_d2h_mode = exclusive_ram && (bypass_cap >= 64)
+        && (is_varrate_pool ? (s_vcap >= 4) : (s_vcap >= 8));
+    const int L_meta_ex = static_cast<int>(s_L);
+    const bool var_rate_ex = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr
+                              && vram_slot_byte_off != nullptr && ram_slot_byte_off != nullptr);
     const float promo_thr = (use_calibrated != 0) ? 0.48f : 1.40f;
     const float direct_nv_thr = (use_calibrated != 0) ? 0.72f : 2.10f;
 
@@ -3247,28 +3261,40 @@ __global__ void issue_prefetch_kernel(
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const int32_t rslot_p = ram_slot[idx];
-            const bool want_promo = excl_d2h_mode && (rslot_p >= 0) && (s_top_prob[p] >= promo_thr);
+            const RateBucketSlice rbs = load_rate_bucket_slice(
+                dir_meta, L_meta_ex, num_rates, target_layer, idx, var_rate_ex, expert_rate_all,
+                s_vbase, vcap_i, s_rbase, rcap_i, SMEM_CAP);
+            const int64_t vr_base = rbs.vr_base;
+            const int vr_cap = rbs.vr_cap;
+            const int vr_off = rbs.vr_off;
+            const int64_t rr_base = rbs.rr_base;
+            const int rr_cap = rbs.rr_cap;
+            const int rr_off = rbs.rr_off;
+            const bool bucket_excl_d2h = excl_d2h_mode && (!var_rate_ex || (vr_cap >= 4 && rr_cap >= 2));
+            const bool want_promo = bucket_excl_d2h && (rslot_p >= 0) && (s_top_prob[p] >= promo_thr);
             int32_t free_vi = -1, vic_vi = -1, cold_ri = -1;
             uint64_t free_vv = UINT64_MAX, vic_vv = UINT64_MAX, cold_rv = UINT64_MAX;
-            if (excl_d2h_mode) {
+            if (bucket_excl_d2h) {
                 if (want_promo) {
-                    smem_pick_min_u64(s_slot_scores, vcap_i, tid, s_red_u64, s_red_u64_i, free_vi, free_vv);
+                    smem_pick_min_u64(s_slot_scores + vr_off, vr_cap, tid, s_red_u64, s_red_u64_i, free_vi, free_vv);
                     if (free_vi >= 0 && free_vv == 0ULL) {
-                        smem_pick_min_ge1_u64(s_slot_scores, vcap_i, tid, s_red_u64, s_red_u64_i, vic_vi, vic_vv);
+                        smem_pick_min_ge1_u64(s_slot_scores + vr_off, vr_cap, tid, s_red_u64, s_red_u64_i, vic_vi, vic_vv);
                     }
                 }
                 if ((want_promo && free_vi >= 0 && free_vv == 0ULL) || rslot_p < 0) {
-                    smem_pick_min_u64(s_rslot_scores, rcap_i, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
+                    smem_pick_min_u64(s_rslot_scores + rr_off, rr_cap, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
                 }
             }
 
             if (tid == 0) {
                 const uint64_t need_direct = ((rslot_p >= 0) ? uint64_t{1} : static_cast<uint64_t>(disk_cmds)) + 1ULL;
+                const bool ram_slot_ok = (cold_ri >= 0) && (!varrate_full_fit || cold_rv == 0ULL);
                 const bool do_direct = want_promo && (free_vi >= 0) && (free_vv == 0ULL)
-                    && (vic_vi >= 0) && (cold_ri >= 0) && (vram_owner[s_vbase + vic_vi] >= 0)
-                    && ring_ensure_space(hdr, ring_cap, s_tail, s_cached_head, need_direct, false);
+                    && (vic_vi >= 0) && ram_slot_ok && (vram_owner[vr_base + vic_vi] >= 0)
+                    && ring_ensure_space(hdr, ring_cap, s_tail, s_cached_head, need_direct, false)
+                    && comp_group_ready(comp, comp_slots_u32, is_dev, dir_meta, comp_slot_expected, static_cast<uint32_t>(need_direct), PRIO_PREFETCH);
                 if (do_direct) {
-                    int32_t dst = static_cast<int32_t>(s_vbase + free_vi);
+                    int32_t dst = static_cast<int32_t>(vr_base + free_vi);
                     uint32_t cslot = 0;
                     uint64_t cookie = 0;
                     uint8_t n_cmds = 1;
@@ -3278,18 +3304,20 @@ __global__ void issue_prefetch_kernel(
                             hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                             s_tail, s_cached_head, dir_meta, atom_cfg,
                             idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
-                            ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
+                            ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds,
+                            vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                     } else {
                         staged = submit_expert_disk_to_dev(
                             hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                             s_tail, s_cached_head, dir_meta, atom_cfg,
                             idx, dst, -1, slab_bytes, PRIO_PREFETCH, epoch, false,
-                            vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
+                            vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds,
+                            vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                     }
                     if (!staged) {
                         s_stop = 1;
                     } else {
-                        s_slot_scores[free_vi] = UINT64_MAX;
+                        s_slot_scores[vr_off + free_vi] = UINT64_MAX;
                         if (rslot_p >= 0) {
                             ram_slot[idx] = -1;
                             ram_owner[rslot_p] = -1;
@@ -3313,8 +3341,8 @@ __global__ void issue_prefetch_kernel(
                         if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = n_cmds;
 
                         if (vic_vi >= 0 && cold_ri >= 0) {
-                            int32_t vic_vram = static_cast<int32_t>(s_vbase + vic_vi);
-                            int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
+                            int32_t vic_vram = static_cast<int32_t>(vr_base + vic_vi);
+                            int32_t dst_ram = static_cast<int32_t>(rr_base + cold_ri);
                             int32_t old_e = vram_owner[vic_vram];
                             if (old_e >= 0) {
                                 int old_idx = target_layer * E + old_e;
@@ -3325,9 +3353,10 @@ __global__ void issue_prefetch_kernel(
                                         hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                                         s_tail, s_cached_head, dir_meta, atom_cfg,
                                         old_idx, vic_vram, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
-                                        vram_slot_needs_unpack, ram_slot_format, d2h_cslot, d2h_cookie, d2h_n_cmds)) {
-                                    s_slot_scores[vic_vi] = UINT64_MAX;
-                                    s_rslot_scores[cold_ri] = UINT64_MAX;
+                                        vram_slot_needs_unpack, ram_slot_format, d2h_cslot, d2h_cookie, d2h_n_cmds,
+                                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
+                                    s_slot_scores[vr_off + vic_vi] = UINT64_MAX;
+                                    s_rslot_scores[rr_off + cold_ri] = UINT64_MAX;
                                     if (vram_slot[old_idx] == vic_vram) vram_slot[old_idx] = -1;
                                     if (inflight_slot[old_idx] == vic_vram) {
                                         inflight_slot[old_idx] = -1;
@@ -3396,16 +3425,18 @@ __global__ void issue_prefetch_kernel(
                                 hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                                 s_tail, s_cached_head, dir_meta, atom_cfg,
                                 idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
-                                ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
+                                ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds,
+                                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                         } else {
-                            if (excl_d2h_mode && cold_ri >= 0) {
-                                new_rslot = static_cast<int32_t>(s_rbase + cold_ri);
+                            if (bucket_excl_d2h && !varrate_full_fit && cold_ri >= 0) {
+                                new_rslot = static_cast<int32_t>(rr_base + cold_ri);
                             }
                             staged = submit_expert_disk_to_dev(
                                 hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                                 s_tail, s_cached_head, dir_meta, atom_cfg,
                                 idx, dst, new_rslot, slab_bytes, PRIO_PREFETCH, epoch, false,
-                                vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
+                                vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds,
+                                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                         }
                         if (!staged) {
                             s_stop = 1;
@@ -3424,7 +3455,7 @@ __global__ void issue_prefetch_kernel(
                                 ram_slot_cookie[rslot_p] = cookie;
                                 if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rslot_p] = n_cmds;
                             } else if (new_rslot >= 0) {
-                                s_rslot_scores[cold_ri] = UINT64_MAX;
+                                s_rslot_scores[rr_off + cold_ri] = UINT64_MAX;
                                 int32_t old_re = ram_owner[new_rslot];
                                 if (old_re >= 0) {
                                     int old_ridx = target_layer * E + old_re;
@@ -3446,7 +3477,7 @@ __global__ void issue_prefetch_kernel(
                             }
                             vram_owner[dst] = idx;
                             vram_pin_step[dst] = step_clock + bypass_pin_h;
-                            vram_last_use[dst] = 1;
+                            vram_last_use[dst] = 0;
                             vram_slot_comp[dst] = static_cast<int32_t>(cslot);
                             vram_slot_cookie[dst] = cookie;
                             if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[dst] = n_cmds;
@@ -3504,13 +3535,23 @@ __global__ void issue_prefetch_kernel(
             if (s_stop) break;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
+            const RateBucketSlice rbs = load_rate_bucket_slice(
+                dir_meta, L_meta_ex, num_rates, target_layer, idx, var_rate_ex, expert_rate_all,
+                s_vbase, 0, s_rbase, rcap_i, SMEM_CAP);
+            const int64_t rr_base = rbs.rr_base;
+            const int rr_cap = rbs.rr_cap;
+            const int rr_off = rbs.rr_off;
+            if (rr_cap <= 0) continue;
             int32_t cold_ri = -1;
             uint64_t cold_rv = UINT64_MAX;
-            smem_pick_min_u64(s_rslot_scores, rcap_i, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
-            if (cold_ri < 0) break;
+            smem_pick_min_u64(s_rslot_scores + rr_off, rr_cap, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
+            if (cold_ri < 0) {
+                if (var_rate_ex) continue;
+                break;
+            }
 
             if (tid == 0) {
-                int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
+                int32_t dst_ram = static_cast<int32_t>(rr_base + cold_ri);
                 uint32_t cslot = 0;
                 uint64_t cookie = 0;
                 uint8_t n_cmds = 1;
@@ -3518,10 +3559,11 @@ __global__ void issue_prefetch_kernel(
                         hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                         s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
-                        ram_slot_format, cslot, cookie, n_cmds)) {
+                        ram_slot_format, cslot, cookie, n_cmds,
+                        ram_slot_byte_off, expert_rate_all, rate_bytes)) {
                     s_stop = 1;
                 } else {
-                    s_rslot_scores[cold_ri] = UINT64_MAX;
+                    s_rslot_scores[rr_off + cold_ri] = UINT64_MAX;
                     int32_t old_re = ram_owner[dst_ram];
                     if (old_re >= 0) {
                         int old_ridx = target_layer * E + old_re;
@@ -3573,8 +3615,15 @@ __global__ void issue_prefetch_kernel(
                 }
                 if (!busy) {
                     int32_t own = vram_owner[s];
-                    int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
-                    sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                    // Cache-preservation invariant: speculative prefetch in the non-D2H path must
+                    // never evict a VRAM-only hot expert straight to NVMe (or consume a clean-ring
+                    // slot without paired DEV_TO_HOST demotion) when a disjoint RAM tier exists.
+                    if (varrate_disjoint) {
+                        sc = UINT64_MAX;
+                    } else {
+                        int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
+                        sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                    }
                 }
             }
             s_slot_scores[i] = sc;

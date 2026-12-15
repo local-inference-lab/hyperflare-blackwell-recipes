@@ -238,6 +238,17 @@ class DraftScratch:
                 self.logits, self.projection, self.attention)
 
 
+def draft_attention_caps(cache, *, heads, tokens, page_width):
+    """Bind MLA precision to the actual history or private proposal page storage."""
+    return dense_mla.Caps(
+        device=cache.device, mode="decode", q_dtype=torch.bfloat16, kv_dtype=cache.dtype,
+        page_size=PAGE_TOKENS, use_cuda_graph=True, partial_dtype=torch.float32,
+        num_q_heads=heads, max_total_q=tokens, max_batch=tokens,
+        max_cache_tokens=page_width * PAGE_TOKENS, max_page_table_width=page_width,
+        num_cache_pages=cache.shape[0],
+    )
+
+
 class DraftAttention(torch.nn.Module):
     """Causal MLA over accepted history and a separate proposal block on each context rank."""
 
@@ -267,17 +278,13 @@ class DraftAttention(torch.nn.Module):
         self.gather = PreparedAllGather(self.query.view(tokens, -1), self.gathered.view(tokens, -1),
             runtime=context.heads, session=session, coordinator=coordinator, name=name + ".gather_heads",
             dependencies=(self.cache,)).functional(session=session)
-        common = dict(device=device, mode="decode", q_dtype=torch.bfloat16, kv_dtype=torch.bfloat16, page_size=PAGE_TOKENS,
-                      use_cuda_graph=True, partial_dtype=torch.float32, num_q_heads=config.draft.heads,
-                      max_total_q=tokens, max_batch=tokens)
         scale = config.draft.text["qk_head_dim"] ** -.5
-        history_caps = dense_mla.Caps(max_cache_tokens=width * PAGE_TOKENS, max_page_table_width=width,
-                                      num_cache_pages=self.cache.shape[0], **common)
+        history_caps = draft_attention_caps(self.cache, heads=config.draft.heads, tokens=tokens, page_width=width)
         self.history_attention = PreparedDenseMLA(self.gathered, self.cache, self.history, self.history_pages,
             self.history_lengths, self.starts, caps=history_caps, scale=scale, session=session,
             name=name + ".history", workspace=workspace, lse=self.history_lse).functional(session=session)
-        current_caps = dense_mla.Caps(max_cache_tokens=PAGE_TOKENS, max_page_table_width=1,
-                                      num_cache_pages=requests, **common)
+        # Only accepted history persists. Keep unverified proposal records in BF16.
+        current_caps = draft_attention_caps(self.block, heads=config.draft.heads, tokens=tokens, page_width=1)
         self.current_attention = PreparedDenseMLA(self.gathered, self.block, self.current, self.current_pages,
             self.current_lengths, self.starts, caps=current_caps, scale=scale, session=session,
             name=name + ".block", workspace=workspace, lse=self.current_lse).functional(session=session, cache=None)

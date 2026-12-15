@@ -317,6 +317,8 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 //   [5]=bypass_base, [6]=bypass_cap, [7]=step_clock, [8]=bypass_cursor,
 //   [9]=next_cookie, [10]=current_epoch, [11]=comp_cursors (lo32=demand, hi32=bg), [12]=full_resident_flag,
 //   [13]=vram_hits_stat, [14]=ram_hits_stat, [15]=nvme_misses_stat
+//   Note: is_varrate_disjoint_pool() relies on tiered_moe_init_varrate_kernel() setting
+//   vram_slot_byte_off[bypass_base] == vram_used_bytes and dir_meta[12] == full_resident_flag.
 // Per layer l (offset 16 + 4*l):
 //   [0]=vram_base, [1]=vram_cap, [2]=ram_base, [3]=ram_cap
 
@@ -378,8 +380,97 @@ __device__ __forceinline__ int64_t excl_clean_ring(int64_t vcap) {
     return (vcap >= 16) ? min(int64_t{8}, vcap / 8) : ((vcap >= 8) ? int64_t{2} : int64_t{0});
 }
 
+__device__ __forceinline__ int64_t varrate_excl_clean_ring(int64_t vr_cap) {
+    return (vr_cap >= 64) ? int64_t{4}
+        : ((vr_cap >= 16) ? int64_t{2}
+        : ((vr_cap >= 4) ? int64_t{1} : int64_t{0}));
+}
+
+__device__ __forceinline__ int64_t varrate_clean_ring(int64_t vr_cap, bool minimal) {
+    return minimal ? ((vr_cap >= 4) ? int64_t{1} : int64_t{0}) : varrate_excl_clean_ring(vr_cap);
+}
+
+// Exact zero-ABI detector for variable-rate disjoint RAM mode (`!ram_inclusive`):
+// `tiered_moe_init_varrate_kernel` sets `ram_inclusive = true` iff `host_pool_bytes >= vram_used_bytes`
+// and `max_ram_slots >= bypass_base`, in which case `vram_slot_byte_off[bypass_base] == vram_used_bytes`
+// and `dir_meta[4] >= bypass_base`.
+__device__ __forceinline__ bool is_varrate_disjoint_pool(
+    const ControlHeader* hdr,
+    const int64_t* dir_meta,
+    const int64_t* vram_slot_byte_off
+) {
+    if (vram_slot_byte_off == nullptr || dir_meta[12] != 0) return false;
+    const int64_t bypass_base = dir_meta[5];
+    const int64_t bypass_cap = dir_meta[6];
+    const int64_t total_ram = dir_meta[4];
+    if (bypass_base <= 0 || bypass_cap <= 0 || total_ram <= 0) return false;
+    return (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base]))
+        || (total_ram < bypass_base);
+}
+
+struct VarrateDisjointFlags {
+    bool varrate_disjoint;
+    bool varrate_full_fit;
+    bool exclusive_ram;
+};
+
 __device__ __forceinline__ bool is_exclusive_ram_layer(int64_t vcap, int64_t rcap, int E) {
     return rcap > 0 && rcap < E && vcap > 0;
+}
+
+__device__ __forceinline__ VarrateDisjointFlags query_varrate_disjoint_flags(
+    const ControlHeader* hdr,
+    const int64_t* dir_meta,
+    const int64_t* vram_slot_byte_off,
+    int64_t vcap,
+    int64_t rcap,
+    int E
+) {
+    const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
+    const bool varrate_disjoint = is_varrate_disjoint_pool(hdr, dir_meta, vram_slot_byte_off);
+    const bool varrate_full_fit = varrate_disjoint && (vcap + rcap > static_cast<int64_t>(E));
+    const bool exclusive_ram = is_varrate_pool
+        ? (varrate_disjoint && vcap > 0 && rcap > 0)
+        : is_exclusive_ram_layer(vcap, rcap, E);
+    return VarrateDisjointFlags{varrate_disjoint, varrate_full_fit, exclusive_ram};
+}
+
+struct RateBucketSlice {
+    int erate;
+    int64_t vr_base;
+    int vr_cap;
+    int vr_off;
+    int64_t rr_base;
+    int rr_cap;
+    int rr_off;
+};
+
+__device__ __forceinline__ RateBucketSlice load_rate_bucket_slice(
+    int64_t* dir_meta,
+    int L_meta,
+    int num_rates,
+    int layer,
+    int idx,
+    bool var_rate,
+    const int32_t* expert_rate_all,
+    int64_t vbase,
+    int vcap,
+    int64_t rbase,
+    int rcap,
+    int smem_cap
+) {
+    const int erate = var_rate ? expert_rate_all[idx] : 0;
+    const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
+    const int vr_cap = var_rate
+        ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(smem_cap)))
+        : vcap;
+    const int vr_off = static_cast<int>(vr_base - vbase);
+    const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
+    const int rr_cap = var_rate
+        ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(smem_cap)))
+        : rcap;
+    const int rr_off = static_cast<int>(rr_base - rbase);
+    return RateBucketSlice{erate, vr_base, vr_cap, vr_off, rr_base, rr_cap, rr_off};
 }
 
 __device__ __forceinline__ bool layer_no_nvme_needed(int64_t vcap, int64_t rcap, int E) {
@@ -493,6 +584,44 @@ __device__ __forceinline__ uint32_t comp_group_slot(
     }
     const uint32_t bg_len = comp_slots - half;
     return half + ((base - half + k) % bg_len);
+}
+
+// Non-blocking pre-check that `count` contiguous completion slots in `priority`'s partition are
+// free and error-free before committing a paired H2D + D2H exclusive swap.
+__device__ __forceinline__ bool comp_group_ready(
+    const uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    const int64_t* dir_meta,
+    const uint64_t* comp_slot_expected,
+    uint32_t count,
+    uint32_t priority
+) {
+    const uint32_t half = comp_slots >> 1;
+    const uint32_t part_len = (priority == PRIO_DEMAND) ? half : (comp_slots - half);
+    if (count > part_len) return false;
+    if (comp == nullptr) return true;
+    const uint64_t packed = static_cast<uint64_t>(dir_meta[11]);
+    uint32_t cur = (priority == PRIO_DEMAND)
+        ? static_cast<uint32_t>(packed & 0xffffffffULL)
+        : static_cast<uint32_t>(packed >> 32);
+    if (cur >= part_len) cur = 0;
+    const uint32_t base = (priority == PRIO_DEMAND) ? cur : (half + cur);
+    const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
+    const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t slot = comp_group_slot(comp_slots, base, k);
+        const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+        if (comp_is_error(val)) return false;
+        if (comp_slot_expected != nullptr) {
+            const uint64_t prev = comp_slot_expected[slot];
+            if (prev > 0 && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
+                && prev <= cur_cookie && val < prev) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Reserve `n_cmds` contiguous completion slots in the priority partition (`[0, half)` for

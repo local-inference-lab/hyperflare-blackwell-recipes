@@ -191,15 +191,17 @@ def test_vocabulary_sampling_and_row_shard_accept_sm121_tp3_hosts():
 
 
 @pytest.mark.parametrize("filtering", [{"ranges": {"top_p": SamplingRange(.95, 1.)}}, {"top_p": .95},
-                                       {"top_k": 20}, {"min_p": .05}])
-def test_vocabulary_sampling_rejects_declared_token_filtering(filtering):
+                                       {"top_k": 20}, {"min_p": .05},
+                                       {"top_k": 1000, "top_p": .95, "min_p": .01}])
+def test_vocabulary_sampling_plans_declared_token_filtering(filtering):
     from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
 
     params = replace(RECIPE.parameters, max_concurrency=4, vocabulary_parallel_sampling=True)
     gpus = tuple(gpu(i, 140) for i in range(4))
     filtered = replace(RECIPE, sampling_defaults=replace(RECIPE.sampling_defaults, **filtering))
-    with pytest.raises(UsageError, match="without top-k, top-p, or min-p filtering"):
-        derive(model=filtered, gpus=gpus, parameters=params)
+    plan = derive(model=filtered, gpus=gpus, parameters=params, selected=(0, 1, 2, 3))
+    assert plan.world_size == 4
+    assert plan.parameters.vocabulary_parallel_sampling
 
 
 @pytest.mark.parametrize("draft,markov", [(None, None), ("nvfp4", None), (None, "nvfp4"),

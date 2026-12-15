@@ -251,7 +251,10 @@ class ReferenceCacheStorage(PagedStateStorage):
 
     @classmethod
     def allocate(cls, geometry, slots, pages, device, **kwargs):
-        storage = PagedStateStorage.allocate(geometry.continuation, geometry.pages, slots, pages, device, **kwargs)
+        storage = PagedStateStorage.allocate(
+            geometry.continuation, geometry.pages, slots, pages, device,
+            pinned_pages=(name for name, _ in geometry.pages if name.endswith(".index_page")), **kwargs,
+        )
         return cls(storage.backing, storage.layout, storage.memory_capacity,
                    storage.pages, storage.reserved_backing, geometry)
 

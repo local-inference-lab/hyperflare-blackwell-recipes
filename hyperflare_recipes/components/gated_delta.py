@@ -20,6 +20,10 @@ from b12x.sequence.gdn_decode import gdn_decode_out
 from b12x.sequence.gdn_prefill import gdn_prefill_out
 from b12x.sequence.short_conv import short_conv_out
 
+from hyperflare_recipes.components.dense_epilogues import (
+    allocate_mxfp8_activation_bases,
+    allocate_zeroed_mxfp8_dense_rows,
+)
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
@@ -38,6 +42,8 @@ from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
 
 _FUSED_OWNERS = weakref.WeakValueDictionary()
 _FUSED_HANDLES = itertools.count()
+_GDN_SCALE = 128 ** -0.5
+_GDN_EPS = 1e-6
 
 
 @torch.library.custom_op(
@@ -172,16 +178,8 @@ class GDNScratch:
         return self.allocate_mxfp8_output()
 
     def allocate_mxfp8_output(self, *, buffers=None):
-        from b12x.quantization import mxfp8
-
         rows, columns = self.gated.shape
-        shapes = mxfp8.dense_rows_storage_shapes(rows, columns)
-        bases = tuple(torch.zeros(shape, dtype=dtype, device=self.gated.device) if buffers is None
-                      else buffers.zeros(shape, dtype)
-                      for shape, dtype in zip(shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True))
-        bases[1].fill_(127)
-        bases[2].fill_(127)
-        return mxfp8.dense_rows_from_bases(*bases)
+        return allocate_zeroed_mxfp8_dense_rows(rows, columns, self.gated.device, buffers=buffers)
 
     def rows(self, tokens: int) -> GDNScratch:
         if type(tokens) is not int or not 0 < tokens <= self.projected_qkv.shape[0]:
@@ -874,7 +872,7 @@ class PreparedGDN:
         self.fused_verify.run_dynamic(
             binding,
             convolution,
-            scale=128 ** -.5,
+            scale=_GDN_SCALE,
             eps=self.module.norm.variance_epsilon,
         )
 
@@ -885,10 +883,77 @@ class PreparedGDN:
             self.convolution_scratch = tuple((tuple(t.shape), tuple(t.stride()), t.dtype)
                                             for t in (self.conv_binding.gathered_state,
                                                       self.conv_binding.request_ids))
+        self.l2_ring = None
         if (self.partitions is None and self.recovered is None and self.chunked is None
                 and self.mode == "prefill" and self.recurrent_binding is not None):
             scratch = self.recurrent_binding.scratch
             self.recurrence_scratch = (tuple(scratch.shape), tuple(scratch.stride()), scratch.dtype)
+            if (getattr(self, "tokens", 0) >= 2048 and getattr(self, "encoding_layout", None)
+                    and self.conv_plan is not None and self.recurrent_plan is not None
+                    and self.scratch is not None and self.output_encoding is not None
+                    and self.metadata is not None
+                    and self.device.type == "cuda"
+                    and torch.cuda.get_device_capability(self.device) == (12, 1)):
+                from b12x.preparation import require_prepared
+                from b12x.quantization import mxfp8
+                from hyperflare_recipes.components.gdn_l2_ring import PreparedGdnL2Ring
+
+                rec_state = require_prepared(self.recurrent_plan, "sequence.gdn_prefill")
+                algo = getattr(rec_state, "algorithm", getattr(getattr(rec_state, "config", None), "algorithm", "sequential"))
+                if algo == "sequential":
+                    ring = PreparedGdnL2Ring(
+                        recurrent_plan=self.recurrent_plan,
+                        conv_plan=self.conv_plan,
+                        key_heads=self.key_heads,
+                        value_heads=self.value_heads,
+                        tokens=self.tokens,
+                        max_seqs=self.sequences,
+                        conv_state=self.state.convolution,
+                        gate_row_stride=self.scratch.z.stride(0),
+                        norm_eps=self.module.norm.variance_epsilon,
+                        round_normalized=True,
+                        bf16_weight=self.module.norm.weight.dtype == torch.bfloat16,
+                        silu_gate=self.module.norm.activation == "silu",
+                        norm_before_gate=True,
+                        weight_per_head=self.module.norm.weight.ndim == 2,
+                        scale=_GDN_SCALE,
+                        eps=_GDN_EPS,
+                        device=self.device,
+                    )
+                    ws_warm = torch.empty((ring.workspace_nbytes,), dtype=torch.uint8, device=self.device)
+                    gathered_warm = torch.empty(
+                        (self.sequences, ring.channels, ring.conv_state_length),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    ring.prewarm(
+                        projected=self.scratch.projected_qkv,
+                        z=self.scratch.z.view(self.tokens, self.value_heads, 128),
+                        a=self.scratch.a,
+                        b=self.scratch.b,
+                        conv_weight=self.conv_weight,
+                        A_log=self.module.A_log,
+                        dt_bias=self.module.dt_bias,
+                        norm_weight=self.module.norm.weight,
+                        query_start_loc=self.metadata.query_start_loc,
+                        convolution_slots=self.metadata.convolution_slots,
+                        fresh=self.metadata.fresh,
+                        accepted_tokens=self.metadata.accepted_tokens,
+                        initial_state_indices=self.metadata.initial_state_indices,
+                        final_state_indices=self.metadata.final_state_indices,
+                        checkpoint_state_indices=self.metadata.checkpoint_state_indices,
+                        checkpoint_offsets=self.metadata.checkpoint_offsets,
+                        num_seqs=self.metadata.num_seqs,
+                        num_tokens=self.metadata.num_tokens,
+                        conv_state=self.state.convolution,
+                        recurrent_state=self.state.recurrent,
+                        workspace=ws_warm,
+                        gathered_conv=gathered_warm,
+                        out_values=self.output_encoding.values,
+                        out_scale_rows=self.output_encoding.scale_rows.view(torch.uint8),
+                        out_scale_mma=mxfp8.dense_scale_storage(self.output_encoding.scale_mma),
+                    )
+                    self.l2_ring = ring
         self.conv_binding = None
         self.recurrent_binding = None
         self.scratch = None
@@ -931,6 +996,50 @@ class PreparedGDN:
             return gated.view(self.tokens, -1), None
         if records is not None and self.recovered is None:
             raise ValueError("GDN correction records require a prepared verification recurrence")
+        l2_ring = getattr(self, "l2_ring", None)
+        if l2_ring is not None:
+            from hyperflare_recipes.components.gdn_l2_ring import _gdn_prefill_l2_ring_op
+
+            encoded = allocate_mxfp8_activation_bases(self.encoding_layout, self.tokens, projected.device)
+            workspace = torch.empty((l2_ring.workspace_nbytes,), dtype=torch.uint8, device=projected.device)
+            gathered = torch.empty(
+                (self.sequences, l2_ring.channels, l2_ring.conv_state_length),
+                dtype=torch.bfloat16,
+                device=projected.device,
+            )
+            conv_ring = torch.empty(l2_ring.conv_ring_shape, dtype=torch.bfloat16, device=projected.device)
+            o_ring = torch.empty(l2_ring.o_ring_shape, dtype=torch.bfloat16, device=projected.device)
+            _gdn_prefill_l2_ring_op(
+                projected,
+                z.view(self.tokens, self.value_heads, 128),
+                a,
+                b,
+                self.conv_weight,
+                module.A_log,
+                module.dt_bias,
+                module.norm.weight,
+                metadata.query_start_loc,
+                metadata.convolution_slots,
+                metadata.fresh,
+                metadata.accepted_tokens,
+                metadata.initial_state_indices,
+                metadata.final_state_indices,
+                metadata.checkpoint_state_indices,
+                metadata.checkpoint_offsets,
+                metadata.num_seqs,
+                metadata.num_tokens,
+                state.convolution,
+                state.recurrent,
+                workspace,
+                gathered,
+                conv_ring,
+                o_ring,
+                encoded[0],
+                encoded[1],
+                encoded[2],
+                l2_ring.handle,
+            )
+            return projected, encoded
         convolved = torch.empty((self.tokens, module.conv_dim), dtype=torch.bfloat16, device=projected.device)
         if self.conv_plan is not None:
             gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=projected.device)
@@ -949,7 +1058,7 @@ class PreparedGDN:
             gdn_decode_out(convolved, a, b, z.view_as(gated), module.A_log, module.dt_bias,
                 module.norm.weight, state.recurrent, metadata.query_start_loc, metadata.accepted_tokens,
                 metadata.state_indices, metadata.num_seqs, metadata.num_tokens, gated,
-                module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
+                module.norm.variance_epsilon, _GDN_SCALE, 0., self.recurrent_plan.handle)
             return gated.view(self.tokens, -1), None
         else:
             # gdn_prefill_out writes every live row [0, num_tokens) and output_norm
@@ -964,17 +1073,13 @@ class PreparedGDN:
                 a, b, module.A_log, module.dt_bias, state.recurrent, metadata.query_start_loc,
                 metadata.initial_state_indices, metadata.final_state_indices,
                 metadata.checkpoint_state_indices, metadata.checkpoint_offsets, metadata.num_seqs,
-                metadata.num_tokens, recurrence, self.recurrent_plan.handle, 128 ** -.5, 1e-6, None, None)
+                metadata.num_tokens, recurrence, self.recurrent_plan.handle, _GDN_SCALE, _GDN_EPS, None, None)
         recurrence = recurrence.view(self.tokens, self.value_heads, 128)
         encoded = None
         if self.encoding_layout:
             # Values and ScaleRows are written completely by _gated_rms_norm_mxfp8; ScaleMma
             # has no padding bytes when rows are 128-aligned (groups = value_heads * 4 is 4-aligned).
-            mma_unpadded = self.tokens % 128 == 0
-            encoded = tuple(torch.empty(shape, dtype=dtype, device=projected.device)
-                            if index < 2 or mma_unpadded
-                            else torch.full(shape, 127, dtype=dtype, device=projected.device)
-                            for index, (shape, dtype) in enumerate(self.encoding_layout))
+            encoded = allocate_mxfp8_activation_bases(self.encoding_layout, self.tokens, projected.device)
         gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
                                  live=metadata.num_tokens)
         return (recurrence if gated is None else gated).view(self.tokens, -1), encoded

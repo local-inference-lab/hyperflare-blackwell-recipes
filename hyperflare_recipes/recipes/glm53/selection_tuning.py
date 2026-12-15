@@ -9,7 +9,7 @@ import torch
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.shared_pages import SharedPages
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (PreparedComposition, composition_race_session, plan_identity,
                                                      race_compositions, trial_session)
 from ignition.preparation.execution import GraphSignature
@@ -186,8 +186,8 @@ class ContextGatherTuning:
                 for gather in self.gathers:
                     gather.bind(chosen["implementation"])
             finally:
-                for graph in graphs.values():
-                    graph.reset()
+                if graphs:
+                    reset_captured_graphs(graphs, drain_device=device)
                 for forward in compiled.values():
                     forward.retire_after_capture()
                 graphs.clear()

@@ -37,6 +37,11 @@ class DSparkConfig:
     """Five causal MLA draft layers conditioned on target prefix residual streams."""
 
     raw: dict
+    kv_dtype: str = "bf16"
+
+    def __post_init__(self):
+        if self.kv_dtype not in ("fp8", "bf16"):
+            raise ValueError("MLA draft KV storage must be fp8 or bf16")
 
     @classmethod
     def load(cls, snapshot, target):

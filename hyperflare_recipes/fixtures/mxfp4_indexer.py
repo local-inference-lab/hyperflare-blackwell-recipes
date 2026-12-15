@@ -12,12 +12,24 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
-_MAX_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
+DEFAULT_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
 _KEYS_CHUNK_BYTES = 16 * 1024 * 1024
 
 
+def resolve_benchmark_cache_bytes(session=None) -> int:
+    """Return the MXFP4 indexer benchmark cache cap in bytes, scoped to ``session``."""
+    cap = None if session is None else getattr(session, "indexer_bench_cap_bytes", None)
+    if cap is None:
+        return DEFAULT_BENCHMARK_CACHE_BYTES
+    if type(cap) is not int or cap <= 0:
+        raise ValueError(f"session.indexer_bench_cap_bytes must be a positive integer, got {cap!r}")
+    return cap
+
+
 class Inputs:
-    def __init__(self, state, original):
+    def __init__(self, state, original, *, max_cache_bytes: int = DEFAULT_BENCHMARK_CACHE_BYTES):
+        if type(max_cache_bytes) is not int or max_cache_bytes <= 0:
+            raise ValueError(f"indexer benchmark cache cap must be a positive integer, got {max_cache_bytes!r}")
         caps = state.caps
         pages, page_size = caps.max_page_table_width, caps.page_size
         self.arguments = {name: None if value is None else torch.empty_like(value)
@@ -33,7 +45,7 @@ class Inputs:
         num_requests = int(a["page_table"].shape[0])
         distinct_request_pages = a.get("request_ids") is not None and num_requests > 1
         if distinct_request_pages:
-            max_pool_pages = max(pages, num_requests, _MAX_BENCHMARK_CACHE_BYTES // page_bytes)
+            max_pool_pages = max(pages, num_requests, max_cache_bytes // page_bytes)
             pool_pages = min(num_requests * pages, max_pool_pages)
         else:
             pool_pages = pages
@@ -93,10 +105,15 @@ class Inputs:
 
 
 def acquire_inputs(state, arguments, session):
+    cap_bytes = resolve_benchmark_cache_bytes(session)
     key = tuple((name, None if value is None else
         (value.shape if name != "index_k_cache" else value.shape[1:], value.dtype, value.device))
         for name, value in arguments.items())
-    return benchmark_resource(session, ("mxfp4_indexer", key), lambda: Inputs(state, arguments))
+    return benchmark_resource(
+        session,
+        ("mxfp4_indexer", key, cap_bytes),
+        lambda: Inputs(state, arguments, max_cache_bytes=cap_bytes),
+    )
 
 
 def benchmark_call(state, *, arguments, session, workspace):

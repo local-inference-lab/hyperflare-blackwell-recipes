@@ -15,18 +15,21 @@ import torch
 
 from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
 
 
+@weight_container(("alpha_tensor", "direction", "attention_gain_delta"))
 @dataclass(frozen=True)
 class LayerSteering:
-    alpha: float
+    alpha_tensor: torch.Tensor
     direction: torch.Tensor
     attention_gain_delta: torch.Tensor
 
 
+@weight_container(("layers",))
 @dataclass(frozen=True)
 class SteeringSidecar:
     layers: Mapping[int, LayerSteering]
@@ -66,12 +69,15 @@ class SteeringSidecar:
                 raise ValueError(
                     f"{prefix} contains non-finite, non-positive-alpha, or non-unit-norm steering values"
                 )
+            # A tensor binding lets a compiled layer accept different strengths without a value guard.
+            alpha_dev = persistent_copy(torch.full((1,), alpha, dtype=torch.float32, device=device))
             dir_dev = persistent_copy(direction_fp32.to(device=device, non_blocking=False).contiguous())
             gain_dev = persistent_copy((gain_fp32 - 1.0).to(device=device, non_blocking=False).contiguous())
+            record_numeric_tensor(alpha_dev)
             record_numeric_tensor(dir_dev)
             record_numeric_tensor(gain_dev)
             return LayerSteering(
-                alpha=alpha,
+                alpha_tensor=alpha_dev,
                 direction=dir_dev,
                 attention_gain_delta=gain_dev,
             )
@@ -94,7 +100,7 @@ def steer_attention(
     return project_subspace_steering(
         output,
         steering.direction,
-        steering.alpha,
+        steering.alpha_tensor,
         token_scale,
         gain_delta=steering.attention_gain_delta,
     )
@@ -107,6 +113,6 @@ def steer_shared_expert(
     return project_subspace_steering(
         output,
         steering.direction,
-        steering.alpha,
+        steering.alpha_tensor,
         token_scale,
     )

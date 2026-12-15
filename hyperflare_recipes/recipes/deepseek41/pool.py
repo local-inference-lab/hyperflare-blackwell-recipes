@@ -62,9 +62,12 @@ class ContinuationPool(PagedStateStorage):
     @classmethod
     def allocate(cls, config, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
                  backed_slots=None, dspark=False, dfly2=False):
-        backing = PagedStateStorage.allocate(continuation_layout(config, dspark=dspark, dfly2=dfly2), page_specs(config),
-            slots, pages, device, storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows,
-            backed_slots=backed_slots)
+        specs = tuple(page_specs(config))
+        backing = PagedStateStorage.allocate(
+            continuation_layout(config, dspark=dspark, dfly2=dfly2), specs, slots, pages, device,
+            storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots,
+            pinned_pages=(name for name, _ in specs if name.endswith(".index_page")),
+        )
         return cls(backing.backing, backing.layout, backing.memory_capacity,
                    backing.pages, backing.reserved_backing, config)
 

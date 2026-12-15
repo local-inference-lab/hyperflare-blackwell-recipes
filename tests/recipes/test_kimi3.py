@@ -244,6 +244,57 @@ DRAFT = Path(os.getenv("FLARE_KIMI3_REDHAT_DSPARK",
     "38a88101e0d46bb22134b9da340f381b954d40d4"))
 
 
+def test_embedded_dspark_storage_requires_draft_selection(tmp_path):
+    from dataclasses import replace
+    import json
+
+    from hyperflare_recipes.recipes.kimi3.config import DSparkConfig, ModelConfig
+    from hyperflare_recipes.recipes.kimi3.pool import continuation_layout
+    from hyperflare_recipes.recipes.kimi3.recipe import RECIPE
+
+    full = [*range(4, 93, 4), 93]
+    group = dict(targets=["Linear"], format="mxfp4-pack-quantized", weights=dict(num_bits=4, group_size=32,
+        strategy="group", type="float", symmetric=True, dynamic=False, scale_dtype="torch.uint8"))
+    text = dict(model_type="kimi_linear", hidden_size=7168, vocab_size=163840, num_hidden_layers=93,
+        hidden_act="situ", activation_situ_beta=4., activation_situ_linear_beta=25., mla_use_nope=True,
+        mla_use_output_gate=True, latent_moe_use_norm=True, moe_renormalize=True, moe_router_activation_func="sigmoid",
+        num_expert_group=1, topk_group=1, topk_method="noaux_tc", moe_layer_freq=1, num_nextn_predict_layers=0,
+        tie_word_embeddings=False, intermediate_size=18432, moe_intermediate_size=2048, num_attention_heads=96,
+        routed_expert_hidden_size=3584, num_experts=896, num_experts_per_token=8, num_shared_experts=1,
+        attn_res_block_size=4, first_k_dense_replace=1, kv_lora_rank=512, qk_nope_head_dim=128,
+        qk_rope_head_dim=64, v_head_dim=128, linear_attn_config=dict(num_heads=96, head_dim=128,
+            short_conv_kernel_size=4, use_full_rank_gate=True, gate_lower_bound=-5., full_attn_layers=full,
+            kda_layers=[i for i in range(1, 94) if i not in full]),
+        quantization_config=dict(quant_method="compressed-tensors", format=group["format"],
+            quantization_status="compressed", config_groups={"group_0": group}, ignore=[]))
+    vision = dict(vt_hidden_size=1024, vt_intermediate_size=4096, vt_num_attention_heads=12,
+        vt_num_hidden_layers=27, qkv_hidden_size=1536, patch_size=14, norm_type="rmsnorm", mlp_type="mlp2",
+        activation_func="gelu_pytorch_tanh", attn_bias=False, linear_bias=False, patch_embed_proj_bias=False,
+        init_pos_emb_height=64, init_pos_emb_width=64, init_pos_emb_time=4, pos_emb_type="divided_fixed",
+        pos_emb_interpolation_mode="bilinear", merge_kernel_size=[2, 2], merge_type="sd2_tpool",
+        mm_projector_type="patchmergerv2", mm_hidden_size=1024, text_hidden_size=7168,
+        projector_hidden_act="gelu", projector_ln_eps=1e-5)
+    (tmp_path / "config.json").write_text(json.dumps(dict(model_type="kimi_k3",
+        architectures=["KimiK3ForConditionalGeneration"], text_config=text, vision_config=vision,
+        media_placeholder_token_id=163605, image_placeholder="<|kimi_image_placeholder|>")))
+    embedded = tmp_path / "dspark"
+    embedded.mkdir()
+    draft = dict(architectures=["DSparkDraftModel"], speculators_model_type="dspark", draft_vocab_size=163840,
+        sliding_window_non_causal=False, sample_from_anchor=True, markov_head_type="vanilla", markov_rank=512,
+        mask_token_id=163837, aux_hidden_state_layer_ids=[24, 48, 72, 88, 92], transformer_layer_config=dict(
+            model_type="qwen3", hidden_act="silu", hidden_size=7168, vocab_size=163840, num_hidden_layers=5,
+            intermediate_size=14336, layer_types=["sliding_attention"] * 5, sliding_window=2048,
+            num_attention_heads=96, num_key_value_heads=16, head_dim=64,
+            rope_parameters=dict(rope_type="default", rope_theta=10000.)))
+    (embedded / "config.json").write_text(json.dumps(draft))
+
+    target = ModelConfig.load(tmp_path)
+    assert continuation_layout(target, 16).row_bytes == RECIPE.costs(16, None).state_row_bytes
+    drafting = replace(target, draft=DSparkConfig.load(embedded, target))
+    layout = continuation_layout(drafting, 16, speculative_tokens=RECIPE.speculation.draft_tokens)
+    assert layout.row_bytes == RECIPE.costs(16, RECIPE.speculation).state_row_bytes
+
+
 def test_dspark_draft_geometry(config):
     import json
 

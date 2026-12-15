@@ -12,7 +12,7 @@ from b12x.preparation import PreparedCall
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import benchmark_resource, declare
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 
 _SCALED_MM_MIN_ROWS = 128
@@ -57,8 +57,17 @@ class TensorFP8Projection:
         for tensor in (weight.packed.values, weight.packed.scale_mma, weight.packed.block_scale,
                        weight.packed.output_scale, weight.input_scale):
             record_numeric_tensor(tensor)
+        shape, device, out_dtype = source.shape, source.device, output.dtype
         if staging is None:
-            self.quantized = torch.empty(source.shape, dtype=torch.float8_e4m3fn, device=source.device)
+            self.quantized = None
+
+            # Functional decoders release their outputs before tuning. Only bound
+            # projections need a fixed activation buffer after plan selection.
+            def bind_staging():
+                if self.output is not None:
+                    self.quantized = torch.empty(shape, dtype=torch.float8_e4m3fn, device=device)
+
+            register_finalizer(session, bind_staging)
         else:
             if (staging.dtype != torch.uint8 or staging.device != source.device
                     or not staging.is_contiguous() or staging.numel() < source.numel()):
@@ -71,7 +80,6 @@ class TensorFP8Projection:
             and weight.packed.in_features == weight.packed.padded_in_features
             and weight.packed.in_features % 16 == 0
             and weight.packed.out_features % 16 == 0
-            and self.quantized.is_contiguous()
             and output.is_contiguous()
         )
         if self.use_scaled_mm:
@@ -80,23 +88,30 @@ class TensorFP8Projection:
             self.plan = None
             return
         self.unit_scale = None
-        self.plan = blockscaled.plan(blockscaled.query_from_call(self.quantized, weight.packed))
-        quantized = self.quantized
+        example = self.quantized
+        if example is None:
+            example = torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
+        self.plan = blockscaled.plan(blockscaled.query_from_call(example, weight.packed))
+        w = weight.packed
 
         def prepare(state):
-            quantized.zero_()
-            w = weight.packed
-            return PreparedCall(run=lambda: state.run_tensor_fp8(
-                quantized, w.values, w.scale_mma, w.block_scale, w.output_scale,
-                out_dtype=output.dtype, stream=None), owners=(weight,))
+            # Recorded sessions bind without priming. Keep the request free of
+            # activation storage, including views of caller-owned staging.
+            def run():
+                inputs = self.quantized
+                if inputs is None:
+                    inputs = torch.empty(shape, dtype=torch.float8_e4m3fn, device=device)
+                return state.run_tensor_fp8(inputs.zero_(), w.values, w.scale_mma, w.block_scale,
+                                            w.output_scale, out_dtype=out_dtype, stream=None)
+
+            return PreparedCall(run=run, owners=(weight,))
 
         def benchmark(state):
             inputs = benchmark_resource(session, ("tensor_fp8", name), lambda:
-                torch.randn(source.shape, device=source.device).clamp(-4, 4).to(torch.float8_e4m3fn))
-            w = weight.packed
+                torch.randn(shape, device=device).clamp(-4, 4).to(torch.float8_e4m3fn))
             return PreparedCall(run=lambda: state.run_tensor_fp8(
                 inputs, w.values, w.scale_mma, w.block_scale, w.output_scale,
-                out_dtype=output.dtype, stream=None), owners=(weight,))
+                out_dtype=out_dtype, stream=None), owners=(weight,))
 
         declare(session, (self.plan.request(name=name, prepare_call=prepare, benchmark_call=benchmark),))
 
@@ -105,7 +120,6 @@ class TensorFP8Projection:
         del session
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
-            self.quantized_layout = (tuple(self.quantized.shape), self.quantized.stride(), self.quantized.dtype)
             self.output = self.quantized = None
         return self
 

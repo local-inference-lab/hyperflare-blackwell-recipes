@@ -328,6 +328,21 @@ def _slice_tp2_pair_along_dim(
     return torch.cat(parts, dim=dim).contiguous()
 
 
+def _normalize_intermediate_scales(tensors: Mapping[str, torch.Tensor], source_desc: str) -> torch.Tensor:
+    """Return flat [E, 3*I] intermediate scales, normalizing [E, 3, I] views."""
+    scales = tensors.get("intermediate_scales_fp16")
+    if scales is None:
+        raise ValueError(f"TrellisMX sidecar {source_desc} is missing 'intermediate_scales_fp16'")
+    # Both b12x consumers expect one flat row of gate, up and down scales per expert.
+    if scales.ndim == 3 and scales.shape[1] == 3:
+        scales = scales.flatten(1)
+    if scales.ndim != 2 or not scales.numel() or scales.shape[1] % 3:
+        raise ValueError(
+            f"TrellisMX sidecar {source_desc} has unexpected intermediate_scales_fp16 shape {tuple(scales.shape)}"
+        )
+    return scales
+
+
 def reshard_tp2_layer(
     tensors_0: Mapping[str, torch.Tensor],
     meta_0: Mapping[str, str],
@@ -394,8 +409,8 @@ def reshard_tp2_layer(
             raise ValueError(f"replicated tensor {name!r} differs across TP=2 ranks at layer {layer}")
         out[name] = ta
 
-    inter0 = tensors_0["intermediate_scales_fp16"].detach().cpu().contiguous()
-    inter1 = tensors_1["intermediate_scales_fp16"].detach().cpu().contiguous()
+    inter0 = _normalize_intermediate_scales(tensors_0, f"layer {layer} TP=2 rank 0").detach().cpu().contiguous()
+    inter1 = _normalize_intermediate_scales(tensors_1, f"layer {layer} TP=2 rank 1").detach().cpu().contiguous()
     if tuple(inter0.shape) != (experts, 3 * local2) or tuple(inter1.shape) != (experts, 3 * local2):
         raise ValueError(f"unexpected intermediate_scales_fp16 shape at layer {layer}: {inter0.shape} vs {inter1.shape}")
     out["intermediate_scales_fp16"] = (
@@ -478,6 +493,14 @@ def reshard_tp2_layer(
     out_meta["world_size"] = str(target_world_size)
     out_meta["rank"] = str(target_rank)
     out_meta["local_intermediate_size"] = str(local_target)
+    # b12x also reads these width aliases and slices the coupled signs in global channels.
+    for key in ("intermediate_per_rank", "intermediate_size"):
+        if key in out_meta:
+            out_meta[key] = str(local_target)
+    out_meta["slice_begin"] = str(col_start)
+    out_meta["slice_end"] = str(col_end)
+    if "local_atom_begin" in out_meta:
+        out_meta["local_atom_begin"] = str(col_start // 32)
     out_meta["scale_storage"] = "csf" if source_is_csf else "ue8m0"
     if "weight_payload_bits" in meta_0:
         bits_rank2 = int(meta_0["weight_payload_bits"])
@@ -583,6 +606,12 @@ def load_trellismx_layer_payload(
             for k in fh.keys()
             if load_streams or not _is_weight_bank_key(k)
         }
+    scales = _normalize_intermediate_scales(cpu_tensors, str(sidecar_path))
+    cpu_tensors["intermediate_scales_fp16"] = scales
+    if "slice_begin" not in metadata and "local_atom_begin" not in metadata:
+        local = scales.shape[1] // 3
+        metadata["slice_begin"] = str(rank * local)
+        metadata["slice_end"] = str((rank + 1) * local)
     return cpu_tensors, metadata
 
 

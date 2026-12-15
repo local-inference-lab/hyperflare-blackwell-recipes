@@ -1799,7 +1799,8 @@ def test_qwen38_single_row_final_mixer_and_checkpoint_parity_tp1():
     assert torch.equal(sr_pool.region("target_residual_position"), snap_rope)
 
 
-def test_qwen4_35b_single_row_hidden_and_residual_checkpoints_match_full_prefill():
+@pytest.mark.parametrize("drafter", ["mtp", "tether"])
+def test_qwen4_35b_single_row_hidden_and_residual_checkpoints_match_full_prefill(drafter):
     """Single-row hidden/residual checkpoints match full-chunk prefill at Qwen4-35B geometry (2048/8192)."""
     _requires_cuda()
     from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
@@ -1808,13 +1809,17 @@ def test_qwen4_35b_single_row_hidden_and_residual_checkpoints_match_full_prefill
     from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
     from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
 
+    from .test_qwen4_tether import config as tether_config
+
+    draft = tether_config() if drafter == "tether" else None
     device = torch.device("cuda:0")
     g = QWEN4_35B_GEOMETRY
     tokens, live_len, context, slots = 128, 73, 256, 4
     full_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1, geometry=g)
 
     def make_state():
-        pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1, geometry=g)
+        pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1,
+                                        geometry=g, draft_config=draft)
         req = DeviceRequestState.allocate(device, capacity=slots)
         inp = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
         req.status[0] = 1
@@ -1861,7 +1866,11 @@ def test_qwen4_35b_single_row_hidden_and_residual_checkpoints_match_full_prefill
     assert torch.equal(sr_pool.last_hidden, ref_pool.last_hidden)
     assert torch.equal(sr_pool.rope_delta, ref_pool.rope_delta)
     assert torch.equal(sr_pool.region("target_residual"), ref_pool.region("target_residual"))
-    assert torch.equal(sr_pool.region("target_residual_position"), ref_pool.region("target_residual_position"))
+    assert torch.equal(sr_pool.region("target_residual")[1], residual[live_len - 1])
+    if drafter == "mtp":
+        assert torch.equal(sr_pool.region("target_residual_position"), ref_pool.region("target_residual_position"))
+    else:
+        assert sr_pool.rope_delta[1].item() == 13
 
 
 @pytest.mark.parametrize("q_heads,kv_heads", [(24, 2), (12, 1), (6, 1)])

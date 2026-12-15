@@ -37,20 +37,16 @@ def prefix_draft_allow_patterns(
 def has_draft_checkpoint_files(path: Path | str, *, allow_sharded: bool = False) -> bool:
     """Return True when ``path`` holds a complete draft checkpoint layout.
 
-    Requires ``config.json`` plus either a single ``model.safetensors`` file or,
-    when ``allow_sharded`` is True, a valid ``model.safetensors.index.json``
-    whose ``weight_map`` references at least one existing shard file under ``path``.
+    The checkpoint loader prefers an index over ``model.safetensors``. Every
+    indexed file must be present, and single-file drafts may reference only
+    ``model.safetensors``.
     """
     directory = Path(path)
     if not (directory / "config.json").is_file():
         return False
-    if (directory / "model.safetensors").is_file():
-        return True
-    if not allow_sharded:
-        return False
     index_path = directory / "model.safetensors.index.json"
-    if not index_path.is_file():
-        return False
+    if not index_path.exists():
+        return (directory / "model.safetensors").is_file()
     try:
         index_data = json.loads(index_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -61,6 +57,8 @@ def has_draft_checkpoint_files(path: Path | str, *, allow_sharded: bool = False)
     if not isinstance(weight_map, dict) or not weight_map:
         return False
     shards = set(weight_map.values())
+    if not allow_sharded and shards != {"model.safetensors"}:
+        return False
     return all(isinstance(shard, str) and bool(shard) and (directory / shard).is_file() for shard in shards)
 
 

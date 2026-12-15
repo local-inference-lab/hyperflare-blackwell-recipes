@@ -741,7 +741,9 @@ def _rank(rank, rendezvous, cache_root, compile_decoder):
                 assert not cache[0, 2].view(torch.uint8).count_nonzero()
             shard = TensorParallelShard(rank, WORLD)
             target = ModelConfig.load(TARGET)
-            config = replace(target, draft=DSparkConfig.load(DRAFT, target))
+            # The interval oracle bounds BF16 products and BF16 softmax probabilities.
+            draft = replace(DSparkConfig.load(DRAFT, target), kv_dtype="bf16")
+            config = replace(target, draft=draft)
             assert config.draft.auxiliary_layers == (76, 80, 84, 88, 92)
             assert config.draft.auxiliary_stream == "prefix" and config.draft.layers == 5
             with DirectWeightLoader(inspect_indexed_checkpoint(TARGET), device,

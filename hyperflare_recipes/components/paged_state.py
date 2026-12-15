@@ -3,6 +3,7 @@
 
 """Continuation rows and heterogeneous page regions with runtime-sized backing."""
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import torch
@@ -45,23 +46,39 @@ class PagedStateStorage(StateStorage):
 
     @classmethod
     def allocate(
-        cls, layout, page_specs, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None, backed_slots=None
+        cls, layout, page_specs, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
+        backed_slots=None, pinned_pages: Iterable[str] = (),
     ):
+        """Keep the named KV planes on device when Helios extends the cache into host memory."""
         if type(pages) is not int or pages <= 0:
             raise ValueError("cache requires positive logical page capacity")
         maximum = pages if storage is None else maximum_pages
         if type(maximum) is not int or maximum < pages:
             raise ValueError("virtual cache extent must cover prepared physical pages")
+        if isinstance(pinned_pages, (str, bytes, Mapping)) or not isinstance(pinned_pages, Iterable):
+            raise ValueError("pinned_pages must be an iterable of page names")
+        pinned = set()
+        for name in pinned_pages:
+            if not isinstance(name, str) or not name:
+                raise ValueError("pinned_pages must contain nonempty strings")
+            if name in pinned:
+                raise ValueError(f"duplicate name in pinned_pages: {name!r}")
+            pinned.add(name)
+        if pinned:
+            page_specs = tuple(page_specs)
+            unknown = pinned.difference(name for name, _ in page_specs)
+            if unknown:
+                raise ValueError(f"unknown page names in pinned_pages: {sorted(unknown)}")
         backing = StateStorage.allocate(layout, slots, device, storage=storage, maximum_slots=maximum_rows, backed_slots=backed_slots)
         regions = {}
         for name, shape in page_specs:
-            regions[name] = (
-                torch.zeros((pages, *shape), dtype=torch.uint8, device=device)
-                if storage is None
-                else storage.device_allocate(
-                    name, (maximum, *shape), torch.uint8, group="KV_PAGES", maximum=maximum, units=pages
-                )
-            )
+            if storage is None:
+                regions[name] = torch.zeros((pages, *shape), dtype=torch.uint8, device=device)
+            else:
+                options = dict(group="KV_PAGES", maximum=maximum, units=pages)
+                if name in pinned:
+                    options["pin_in_device"] = True
+                regions[name] = storage.device_allocate(name, (maximum, *shape), torch.uint8, **options)
         backing.memory_capacity[1] = pages
         reserved = backing.backing
         if storage is not None:

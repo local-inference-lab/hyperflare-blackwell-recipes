@@ -120,15 +120,21 @@ def _assert_values(actual, expected):
 def expert_state(experts):
     state = require_prepared(experts.plan, experts.plan.contract.component_id)
     if hasattr(state, "for_tokens"):
-        state = state.for_tokens(experts.output_layout[0][0], **experts.precision)
+        rows = experts.output.shape[0] if experts.output is not None else experts.output_layout[0][0]
+        state = state.for_tokens(rows, **experts.precision)
     return state
 
 
 def _quant_scale_math(experts):
     state = expert_state(experts)
-    if state.scratch.launch_plan.implementation == "micro":
-        return "micro"
-    assert state.scratch.launch_plan.implementation == "dynamic"
+    plan = state.scratch.launch_plan
+    if plan.implementation == "micro":
+        # NVFP4 tensor-core decode uses the same block quantizers as the dynamic path.
+        decode = getattr(plan, "decode_config", None)
+        if not getattr(decode, "nvfp4_decode_tc", False):
+            return "micro"
+    else:
+        assert plan.implementation == "dynamic"
     return "dynamic_fast" if state.scratch.caps.w4a16_fast_math else "dynamic_precise"
 
 
@@ -571,3 +577,47 @@ def test_actual_packed_a16_decode_and_calibrated_a4_prefill_graphs(manifest):
             print(json.dumps({"component": "actual_layer0_packed_precision_512_experts_top10",
                               "role": name, "tokens": len(cpu_source), "reference_rows": rows,
                               "relative_l2_error": relative}))
+
+
+@torch.no_grad()
+def test_qwen4_nvfp4_decode_reference():
+    snapshot = Path(os.environ.get("FLARE_QWEN4_SNAPSHOT", "/data/models/Qwen4-35B-A3B-NVFP4"))
+    if not snapshot.is_dir():
+        pytest.skip("Qwen4-35B-A3B NVFP4 snapshot unavailable")
+    if not os.environ.get("CUDA_VISIBLE_DEVICES"):
+        pytest.fail("assign a CUDA device with CUDA_VISIBLE_DEVICES")
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120/121")
+    checkpoint = inspect_qwen38_checkpoint(snapshot)
+    prefix = f"{TEXT_PREFIX}.layers.2.mlp"
+    with QwenWeightLoader(checkpoint, device, prefixes=(prefix + ".",)) as loader:
+        weights = QwenMoeWeights.load(loader, 2)
+    generator = torch.Generator(device=device).manual_seed(136)
+    source = torch.randn((1, 2048), generator=generator, dtype=torch.bfloat16, device=device) * .25
+    scores, ids = (source.float() @ weights.router.float().T).topk(8)
+    probabilities = scores.softmax(-1)
+    output = torch.empty_like(source)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        experts = PreparedRoutedExperts(source, weights.experts, ids.int(), probabilities, output,
+                                        session=session, name="qwen4_decode")
+        scale_math = _quant_scale_math(experts)
+        session.freeze()
+        experts()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            experts()
+        output.fill_(float("nan"))
+        graph.replay()
+        actual = output.cpu()
+
+    values = source.cpu()
+    expected = torch.zeros_like(values, dtype=torch.float32)
+    with CheckpointTensors(checkpoint, byte_budget=128 << 20) as reader:
+        for expert, probability in zip(ids[0].tolist(), probabilities[0].tolist(), strict=True):
+            projections = [read_nvfp4_projection(reader, f"{prefix}.experts.{expert}.{name}")
+                           for name in ("gate_proj", "up_proj", "down_proj")]
+            down = nvfp4_expert_reference(values, *projections, quant_scale_math=scale_math).down
+            expected += down * probability
+    metrics = _assert_values(actual, expected.bfloat16())
+    print(json.dumps({"scale_math": scale_math, **metrics}, sort_keys=True))

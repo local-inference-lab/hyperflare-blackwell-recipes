@@ -167,6 +167,36 @@ def test_single_token_rounds_advance_committed_state_in_place(lengths):
             assert torch.equal(state[slot], initial[slot])
 
 
+def test_recorded_token_commits_the_exact_in_place_state():
+    """Isolate state replay from differences in multi-token input preparation."""
+    from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    case = _case((1,), packed_inputs=True)
+    device = case["initial"].device
+    metadata = DeltaMetadata.allocate(1, device, verification_columns=1)
+    metadata.query_start_loc[1] = 1
+    metadata.state_indices[0, 0] = 1
+    metadata.num_seqs.fill_(1)
+    metadata.num_tokens.fill_(1)
+    case["metadata"] = metadata
+    initial = case["initial"][:2]
+    _, direct = _backing(initial)
+    backing, replayed = _backing(initial)
+    records = GDNLayerRecords.allocate((3,), 1, device, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+    counts = torch.ones(1, dtype=torch.int32, device=device)
+    commit = PreparedGDNCommit(backing, {3: replayed}, records, metadata, counts,
+                               key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+
+    expected = _recurrence(case, direct, None)
+    actual = _recurrence(case, replayed, records[3])
+    assert torch.equal(replayed, initial)
+    assert not torch.equal(direct, initial)
+    assert torch.equal(actual, expected)
+    commit()
+    torch.testing.assert_close(replayed, direct, rtol=0, atol=0)
+
+
 def test_compilation_sees_every_recovery_store():
     """Forward compilation keeps a user kernel only for the operands its stores reach."""
     from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
@@ -181,13 +211,15 @@ def test_compilation_sees_every_recovery_store():
                                        kernel_side_table.add_constant_args(constants), kwargs, {}))
 
     geometry = {"KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8, "RECORD_WIDTH": 8, "ROWS": 16}
-    for in_place, precomputed, stores in ((False, False, {"Output", "Delta", "Keys", "Decay"}),
-                                         (False, True, {"Output", "Delta"}),
-                                         (True, False, {"Output", "State"})):
-        verify = mutated(gdn_recovery._verify, ("Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots",
-            "NumSeqs", "Output", "Delta", "Keys", "Decay", "Queries", "Beta"), {**geometry, "SCALE": 0.1, "mixed_stride": 1,
-            "a_stride": 1, "b_stride": 1, "state_stride": 1, "slot_stride": 1, "IN_PLACE": in_place, "PRECOMPUTED": precomputed})
-        assert verify == stores
+    for evict_state in (False, True):
+        for in_place, precomputed, stores in ((False, False, {"Output", "Delta", "Keys", "Decay"}),
+                                             (False, True, {"Output", "Delta"}),
+                                             (True, False, {"Output", "State"})):
+            verify = mutated(gdn_recovery._verify, ("Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots",
+                "NumSeqs", "Output", "Delta", "Keys", "Decay", "Queries", "Beta"), {**geometry, "SCALE": 0.1, "mixed_stride": 1,
+                "a_stride": 1, "b_stride": 1, "state_stride": 1, "slot_stride": 1, "IN_PLACE": in_place,
+                "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state and not in_place})
+            assert verify == stores
     prepare = mutated(gdn_recovery._prepare_inputs,
         ("Mixed", "A", "B", "ALog", "DtBias", "Starts", "Slots", "NumSeqs", "Queries", "Keys", "Decay", "Beta"),
         {"KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8, "RECORD_WIDTH": 8,
@@ -365,3 +397,138 @@ def test_reused_graph_width_transitions_preserve_recurrent_history():
             assert torch.isnan(records.decay[..., length:]).all()
     for _, graph, *_ in variants.values():
         graph.reset()
+
+
+@pytest.mark.parametrize(
+    ("vh", "width", "batch"),
+    [
+        (32, 12, 1),
+        (32, 12, 4),
+        (48, 13, 1),
+        (48, 13, 2),
+        (48, 13, 4),
+        (48, 16, 4),
+    ],
+)
+def test_multi_sequence_compiled_verify_l2_streaming_matches_default_cache_reference(vh, width, batch):
+    """L2-driven EVICT_STATE and evict_last precomputed loads keep 0 spills and match EVICT_STATE=False bit-for-bit."""
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.triton import launch_triton, warmup_triton
+    from hyperflare_recipes.components.gated_delta import GDNState
+    from hyperflare_recipes.components.gdn_recovery import (
+        GDNLayerRecords,
+        PreparedRecoveredRecurrence,
+        _CONFIG,
+        _verify,
+    )
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    dev = torch.device("cuda")
+    kh = 16
+    tokens = batch * width
+    conv_dim = (2 * kh + vh) * 128
+    spec_tokens = width - 1
+    st = GDNState(
+        convolution=torch.zeros((batch + 2, conv_dim, 3 + spec_tokens), dtype=torch.bfloat16, device=dev),
+        recurrent=torch.zeros((batch + 2, vh, 128, 128), dtype=torch.float32, device=dev),
+    )
+    gen = torch.Generator(device=dev).manual_seed(900 + vh * 17 + width * 5 + batch)
+    st.recurrent.copy_(torch.randn(st.recurrent.shape, generator=gen, device=dev) * 0.05)
+    init_conv = (torch.randn(st.convolution.shape, generator=gen, device=dev, dtype=torch.bfloat16) * 0.05).clone()
+    st.convolution.copy_(init_conv)
+    initial_recurrent = st.recurrent.clone()
+
+    recs = GDNLayerRecords.allocate({0: st}, batch, dev, key_heads=kh, value_heads=vh, width=width)
+    meta = DeltaMetadata.allocate(batch, dev, verification_columns=width)
+    meta.query_start_loc.copy_(torch.arange(0, (batch + 1) * width, width, dtype=torch.int32, device=dev))
+    meta.state_indices[:, 0].copy_(torch.arange(1, batch + 1, dtype=torch.int64, device=dev))
+    meta.convolution_slots.copy_(torch.arange(1, batch + 1, dtype=torch.int64, device=dev))
+    meta.accepted_tokens.fill_(3)
+    meta.num_seqs.fill_(batch)
+    meta.num_tokens.fill_(tokens)
+
+    p_qkv = (torch.randn((tokens, conv_dim), generator=gen, device=dev) * 0.1).bfloat16()
+    c_qkv = torch.empty_like(p_qkv)
+    a = (torch.randn((tokens, vh), generator=gen, device=dev) * 0.1).bfloat16()
+    b = (torch.randn((tokens, vh), generator=gen, device=dev) * 0.1).bfloat16()
+    a_log = (torch.randn((vh,), generator=gen, device=dev) * 0.25).bfloat16()
+    dt_bias = (torch.randn((vh,), generator=gen, device=dev) * 0.25).bfloat16()
+    conv_w = (torch.randn((conv_dim, 4), generator=gen, device=dev) * 0.02).bfloat16().contiguous()
+    out_eager = torch.empty((tokens, vh * 128), dtype=torch.bfloat16, device=dev)
+
+    op = PreparedRecoveredRecurrence(
+        mixed_qkv=c_qkv, a=a, b=b, A_log=a_log, dt_bias=dt_bias,
+        state=st.recurrent, metadata=meta, output=out_eager, records=recs[0],
+        key_heads=kh, value_heads=vh,
+        convolution={
+            "x": p_qkv, "conv_weight": conv_w, "conv_state": st.convolution, "out": c_qkv,
+            "query_start_loc": meta.query_start_loc, "num_seqs": meta.num_seqs,
+            "state_slot_ids": meta.convolution_slots, "state_is_fresh": meta.fresh,
+            "num_accepted_tokens": meta.accepted_tokens, "num_tokens": meta.num_tokens,
+        },
+    )
+    l2_bytes = torch.cuda.get_device_properties(dev).L2_cache_size
+    want_evict = (batch * vh * 128 * 128 * 4) * 8 >= l2_bytes
+    assert op.options["ROWS"] == 8
+    assert op.options["EVICT_STATE"] is want_evict
+    op.compiled._init_handles()
+    assert op.compiled.n_spills == 0
+    assert op.compiled.metadata.num_warps == 1
+    assert op.compiled.metadata.num_stages == 2
+
+    # Compute baseline ROWS=8, num_warps=1, EVICT_STATE=False reference on identical prepared inputs.
+    ref_out = torch.full_like(out_eager, float("nan"))
+    recs_ref = GDNLayerRecords.allocate({0: st}, batch, dev, key_heads=kh, value_heads=vh, width=width)
+    recs_ref.delta.fill_(float("nan"))
+    # Run op() once first so prepare_convolved_inputs populates c_qkv, queries, keys, decay, beta.
+    op()
+    eager_out = out_eager.clone()
+    eager_delta = recs.delta.clone()
+    assert torch.equal(st.recurrent, initial_recurrent)
+
+    ref_args = (
+        *op.args[:9],
+        ref_out,
+        recs_ref[0].delta,
+        recs[0].keys,
+        recs[0].decay,
+        op.args[13],
+        op.args[14],
+        *op.args[15:],
+    )
+    ref_opts = {**op.options, "ROWS": 8, "EVICT_STATE": False}
+    ref_grid = (128 // 8, batch * vh, 1)
+    ref_compiled = warmup_triton(
+        _verify.fn, ref_args, ref_grid, num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages, **ref_opts
+    )
+    launch_triton(_verify, ref_compiled, ref_args, ref_grid, **ref_opts)
+    torch.cuda.synchronize(dev)
+    assert torch.equal(eager_out, ref_out)
+    assert torch.equal(eager_delta, recs_ref.delta)
+
+    # Functional + compile_forward + CUDAGraph replay matches baseline ROWS=8 bit-for-bit with poisoned buffers.
+    st.convolution.copy_(init_conv)
+    op_fn = op.functional()
+    graph_out = torch.empty_like(out_eager)
+    recs_g = GDNLayerRecords.allocate({0: st}, batch, dev, key_heads=kh, value_heads=vh, width=width)
+    c_qkv_g = torch.empty_like(p_qkv)
+
+    def step():
+        graph_out.copy_(op_fn(c_qkv_g, a, b, projected=p_qkv, records=recs_g[0]))
+
+    compiled = compile_forward(step)
+    compiled()
+    st.convolution.copy_(init_conv)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    st.convolution.copy_(init_conv)
+    graph_out.fill_(float("nan"))
+    recs_g.delta.fill_(float("nan"))
+    alloc_before = torch.cuda.memory_allocated(dev)
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    assert torch.cuda.memory_allocated(dev) == alloc_before
+    assert torch.equal(graph_out, ref_out)
+    assert torch.equal(recs_g.delta, recs_ref.delta)
+    graph.reset()

@@ -60,9 +60,13 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
   - **Default (`Inferact/Kimi-K3.1-Pro-DSpark-preview@6a2ef20a`):** 5-layer
     causal full-context MLA tapping residual block sums after layers
     75/79/83/87/91 (interleaved YaRN factor 32, theta 1,000,000, explicit
-    `attn_factor` canceling rotary gain to `1.0`), 1,152-byte BF16 latent
-    records, rank-512 Markov head. Rejects `--draft-body-quantization` and
-    `--draft-head-quantization`. Kimi K3's Red Hat draft is incompatible.
+    `attn_factor` canceling rotary gain to `1.0`), 1,152-byte BF16
+    accepted-history latent records by default (`--draft-kv-dtype fp8` selects
+    576-byte unit-scale E4M3 records; private proposals stay BF16), rank-512
+    Markov head. E4M3 draft history requires numerical parity and acceptance
+    qualification before it can become the default. Rejects
+    `--draft-body-quantization` and `--draft-head-quantization`. Kimi K3's Red
+    Hat draft is incompatible.
   - **`--speculative-method dspark` (`Inferact/Kimi-K3.1-Pro-DSpark@e4e6e626`):**
     5-layer GQA draft with 2,048-token sliding windows; supports
     `--draft-head-quantization nvfp4|mxfp8` and `--markov-head-quantization fp8`

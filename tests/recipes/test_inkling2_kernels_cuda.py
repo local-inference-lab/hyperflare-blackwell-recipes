@@ -804,3 +804,227 @@ def test_decoder_verify_batch_commit_wiring_cuda(compact_logits):
             r_f = pool_fallback.ring_rows(cl, kind).view(KV_DTYPE)
             assert torch.equal(r_b[1].view(torch.uint8), r_f[1].view(torch.uint8))
             assert torch.allclose(r_b.float(), r_f.float(), rtol=0.15, atol=1e-2)
+
+
+def _prepared_kernel(kernel, arguments, grid, **options):
+    return prepare_triton(kernel, arguments, grid, **options).compiled
+
+
+def _nan_like(tensor):
+    return torch.full_like(tensor, float("nan"))
+
+
+def _one_bfloat16_step(reference):
+    return reference.abs().clamp_min(1e-3) * 2 ** -8
+
+
+def _bfloat16_steps(actual, expected):
+    """Largest BF16 representation distance between two tensors, in units of one BF16 step."""
+    assert actual.shape == expected.shape
+    return ((actual.float() - expected.float()).abs() / _one_bfloat16_step(expected)).max().item()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [1, 6])
+def test_role_grid_of_the_single_stream_norm_cat_writes_the_prepared_bytes(tokens):
+    """The role grid of the single-stream norm-cat writes every prepared byte, and only those.
+
+    A visit spreads its destination row and its cross-pass message over one program
+    each instead of one program for both. Role 0 must write the destination half the
+    one-program launch writes, both roles together must cover every byte of the
+    prepared rows, and the message half must be the normalized message.
+    """
+    from hyperflare_recipes.recipes.inkling2.loop import NORM_CAT_ROLES, _norm_cat_from_cross_pass
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(1000 + tokens)
+    hidden, num_streams, stream_idx = 256, 4, 2
+    destination = torch.randn(tokens, hidden, dtype=torch.float32, device=device) * 0.1
+    n0 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    n1 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    probs = torch.sigmoid(torch.randn(tokens, num_streams, dtype=torch.float32, device=device))
+    options = dict(
+        STREAM_IDX=stream_idx, NUM_STREAMS=num_streams, HIDDEN=hidden, EPS=1e-6,
+        BLOCK=triton.next_power_of_2(hidden), num_warps=8, enable_fp_fusion=False,
+    )
+
+    single_cat = _nan_like(torch.empty((tokens, 2 * hidden), dtype=torch.bfloat16, device=device))
+    arguments = (destination, n0, n1, probs, single_cat)
+    compiled = _prepared_kernel(_norm_cat_from_cross_pass, arguments, (tokens, 1, 1), **options)
+    launch_triton(_norm_cat_from_cross_pass, compiled, arguments, (tokens, 1, 1), **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(single_cat[:, :hidden]).any()
+    assert torch.isnan(single_cat[:, hidden:]).all()
+
+    cat = _nan_like(single_cat)
+    arguments = (destination, n0, n1, probs, cat)
+    grid = (tokens, NORM_CAT_ROLES, 1)
+    compiled = _prepared_kernel(_norm_cat_from_cross_pass, arguments, grid, **options)
+    launch_triton(_norm_cat_from_cross_pass, compiled, arguments, grid, **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(cat).any()
+    assert torch.equal(cat[:, :hidden], single_cat[:, :hidden])
+    p1 = probs[:, stream_idx].double()
+    message = (1.0 - p1)[:, None] * n0.double() + p1[:, None] * n1.double()
+    inverse = torch.rsqrt((message * message).sum(dim=1, keepdim=True) / hidden + 1e-6)
+    expected = (message * inverse).to(torch.bfloat16)
+    assert _bfloat16_steps(cat[:, hidden:], expected) <= 1.0
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [1, 6])
+def test_role_grid_of_the_packed_qkv_norm_cat_writes_every_stream(tokens):
+    """The packed Q/K/V norm-cat spreads its three controller streams over three programs.
+
+    A one-program launch packs Q only, the role grid packs every stream and leaves
+    the Q bytes of the one-program launch unchanged, and each stream carries the
+    normalized destination row and its normalized message.
+    """
+    from hyperflare_recipes.recipes.inkling2.loop import (
+        NORM_CAT_QKV_PACKED_ROLES, _norm_cat_qkv_packed)
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(1100 + tokens)
+    hidden, num_streams, base_stream = 256, 4, 1
+    destination = torch.randn(tokens, hidden, dtype=torch.float32, device=device) * 0.1
+    n0 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    n1 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    probs = torch.sigmoid(torch.randn(tokens, num_streams, dtype=torch.float32, device=device))
+    options = dict(
+        NUM_STREAMS=num_streams, T=tokens, HIDDEN=hidden, EPS=1e-6,
+        BLOCK=triton.next_power_of_2(hidden), num_warps=8, enable_fp_fusion=False,
+    )
+
+    packed = _nan_like(torch.empty((3, tokens, 2 * hidden), dtype=torch.bfloat16, device=device))
+    arguments = (destination, n0, n1, probs, packed, base_stream)
+    compiled = _prepared_kernel(_norm_cat_qkv_packed, arguments, (tokens, 1, 1), **options)
+    launch_triton(_norm_cat_qkv_packed, compiled, arguments, (tokens, 1, 1), **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(packed[0]).any()
+    assert torch.isnan(packed[1]).all() and torch.isnan(packed[2]).all()
+
+    packed = _nan_like(packed)
+    arguments = (destination, n0, n1, probs, packed, base_stream)
+    grid = (tokens, NORM_CAT_QKV_PACKED_ROLES, 1)
+    compiled = _prepared_kernel(_norm_cat_qkv_packed, arguments, grid, **options)
+    launch_triton(_norm_cat_qkv_packed, compiled, arguments, grid, **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(packed).any()
+    expected_destination = (destination.double() * torch.rsqrt(
+        destination.double().square().sum(1, keepdim=True) / hidden + 1e-6)).to(torch.bfloat16)
+    for stream in range(3):
+        assert torch.equal(packed[stream, :, :hidden], expected_destination)
+        p1 = probs[:, base_stream + stream].double()
+        message = (1.0 - p1)[:, None] * n0.double() + p1[:, None] * n1.double()
+        inverse = torch.rsqrt((message * message).sum(dim=1, keepdim=True) / hidden + 1e-6)
+        expected = (message * inverse).to(torch.bfloat16)
+        assert _bfloat16_steps(packed[stream, :, hidden:], expected) <= 1.0
+
+
+@pytest.fixture
+def _fp32_projection_reduction():
+    """Accumulate the reference projections in FP32, the accumulation of the compiled graph."""
+    previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    yield
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous
+
+
+def _gate_weights(device, hidden, rank, seed):
+    generator = torch.Generator(device=device).manual_seed(seed)
+    down = (torch.randn(rank, 2 * hidden, dtype=torch.bfloat16, device=device,
+                        generator=generator) * 0.02)
+    gain = (torch.randn(hidden, rank, dtype=torch.bfloat16, device=device,
+                        generator=generator) * 0.02)
+    forget = (torch.randn(hidden, rank, dtype=torch.bfloat16, device=device,
+                          generator=generator) * 0.02)
+    return GateWeights(
+        down=down,
+        forget_gain=torch.cat((forget, gain), dim=0).contiguous(),
+        forget_t=forget.t().contiguous(),
+        gain_t=gain.t().contiguous(),
+    )
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("_fp32_projection_reduction")
+def test_decode_rank_projection_reproduces_the_linear_pair():
+    """The two decode rank-projection launches write the row the `F.linear` pair writes.
+
+    A one-row visit streams both gate weights once and reduces inside the program,
+    so the projection stops scaling with the split-K plan of the compiled graph.
+    The row it stores must be the row the pair stores, which rounds the rank row and
+    the forget/gain row to BF16 at the same two points, and it must stay within one
+    BF16 step of a float64 reference of the pair.
+    """
+    from hyperflare_recipes.recipes.inkling2.loop import RANK_PROJECTION_MAX_TOKENS
+
+    device = torch.device("cuda:0")
+    hidden, rank, num_streams, tokens = 512, 32, 4, RANK_PROJECTION_MAX_TOKENS
+    weights = _gate_weights(device, hidden, rank, 1400)
+    norm = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+    gate = PreparedMessageGate(weights, norm, stream_idx=0, num_streams=num_streams,
+                               tokens=tokens, hidden=hidden, eps=1e-6)
+    assert gate._decode_projection
+    generator = torch.Generator(device=device).manual_seed(1401)
+    cat = torch.randn(tokens, 2 * hidden, dtype=torch.bfloat16, device=device,
+                      generator=generator) * 0.1
+
+    projected = gate.project_rank(cat)
+    reference = torch.nn.functional.linear(torch.nn.functional.linear(cat, gate.down_w), gate.fg_w)
+    torch.cuda.synchronize()
+    assert torch.equal(projected, reference)
+    assert tuple(gate._rank_grid) == (rank, tokens, 1)
+    assert gate._gate_projection_grid[0] * 32 == 2 * hidden
+    rank_row = (cat.double() @ gate.down_w.double().t()).to(torch.bfloat16)
+    expected = (rank_row.double() @ gate.fg_w.double().t()).to(torch.bfloat16)
+    assert _bfloat16_steps(projected, expected) <= 1.0
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("_fp32_projection_reduction")
+def test_wide_visit_keeps_the_linear_pair():
+    """A visit above the decode row counts keeps the prepared `F.linear` pair."""
+    from hyperflare_recipes.recipes.inkling2.loop import RANK_PROJECTION_MAX_TOKENS
+
+    device = torch.device("cuda:0")
+    hidden, rank, num_streams = 256, 16, 4
+    tokens = RANK_PROJECTION_MAX_TOKENS + 1
+    weights = _gate_weights(device, hidden, rank, 1500)
+    norm = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+    gate = PreparedMessageGate(weights, norm, stream_idx=0, num_streams=num_streams,
+                               tokens=tokens, hidden=hidden, eps=1e-6)
+    assert not gate._decode_projection
+    generator = torch.Generator(device=device).manual_seed(1501)
+    cat = torch.randn(tokens, 2 * hidden, dtype=torch.bfloat16, device=device,
+                      generator=generator) * 0.1
+    projected = gate.project_rank(cat)
+    reference = torch.nn.functional.linear(torch.nn.functional.linear(cat, gate.down_w), gate.fg_w)
+    torch.cuda.synchronize()
+    assert torch.equal(projected, reference)
+    assert torch.equal(gate.compute_fg(cat), reference)
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("_fp32_projection_reduction")
+def test_decode_projection_matches_the_visit_of_the_unchanged_path():
+    """The whole decode gate visit keeps the bytes of the chain that runs the `F.linear` pair."""
+    device = torch.device("cuda:0")
+    hidden, rank, num_streams, tokens = 512, 32, 4, 1
+    torch.manual_seed(1600)
+    weights = _gate_weights(device, hidden, rank, 1600)
+    norm = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+    gate = PreparedMessageGate(weights, norm, stream_idx=0, num_streams=num_streams,
+                               tokens=tokens, hidden=hidden, eps=1e-6)
+    destination = torch.randn(tokens, hidden, dtype=torch.float32, device=device) * 0.1
+    n0 = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1
+    n1 = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1
+    probs = torch.sigmoid(torch.randn(tokens, num_streams, dtype=torch.float32, device=device))
+    generator = torch.Generator(device=device).manual_seed(1601)
+    cat = torch.randn(tokens, 2 * hidden, dtype=torch.bfloat16, device=device,
+                      generator=generator) * 0.1
+    with_decode = gate.apply_with_cat(destination, cat, n0, n1, probs)
+    gate._decode_projection = False
+    without_decode = gate.apply_with_cat(destination, cat, n0, n1, probs)
+    torch.cuda.synchronize()
+    assert torch.equal(with_decode, without_decode)

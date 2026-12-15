@@ -250,7 +250,9 @@ class SM103Config:
         if self.prefill_staging is None:
             return 0
         elements = 3 * model.text["hidden_size"] * model.text["moe_intermediate_size"]
-        per_expert = elements // 2 if self.inline_csf else elements * 17 // 32
+        # Static host tiers stage the native scale planes alongside the packed weights.
+        inline = self.inline_csf and self.dynamic_mover is not None
+        per_expert = elements // 2 if inline else elements * 17 // 32
         rows = [
             (min(len(p.host), p.experts - len(p.hbm)) if self.dynamic_mover is not None else len(p.host))
             for name, p in self.placements
@@ -271,7 +273,8 @@ class SM103Config:
         hbm_bytes = 0
         host_bytes = 0
         for name, placement in self.placements:
-            is_csf_layer = self.inline_csf and name.startswith("layers.")
+            is_csf_layer = (self.inline_csf and name.startswith("layers.")
+                            and (not placement.host or self.dynamic_mover is not None))
             per_row = per_expert_csf_payload if is_csf_layer else per_expert_full
             host_bytes += len(placement.host) * per_row
             if self.dynamic_mover is not None and name.startswith("layers.") and placement.host:

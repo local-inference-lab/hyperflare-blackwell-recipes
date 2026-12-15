@@ -412,7 +412,11 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int64_t vbase = s_vbase;
     const int64_t rbase = s_rbase;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(vcap, rcap, E);
+    const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
+        hdr, dir_meta, vram_slot_byte_off, vcap, rcap, E);
+    const bool varrate_disjoint = vr_flags.varrate_disjoint;
+    const bool varrate_full_fit = vr_flags.varrate_full_fit;
+    const bool exclusive_ram = vr_flags.exclusive_ram;
 
     for (int i = tid; i < vcap; i += 256) {
         int32_t s = static_cast<int32_t>(vbase + i);
@@ -492,14 +496,18 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
-        const int erate = var_rate ? expert_rate_all[idx] : 0;
-        const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
-        const int vr_cap = var_rate ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap;
-        const int vr_off = static_cast<int>(vr_base - vbase);
-        const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
-        const int rr_cap = var_rate ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap;
-        const int rr_off = static_cast<int>(rr_base - rbase);
+        const RateBucketSlice rbs = load_rate_bucket_slice(
+            dir_meta, L_meta, num_rates, layer, idx, var_rate, expert_rate_all,
+            vbase, vcap, rbase, rcap, SMEM_CAP);
+        const int64_t vr_base = rbs.vr_base;
+        const int vr_cap = rbs.vr_cap;
+        const int vr_off = rbs.vr_off;
+        const int64_t rr_base = rbs.rr_base;
+        const int rr_cap = rbs.rr_cap;
+        const int rr_off = rbs.rr_off;
+        const bool use_excl_d2h = (!is_varrate_pool)
+            ? (exclusive_ram && vcap >= 8 && tile_start < 0)
+            : (varrate_disjoint && vr_cap >= 4 && rr_cap >= 2 && tile_start < 0);
 
         if (tid == 0) {
             if (ram_slot[idx] < 0 && ram_inflight_slot[idx] >= 0) {
@@ -557,14 +565,24 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             bool do_excl_d2h_demote = false;
 
             if (use_excl_d2h) {
-                if (rslot_cur >= 0 && best_vi >= 0 && best_vv == 0ULL && vic_vi >= 0 && best_ri >= 0
-                    && vram_owner[vr_base + vic_vi] >= 0) {
+                const bool admit_ok = (!is_varrate_pool) || (admit_score[idx] >= ADMIT_THRESHOLD);
+                const bool ram_slot_ok = (best_ri >= 0) && (!varrate_full_fit || best_rv == 0ULL);
+                if (rslot_cur >= 0 && admit_ok && best_vi >= 0 && best_vv == 0ULL
+                    && vic_vi >= 0 && ram_slot_ok && vram_owner[vr_base + vic_vi] >= 0) {
                     dst_vram = static_cast<int32_t>(vr_base + best_vi);
                     dst_vi = vr_off + best_vi;
                     do_excl_d2h_demote = true;
                 }
             } else {
-                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && (
+                const int32_t vic_e = (best_vi >= 0) ? vram_owner[vr_base + best_vi] : -1;
+                const bool vic_has_ram = (vic_e < 0) || (ram_slot[layer * E + vic_e] >= 0);
+                // Cache-preservation invariant (disjoint variable-rate pools): when a disjoint
+                // non-exclusive RAM tier for this rate bucket and a bypass ring are present, never
+                // promote a miss by evicting a VRAM-only expert to NVMe; stream through bypass
+                // instead so VRAM + RAM remain 100% NVMe-free when they fit. Inclusive and
+                // fixed-rate pools retain their own exclusive/LRU paths.
+                const bool can_evict_vram = (!varrate_disjoint) || (rr_cap == 0) || (bypass_cap == 0) || vic_has_ram;
+                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && can_evict_vram && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
                 if (best_vi >= 0 && tile_start < 0 && (want_promote || best_vv == 0ULL)) {
@@ -589,11 +607,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     is_bypass = true;
                     break;
                 }
-                // Pass B: reclaim a completed future-pinned slot.
+                // Pass B: reclaim a completed future-pinned slot or unconsumed predictor bypass slot
+                // (`vram_pin_step == step_clock && vram_last_use != step_clock`), while strictly
+                // protecting bypass slots actively bound or demanded in this step (`vram_last_use == step_clock`).
                 if (dst_vram < 0) {
                     for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
                         int32_t cand = static_cast<int32_t>(bypass_base + (dir_meta[8]++ % bypass_cap));
-                        if (vram_pin_step[cand] == step_clock) continue;
+                        if (vram_pin_step[cand] == step_clock && vram_last_use[cand] == step_clock) continue;
                         int32_t cs = vram_slot_comp[cand];
                         if (cs >= 0) {
                             if (!slot_group_done(comp, comp_slots, cs, read_n_cmds(vram_slot_n_cmds, cand), vram_slot_cookie[cand], is_dev)) {
@@ -607,7 +627,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         break;
                     }
                 }
-                // Pass C: rare fallback if every unpinned bypass slot is simultaneously in-flight.
+                // Pass C: rare fallback if every reclaimable bypass slot is simultaneously in-flight.
                 if (dst_vram < 0) {
                     if (s_tail > s_start_tail) {
                         commit_ring_tail(hdr, ring_cap, s_tail);
@@ -615,7 +635,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     }
                     for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
                         int32_t cand = static_cast<int32_t>(bypass_base + (dir_meta[8]++ % bypass_cap));
-                        if (vram_pin_step[cand] == step_clock) continue;
+                        if (vram_pin_step[cand] == step_clock && vram_last_use[cand] == step_clock) continue;
                         int32_t cs = vram_slot_comp[cand];
                         if (cs >= 0) {
                             if (!wait_cookie_group(

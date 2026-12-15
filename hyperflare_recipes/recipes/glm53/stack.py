@@ -140,10 +140,13 @@ class DecoderScratch:
 
     @classmethod
     def allocate(cls, tokens, blocks, mode, device, *, shard: TensorParallelShard, sample_rows, context_ranks=1,
-                 remote=False, gather_context=False):
+                 remote=False, gather_context=False, logit_rows=None):
         """Allocate declaration examples for each operator's layouts and tuning."""
         if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
             raise ValueError("GLM sampling capacity must be positive and fit the token capacity")
+        full_logit_rows = sample_rows if logit_rows is None else logit_rows
+        if type(full_logit_rows) is not int or not 0 <= full_logit_rows <= sample_rows:
+            raise ValueError("GLM full-logit capacity must be non-negative and fit the sampling capacity")
         def buffer(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
         layers = (KDAScratch.allocate(tokens, 64 // shard.world_size, device),
@@ -151,8 +154,10 @@ class DecoderScratch:
                                 remote=remote, gather_context=gather_context),
             MLPScratch.allocate(tokens, 4096, 12288 // shard.world_size, device),
             MoeScratch.allocate(tokens, shard.world_size, device))
+        local_logits = buffer(sample_rows, 154880 // shard.world_size)
+        logits = local_logits if full_logit_rows == 0 else buffer(full_logit_rows, 154880)
         return cls(buffer(tokens, 4096), buffer(tokens, 4, 4096), buffer(sample_rows, 4, 4096),
-            buffer(sample_rows, 4096), buffer(sample_rows, 154880 // shard.world_size), buffer(sample_rows, 154880),
+            buffer(sample_rows, 4096), local_logits, logits,
             MHCScratch.allocate(tokens, 4096, device), MHCScratch.allocate(tokens, 4096, device),
             *layers, buffer(tokens, 4096), buffer(tokens, 4096))
 
@@ -162,9 +167,11 @@ class DecoderScratch:
             raise ValueError("GLM decoder rows exceed scratch capacity")
         if type(sample_rows) is not int or not 0 < sample_rows <= min(tokens, self.hidden.shape[0]):
             raise ValueError("GLM sample rows exceed scratch capacity")
+        logits = (self.local_logits[:sample_rows] if sample_rows > self.logits.shape[0]
+                  else self.logits[:sample_rows])
         return DecoderScratch(self.embedding[:tokens], self.residual[:tokens],
             self.selected_residual[:sample_rows], self.hidden[:sample_rows],
-            self.local_logits[:sample_rows], self.logits[:sample_rows],
+            self.local_logits[:sample_rows], logits,
             self.attention_hc.rows(tokens), self.mlp_hc.rows(tokens), self.kda.rows(tokens),
             self.mla.rows(tokens, mode), self.dense.rows(tokens), self.moe.rows(tokens),
             self.attention_output[:tokens], self.mlp_output[:tokens])
@@ -298,6 +305,7 @@ class PreparedDecoder:
     def __init__(self, weights: ModelWeights, scratch: DecoderScratch, state: DecoderState,
                  metadata: DecoderMetadata, *, mode, runtime, vocabulary_runtime, coordinator, session, name,
                  workspace, progress=None, feedback=None, max_cache_pages=None, context=None, kda_records=None,
+                 vocabulary_parallel=False,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
                  kda_templates=None, mla_templates=None,
                  boundary_runtime=None, sharded_feedback=False, sample=True):
@@ -581,7 +589,8 @@ class PreparedDecoder:
 
         self.lm_head = (
             PreparedVocabularyProjection(scratch.hidden, weights.head,
-                scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, coordinator=coordinator,
+                scratch.local_logits, scratch.logits, gather=not vocabulary_parallel,
+                runtime=vocabulary_runtime, coordinator=coordinator,
                 session=session, name=f"{name}.lm_head", workspace=workspace)
             if self.sample
             else None

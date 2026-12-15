@@ -4,7 +4,7 @@
 
 """Kimi K3 geometry and checkpoint quantization contracts."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -148,12 +148,8 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot):
-        snapshot = Path(snapshot)
-        config = cls.from_dict(json.loads((snapshot / "config.json").read_text()))
-        draft = snapshot / DRAFT_DIRECTORY / "config.json"
-        if config.dsa is not None or not draft.is_file():
-            return config
-        return replace(config, draft=DSparkConfig.from_dict(json.loads(draft.read_text()), config.text))
+        # ModelWeights attaches the selected draft only when the plan enables speculation.
+        return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
 
     @classmethod
     def from_dict(cls, raw):
