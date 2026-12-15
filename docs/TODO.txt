@@ -495,14 +495,16 @@
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
 
-[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
-    once `local-inference-lab/flashinfer#324` lands on FlashInfer `main` (or
-    via `Depends-On:` before merge). Run matched TP4 SM120 ignition export
-    and native flare run parity, latency, and fixed-VRAM comparisons against
-    unfused prefill, run SM121 hardware qualification, and document the
-    qualified path in docs/models/deepseek.md. Close once
-    `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
-    TP4 SM120 export and serving runs, and SM121 qualification pass.
+[ ] Qualify the fused inv-RoPE MXFP8 WO MLA epilogue across prefill and wide
+    `decode`/`verify` single-pass `extend` (`mla_tokens > 32` and
+    `mla_tokens * heads >= 1536`) in DeepSeek V4.1 (the companion
+    `local-inference-lab/flashinfer#324` plumbing is merged on FlashInfer
+    `main` at `6b037939`). Run matched SM120 (TP1/DP-EP, TP2, TP4) and SM121
+    `ignition export` and native `flare run` parity, latency, and fixed-VRAM
+    comparisons against unfused prefill/split-KV decode, run
+    `FLARE_RUN_CUDA_TESTS=1 pytest tests/recipes/test_deepseek41_fused_mxfp8_wo_cuda.py`,
+    and document the qualified paths in docs/models/deepseek.md. Close once
+    matched SM120/SM121 export, CUDA parity, and serving runs pass.
 
 [ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
     serving on `qwen38` and `qwen4_35b` (for example

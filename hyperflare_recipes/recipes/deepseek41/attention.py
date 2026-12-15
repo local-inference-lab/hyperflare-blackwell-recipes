@@ -726,10 +726,35 @@ def _should_use_request_page_table(
     )
 
 
-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
-    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
+_EXTEND_HEAD_TOKEN_THRESHOLD = 1536
+
+
+def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:
+    """Return True when decode or verify has enough head-token occupancy for single-pass extend.
+
+    Prefill always runs ``extend`` and draft stays on ``decode``.
+    Wide-head configurations (``heads >= 32``, e.g., DP-Attention 64H or TP2 32H)
+    qualify for ``decode`` and ``verify`` once ``mla_tokens > 32`` and
+    ``mla_tokens * heads >= 1536`` (``mla_tokens >= 33`` at 64H, ``>= 48`` at 32H).
+    Narrower head partitions (``heads < 32``, e.g., TP3 24H, TP4 16H, or TP8 8H)
+    keep ``decode`` on split-KV and qualify ``verify`` once ``mla_tokens >= 128``
+    and ``mla_tokens * heads >= 1536`` (``>= 128`` at 24H/16H, ``>= 192`` at 8H).
+    """
+    tokens = int(mla_tokens)
+    local_heads = int(heads)
+    if tokens <= 32 or tokens * local_heads < _EXTEND_HEAD_TOKEN_THRESHOLD:
+        return False
+    if mode == "verify":
+        return local_heads >= 32 or tokens >= 128
+    if mode == "decode":
+        return local_heads >= 32
+    return False
+
+
+def _supports_fused_mxfp8_wo(*, mode: str, mla_tokens: int, heads: int, output_weight, angles, device) -> bool:
+    """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
     return (
-        mode == "prefill"
+        (mode == "prefill" or _is_wide_extend_stage(mode=mode, mla_tokens=mla_tokens, heads=heads))
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -902,6 +927,9 @@ class PreparedAttention:
             mode=mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
         )
+        # Switch decode/verify to single-pass extend only when fused MXFP8 WO activates
+        # so unfused builds (pre-flashinfer#324, SM103, or mla_tokens <= 32) stay on split-KV decode.
+        mla_mode = "extend" if (mode == "prefill" or self.fused_mxfp8_wo) else "decode"
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
             val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(
@@ -1095,11 +1123,10 @@ class PreparedAttention:
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
             None if self.fused_mxfp8_wo else attended_buf,
             window_page_size=self.window_page_size,
-            # Speculative rows use explicit indices into staged caches. Their
-            # prepared row bound belongs to the decode contract, including
-            # multi-request verification and noncausal draft blocks.
-            mode="decode" if mode in ("decode", "verify", "draft") else "extend",
-            decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
+            # Speculative rows supply explicit indices into staged caches, which single-pass
+            # extend accepts directly; keep decode_row_capacity set only for split-KV decode.
+            mode=mla_mode,
+            decode_row_capacity=mla_tokens if mla_mode == "decode" else None,
             session=session, name=f"{name}.attention",
             workspace=workspace, compute_mode=mla_compute_mode, **mla_fused_kwargs, **indexed)
         self.concurrent_query = None
