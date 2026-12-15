@@ -1486,12 +1486,11 @@ class PreparedLayer:
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
                 swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
             self.concurrent_shared = None
-            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
-                rows = s.ffn_hc.normalized.shape[0]
+            if mode in ("decode", "verify", "draft") and tokens <= 256 and workspace.overlap:
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
                     session=session, workspace=workspace,
-                    defer_launch=(rows <= 4) or (rows > 64))
+                    defer_launch=(tokens <= 4) or (tokens > 64))
             self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
                 coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=True)
             self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,

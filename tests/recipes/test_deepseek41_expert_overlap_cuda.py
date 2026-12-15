@@ -45,7 +45,7 @@ def expert_weights(request):
     return weights, config, world
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 16, 24, 32, 33, 48, 64, 96, 128])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 16, 24, 32, 33, 48, 64, 96, 128, 129, 192, 224, 256])
 @torch.no_grad()
 def test_shared_expert_join_precedes_input_and_scratch_reuse(expert_weights, rows):
     weights, config, world = expert_weights
@@ -69,7 +69,7 @@ def test_shared_expert_join_precedes_input_and_scratch_reuse(expert_weights, row
             shared_buffers.output, session=session, name="shared", workspace=arena,
             swiglu_limit=config["swiglu_limit"], round_silu=False, activation_mode="auto")
         concurrent = ConcurrentSharedExpert(shared, parallel_plans=(projection.plan, router.plan, experts.plan),
-            session=session, workspace=arena, defer_launch=rows > 4)
+            session=session, workspace=arena, defer_launch=(rows <= 4) or (rows > 64))
         projection.functional(session=session)
         router.functional(session=session)
         experts.functional(session=session)

@@ -11,7 +11,7 @@ import torch
 from hyperflare_recipes.recipes.deepseek41 import decoder
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 33, 48, 64, 96, 128, 129])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 33, 48, 64, 96, 128, 256, 257])
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch, rows, mode, overlap):
@@ -48,7 +48,7 @@ def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch,
         SimpleNamespace(config=SimpleNamespace(text=text)), None,
         shard=SimpleNamespace(world_size=4), mode=mode, runtime=None, coordinator=None,
         session=session, name="layer", workspace=workspace, carry=False, defer_post=True)
-    expected = overlap and mode in ("decode", "verify", "draft") and rows <= 128
+    expected = overlap and mode in ("decode", "verify", "draft") and rows <= 256
     assert (layer.concurrent_shared is not None) == expected
     if expected:
         shared, options = calls.pop()
