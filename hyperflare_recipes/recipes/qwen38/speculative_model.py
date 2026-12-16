@@ -16,7 +16,7 @@ from ignition.components.grammar_delivery import (
 from ignition.components.state import gather_rows
 
 from .decoder import PreparedDecoder
-from .draft_state import DRAFT_RAW_FIELDS, DraftMetadata
+from .draft_state import DRAFT_RAW_FIELDS, DraftMetadata, prefill_history
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
 from .mtp import MTPScratch, PreparedMTP
 from hyperflare_recipes.components.speculation import (
@@ -118,27 +118,23 @@ class SpeculativePreparation:
 
 
 class PreparedPrefillAbsorption:
-    """Absorb exactly P-1 target-derived pairs before publishing a P-token prefix."""
+    """Keep each draft prefix one token behind its committed target prefix."""
 
     def __init__(self, owner, decoder, name, *, residual_output=None):
         self.owner, self.decoder = owner, decoder
         self.compilation_variant = "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
-        tokens, device = decoder.state.tokens, owner.pool.backing.device
-        self.metadata = owner.draft_metadata(tokens, 1)
+        tokens = decoder.state.tokens
+        self.metadata = owner.draft_metadata(tokens, decoder.state.rows)
         self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True, allow_triton_gate=True)
         self.target_residual = (owner.prefill_residual[:tokens]
                                 if residual_output is None else residual_output)
         decoder.residual_output = self.target_residual
-        self.previous = torch.zeros((1, owner.residual_width), dtype=torch.bfloat16, device=device)
-        self.previous_rope = torch.zeros((1, 3), dtype=torch.int64, device=device)
-        self.before = torch.zeros(1, dtype=torch.int64, device=device)
-        self.indices = torch.arange(tokens, device=device)
 
     def functional(self, *, session):
         self.decoder.functional(session=session)
         self.mtp.functional(session=session)
         self.metadata.functional()
-        self.before = self.previous = self.previous_rope = self.indices = self.target_residual = None
+        self.target_residual = None
         self.decoder.release_outputs()
         self.mtp.release_outputs()
         return self
@@ -158,14 +154,6 @@ class PreparedPrefillAbsorption:
 
     def __call__(self):
         o, decoder = self.owner, self.decoder
-        slots = o.inputs.row_slot_ids[:1]
-        safe = slots.long().clamp(0, o.requests.capacity - 1)
-        before = o.requests.consumed_tokens[safe]
-        previous = torch.empty((1, o.residual_width), dtype=torch.bfloat16, device=slots.device)
-        previous_rope = torch.empty((1, 3), dtype=torch.int64, device=slots.device)
-        state_rows = o.inputs.request_state_rows[safe, 0]
-        gather_rows(o.pool.region("target_residual"), state_rows, previous)
-        gather_rows(o.pool.region("target_residual_position"), state_rows, previous_rope)
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
         runtime = decoder.state.begin_runtime()
         gd = getattr(decoder, "grammar_delivery", None)
@@ -181,27 +169,14 @@ class PreparedPrefillAbsorption:
                 grammar_delivery=gd,
             )
         runtime.injection_errors = errors
+        previous, previous_rope = prefill_history(runtime, o.pool.region("target_residual"),
+                                                o.pool.region("target_residual_position"))
         _, _, auxiliary, _ = decoder(runtime)
-        self.finish_runtime(o.inputs, runtime, auxiliary.residual, before, previous, previous_rope)
+        self.finish_runtime(runtime, auxiliary.residual, previous, previous_rope)
 
-    def finish_runtime(self, inputs, runtime, residual, before, previous, previous_rope):
-        o = self.owner
-        slots = inputs.row_slot_ids[:1]
-        active = runtime.values["active"].bool()
-        length = (runtime.gdn.query_start_loc[1:] - runtime.gdn.query_start_loc[:-1]).long()
-        indices = torch.arange(runtime.ple.token_ids.shape[0], device=slots.device)
-        shift = (before == 0).long()
-        indices = (indices + shift[0]).clamp_max(indices.numel() - 1)
-        hidden = residual[(indices - 1).clamp_min(0)]
-        rope = runtime.qsa.rope_positions[(indices - 1).clamp_min(0)]
-        first = (torch.arange(runtime.ple.token_ids.shape[0], device=slots.device) == 0) & (before[0] > 0)
-        hidden = torch.where(first[:, None], previous, hidden)
-        rope = torch.where(first[:, None], previous_rope, rope)
-        lengths = torch.where(active, (length - shift).clamp_min(0), 0)
-        metadata = self.metadata.set(slots, lengths, (before - 1).clamp_min(0),
-            runtime.ple.token_ids[indices], hidden, rope, o.draft_tables, capacity=indices.numel())
+    def finish_runtime(self, runtime, residual, previous, previous_rope):
+        metadata = self.metadata.prefill(runtime, residual, previous, previous_rope, self.owner.draft_tables)
         self.mtp(metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
-
 
 
 class PreparedSpeculativeRound:

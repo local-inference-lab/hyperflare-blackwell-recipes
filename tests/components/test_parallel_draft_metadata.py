@@ -351,6 +351,7 @@ def test_parallel_draft_round_enables_fused_markov_for_batches_16_and_32(monkeyp
     head = torch.zeros((vocab, 64), dtype=torch.bfloat16)
     owner = SimpleNamespace(
         requests=state,
+        completion=None,
         inputs=SimpleNamespace(
             row_slot_ids=torch.zeros(batch, dtype=torch.int32),
             row_generations=torch.zeros(batch, dtype=torch.int64),

@@ -15,11 +15,10 @@ from typing import NamedTuple
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.packed_prefill import require_packed_prefill_support
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
     PromptScoring,
-    prefill_graph_count,
-    prefill_modes,
     terminal_prefill_capacities as _terminal_prefill_capacities,
 )
 
@@ -55,7 +54,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
     serving_context,
 )
 from ignition.preparation.capture import capture_forwards
-from .contract import prepare as prepare_contract
+from .contract import decoder_signatures, prepare as prepare_contract
 from ignition.preparation.contract import history_region
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation import runtime_core_pb2 as contract_proto
@@ -92,6 +91,7 @@ from .decoder import (
     DecoderScratch,
     ModelWeights,
     PreparedDecoder,
+    PreparedDecoderForward,
 )
 from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
 from .maintenance import PreparedMaintenance
@@ -196,6 +196,12 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Qwen38Parameters):
             raise TypeError("Qwen3.8 PreparationConfig requires Qwen38Parameters")
+        if self.parameters.packed_prefill.enabled:
+            require_packed_prefill_support(True)
+            if len(self.devices or (self.device,)) != 1:
+                raise ValueError("packed Qwen prefill requires a single rank")
+            if not self.packed_prefill_shapes:
+                raise ValueError("no packed prefill shape fits the configured concurrency and chunk")
         if self.mtp_only and (not self.mtp
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -365,6 +371,10 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.components.capacity import speculative_shapes
 
         return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        return self.parameters.packed_prefill_shapes
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
@@ -1112,24 +1122,25 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         terminal_capacities = _terminal_prefill_capacities(
             config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
         )
-        graph_count = ((4 if has_vision else 0)
-                       + len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring)
-                                              + len(terminal_capacities)
-                                              + 4 * len(config.batch_capacities))
-                       + (len(config.batch_capacities) if False in graph_modes else 0)
+        decoder_graphs = tuple(decoder_signatures(
+            config, inputs, modes=graph_modes, terminal=terminal_capacities,
+            scoring=scoring, lookahead=lookahead_inputs is not None,
+        ))
+        graph_count = ((4 if has_vision else 0) + len(decoder_graphs)
+                       + len(graph_modes) * 4 * len(config.batch_capacities)
                        + (len(config.speculative_round_shapes) if config.mtp else 0)
                        + len(config.mixed_shapes))
         with phase(progress, "Construct graph catalog", total=graph_count) as stage:
+            def register(name, function, signature):
+                functions[name] = function
+                signatures[name] = signature
+                stage.update(advance=1)
+
             def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0,
                     packed_token_capacity=0):
-                if kind == "scored_prefill":
-                    function = PreparedScoredPrefill(function, requests, inputs)
-                    fields = (*fields, "prompt_target_tokens")
-                functions[name] = function
-                signatures[name] = GraphSignature(kind, batch, tokens, tuple(fields), speculation_enabled=enabled,
-                                                  prefill_capacity=prefill_capacity,
-                                                  packed_token_capacity=packed_token_capacity)
-                stage.update(advance=1)
+                register(name, function, GraphSignature(kind, batch, tokens, tuple(fields),
+                    speculation_enabled=enabled, prefill_capacity=prefill_capacity,
+                    packed_token_capacity=packed_token_capacity))
 
             if has_vision:
                 vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
@@ -1151,75 +1162,62 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
                     owners.extend((handoff, encoder))
 
-            for enabled in graph_modes:
-                suffix = "-no-mtp" if config.mtp and not enabled else ""
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
-                                  *(("draft_page_tables",) if enabled and has_mtp else ()))
-                modes = prefill_modes(config.prefill_capacities,
-                    () if enabled else reversed(config.batch_capacities), scoring)
-                for kind, mode, capacities in modes:
-                    for capacity in capacities:
-                        variants = (
-                            (("prefill", False), ("terminal_prefill", True))
-                            if kind == "prefill" and capacity in terminal_capacities
-                            else ((kind, True),)
-                        )
-                        for graph_kind, sample in variants:
-                            rows = 1 if mode == "prefill" else capacity
-                            name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                            metadata = PreparedDecoderState(inputs, requests, state, tokens=capacity, rows=rows, mode=mode,
-                                maintain_draft_state=enabled and (has_mtp or has_tether))
-                            s = scratch.rows(capacity, rows)
-                            injection = None
-                            if mode == "prefill" and has_vision:
-                                injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices[:capacity],
-                                    inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
-                                    s.embedding, rows=rows)
-                                injection.prepare()
-                            decoder_collectives = _decoder_collectives(
-                                collectives,
-                                mode=mode,
-                                capacity=capacity,
-                                collective=collective,
-                                prefill_collective=prefill_collective,
-                            )
-                            if (mode == "prefill" and qsa_prefill_gather_collective is not None
-                                    and sharded_prefill_max_rows(prefill_chunk_size=capacity, world_size=shard.world_size) > 0):
-                                decoder_collectives.update(
-                                    qsa_gather_runtime=qsa_prefill_gather_collective, qsa_shard_mode="row"
-                                )
-                            elif mode == "decode" and qsa_decode_gather_collective is not None and capacity <= DECODE_MAX_ROWS:
-                                decoder_collectives.update(
-                                    qsa_gather_runtime=qsa_decode_gather_collective, qsa_shard_mode="group"
-                                )
-                            decoder = PreparedDecoder(weights, s, metadata, cache, rotary, table, workspaces,
-                                completion, frame, sequence, session=session, name=name,
-                                embedding_injection=injection, max_cache_pages=planned_pages,
-                                sampling_workspace=sampling_workspace, result_runtime=result_collective,
-                                scoring=scoring if graph_kind == "scored_prefill" else None,
-                                sample=sample,
-                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
-                                tether_ple_inactive=speculation.inactive_ple_hook(name) if tether_channel else None,
-                                **decoder_collectives)
-                            # Retain speculative prefill absorption on non-terminal chunks so
-                            # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
-                            # at any dynamically selected prefix checkpoint cut.
-                            if enabled:
-                                forward = speculation.prefill(decoder, name)
-                                if has_mtp:
-                                    forward.functional(session=session)
-                            else:
-                                from .decoder import PreparedDecoderForward
-                                decoder.functional(session=session)
-                                decoder.release_outputs()
-                                forward = PreparedDecoderForward(decoder)
-                            fields = forward_fields
-                            if graph_kind == "prefill" and lookahead_inputs is not None:
-                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
-                            add(name, forward, graph_kind, rows,
-                                capacity if mode == "prefill" else 1,
-                                fields, enabled=enabled)
-                            decoders.append(decoder)
+            for name, signature, sample in decoder_graphs:
+                graph_kind, rows = signature.kind, signature.batch_capacity
+                enabled = signature.speculation_enabled
+                mode = "decode" if graph_kind == "decode" else "prefill"
+                packed = signature.packed_token_capacity
+                capacity = rows if mode == "decode" else (packed or signature.token_capacity)
+                metadata = PreparedDecoderState(inputs, requests, state, tokens=capacity, rows=rows, mode=mode,
+                    maintain_draft_state=enabled and (has_mtp or has_tether),
+                    packed_width=signature.token_capacity if packed else None)
+                s = scratch.rows(capacity, rows)
+                injection = None
+                if mode == "prefill" and has_vision and not packed:
+                    injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices[:capacity],
+                        inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
+                        s.embedding, rows=rows)
+                    injection.prepare()
+                decoder_collectives = _decoder_collectives(
+                    collectives,
+                    mode=mode,
+                    capacity=capacity,
+                    collective=collective,
+                    prefill_collective=prefill_collective,
+                )
+                if (mode == "prefill" and qsa_prefill_gather_collective is not None
+                        and sharded_prefill_max_rows(prefill_chunk_size=capacity, world_size=shard.world_size) > 0):
+                    decoder_collectives.update(
+                        qsa_gather_runtime=qsa_prefill_gather_collective, qsa_shard_mode="row"
+                    )
+                elif mode == "decode" and qsa_decode_gather_collective is not None and capacity <= DECODE_MAX_ROWS:
+                    decoder_collectives.update(
+                        qsa_gather_runtime=qsa_decode_gather_collective, qsa_shard_mode="group"
+                    )
+                decoder = PreparedDecoder(weights, s, metadata, cache, rotary, table, workspaces,
+                    completion, frame, sequence, session=session, name=name,
+                    embedding_injection=injection, max_cache_pages=planned_pages,
+                    sampling_workspace=sampling_workspace, result_runtime=result_collective,
+                    scoring=scoring if graph_kind == "scored_prefill" else None,
+                    sample=sample,
+                    lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                    tether_ple_inactive=speculation.inactive_ple_hook(name) if tether_channel else None,
+                    **decoder_collectives)
+                # Retain speculative prefill absorption on non-terminal chunks so
+                # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
+                # at any dynamically selected prefix checkpoint cut.
+                if enabled:
+                    forward = speculation.prefill(decoder, name)
+                    if has_mtp:
+                        forward.functional(session=session)
+                else:
+                    decoder.functional(session=session)
+                    decoder.release_outputs()
+                    forward = PreparedDecoderForward(decoder)
+                if graph_kind == "scored_prefill":
+                    forward = PreparedScoredPrefill(forward, requests, inputs)
+                register(name, forward, signature)
+                decoders.append(decoder)
 
             if speculation is not None:
                 fields = (*inputs.buffers(), "sampling_grammar_mask",

@@ -175,9 +175,12 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--markov-head-quantization`:** Prepare quantized learned-draft weights while
   retaining target checkpoint precision (`nvfp4`, `mxfp8`, or row-scaled `fp8`
   where supported).
-- **`--packed-prefill` (`PackedPrefillParameters`):** Opt-in text-only packed
-  multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048`) on
-  `deepseek41`, `qwen38_dense`, `inkling2`, and `inkling2_mini`.
+- **`--packed-prefill` (`PackedPrefillParameters`):** Packs terminal text
+  segments from several requests into one `TERMINAL_PREFILL` graph
+  (`W_req = 128`, `P <= 2,048`) on `deepseek41`, `qwen38`, `qwen4_35b`,
+  `qwen38_dense`, `inkling2` and `inkling2_mini`. On `qwen38` and
+  `qwen4_35b` this requires TP1. MTP and singleton image graphs can
+  share the catalog.
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
@@ -194,8 +197,8 @@ architecture, quirks, and qualification status):
 
 | Family doc | Recipe (`aliases`) | TP | Context (page) | Defaults (`conc / chunk / spec`) | Vision / LP / Bench | Key recipe-specific flags |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
-| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
+| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--packed-prefill` (TP1), `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
+| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38`, including `--packed-prefill` (TP1) |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`) | 1*, 2*, 3, 4*, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |

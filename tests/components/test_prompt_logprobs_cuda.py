@@ -4,6 +4,7 @@
 """Prompt reductions use bounded logits and preserve frame and block ownership."""
 
 import gc
+import math
 import os
 
 import pytest
@@ -123,6 +124,43 @@ def test_prompt_partial_combination_excludes_padding_and_counts_cross_shard_ties
         assert actual[row, 2] == 1 + (ref[row] > ref[row, target]).sum()
         expected = sorted(range(vocab), key=lambda i: (-float(ref[row, i]), i))[:20]
         assert actual[row, 3::2].tolist() == expected
+
+
+@torch.no_grad()
+def test_mxfp8_prompt_scoring_releases_tuning_scratch():
+    from b12x.gemm import blockscaled
+    from hyperflare_recipes.components.prompt_logprobs import BLOCK_ROWS, PromptScoring
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device('cuda:0')
+    rows, vocab, width = BLOCK_ROWS + 1, 4096, 128
+    # Reserve the export address ranges before allocating inputs on unified-memory GPUs.
+    with CoreStorage(device=0) as storage, RecordedPreparationSession(device=device,
+            checkpoint='mxfp8-prompt', workload_schema='prompt-blocks-v1', numerical_policy='default',
+            autotune_effort='off', compile_workers=2) as session:
+        values = torch.ones((vocab, width), dtype=torch.float8_e4m3fn, device=device)
+        scales = torch.full((vocab, width // 32), 127, dtype=torch.uint8, device=device)
+        weight = blockscaled.pack_weight(values, scales, recipe='mxfp8')
+        source = torch.ones((rows, width), dtype=torch.bfloat16, device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        scoring = PromptScoring(rows, device, frame=frame)
+        scoring.outputs.targets.copy_(torch.arange(rows, device=device, dtype=torch.int32))
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        op = scoring.prepare(source, weight, vocabulary=vocab, session=session, coordinator=None,
+            name='score', workspace=arena)
+        with storage.transient():
+            session.tune(show_progress=False)
+        arena.release_preparation()
+        op(source)
+        result = scoring.outputs.values[0].cpu()
+        torch.testing.assert_close(result[:, 0], torch.arange(rows, dtype=torch.int32))
+        torch.testing.assert_close(result[:, 1].view(torch.float32),
+            torch.full((rows,), -math.log(vocab)), atol=3e-5, rtol=0)
+    # A successful CoreStorage context exit keeps persistent mappings alive for replay.
+    storage.close()
 
 
 @pytest.mark.parametrize('logits_dtype', [torch.bfloat16, torch.float32])

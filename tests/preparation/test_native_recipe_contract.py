@@ -74,7 +74,9 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
         params = replace(params, max_concurrency=32, vision=replace(params.vision, language_model_only=True))
         options["draft_snapshot"] = Path("metadata-draft")
     if recipe == "qwen38":
-        params = replace(params, mixed_prefill=MixedPrefillParameters(enabled=True))
+        from hyperflare_recipes.parameters import PackedPrefillParameters
+        params = replace(params, mixed_prefill=MixedPrefillParameters(enabled=True),
+                         packed_prefill=PackedPrefillParameters(enabled=True))
     if recipe == "glm53":
         params = replace(params, max_concurrency=4, context_parallel=replace(params.context_parallel, enabled=False))
     if "draft_checkpoint" in fields:
@@ -172,6 +174,15 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
     for tokens in scored_prefill_capacities(config.prefill_chunk_size):
         for enabled in ((True, False) if recipe == "deepseek41" else (None,)):
             add("scored_prefill", 1, tokens, enabled=enabled)
+    if recipe == "qwen38" and config.packed_prefill_shapes:
+        from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
+
+        decoder_inputs = DecoderInputs.allocate("cpu", context=config.context, tokens=config.prefill_chunk_size,
+                                                 capacity=capacity, vision=vision)
+        for name, signature, _ in module.decoder_signatures(
+                config, decoder_inputs, modes=(True,), terminal=(), scoring=False, lookahead=False):
+            if signature.packed_token_capacity:
+                signatures[name] = signature
     if getattr(config, "mtp", True):
         for batch, width in getattr(config, "speculative_shapes", ()):
             add("speculative", batch, width)
@@ -239,6 +250,10 @@ def test_generated_recipe_catalog_passes_native_contract_validation(recipe):
     config, contract, manifest = _recipe_metadata(recipe)
     kinds = {graph["kind"] for graph in manifest["graphs"]}
     assert {"init", "restore", "snapshot", "resume", "prefill", "scored_prefill", "decode", "speculative"} <= kinds
+    if recipe == "qwen38":
+        packed = next(g for g in manifest["graphs"] if g["name"] == "packed-terminal-prefill-b4-w128-p512")
+        assert (packed["kind"], packed["batch_capacity"], packed["token_capacity"], packed["packed_token_capacity"]) == (
+            "terminal_prefill", 4, 128, 512)
     if recipe == "deepseek41":
         assert config.max_active == 32
         assert (32, 7, 8, 128) in {

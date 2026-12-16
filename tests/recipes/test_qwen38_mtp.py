@@ -300,7 +300,7 @@ def test_prepared_mtp_triton_gate_defaults_false_and_prefill_absorption_opts_in(
         qsa=metadata, output_indices=selected[:rows],
     )
 
-    prefill_decoder = SimpleNamespace(state=SimpleNamespace(tokens=64))
+    prefill_decoder = SimpleNamespace(state=SimpleNamespace(tokens=64, rows=1))
     speculative_model.PreparedPrefillAbsorption(owner, prefill_decoder, "prefill64")
     monkeypatch.setattr(speculative_model, "PreparedVerificationState", lambda *args, **kwargs: object())
     speculative_model.PreparedSpeculativeRound(owner, batch=8, width=8, name="round_b8_w8", decoder_factory=lambda *a, **kw: object())

@@ -39,9 +39,41 @@ def compile_kernel(kernel, args, grid):
 
 
 @triton.jit
+def _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
+              ROWS: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
+              CONSUMED_STRIDE: tl.constexpr, SLOTS: tl.constexpr = 4):
+    # Dropping an interior row would shift all later offsets into the uploaded tokens.
+    # Both ordinary and draft prefill require an active slot in the uploaded epoch
+    # with no pending sample. Image features are consumed by singleton graphs.
+    # Reject the span before gather, leaving replacement and terminal slots alone.
+    slots = tl.arange(0, SLOTS)
+    rows = tl.arange(0, ROWS)
+    live = tl.load(Live)
+    ids = tl.load(Slots + rows)
+    epochs = tl.load(Epochs + rows)
+    lengths = tl.load(Lengths + rows)
+    match = (ids[:, None] == slots[None, :]) & (rows[:, None] < live)
+    match &= epochs[:, None] == tl.load(Generation + slots)[None, :]
+    counts = tl.sum(match.to(tl.int32), 0)
+    length = tl.max(tl.where(match, lengths[:, None], 0), 0)
+    current = (counts > 0) & (tl.load(Status + slots) == 1)
+    consumed = tl.load(Consumed + slots * CONSUMED_STRIDE)
+    valid = current & (counts == 1) & (length > 0) & (length <= TOKENS)
+    valid &= (consumed >= 0) & (consumed <= CONTEXT - length) & (tl.load(Pending + slots) < 0)
+    if (live > ROWS) | (tl.sum(valid.to(tl.int32), 0) != live):
+        tl.store(Status + slots, 3, current)
+        tl.store(Error + slots, 32, current)
+
+
+@triton.jit
 def _validate(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
               ROWS: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
-              CONSUMED_STRIDE: tl.constexpr, PREFILL: tl.constexpr, SLOTS: tl.constexpr = 4):
+              CONSUMED_STRIDE: tl.constexpr, PREFILL: tl.constexpr, SLOTS: tl.constexpr, PACKED: tl.constexpr):
+    if PACKED:
+        _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
+                         ROWS, TOKENS, CONTEXT, CONSUMED_STRIDE, SLOTS)
+        return
+
     slot = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
     match = (rows < ROWS) & (rows < tl.load(Live))
@@ -264,14 +296,14 @@ def _resume_hidden(Saved, Sample, Slots, Epochs, Live, Generation, Status, Error
 class PreparedDecoderState:
     """Derive model metadata from persistent generation state inside each graph.
 
-    Prefill has one sequence and consumes explicit token/position uploads.
+    Prefill uses explicit prompt tokens and per-request lengths.
     Decode packs the pending GPU samples from physical request slots. Epoch
     and terminal-state checks precede any model-state mutation. The scheduler
     validates lengths, vocabulary IDs, context bounds and physical page IDs.
     """
 
     def __init__(self, inputs: DecoderInputs, requests: DeviceRequestState, pool: HybridStatePool,
-                 *, tokens: int, rows: int, mode: str, maintain_draft_state=True):
+                 *, tokens: int, rows: int, mode: str, maintain_draft_state=True, packed_width: int | None = None):
         if mode not in ("prefill", "decode") or type(rows) is not int or not 1 <= rows <= inputs.row_slot_ids.numel():
             raise ValueError("decoder mode requires prefill/decode and rows within request capacity")
         token_buffers = tuple(
@@ -280,7 +312,12 @@ class PreparedDecoderState:
         )
         if type(tokens) is not int or tokens <= 0 or any(tokens > tensor.shape[0] for tensor in token_buffers):
             raise ValueError("decoder token capacity exceeds its input buffers")
-        if (mode == "prefill" and rows != 1) or (mode == "decode" and tokens != rows):
+        if packed_width is not None:
+            if (mode != "prefill" or rows < 2 or rows & (rows - 1)
+                    or type(packed_width) is not int or packed_width <= 0
+                    or tokens != rows * packed_width or tokens % 64):
+                raise ValueError("packed prefill requires full-width, 64-aligned token storage")
+        elif (mode == "prefill" and rows != 1) or (mode == "decode" and tokens != rows):
             raise ValueError("prefill has one row; decode has one token per row")
         self.inputs, self.requests, self.pool = inputs, requests, pool
         self.tokens, self.rows, self.mode = tokens, rows, mode
@@ -299,8 +336,9 @@ class PreparedDecoderState:
         self._validate = compile_kernel(_validate,
             (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows, inputs.query_lengths,
              requests.generation, requests.status, requests.error_code, requests.pending_token,
-             requests.consumed_tokens, rows, tokens, inputs.page_tables.shape[1] * 64,
-             requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity), (requests.capacity, 1, 1))
+             requests.consumed_tokens, rows, packed_width or tokens, inputs.page_tables.shape[1] * 64,
+             requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity, packed_width is not None),
+            (1 if packed_width is not None else requests.capacity, 1, 1))
         self.ple = PLEMetadata(inputs.token_ids[:tokens], self.gdn.query_start_loc,
             self.token_state.history, self.gdn.convolution_slots, self.gdn.fresh,
             self.gdn.accepted_tokens, self.gdn.num_seqs, self.gdn.num_tokens)

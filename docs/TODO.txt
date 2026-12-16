@@ -297,6 +297,36 @@
     complete speculative rounds against full checkpoint columns. See
     NVIDIA/hyperflare-inference/docs/mtp-design.md.
 
+[ ] Qualify TP1 packed terminal prefill on Qwen3.8-Flash-Next. Compare
+    singleton and packed logits, per-request state and the following
+    speculative round with MTP enabled. Include a singleton image request
+    sharing the catalog.
+
+[ ] Isolate the Qwen4 continuation logit difference between mixed
+    prompt/decode and separate singleton prefill and verification.
+    With ordered expert reductions, compare the target residual and
+    first draft pair after 63 and 4,096 prefix tokens on GB10.
+
+[ ] Qualify long Qwen4-35B-A3B singleton requests on GB10 with a
+    4,096-token chunk, one MTP draft token and one image slot. Repeat
+    4,096-token requests before and after concurrent image and text
+    traffic. Check sampler inputs and successful completions with
+    packing on and off against a 512-token chunk.
+
+[ ] Measure packed prefill in a release build with default tuning on
+    Qwen4-35B-A3B NVFP4. Use 64 clients and 128 input and 128 output
+    tokens per request. Vary only packed prefill and compare time to
+    first text and output throughput.
+
+[ ] Extend qualify/graph_execution.py to replay --packed-prefill exports
+    with and without the image frontend. Exercise a partial batch and a
+    continuation across a KV page. Compare one and several live rows
+    through the following decode or MTP verification round.
+
+[ ] Pass the Qwen recipe parameters and checkpoint geometry to
+    qualify/gpu_replay.py. Exercise singleton prefill and decode on
+    Qwen4 with the compiled replay comparison under deterministic kernels.
+
 [ ] Qualify Qwen3.8 Flash at TP4 end to end: export and native serving through
     flare run. See docs/models/qwen38.md.
 

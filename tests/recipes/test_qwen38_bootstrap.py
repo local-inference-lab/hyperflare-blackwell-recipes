@@ -558,6 +558,32 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
     return decoder_mod, weights, scratch, state, qsa_states, events
 
 
+@pytest.mark.parametrize("maintain_draft_state", [False, True])
+def test_packed_terminal_prefill_keeps_every_prompt_tail(monkeypatch, maintain_draft_state):
+    from hyperflare_recipes.recipes.qwen38.decoder_state import PreparedDecoderState
+
+    decoder_mod, weights, scratch, stub, qsa_states, events = _build_stub_decoder_env(
+        monkeypatch, tokens=512, rows=4, mode="prefill", world_size=1
+    )
+    state = object.__new__(PreparedDecoderState)
+    vars(state).update(vars(stub))
+    state.maintain_draft_state = maintain_draft_state
+    decoder = decoder_mod.PreparedDecoder(
+        weights, scratch, state, qsa_states, None, None, None,
+        None, None, None, session=None, name="packed-terminal-prefill-b4-w128-p512",
+    )
+    assert not decoder.last_layer_single_row_tail
+    assert not decoder._single_row_final_mixer
+    assert events["hidden"] == events["sampling"] == events["residual"] == 1
+    if not maintain_draft_state:
+        # DFlash2 must keep features for each request, even with a short draft window.
+        metadata = SimpleNamespace(positions=torch.zeros(512, dtype=torch.int64),
+                                   starts=torch.zeros(4, dtype=torch.int64))
+        draft = SimpleNamespace(target_layers=(5, 15, 25, 35, 45), attention=SimpleNamespace(window=256))
+        decoder.capture_context(metadata, draft, compact_prefill=True)
+        assert decoder.auxiliary.shape == (512, 5 * 2560)
+
+
 def test_qwen38_decoder_non_sampling_prefill_omits_tail_and_validates_mode(monkeypatch):
     """PreparedDecoder(sample=False) omits final mixer, lm_head, and sampling while keeping rope_delta and residual state."""
     decoder_mod, weights, scratch, state, qsa_states, events = _build_stub_decoder_env(
@@ -751,6 +777,19 @@ def test_qualify_graph_execution_scenario_dispatches_terminal_prefill(tmp_path, 
         nonterm_cmds = [cmd for cmd in commands if cmd["graph"] == f"prefill{chunk}"]
         assert nonterm_cmds
         assert all(next(iter(cmd["expected_records"].values()))["token"] == -1 for cmd in nonterm_cmds)
+
+    # Exercise the same width as both an ordinary prefill and a packed tail.
+    # Qualification must dispatch the former and report the uncovered graph.
+    packed = "packed-terminal-prefill-b4-w128-p512"
+    signatures["prefill128"] = GraphSignature("prefill", 1, 128, ())
+    signatures[packed] = GraphSignature("terminal_prefill", 4, 128, (), packed_token_capacity=512)
+    model.serving_graphs = tuple(signatures)
+    scenario = Scenario(model, FakeTokenizer(), image, tmp_path)
+    with pytest.raises(ValueError, match="scenario must execute every prepared graph variant"):
+        scenario.build()
+    executed = {cmd["graph"] for group in scenario.groups for cmd in group}
+    assert "prefill128" in executed
+    assert executed == set(signatures) - {packed}
 
 
 def test_qualify_replay_floor_prefill_graph_name():

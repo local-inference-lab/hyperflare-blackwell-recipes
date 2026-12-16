@@ -40,6 +40,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     mxfp8_packed_bytes,
     OnlineMXFP8Parameters,
+    PackedPrefillParameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
@@ -145,6 +146,7 @@ class Qwen38Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         requires_speculation=True,
@@ -220,6 +222,18 @@ class Qwen38Parameters(RecipeParameters):
         ))
 
     @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        from hyperflare_recipes.components.packed_prefill import packed_prefill_shapes
+
+        # Full-width backing bounds the sum of all per-lane query lengths.
+        return tuple(shape for shape in packed_prefill_shapes(
+            enabled=self.packed_prefill.enabled,
+            max_active=self.max_concurrency,
+            request_capacity=self.max_concurrency,
+            prefill_chunk_size=self.prefill_chunk,
+        ) if shape[2] == shape[0] * shape[1])
+
+    @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
         spec = self.speculation
         if spec is None:
@@ -245,6 +259,11 @@ class Qwen38Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.packed_prefill.enabled:
+            if context.world_size not in (None, 1):
+                raise UsageError("packed Qwen prefill requires a single rank")
+            if not self.packed_prefill_shapes:
+                raise UsageError("no packed prefill shape fits the configured concurrency and chunk")
         geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
                 and context.checkpoint.context > geometry.max_position_embeddings

@@ -49,9 +49,66 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
   layer.
 - **Recipe-specific options (`Qwen38Parameters`):**
+  - `--packed-prefill` lets TP1 serve the final 1–128 tokens of several
+    text prompts in one graph. It defaults to off. The chunk must fit the
+    full batch at 128 tokens per request. Concurrency 2 or 3 uses a batch
+    of 2. At concurrency 64 with a 4,096-token chunk, the catalog adds
+    batches of 4, 8 and 16. Qwen omits the shared 16-request shape
+    with 1,024 token slots because 16 full rows need 2,048 slots.
+    The CLI rejects settings that fit no batch.
+    - MTP can stay enabled. `--include-no-mtp` also prepares packed
+      graphs without speculation.
+    - Image and prompt-logprob requests use singleton graphs in the same
+      catalog. Packed graphs take rotary positions when the image frontend
+      is present and omit image feature slots and indices.
+    - Every live row needs a distinct running slot, a matching generation,
+      no pending sample and enough context for its segment. An invalid row
+      rejects the batch before any prefix advances. All running requests
+      in the batch whose generations match receive error 32, including
+      otherwise valid rows. A stale generation leaves the replacement
+      request untouched. If every generation is stale, no slot gets an error.
+    - GB10 qualification on Qwen4-35B-A3B NVFP4 covers native serving
+      with four concurrent requests, a 512-token chunk and one image slot.
+      The same exported core served packed text alongside image prompts
+      with one MTP draft token and with MTP disabled. Separate exports
+      served both kinds of prompts with the default five MTP draft
+      tokens, five DFlash2 draft tokens and seven Tether v4 draft
+      tokens. The Tether export used Tether PLE and an NVFP4 draft head.
+      An export with five MTP draft tokens and `--prompt-logprobs`
+      served scored prompts of 19, 57 and 128 tokens alongside nine
+      unscored requests.
+    - Replay covered a one-token prompt and continuations after 63 and
+      4,096 tokens. With ordered expert reductions, one and three live
+      text rows in the same packed graph gave identical prefill logits.
+      With MTP, the saved hidden vectors, residuals, draft keys and pending
+      tokens also matched through three verification rounds with a fourth
+      request carrying an image.
+    - Without MTP, one and several live rows matched on all 13 requests
+      with ordered reductions. The ordinary singleton graph differed by
+      up to 3.33% relative L2 in prefill logits. Disabling its single-row
+      final layer removed that difference. Both changes were diagnostic
+      code edits, unavailable as CLI modes. Default reductions vary across
+      repeated runs and generated tokens can differ.
+    - Long singleton prompts with a 4,096-token chunk remain unqualified
+      on GB10. With one MTP draft token and one image slot, sampling
+      can return device error 1 with packing on or off.
+    - `qualify/graph_execution.py` does not replay packed graphs.
+      Qwen3.8-Flash-Next packed serving remains unverified.
+  - Classic MTP uses the same predecessor rule for singleton, packed and
+    mixed prompt/decode graphs, including when packing is off. A fresh
+    prompt of length P contributes P−1 draft pairs. A continuation uses
+    its own saved target residual and three rotary coordinates for the
+    first pair and contributes all P. With packing off and ordered
+    expert reductions, singleton and mixed replay on Qwen4 each matched
+    the corresponding graph on main at `8b3f1bcc` in prefill logits,
+    hidden and residual vectors, draft keys, positions and pending
+    tokens through three verification rounds. Tether uses a target
+    forward without the classic MTP key ring or saved rotary coordinates.
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
-    incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
-    `dflash2`).
+    incompatible with `--force-moe-decode-a16`, `--enable-offload`,
+    `dflash2` or `tether`). On Qwen4 with ordered expert reductions,
+    mixed and separate launches produced different continuation logits
+    after 63 and 4,096 prefix tokens. Later samples can differ.
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
     decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
     and rank-local intermediate width divisible by 64 (TP1/2).
@@ -152,7 +209,8 @@ ignition export "$TARGET" --gpus 0 --max-concurrency 2 --prefill-chunk-size 256 
   --autotune-effort off
 ```
 
-Tether requires TP1 and separate prefill graphs. The checkpoint determines
+Tether requires TP1 and separate prefill and verification graphs. It can
+pack terminal text with `--packed-prefill`. The checkpoint determines
 the maximum block width. The example targets SM121 with seven proposals and
 up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
 

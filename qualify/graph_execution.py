@@ -507,7 +507,7 @@ class Scenario:
         self.prefill_capacities = sorted({signature.token_capacity for signature in model.signatures.values()
             if signature.kind == "prefill"})
         self.terminal_prefill_capacities = {signature.token_capacity for signature in model.signatures.values()
-            if signature.kind == "terminal_prefill"}
+            if signature.kind == "terminal_prefill" and not signature.packed_token_capacity}
         self.extended_cases = []
         self.next_page = 0
         self.sequence = 0

@@ -327,6 +327,7 @@ def test_prepared_decoder_dispatches_lm_head_and_scoring(monkeypatch, tp_world, 
     )
     assert dec.scoring == "scored"
     assert calls["scoring"][0][1] is expected_head
+    assert calls["scoring"][0][2]["workspace"] is workspaces
     if tp_world == 1:
         assert calls["vocab"] == []
         if native_mxfp8:

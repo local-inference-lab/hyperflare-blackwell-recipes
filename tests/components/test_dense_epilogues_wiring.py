@@ -1645,6 +1645,8 @@ def test_fused_swiglu_down_noncontiguous_residual_and_has_residual_kwarg(monkeyp
     in_stream = [False]
 
     class _FakeStream:
+        device = torch.device("cpu")
+
         @property
         def cuda_stream(self):
             return 0xCAFE

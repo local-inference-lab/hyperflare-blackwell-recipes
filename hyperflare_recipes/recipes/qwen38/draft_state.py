@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
+from ignition.components.state import gather_rows
+
 from .attention import QSAMetadata
 
 HIDDEN = 10240
@@ -78,6 +80,15 @@ def _pack_draft_metadata(Slots, Lengths, Starts, TokenIds, token_stride, Hidden,
 DRAFT_RAW_FIELDS = ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions")
 
 
+def prefill_history(runtime, saved, saved_rope):
+    """Read each validated lane's previous tail before target prefill replaces it."""
+    # Metadata maps inactive lanes to the null state row.
+    rows = runtime.gdn.state_indices[:, 0]
+    previous = saved.new_empty((rows.numel(), saved.shape[1]))
+    previous_rope = saved_rope.new_empty((rows.numel(), 3))
+    return gather_rows(saved, rows, previous), gather_rows(saved_rope, rows, previous_rope)
+
+
 class DraftMetadata:
     """Caller-owned feedback rows and QSA metadata for one prepared MTP shape."""
 
@@ -101,6 +112,25 @@ class DraftMetadata:
         self.qsa = self.token_ids = self.hidden = self.output_indices = None
         self.indices = self.row_indices = None
         return self
+
+    def prefill(self, runtime, residual, previous, previous_rope, tables):
+        """Pair each prompt token with the preceding target residual in its own request."""
+        slots = runtime.inputs.row_slot_ids[:self.rows]
+        before = runtime.values["positions"]
+        cu = runtime.gdn.query_start_loc.long()
+        # A fresh prompt has no predecessor for its first token. A continuation
+        # starts with the saved tail at before - 1, even for a one-token chunk.
+        skip = (before == 0).long()
+        lengths = (cu[1:] - cu[:-1] - skip).clamp_min(0)
+        width = self.tokens // self.rows
+        local = torch.arange(width, device=slots.device)
+        source = (cu[:-1, None] + skip[:, None] + local).clamp_max(self.tokens - 1)
+        prior = (source - 1).clamp_min(0)
+        saved = ((before[:, None] > 0) & (local == 0)).unsqueeze(-1)
+        hidden = torch.where(saved, previous[:, None], residual[prior])
+        rope = torch.where(saved, previous_rope[:, None], runtime.qsa.rope_positions[prior])
+        return self.set(slots, lengths, (before - 1).clamp_min(0), runtime.ple.token_ids[source],
+                        hidden, rope, tables, capacity=width)
 
     def _set_eager(self, slots, lengths, starts, token_ids, hidden, rope, tables, *, capacity):
         """Pack fixed-stride source rows into b12x's dense request intervals."""

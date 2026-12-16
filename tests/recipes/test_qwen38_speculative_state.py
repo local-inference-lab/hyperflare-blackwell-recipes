@@ -42,6 +42,33 @@ def test_draft_rows_pack_unequal_lengths_and_inactive_lanes(shared):
         assert backing[8:].eq(123).all()
 
 
+def test_mtp_prefill_uses_each_requests_predecessor():
+    from hyperflare_recipes.recipes.qwen38.draft_state import prefill_history
+
+    # Fresh full row, one-token continuation, full continuation and padding.
+    runtime = SimpleNamespace(
+        inputs=SimpleNamespace(row_slot_ids=torch.tensor([2, 0, 3, -1], dtype=torch.int32)),
+        values={"positions": torch.tensor([0, 64, 127, 0])},
+        gdn=SimpleNamespace(query_start_loc=torch.tensor([0, 4, 5, 9, 9], dtype=torch.int32),
+                            state_indices=torch.tensor([[4], [3], [1], [0]])),
+        ple=SimpleNamespace(token_ids=torch.arange(100, 116)),
+        qsa=SimpleNamespace(rope_positions=torch.arange(16)[:, None].expand(-1, 3)),
+    )
+    residual = torch.arange(16).bfloat16()[:, None].expand(-1, 8)
+    saved = torch.arange(40, 45).bfloat16()[:, None].expand(-1, 8)
+    rope = torch.arange(15).reshape(5, 3)
+    tables = torch.arange(16, dtype=torch.int32).view(4, 4)
+    draft = DraftMetadata(tokens=16, rows=4, context=256, device="cpu", residual_width=8).functional()
+    result = draft.prefill(runtime, residual, *prefill_history(runtime, saved, rope), tables)
+    assert result.qsa.query_start_loc.tolist() == [0, 3, 4, 8, 8]
+    assert result.token_ids[:8].tolist() == list(range(101, 109))
+    assert result.hidden[:8, 0].tolist() == [0, 1, 2, 43, 41, 5, 6, 7]
+    assert result.qsa.query_positions[:8].tolist() == [0, 1, 2, 63, 126, 127, 128, 129]
+    assert torch.equal(result.qsa.rope_positions[3:5], rope[[3, 1]])
+    assert result.qsa.slot_mapping[:8].tolist() == [512, 513, 514, 63, 894, 895, 896, 897]
+    assert not result.hidden[8:].count_nonzero()
+
+
 def test_empty_draft_absorption_preserves_inactive_metadata():
     metadata = DraftMetadata(tokens=1, rows=1, context=64, device="cpu")
     metadata.set(torch.tensor([0], dtype=torch.int32), torch.tensor([0]), torch.tensor([0]),

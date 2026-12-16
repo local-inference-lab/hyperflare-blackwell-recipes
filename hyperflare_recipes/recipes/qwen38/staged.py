@@ -26,7 +26,7 @@ from ignition.preparation.scratch import bind_scratch
 
 from .attention import QSAMetadata
 from .decoder_state import DecoderRuntime
-from .draft_state import DRAFT_RAW_FIELDS
+from .draft_state import DRAFT_RAW_FIELDS, prefill_history
 from .ple import PLEMetadata
 
 
@@ -493,35 +493,14 @@ class _DecoderBeginStage:
         self.pre_begin = pre_begin
         self.grammar_delivery = grammar_delivery
         self.submission_sequence = submission_sequence
-        if absorption_owner is not None:
-            self.has_absorption = True
-            self.abs_inputs = absorption_owner.inputs
-            self.abs_requests = absorption_owner.requests
-            self.abs_residual_width = absorption_owner.residual_width
-            self.abs_target_residual = absorption_owner.pool.region("target_residual")
-            self.abs_target_residual_position = absorption_owner.pool.region("target_residual_position")
-        else:
-            self.has_absorption = False
-            self.abs_inputs = None
-            self.abs_requests = None
-            self.abs_residual_width = 0
-            self.abs_target_residual = None
-            self.abs_target_residual_position = None
+        self.history = None if absorption_owner is None else (
+            absorption_owner.pool.region("target_residual"),
+            absorption_owner.pool.region("target_residual_position"),
+        )
 
     def __call__(self):
         if self.pre_begin is not None:
             self.pre_begin()
-        abs_extra = ()
-        if self.has_absorption:
-            slots = self.abs_inputs.row_slot_ids[:1]
-            safe = slots.long().clamp(0, self.abs_requests.capacity - 1)
-            before = self.abs_requests.consumed_tokens[safe]
-            previous = torch.empty((1, self.abs_residual_width), dtype=torch.bfloat16, device=slots.device)
-            previous_rope = torch.empty((1, 3), dtype=torch.int64, device=slots.device)
-            state_rows = self.abs_inputs.request_state_rows[safe, 0]
-            gather_rows(self.abs_target_residual, state_rows, previous)
-            gather_rows(self.abs_target_residual_position, state_rows, previous_rope)
-            abs_extra = (before, previous, previous_rope)
         errors = None if self.embedding_injection is None else self.embedding_injection.validate()
         runtime = self.state.begin_runtime()
         if self.grammar_delivery is not None:
@@ -535,6 +514,7 @@ class _DecoderBeginStage:
                 self.submission_sequence,
                 grammar_delivery=self.grammar_delivery,
             )
+        abs_extra = () if self.history is None else prefill_history(runtime, *self.history)
         gdn_shared, gdn_only = _flatten_gdn(runtime.gdn)
         qsa_flat = _flatten_qsa(runtime.qsa)
         ple_flat = (
@@ -908,18 +888,16 @@ class _DecoderTailStage:
         self.incoming_pred = incoming_pred
         if absorption is not None:
             self.has_absorption = True
-            self.abs_inputs = absorption.owner.inputs
             self.abs_draft_tables = absorption.owner.draft_tables
             self.abs_metadata = absorption.metadata
             self.abs_mtp = absorption.mtp
         else:
             self.has_absorption = False
-            self.abs_inputs = None
             self.abs_draft_tables = None
             self.abs_metadata = None
             self.abs_mtp = None
         self._carry_len = 3 if enter_kind == "mix" else (2 if enter_kind == "norm" else 1)
-        self._tail_meta_len = 6 if absorption is not None else 3
+        self._tail_meta_len = 5 if absorption is not None else 3
 
     def __call__(self, *args):
         gdn_shared = args[0:3]
@@ -1007,23 +985,7 @@ class _DecoderTailStage:
                 self.sampler.run(logits)
 
         if self.has_absorption:
-            before, previous, previous_rope = tail_meta[3], tail_meta[4], tail_meta[5]
-            slots = self.abs_inputs.row_slot_ids[:1]
-            active = runtime.values["active"].bool()
-            length = (runtime.gdn.query_start_loc[1:] - runtime.gdn.query_start_loc[:-1]).long()
-            indices = torch.arange(runtime.ple.token_ids.shape[0], device=slots.device)
-            shift = (before == 0).long()
-            indices = (indices + shift[0]).clamp_max(indices.numel() - 1)
-            hidden = residual[(indices - 1).clamp_min(0)]
-            rope = runtime.qsa.rope_positions[(indices - 1).clamp_min(0)]
-            first = (torch.arange(runtime.ple.token_ids.shape[0], device=slots.device) == 0) & (before[0] > 0)
-            hidden = torch.where(first[:, None], previous, hidden)
-            rope = torch.where(first[:, None], previous_rope, rope)
-            lengths = torch.where(active, (length - shift).clamp_min(0), 0)
-            metadata = self.abs_metadata.set(
-                slots, lengths, (before - 1).clamp_min(0),
-                runtime.ple.token_ids[indices], hidden, rope, self.abs_draft_tables, capacity=indices.numel(),
-            )
+            metadata = self.abs_metadata.prefill(runtime, residual, tail_meta[3], tail_meta[4], self.abs_draft_tables)
             self.abs_mtp(metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
 
 
@@ -1453,9 +1415,8 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
     if has_abs:
         o = absorption.owner
         tail_meta_specs = tail_meta_specs + (
-            StageTensorSpec((1,), o.requests.consumed_tokens.dtype, device),
-            StageTensorSpec((1, o.residual_width), torch.bfloat16, device),
-            StageTensorSpec((1, 3), torch.int64, device),
+            StageTensorSpec((rows, o.residual_width), torch.bfloat16, device),
+            StageTensorSpec((rows, 3), torch.int64, device),
         )
 
     begin_writes = (

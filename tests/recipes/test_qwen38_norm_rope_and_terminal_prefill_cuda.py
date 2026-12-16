@@ -160,6 +160,7 @@ def test_qk_head_norm_mrope_compiled_cuda_graph_matches_canonical():
 
     compiled = compile_forward(run)
     stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
         compiled()
     stream.synchronize()
@@ -172,6 +173,7 @@ def test_qk_head_norm_mrope_compiled_cuda_graph_matches_canonical():
     qkv.normal_(std=1.2)
     positions.random_(0, 4096)
     positions[-3:] = -1
+    stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
         graph.replay()
     stream.synchronize()
@@ -217,8 +219,8 @@ class _HiddenCaptureScoring:
     def __init__(self, target: torch.Tensor):
         self.target = target
 
-    def prepare(self, hidden, lm_head_weight, *, vocabulary, session, coordinator, name):
-        del hidden, lm_head_weight, vocabulary, session, coordinator, name
+    def prepare(self, hidden, lm_head_weight, *, vocabulary, session, coordinator, name, workspace=None, valid_vocabulary=None):
+        del hidden, lm_head_weight, vocabulary, session, coordinator, name, workspace, valid_vocabulary
         return _HiddenCaptureRecorder(self.target)
 
 
@@ -1055,6 +1057,7 @@ def _tp2_row_shard_scored_prefill_worker(rank: int, world: int, port: int, cache
 
             sequence.fill_(1)
             reset_scored(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
+            stream.wait_stream(torch.cuda.current_stream(device))
             dist.barrier(group)
             with torch.cuda.stream(stream):
                 graphs["ref"].replay()
@@ -1063,6 +1066,7 @@ def _tp2_row_shard_scored_prefill_worker(rank: int, world: int, port: int, cache
 
             reset_scored(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
             reset_scored(opt_req, opt_in, opt_pool, final_opt_cache[3], opt_comp)
+            stream.wait_stream(torch.cuda.current_stream(device))
             dist.barrier(group)
             with torch.cuda.stream(stream):
                 graphs["ref"].replay()
@@ -1285,6 +1289,7 @@ def test_qwen38_decoder_tiled_combine_mix_end_to_end_tp1(monkeypatch):
 
                 sequence.fill_(1)
                 reset_tiled(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
+                stream.wait_stream(torch.cuda.current_stream(device))
                 with torch.cuda.stream(stream):
                     graphs["ref"].replay()
                 stream.synchronize()
@@ -1292,6 +1297,7 @@ def test_qwen38_decoder_tiled_combine_mix_end_to_end_tp1(monkeypatch):
 
                 reset_tiled(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
                 reset_tiled(opt_req, opt_in, opt_pool, final_opt_cache[3], opt_comp)
+                stream.wait_stream(torch.cuda.current_stream(device))
                 with torch.cuda.stream(stream):
                     graphs["ref"].replay()
                     graphs["opt"].replay()
@@ -1947,6 +1953,7 @@ def test_k_head_norm_mrope_compiled_cuda_graph():
 
     compiled = compile_forward(run)
     stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
         compiled()
     stream.synchronize()
@@ -1958,6 +1965,7 @@ def test_k_head_norm_mrope_compiled_cuda_graph():
     kv.normal_(std=1.2)
     positions.random_(0, 4096)
     positions[-3:] = -1
+    stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
         graph.replay()
     stream.synchronize()

@@ -148,8 +148,7 @@ class PreparedMixedRound:
             self.absorb.mtp.functional(session=session)
             self.absorb.metadata.functional()
             self.absorb.mtp.release_outputs()
-            self.absorb.before = self.absorb.previous = self.absorb.previous_rope = None
-            self.absorb.indices = self.absorb.target_residual = None
+            self.absorb.target_residual = None
             self.absorb.owner.inputs = None
             self.absorb.owner.release_examples()
         if self.enabled:
@@ -169,13 +168,12 @@ class PreparedMixedRound:
         if self.absorb is not None:
             slots = packing.prompt.row_slot_ids[:1]
             safe = slots.long().clamp(0, o.requests.capacity - 1)
-            before = o.requests.consumed_tokens[safe]
             previous = torch.empty((1, o.pool.layout.geometry.residual_width), dtype=torch.bfloat16, device=slots.device)
             rope = torch.empty((1, 3), dtype=torch.int64, device=slots.device)
             state_rows = packing.prompt.request_state_rows[safe, 0]
             gather_rows(o.pool.region("target_residual"), state_rows, previous)
             gather_rows(o.pool.region("target_residual_position"), state_rows, rope)
-            saved = before, previous, rope
+            saved = previous, rope
         if self.enabled:
             result = self.round.run(packing.decode, packing)
         else:
@@ -197,7 +195,7 @@ class PreparedMixedRound:
         if self.absorb is not None:
             runtime, auxiliary = result
             prompt_residual = runtime.gdn_partitions.parts[0].gather(auxiliary.residual)
-            self.absorb.finish_runtime(packing.prompt, runtime.prompt, prompt_residual, *saved)
+            self.absorb.finish_runtime(runtime.prompt, prompt_residual, *saved)
         o.completion.merge(self.prompt_completion, self.decode_completion,
             packing.prompt.row_slot_ids[0], o.frame)
 
