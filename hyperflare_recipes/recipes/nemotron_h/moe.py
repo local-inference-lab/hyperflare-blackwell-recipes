@@ -110,7 +110,8 @@ class PreparedLatentMoE:
             self.up = prepare_projection(expert_output, weights["latent_up"], output,
                 session=session, name=name + ".latent_up", activation_mode="auto", workspace=workspace)
             self.up_weight = None
-            if tokens <= 64 and isinstance(workspace, ScratchArena) and workspace.overlap:
+            overlap_max_tokens = 16 if torch.cuda.get_device_capability(source.device) == (12, 1) else 64
+            if tokens <= overlap_max_tokens and isinstance(workspace, ScratchArena) and workspace.overlap:
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.down.plan,
                                     self.experts.plan, self.up.plan),

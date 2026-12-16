@@ -439,8 +439,11 @@ class DraftMLP:
             self.down = _draft_projection(declaration_tensor(examples, "nemotron.draft.mlp.intermediate", shape, torch.bfloat16, source.device), down,
                 partial, session=session, name=name + ".down", workspace=workspace,
                 examples=examples, example_role="nemotron.draft.mlp.down")
+            overlap_ok = workspace.overlap and (
+                source.shape[0] <= 16 or torch.cuda.get_device_capability(source.device) != (12, 1)
+            )
             self.concurrent_up = (ConcurrentProjectionChain((self.up,), parallel_plans=(self.gate.plan,),
-                session=session, workspace=workspace) if workspace.overlap else None)
+                session=session, workspace=workspace) if overlap_ok else None)
 
     def functional(self, *, session):
         if self.fused is not None:

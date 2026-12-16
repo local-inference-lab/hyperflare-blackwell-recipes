@@ -92,18 +92,15 @@ class VerificationState:
         if self.query.has_tree_mask:
             if tree_mask is None:
                 raise ValueError("tree-masked Mamba verification requires tree_mask")
-            self.module.checkpointing_ssu(state, x.unsqueeze(0),
-                dt[None, :, :, None].expand(1, -1, -1, dim), A[:, None, None].expand(heads, dim, dstate),
-                B.unsqueeze(0), C.unsqueeze(0), output.unsqueeze(0), *records, ring_start, pending_count,
-                D[:, None].expand(heads, dim), None, bias[:, None].expand(heads, dim), True,
-                indices, -1, None, None, split, cu, cb, adt, old, precompute, stages, ctas,
-                tree_mask.unsqueeze(0))
+            mask_arg = tree_mask.unsqueeze(0)
         else:
-            self.module.checkpointing_ssu(state, x.unsqueeze(0),
-                dt[None, :, :, None].expand(1, -1, -1, dim), A[:, None, None].expand(heads, dim, dstate),
-                B.unsqueeze(0), C.unsqueeze(0), output.unsqueeze(0), *records, ring_start, pending_count,
-                D[:, None].expand(heads, dim), None, bias[:, None].expand(heads, dim), True,
-                indices, -1, None, None, split, cu, cb, adt, old, precompute, stages, ctas)
+            mask_arg = None
+        self.module.checkpointing_ssu(state, x.unsqueeze(0),
+            dt[None, :, :, None].expand(1, -1, -1, dim), A[:, None, None].expand(heads, dim, dstate),
+            B.unsqueeze(0), C.unsqueeze(0), output.unsqueeze(0), *records, ring_start, pending_count,
+            D[:, None].expand(heads, dim), None, bias[:, None].expand(heads, dim), True,
+            indices, -1, None, None, split, cu, cb, adt, old, precompute, stages, ctas,
+            mask_arg)
 
 
 @torch.library.custom_op("flare::mamba_verification", mutates_args=("state", "x_cache", "b_cache", "dt_cache", "out", "scratch"))

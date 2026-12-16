@@ -12,9 +12,11 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
-from hyperflare_recipes.components.paged_batch import Metadata
+from hyperflare_recipes.components.paged_batch import Metadata, PreparedBatch
+from hyperflare_recipes.components.shortlist_topk import shortlist_topk_logprobs
 from hyperflare_recipes.components.speculation import (
     PreparedSpeculativeCommit,
     SpeculativeAcceptance,
@@ -99,7 +101,6 @@ def _markov_clear_kernel(
     if chunk == 0:
         tl.store(Clock + slot, 0)
         tl.store(LastTok + slot, -1)
-        tl.store(MkGen + slot, rgen)
 
 
 @triton.jit
@@ -128,8 +129,8 @@ def _lru_put_device(NgIds, NgCnt, NgSt, row_base, a, c, stamp, MK_S: tl.constexp
 
 @triton.jit
 def _markov_prefill_ng_kernel(
-    NgIds, NgCnt, NgSt, Clock, LastTok,
-    TokenIds, QueryStartLoc, Lengths, RowSlots, PendingToken,
+    NgIds, NgCnt, NgSt, Clock, MkGen, LastTok,
+    TokenIds, QueryStartLoc, Lengths, RowSlots, ReqGen, PendingToken,
     CAPACITY: tl.constexpr, V: tl.constexpr, MK_S: tl.constexpr,
     APPEND_PENDING: tl.constexpr,
 ):
@@ -158,11 +159,12 @@ def _markov_prefill_ng_kernel(
         prev = pend
     tl.store(Clock + slot, clk)
     tl.store(LastTok + slot, prev)
+    tl.store(MkGen + slot, tl.load(ReqGen + slot) + 1)
 
 
 @triton.jit
 def _markov_feature_kernel(
-    NgIds, NgCnt, TrIds, TrP,
+    NgIds, NgCnt, TrIds, TrP, MkGen, ReqGen,
     Ids20, Root, RowSlots, OutF,
     CAPACITY: tl.constexpr, V: tl.constexpr,
     D: tl.constexpr, NS: tl.constexpr, K: tl.constexpr, K_PAD: tl.constexpr,
@@ -175,13 +177,14 @@ def _markov_feature_kernel(
     slot = tl.load(RowSlots + b).to(tl.int64)
     safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
     if (j == 0) | (s == K):
-        tau = tl.load(Root + b)
+        tau = tl.load(Root + b).to(tl.int64)
     else:
-        tau = tl.load(Ids20 + (b * D + (j - 1)) * K + s)
+        tau = tl.load(Ids20 + (b * D + (j - 1)) * K + s).to(tl.int64)
     ks = tl.arange(0, K_PAD)
     km = ks < K
     cand = tl.load(Ids20 + (b * D + j) * K + ks, mask=km, other=-2).to(tl.int32)
-    valid_tau = (slot >= 0) & (slot < CAPACITY) & (tau >= 0) & (tau < V)
+    gen_ok = tl.load(MkGen + safe) == (tl.load(ReqGen + safe) + 1)
+    valid_tau = (slot >= 0) & (slot < CAPACITY) & gen_ok & (tau >= 0) & (tau < V)
     cn = tl.zeros((K_PAD,), dtype=tl.float32)
     tq = tl.zeros((K_PAD,), dtype=tl.float32)
     if valid_tau:
@@ -210,7 +213,7 @@ def _markov_feature_kernel(
 def _markov_verify_update_packed_kernel(
     NgIds, NgCnt, NgSt, TrIds, TrP, Clock, MkGen, LastTok,
     TreeTokens, TreePath, EmittedCount, Bonus,
-    QueryStartLoc, Lengths, Ids8Packed, P8Packed, RowSlots, Active,
+    QueryStartLoc, Lengths, Ids8Packed, P8Packed, RowSlots, ReqGen, Active,
     CAPACITY: tl.constexpr, V: tl.constexpr, W: tl.constexpr, MK_S: tl.constexpr,
 ):
     b = tl.program_id(0)
@@ -223,7 +226,7 @@ def _markov_verify_update_packed_kernel(
     slot = tl.load(RowSlots + b).to(tl.int64)
     if (slot < 0) | (slot >= CAPACITY):
         return
-    if tl.load(MkGen + slot) == 0:
+    if tl.load(MkGen + slot) != (tl.load(ReqGen + slot) + 1):
         return
     q0 = tl.load(QueryStartLoc + b).to(tl.int64)
     row_base = slot * V * MK_S
@@ -289,8 +292,8 @@ def _markov_absorb_op(
         num_warps=4,
     )
     _markov_prefill_ng_kernel[(batch,)](
-        ng_ids, ng_cnt, ng_st, clock, last_token,
-        token_ids, query_start_loc, lengths, row_slots, pending_token,
+        ng_ids, ng_cnt, ng_st, clock, generation, last_token,
+        token_ids, query_start_loc, lengths, row_slots, req_generations, pending_token,
         CAPACITY=capacity, V=vocab_size, MK_S=entries,
         APPEND_PENDING=bool(sample),
         num_warps=1,
@@ -312,6 +315,8 @@ def _markov_features_op(
     ng_cnt: torch.Tensor,
     tr_ids: torch.Tensor,
     tr_p: torch.Tensor,
+    generation: torch.Tensor,
+    req_generations: torch.Tensor,
     ids20: torch.Tensor,
     root: torch.Tensor,
     row_slots: torch.Tensor,
@@ -323,7 +328,7 @@ def _markov_features_op(
     batch, depth, k = ids20.shape
     ns = out.shape[2]
     _markov_feature_kernel[(batch, depth, ns)](
-        ng_ids, ng_cnt, tr_ids, tr_p,
+        ng_ids, ng_cnt, tr_ids, tr_p, generation, req_generations,
         ids20, root, row_slots, out,
         CAPACITY=capacity, V=vocab_size,
         D=depth, NS=ns, K=k, K_PAD=max(16, triton.next_power_of_2(k)),
@@ -334,7 +339,8 @@ def _markov_features_op(
 
 @_markov_features_op.register_fake
 def _fake_markov_features_op(
-    ng_ids, ng_cnt, tr_ids, tr_p, ids20, root, row_slots, out, capacity, vocab_size, entries,
+    ng_ids, ng_cnt, tr_ids, tr_p, generation, req_generations,
+    ids20, root, row_slots, out, capacity, vocab_size, entries,
 ):
     pass
 
@@ -361,6 +367,7 @@ def _markov_update_op(
     ids8_packed: torch.Tensor,
     p8_packed: torch.Tensor,
     row_slots: torch.Tensor,
+    req_generations: torch.Tensor,
     active: torch.Tensor,
     capacity: int,
     vocab_size: int,
@@ -373,7 +380,7 @@ def _markov_update_op(
         tree_tokens, tree_path, emitted_count,
         bonus, query_start_loc, lengths,
         ids8_packed, p8_packed,
-        row_slots, active,
+        row_slots, req_generations, active,
         CAPACITY=capacity, V=vocab_size, W=width, MK_S=entries,
         num_warps=1,
     )
@@ -383,7 +390,7 @@ def _markov_update_op(
 def _fake_markov_update_op(
     ng_ids, ng_cnt, ng_st, tr_ids, tr_p, clock, generation, last_token,
     tree_tokens, tree_path, emitted_count, bonus, query_start_loc, lengths,
-    ids8_packed, p8_packed, row_slots, active, capacity, vocab_size, entries,
+    ids8_packed, p8_packed, row_slots, req_generations, active, capacity, vocab_size, entries,
 ):
     pass
 
@@ -405,23 +412,25 @@ class LiteTreeMarkovState:
         self.clock = torch.zeros((self.capacity,), **i32)
         self.generation = torch.zeros((self.capacity,), dtype=torch.int64, device=device)
         self.last_token = torch.full((self.capacity,), -1, dtype=torch.int64, device=device)
+        self.async_grammar_gen = torch.zeros((self.capacity,), dtype=torch.int64, device=device)
 
     def clear_all(self):
-        self.ng_ids.zero_()
+        self.ng_ids.fill_(-1)
         self.ng_cnt.zero_()
-        self.ng_st.zero_()
-        self.tr_ids.zero_()
+        self.ng_st.fill_(-1)
+        self.tr_ids.fill_(-1)
         self.tr_p.zero_()
         self.clock.zero_()
         self.generation.zero_()
-        self.last_token.zero_()
+        self.last_token.fill_(-1)
+        self.async_grammar_gen.zero_()
 
     def zero_ranges(self):
         from ignition.preparation.disposable import storage_ranges
 
         return storage_ranges([
             self.ng_ids, self.ng_cnt, self.ng_st, self.tr_ids, self.tr_p,
-            self.clock, self.generation, self.last_token,
+            self.clock, self.generation, self.last_token, self.async_grammar_gen,
         ])
 
     def absorb_prefill(
@@ -445,12 +454,19 @@ class LiteTreeMarkovState:
             self.capacity, self.vocab_size, self.entries, bool(sample),
         )
 
-    def compute_features(self, ids20: torch.Tensor, root: torch.Tensor, row_slots: torch.Tensor) -> torch.Tensor:
+    def compute_features(
+        self,
+        ids20: torch.Tensor,
+        root: torch.Tensor,
+        row_slots: torch.Tensor,
+        req_generations: torch.Tensor,
+    ) -> torch.Tensor:
         batch, depth, k = ids20.shape
         ns = max(9, k + 1)
         out = torch.empty((batch, depth, ns, k), dtype=torch.float32, device=ids20.device)
         _markov_features_op(
             self.ng_ids, self.ng_cnt, self.tr_ids, self.tr_p,
+            self.generation, req_generations.contiguous(),
             ids20.contiguous(), root.contiguous(), row_slots.contiguous(), out,
             self.capacity, self.vocab_size, self.entries,
         )
@@ -467,6 +483,7 @@ class LiteTreeMarkovState:
         ids8_packed: torch.Tensor,
         p8_packed: torch.Tensor,
         row_slots: torch.Tensor,
+        req_generations: torch.Tensor,
         active: torch.Tensor,
     ):
         _markov_update_op(
@@ -475,7 +492,7 @@ class LiteTreeMarkovState:
             tree_tokens.contiguous(), tree_path.contiguous(), emitted_count.contiguous(),
             bonus.contiguous(), query_start_loc.contiguous(), lengths.contiguous(),
             ids8_packed.contiguous(), p8_packed.contiguous(),
-            row_slots.contiguous(), active.contiguous(),
+            row_slots.contiguous(), req_generations.contiguous(), active.contiguous(),
             self.capacity, self.vocab_size, self.entries,
         )
 
@@ -513,16 +530,21 @@ class PreparedLiteTreeHead:
         self.w = weights
         cache = shared_cache if shared_cache is not None else {}
         if not cache:
+            wu_bf16 = weights["Wu.weight"].to(torch.bfloat16).contiguous()
+            wv_bf16 = weights["Wv.weight"].to(torch.bfloat16).contiguous()
+            w_bf16 = weights["w.weight"].to(torch.bfloat16).contiguous()
+            # Pad packed [Wu; Wv; w] row count to a multiple of 8 for 16-byte Tensor Core alignment.
+            raw_rows = wu_bf16.shape[0] + wv_bf16.shape[0] + w_bf16.shape[0]
+            pad_rows = (-raw_rows) % 8
+            parts = [wu_bf16, wv_bf16, w_bf16]
+            if pad_rows:
+                parts.append(torch.zeros((pad_rows, wu_bf16.shape[1]), dtype=torch.bfloat16, device=self.device))
             cache["wh_bf16"] = persistent_copy(weights["Wh.weight"].to(torch.bfloat16).contiguous())
-            cache["wu_bf16"] = persistent_copy(weights["Wu.weight"].to(torch.bfloat16).contiguous())
-            cache["wv_bf16"] = persistent_copy(weights["Wv.weight"].to(torch.bfloat16).contiguous())
-            cache["w_bf16"] = persistent_copy(weights["w.weight"].to(torch.bfloat16).contiguous())
+            cache["w_uvw_bf16"] = persistent_copy(torch.cat(parts, dim=0).contiguous())
             cache["depth_oh"] = persistent_copy(torch.eye(self.depth, dtype=torch.float32, device=self.device))
             cache["slot_oh"] = persistent_copy(torch.eye(self.nslot, dtype=torch.float32, device=self.device))
         self.wh_bf16 = cache["wh_bf16"]
-        self.wu_bf16 = cache["wu_bf16"]
-        self.wv_bf16 = cache["wv_bf16"]
-        self.w_bf16 = cache["w_bf16"]
+        self.w_uvw_bf16 = cache["w_uvw_bf16"]
         self.depth_oh = cache["depth_oh"]
         self.slot_oh = cache["slot_oh"]
         self.inv_sqrt_r = 1.0 / math.sqrt(self.r)
@@ -553,10 +575,7 @@ class PreparedLiteTreeHead:
         vocab_limit = self.embedding.weight.shape[0] - 1
         flat_ids = torch.cat((ids.reshape(b, d * k), root.unsqueeze(1)), dim=1).reshape(-1).clamp(0, vocab_limit)
         emb_all = self.embedding(flat_ids).view(b, d * k + 1, -1)
-        ec_raw = emb_all[:, : d * k].view(b, d, k, -1)
-        er_raw = emb_all[:, d * k]
-        ec_bf16 = _rms(ec_raw).to(torch.bfloat16)
-        er_bf16 = _rms(er_raw).to(torch.bfloat16)
+        emb_all_bf16 = _rms(emb_all).to(torch.bfloat16)
         h_bf16 = _rms(hidden).to(torch.bfloat16)
 
         mass = torch.logsumexp(lp, -1)
@@ -598,14 +617,18 @@ class PreparedLiteTreeHead:
         t = o[..., k + 1]
         temp = torch.exp(w["log_a"][None, :, None] + t)
 
+        uvw = F.linear(emb_all_bf16, self.w_uvw_bf16).float()
+        u_all = F.layer_norm(uvw[..., : self.r], (self.r,))
+        uc = u_all[:, : d * k].view(b, d, k, self.r)
+        ur = u_all[:, d * k]
+        v = uvw[:, : d * k, self.r : 2 * self.r].view(b, d, k, self.r)
+        w_term = uvw[:, : d * k, 2 * self.r].view(b, d, k)
+
         z = temp[..., None] * lp[:, :, None, :] + bias_c + w["T"][None]
-        z = z + F.linear(ec_bf16, self.w_bf16).float()[..., 0][:, :, None, :]
+        z = z + w_term[:, :, None, :]
         z = z + F.linear(cf, w["q.weight"])[..., 0][:, :, None, :]
         z = z + w["eq"][None, :, None, None] * (ptok[..., None] == ids[:, :, None, :]).float()
 
-        v = F.linear(ec_bf16, self.wv_bf16).float()
-        uc = F.layer_norm(F.linear(ec_bf16, self.wu_bf16).float(), (self.r,))
-        ur = F.layer_norm(F.linear(er_bf16, self.wu_bf16).float(), (self.r,))
         ur_row0 = ur[:, None, None, :].expand(b, 1, ns, self.r)
         ur_col = ur[:, None, None, :].expand(b, d - 1, 1, self.r)
         U = torch.cat((ur_row0, torch.cat((uc[:, :-1], ur_col), dim=2)), dim=1)
@@ -626,7 +649,7 @@ class PreparedLiteTreeHead:
 @triton.jit
 def _litetree_hedge_and_build_kernel(
     Scores, Ids20, Vals20, Root, Seed, BaseOffset,
-    Parameters, GrammarEnabled, SafeSlots, Active, Limits,
+    Parameters, GrammarEnabled, AsyncGrammarGen, ReqGen, SafeSlots, Active, Limits,
     OutTokens, OutParent, OutDepth, OutAncMask, OutMaxDepth,
     D: tl.constexpr, NS: tl.constexpr, K: tl.constexpr, K_PAD: tl.constexpr,
     N_NODES: tl.constexpr, HEDGE_W: tl.constexpr, HEDGE_TOP_P: tl.constexpr,
@@ -638,7 +661,9 @@ def _litetree_hedge_and_build_kernel(
     limit = tl.minimum(tl.maximum(tl.load(Limits + b), 0), N_NODES)
     safe = tl.load(SafeSlots + b).to(tl.int64)
     temp = tl.load(Parameters + safe * 6)
-    gram = tl.load(GrammarEnabled + safe) != 0
+    gram = (tl.load(GrammarEnabled + safe) != 0) | (
+        tl.load(AsyncGrammarGen + safe) == (tl.load(ReqGen + safe) + 1)
+    )
     seed = tl.load(Seed + b)
     base_off = tl.load(BaseOffset + b)
 
@@ -799,6 +824,8 @@ def _litetree_build_op(
     base_offset: torch.Tensor,
     parameters: torch.Tensor,
     grammar_enabled: torch.Tensor,
+    async_grammar_gen: torch.Tensor,
+    req_gen: torch.Tensor,
     safe_slots: torch.Tensor,
     active: torch.Tensor,
     limits: torch.Tensor,
@@ -815,7 +842,7 @@ def _litetree_build_op(
     _litetree_hedge_and_build_kernel[(batch,)](
         scores, ids20, vals20,
         root, seed, base_offset,
-        parameters, grammar_enabled, safe_slots,
+        parameters, grammar_enabled, async_grammar_gen, req_gen, safe_slots,
         active, limits,
         tokens, parent, depths, anc_mask, max_depth,
         D=depth, NS=ns, K=k, K_PAD=max(16, triton.next_power_of_2(k)),
@@ -827,8 +854,8 @@ def _litetree_build_op(
 @_litetree_build_op.register_fake
 def _fake_litetree_build_op(
     scores, ids20, vals20, root, seed, base_offset, parameters, grammar_enabled,
-    safe_slots, active, limits, tokens, parent, depths, anc_mask, max_depth,
-    num_nodes, hedge_weight, hedge_top_p,
+    async_grammar_gen, req_gen, safe_slots, active, limits, tokens, parent, depths,
+    anc_mask, max_depth, num_nodes, hedge_weight, hedge_top_p,
 ):
     pass
 
@@ -842,6 +869,8 @@ def build_litetree(
     base_offset: torch.Tensor,
     parameters: torch.Tensor,
     grammar_enabled: torch.Tensor,
+    async_grammar_gen: torch.Tensor,
+    req_gen: torch.Tensor,
     safe_slots: torch.Tensor,
     active: torch.Tensor,
     limits: torch.Tensor,
@@ -860,7 +889,8 @@ def build_litetree(
     _litetree_build_op(
         scores.contiguous(), ids20.contiguous(), vals20.contiguous(),
         root.contiguous(), seed.contiguous(), base_offset.contiguous(),
-        parameters.contiguous(), grammar_enabled.contiguous(), safe_slots.contiguous(),
+        parameters.contiguous(), grammar_enabled.contiguous(),
+        async_grammar_gen, req_gen.contiguous(), safe_slots.contiguous(),
         active.contiguous(), limits.contiguous(),
         tokens, parent, depths, anc_mask, max_depth,
         int(num_nodes), float(hedge_weight), float(hedge_top_p),
@@ -909,38 +939,54 @@ def _pack_tree_metadata_kernel(
 def _tree_short_conv_ragged_kernel(
     X, Weight, Bias, ConvState, QueryStartLoc, Slots, Fresh, PackedTreeParent, Out,
     x_row_stride, state_slot_stride, state_ch_stride, out_row_stride,
-    MAX_W: tl.constexpr, CHANNELS: tl.constexpr, COLUMNS: tl.constexpr, BLOCK_C: tl.constexpr,
+    BATCH: tl.constexpr, TOTAL_ROWS: tl.constexpr, MAX_W: tl.constexpr,
+    CHANNELS: tl.constexpr, COLUMNS: tl.constexpr, COL_PAD: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    """Ragged tree-parent causal conv1d (K=4) + bias + SiLU using query_start_loc."""
+    """Ragged tree-parent causal conv1d (K=4) + bias + SiLU with 2D coalesced weight/state I/O."""
     b = tl.program_id(0)
     tile = tl.program_id(1)
+    ch = tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    cm = ch < CHANNELS
+    if b == 0:
+        q_end = tl.load(QueryStartLoc + BATCH)
+        for r in range(q_end, TOTAL_ROWS):
+            tl.store(Out + r.to(tl.int64) * out_row_stride + ch, 0.0, mask=cm)
     q0 = tl.load(QueryStartLoc + b)
     q1 = tl.load(QueryStartLoc + b + 1)
     length = q1 - q0
     if length <= 0:
         return
-    ch = tile * BLOCK_C + tl.arange(0, BLOCK_C)
-    cm = ch < CHANNELS
     slot = tl.load(Slots + b).to(tl.int64)
     if slot < 0:
         for i in range(length):
             tl.store(Out + (q0 + i).to(tl.int64) * out_row_stride + ch, 0.0, mask=cm)
         return
     fresh = tl.load(Fresh + b) != 0
-    s_base = ConvState + slot * state_slot_stride + ch * state_ch_stride
-    h0 = tl.where(fresh, 0.0, tl.load(s_base + 0, mask=cm, other=0.0).to(tl.float32))
-    h1 = tl.where(fresh, 0.0, tl.load(s_base + 1, mask=cm, other=0.0).to(tl.float32))
-    h2 = tl.where(fresh, 0.0, tl.load(s_base + 2, mask=cm, other=0.0).to(tl.float32))
 
-    w0 = tl.load(Weight + ch * 4 + 0, mask=cm, other=0.0).to(tl.float32)
-    w1 = tl.load(Weight + ch * 4 + 1, mask=cm, other=0.0).to(tl.float32)
-    w2 = tl.load(Weight + ch * 4 + 2, mask=cm, other=0.0).to(tl.float32)
-    w3 = tl.load(Weight + ch * 4 + 3, mask=cm, other=0.0).to(tl.float32)
+    k4 = tl.arange(0, 4)
+    w2d = tl.load(Weight + ch[:, None] * 4 + k4[None, :], mask=cm[:, None], other=0.0).to(tl.float32)
+    w0 = tl.sum(tl.where(k4[None, :] == 0, w2d, 0.0), axis=1)
+    w1 = tl.sum(tl.where(k4[None, :] == 1, w2d, 0.0), axis=1)
+    w2 = tl.sum(tl.where(k4[None, :] == 2, w2d, 0.0), axis=1)
+    w3 = tl.sum(tl.where(k4[None, :] == 3, w2d, 0.0), axis=1)
     bias = tl.load(Bias + ch, mask=cm, other=0.0).to(tl.float32)
+
+    s_slot_base = ConvState + slot * state_slot_stride
+    h2d = tl.load(
+        s_slot_base + ch[:, None] * state_ch_stride + k4[None, :],
+        mask=cm[:, None] & (k4[None, :] < 3), other=0.0,
+    ).to(tl.float32)
+    h0 = tl.where(fresh, 0.0, tl.sum(tl.where(k4[None, :] == 0, h2d, 0.0), axis=1))
+    h1 = tl.where(fresh, 0.0, tl.sum(tl.where(k4[None, :] == 1, h2d, 0.0), axis=1))
+    h2 = tl.where(fresh, 0.0, tl.sum(tl.where(k4[None, :] == 2, h2d, 0.0), axis=1))
+
+    cols = tl.arange(0, COL_PAD)
+    st_acc = tl.where(cols[None, :] == 0, h1[:, None], tl.where(cols[None, :] == 1, h2[:, None], 0.0))
 
     for i in range(length):
         p_cur = q0 + i
-        x0 = tl.load(X + p_cur.to(tl.int64) * x_row_stride + ch, mask=cm, other=0.0).to(tl.float32)
+        x0_bf16 = tl.load(X + p_cur.to(tl.int64) * x_row_stride + ch, mask=cm, other=0.0)
+        x0 = x0_bf16.to(tl.float32)
         p1 = tl.load(PackedTreeParent + p_cur)
         if p1 < 0:
             t1, t2, t3 = h2, h1, h0
@@ -959,13 +1005,13 @@ def _tree_short_conv_ragged_kernel(
         acc = bias + w0 * t3 + w1 * t2 + w2 * t1 + w3 * x0
         y = (acc * tl.sigmoid(acc)).to(tl.bfloat16)
         tl.store(Out + p_cur.to(tl.int64) * out_row_stride + ch, y, mask=cm)
+        st_acc = tl.where(cols[None, :] == (2 + i), x0[:, None], st_acc)
 
-    tl.store(s_base + 0, h1.to(tl.bfloat16), mask=cm)
-    tl.store(s_base + 1, h2.to(tl.bfloat16), mask=cm)
-    for i in range(length):
-        xi = tl.load(X + (q0 + i).to(tl.int64) * x_row_stride + ch, mask=cm, other=0.0)
-        if (2 + i) < COLUMNS:
-            tl.store(s_base + 2 + i, xi, mask=cm)
+    tl.store(
+        s_slot_base + ch[:, None] * state_ch_stride + cols[None, :],
+        st_acc.to(tl.bfloat16),
+        mask=cm[:, None] & (cols[None, :] < COLUMNS),
+    )
 
 
 def run_tree_short_conv(
@@ -981,16 +1027,18 @@ def run_tree_short_conv(
     max_width: int,
 ) -> torch.Tensor:
     batch = int(query_start_loc.numel()) - 1
-    channels = x.shape[1]
+    total_rows, channels = x.shape
     columns = conv_state.shape[2]
-    out = torch.zeros_like(x)
+    col_pad = max(16, triton.next_power_of_2(columns))
+    out = torch.empty_like(x)
     block_c = 128
     grid = (batch, triton.cdiv(channels, block_c))
     torch.library.wrap_triton(_tree_short_conv_ragged_kernel)[grid](
         x, conv_weight, conv_bias, conv_state, query_start_loc, state_slot_ids, state_is_fresh,
         packed_tree_parent, out,
         x.stride(0), conv_state.stride(0), conv_state.stride(1), out.stride(0),
-        MAX_W=max_width, CHANNELS=channels, COLUMNS=columns, BLOCK_C=block_c,
+        BATCH=batch, TOTAL_ROWS=total_rows, MAX_W=max_width,
+        CHANNELS=channels, COLUMNS=columns, COL_PAD=col_pad, BLOCK_C=block_c,
         num_warps=4,
     )
     return out
@@ -1118,14 +1166,14 @@ def _tree_target_scores_packed_kernel(
     Logits, Histogram, TreeTokens, PackedAncMask, PackedReq, PackedNode,
     Slots, Parameters, GrammarMask, GrammarEnabled,
     RowMaskIndex, CompactMasks,
-    Scores, PackedTopK, PackedTopP,
+    Scores, PackedTopK, PackedTopP, PartVal, PartId,
     hist_stride, mask_row_stride,
     CAPACITY: tl.constexpr, W: tl.constexpr, V: tl.constexpr,
     HAS_ASYNC_GRAMMAR: tl.constexpr, MAX_PACKED_ROWS: tl.constexpr,
     ASYNC_MASK_WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
 ):
-    """Score packed [PACKED, V] tree logits with ancestor penalties and async/sync grammar masks."""
+    """Score packed [PACKED, V] tree logits with ancestor penalties, grammar masks, and greedy partial argmax."""
     p = tl.program_id(0)
     block = tl.program_id(1)
     row = tl.load(PackedReq + p)
@@ -1133,6 +1181,8 @@ def _tree_target_scores_packed_kernel(
     inside = token < V
     if row < 0:
         tl.store(Scores + p.to(tl.int64) * V + token, tl.where(token == 0, 0.0, -float("inf")), mask=inside)
+        tl.store(PartVal + p * BLOCKS + block, -float("inf"))
+        tl.store(PartId + p * BLOCKS + block, V)
         if block == 0:
             tl.store(PackedTopK + p, V)
             tl.store(PackedTopP + p, 1.0)
@@ -1154,9 +1204,6 @@ def _tree_target_scores_packed_kernel(
     if not neutral:
         count = tl.load(Histogram + safe * hist_stride + token, mask=inside, other=0)
         anc = tl.load(PackedAncMask + p)
-        # Exclude node itself (node=0 adds nothing; descendants add ancestor draft tokens 1..node-1
-        # plus node itself? Match speculation.py: col=0 adds 0 drafts, col=k adds drafts[0..k-1]
-        # which are tree_tokens[1..k] on the ancestor path!).
         for idx in tl.static_range(W):
             if (idx > 0) & (idx <= node) & (((anc >> idx) & 1) != 0):
                 cand = tl.load(TreeTokens + row * W + idx)
@@ -1184,13 +1231,23 @@ def _tree_target_scores_packed_kernel(
         score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
 
     tl.store(Scores + p.to(tl.int64) * V + token, score, mask=inside)
-    if block == 0:
+    if temperature <= 0.0:
+        gval = tl.where(inside, score, -float("inf"))
+        bmax = tl.max(gval, axis=0)
+        is_best = inside & (gval == bmax) & (bmax > -float("inf"))
+        bid = tl.min(tl.where(is_best, token, V), axis=0)
+        tl.store(PartVal + p * BLOCKS + block, bmax)
+        tl.store(PartId + p * BLOCKS + block, bid)
+        if block == 0:
+            tl.store(PackedTopK + p, V)
+            tl.store(PackedTopP + p, 1.0)
+    elif block == 0:
         tl.store(PackedTopP + p, top_p)
 
 
 @triton.jit
 def _gumbel_argmax_packed_part_kernel(
-    FilteredProbs, Scores, PackedReq, PackedDepth,
+    FilteredProbs, PackedReq, PackedDepth,
     Seed, BaseOffset, Parameters, Slots,
     PartVal, PartId,
     CAPACITY: tl.constexpr, V: tl.constexpr,
@@ -1200,24 +1257,21 @@ def _gumbel_argmax_packed_part_kernel(
     block = tl.program_id(1)
     row = tl.load(PackedReq + p)
     if row < 0:
-        tl.store(PartVal + p * BLOCKS + block, -float("inf"))
-        tl.store(PartId + p * BLOCKS + block, V)
         return
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     temp = tl.load(Parameters + safe * 6)
+    if temp <= 0.0:
+        return
     seed = tl.load(Seed + row)
     pos = tl.load(BaseOffset + row) + tl.load(PackedDepth + p).to(tl.int64)
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     neg_inf = tl.full([BLOCK], -float("inf"), dtype=tl.float32)
-    if temp <= 0.0:
-        val = tl.load(Scores + p.to(tl.int64) * V + token, mask=inside, other=-float("inf")).to(tl.float32)
-    else:
-        prob = tl.load(FilteredProbs + p.to(tl.int64) * V + token, mask=inside, other=0.0).to(tl.float32)
-        g = _philox_gumbel(seed, pos, token.to(tl.int64))
-        val = tl.where(inside & (prob > 0.0), (tl.log(tl.maximum(prob, 1e-38)) + g).to(tl.float32), neg_inf)
+    prob = tl.load(FilteredProbs + p.to(tl.int64) * V + token, mask=inside, other=0.0).to(tl.float32)
+    g = _philox_gumbel(seed, pos, token.to(tl.int64))
+    val = tl.where(inside & (prob > 0.0), (tl.log(tl.maximum(prob, 1e-38)) + g).to(tl.float32), neg_inf)
     bmax = tl.max(val, axis=0)
-    is_best = inside & (val == bmax)
+    is_best = inside & (val == bmax) & (bmax > -float("inf"))
     bid = tl.min(tl.where(is_best, token, V), axis=0)
     tl.store(PartVal + p * BLOCKS + block, bmax)
     tl.store(PartId + p * BLOCKS + block, bid)
@@ -1234,9 +1288,9 @@ def _gumbel_argmax_finish_kernel(
     vals = tl.load(PartVal + p * BLOCKS + bi, mask=bm, other=-float("inf"))
     ids = tl.load(PartId + p * BLOCKS + bi, mask=bm, other=V)
     gmax = tl.max(vals, axis=0)
-    is_best = bm & (vals == gmax) & (ids < V)
+    is_best = bm & (vals == gmax) & (gmax > -float("inf")) & (ids < V)
     best_id = tl.min(tl.where(is_best, ids, V), axis=0)
-    ok = (gmax == gmax) & (best_id < V)
+    ok = (gmax == gmax) & (gmax > -float("inf")) & (best_id < V)
     tl.store(Draws + p, tl.where(ok, best_id, 0).to(tl.int64))
     tl.store(Valid + p, ok)
 
@@ -1245,34 +1299,63 @@ def _gumbel_argmax_finish_kernel(
 def _tree_walk_accept_packed_kernel(
     TreeTokens, TreeParent, TreeDepth, TreeAncMask, MaxDepth,
     QueryStartLoc, Lengths, DrawsPacked, DrawValidPacked, Active,
+    RowMaskIndex, SafeSlots, ReqGen, AsyncGrammarGen,
     OutPath, OutPathInputs, OutPathSampleIdx, OutTokenIds,
     OutProposed, OutAccepted, OutOffered, OutBonus, OutValid, OutRngInc, OutSurvival,
-    W: tl.constexpr,
+    W: tl.constexpr, PACKED: tl.constexpr, HAS_ASYNC_GRAMMAR: tl.constexpr, MAX_PACKED_ROWS: tl.constexpr,
 ):
-    """Ragged/packed Sample-and-Match tree walk."""
+    """Ragged/packed Sample-and-Match tree walk with async-grammar linear-chain guard."""
     b = tl.program_id(0)
     active = tl.load(Active + b) != 0
     q0 = tl.load(QueryStartLoc + b).to(tl.int64)
     len_b = tl.load(Lengths + b)
-    live = active & (len_b > 0)
+    live = active & (len_b > 0) & (q0 >= 0) & (q0 < PACKED)
+
+    # Async grammar delivery evaluates proposed tokens as a linear chain and sets
+    # GrammarEnabled=0. When any packed row for this request carries an async mask,
+    # latch AsyncGrammarGen so subsequent rounds build pure chains, and restrict
+    # this round's walk to the contiguous linear prefix where parent[i] == i - 1.
+    eff_len = len_b
+    max_d = tl.load(MaxDepth + b)
+    if HAS_ASYNC_GRAMMAR and live:
+        has_async_mask = tl.full((), False, dtype=tl.int1)
+        for i in tl.static_range(W):
+            if i < len_b:
+                p_idx = q0 + i
+                in_packed = (p_idx >= 0) & (p_idx < MAX_PACKED_ROWS)
+                if tl.load(RowMaskIndex + p_idx, mask=in_packed, other=-1) >= 0:
+                    has_async_mask = tl.full((), True, dtype=tl.int1)
+        if has_async_mask:
+            safe = tl.load(SafeSlots + b).to(tl.int64)
+            tl.store(AsyncGrammarGen + safe, tl.load(ReqGen + safe) + 1)
+            chain_len = tl.full((), 1, dtype=tl.int32)
+            chain_open = tl.full((), True, dtype=tl.int1)
+            for i in tl.static_range(1, W):
+                if chain_open & (i < len_b):
+                    if tl.load(TreeParent + b * W + i) == (i - 1):
+                        chain_len = i + 1
+                    else:
+                        chain_open = tl.full((), False, dtype=tl.int1)
+            eff_len = chain_len
+            max_d = tl.minimum(max_d, eff_len - 1)
 
     ok_bits = tl.full((), 1, dtype=tl.int32)
-    all_valid = tl.where(live, tl.load(DrawValidPacked + q0) != 0, False)
+    root_valid = tl.load(DrawValidPacked + q0, mask=live, other=False) != 0
 
     for i in tl.static_range(1, W):
-        if i < len_b:
+        if live & (i < eff_len):
             p = tl.load(TreeParent + b * W + i)
+            p_in = (p >= 0) & (p < eff_len) & ((q0 + p) < PACKED)
+            pvalid = tl.load(DrawValidPacked + q0 + p, mask=p_in, other=False) != 0
+            pdraw = tl.load(DrawsPacked + q0 + p, mask=p_in, other=-1)
             tok = tl.load(TreeTokens + b * W + i)
-            pdraw = tl.load(DrawsPacked + q0 + p)
-            if tok == pdraw:
+            if pvalid & (tok == pdraw):
                 ok_bits |= (1 << i)
-            if tl.load(DrawValidPacked + q0 + i) == 0:
-                all_valid = False
 
     best_node = tl.full((), 0, dtype=tl.int32)
     best_depth = tl.full((), 0, dtype=tl.int32)
     for i in tl.static_range(1, W):
-        if i < len_b:
+        if live & (i < eff_len):
             anc = tl.load(TreeAncMask + b * W + i)
             if (anc & (~ok_bits)) == 0:
                 d = tl.load(TreeDepth + b * W + i)
@@ -1280,7 +1363,9 @@ def _tree_walk_accept_packed_kernel(
                     best_depth = d
                     best_node = i
 
-    bonus = tl.where(live, tl.load(DrawsPacked + q0 + best_node), 0)
+    best_in = live & (best_node >= 0) & ((q0 + best_node) < PACKED)
+    bonus = tl.load(DrawsPacked + q0 + best_node, mask=best_in, other=0)
+    path_valid = root_valid & (tl.load(DrawValidPacked + q0 + best_node, mask=best_in, other=False) != 0)
     for r in tl.static_range(W):
         tl.store(OutPath + b * W + r, r)
     cur = best_node
@@ -1288,6 +1373,9 @@ def _tree_walk_accept_packed_kernel(
         d = best_depth - step
         if (d >= 0) & live:
             tl.store(OutPath + b * W + d, cur)
+            cur_in = (cur >= 0) & ((q0 + cur) < PACKED)
+            if tl.load(DrawValidPacked + q0 + cur, mask=cur_in, other=False) == 0:
+                path_valid = tl.full((), False, dtype=tl.int1)
             cur = tl.load(TreeParent + b * W + cur)
             cur = tl.where(cur >= 0, cur, 0)
 
@@ -1295,7 +1383,7 @@ def _tree_walk_accept_packed_kernel(
         node = tl.load(OutPath + b * W + r)
         tok = tl.load(TreeTokens + b * W + node)
         tl.store(OutPathInputs + b * W + r, tok)
-        sidx = tl.where(live & (r < len_b), q0 + node.to(tl.int64), -1)
+        sidx = tl.where(live & (r < len_b) & ((q0 + node.to(tl.int64)) < PACKED), q0 + node.to(tl.int64), -1)
         tl.store(OutPathSampleIdx + b * W + r, sidx)
     for r in tl.static_range(W):
         if r < best_depth:
@@ -1309,20 +1397,21 @@ def _tree_walk_accept_packed_kernel(
         surv = 1.0 if r < best_depth else 0.0
         tl.store(OutSurvival + b * (W - 1) + r, surv)
 
-    offered = tl.maximum(tl.load(MaxDepth + b), best_depth)
+    offered = tl.maximum(max_d, best_depth)
     proposed = tl.where(live, best_depth + 1, 1)
     accepted = tl.where(live, best_depth, 0)
     tl.store(OutProposed + b, proposed)
     tl.store(OutAccepted + b, accepted)
     tl.store(OutOffered + b, tl.where(live, offered, 0))
     tl.store(OutBonus + b, bonus)
-    tl.store(OutValid + b, live & all_valid)
+    tl.store(OutValid + b, live & path_valid)
     tl.store(OutRngInc + b, proposed.to(tl.int64))
 
 
 @torch.library.custom_op(
     "flare::litetree_walk_accept",
     mutates_args=(
+        "async_grammar_gen",
         "tree_path", "path_inputs", "path_sample_indices", "acc_tokens",
         "acc_proposed", "acc_accepted", "acc_offered", "bonus",
         "acc_valid", "acc_rng_inc", "acc_surv",
@@ -1339,6 +1428,10 @@ def _tree_walk_accept_op(
     draws_packed: torch.Tensor,
     draw_valid_packed: torch.Tensor,
     active: torch.Tensor,
+    row_mask_index: torch.Tensor,
+    safe_slots: torch.Tensor,
+    req_gen: torch.Tensor,
+    async_grammar_gen: torch.Tensor,
     tree_path: torch.Tensor,
     path_inputs: torch.Tensor,
     path_sample_indices: torch.Tensor,
@@ -1351,15 +1444,20 @@ def _tree_walk_accept_op(
     acc_rng_inc: torch.Tensor,
     acc_surv: torch.Tensor,
     width: int,
+    has_async_grammar: bool,
+    max_packed_rows: int,
 ) -> None:
     b = int(tree_tokens.shape[0])
+    packed = int(draws_packed.shape[0])
     _tree_walk_accept_packed_kernel[(b,)](
         tree_tokens, tree_parent, tree_depth, tree_anc_mask, max_depth,
         query_start_loc, lengths,
         draws_packed, draw_valid_packed, active,
+        row_mask_index, safe_slots, req_gen, async_grammar_gen,
         tree_path, path_inputs, path_sample_indices, acc_tokens,
         acc_proposed, acc_accepted, acc_offered, bonus, acc_valid, acc_rng_inc, acc_surv,
-        W=width, num_warps=1,
+        W=width, PACKED=packed, HAS_ASYNC_GRAMMAR=bool(has_async_grammar),
+        MAX_PACKED_ROWS=int(max_packed_rows), num_warps=1,
     )
 
 
@@ -1367,9 +1465,10 @@ def _tree_walk_accept_op(
 def _fake_tree_walk_accept_op(
     tree_tokens, tree_parent, tree_depth, tree_anc_mask, max_depth,
     query_start_loc, lengths, draws_packed, draw_valid_packed, active,
+    row_mask_index, safe_slots, req_gen, async_grammar_gen,
     tree_path, path_inputs, path_sample_indices, acc_tokens,
     acc_proposed, acc_accepted, acc_offered, bonus, acc_valid, acc_rng_inc, acc_surv,
-    width,
+    width, has_async_grammar, max_packed_rows,
 ):
     pass
 
@@ -1398,6 +1497,8 @@ class PreparedLiteTreeRound:
         self.hedge_top_p = self.draft_cfg.litetree_nucleus_top_p
         self.grammar_delivery = resolve_grammar_delivery(owner.requests, enabled=(owner.completion is not None))
         self.grammar_wait = None
+        self.validator = None
+        self.validation = None
         self.decoder = None
         self.context = None
         self.draft = None
@@ -1405,7 +1506,7 @@ class PreparedLiteTreeRound:
         self.commit = None
         self.filter_workspace_bytes = 0
         self.batch_rows = None
-        self.compilation_variant = "litetree.g" if self.grammar_delivery is not None else "litetree"
+        self.compilation_variant = "litetree3.g" if self.grammar_delivery is not None else "litetree3"
 
     def prepare(self):
         o, b, w = self.owner, self.batch, self.width
@@ -1413,6 +1514,17 @@ class PreparedLiteTreeRound:
         device = o.pool.backing.device
         blocks = o.inputs.page_tables.shape[1]
         self.batch_rows = persistent_copy(torch.arange(b, device=device, dtype=torch.int64))
+        self.vocab_offset = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=device))
+        self.validator = PreparedBatch(
+            o.inputs, o.requests, Metadata.allocate(b, b, blocks, device),
+            mode="decode", shard=o.weights.shard, pool=o.pool,
+            verification_width=w, target_token_capacity=packed,
+        )
+        self.validation = PreparedAllReduce(
+            self.validator.validation_input, self.validator.validation_sum,
+            runtime=o.collectives["runtime"], coordinator=o.collectives["coordinator"],
+            session=o.session, name=self.name + ".validation",
+        ).functional(session=o.session)
         verify_meta = Metadata.allocate(packed, b, blocks, device, max_query_tokens=w, samples=b * w)
         self.decoder = o.decoder(
             o.weights, o.tables, o.scratch.rows(packed, packed), verify_meta, o.pool,
@@ -1458,6 +1570,7 @@ class PreparedLiteTreeRound:
             grammar_delivery=self.grammar_delivery,
         )
         self.commit.prepare()
+        self.validator.functional()
         self.decoder.release_outputs()
         self.context.functional()
         if self.draft is not None:
@@ -1468,20 +1581,33 @@ class PreparedLiteTreeRound:
         return self
 
     def __call__(self):
+        self._round()
+
+    def observe(self):
+        """Execute one round and return its metadata and acceptance for diagnostics."""
+        draft_meta, verify_meta, acceptance, committed = self._round()
+        values = {}
+        for prefix, item in (("target", verify_meta), ("draft", draft_meta)):
+            if item is not None:
+                for field in ("live_counts", "starts", "lengths", "query_start_loc"):
+                    values[f"{prefix}.{field}"] = getattr(item, field)
+        for field in ("offered_drafts", "accepted_drafts", "survival", "valid"):
+            values[f"acceptance.{field}"] = getattr(acceptance, field)
+        for field in ("accepted_drafts", "emitted_count", "emitted_ids"):
+            values[f"commit.{field}"] = getattr(committed, field)
+        return values
+
+    def _round(self):
         o, b, w = self.owner, self.batch, self.width
         packed = self.target_token_capacity
         device = o.pool.backing.device
+        validation, present = self.validator.validate()
+        validated = self.validator.begin(self.validation(validation), present=present)
         row_slots = o.inputs.row_slot_ids[:b]
         row_gens = o.inputs.row_generations[:b]
         live_rows = o.inputs.live_rows
         safe = row_slots.long().clamp(0, o.requests.capacity - 1)
-        active = (
-            (self.batch_rows < live_rows[0])
-            & (live_rows[0] >= 0) & (live_rows[0] <= b)
-            & (row_slots >= 0) & (row_slots < o.requests.capacity)
-            & (o.requests.generation[safe] == row_gens)
-            & (o.requests.status[safe] == RUNNING)
-        )
+        active = validated.lengths > 0
         before = o.requests.consumed_tokens[safe]
         limits = torch.where(active, o.inputs.query_lengths[:b].clamp(0, w), 0)
         states = o.inputs.request_state_rows[safe, 0]
@@ -1490,6 +1616,7 @@ class PreparedLiteTreeRound:
         base_offset = torch.where(o.rng.generation[safe] == o.requests.generation[safe], o.rng.target_offset[safe], 0)
 
         if w == 1:
+            draft_meta = None
             tree_tokens = root.unsqueeze(1)
             tree_parent = torch.full((b, 1), -1, dtype=torch.int32, device=device)
             tree_depth = torch.zeros((b, 1), dtype=torch.int32, device=device)
@@ -1507,19 +1634,30 @@ class PreparedLiteTreeRound:
                 max_query_tokens=o.block_size, page_row_indices=safe,
             )
             head_hidden, draft_logits = self.draft.forward_litetree(draft_meta)
-            vals_f32 = draft_logits.view(b, self.depth, self.vocab_size).float()
-            vals20, ids20 = vals_f32.topk(self.top_k, dim=-1, sorted=True)
-            lse = torch.logsumexp(vals_f32, dim=-1, keepdim=True)
-            lp20 = vals20 - lse
+            if draft_logits.dtype == torch.bfloat16 and draft_logits.shape[-1] == self.vocab_size:
+                vals20_flat, ids20_flat, lp20_flat = shortlist_topk_logprobs(
+                    draft_logits, self.vocab_offset, top_k=self.top_k,
+                    vocabulary_size=self.vocab_size, padded=False,
+                )
+                vals20 = vals20_flat.view(b, self.depth, self.top_k)
+                ids20 = ids20_flat.view(b, self.depth, self.top_k)
+                lp20 = lp20_flat.view(b, self.depth, self.top_k)
+            else:
+                vals_f32 = draft_logits.view(b, self.depth, self.vocab_size).float()
+                vals20, ids20 = vals_f32.topk(self.top_k, dim=-1, sorted=True)
+                lse = torch.logsumexp(vals_f32, dim=-1, keepdim=True)
+                lp20 = vals20 - lse
 
             # 2. Compute Markov bigram feature F and run TopHead4MKD.
-            mk_feat = o.markov_state.compute_features(ids20, root, row_slots)
+            mk_feat = o.markov_state.compute_features(ids20, root, row_slots, o.requests.generation)
             scores = self.tree_head(ids20, lp20, root, head_hidden.view(b, self.depth, -1), mk_feat)
 
             # 3. Optional Gumbel hedge + per-request best-first tree build (chain for grammar requests).
             tree_tokens, tree_parent, tree_depth, tree_anc_mask, max_depth = build_litetree(
                 scores, ids20, vals20, root, req_seed, base_offset,
-                o.requests.parameters, o.requests.grammar_enabled, safe, active, limits,
+                o.requests.parameters, o.requests.grammar_enabled,
+                o.markov_state.async_grammar_gen, o.requests.generation,
+                safe, active, limits,
                 num_nodes=w, hedge_weight=self.hedge_weight, hedge_top_p=self.hedge_top_p,
             )
 
@@ -1574,9 +1712,11 @@ class PreparedLiteTreeRound:
         if self.grammar_wait is not None:
             self.grammar_wait(logits)
 
-        # 8. Score packed [packed, V] logits (ancestor penalties + dynamic/static grammar masks).
+        # 8. Score packed [packed, V] logits (ancestor penalties + dynamic/static grammar masks + greedy partial argmax).
         blocks = triton.cdiv(self.vocab_size, _SCORE_BLOCK)
         scores_buf = torch.empty((packed, self.vocab_size), dtype=torch.float32, device=device)
+        part_val = torch.empty((packed, blocks), dtype=torch.float32, device=device)
+        part_id = torch.empty((packed, blocks), dtype=torch.int32, device=device)
         packed_top_k = torch.where(
             packed_req >= 0,
             torch.where(
@@ -1588,30 +1728,36 @@ class PreparedLiteTreeRound:
         ).to(torch.int32).contiguous()
         packed_top_p = torch.ones((packed,), dtype=torch.float32, device=device)
         has_async = gd is not None
+        logits_c = logits.contiguous()
         torch.library.wrap_triton(_tree_target_scores_packed_kernel)[(packed, blocks)](
-            logits.contiguous(), o.requests.histogram, tree_tokens, packed_anc_mask, packed_req, packed_node,
+            logits_c, o.requests.histogram, tree_tokens, packed_anc_mask, packed_req, packed_node,
             row_slots, o.requests.parameters, o.requests.grammar_mask, o.requests.grammar_enabled,
             gd.row_mask_index if has_async else row_slots,
             gd.masks if has_async else o.requests.grammar_mask,
-            scores_buf, packed_top_k, packed_top_p,
+            scores_buf, packed_top_k, packed_top_p, part_val, part_id,
             o.requests.histogram.stride(0), o.requests.grammar_mask.stride(0),
             CAPACITY=o.requests.capacity, W=w, V=self.vocab_size,
             HAS_ASYNC_GRAMMAR=has_async,
             MAX_PACKED_ROWS=gd.max_packed_rows if has_async else 1,
             ASYNC_MASK_WORDS=gd.masks.stride(0) if has_async else 1,
             MAX_MASK_ROWS=gd.max_packed_rows if has_async else 1,
-            BLOCK=_SCORE_BLOCK, num_warps=8,
+            BLOCK=_SCORE_BLOCK, BLOCKS=blocks, num_warps=8,
         )
 
         # Compute top-8 TR rows on [packed] raw logits for Markov update when w > 1.
         if w > 1:
-            raw_probs = torch.softmax(logits.float(), dim=-1)
-            tr_p8_raw, tr_ids8_packed = torch.topk(raw_probs, o.markov_state.entries, dim=-1, largest=True, sorted=True)
+            if logits_c.dtype == torch.bfloat16 and logits_c.shape[-1] == self.vocab_size:
+                _, tr_ids8_packed, tr_lp8 = shortlist_topk_logprobs(
+                    logits_c, self.vocab_offset, top_k=o.markov_state.entries,
+                    vocabulary_size=self.vocab_size, padded=False,
+                )
+                tr_p8_raw = torch.exp(tr_lp8)
+            else:
+                raw_probs = torch.softmax(logits_c.float(), dim=-1)
+                tr_p8_raw, tr_ids8_packed = torch.topk(raw_probs, o.markov_state.entries, dim=-1, largest=True, sorted=True)
             before_mass = tr_p8_raw.cumsum(-1) - tr_p8_raw
             tr_p8_packed = torch.where(before_mass < self.hedge_top_p, tr_p8_raw, torch.zeros_like(tr_p8_raw))
 
-        # Keep scores_buf copy for temperature == 0 greedy argmax (filter_probabilities_out mutates scores).
-        scores_for_greedy = scores_buf.clone()
         filtered = torch.empty((packed, self.vocab_size), dtype=torch.float32, device=device)
         row_states = torch.zeros((1024 * 1024,), dtype=torch.uint8, device=device)
         softmax_ws = torch.empty((1024 * 1024,), dtype=torch.uint8, device=device)
@@ -1620,10 +1766,8 @@ class PreparedLiteTreeRound:
             scores_buf, packed_top_k, packed_top_p, row_states, softmax_ws, filtered, top_p_ws,
         )
 
-        part_val = torch.empty((packed, blocks), dtype=torch.float32, device=device)
-        part_id = torch.empty((packed, blocks), dtype=torch.int32, device=device)
         torch.library.wrap_triton(_gumbel_argmax_packed_part_kernel)[(packed, blocks)](
-            filtered, scores_for_greedy, packed_req, packed_depth,
+            filtered, packed_req, packed_depth,
             req_seed, base_offset, o.requests.parameters, row_slots,
             part_val, part_id,
             CAPACITY=o.requests.capacity, V=self.vocab_size,
@@ -1654,9 +1798,11 @@ class PreparedLiteTreeRound:
             tree_anc_mask.contiguous(), max_depth.contiguous(),
             verify_meta.query_start_loc.contiguous(), verify_meta.lengths.contiguous(),
             draws_packed.contiguous(), draw_valid_packed.contiguous(), active.contiguous(),
+            gd.row_mask_index if has_async else row_slots,
+            safe.contiguous(), o.requests.generation.contiguous(), o.markov_state.async_grammar_gen,
             tree_path, path_inputs, path_sample_indices, acc_tokens,
             acc_proposed, acc_accepted, acc_offered, bonus, acc_valid, acc_rng_inc, acc_surv,
-            w,
+            w, has_async, gd.max_packed_rows if has_async else 1,
         )
         acceptance = SpeculativeAcceptance(
             token_ids=acc_tokens,
@@ -1695,6 +1841,6 @@ class PreparedLiteTreeRound:
             o.markov_state.update_from_verify_packed(
                 tree_tokens, tree_path, counts, bonus,
                 verify_meta.query_start_loc, verify_meta.lengths,
-                tr_ids8_packed, tr_p8_packed, row_slots, active,
+                tr_ids8_packed, tr_p8_packed, row_slots, o.requests.generation, active,
             )
-        return verify_meta, acceptance, committed
+        return draft_meta, verify_meta, acceptance, committed

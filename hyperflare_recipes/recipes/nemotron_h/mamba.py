@@ -103,8 +103,9 @@ class PreparedMamba:
             gate.view(tokens, groups, width // groups), weights["output_norm"].view(groups, width // groups),
             gated.view(tokens, groups, width // groups), metadata.num_tokens, eps=c["layer_norm_epsilon"],
             activation="silu", norm_before_gate=False, session=session, name=name + ".gated_norm")
+        overlap_max_tokens = 16 if torch.cuda.get_device_capability(source.device) == (12, 1) else 64
         self.concurrent_gate = None
-        if (self.split_input and tokens <= 64 and isinstance(workspace, ScratchArena) and workspace.overlap
+        if (self.split_input and tokens <= overlap_max_tokens and isinstance(workspace, ScratchArena) and workspace.overlap
                 and isinstance(self.input_gate, (QuantizedProjection, UnquantizedProjection))
                 and self.input_gate.bias is None):
             parallel = [self.input_xbc_dt.plan]
