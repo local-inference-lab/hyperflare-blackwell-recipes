@@ -528,10 +528,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" else None)
                         from .dflash import PreparedContext
+                        markov_kwargs = (
+                            dict(
+                                markov_state=speculation.markov_state,
+                                requests=requests,
+                                row_slots=inputs.row_slot_ids[:rows],
+                                sample_prefill=sample,
+                            )
+                            if (enabled and mode == "prefill"
+                                and speculation is not None and speculation.markov_state is not None)
+                            else {}
+                        )
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=(
-                                partial(PreparedContext, examples=examples, compact_prefill=(mode == "prefill"))
+                                partial(PreparedContext, examples=examples, compact_prefill=(mode == "prefill"),
+                                        **markov_kwargs)
                                 if enabled
                                 else None
                             ),
@@ -539,12 +551,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                             (*inputs.buffers(), "sampling_grammar_mask", *(vision_prefill.buffers() if mode == "prefill" else ())), enabled=enabled)
         if speculation is not None:
-            from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+            if weights.config.draft.is_litetree:
+                from .litetree import PreparedLiteTreeRound as RoundClass
+            else:
+                from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound as RoundClass
 
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda shape: (shape[2], shape[0]), reverse=True):
                 name = f"speculative{batch}x{width}-tokens{packed}"
                 speculation.begin(batch, width, packed)
-                forward = PreparedParallelDraftRound(speculation, batch, width, name,
+                forward = RoundClass(speculation, batch, width, name,
                     target_token_capacity=packed)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
@@ -580,6 +595,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     def materialize():
         vision_inputs.vision_slot.fill_(-1)
         pool.clear_for_preparation()
+        if speculation is not None and speculation.markov_state is not None:
+            speculation.markov_state.clear_all()
 
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
             stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
@@ -598,6 +615,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             materialize=materialize, warmup_storage=core_storage)
     session.freeze()
     pool.clear_for_preparation()
+    if speculation is not None and speculation.markov_state is not None:
+        speculation.markov_state.clear_all()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
@@ -647,6 +666,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             (scoring, prefill_collective, vocabulary_collective, result_collective, collective)) if c is not None),
         graph_resources=(() if observers is None else (observers,)),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
+                           *(() if speculation is None or speculation.markov_state is None else speculation.markov_state.zero_ranges()),
                            *storage_ranges([arena.tensor, vision_state.arena]),
                            *storage_ranges(weights.scale_scratch), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards,

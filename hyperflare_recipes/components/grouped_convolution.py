@@ -8,7 +8,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from .linear import UnquantizedProjection
+from .linear import UnquantizedProjection, prepare_projection
 
 _MAX_FUSED_NORM_HIDDEN = 8192
 
@@ -196,7 +196,7 @@ def qwen3_rmsnorm(source: torch.Tensor, weight: torch.Tensor, eps: float, *, ind
 
 class PreparedGroupedConvolution:
     def __init__(self, source, weights, *, block_size, group_size, session, name, buffers, token_capacity=None,
-                 runtime=None, coordinator=None):
+                 runtime=None, coordinator=None, workspace=None):
         self.block_size, self.group_size = block_size, group_size
         self.base, self.tokens, self.hidden = weights["base"], *source.shape
         capacity = self.tokens if token_capacity is None else token_capacity
@@ -229,8 +229,13 @@ class PreparedGroupedConvolution:
             local = ensure_buffer("local_coefficients", channels // runtime.world_size, source.dtype)
             self.gather = PreparedChunkedAllGather(local, self.coefficients, runtime=runtime,
                 session=session, coordinator=coordinator, name=name + ".gather")
-        self.project = UnquantizedProjection(source, weights["projection"], local,
-                                             session=session, name=name + ".coefficients")
+        if isinstance(weights["projection"], torch.Tensor):
+            self.project = UnquantizedProjection(source, weights["projection"], local,
+                                                 session=session, name=name + ".coefficients")
+        else:
+            self.project = prepare_projection(source, weights["projection"], local,
+                                              session=session, name=name + ".coefficients",
+                                              activation_mode="auto", workspace=workspace)
         self._functional_layout = None
 
     def functional(self, *, session):

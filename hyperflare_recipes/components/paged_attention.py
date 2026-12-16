@@ -28,7 +28,8 @@ def _attend(q: torch.Tensor, key: torch.Tensor, value: torch.Tensor, pages: torc
             metadata_seeds: list[torch.Tensor], live_metadata: list[torch.Tensor],
             chunk_pages_lut: torch.Tensor | None, relative_bias: torch.Tensor | None,
             relative_bias_factors: torch.Tensor | None, relative_bias_projection: torch.Tensor | None,
-            tail_key: torch.Tensor | None, tail_value: torch.Tensor | None) -> None:
+            tail_key: torch.Tensor | None, tail_value: torch.Tensor | None,
+            tree_mask: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
     if plan.component_id == "flare.paged_tma":
         from b12x.preparation.types import require_prepared
@@ -40,6 +41,8 @@ def _attend(q: torch.Tensor, key: torch.Tensor, value: torch.Tensor, pages: torc
                      k_descale=k_descale, v_descale=v_descale, relative_attention_bias=relative_bias)
     if decode:
         arguments.update(tail_k_cache=tail_key, tail_v_cache=tail_value)
+        if tree_mask is not None:
+            arguments["tree_mask"] = tree_mask
     else:
         arguments.update(relative_bias_factors=relative_bias_factors, relative_bias_projection=relative_bias_projection)
     if metadata_seeds:
@@ -58,7 +61,7 @@ def _attend(q: torch.Tensor, key: torch.Tensor, value: torch.Tensor, pages: torc
 
 
 @_attend.register_fake
-def _fake_attend(q, key, value, pages, lengths, cu, sink, output, scratch, k_descale, v_descale, selected_blocks, handle, decode, window, schedule_storage, schedule_slot, output_gate, metadata_seeds, live_metadata, chunk_pages_lut, relative_bias, relative_bias_factors, relative_bias_projection, tail_key, tail_value):
+def _fake_attend(q, key, value, pages, lengths, cu, sink, output, scratch, k_descale, v_descale, selected_blocks, handle, decode, window, schedule_storage, schedule_slot, output_gate, metadata_seeds, live_metadata, chunk_pages_lut, relative_bias, relative_bias_factors, relative_bias_projection, tail_key, tail_value, tree_mask=None):
     pass
 
 
@@ -70,14 +73,16 @@ def _attend_nvfp4(q: torch.Tensor, key: torch.Tensor, k_scales: torch.Tensor,
                   handle: int, decode: bool,
                   relative_bias: torch.Tensor | None,
                   relative_bias_factors: torch.Tensor | None,
-                  relative_bias_projection: torch.Tensor | None) -> None:
+                  relative_bias_projection: torch.Tensor | None,
+                  tree_mask: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
     if decode:
+        extra = {"tree_mask": tree_mask} if tree_mask is not None else {}
         paged_decode.run(paged_decode.bind(
             plan, q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
             page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu,
             attention_sink_bias=sink, output=output, scratch=scratch,
-            relative_attention_bias=relative_bias,
+            relative_attention_bias=relative_bias, **extra,
         ))
     else:
         paged_nvfp4.run(paged_nvfp4.bind(
@@ -91,7 +96,8 @@ def _attend_nvfp4(q: torch.Tensor, key: torch.Tensor, k_scales: torch.Tensor,
 
 @_attend_nvfp4.register_fake
 def _fake_attend_nvfp4(q, key, k_scales, value, v_scales, pages, lengths, cu, sink, output, scratch,
-                       handle, decode, relative_bias, relative_bias_factors, relative_bias_projection):
+                       handle, decode, relative_bias, relative_bias_factors, relative_bias_projection,
+                       tree_mask=None):
     pass
 
 
@@ -101,7 +107,7 @@ class PreparedPagedAttention:
                  k_scales=None, v_scales=None,
                  selected_blocks=None, session, workspace, name, schedules=None, tuning_page_count=None, output_gate=None,
                  caller_owned_placeholders=False, relative_bias=None, relative_bias_factors=None,
-                 relative_bias_projection=None, tail_key=None, tail_value=None):
+                 relative_bias_projection=None, tail_key=None, tail_value=None, tree_mask=None):
         if (k_scales is None) != (v_scales is None):
             raise ValueError("nvfp4_4o6k paged attention requires both k_scales and v_scales")
         self.nvfp4 = k_scales is not None
@@ -182,12 +188,13 @@ class PreparedPagedAttention:
                 mode = "extend"
         sink_layout = "row" if sink is not None and sink.ndim == 2 else "head"
         kv_dtype_arg = "nvfp4_4o6k" if self.nvfp4 else key.dtype
+        tree_kw = {"has_tree_mask": True} if tree_mask is not None else {}
         self.decode = selected_blocks is None and mode in ("decode", "verify") and paged_decode.supports(
             num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
             head_dim_vo=head_dim_vo, page_size=key.shape[1], kv_dtype=kv_dtype_arg,
             max_q_per_req=width, window_left=window, causal=causal, has_sinks=sink is not None,
             has_relative_bias=relative_bias is not None, sink_layout=sink_layout,
-            tail_pages_per_request=tail_pages)
+            tail_pages_per_request=tail_pages, **tree_kw)
         if self.nvfp4 and mode in ("decode", "verify") and not self.decode:
             raise ValueError("nvfp4_4o6k decode/verify requires a supported paged_decode geometry")
         if self.nvfp4 and not self.decode:
@@ -237,18 +244,23 @@ class PreparedPagedAttention:
                 k_descale=k_descale, v_descale=v_descale, relative_attention_bias=relative_bias)
             if self.decode:
                 self.arguments.update(tail_k_cache=tail_key, tail_v_cache=tail_value)
+                if tree_mask is not None:
+                    self.arguments["tree_mask"] = tree_mask
             else:
                 self.arguments.update(relative_bias_factors=relative_bias_factors, relative_bias_projection=relative_bias_projection)
             if selected_blocks is not None:
                 self.arguments["q2k_indices"] = selected_blocks
         if self.decode:
+            if self.nvfp4 and tree_mask is not None:
+                self.arguments["tree_mask"] = tree_mask
+            tree_kw = {"has_tree_mask": True} if tree_mask is not None else {}
             self.plan = paged_decode.plan(paged_decode.Caps(device=q.device, num_q_heads=q.shape[1],
                 num_kv_heads=key.shape[2], head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo,
                 page_size=key.shape[1], max_batch=pages.shape[0], max_q_per_req=width,
                 window_left=window, has_sinks=sink is not None, causal=causal, kv_dtype=kv_dtype_arg,
                 caller_owned_placeholders=caller_owned_placeholders, has_relative_bias=relative_bias is not None,
                 sink_layout=sink_layout,
-                tail_pages_per_request=tail_pages))
+                tail_pages_per_request=tail_pages, **tree_kw))
         elif self.nvfp4_prefill:
             self.plan = paged_nvfp4.plan(paged_nvfp4.Caps(
                 device=q.device, kv_format="nvfp4_4o6k",
@@ -347,6 +359,14 @@ class PreparedPagedAttention:
                     blocks = torch.arange(16, dtype=torch.int32, device=q.device)
                     blocks = torch.where(blocks < triton.cdiv(extent, 128), blocks, -1)
                     arguments["q2k_indices"] = blocks.expand_as(selected_blocks).contiguous()
+                if tree_mask is not None:
+                    tm = torch.zeros_like(tree_mask)
+                    cu_cpu = arguments["cu_seqlens_q"].tolist()
+                    for seq_i in range(len(cu_cpu) - 1):
+                        q0, q1 = cu_cpu[seq_i], cu_cpu[seq_i + 1]
+                        for t in range(q1 - q0):
+                            tm[q0 + t] = (1 << (t + 1)) - 1
+                    arguments["tree_mask"] = tm
                 return arguments, arguments["q"].clone()
 
             operands, seed = benchmark_resource(session, ("paged_attention", name), inputs)
@@ -379,7 +399,7 @@ class PreparedPagedAttention:
                    cache_seqlens=_BOUND_OPERAND, page_table=_BOUND_OPERAND, cu_seqlens_q=_BOUND_OPERAND,
                    selected_blocks=_BOUND_OPERAND, schedule_storage=_BOUND_OPERAND, sink=_BOUND_OPERAND,
                    relative_bias=_BOUND_OPERAND, relative_bias_factors=_BOUND_OPERAND, relative_bias_projection=_BOUND_OPERAND,
-                   tail_key=_BOUND_OPERAND, tail_value=_BOUND_OPERAND):
+                   tail_key=_BOUND_OPERAND, tail_value=_BOUND_OPERAND, tree_mask=_BOUND_OPERAND):
         """Return attention with local output and selected-plan scratch.
 
         Omitted operands retain their prepared bindings. Bind an operand to None
@@ -394,7 +414,8 @@ class PreparedPagedAttention:
                             ("page_table", page_table), ("cu_seqlens_q", cu_seqlens_q),
                             ("attention_sink_bias", sink), ("relative_attention_bias", relative_bias),
                             ("relative_bias_factors", relative_bias_factors), ("relative_bias_projection", relative_bias_projection),
-                            ("tail_k_cache", tail_key), ("tail_v_cache", tail_value)):
+                            ("tail_k_cache", tail_key), ("tail_v_cache", tail_value),
+                            ("tree_mask", tree_mask)):
             if value is not _BOUND_OPERAND:
                 operation.arguments[name] = value
         if cu_seqlens_q is None and operation.compact_decode is not None:
@@ -485,7 +506,7 @@ class _FunctionalPagedAttention:
                 self.selected_blocks = None
             self.schedule_storage, self.schedule_slot = prepared.schedule_storage, prepared.schedule_slot
         self.optional_layouts = {name: (tuple(value.shape), tuple(value.stride()), value.dtype)
-                             for name in ("attention_sink_bias", "relative_attention_bias", "relative_bias_factors", "relative_bias_projection", "tail_k_cache", "tail_v_cache")
+                             for name in ("attention_sink_bias", "relative_attention_bias", "relative_bias_factors", "relative_bias_projection", "tail_k_cache", "tail_v_cache", "tree_mask")
                              if (value := self.arguments.get(name)) is not None}
         selected = None if self.tma else prepared.selected_blocks
         self.selected_shape = None if selected is None else tuple(selected.shape)
@@ -513,7 +534,8 @@ class _FunctionalPagedAttention:
 
     def __call__(self, q, *, output_gate=None, k_cache=None, v_cache=None, k_scales=None, v_scales=None,
                  cache_seqlens=None, page_table=None, cu_seqlens_q=None, selected_blocks=None, schedule_storage=None, sink=None,
-                 relative_bias=None, relative_bias_factors=None, relative_bias_projection=None, tail_key=None, tail_value=None):
+                 relative_bias=None, relative_bias_factors=None, relative_bias_projection=None, tail_key=None, tail_value=None,
+                 tree_mask=None):
         if self.scratch_layout is None:
             raise RuntimeError("functional paged attention requires finalized preparation")
         if not self.nvfp4 and (k_scales is not None or v_scales is not None):
@@ -529,7 +551,7 @@ class _FunctionalPagedAttention:
         optional_operands = {}
         for name, value in (("attention_sink_bias", sink), ("relative_attention_bias", relative_bias),
                             ("relative_bias_factors", relative_bias_factors), ("relative_bias_projection", relative_bias_projection),
-                            ("tail_k_cache", tail_key), ("tail_v_cache", tail_value)):
+                            ("tail_k_cache", tail_key), ("tail_v_cache", tail_value), ("tree_mask", tree_mask)):
             operand = a.get(name) if value is None else value
             layout = self.optional_layouts.get(name)
             if ((operand is None) != (layout is None) or operand is not None
@@ -556,7 +578,8 @@ class _FunctionalPagedAttention:
                 self.plan.handle, self.decode,
                 optional_operands["relative_attention_bias"],
                 optional_operands["relative_bias_factors"],
-                optional_operands["relative_bias_projection"])
+                optional_operands["relative_bias_projection"],
+                optional_operands["tree_mask"])
             return output
         selected = self.selected_blocks if selected_blocks is None else selected_blocks
         if self.compact_decode is not None:
@@ -584,7 +607,8 @@ class _FunctionalPagedAttention:
             self.window, schedules,
             self.schedule_slot, output_gate, list(self.metadata_seeds), live_metadata, self.chunk_pages_lut, optional_operands["relative_attention_bias"],
             optional_operands["relative_bias_factors"], optional_operands["relative_bias_projection"],
-            optional_operands["tail_k_cache"], optional_operands["tail_v_cache"])
+            optional_operands["tail_k_cache"], optional_operands["tail_v_cache"],
+            optional_operands["tree_mask"])
         if self.compact_decode is not None:
             positions = torch.arange(self.output_shape[0], device=output.device)
             requests = (positions[:, None] >= cu[None, 1:]).sum(1).clamp_max(cu.numel() - 2)

@@ -40,6 +40,7 @@ class VerificationQuery:
     b_stride: int
     c_stride: int
     sms: int
+    has_tree_mask: bool = False
 
 
 @cache
@@ -83,16 +84,26 @@ class VerificationState:
     query: VerificationQuery
     tactic: tuple
 
-    def run(self, operands, records, ring_start, pending_count, indices, output, scratch):
+    def run(self, operands, records, ring_start, pending_count, indices, output, scratch, tree_mask=None):
         x, dt, A, B, C, D, bias, state, cu, *_ = operands
         heads, dim, dstate = state.shape[1:]
         stages, ctas, precompute, split = self.tactic
         cb, adt, old = _scratch_views(scratch, self.query) if stages else (None, None, None)
-        self.module.checkpointing_ssu(state, x.unsqueeze(0),
-            dt[None, :, :, None].expand(1, -1, -1, dim), A[:, None, None].expand(heads, dim, dstate),
-            B.unsqueeze(0), C.unsqueeze(0), output.unsqueeze(0), *records, ring_start, pending_count,
-            D[:, None].expand(heads, dim), None, bias[:, None].expand(heads, dim), True,
-            indices, -1, None, None, split, cu, cb, adt, old, precompute, stages, ctas)
+        if self.query.has_tree_mask:
+            if tree_mask is None:
+                raise ValueError("tree-masked Mamba verification requires tree_mask")
+            self.module.checkpointing_ssu(state, x.unsqueeze(0),
+                dt[None, :, :, None].expand(1, -1, -1, dim), A[:, None, None].expand(heads, dim, dstate),
+                B.unsqueeze(0), C.unsqueeze(0), output.unsqueeze(0), *records, ring_start, pending_count,
+                D[:, None].expand(heads, dim), None, bias[:, None].expand(heads, dim), True,
+                indices, -1, None, None, split, cu, cb, adt, old, precompute, stages, ctas,
+                tree_mask.unsqueeze(0))
+        else:
+            self.module.checkpointing_ssu(state, x.unsqueeze(0),
+                dt[None, :, :, None].expand(1, -1, -1, dim), A[:, None, None].expand(heads, dim, dstate),
+                B.unsqueeze(0), C.unsqueeze(0), output.unsqueeze(0), *records, ring_start, pending_count,
+                D[:, None].expand(heads, dim), None, bias[:, None].expand(heads, dim), True,
+                indices, -1, None, None, split, cu, cb, adt, old, precompute, stages, ctas)
 
 
 @torch.library.custom_op("flare::mamba_verification", mutates_args=("state", "x_cache", "b_cache", "dt_cache", "out", "scratch"))
@@ -101,16 +112,19 @@ def _verification(x: torch.Tensor, dt: torch.Tensor, A: torch.Tensor, B: torch.T
                   src: torch.Tensor, dst: torch.Tensor, fresh: torch.Tensor, ns: torch.Tensor, nt: torch.Tensor,
                   x_cache: torch.Tensor, b_cache: torch.Tensor, dt_cache: torch.Tensor,
                   ring_start: torch.Tensor, pending_count: torch.Tensor, indices: torch.Tensor,
-                  out: torch.Tensor, scratch: torch.Tensor, handle: int) -> None:
+                  out: torch.Tensor, scratch: torch.Tensor, handle: int,
+                  tree_mask: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
     require_prepared(plan, plan.component_id, x.device).run(
         (x, dt, A, B, C, D, bias, state, cu, src, dst, fresh, ns, nt),
-        (x_cache, b_cache, dt_cache), ring_start, pending_count, indices, out, scratch)
+        (x_cache, b_cache, dt_cache), ring_start, pending_count, indices, out, scratch,
+        tree_mask=tree_mask)
 
 
 @_verification.register_fake
 def _verification_fake(x, dt, A, B, C, D, bias, state, cu, src, dst, fresh, ns, nt,
-                       x_cache, b_cache, dt_cache, ring_start, pending_count, indices, out, scratch, handle):
+                       x_cache, b_cache, dt_cache, ring_start, pending_count, indices, out, scratch, handle,
+                       tree_mask=None):
     pass
 
 
@@ -122,7 +136,8 @@ class PreparedMambaVerification:
     leave state and records unchanged.
     """
 
-    def __init__(self, args, records, ring_start, pending_count, indices, *, width, session, workspace, name):
+    def __init__(self, args, records, ring_start, pending_count, indices, *, width, session, workspace, name,
+                 has_tree_mask: bool = False):
         self.output_shape, self.output_dtype = tuple(args["out"].shape), args["out"].dtype
         device = args["out"].device
         q = mamba_ssd.query_from_call(*_operands(args), out=args["out"])
@@ -147,15 +162,22 @@ class PreparedMambaVerification:
         query = VerificationQuery(q.heads, q.groups, q.head_dim, q.dstate, q.max_seqs, q.max_tokens,
             width, ring_length, q.state_dtype, q.dt_dtype, q.index_dtype,
             q.state_stride, q.x_stride, q.dt_stride, q.b_stride, q.c_stride,
-            torch.cuda.get_device_properties(device).multi_processor_count)
+            torch.cuda.get_device_properties(device).multi_processor_count,
+            has_tree_mask=bool(has_tree_mask))
         self.query = query
 
         def materialize(tactic):
             from flashinfer.mamba.checkpointing_ssu import _get_module
 
-            module = _get_module(getattr(torch, q.state_dtype), torch.bfloat16, getattr(torch, q.dt_dtype),
-                getattr(torch, q.dt_dtype), torch.float32, getattr(torch, q.index_dtype), None,
-                q.head_dim, q.dstate, width, ring_length - width, q.heads // q.groups, q.groups, 0, False)
+            if query.has_tree_mask:
+                module = _get_module(getattr(torch, q.state_dtype), torch.bfloat16, getattr(torch, q.dt_dtype),
+                    getattr(torch, q.dt_dtype), torch.float32, getattr(torch, q.index_dtype), None,
+                    q.head_dim, q.dstate, width, ring_length - width, q.heads // q.groups, q.groups, 0, False,
+                    True)
+            else:
+                module = _get_module(getattr(torch, q.state_dtype), torch.bfloat16, getattr(torch, q.dt_dtype),
+                    getattr(torch, q.dt_dtype), torch.float32, getattr(torch, q.index_dtype), None,
+                    q.head_dim, q.dstate, width, ring_length - width, q.heads // q.groups, q.groups, 0, False)
             return VerificationState(module, query, tactic)
 
         self.plan = native_plan(contract=CONTRACT, query=query, device=device,
@@ -164,19 +186,21 @@ class PreparedMambaVerification:
         def benchmark(state):
             fixture = benchmark_resource(session, ("mamba_verification", query), lambda: _Fixture(args, query))
             scratch = planned_scratch(self.plan.scratch_specs(), workspace)
+            tmask = fixture.tree_mask if query.has_tree_mask else None
             return PreparedCall(run=lambda: state.run(_operands(fixture.args), fixture.records,
-                fixture.ring_start, fixture.pending_count, fixture.indices, fixture.args["out"], scratch),
+                fixture.ring_start, fixture.pending_count, fixture.indices, fixture.args["out"], scratch,
+                tree_mask=tmask),
                 output=fixture.args["out"], produce=fixture.produce, reset=fixture.reset,
                 restore=fixture.reset, owners=(fixture, scratch))
 
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: replace(benchmark(state), owners=()), benchmark_call=benchmark),))
 
-    def __call__(self, operands, records, ring_start, pending_count, indices):
+    def __call__(self, operands, records, ring_start, pending_count, indices, *, tree_mask=None):
         output = torch.empty(self.output_shape, dtype=self.output_dtype, device=operands["x"].device)
         scratch = torch.empty(_scratch_bytes(self.query), dtype=torch.uint8, device=operands["x"].device)
         _verification(*_operands(operands), *records, ring_start, pending_count, indices,
-                      output, scratch, self.plan.handle)
+                      output, scratch, self.plan.handle, tree_mask)
         return output
 
 
@@ -199,6 +223,15 @@ class _Fixture:
         self.ring_start = torch.zeros(slots, dtype=torch.int32, device=device)
         self.pending_count = torch.zeros_like(self.ring_start)
         self.indices = torch.arange(1, slots, dtype=getattr(torch, q.index_dtype), device=device)
+        self.tree_mask = None
+        if q.has_tree_mask:
+            mask_vals = torch.zeros((q.tokens,), dtype=torch.int32, device=device)
+            cu = self.args["cu_seqlens"]
+            for s in range(q.sequences):
+                q0, q1 = int(cu[s].item()), int(cu[s + 1].item())
+                for t in range(q1 - q0):
+                    mask_vals[q0 + t] = (1 << (t + 1)) - 1
+            self.tree_mask = mask_vals
         self.reset()
 
     def produce(self):
@@ -268,6 +301,53 @@ def _replay_metadata(Backing, Rows, Lengths, Starts, Pending, Accepted,
         tl.store(Pending + slot, count)
 
 
+@triton.jit
+def _compact_mamba_ring_kernel(
+    Backing, Offsets, Rows, Lengths, Counts, TreePath,
+    ROW_BYTES: tl.constexpr, RING_OFFSET: tl.constexpr, COUNT_OFFSET: tl.constexpr,
+    HEADS: tl.constexpr, GROUPS: tl.constexpr, DIM: tl.constexpr, N: tl.constexpr,
+    RING: tl.constexpr, W: tl.constexpr, WINDOW: tl.constexpr,
+):
+    """Compact accepted tree path entries in ReplaySSM ring (x, b, dt) in ascending order."""
+    layer = tl.program_id(0)
+    row = tl.program_id(1)
+    count = tl.load(Counts + row)
+    length = tl.load(Lengths + row)
+    slot = tl.load(Rows + row).to(tl.int64)
+    if (count <= 1) | (length <= 0) | (slot <= 0):
+        return
+    base = Backing + slot * ROW_BYTES
+    start = tl.load((base + RING_OFFSET).to(tl.pointer_type(tl.int32)))
+    pending = tl.load((base + COUNT_OFFSET).to(tl.pointer_type(tl.int32)))
+    # checkpointing_ssu always writes the current batch starting at (ring_start + prev_k) % RING
+    # on both flush and non-flush paths; commit() advances ring_start afterward.
+    write_base = (start + pending) % RING
+    x_ptr = (base + tl.load(Offsets + layer * 4 + 1)).to(tl.pointer_type(tl.bfloat16))
+    b_ptr = (base + tl.load(Offsets + layer * 4 + 2)).to(tl.pointer_type(tl.bfloat16))
+    dt_ptr = (base + tl.load(Offsets + layer * 4 + 3)).to(tl.pointer_type(tl.float32))
+    h_offs = tl.arange(0, HEADS)
+    d_offs = tl.arange(0, DIM)
+    g_offs = tl.arange(0, GROUPS)
+    n_offs = tl.arange(0, N)
+    for r in range(1, W):
+        if r < count:
+            node = tl.load(TreePath + row * W + r)
+            if node != r:
+                src_pos = (write_base + node) % RING
+                dst_pos = (write_base + r) % RING
+                # Copy dt [HEADS]
+                dt_v = tl.load(dt_ptr + h_offs * RING + src_pos)
+                tl.store(dt_ptr + h_offs * RING + dst_pos, dt_v)
+                # Copy x [HEADS, DIM]
+                for h in range(HEADS):
+                    xv = tl.load(x_ptr + (h * RING + src_pos) * DIM + d_offs)
+                    tl.store(x_ptr + (h * RING + dst_pos) * DIM + d_offs, xv)
+                # Copy b [GROUPS, N]
+                for g in range(GROUPS):
+                    bv = tl.load(b_ptr + (g * RING + src_pos) * N + n_offs)
+                    tl.store(b_ptr + (g * RING + dst_pos) * N + n_offs, bv)
+
+
 class PreparedMambaReplay:
     """Materialize accepted records across layers before changing execution width.
 
@@ -303,6 +383,13 @@ class PreparedMambaReplay:
         torch.library.wrap_triton(_replay_metadata)[(rows.numel(),)](self.backing, rows, lengths,
             ring_start, pending_count, lengths, **self.constants, LIMIT=limit, COMMIT=False, WINDOW=0)
         return ring_start, pending_count
+
+    def compact_tree(self, counts, tree_path, rows, lengths, *, width):
+        torch.library.wrap_triton(_compact_mamba_ring_kernel)[(len(self.offsets), rows.numel())](
+            self.backing, self.offsets, rows, lengths, counts, tree_path,
+            **self.constants, **self.geometry, W=width, WINDOW=self.constants["RING"] - width,
+            num_warps=4,
+        )
 
     def commit(self, counts, rows, lengths, ring_start, pending_count, *, width):
         torch.library.wrap_triton(_replay_metadata)[(rows.numel(),)](self.backing, rows, lengths,

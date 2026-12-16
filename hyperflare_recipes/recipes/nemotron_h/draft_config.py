@@ -38,7 +38,7 @@ def download_draft_checkpoint(
     cache_dir: Path | None = None,
     source: tuple[str, str, str | None] | None = None,
 ) -> Path:
-    """Resolve or download the pinned LiLiCorr draft checkpoint directory."""
+    """Resolve or download the pinned LiLiCorr or LiteTree draft checkpoint directory."""
     from huggingface_hub import snapshot_download
     from hyperflare_recipes.components.draft_snapshot import (
         SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
@@ -102,7 +102,40 @@ class DraftConfig:
             raise ValueError("LiLiCorr mask token must belong to the target vocabulary")
         if min(c["rope_theta"], c["rms_norm_eps"], d["lilicorr_vector_eps"], d["lilicorr_logit_scale"]) <= 0:
             raise ValueError("LiLiCorr rotary base, normalization epsilons, and logit scale must be positive")
+        if d.get("litetree_enabled", False):
+            if d.get("litetree_num_drafts") != c["block_size"] - 1:
+                raise ValueError("LiteTree num_drafts must equal block_size - 1")
+            if d.get("litetree_num_candidates") != 20 or d.get("litetree_bigram_entries_per_token") != 8:
+                raise ValueError("LiteTree supports 20 candidates and 8 bigram entries per token")
+            top_p = d.get("litetree_nucleus_top_p", 0.95)
+            hedge_w = d.get("litetree_sampled_token_weight", 0.5)
+            if not (0.0 < float(top_p) <= 1.0) or not (0.0 <= float(hedge_w) <= 1.0):
+                raise ValueError("LiteTree nucleus_top_p and sampled_token_weight must be valid probabilities")
         return cls(c)
+
+    @property
+    def is_litetree(self) -> bool:
+        return bool(self.text["dflash_config"].get("litetree_enabled", False))
+
+    @property
+    def litetree_num_drafts(self) -> int:
+        return int(self.text["dflash_config"].get("litetree_num_drafts", self.block_size - 1))
+
+    @property
+    def litetree_num_candidates(self) -> int:
+        return int(self.text["dflash_config"].get("litetree_num_candidates", 20))
+
+    @property
+    def litetree_bigram_entries_per_token(self) -> int:
+        return int(self.text["dflash_config"].get("litetree_bigram_entries_per_token", 8))
+
+    @property
+    def litetree_nucleus_top_p(self) -> float:
+        return float(self.text["dflash_config"].get("litetree_nucleus_top_p", 0.95))
+
+    @property
+    def litetree_sampled_token_weight(self) -> float:
+        return float(self.text["dflash_config"].get("litetree_sampled_token_weight", 0.5))
 
     @property
     def block_size(self):

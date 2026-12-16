@@ -118,13 +118,16 @@ class PreparedDecoder:
 
     def __init__(self, weights, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime=None, coordinator=None, vocabulary_runtime=None, vision_state=None, scoring=None, examples=None,
-                 sample=True):
+                 sample=True, tree_mode=False, compact_logits=False):
         if not sample and mode != "prefill":
             raise ValueError("Nemotron-H non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.pool, self.session = weights, scratch, pool, session
         self.sample = bool(sample)
+        self.tree_mode = bool(tree_mode)
+        self.compact_logits = bool(compact_logits)
         self.vision_state = vision_state if mode == "prefill" else None
         config, shard, source = weights.config, getattr(weights, "shard", None), scratch.normalized
+        self.attention_layer_indices = tuple(i for i, kind in enumerate(config.layers) if kind == "attention")
         self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, scratch.activations,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding")
         self.mode = mode
@@ -179,7 +182,7 @@ class PreparedDecoder:
             if kind == "mamba":
                 block = PreparedMamba(w, source, pool.recurrent(index), mamba_metadata(metadata), config, mode=mode,
                     replay=self.replay, records=records,
-                    verification_width=self.width, **kwargs)
+                    verification_width=self.width, tree_mode=self.tree_mode, **kwargs)
             elif kind == "attention":
                 key, value = pool.attention(index, config, shard=shard)
                 key_scales, value_scales = pool.attention_scales(index, config, shard=shard)
@@ -187,7 +190,8 @@ class PreparedDecoder:
                     tuning_page_count=int(pool.memory_capacity[1].item()),
                     key_scale=None if key_scales is not None else self.kv_scale,
                     value_scale=None if value_scales is not None else self.kv_scale,
-                    key_scales=key_scales, value_scales=value_scales, **kwargs)
+                    key_scales=key_scales, value_scales=value_scales,
+                    tree_mode=self.tree_mode, **kwargs)
             else:
                 block = PreparedLatentMoE(w, source, config, index,
                     num_valid_tokens=metadata.live_counts[:1],
@@ -224,7 +228,30 @@ class PreparedDecoder:
         self.scratch = None
         self.auxiliary = None
 
-    def commit(self, counts, records, metadata):
+    def commit(self, counts, records, metadata, *, tree_path=None):
+        if tree_path is not None:
+            from .litetree import _commit_tree_convolution_kernel, compact_paged_kv_layer
+
+            shard = getattr(self.weights, "shard", None)
+            for layer_index in self.attention_layer_indices:
+                key, value = self.pool.attention(layer_index, self.weights.config, shard=shard)
+                compact_paged_kv_layer(key, metadata.page_table, metadata.starts, counts, tree_path, page_tokens=PAGE_TOKENS)
+                compact_paged_kv_layer(value, metadata.page_table, metadata.starts, counts, tree_path, page_tokens=PAGE_TOKENS)
+                key_scales, value_scales = self.pool.attention_scales(layer_index, self.weights.config, shard=shard)
+                if key_scales is not None:
+                    compact_paged_kv_layer(key_scales, metadata.page_table, metadata.starts, counts, tree_path, page_tokens=PAGE_TOKENS)
+                    compact_paged_kv_layer(value_scales, metadata.page_table, metadata.starts, counts, tree_path, page_tokens=PAGE_TOKENS)
+            if self.replay is not None:
+                self.replay.compact_tree(counts, tree_path, metadata.state_rows, metadata.lengths, width=self.width)
+                ring_start, pending_count = records["mamba_ring"]
+                self.replay.commit(counts, metadata.state_rows, metadata.lengths, ring_start, pending_count,
+                                   width=self.width)
+            channels, columns = self.convolution_shape
+            torch.library.wrap_triton(_commit_tree_convolution_kernel)[
+                (self.convolution_offsets.numel(), counts.numel(), triton.cdiv(channels, 128))](
+                self.pool.backing.view(torch.bfloat16), self.convolution_offsets, metadata.state_rows, counts, tree_path,
+                self.pool.layout.row_bytes // 2, channels, columns, self.width, 128)
+            return
         if self.replay is not None:
             ring_start, pending_count = records["mamba_ring"]
             self.replay.commit(counts, metadata.state_rows, metadata.lengths, ring_start, pending_count,
@@ -235,7 +262,7 @@ class PreparedDecoder:
             self.pool.backing.view(torch.bfloat16), self.convolution_offsets, metadata.state_rows, counts,
             self.pool.layout.row_bytes // 2, channels, columns, 128)
 
-    def __call__(self, metadata):
+    def __call__(self, metadata, *, tree_parent=None, tree_mask=None):
         m = metadata
         replay_state = None
         records = {}
@@ -267,13 +294,14 @@ class PreparedDecoder:
             if kind == "mamba":
                 state = self.pool.recurrent(layer_index)
                 recurrent_records = None if layer_records is None else layer_records
-                output = block(normalized, recurrent_metadata, state, records=recurrent_records, replay_state=replay_state)
+                output = block(normalized, recurrent_metadata, state, records=recurrent_records,
+                               replay_state=replay_state, tree_parent=tree_parent, tree_mask=tree_mask)
             elif kind == "attention":
                 shard = getattr(self.weights, "shard", None)
                 key, value = self.pool.attention(layer_index, self.weights.config, shard=shard)
                 key_scales, value_scales = self.pool.attention_scales(layer_index, self.weights.config, shard=shard)
                 output = block(normalized, m, key, value, key_scales=key_scales, value_scales=value_scales,
-                               slots=attn_slots, lengths=attn_lengths)
+                               slots=attn_slots, lengths=attn_lengths, tree_mask=tree_mask)
             else:
                 output = block(normalized, m, live_tokens=live_tokens)
         if isinstance(output, tuple):
@@ -288,6 +316,6 @@ class PreparedDecoder:
             self.scoring(normalized)
         if not self.sample:
             return None, None, auxiliary, records
-        hidden = normalized[m.sample_indices]
+        hidden = normalized if self.compact_logits else normalized[m.sample_indices]
         logits = self.head(hidden)
         return hidden, logits, auxiliary, records

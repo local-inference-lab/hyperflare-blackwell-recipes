@@ -95,7 +95,9 @@ def run_mxfp8_projection_rope(projection: QuantizedProjection, source: torch.Ten
     values, scales, gain, fp4 = _weight_parts(projection.weight)
     if scales.dtype == torch.float8_e8m0fnu:
         scales = scales.view(torch.uint8)
-    kind = ("none", "multiplier", "reciprocal").index(projection.weight.global_scale_kind if fp4 else "none")
+    kind = ("none", "multiplier", "reciprocal").index(
+        projection.weight.global_scale_kind if fp4 else ("multiplier" if gain is not None else "none")
+    )
     shape, stride, dtype = projection.output_layout
     output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
     workspace = torch.empty(projection.workspace_nbytes, dtype=torch.uint8, device=source.device)
@@ -263,7 +265,9 @@ class ConcurrentProjectionChain:
                     scales = scales.view(torch.uint8)
                 width = projection.weight.in_features
                 activation_scale = projection.activation_scale
-                kind = projection.weight.global_scale_kind if fp4 else "none"
+                kind = projection.weight.global_scale_kind if fp4 else (
+                    "multiplier" if gain is not None else "none"
+                )
             else:
                 values, scales, gain = projection.weight, None, None
                 width, activation_scale, kind = values.shape[1], None, "none"
@@ -640,7 +644,7 @@ class ConcurrentAttentionAux:
             self.q_gain = gain
             self.q_act_scale = q_b.activation_scale
             self.q_scale_kind = ("none", "multiplier", "reciprocal").index(
-                q_b.weight.global_scale_kind if fp4 else "none")
+                q_b.weight.global_scale_kind if fp4 else ("multiplier" if gain is not None else "none"))
         self.has_indexer = index_query is not None
         self.index_query = index_query
         self.index_weight = index_weight
@@ -663,7 +667,7 @@ class ConcurrentAttentionAux:
             self.iq_gain = gain
             self.iq_act_scale = index_query.activation_scale
             self.iq_scale_kind = ("none", "multiplier", "reciprocal").index(
-                index_query.weight.global_scale_kind if fp4 else "none")
+                index_query.weight.global_scale_kind if fp4 else ("multiplier" if gain is not None else "none"))
             self.iw_weight = index_weight.weight
             side_plans.extend((index_query.plan, index_weight.plan))
             self.handle = next(_AUX_INDEXED_HANDLES)

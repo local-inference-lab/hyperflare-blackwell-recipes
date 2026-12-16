@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import cached_property
 import json
+from pathlib import Path
 
 import torch
 
@@ -16,8 +17,54 @@ from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_cat, persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 DRAFT_BODY_QUANTIZATIONS = (None, "mxfp8", "nvfp4")
+
+_LITETREE_HEAD_KEYS = (
+    "M.weight",
+    "T",
+    "Wh.weight",
+    "Wm.weight",
+    "Wu.weight",
+    "Wv.weight",
+    "alpha",
+    "bn",
+    "eq",
+    "g",
+    "gh",
+    "log_a",
+    "mk_in.weight",
+    "mlp.0.bias",
+    "mlp.0.weight",
+    "mlp.2.bias",
+    "mlp.2.weight",
+    "q.weight",
+    "w.weight",
+)
+
+
+def _load_litetree_head(snapshot: Path, device: torch.device) -> dict[str, torch.Tensor]:
+    """Load the FP32 LiteTree head parameters from tree_head/model.safetensors."""
+    from safetensors import safe_open
+
+    head_path = Path(snapshot) / "tree_head" / "model.safetensors"
+    if not head_path.is_file():
+        raise FileNotFoundError(f"LiteTree drafter requires {head_path}")
+    weights = {}
+    with safe_open(str(head_path), framework="pt", device="cpu") as handle:
+        keys = set(handle.keys())
+        missing = set(_LITETREE_HEAD_KEYS) - keys
+        if missing:
+            raise ValueError(f"LiteTree tree_head missing parameters: {sorted(missing)}")
+        for key in _LITETREE_HEAD_KEYS:
+            tensor = handle.get_tensor(key)
+            if tensor.dtype != torch.float32:
+                raise ValueError(f"LiteTree tree_head.{key} must be float32, got {tensor.dtype}")
+            copied = persistent_copy(tensor.to(device=device, dtype=torch.float32).contiguous())
+            record_numeric_tensor(copied)
+            weights[key] = copied
+    return weights
 
 
 class DraftWeightLoader(DirectWeightLoader):
@@ -27,9 +74,12 @@ class DraftWeightLoader(DirectWeightLoader):
         q = config.get("quantization_config")
         if q is None:
             return {}
+        if (q.get("quant_method") == "modelopt" and q.get("quant_algo") == "MIXED_PRECISION"
+                and isinstance(q.get("quantized_layers"), dict)):
+            return q["quantized_layers"]
         if (q.get("quant_method") != "modelopt_fp4" or q.get("quant_algo") != "W4A16_NVFP4"
                 or q.get("group_size") != 16 or q.get("kv_cache_quant_algo") is not None):
-            raise ValueError("LiLiCorr requires W4A16 NVFP4 with 16-value scales")
+            raise ValueError("LiLiCorr requires W4A16 NVFP4 with 16-value scales or modelopt MIXED_PRECISION")
         excluded = q["exclude_modules"]
         if q.get("ignore", excluded) != excluded:
             raise ValueError("LiLiCorr quantization exclusion declarations disagree")
@@ -89,7 +139,7 @@ class DraftWeightLoader(DirectWeightLoader):
         return weights
 
 
-@weight_container(('projection', 'hidden_norm', 'norm', 'context_kv', 'layers', 'lattice', 'head'))
+@weight_container(('projection', 'hidden_norm', 'norm', 'context_kv', 'layers', 'lattice', 'tree_head', 'head'))
 @dataclass(frozen=True)
 class DraftWeights:
     projection: object
@@ -97,7 +147,8 @@ class DraftWeights:
     norm: torch.Tensor
     context_kv: object
     layers: tuple[dict, ...]
-    lattice: dict
+    lattice: dict | None
+    tree_head: dict | None = None
     head: object = None
 
     @classmethod
@@ -123,6 +174,8 @@ class DraftWeights:
             return nvfp4_draft_projection(weight)
 
         context_parts = []
+        context_kv_prefixes = []
+        context_kv_ranges = []
         with DraftWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
             def body_projection(prefix, *, rows=None, columns=None):
                 if draft_body_quantization is None or prefix in loader.quantization:
@@ -137,18 +190,31 @@ class DraftWeights:
             for index in range(config.layers):
                 p = f"layers.{index}."
                 qkv_prefixes = tuple(p + "self_attn." + name for name in ("q_proj", "k_proj", "v_proj"))
+                qkv_formats = tuple(loader.linear_format(name) for name in qkv_prefixes)
+                same_qkv_format = len(set(qkv_formats)) == 1 and (
+                    not qkv_formats[0].startswith(("prq1_", "prq2_", "prq3_"))
+                    or len({loader._prq_weight_scale_2(name) for name in qkv_prefixes}) == 1
+                )
                 quantize_qkv = draft_body_quantization is not None and not any(
                     name in loader.quantization for name in qkv_prefixes
                 )
-                qkv_raw = loader.load_linear_group(
-                    qkv_prefixes,
-                    row_ranges=(q_range, kv_range, kv_range),
-                    temporary=quantize_qkv,
-                )
-                context_slice = qkv_raw[local_q_width:]
-                context_parts.append(context_slice.clone() if quantize_qkv else context_slice)
-                qkv = quantize_body(qkv_raw) if quantize_qkv else qkv_raw
-                del qkv_raw, context_slice
+                if same_qkv_format and (qkv_formats[0] == "bfloat16" or not any(name in loader.quantization for name in qkv_prefixes)):
+                    qkv_raw = loader.load_linear_group(
+                        qkv_prefixes,
+                        row_ranges=(q_range, kv_range, kv_range),
+                        temporary=quantize_qkv,
+                    )
+                    context_slice = qkv_raw[local_q_width:]
+                    context_parts.append(context_slice.clone() if quantize_qkv else context_slice)
+                    qkv = quantize_body(qkv_raw) if quantize_qkv else qkv_raw
+                    del qkv_raw, context_slice
+                else:
+                    qkv = loader.load_mixed_linear_group(
+                        qkv_prefixes,
+                        row_ranges=(q_range, kv_range, kv_range),
+                    )
+                    context_kv_prefixes.extend(qkv_prefixes[1:])
+                    context_kv_ranges.extend((kv_range, kv_range))
                 sink = (persistent_copy(loader.tensor(
                     p + "self_attn.attention_sink_bias",
                     extent=slice(*shard.partition(c["num_attention_heads"])),
@@ -156,16 +222,22 @@ class DraftWeights:
                 ).float()) if config.has_sink_bias else None)
                 gate_prefix, up_prefix = p + "mlp.gate_proj", p + "mlp.up_proj"
                 down_weight = body_projection(p + "mlp.down_proj", columns=mlp_range)
+                gate_fmt = loader.linear_format(gate_prefix)
+                up_fmt = loader.linear_format(up_prefix)
                 can_fuse_mlp = (
                     gate_prefix not in loader.quantization
                     and up_prefix not in loader.quantization
                 ) or (
                     gate_prefix in loader.quantization
                     and up_prefix in loader.quantization
-                    and loader.linear_format(gate_prefix) == loader.linear_format(up_prefix)
+                    and gate_fmt == up_fmt
                     and (
-                        loader.linear_format(gate_prefix) != "nvfp4"
+                        gate_fmt != "nvfp4"
                         or loader._nvfp4_calibration(gate_prefix) == loader._nvfp4_calibration(up_prefix)
+                    )
+                    and (
+                        not gate_fmt.startswith(("prq1_", "prq2_", "prq3_"))
+                        or loader._prq_weight_scale_2(gate_prefix) == loader._prq_weight_scale_2(up_prefix)
                     )
                 )
                 if can_fuse_mlp:
@@ -194,9 +266,15 @@ class DraftWeights:
                     **{kind: dict(base=loader.tensor(p + kind + ".base_kernel"),
                         projection=loader.projection(p + kind + ".kernel_projection"))
                        for kind in ("attention_conv", "mlp_conv")}))
-            lattice = loader.lattice(config)
-        if draft_body_quantization is not None and all(isinstance(part, torch.Tensor) for part in context_parts):
-            context_kv = quantize_body(torch.cat(context_parts))
-        else:
-            context_kv = persistent_cat(context_parts)
-        return cls(projection, hidden_norm, norm, context_kv, tuple(layers), lattice, head=head)
+            if context_kv_prefixes:
+                context_kv = loader.load_mixed_linear_group(context_kv_prefixes, row_ranges=context_kv_ranges)
+            else:
+                context_kv = None
+            lattice = None if config.is_litetree else loader.lattice(config)
+        tree_head = _load_litetree_head(snapshot, device) if config.is_litetree else None
+        if context_kv is None:
+            if draft_body_quantization is not None and all(isinstance(part, torch.Tensor) for part in context_parts):
+                context_kv = quantize_body(torch.cat(context_parts))
+            else:
+                context_kv = persistent_cat(context_parts)
+        return cls(projection, hidden_norm, norm, context_kv, tuple(layers), lattice, tree_head=tree_head, head=head)

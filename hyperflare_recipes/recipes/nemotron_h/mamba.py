@@ -26,7 +26,7 @@ def _metadata(metadata):
 class PreparedMamba:
     def __init__(self, weights, source, state, metadata, config, *, mode, session, name, workspace,
                  shard=None, runtime=None, coordinator=None,
-                 replay=None, records=None, verification_width=1, examples=None):
+                 replay=None, records=None, verification_width=1, examples=None, tree_mode=False):
         c, tokens = config.text, source.shape[0]
         heads = config.local_mamba_heads(shard)
         dim, n, groups = c["mamba_head_dim"], c["ssm_state_size"], config.local_n_groups(shard)
@@ -61,19 +61,24 @@ class PreparedMamba:
         self.reduce = None if runtime is None else PreparedAllReduce(
             partial, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduce")
         sequences = metadata.query_start_loc.numel() - 1
-        args = dict(x=xbc, conv_weight=weights["convolution"], conv_bias=weights["convolution_bias"],
-            query_start_loc=metadata.query_start_loc, state_slot_ids=metadata.convolution_slots,
-            state_is_fresh=metadata.fresh, num_accepted_tokens=metadata.accepted_tokens,
-            num_seqs=metadata.num_seqs, num_tokens=metadata.num_tokens,
-            conv_state=state.convolution, out=mixed)
-        conv_mode = "decode" if mode == "verify" else mode
-        caps = short_conv.Caps(device=source.device, mode=conv_mode, channels=channels, kernel_size=c["conv_kernel"],
-            max_tokens=tokens, max_seqs=sequences, max_state_slots=state.convolution.shape[0],
-            max_speculative_tokens=state.convolution.shape[-1] - c["conv_kernel"] + 1, round_before_silu=False)
-        self.convolution_plan = short_conv.plan(caps, invocation=short_conv.invocation_from_tensors(**args))
-        prepare_sequence_binding(self.convolution_plan, args, session=session, name=name + ".convolution",
-            mode=conv_mode, public_bind=short_conv.bind, bind_plan=True, workspace=workspace,
-            set_binding=lambda binding: None)
+        self.tree_mode = bool(tree_mode)
+        self.verification_width = int(verification_width)
+        if mode == "verify" and self.tree_mode:
+            self.convolution_plan = None
+        else:
+            args = dict(x=xbc, conv_weight=weights["convolution"], conv_bias=weights["convolution_bias"],
+                query_start_loc=metadata.query_start_loc, state_slot_ids=metadata.convolution_slots,
+                state_is_fresh=metadata.fresh, num_accepted_tokens=metadata.accepted_tokens,
+                num_seqs=metadata.num_seqs, num_tokens=metadata.num_tokens,
+                conv_state=state.convolution, out=mixed)
+            conv_mode = "decode" if mode == "verify" else mode
+            caps = short_conv.Caps(device=source.device, mode=conv_mode, channels=channels, kernel_size=c["conv_kernel"],
+                max_tokens=tokens, max_seqs=sequences, max_state_slots=state.convolution.shape[0],
+                max_speculative_tokens=state.convolution.shape[-1] - c["conv_kernel"] + 1, round_before_silu=False)
+            self.convolution_plan = short_conv.plan(caps, invocation=short_conv.invocation_from_tensors(**args))
+            prepare_sequence_binding(self.convolution_plan, args, session=session, name=name + ".convolution",
+                mode=conv_mode, public_bind=short_conv.bind, bind_plan=True, workspace=workspace,
+                set_binding=lambda binding: None)
         x, B, C = mixed.split((width, groups * n, groups * n), dim=-1)
         delta = _metadata(metadata)
         recurrence_args = dict(x=x.view(tokens, heads, dim), B=B.view(tokens, groups, n), C=C.view(tokens, groups, n),
@@ -89,7 +94,7 @@ class PreparedMamba:
             pending_count = torch.empty_like(ring_start)
             self.recurrence = PreparedMambaVerification(recurrence_args, records, ring_start, pending_count,
                 delta["final_state_indices"], width=verification_width, session=session,
-                workspace=workspace, name=name + ".verification")
+                workspace=workspace, name=name + ".verification", has_tree_mask=self.tree_mode)
         elif mode == "decode":
             self.recurrence = PreparedMambaUpdate(recurrence_args, session=session, name=name + ".state_update")
         else:
@@ -102,7 +107,9 @@ class PreparedMamba:
         if (self.split_input and tokens <= 64 and isinstance(workspace, ScratchArena) and workspace.overlap
                 and isinstance(self.input_gate, (QuantizedProjection, UnquantizedProjection))
                 and self.input_gate.bias is None):
-            parallel = [self.input_xbc_dt.plan, self.convolution_plan]
+            parallel = [self.input_xbc_dt.plan]
+            if self.convolution_plan is not None:
+                parallel.append(self.convolution_plan)
             if getattr(self.recurrence, "plan", None) is not None:
                 parallel.append(self.recurrence.plan)
             self.concurrent_gate = ConcurrentProjectionChain(
@@ -127,7 +134,7 @@ class PreparedMamba:
         self.norm.functional(session=session, dynamic_live=True)
         return self
 
-    def __call__(self, source, metadata, state, *, records=None, replay_state=None):
+    def __call__(self, source, metadata, state, *, records=None, replay_state=None, tree_parent=None, tree_mask=None):
         c = self.layer_weights
         width, channels, heads, dim = self.width, self.channels, self.heads, self.dim
         pending_gate = None
@@ -143,16 +150,25 @@ class PreparedMamba:
             tokens = projection.shape[0]
             gate, xbc, dt = projection.split((width, channels, heads), dim=-1)
             out_dtype, out_device = projection.dtype, projection.device
-        mixed = torch.empty((tokens, channels), dtype=out_dtype, device=out_device)
-        spec, = self.convolution_plan.scratch_specs()
-        scratch = torch.empty(spec.nbytes, dtype=torch.uint8, device=out_device)
         delta = _metadata(metadata)
-        run_short_conv(self.convolution_plan, scratch=scratch, x=xbc,
-            conv_weight=c["convolution"], conv_bias=c["convolution_bias"],
-            query_start_loc=delta["query_start_loc"], state_slot_ids=delta["convolution_slots"],
-            state_is_fresh=delta["fresh"], num_accepted_tokens=delta["accepted_tokens"],
-            num_seqs=delta["num_seqs"], num_tokens=delta["num_tokens"], conv_state=state.convolution,
-            out=mixed)
+        if tree_parent is not None:
+            from .litetree import run_tree_short_conv
+
+            mixed = run_tree_short_conv(
+                xbc, c["convolution"], c["convolution_bias"], state.convolution,
+                delta["query_start_loc"], delta["convolution_slots"], delta["fresh"],
+                tree_parent, max_width=self.verification_width,
+            )
+        else:
+            mixed = torch.empty((tokens, channels), dtype=out_dtype, device=out_device)
+            spec, = self.convolution_plan.scratch_specs()
+            scratch = torch.empty(spec.nbytes, dtype=torch.uint8, device=out_device)
+            run_short_conv(self.convolution_plan, scratch=scratch, x=xbc,
+                conv_weight=c["convolution"], conv_bias=c["convolution_bias"],
+                query_start_loc=delta["query_start_loc"], state_slot_ids=delta["convolution_slots"],
+                state_is_fresh=delta["fresh"], num_accepted_tokens=delta["accepted_tokens"],
+                num_seqs=delta["num_seqs"], num_tokens=delta["num_tokens"], conv_state=state.convolution,
+                out=mixed)
         groups, dstate = self.groups, self.dstate
         x, B, C = mixed.split((width, groups * dstate, groups * dstate), dim=-1)
         recurrence = torch.empty((tokens, heads, dim), dtype=out_dtype, device=out_device)
@@ -166,7 +182,7 @@ class PreparedMamba:
             if records is None or replay_state is None:
                 raise ValueError("Mamba verification requires replay records and round-local metadata")
             recurrent = self.recurrence(recurrence_args, records, replay_state[0], replay_state[1],
-                                        delta["final_state_indices"])
+                                        delta["final_state_indices"], tree_mask=tree_mask)
         else:
             recurrent = self.recurrence(recurrence_args)
         if self.split_input:

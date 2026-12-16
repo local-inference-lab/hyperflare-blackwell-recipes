@@ -260,13 +260,132 @@ class NemotronWeightLoader(DirectWeightLoader):
         if not isinstance(entry, Mapping):
             return None
         algo = entry.get("quant_algo")
-        if algo not in ("NRV1", "NRV2"):
+        if algo not in ("NRV1", "NRV2", "PRQ1", "PRQ2", "PRQ3"):
             return None
         group_size = entry.get("group_size")
-        valid_groups = (128,) if algo == "NRV1" else (16, 32, 64, 128)
+        if algo == "NRV1":
+            valid_groups = (128,)
+        elif algo in ("PRQ1", "PRQ3"):
+            valid_groups = (16, 32, 128)
+        else:
+            valid_groups = (16, 32, 64, 128)
         if group_size not in valid_groups or entry.get("weight_scale_encoding") is not None:
             raise ValueError(f"{mixer}.experts: unsupported {algo} expert quantization {entry!r}")
         return algo.lower(), group_size
+
+    def _load_prq_experts(self, prefixes, *, fmt, group_size, hidden_size, intermediate_size,
+                          intermediate_range=None):
+        from b12x.moe import fused_moe as moe
+
+        if fmt not in ("prq1", "prq2"):
+            raise ValueError(f"{prefixes[0]}: unsupported PRQ MoE format {fmt!r}")
+        count = len(prefixes)
+        alignment = max(group_size, 16)
+        first, last = _aligned_range(intermediate_range, intermediate_size, alignment)
+        local = last - first
+        if hidden_size % alignment:
+            raise ValueError(f"{fmt.upper()} experts require hidden width aligned to {alignment}")
+
+        seed_bytes_div = 8 if fmt == "prq1" else 4
+        w13_seeds_u8 = torch.empty((count, local, hidden_size // seed_bytes_div), dtype=torch.uint8, device=self.device)
+        w13_scales = torch.empty((count, local, hidden_size // group_size), dtype=torch.float8_e4m3fn, device=self.device)
+        w2_seeds_u8 = torch.empty((count, hidden_size, local // seed_bytes_div), dtype=torch.uint8, device=self.device)
+        w2_scales = torch.empty((count, hidden_size, local // group_size), dtype=torch.float8_e4m3fn, device=self.device)
+        has_ws2 = f"{prefixes[0]}.up_proj.weight_scale_2" in self._sources
+        use_a4_hybrid = (
+            fmt == "prq2"
+            and group_size == 128
+            and f"{prefixes[0]}.up_proj.input_scale" in self._sources
+            and f"{prefixes[0]}.down_proj.input_scale" in self._sources
+        )
+        w13_ws2_vals, w2_ws2_vals = [], []
+        a1_in_vals, a2_in_vals = [], []
+        for index, prefix in enumerate(prefixes):
+            for projection, seed_dst, scale_dst, rows, cols, is_down in (
+                ("up_proj", w13_seeds_u8[index], w13_scales[index], intermediate_size, hidden_size, False),
+                ("down_proj", w2_seeds_u8[index], w2_scales[index], hidden_size, intermediate_size, True),
+            ):
+                w_src = self._sources[f"{prefix}.{projection}.weight"]
+                s_src = self._sources[f"{prefix}.{projection}.weight_scale"]
+                if w_src.dtype != torch.uint8 or w_src.shape != (rows, cols // seed_bytes_div):
+                    raise ValueError(f"{prefix}.{projection}: invalid {fmt.upper()} seed geometry {w_src.dtype} {tuple(w_src.shape)}")
+                if s_src.dtype != torch.float8_e4m3fn or s_src.shape != (rows, cols // group_size):
+                    raise ValueError(f"{prefix}.{projection}: invalid {fmt.upper()} scale geometry")
+                if is_down:
+                    seed_slice = w_src[:, first // seed_bytes_div : last // seed_bytes_div]
+                    scale_slice = s_src[:, first // group_size : last // group_size]
+                else:
+                    seed_slice = w_src[first:last]
+                    scale_slice = s_src[first:last]
+                self._copy(seed_dst, seed_slice, numeric=False)
+                self._copy(scale_dst, scale_slice, numeric=False)
+                if has_ws2:
+                    val = self._sources[f"{prefix}.{projection}.weight_scale_2"]
+                    if (val.device.type != "cpu" or val.dtype != torch.float32 or val.numel() != 1
+                            or not bool((torch.isfinite(val) & (val > 0)).all())):
+                        raise ValueError(f"{prefix}.{projection}.weight_scale_2: expected finite positive FP32 scalar")
+                    (w2_ws2_vals if is_down else w13_ws2_vals).append(float(val.item()))
+                if use_a4_hybrid:
+                    val = self._sources[f"{prefix}.{projection}.input_scale"]
+                    if (val.device.type != "cpu" or val.dtype != torch.float32 or val.numel() != 1
+                            or not bool((torch.isfinite(val) & (val > 0)).all())):
+                        raise ValueError(f"{prefix}.{projection}.input_scale: expected finite positive FP32 scalar")
+                    (a2_in_vals if is_down else a1_in_vals).append(float(val.item()))
+        self._session.flush()
+        w13_seeds = w13_seeds_u8.view(torch.uint16)
+        w2_seeds = w2_seeds_u8.view(torch.uint16)
+        w13_ws2 = w2_ws2 = None
+        if has_ws2:
+            w13_ws2 = persistent_copy(torch.tensor(w13_ws2_vals, dtype=torch.float32, device=self.device))
+            w2_ws2 = persistent_copy(torch.tensor(w2_ws2_vals, dtype=torch.float32, device=self.device))
+            record_numeric_tensor(w13_ws2)
+            record_numeric_tensor(w2_ws2)
+        if fmt == "prq1":
+            plan = moe.plan_weights(
+                source=moe.PackedSource(format="nrv1", nrv2_group_size=128, nrv1_codebook="dual32"),
+                activation=moe.ActivationSpec(mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16),
+                geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local),
+            )
+            weights = moe.NRV1Weights(
+                w13_seeds=w13_seeds, w13_scales=w13_scales,
+                w2_seeds=w2_seeds, w2_scales=w2_scales,
+                w13_global_scale=w13_ws2, w2_global_scale=w2_ws2,
+            )
+            return prepare_experts_weights(plan=plan, weights=weights, allocate=persistent_empty)
+        if use_a4_hybrid:
+            a1_cpu = torch.tensor(a1_in_vals, dtype=torch.float32).reciprocal()
+            a2_cpu = torch.tensor(a2_in_vals, dtype=torch.float32).reciprocal()
+            if not bool((torch.isfinite(a1_cpu) & (a1_cpu > 0)).all()) or not bool((torch.isfinite(a2_cpu) & (a2_cpu > 0)).all()):
+                raise ValueError(f"{prefixes[0]}: nonfinite PRQ2 reciprocal input_scale")
+            a1_gscale = persistent_copy(a1_cpu.to(self.device))
+            a2_gscale = persistent_copy(a2_cpu.to(self.device))
+            record_numeric_tensor(a1_gscale)
+            record_numeric_tensor(a2_gscale)
+            plan = moe.plan_weights(
+                source=moe.PackedSource(format="nrv2", nrv2_group_size=128),
+                activation=moe.ActivationSpec(
+                    mode="a4", nonlinearity="relu2", io_dtype=torch.bfloat16, a16_max_tokens=64,
+                ),
+                geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local),
+            )
+            weights = moe.NRV2Weights(
+                w13_seeds=w13_seeds, w13_scales=w13_scales,
+                w2_seeds=w2_seeds, w2_scales=w2_scales,
+                a1_gscale=a1_gscale, a2_gscale=a2_gscale,
+                w13_global_scale=w13_ws2, w2_global_scale=w2_ws2,
+            )
+            return prepare_experts_weights(plan=plan, weights=weights, allocate=persistent_empty)
+        plan = moe.plan_weights(
+            source=moe.PackedSource(format="nrv2", nrv2_group_size=group_size),
+            activation=moe.ActivationSpec(mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16),
+            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local),
+        )
+        weights = moe.NRV2Weights(
+            w13_seeds=w13_seeds, w13_scales=w13_scales,
+            w2_seeds=w2_seeds, w2_scales=w2_scales,
+            w13_global_scale=w13_ws2, w2_global_scale=w2_ws2,
+        )
+        return prepare_experts_weights(plan=plan, weights=weights, allocate=persistent_empty)
 
     def _load_nrv_experts(self, prefixes, *, fmt, group_size, hidden_size, intermediate_size,
                           intermediate_range=None):
@@ -542,11 +661,18 @@ class NemotronWeightLoader(DirectWeightLoader):
                             f"{mixer}: expert scale compression requires NVFP4 A4 routed experts, got {nrv_spec[0].upper()}"
                         )
                     nrv_fmt, nrv_group = nrv_spec
-                    experts = self._load_nrv_experts(
-                        prefixes, fmt=nrv_fmt, group_size=nrv_group,
-                        hidden_size=latent, intermediate_size=inter,
-                        intermediate_range=shard.partition(inter, alignment=max(nrv_group, 16)),
-                    )
+                    if nrv_fmt.startswith("prq"):
+                        experts = self._load_prq_experts(
+                            prefixes, fmt=nrv_fmt, group_size=nrv_group,
+                            hidden_size=latent, intermediate_size=inter,
+                            intermediate_range=shard.partition(inter, alignment=max(nrv_group, 64)),
+                        )
+                    else:
+                        experts = self._load_nrv_experts(
+                            prefixes, fmt=nrv_fmt, group_size=nrv_group,
+                            hidden_size=latent, intermediate_size=inter,
+                            intermediate_range=shard.partition(inter, alignment=max(nrv_group, 16)),
+                        )
                 else:
                     fmt, mode = expert_format(self.quantization, f"{prefixes[0]}.up_proj")
                     if fmt in ("iq2_xxs", "q8_0"):

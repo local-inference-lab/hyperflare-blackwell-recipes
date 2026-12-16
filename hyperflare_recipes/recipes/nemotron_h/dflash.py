@@ -20,7 +20,7 @@ from hyperflare_recipes.components.head_norm_rope import (
     qkv_qwen3_norm_rope,
     rotary_cos_sin as _rotary_cos_sin,
 )
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
@@ -28,7 +28,7 @@ from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.shortlist_topk import can_shortlist_topk, shortlist_topk_logprobs
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.components.weights import GroupedLinearWeights, MLPWeights
 from ignition.components.state import save_hidden
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
@@ -100,10 +100,22 @@ def _norm(source, weight, epsilon):
 
 
 def _weight_out_features(weight):
+    if isinstance(weight, GroupedLinearWeights):
+        return sum(weight.widths)
     return weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
 
 
 def _draft_projection(source, weight, output, *, session, name, workspace, examples=None, example_role=None):
+    if isinstance(weight, GroupedLinearWeights):
+        staging = declaration_tensor(
+            examples,
+            (example_role or name) + ".staging",
+            (output.shape[0], max(weight.widths)),
+            output.dtype,
+            output.device,
+        )
+        return prepare_projection(source, weight, output, session=session, name=name, workspace=workspace,
+                                  activation_mode="auto", staging=staging)
     if isinstance(weight, torch.Tensor):
         return UnquantizedProjection(source, weight, output, session=session, name=name)
     return QuantizedProjection(source, weight, output, session=session, name=name, workspace=workspace,
@@ -129,8 +141,13 @@ class Rotary:
 
 class PreparedContext:
     def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace,
-                 compact_prefill=False, examples=None):
+                 compact_prefill=False, examples=None,
+                 markov_state=None, requests=None, row_slots=None, sample_prefill=True):
         self.session = session
+        self.markov_state = markov_state
+        self.requests = requests
+        self.row_slots = row_slots
+        self.sample_prefill = bool(sample_prefill)
         self.anchor = pool.reserved_region("draft_anchor")
         c, draft = weights.config.draft, weights.draft
         tokens, hidden = auxiliary.shape[0], weights.config.hidden
@@ -302,6 +319,12 @@ class PreparedContext:
         else:
             last = (kept - 1).clamp(0, normalized.shape[0] - 1).view(1)
             save_hidden(normalized[last], self.anchor, m.state_rows[:1], counts[:1] > 0)
+        if self.markov_state is not None:
+            self.markov_state.absorb_prefill(
+                m.token_ids, m.starts, m.lengths, m.query_start_loc,
+                self.row_slots, self.requests.generation, self.requests.pending_token,
+                sample=self.sample_prefill,
+            )
         return normalized
 
 
@@ -499,6 +522,7 @@ class PreparedDraft:
                 coefficients = 2 * c.text["dflash_config"]["conv_kernel_size"] * weights.config.hidden // c.text["dflash_config"]["conv_group_size"]
                 convs.append(PreparedGroupedConvolution(s.normalized, w[kind], block_size=c.block_size,
                     group_size=c.text["dflash_config"]["conv_group_size"], session=session, name=prefix + "." + kind,
+                    workspace=workspace,
                     buffers={key: declaration_tensor(examples, "nemotron.draft." + kind + "." + key,
                         (s.activations.shape[0], width), torch.bfloat16, s.activations.device)
                         for key, width in (("coefficients", coefficients), ("before", weights.config.hidden), ("after", weights.config.hidden))}))
@@ -539,12 +563,15 @@ class PreparedDraft:
             selector_logits = s.logits[:head_rows]
             self.vocab_offset = None
         self.saved_anchor = pool.reserved_region("draft_anchor")
-        self.selector = PreparedLatticeSelector(weights.draft.lattice, c, weights.embedding,
-            head_hidden.view(rows, output_positions, weights.config.hidden), selector_logits,
-            declaration_tensor(examples, "nemotron.draft.selector.anchor",
-                (metadata.lengths.numel(), weights.config.hidden), torch.bfloat16, s.hidden.device),
-            session=session, name=name + ".selector", workspace=workspace, examples=examples,
-            pre_sliced=self.selector_pre_sliced)
+        if c.is_litetree:
+            self.selector = None
+        else:
+            self.selector = PreparedLatticeSelector(weights.draft.lattice, c, weights.embedding,
+                head_hidden.view(rows, output_positions, weights.config.hidden), selector_logits,
+                declaration_tensor(examples, "nemotron.draft.selector.anchor",
+                    (metadata.lengths.numel(), weights.config.hidden), torch.bfloat16, s.hidden.device),
+                session=session, name=name + ".selector", workspace=workspace, examples=examples,
+                pre_sliced=self.selector_pre_sliced)
 
     def release_outputs(self):
         scratch, _ = self._examples
@@ -555,9 +582,34 @@ class PreparedDraft:
             for norm, conv, attention, post, mlp_conv, mlp in self.layers)
         self.norm = self.norm.functional()
         self.head.functional(session=self.session)
-        self.selector.functional(session=self.session)
+        if self.selector is not None:
+            self.selector.functional(session=self.session)
         self._examples = None
         return self
+
+    def forward_litetree(self, metadata):
+        m = metadata
+        residual, output = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]), None
+        rotary_cos_sin = _rotary_cos_sin(m.positions, self.shared_inverse, torch.bfloat16)
+        for norm, conv, attention, post, mlp_conv, mlp in self.layers:
+            normalized = norm(residual, output)
+            before, coefficients = conv.prepare(normalized)
+            output = conv.finish(attention(before, m, rotary_cos_sin=rotary_cos_sin), coefficients)
+            normalized = post(residual, output)
+            before, coefficients = mlp_conv.prepare(normalized)
+            output = mlp_conv.finish(mlp(before), coefficients)
+        hidden = self.norm(residual, output)[m.sample_indices]
+        c = self.weights.config.draft
+        batch = m.starts.numel()
+        if self.logit_slice is not None:
+            start, stop = self.logit_slice
+            head_hidden = hidden.view(batch, c.block_size, self.weights.config.hidden)[:, start:stop].reshape(
+                batch * self.output_positions, self.weights.config.hidden
+            )
+        else:
+            head_hidden = hidden
+        logits = self.head(head_hidden)
+        return head_hidden, logits
 
     def _forward_with_shortlists(self, metadata):
         m = metadata
@@ -647,10 +699,22 @@ class SpeculativePreparation:
         self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
         self.block_size, self.logit_offset = weights.config.draft.block_size, 1
         self.draft_scratch = None
+        if weights.config.draft.is_litetree:
+            from .litetree import LiteTreeMarkovState
+
+            self.markov_state = LiteTreeMarkovState(
+                requests.capacity,
+                weights.config.vocabulary,
+                pool.backing.device,
+                entries=weights.config.draft.litetree_bigram_entries_per_token,
+            )
+        else:
+            self.markov_state = None
 
     def begin(self, batch, width, target_token_capacity):
         shard = self.weights.shard
-        self.scratch = Scratch.allocate(target_token_capacity, batch * width, self.weights.config,
+        logit_rows = target_token_capacity if self.weights.config.draft.is_litetree else batch * width
+        self.scratch = Scratch.allocate(target_token_capacity, logit_rows, self.weights.config,
             self.pool.backing.device, shard=shard, examples=self.examples)
         self.draft_scratch = Scratch.allocate(batch * self.block_size, batch * self.block_size,
             self.weights.config, self.pool.backing.device, shard=shard, examples=self.examples, role="nemotron.draft")
