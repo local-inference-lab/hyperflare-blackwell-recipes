@@ -383,6 +383,80 @@ def _fake_mhc_cluster_post_y_norm_mxfp8(
     pass
 
 
+def _compile_supports_emit_mxfp8_mma(compile_fn) -> bool:
+    """Return True when compile_cluster_post_y_norm accepts emit_mxfp8_mma."""
+    try:
+        return "emit_mxfp8_mma" in inspect.signature(compile_fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@torch.library.custom_op(
+    "flare::mhc_cluster_post_y_norm_mxfp8_mma",
+    mutates_args=("out", "y", "a_values", "a_scales", "a_scale_mma"),
+)
+def _mhc_cluster_post_y_norm_mxfp8_mma(
+    x: torch.Tensor | None,
+    residual: torch.Tensor,
+    prev_post: torch.Tensor | None,
+    prev_comb: torch.Tensor | None,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    y: torch.Tensor,
+    a_values: torch.Tensor,
+    a_scales: torch.Tensor,
+    a_scale_mma: torch.Tensor,
+    pre_only: bool,
+    norm_eps: float,
+) -> None:
+    from b12x.norm.mhc import compile_cluster_post_y_norm
+
+    runner = compile_cluster_post_y_norm(
+        int(residual.device.index or 0),
+        int(residual.shape[-1]),
+        pre_only,
+        norm_eps,
+        norm_weight.dtype,
+        cluster_size=_cluster_size_for_tokens(int(residual.shape[0])),
+        emit_mxfp8=True,
+        emit_mxfp8_mma=True,
+    )
+    runner(
+        x,
+        residual,
+        prev_post,
+        prev_comb,
+        pre_mix,
+        norm_weight,
+        out,
+        y,
+        a_values=a_values,
+        a_scales=a_scales,
+        a_scale_mma=a_scale_mma,
+        stream=torch.cuda.current_stream(residual.device),
+    )
+
+
+@_mhc_cluster_post_y_norm_mxfp8_mma.register_fake
+def _fake_mhc_cluster_post_y_norm_mxfp8_mma(
+    x,
+    residual,
+    prev_post,
+    prev_comb,
+    pre_mix,
+    norm_weight,
+    out,
+    y,
+    a_values,
+    a_scales,
+    a_scale_mma,
+    pre_only,
+    norm_eps,
+):
+    pass
+
+
 @torch.library.custom_op(
     "flare::start_mhc_fn_sinkhorn",
     mutates_args=("partials", "pre_out", "post_out", "comb_out"),
@@ -565,6 +639,7 @@ class SplitLaggedMHC:
         norm_eps: float,
         experts=None,
         emit_mxfp8: bool = False,
+        emit_mxfp8_mma: bool = False,
         compile_post_y: bool = True,
     ):
         from b12x.norm.mhc import (
@@ -617,9 +692,16 @@ class SplitLaggedMHC:
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
         self.experts = experts
-        self.emit_mxfp8 = bool(emit_mxfp8)
+        self.emit_mxfp8 = bool(emit_mxfp8 or emit_mxfp8_mma)
+        self.emit_mxfp8_mma = bool(emit_mxfp8_mma) and (self.hidden % 128 == 0)
+        self._native_mxfp8_mma = False
         self.compile_post_y = bool(compile_post_y)
         register_finalizer(session, self._finalize)
+
+    @property
+    def native_mxfp8_mma(self) -> bool:
+        """Return True once finalized against a b12x build supporting inline emit_mxfp8_mma."""
+        return self._native_mxfp8_mma
 
     def functional(self):
         return self
@@ -637,9 +719,15 @@ class SplitLaggedMHC:
                 or supports_prequant_mxfp8(self.experts.plan, self.tokens)
             )
         self.experts = None
+        self._native_mxfp8_mma = bool(
+            self.emit_mxfp8
+            and getattr(self, "emit_mxfp8_mma", False)
+            and _compile_supports_emit_mxfp8_mma(compile_cluster_post_y_norm)
+        )
         ordinal = int(self.device.index or 0)
         if self.compile_post_y:
             cluster_size = _cluster_size_for_tokens(self.tokens)
+            compile_kwargs = {"emit_mxfp8_mma": True} if self._native_mxfp8_mma else {}
             post_y = compile_cluster_post_y_norm(
                 ordinal,
                 self.hidden,
@@ -648,6 +736,7 @@ class SplitLaggedMHC:
                 self.weights.norm.dtype,
                 cluster_size=cluster_size,
                 emit_mxfp8=self.emit_mxfp8,
+                **compile_kwargs,
             )
             load_programs(post_y)
             _SPLIT_MHC_RUNNERS[
@@ -660,6 +749,7 @@ class SplitLaggedMHC:
                     self.weights.norm.dtype,
                     cluster_size,
                     self.emit_mxfp8,
+                    self._native_mxfp8_mma,
                 )
             ] = post_y
         fn_sink, bucket = _compile_fn_sinkhorn(
@@ -683,7 +773,12 @@ class SplitLaggedMHC:
             )
         ] = fn_sink
 
-    def post_y_norm(self, *inputs, pre_mix: torch.Tensor):
+    def post_y_norm(self, *inputs, pre_mix: torch.Tensor, return_mma: bool = False):
+        if return_mma and not self._native_mxfp8_mma:
+            raise ValueError(
+                "post_y_norm(return_mma=True) requires finalized native_mxfp8_mma; "
+                "call post_y_norm() and pack_mxfp8_scale_mma() after start_sinkhorn() on fallback"
+            )
         if self.pre_only:
             (residual,) = inputs
             x = prev_post = prev_comb = None
@@ -698,6 +793,32 @@ class SplitLaggedMHC:
             a_scales = torch.empty(
                 (tokens, hidden // 32), dtype=torch.uint8, device=device
             )
+            if return_mma:
+                m_tiles = (tokens + 127) // 128
+                # The companion b12x emit_mxfp8_mma kernel writes both active rows
+                # [0, tokens) and neutral UE8M0 127 (0x7F) on padded M-tile tail rows
+                # [tokens, m_tiles * 128) in the same launch.
+                a_scale_mma = torch.empty(
+                    (1, m_tiles, hidden // 128, 32, 4, 4),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                _mhc_cluster_post_y_norm_mxfp8_mma(
+                    x,
+                    residual,
+                    prev_post,
+                    prev_comb,
+                    pre_mix,
+                    self.weights.norm,
+                    out,
+                    y,
+                    a_values,
+                    a_scales,
+                    a_scale_mma,
+                    self.pre_only,
+                    self.norm_eps,
+                )
+                return out, y, a_values, a_scales, a_scale_mma
             _mhc_cluster_post_y_norm_mxfp8(
                 x,
                 residual,

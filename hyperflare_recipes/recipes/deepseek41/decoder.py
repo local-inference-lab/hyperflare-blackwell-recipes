@@ -872,7 +872,10 @@ class PreparedLayer:
         elif self.split_mhc:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
             attn_qkv_encoded = _split_mhc_qkv_encoded(weights, source, tokens, session, examples)
-            split_attn_kwargs = {"emit_mxfp8": True} if attn_qkv_encoded is not None else {}
+            fused_attn_kwargs = {"emit_mxfp8": True} if attn_qkv_encoded is not None else {}
+            split_attn_kwargs = (
+                {"emit_mxfp8": True, "emit_mxfp8_mma": True} if attn_qkv_encoded is not None else {}
+            )
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"),
                 session=session, workspace=workspace, **split_attn_kwargs, **options)
@@ -883,7 +886,7 @@ class PreparedLayer:
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
                     incoming, _mhc_weights(weights, "attn", "attn_norm"),
                     runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                    has_addend=True, release_dependents=True, **split_attn_kwargs,
+                    has_addend=True, release_dependents=True, **fused_attn_kwargs,
                 )
         else:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
@@ -2486,7 +2489,7 @@ class PreparedLayer:
             att_a = self.cr_att_0.finish(p_att_a, out_b)
         else:
             pending_attn_hc = None
-            attn_prequant_v = attn_prequant_s = None
+            attn_prequant_v = attn_prequant_s = attn_prequant_smma = None
             if pipelined_attn_hc:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
@@ -2507,12 +2510,24 @@ class PreparedLayer:
                             prev_routed, prev_res, prev_post, prev_comb,
                             pre_mix=pre_mix, input_addend=prev_shared,
                         )
+                    elif getattr(self.attention_hc, "native_mxfp8_mma", False):
+                        (
+                            residual,
+                            normalized,
+                            attn_prequant_v,
+                            attn_prequant_s,
+                            attn_prequant_smma,
+                        ) = self.attention_hc.post_y_norm(*incoming, pre_mix=pre_mix, return_mma=True)
                     else:
                         residual, normalized, attn_prequant_v, attn_prequant_s = self.attention_hc.post_y_norm(
                             *incoming, pre_mix=pre_mix)
                     if getattr(self, "ffn_fused_mhc", None) is not None:
                         sinkhorn_anchors = (
-                            (attn_prequant_v, attn_prequant_s)
+                            (
+                                attn_prequant_v,
+                                attn_prequant_s,
+                                *(() if attn_prequant_smma is None else (attn_prequant_smma,)),
+                            )
                             if attn_prequant_v is not None and attn_prequant_s is not None
                             else ()
                         )
@@ -2547,7 +2562,11 @@ class PreparedLayer:
             if attn_prequant_v is not None and attn_prequant_s is not None:
                 hidden = normalized.shape[1]
                 qkv_srows = attn_prequant_s.view(1, normalized.shape[0], hidden // 32)
-                qkv_smma = pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                qkv_smma = (
+                    attn_prequant_smma
+                    if attn_prequant_smma is not None
+                    else pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                )
                 attn_kwargs["qkv_encoded_bases"] = (
                     attn_prequant_v.view(torch.float8_e4m3fn),
                     qkv_srows,
