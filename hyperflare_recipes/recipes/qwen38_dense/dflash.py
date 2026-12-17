@@ -15,7 +15,8 @@ class SpeculativePreparation(DFlash2Preparation):
                  session, workspace, verification_width=8, study_width=None):
         width = verification_width if study_width is None else study_width
         self.records = GDNLayerRecords.allocate((i for i, kind in enumerate(weights.config.layers)
-            if kind == "linear_attention"), requests.capacity, pool.backing.device, key_heads=16, value_heads=48, width=width)
+            if kind == "linear_attention"), requests.capacity, pool.backing.device,
+            key_heads=weights.config.gdn_key_heads, value_heads=weights.config.gdn_value_heads, width=width)
 
         def decoder(weights, tables, scratch, metadata, pool, *, runtime, **kwargs):
             return PreparedDecoder(weights, scratch, metadata, pool, records=self.records, **kwargs)

@@ -642,3 +642,11 @@
     execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
     MTP serving are qualified; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
+
+[ ] Complete remaining `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and
+    unregistered 4B/9B dense replacement checkpoints) `ignition export` and
+    native `flare run` qualification for `--online-mxfp8` with vision, default
+    autotune effort, and SM121/SM103 GPUs (SM120 TP1 `--autotune-effort off`
+    BF16 text+vision and `--online-mxfp8 --language-model-only` are qualified).
+    Close when each target passes numerical parity and serving checks and
+    `docs/models/qwen38.md` records the result.

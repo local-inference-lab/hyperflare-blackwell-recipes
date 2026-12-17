@@ -39,8 +39,8 @@ def continuation_layout(config, *, mtp=False, verification_width=8, rotary_offse
     regions = []
     for index, kind in enumerate(config.layers):
         if kind == "linear_attention":
-            regions.extend(((f"layer{index}.convolution", (10240, 2 + verification_width if mtp else 3), torch.bfloat16),
-                            (f"layer{index}.recurrent", (48, 128, 128), torch.float32)))
+            regions.extend(((f"layer{index}.convolution", (config.gdn_conv_dim, 2 + verification_width if mtp else 3), torch.bfloat16),
+                            (f"layer{index}.recurrent", (config.gdn_value_heads, 128, 128), torch.float32)))
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(config, mtp=mtp))
     if mtp:
         from hyperflare_recipes.components.dflash2_geometry import draft_context_specs

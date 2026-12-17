@@ -17,7 +17,15 @@ from hyperflare_recipes.components.weights import DirectWeightLoader, quantize_b
 from .config import ModelConfig, TEXT_PREFIX
 
 
-def _gdn_projection_groups(config, loader):
+class _Qwen38DenseWeightLoader(DirectWeightLoader):
+    """DirectWeightLoader bound to a parsed Qwen dense quantization map (empty for plain BF16)."""
+
+    def __init__(self, manifest, device, *, prefixes, quantization, progress=None):
+        self.quantization = quantization
+        super().__init__(manifest, device, prefixes=prefixes, progress=progress)
+
+
+def _gdn_projection_groups(config, loader, *, online_mxfp8=False):
     groups = {}
     packed_inputs = config.pack_gdn_inputs
     for index, kind in enumerate(config.layers):
@@ -30,7 +38,8 @@ def _gdn_projection_groups(config, loader):
             groups[prefix + "qkvzba"] = (*qkvz, *ba)
         else:
             groups[prefix + "ba"] = ba
-            if all(loader.linear_format(part) == "mxfp8" for part in qkvz):
+            if (all(loader.linear_format(part) == "mxfp8" for part in qkvz)
+                    or (online_mxfp8 and all(loader.linear_format(part) == "bfloat16" for part in qkvz))):
                 groups[prefix + "qkvz"] = qkvz
     return groups
 
@@ -60,9 +69,16 @@ class ModelWeights:
             config = replace(config, draft=load_draft_config(draft_snapshot, config))
         tree = canonical_tree(Qwen3_5TextModel, Qwen3_5TextConfig.from_dict(config.text))
         projections = {}
+        has_lm_head_tensors = any(name.startswith("lm_head.") for name in manifest.tensors)
+        has_lm_head = has_lm_head_tensors or "lm_head" in config.quantization
+        if has_lm_head and not has_lm_head_tensors:
+            raise ValueError("checkpoint declares quantized lm_head without lm_head weights")
+        if not config.tie_word_embeddings and not has_lm_head:
+            raise ValueError("untied Qwen dense checkpoint is missing lm_head weights")
+        text_prefixes = (TEXT_PREFIX + ".", "lm_head.") if has_lm_head_tensors else (TEXT_PREFIX + ".",)
         before = allocated_tensor_bytes(device)
-        with DirectWeightLoader(manifest, device, prefixes=(TEXT_PREFIX + ".", "lm_head."),
-                                progress=progress) as loader:
+        with _Qwen38DenseWeightLoader(manifest, device, prefixes=text_prefixes,
+                                      quantization=config.quantization, progress=progress) as loader:
             mlp_groups = {
                 f"layers.{index}.mlp.": tuple(TEXT_PREFIX + f".layers.{index}.mlp." + field
                                             for field in ("gate_proj", "up_proj"))
@@ -89,7 +105,7 @@ class ModelWeights:
             }
             attention_names = {part.removeprefix(TEXT_PREFIX + ".") + ".weight"
                                for parts in attention_groups.values() for part in parts}
-            gdn_groups = _gdn_projection_groups(config, loader)
+            gdn_groups = _gdn_projection_groups(config, loader, online_mxfp8=online_mxfp8)
             gdn_names = {part.removeprefix(TEXT_PREFIX + ".") + ".weight": part
                          for parts in gdn_groups.values() for part in parts}
             for name, parameter in tree.named_parameters():
@@ -157,7 +173,7 @@ class ModelWeights:
                     field = "qgkv_proj"
                 projections[prefix + field] = quantize_bf16_linear_as_mxfp8(combined)
                 del combined
-            head = loader.load_linear("lm_head")
+            head = loader.load_linear("lm_head") if has_lm_head else tree.embed_tokens.weight
             head_shape = tuple(head.shape) if isinstance(head, torch.Tensor) else (head.out_features, head.in_features)
             if head_shape != (config.vocabulary, config.hidden):
                 raise ValueError("Qwen vocabulary projection shape differs from the model")
@@ -187,8 +203,8 @@ class ModelWeights:
             with torch.device("meta"):
                 module = Qwen3_5VisionModel(Qwen3_5VisionConfig.from_dict(config.vision))
             module.eval().requires_grad_(False)
-            with DirectWeightLoader(manifest, device, prefixes=("model.visual.",),
-                                    progress=progress) as loader:
+            with _Qwen38DenseWeightLoader(manifest, device, prefixes=("model.visual.",),
+                                          quantization=config.quantization, progress=progress) as loader:
                 vision_weights = VisionWeights.load(module, loader)
         draft = None
         draft_head = None
