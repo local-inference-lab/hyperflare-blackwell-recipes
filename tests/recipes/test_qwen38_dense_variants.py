@@ -682,3 +682,124 @@ def test_qwen35_dense_adapter_forwards_recipe_sampling_defaults(monkeypatch, tmp
         assert config.sampling_defaults == expected_recipe.sampling_defaults
         assert config.sampling_defaults.presence_penalty == 1.5
         assert config.mtp is False
+
+
+def test_hub_repository_and_revision_routing(monkeypatch, tmp_path):
+    pinned_4b = resolve("qwen3.5-4b").checkpoint.revision
+    pinned_9b = resolve("qwen3.5-9b").checkpoint.revision
+
+    for spec, expected_alias in (
+        ("Qwen/Qwen3.5-4B", "qwen3.5-4b"),
+        (f"Qwen/Qwen3.5-4B@{pinned_4b}", "qwen3.5-4b"),
+        ("Qwen/Qwen3.5-9B", "qwen3.5-9b"),
+        (f"Qwen/Qwen3.5-9B@{pinned_9b}", "qwen3.5-9b"),
+    ):
+        resolved = resolve(spec)
+        assert resolved.recipe is QWEN35_DENSE_RECIPE
+        assert resolved.checkpoint.alias == expected_alias
+
+    # Any unpinned @<revision> falls through to qwen38_dense via _supporting + _inspect_replacement.
+    unpinned = "0123456789abcdef0123456789abcdef01234567"
+    snapshot = _write_local_checkpoint(tmp_path / unpinned, _qwen35_4b_raw(), 9_319_737_856)
+    monkeypatch.setattr("ignition.registry._hub_overlay_metadata", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "ignition.registry._hub_metadata",
+        lambda repository, revision, hub_cache, all_recipes: (
+            snapshot / "config.json",
+            snapshot / "model.safetensors.index.json",
+        ),
+    )
+    resolved_unpinned = resolve(f"Qwen/Qwen3.5-4B@{unpinned}")
+    assert resolved_unpinned.recipe is QWEN38_DENSE_RECIPE
+    assert resolved_unpinned.checkpoint.revision == unpinned
+    assert resolved_unpinned.checkpoint.draft_bytes == 0
+    assert resolved_unpinned.checkpoint.device_bytes == 9_319_737_856 - VISION_TOWER_BYTES_4B
+    assert resolved_unpinned.checkpoint.ranks[1].state_row_bytes == 53_613_824
+
+
+def test_qwen35_dense_bench_requires_prefill_and_builds_prefill_config(tmp_path):
+    from ignition.cli.bench import Settings
+    from ignition.parameters import explicit_flags_from_args
+    from ignition.preparation.selection import BenchmarkSelection
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    model_4b = resolve("qwen3.5-4b")
+
+    # Without --prefill, non-speculative qwen35_dense fails closed before checkpoint download.
+    decode_args = parse_args(["bench", "qwen3.5-4b"], recipes=recipes())
+    decode_settings = Settings.from_args(decode_args)
+    decode_params = preparation.resolve_parameters(model_4b, decode_args, configuration)
+    decode_ctx = ParameterContext(
+        recipe=model_4b.recipe,
+        checkpoint=model_4b.checkpoint,
+        root=decode_params,
+        defaults=model_4b.recipe.parameters,
+        explicit_flags=explicit_flags_from_args(decode_args),
+        command="bench",
+    )
+    with pytest.raises(UsageError, match="requires speculative decoding; pass --prefill"):
+        decode_params.validate_for_benchmark(decode_settings, decode_ctx)
+
+    # With --prefill, qwen35_dense passes benchmark validation and builds a valid PreparationConfig.
+    prefill_args = parse_args(["bench", "qwen3.5-4b", "--prefill"], recipes=recipes())
+    prefill_settings = Settings.from_args(prefill_args)
+    prefill_params = preparation.resolve_parameters(model_4b, prefill_args, configuration)
+    prefill_ctx = ParameterContext(
+        recipe=model_4b.recipe,
+        checkpoint=model_4b.checkpoint,
+        root=prefill_params,
+        defaults=model_4b.recipe.parameters,
+        explicit_flags=explicit_flags_from_args(prefill_args),
+        command="bench",
+    )
+    prefill_params.validate_for_benchmark(prefill_settings, prefill_ctx)
+    lm_only_params = replace(
+        prefill_params,
+        max_concurrency=max(prefill_settings.batches),
+        vision=replace(prefill_params.vision, language_model_only=True, image_concurrency=None),
+    )
+    selection = BenchmarkSelection(
+        batches=prefill_settings.batches,
+        contexts=prefill_settings.contexts,
+        width=prefill_settings.width,
+        prefill_chunk=lm_only_params.prefill_chunk,
+    )
+    config = bootstrap.PreparationConfig(
+        parameters=lm_only_params,
+        benchmark_selection=selection,
+        sampling_defaults=model_4b.recipe.sampling_defaults,
+    )
+    assert config.benchmark_selection.prefill_chunk == 4096
+    assert config.mtp is False
+
+    # Unregistered local 4B replacement through qwen38_dense behaves identically.
+    dir_4b = _write_local_checkpoint(tmp_path / "bench-local-4b", _qwen35_4b_raw(), 9_319_737_856)
+    repl = resolve(str(dir_4b))
+    repl_args = parse_args(["bench", str(dir_4b)], recipes=recipes())
+    repl_settings = Settings.from_args(repl_args)
+    repl_params = preparation.resolve_parameters(repl, repl_args, configuration)
+    repl_ctx = ParameterContext(
+        recipe=repl.recipe,
+        checkpoint=repl.checkpoint,
+        root=repl_params,
+        defaults=repl.recipe.parameters,
+        explicit_flags=explicit_flags_from_args(repl_args),
+        command="bench",
+    )
+    with pytest.raises(UsageError, match="requires speculative decoding; pass --prefill"):
+        repl_params.validate_for_benchmark(repl_settings, repl_ctx)
+
+    repl_prefill_args = parse_args(["bench", str(dir_4b), "--prefill"], recipes=recipes())
+    repl_prefill_settings = Settings.from_args(repl_prefill_args)
+    repl_prefill_params = preparation.resolve_parameters(repl, repl_prefill_args, configuration)
+    repl_prefill_ctx = ParameterContext(
+        recipe=repl.recipe,
+        checkpoint=repl.checkpoint,
+        root=repl_prefill_params,
+        defaults=repl.recipe.parameters,
+        explicit_flags=explicit_flags_from_args(repl_prefill_args),
+        command="bench",
+    )
+    repl_prefill_params.validate_for_benchmark(repl_prefill_settings, repl_prefill_ctx)

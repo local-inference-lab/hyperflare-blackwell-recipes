@@ -243,19 +243,23 @@ draft (`speculation=None`).
   (`qwen38_dense/assets/chat_template.qwen35.patch.json`), failing closed on any
   unmatched template digest.
 - **Unregistered replacement routing:** Pinned aliases `qwen3.5-4b` and
-  `qwen3.5-9b` (as well as explicit revisions of `Qwen/Qwen3.5-4B` or
-  `Qwen/Qwen3.5-9B`) resolve through `qwen35_dense` with the Qwen3.5 model-card
-  `SamplingDefaults`. Unregistered `Qwen3_5ForConditionalGeneration` local
-  directories and Hub repositories resolve through `qwen38_dense` (retaining its
-  Qwen3.8-27B `SamplingDefaults`); `inspect_replacement` reads `config.json` to
-  derive exact continuation-row and KV-page costs, language-model and vision
-  byte budgets, context limit, vision support, and DFlash2 eligibility. On
-  non-27B replacements, planning disables DFlash2 when speculation flags are
-  omitted and rejects explicit speculation flags fail-closed.
-- **Qualification:** `qwen3.5-4b` and `qwen3.5-9b` are qualified on SM120
-  (RTX PRO 5000 72GB, TP1, `--autotune-effort off`) through CUDA parity tests,
-  `ignition export`, and native `flare run --verify-weights` serving in BF16
-  (text and vision) and `--online-mxfp8 --language-model-only`. Remaining
-  targets (`--online-mxfp8` with vision, default autotune effort, unregistered
-  4B/9B replacement exports, SM121, and SM103) are tracked in
+  `qwen3.5-9b`, their bare repository IDs (`Qwen/Qwen3.5-4B`,
+  `Qwen/Qwen3.5-9B`), and their pinned revisions resolve through `qwen35_dense`
+  with the Qwen3.5 model-card `SamplingDefaults`. Unpinned `@<revision>`
+  references to those repositories, other unregistered
+  `Qwen3_5ForConditionalGeneration` Hub repositories, and local directories
+  resolve through `qwen38_dense` (retaining its Qwen3.8-27B `SamplingDefaults`);
+  `inspect_replacement` reads `config.json` to derive exact continuation-row and
+  KV-page costs, conservative `stored_bytes - tower_bytes` language-model byte
+  budgets (retaining unconsumed checkpoint tensors such as `mtp.*`), vision
+  budgets, context limit, vision support, and DFlash2 eligibility. On non-27B
+  replacements, planning disables DFlash2 when speculation flags are omitted and
+  rejects explicit speculation flags fail-closed.
+- **Qualification:** On SM120 (RTX PRO 5000 72GB, TP1), `qwen3.5-4b`,
+  `qwen3.5-9b`, and unregistered 4B replacement directories pass CUDA
+  vision/decoder parity tests, `ignition export`, and native
+  `flare run --verify-weights` text, thinking, and image serving across BF16
+  and `--online-mxfp8` (both `--language-model-only` and vision-enabled,
+  including default autotune effort on `qwen3.5-4b` BF16 and
+  `qwen3.5-9b --online-mxfp8`). SM121 and SM103 qualification is tracked in
   [docs/TODO.txt](../TODO.txt).

@@ -215,9 +215,7 @@ class Qwen38DenseParameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.speculation is not None and not _speculation_supported(context):
-            raise UsageError(
-                f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint; pass --no-mtp"
-            )
+            raise UsageError(f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint")
         if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
             if self.vision.image_concurrency is not None or "--image-concurrency" in context.explicit_flags:
                 raise UsageError(
@@ -228,6 +226,13 @@ class Qwen38DenseParameters(RecipeParameters):
             raise UsageError(
                 "--mixed-prefill on qwen38_dense requires --no-speculation;"
                 " DFlash2 requires separate prefill and verification graphs"
+            )
+
+    def validate_for_benchmark(self, settings: Any, context: ParameterContext) -> None:
+        super().validate_for_benchmark(settings, context)
+        if not settings.prefill and (self.speculation is None or self.speculation.draft_tokens < 1):
+            raise UsageError(
+                f"{context.alias}: ignition bench without --prefill requires speculative decoding; pass --prefill"
             )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:

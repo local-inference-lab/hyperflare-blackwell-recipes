@@ -194,10 +194,11 @@ FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates \
 Comparative serving benchmarks against other runtimes must use exported cores
 through `flare run` (never `ignition debug-serve`). Within this repository, use:
 
-- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `kimi-k3.1-pro`, and
-  `nemotron-bolt-24gb` (`benchmark_world_sizes` on `Recipe`); times complete
-  speculative rounds or `--prefill --prefill-chunk-size N` chunks with CUDA
-  events without export or HTTP ([benchmark CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md#gpu-graph-latency-benchmark)).
+- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-4b` and
+  `qwen3.5-9b` (`--prefill` only), `kimi-k3.1-pro`, and `nemotron-bolt-24gb`
+  (`benchmark_world_sizes` on `Recipe`); times complete speculative rounds or
+  `--prefill --prefill-chunk-size N` chunks with CUDA events without export or
+  HTTP ([benchmark CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md#gpu-graph-latency-benchmark)).
 - **`qualify/gpu_replay.py` and `qualify/replay_floor.py`:** Measure complete
   multi-rank GPU graph duration (including vocabulary projection, collectives,
   and sampling) and replay floor. `--check-compiled` compares logits, completion

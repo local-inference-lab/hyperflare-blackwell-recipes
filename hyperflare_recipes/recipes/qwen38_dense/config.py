@@ -9,6 +9,8 @@ from pathlib import Path
 
 from ignition.preparation.quantization import quantized_layers
 
+from hyperflare_recipes.recipes.qwen38.geometry import SUPPORTED_VISION_GEOMETRIES
+
 MODEL_ID = "nvidia/Qwen3.8-27B-NVFP4"
 REVISION = "482ca0f3832238542f8f5295dde86b5f22711d80"
 TEXT_PREFIX = "model.language_model"
@@ -16,7 +18,6 @@ PAGE_TOKENS = 128
 
 DEFAULT_SECTIONS = (11, 11, 10)
 SUPPORTED_VISION_MODEL_TYPES = ("qwen3_5_vision", "qwen3_5")
-SUPPORTED_VISION_GEOMETRIES = ((1152, 16, 4304, 27), (1024, 16, 4096, 24))
 
 
 def rotary_sections(rotary):

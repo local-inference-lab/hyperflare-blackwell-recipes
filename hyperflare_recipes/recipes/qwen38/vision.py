@@ -16,6 +16,8 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 from ignition.preparation.rebuild_manifest import weight_container
 
+from .geometry import SUPPORTED_VISION_GEOMETRIES
+
 
 @dataclass(frozen=True)
 class VisionMetadata:
@@ -34,9 +36,6 @@ class VisionMetadata:
         return cls(zeros((patches, 4), torch.int64), zeros((patches, 4), torch.float32),
                    zeros((patches, 2), torch.int64), zeros((images + 1,), torch.int32),
                    zeros((1,), torch.int32))
-
-
-SUPPORTED_VISION_GEOMETRIES = ((1152, 16, 4304, 27), (1024, 16, 4096, 24))
 
 
 @dataclass(frozen=True)
