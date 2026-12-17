@@ -16,7 +16,7 @@ from hyperflare_recipes.components.paged_attention import (
 )
 from ignition.preparation.examples import declaration_tensor
 
-from .config import FishOmniConfig, PAGE_TOKENS
+from .config import FishOmniConfig
 from .weights import QSALayerWeights
 
 
@@ -63,39 +63,44 @@ class PreparedFishAttention:
         q_out = declaration_tensor(examples, f"{name}.q_out", (tokens, self.q_heads * self.head_dim * 2), torch.bfloat16, device)
         k_out = declaration_tensor(examples, f"{name}.k_out", (tokens, self.kv_heads * self.head_dim), torch.bfloat16, device)
         v_out = declaration_tensor(examples, f"{name}.v_out", (tokens, self.kv_heads * self.head_dim), torch.bfloat16, device)
-        attn_in = declaration_tensor(examples, f"{name}.attn_in", (tokens, self.q_heads * self.head_dim), torch.bfloat16, device)
+        q_buf = declaration_tensor(examples, f"{name}.q_buf", (tokens, self.q_heads * self.head_dim), torch.bfloat16, device)
+        attended_buf = declaration_tensor(examples, f"{name}.attended", (tokens, self.q_heads * self.head_dim), torch.bfloat16, device)
         o_out = declaration_tensor(examples, f"{name}.o_out", (tokens, config.hidden), torch.bfloat16, device)
 
         self.q_proj = prepare_projection(source, weights.q_proj, q_out, session=session, name=f"{name}.q_proj", workspace=workspace)
         self.k_proj = prepare_projection(source, weights.k_proj, k_out, session=session, name=f"{name}.k_proj", workspace=workspace)
         self.v_proj = prepare_projection(source, weights.v_proj, v_out, session=session, name=f"{name}.v_proj", workspace=workspace)
-        self.o_proj = prepare_projection(attn_in, weights.o_proj, o_out, session=session, name=f"{name}.o_proj", workspace=workspace)
+        self.o_proj = prepare_projection(attended_buf, weights.o_proj, o_out, session=session, name=f"{name}.o_proj", workspace=workspace)
 
-        q_view = attn_in.view(tokens, self.q_heads, self.head_dim)
+        q_view = q_buf.view(tokens, self.q_heads, self.head_dim)
+        attended_view = attended_buf.view(tokens, self.q_heads, self.head_dim)
         k_view = k_out.view(tokens, self.kv_heads, self.head_dim)
         v_view = v_out.view(tokens, self.kv_heads, self.head_dim)
-        self._slots_placeholder = torch.full((tokens,), -1, dtype=torch.int64, device=device)
-        self._lengths_placeholder = torch.zeros_like(metadata.lengths, dtype=torch.int32)
+        slots_placeholder = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+        lengths_placeholder = torch.zeros_like(metadata.lengths, dtype=torch.int32)
         self.kv_writer = PreparedPagedKVWriter(
-            k_view, v_view, key_cache, value_cache, self._slots_placeholder,
+            k_view, v_view, key_cache, value_cache, slots_placeholder,
             k_scale=key_scale, v_scale=value_scale,
             k_scales=key_scales, v_scales=value_scales,
+            caller_owned_placeholders=True,
             session=session, name=f"{name}.kv_write",
-        )
+        ).functional()
         self.paged_attn = PreparedPagedAttention(
-            q_view, key_cache, value_cache, metadata.page_table, self._lengths_placeholder,
-            metadata.query_start_loc, q_view,
+            q_view, key_cache, value_cache, metadata.page_table, lengths_placeholder,
+            metadata.query_start_loc, attended_view,
             mode=mode,
             k_descale=key_scale, v_descale=value_scale,
             k_scales=key_scales, v_scales=value_scales,
             tuning_page_count=tuning_page_count,
+            caller_owned_placeholders=True,
             session=session, name=f"{name}.paged_attn", workspace=workspace,
-        )
+        ).functional(session=session, cache_seqlens=None, page_table=None, cu_seqlens_q=None)
         self.reduce = None if runtime is None else PreparedAllReduce(
             o_out, o_out, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
         )
-        self._q_out, self._k_out, self._v_out, self._attn_in, self._o_out = q_out, k_out, v_out, attn_in, o_out
-        self._q_view, self._k_view, self._v_view = q_view, k_view, v_view
+        self._q_out, self._k_out, self._v_out, self._q_buf, self._attended_buf, self._o_out = (
+            q_out, k_out, v_out, q_buf, attended_buf, o_out,
+        )
 
     def __call__(self, x: torch.Tensor, metadata, key_cache, value_cache, *, slots, lengths):
         tokens = x.shape[0]
@@ -107,14 +112,13 @@ class PreparedFishAttention:
                                 rotary_dim=self.rotary_dim, theta=self.rope_theta)
         k = _apply_partial_rope(_zero_centered_rmsnorm(k, self.weights.k_norm, self.eps), metadata.positions,
                                 rotary_dim=self.rotary_dim, theta=self.rope_theta)
-        self._q_view.copy_(q)
-        self._k_view.copy_(k)
-        self._v_view.copy_(v)
-        self._slots_placeholder.copy_(slots)
-        self._lengths_placeholder.copy_(lengths)
-        self.kv_writer()
-        self.paged_attn()
-        attended = self._q_view
+        self.kv_writer(k.contiguous(), v.contiguous(), slots)
+        attended = self.paged_attn(
+            q.contiguous(),
+            page_table=metadata.page_table,
+            cu_seqlens_q=metadata.query_start_loc,
+            cache_seqlens=lengths,
+        )
         gated = (attended * torch.sigmoid(gate)).reshape(tokens, self.q_heads * self.head_dim)
         out = self.o_proj(gated)
         if self.reduce is not None:

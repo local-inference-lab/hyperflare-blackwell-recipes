@@ -17,7 +17,6 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.gated_delta import GDNScratch, PreparedGDN
 from hyperflare_recipes.components.recurrent import DeltaMetadata
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
-from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 
 from .attention import PreparedFishAttention
@@ -82,25 +81,6 @@ def _gdn_module_adapter(w: GDNLayerWeights, config: FishOmniConfig, shard) -> Si
     )
 
 
-def _gdn_metadata(metadata) -> DeltaMetadata:
-    rows, device = metadata.state_rows.numel(), metadata.state_rows.device
-    indices = torch.zeros((rows, metadata.max_query_tokens), dtype=torch.int64, device=device)
-    indices[:, 0].copy_(metadata.state_rows)
-    return DeltaMetadata(
-        metadata.query_start_loc,
-        torch.where(metadata.lengths > 0, metadata.state_rows, -1),
-        metadata.starts == 0,
-        torch.ones_like(metadata.lengths),
-        indices,
-        torch.where(metadata.starts > 0, metadata.state_rows, 0),
-        metadata.state_rows,
-        torch.full_like(metadata.state_rows, -1),
-        torch.zeros_like(metadata.lengths),
-        metadata.live_counts[1:],
-        metadata.live_counts[:1],
-    )
-
-
 @dataclass(frozen=True)
 class Scratch:
     activations: torch.Tensor
@@ -156,7 +136,6 @@ class PreparedDecoder:
         source = scratch.normalized
         self.eps = config.rms_norm_eps
         self.kv_scale = persistent_copy(torch.ones(1, device=source.device, dtype=torch.float32))
-        self.attn_token_rows = persistent_copy(torch.arange(metadata.positions.numel(), device=source.device))
 
         self.embed_reduce = None if runtime is None else PreparedAllReduce(
             scratch.activations, scratch.activations,
@@ -164,7 +143,9 @@ class PreparedDecoder:
         )
 
         self.layers = []
-        gdn_meta = self._gdn_meta = _gdn_metadata(metadata)
+        gdn_meta = self._gdn_meta = DeltaMetadata.allocate(
+            metadata.starts.numel(), source.device, verification_columns=1
+        )
         for index, (kind, attn_w, moe_w) in enumerate(weights.layers):
             prefix = f"{name}.layer{index}"
             if kind == "linear_attention":
@@ -199,7 +180,7 @@ class PreparedDecoder:
 
             moe = PreparedFishMoE(
                 moe_w, source, config, mode=mode, session=session, name=f"{prefix}.moe",
-                workspace=workspace, num_valid_tokens=metadata.live_counts[:1],
+                workspace=workspace, num_valid_tokens=gdn_meta.num_tokens,
                 shard=shard, runtime=runtime, coordinator=coordinator,
             )
             self.layers.append((index, kind, attn_w.input_layernorm, attn_w.post_attention_layernorm, mixer, mixer_reduce, moe))
@@ -232,7 +213,7 @@ class PreparedDecoder:
 
         positions = m.positions
         columns = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
-        pages = m.token_page_table[self.attn_token_rows, columns]
+        pages = m.token_page_table.gather(1, columns[:, None]).squeeze(1)
         attn_slots = torch.where((positions >= 0) & (pages >= 0),
                                  pages.long() * PAGE_TOKENS + positions.remainder(PAGE_TOKENS), -1)
         attn_lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
@@ -260,9 +241,7 @@ class PreparedDecoder:
             delta = moe(normed)
 
         normed = _zero_centered_rmsnorm(residual, delta, self.weights.norm_weight, self.scratch.normalized, self.eps)
-        # Gather last-token hidden states for active rows
-        last_indices = (m.query_start_loc[1:] - 1).clamp(0, normed.shape[0] - 1).long()
-        self.scratch.hidden.copy_(normed[last_indices])
+        self.scratch.hidden.copy_(normed[m.sample_indices])
         logits = self.head(self.scratch.hidden)
         return self.scratch.hidden, logits, None, None
 
