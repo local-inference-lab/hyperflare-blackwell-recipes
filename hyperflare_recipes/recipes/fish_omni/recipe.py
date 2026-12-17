@@ -13,7 +13,7 @@ from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, Sampl
 from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from .config import AUDIO_FEATURES_PER_REQUEST, AUDIO_MAX_CLIPS, PAGE_TOKENS
+from .config import PAGE_TOKENS
 
 
 @dataclass(frozen=True)

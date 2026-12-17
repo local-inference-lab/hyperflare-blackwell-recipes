@@ -122,7 +122,6 @@ def load_fish_omni_weights(
                 # TP shard GDN heads evenly across ranks
                 k_dim = int(config.text["linear_num_key_heads"]) * int(config.text["linear_key_head_dim"])
                 v_dim = int(config.text["linear_num_value_heads"]) * int(config.text["linear_value_head_dim"])
-                qkv_total = 2 * k_dim + v_dim
                 v_heads = int(config.text["linear_num_value_heads"])
                 k0, k1 = _slice_range(k_dim, shard)
                 v0_g, v1_g = _slice_range(v_dim, shard)
