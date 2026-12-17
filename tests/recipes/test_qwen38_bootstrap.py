@@ -276,7 +276,7 @@ def test_drained_owner_can_retry_incomplete_resource_cleanup(monkeypatch):
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_peer_resources_release_only_after_native_rank_drains(monkeypatch, fails):
-    def serve_rank(owner, socket, *, rank, world):
+    def serve_rank(owner, socket, *, rank, world, contract_json=None):
         owner._consumed = True
         assert (socket, rank, world) == ("peer socket", 1, 2)
         if fails:
