@@ -4,6 +4,7 @@
 
 """ChatML + FishOmni Slaney log-mel audio frontend contract."""
 
+import hashlib
 from pathlib import Path
 
 from ignition.preparation import contract as c
@@ -53,6 +54,37 @@ FRONTEND["reasoning"] = dict(
 )
 
 
+def _fish_template_asset(source: bytes) -> dict[str, str]:
+    """Annotate FishOmni ChatML template with audio placeholder rendering and Helios turn marks."""
+    text = source.decode("utf-8")
+    audio_branch = (
+        "            {%- elif 'audio' in item or item.type == 'audio' %}\n"
+        "                {{- '<|audio_start|><|audio_pad|><|audio_end|>' }}\n"
+    )
+    text_branch = "            {%- elif 'text' in item %}"
+    if "<|audio_pad|>" not in text:
+        if text_branch not in text:
+            raise ValueError("FishOmni chat template missing text content branch")
+        text = text.replace(text_branch, audio_branch + text_branch, 1)
+
+    if "{%- mark -%}" not in text and "{% mark %}" not in text:
+        sys_end_anchor = "{%- set ns = namespace(multi_step_tool=true"
+        if sys_end_anchor not in text:
+            raise ValueError("FishOmni chat template missing post-system anchor")
+        text = text.replace(sys_end_anchor, "{%- mark -%}" + sys_end_anchor, 1)
+
+        loop_anchor = "{%- for message in messages %}"
+        add_gen_anchor = "{%- if add_generation_prompt %}"
+        loop_start = text.index(loop_anchor)
+        add_gen_pos = text.index(add_gen_anchor, loop_start)
+        endfor = "{%- endfor %}"
+        endfor_pos = text.rindex(endfor, loop_start, add_gen_pos)
+        text = text[:endfor_pos] + "{%- mark -%}" + text[endfor_pos:]
+
+    encoded = text.encode("utf-8")
+    return {"text": text, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
 def prepare_frontend(snapshot, *, eos_token_ids):
     snapshot = Path(snapshot)
     eos = [eos_token_ids] if isinstance(eos_token_ids, int) else list(eos_token_ids)
@@ -66,5 +98,5 @@ def runtime_assets(snapshot):
     assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
     ct = snapshot / "chat_template.jinja"
     if ct.exists():
-        assets["chat_template"] = verified_file_asset(ct)
+        assets["chat_template"] = _fish_template_asset(ct.read_bytes())
     return assets
