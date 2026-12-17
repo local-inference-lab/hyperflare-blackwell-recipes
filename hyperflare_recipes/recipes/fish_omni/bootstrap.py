@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -20,6 +21,7 @@ from hyperflare_recipes.components.collectives import (
     create_dma_all_reduce_runtime,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -30,7 +32,7 @@ from ignition.components.state_transfer import StateCommands
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-from ignition.preparation.collectives import CollectivePreparation
+from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
@@ -126,18 +128,28 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         audio_inputs = AudioGraphInputs.allocate(max(AUDIO_FRAME_CAPACITIES), device)
 
         coordinator = None if group is None else CollectivePreparation(group)
-        collective = None if group is None else create_all_reduce_runtime(
-            group, device, max_tokens=max(slots, 390), hidden_size=model_cfg.hidden,
-            ipc=core_storage.peer_storage,
-        )
-        prefill_collective = None if group is None else create_dma_all_reduce_runtime(
-            group, device, max_tokens=tokens, hidden_size=model_cfg.hidden,
-            ipc=core_storage.peer_storage,
-        )
-        vocabulary_collective = None if group is None else create_all_gather_runtime(
-            group, device, max_rows=slots, columns=model_cfg.vocab_size,
-            ipc=core_storage.peer_storage,
-        )
+        if config.hosts is not None:
+            gather_bytes = slots * (model_cfg.vocab_size // world) * 2
+            collective = prefill_collective = vocabulary_collective = create_roce_runtime(
+                group, device, max_tokens=max(slots, 390), pipe_tokens=tokens,
+                hidden_size=model_cfg.hidden, gather_bytes=gather_bytes,
+                ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage,
+            )
+        elif group is not None:
+            collective = create_all_reduce_runtime(
+                group, device, max_tokens=max(slots, 390), hidden_size=model_cfg.hidden,
+                ipc=core_storage.peer_storage,
+            )
+            prefill_collective = create_dma_all_reduce_runtime(
+                group, device, max_tokens=tokens, hidden_size=model_cfg.hidden,
+                ipc=core_storage.peer_storage,
+            )
+            vocabulary_collective = create_all_gather_runtime(
+                group, device, max_rows=slots, columns=model_cfg.vocab_size,
+                ipc=core_storage.peer_storage,
+            )
+        else:
+            collective = prefill_collective = vocabulary_collective = None
 
         identity = hashlib.sha256(json.dumps(dict(
             config=model_cfg.text, headers=headers, kv_dtype="float8_e4m3fn",
@@ -188,6 +200,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 name = f"{kind}{capacity}"
                 private = private_buffers.cursor()
                 m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
+                m.live_counts.zero_()
+                m.lengths.zero_()
+                m.state_rows.fill_(-1)
                 scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                 decoder = PreparedDecoder(
                     weights, scratch, m, pool, mode=mode,
@@ -196,11 +211,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
                     audio_state=audio_state if mode == "prefill" else None, buffers=private,
                 )
-                batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool, buffers=private)
+                batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool, page_tokens=PAGE_TOKENS, buffers=private)
                 forward = PreparedGeneration(
                     decoder, batch, completion, frame, sequence,
                     runtime=collective, coordinator=coordinator, session=session,
-                    name=f"{name}.generation", workspace=arena, buffers=private,
+                    name=f"{name}.generation", workspace=arena,
                 )
                 add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs, enabled=False)
 
@@ -225,13 +240,20 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for capacity in reversed(batches):
+            rname = f"resume{capacity}"
+            rforward = PreparedResume(
+                weights, requests, pool, inputs, completion, frame, sequence,
+                rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
+                coordinator=coordinator, session=session, name=rname, activation_mode="auto", workspace=arena,
+            )
+            add(rname, rforward, "resume", capacity, 1, row_inputs, enabled=False)
             for mode in ("init", "restore", "snapshot"):
                 name = f"{mode}{capacity}"
                 forward = PreparedMaintenance(
                     mode, requests, pool, commands, inputs, completion, frame, sequence,
                     runtime=collective, coordinator=coordinator, session=session,
                     name=name, capacity=capacity, admission_buffers=admission,
-                    draft_state=False, buffers=private_buffers.cursor(),
+                    draft_state=False, page_tokens=PAGE_TOKENS,
                 )
                 fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                 add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=False)
@@ -250,7 +272,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         graphs, compiled = capture_forwards(
             forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=collective, coordinator=coordinator,
-            compile_decoder=config.compile_decoder, progress=progress,
+            compile_decoder=(False if os.environ.get("FLARE_COHOST_SINGLE_WORKER_TUNE") == "1" else config.compile_decoder), progress=progress,
             cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
             compile_kinds=("prefill", "decode"),
@@ -283,12 +305,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         free_device_bytes=free, total_device_bytes=total, headroom_bytes=config.headroom_bytes,
         tuning=tuning, compiled_decoder=config.compile_decoder,
     )
-    channels = tuple(c for c in (collective, prefill_collective, vocabulary_collective) if c is not None)
+    channels = tuple(dict.fromkeys(c for c in (collective, prefill_collective, vocabulary_collective) if c is not None))
     disposable = [prefill_storage, decode_storage, arena.tensor, metadata, graph_buffers.chunks, private_buffers.chunks]
     return PreparedModel(
-        rebuild_weights=(),
+        rebuild_weights={},
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session,
+        max_active=config.max_active, session=session,
         server_config=server_config, memory_report=memory,
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
         resources=(weights, pool, requests, inputs, admission, commands, audio_state, audio_inputs,

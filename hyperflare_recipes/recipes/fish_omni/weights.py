@@ -26,8 +26,7 @@ TEXT_PREFIX = "model.language_model"
 class GDNLayerWeights:
     input_layernorm: torch.Tensor
     post_attention_layernorm: torch.Tensor
-    in_proj_qkv: Any
-    in_proj_z: Any
+    in_proj_qkvz: Any
     in_proj_ba: Any
     out_proj: Any
     conv1d_weight: torch.Tensor
@@ -68,6 +67,12 @@ class FishOmniWeights:
     lm_head_row_offset: int
     layers: list[tuple[str, GDNLayerWeights | QSALayerWeights, MoELayerWeights]]
     audio_encoder: FishAudioEncoderWeights | None  # Rank 0 only in TP2
+    draft: Any = None
+    shard: Any = None
+
+    @property
+    def head(self):
+        return self.lm_head
 
 
 def _slice_range(total: int, shard) -> tuple[int, int]:
@@ -124,11 +129,11 @@ def load_fish_omni_weights(
                 vh0, vh1 = _slice_range(v_heads, shard)
                 # qkv layout in checkpoint is [Q(k_dim), K(k_dim), V(v_dim)]
                 # For TP2, each rank takes Q[k0:k1], K[k0:k1], V[v0_g:v1_g]
-                qkv_full_w = loader.load_linear_group(
-                    (f"{lp}.linear_attn.in_proj_qkv", f"{lp}.linear_attn.in_proj_qkv", f"{lp}.linear_attn.in_proj_qkv"),
-                    row_ranges=((k0, k1), (k_dim + k0, k_dim + k1), (2 * k_dim + v0_g, 2 * k_dim + v1_g)),
+                qkvz_w = loader.load_linear_group(
+                    (f"{lp}.linear_attn.in_proj_qkv", f"{lp}.linear_attn.in_proj_qkv",
+                     f"{lp}.linear_attn.in_proj_qkv", f"{lp}.linear_attn.in_proj_z"),
+                    row_ranges=((k0, k1), (k_dim + k0, k_dim + k1), (2 * k_dim + v0_g, 2 * k_dim + v1_g), (v0_g, v1_g)),
                 )
-                z_w = loader.load_linear(f"{lp}.linear_attn.in_proj_z", rows=(v0_g, v1_g))
                 ba_w = loader.load_linear_group(
                     (f"{lp}.linear_attn.in_proj_b", f"{lp}.linear_attn.in_proj_a"),
                     row_ranges=((vh0, vh1), (vh0, vh1)),
@@ -143,7 +148,7 @@ def load_fish_omni_weights(
 
                 attn_w = GDNLayerWeights(
                     input_layernorm=in_ln, post_attention_layernorm=post_ln,
-                    in_proj_qkv=qkv_full_w, in_proj_z=z_w, in_proj_ba=ba_w, out_proj=out_w,
+                    in_proj_qkvz=qkvz_w, in_proj_ba=ba_w, out_proj=out_w,
                     conv1d_weight=conv_w, A_log=a_log, dt_bias=dt_bias, norm_weight=gdn_norm,
                 )
             else:
@@ -213,4 +218,5 @@ def load_fish_omni_weights(
         lm_head_row_offset=v0,
         layers=layers_out,
         audio_encoder=audio_enc,
+        shard=shard,
     )

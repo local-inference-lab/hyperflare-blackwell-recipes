@@ -74,24 +74,28 @@ class PreparedFishAttention:
         q_view = attn_in.view(tokens, self.q_heads, self.head_dim)
         k_view = k_out.view(tokens, self.kv_heads, self.head_dim)
         v_view = v_out.view(tokens, self.kv_heads, self.head_dim)
+        self._slots_placeholder = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+        self._lengths_placeholder = torch.zeros_like(metadata.lengths, dtype=torch.int32)
         self.kv_writer = PreparedPagedKVWriter(
-            k_view, v_view, key_cache, value_cache,
-            key_scale=key_scale, value_scale=value_scale,
-            key_scales=key_scales, value_scales=value_scales,
-            page_tokens=PAGE_TOKENS, session=session, name=f"{name}.kv_write",
+            k_view, v_view, key_cache, value_cache, self._slots_placeholder,
+            k_scale=key_scale, v_scale=value_scale,
+            k_scales=key_scales, v_scales=value_scales,
+            session=session, name=f"{name}.kv_write",
         )
         self.paged_attn = PreparedPagedAttention(
-            q_view, key_cache, value_cache, q_view,
-            metadata, mode=mode,
-            key_scale=key_scale, value_scale=value_scale,
-            key_scales=key_scales, value_scales=value_scales,
-            page_tokens=PAGE_TOKENS, tuning_page_count=tuning_page_count,
+            q_view, key_cache, value_cache, metadata.page_table, self._lengths_placeholder,
+            metadata.query_start_loc, q_view,
+            mode=mode,
+            k_descale=key_scale, v_descale=value_scale,
+            k_scales=key_scales, v_scales=value_scales,
+            tuning_page_count=tuning_page_count,
             session=session, name=f"{name}.paged_attn", workspace=workspace,
         )
         self.reduce = None if runtime is None else PreparedAllReduce(
             o_out, o_out, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
         )
         self._q_out, self._k_out, self._v_out, self._attn_in, self._o_out = q_out, k_out, v_out, attn_in, o_out
+        self._q_view, self._k_view, self._v_view = q_view, k_view, v_view
 
     def __call__(self, x: torch.Tensor, metadata, key_cache, value_cache, *, slots, lengths):
         tokens = x.shape[0]
@@ -103,8 +107,14 @@ class PreparedFishAttention:
                                 rotary_dim=self.rotary_dim, theta=self.rope_theta)
         k = _apply_partial_rope(_zero_centered_rmsnorm(k, self.weights.k_norm, self.eps), metadata.positions,
                                 rotary_dim=self.rotary_dim, theta=self.rope_theta)
-        self.kv_writer(k, v, key_cache, value_cache, slots)
-        attended = self.paged_attn(q, key_cache, value_cache, metadata, lengths=lengths)
+        self._q_view.copy_(q)
+        self._k_view.copy_(k)
+        self._v_view.copy_(v)
+        self._slots_placeholder.copy_(slots)
+        self._lengths_placeholder.copy_(lengths)
+        self.kv_writer()
+        self.paged_attn()
+        attended = self._q_view
         gated = (attended * torch.sigmoid(gate)).reshape(tokens, self.q_heads * self.head_dim)
         out = self.o_proj(gated)
         if self.reduce is not None:

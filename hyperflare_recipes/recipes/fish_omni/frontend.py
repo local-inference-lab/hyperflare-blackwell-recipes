@@ -42,9 +42,8 @@ FRONTEND = c.frontend(
     ),
 )
 FRONTEND["tools"]["wrapping_newlines"] = 1
-FRONTEND["audio_tokens"] = dict(feature_token=AUDIO_PAD_TOKEN_ID, span=None)
+FRONTEND["audio_tokens"] = dict(feature_token=AUDIO_PAD_TOKEN_ID)
 FRONTEND["audio_preparation"] = p.FISH_OMNI_AUDIO_PREPARATION
-FRONTEND["audio"] = FISH_OMNI_AUDIO_SETTINGS
 FRONTEND["reasoning"] = dict(
     kind=p.THINK_TAGS,
     open="<think>",
@@ -57,7 +56,9 @@ FRONTEND["reasoning"] = dict(
 def prepare_frontend(snapshot, *, eos_token_ids):
     snapshot = Path(snapshot)
     eos = [eos_token_ids] if isinstance(eos_token_ids, int) else list(eos_token_ids)
-    return _prepare_frontend(snapshot, eos_token_ids=list(dict.fromkeys(eos)))
+    settings = _prepare_frontend(snapshot, eos_token_ids=list(dict.fromkeys(eos)))
+    settings["audio"] = FISH_OMNI_AUDIO_SETTINGS
+    return settings
 
 
 def runtime_assets(snapshot):

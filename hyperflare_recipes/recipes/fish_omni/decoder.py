@@ -72,11 +72,13 @@ def _gdn_module_adapter(w: GDNLayerWeights, config: FishOmniConfig, shard) -> Si
         head_k_dim=int(config.text["linear_key_head_dim"]),
         head_v_dim=int(config.text["linear_value_head_dim"]),
         conv_dim=conv_dim,
+        conv_kernel_size=int(config.text["linear_conv_kernel_dim"]),
+        activation="silu",
         hidden_size=config.hidden,
-        conv1d=SimpleNamespace(weight=w.conv1d_weight),
+        conv1d=SimpleNamespace(weight=w.conv1d_weight, bias=None),
         A_log=w.A_log,
         dt_bias=w.dt_bias,
-        norm=SimpleNamespace(weight=w.norm_weight),
+        norm=SimpleNamespace(weight=w.norm_weight, variance_epsilon=config.rms_norm_eps, activation="silu"),
     )
 
 
@@ -113,8 +115,12 @@ class Scratch:
         world = 1 if shard is None else shard.world_size
         local_vocab = config.vocab_size // world
         gdn = GDNScratch.allocate(
-            tokens, config.local_gdn_k_heads(shard), config.local_gdn_v_heads(shard),
-            config.hidden, device, buffers=buffers,
+            tokens, device,
+            world_size=world,
+            hidden_size=config.hidden,
+            key_heads=int(config.text["linear_num_key_heads"]),
+            value_heads=int(config.text["linear_num_value_heads"]),
+            buffers=buffers,
         )
         return cls(
             activations=torch.zeros((tokens, config.hidden), dtype=torch.bfloat16, device=device),
@@ -158,14 +164,13 @@ class PreparedDecoder:
         )
 
         self.layers = []
-        gdn_meta = _gdn_metadata(metadata)
+        gdn_meta = self._gdn_meta = _gdn_metadata(metadata)
         for index, (kind, attn_w, moe_w) in enumerate(weights.layers):
             prefix = f"{name}.layer{index}"
             if kind == "linear_attention":
                 mod = _gdn_module_adapter(attn_w, config, shard)
                 projs = {
-                    "in_proj_qkv": attn_w.in_proj_qkv,
-                    "in_proj_z": attn_w.in_proj_z,
+                    "in_proj_qkvz": attn_w.in_proj_qkvz,
                     "in_proj_ba": attn_w.in_proj_ba,
                     "out_proj": attn_w.out_proj,
                 }
@@ -231,13 +236,21 @@ class PreparedDecoder:
         attn_slots = torch.where((positions >= 0) & (pages >= 0),
                                  pages.long() * PAGE_TOKENS + positions.remainder(PAGE_TOKENS), -1)
         attn_lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
-        gdn_meta = _gdn_metadata(m)
+        gm = self._gdn_meta
+        gm.query_start_loc.copy_(m.query_start_loc)
+        gm.convolution_slots.copy_(torch.where(m.lengths > 0, m.state_rows, -1))
+        gm.fresh.copy_(m.starts == 0)
+        gm.state_indices[:, 0].copy_(m.state_rows)
+        gm.initial_state_indices.copy_(torch.where(m.starts > 0, m.state_rows, 0))
+        gm.final_state_indices.copy_(m.state_rows)
+        gm.num_seqs.copy_(m.live_counts[1:])
+        gm.num_tokens.copy_(m.live_counts[:1])
 
         delta = None
         for index, kind, in_ln, post_ln, mixer, mixer_reduce, moe in self.layers:
             normed = _zero_centered_rmsnorm(residual, delta, in_ln, self.scratch.normalized, self.eps)
             if kind == "linear_attention":
-                out = mixer(normed, gdn_meta, self.pool.gdn(index))
+                out = mixer(normed)
                 if mixer_reduce is not None:
                     out = mixer_reduce(out)
             else:
@@ -250,4 +263,8 @@ class PreparedDecoder:
         # Gather last-token hidden states for active rows
         last_indices = (m.query_start_loc[1:] - 1).clamp(0, normed.shape[0] - 1).long()
         self.scratch.hidden.copy_(normed[last_indices])
-        return self.head(self.scratch.hidden)
+        logits = self.head(self.scratch.hidden)
+        return self.scratch.hidden, logits, None, None
+
+    def release_outputs(self) -> None:
+        pass

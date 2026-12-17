@@ -30,7 +30,7 @@ class PreparedFishMoE:
         local_shared = config.local_shared_intermediate(shard)
 
         self.router_logits = declaration_tensor(examples, f"{name}.router_logits", (tokens, config.num_experts), torch.float32, device)
-        self.router_scratch = RouterScratch.allocate(tokens, config.top_k, device)
+        self.router_scratch = RouterScratch.allocate(tokens, device, experts=config.num_experts, top_k=config.top_k)
         self.routed_out = declaration_tensor(examples, f"{name}.routed_out", (tokens, config.hidden), torch.bfloat16, device)
 
         self.routing = PreparedRouter(
@@ -57,7 +57,7 @@ class PreparedFishMoE:
     def __call__(self, x: torch.Tensor):
         logits = F.linear(x.float(), self.weights.router.float())
         self.router_logits.copy_(logits)
-        self.routing()
+        self.routing(self.router_logits)
         routed = self.experts(x)
         sg = F.silu(self.shared_gate(x)) * self.shared_up(x)
         shared = self.shared_down(sg)

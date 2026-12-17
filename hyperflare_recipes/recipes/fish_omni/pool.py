@@ -102,3 +102,7 @@ class ContinuationPool(PagedStateStorage):
             kv_heads=config.local_kv_heads(shard), head_dim=config.head_dim,
         )
         return k_scales, v_scales
+
+    @property
+    def last_hidden(self) -> torch.Tensor:
+        return self.reserved_region("last_hidden")
