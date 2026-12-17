@@ -284,7 +284,7 @@ class PreparedFishAudioGeneration:
     """Validate uploaded Mel frames, run FishCausalAudioEncoder on Rank 0, broadcast over TP, and publish."""
 
     def __init__(self, encoder: FishCausalAudioEncoder | None, inputs: AudioGraphInputs, state, completion, frame, sequence,
-                 *, frame_capacity: int, hidden_size: int, reducer=None):
+                 *, frame_capacity: int, hidden_size: int, reducer=None, reduce_buf=None):
         from ignition.components.vision_delivery import PreparedFeaturePublication
         self.encoder = encoder
         self.inputs = inputs
@@ -293,6 +293,7 @@ class PreparedFishAudioGeneration:
         self.token_capacity = (frame_capacity // 100) * 13
         self.hidden_size = hidden_size
         self.reducer = reducer
+        self.reduce_buf = reduce_buf
         self.publish = PreparedFeaturePublication(state, inputs, completion, frame, sequence, prefix="audio")
 
     def __call__(self):
@@ -330,7 +331,11 @@ class PreparedFishAudioGeneration:
             local_out = self.encoder(safe_mel, frame_count=safe_frames)[0].contiguous()
         else:
             local_out = torch.zeros((token_capacity, self.hidden_size), dtype=torch.bfloat16, device=frames.device)
-        output = local_out if self.reducer is None else self.reducer(local_out)
+        if self.reducer is None:
+            output = local_out
+        else:
+            self.reduce_buf.copy_(local_out)
+            output = self.reducer(self.reduce_buf)
         live_features = torch.where(valid, features, 0)
         feature_live = torch.arange(token_capacity, device=frames.device) < live_features
         finite = (~feature_live[:, None] | torch.isfinite(output)).all()

@@ -29,6 +29,7 @@ from ignition.components.capacity import batch_capacities, prefill_capacities, r
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillAudioInputs
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -121,8 +122,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         grammar_delivery = None
 
         audio_slots = max(2, slots)
+        audio_prefill = PrefillAudioInputs.allocate(config.prefill_chunk_size, device)
         audio_state = FishAudioState.allocate(
-            requests, feature_slots=audio_slots, hidden_size=model_cfg.hidden,
+            requests, audio_prefill, feature_slots=audio_slots, hidden_size=model_cfg.hidden,
             audio_pad_token_id=model_cfg.audio_pad_token_id, device=device,
         )
         audio_inputs = AudioGraphInputs.allocate(max(AUDIO_FRAME_CAPACITIES), device)
@@ -178,7 +180,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             inputs.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             **audio_inputs.buffers(),
-            audio_feature_slot=audio_state.feature_slot,
+            **audio_prefill.buffers(),
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
             sampling_grammar_mask=requests.grammar_mask,
@@ -217,7 +219,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     runtime=collective, coordinator=coordinator, session=session,
                     name=f"{name}.generation", workspace=arena,
                 )
-                add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs, enabled=False)
+                step_inputs = (*forward_inputs, *audio_prefill.buffers()) if mode == "prefill" else forward_inputs
+                add(name, forward, kind, rows, capacity if mode == "prefill" else 1, step_inputs, enabled=False)
 
         # Native audio encoder graphs (Rank 0 encodes + RoCE broadcasts; Rank 1 receives with 0 weights)
         audio_fields = (*audio_inputs.buffers(), "audio_feature_slot")
@@ -233,7 +236,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 f"audio{cap}",
                 PreparedFishAudioGeneration(
                     enc, audio_inputs, audio_state, completion, frame, sequence,
-                    frame_capacity=cap, hidden_size=model_cfg.hidden, reducer=audio_reducer,
+                    frame_capacity=cap, hidden_size=model_cfg.hidden, reducer=audio_reducer, reduce_buf=audio_buf,
                 ),
                 "audio", 1, cap, audio_fields, enabled=None,
             )
