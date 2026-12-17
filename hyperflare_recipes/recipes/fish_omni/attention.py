@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Qwen3.5 Gated GQA (16Q/2KV, head_dim=256, partial RoPE 0.25, zero-centered QK RMSNorm)."""
+
+from __future__ import annotations
+
+import torch
+
+from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.paged_attention import (
+    PreparedPagedAttention,
+    PreparedPagedKVWriter,
+)
+from ignition.preparation.examples import declaration_tensor
+
+from .config import FishOmniConfig, PAGE_TOKENS
+from .weights import QSALayerWeights
+
+
+def _zero_centered_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xf * inv * (1.0 + weight.float())).to(x.dtype)
+
+
+def _apply_partial_rope(x: torch.Tensor, positions: torch.Tensor, *, rotary_dim: int, theta: float) -> torch.Tensor:
+    """Apply NeoX half-split partial RoPE on the first rotary_dim channels of [T, H, D]."""
+    x_rot = x[..., :rotary_dim].float()
+    x_pass = x[..., rotary_dim:]
+    half = rotary_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, device=x.device, dtype=torch.float32) / rotary_dim))
+    pos = positions.clamp_min(0).float()
+    freqs = torch.outer(pos, inv_freq)  # [T, half]
+    cos = torch.cos(freqs).unsqueeze(1)  # [T, 1, half]
+    sin = torch.sin(freqs).unsqueeze(1)
+    x1, x2 = x_rot[..., :half], x_rot[..., half:]
+    out_rot = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
+    return torch.cat((out_rot, x_pass), dim=-1)
+
+
+class PreparedFishAttention:
+    """Gated GQA full-attention layer for FishOmni (10 of 40 layers)."""
+
+    def __init__(self, weights: QSALayerWeights, source: torch.Tensor, metadata, key_cache, value_cache,
+                 config: FishOmniConfig, *, mode: str, session, name: str, workspace,
+                 shard=None, runtime=None, coordinator=None,
+                 key_scale=None, value_scale=None, key_scales=None, value_scales=None,
+                 tuning_page_count=None, examples=None):
+        self.weights = weights
+        self.config = config
+        self.mode = mode
+        self.q_heads = config.local_attention_heads(shard)
+        self.kv_heads = config.local_kv_heads(shard)
+        self.head_dim = config.head_dim
+        self.rotary_dim = config.rotary_dim
+        self.rope_theta = config.rope_theta
+        self.eps = config.rms_norm_eps
+
+        tokens, device = source.shape[0], source.device
+        q_out = declaration_tensor(examples, f"{name}.q_out", (tokens, self.q_heads * self.head_dim * 2), torch.bfloat16, device)
+        k_out = declaration_tensor(examples, f"{name}.k_out", (tokens, self.kv_heads * self.head_dim), torch.bfloat16, device)
+        v_out = declaration_tensor(examples, f"{name}.v_out", (tokens, self.kv_heads * self.head_dim), torch.bfloat16, device)
+        attn_in = declaration_tensor(examples, f"{name}.attn_in", (tokens, self.q_heads * self.head_dim), torch.bfloat16, device)
+        o_out = declaration_tensor(examples, f"{name}.o_out", (tokens, config.hidden), torch.bfloat16, device)
+
+        self.q_proj = prepare_projection(source, weights.q_proj, q_out, session=session, name=f"{name}.q_proj", workspace=workspace)
+        self.k_proj = prepare_projection(source, weights.k_proj, k_out, session=session, name=f"{name}.k_proj", workspace=workspace)
+        self.v_proj = prepare_projection(source, weights.v_proj, v_out, session=session, name=f"{name}.v_proj", workspace=workspace)
+        self.o_proj = prepare_projection(attn_in, weights.o_proj, o_out, session=session, name=f"{name}.o_proj", workspace=workspace)
+
+        q_view = attn_in.view(tokens, self.q_heads, self.head_dim)
+        k_view = k_out.view(tokens, self.kv_heads, self.head_dim)
+        v_view = v_out.view(tokens, self.kv_heads, self.head_dim)
+        self.kv_writer = PreparedPagedKVWriter(
+            k_view, v_view, key_cache, value_cache,
+            key_scale=key_scale, value_scale=value_scale,
+            key_scales=key_scales, value_scales=value_scales,
+            page_tokens=PAGE_TOKENS, session=session, name=f"{name}.kv_write",
+        )
+        self.paged_attn = PreparedPagedAttention(
+            q_view, key_cache, value_cache, q_view,
+            metadata, mode=mode,
+            key_scale=key_scale, value_scale=value_scale,
+            key_scales=key_scales, value_scales=value_scales,
+            page_tokens=PAGE_TOKENS, tuning_page_count=tuning_page_count,
+            session=session, name=f"{name}.paged_attn", workspace=workspace,
+        )
+        self.reduce = None if runtime is None else PreparedAllReduce(
+            o_out, o_out, runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.reduce"
+        )
+        self._q_out, self._k_out, self._v_out, self._attn_in, self._o_out = q_out, k_out, v_out, attn_in, o_out
+
+    def __call__(self, x: torch.Tensor, metadata, key_cache, value_cache, *, slots, lengths):
+        tokens = x.shape[0]
+        q_raw = self.q_proj(x).view(tokens, self.q_heads, self.head_dim * 2)
+        q, gate = q_raw.chunk(2, dim=-1)
+        k = self.k_proj(x).view(tokens, self.kv_heads, self.head_dim)
+        v = self.v_proj(x).view(tokens, self.kv_heads, self.head_dim)
+        q = _apply_partial_rope(_zero_centered_rmsnorm(q, self.weights.q_norm, self.eps), metadata.positions,
+                                rotary_dim=self.rotary_dim, theta=self.rope_theta)
+        k = _apply_partial_rope(_zero_centered_rmsnorm(k, self.weights.k_norm, self.eps), metadata.positions,
+                                rotary_dim=self.rotary_dim, theta=self.rope_theta)
+        self.kv_writer(k, v, key_cache, value_cache, slots)
+        attended = self.paged_attn(q, key_cache, value_cache, metadata, lengths=lengths)
+        gated = (attended * torch.sigmoid(gate)).reshape(tokens, self.q_heads * self.head_dim)
+        out = self.o_proj(gated)
+        if self.reduce is not None:
+            out = self.reduce(out)
+        return out

@@ -26,6 +26,7 @@ def recipes() -> tuple[Recipe, ...]:
     from .deepseek41.recipe import RECIPE as deepseek41
     from .ergo.recipe import RECIPE as ergo
     from .gemma4.recipe import RECIPE as gemma4
+    from .fish_omni.recipe import RECIPE as fish_omni
     from .glm53.recipe import RECIPE as glm53
     from .qwen38.recipe import QWEN4_35B_RECIPE as qwen4_35b, RECIPE as qwen38
     from .qwen38_dense.recipe import RECIPE as qwen38_dense
@@ -42,7 +43,7 @@ def recipes() -> tuple[Recipe, ...]:
 
     return (qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5,
             nemotron_h, minimax_m3, gemma4, muse_spark, inkling2_mini,
-            inkling2, inkling2_parallax, ergo, qwen4_35b)
+            inkling2, inkling2_parallax, ergo, qwen4_35b, fish_omni)
 
 
 def aliases() -> tuple[str, ...]:
