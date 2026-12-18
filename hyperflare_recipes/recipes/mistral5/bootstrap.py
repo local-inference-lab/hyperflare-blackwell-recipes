@@ -132,6 +132,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.stream_overlap.enabled
 
     @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -191,6 +195,12 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("compile_decoder and stream_overlap must be booleans")
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
+        if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+            raise ValueError(
+                f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {self.draft_head_quantization!r}"
+            )
+        if self.draft_head_quantization is not None and not self.mtp:
+            raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
         if self.mtp and max(self.speculative_widths) > 4:
             raise ValueError("Mistral 5 MTP verification supports at most three draft tokens (width <= 4)")
         if self.speculative_fixed_width is not None and (
@@ -861,11 +871,12 @@ class _SpeculativeContext:
             else None
         )
         assert weights.mtp is not None
+        draft_lm_head = weights.lm_head if weights.mtp.draft_head is None else weights.mtp.draft_head
         self.mtp = PreparedMistral5MTP(
             weights.config,
             weights.mtp,
             weights.embedding,
-            weights.lm_head,
+            draft_lm_head,
             self.mtp_pool,
             max_batch_size=max_batch_size,
             max_prefill_tokens=max_prefill_tokens,
@@ -1406,6 +1417,7 @@ def prepare_rank(
             shard=shard,
             include_mtp=config.mtp,
             prepare_b12x_moe=True,
+            draft_head_quantization=config.draft_head_quantization,
             progress=progress,
         )
         if config.language_model_only:
@@ -1584,7 +1596,13 @@ def _prepare_rank_body(
             "vision": not config.language_model_only,
             "mtp": config.mtp,
         }
-        identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        forward_namespace: dict[str, object] = {}
+        if config.draft_head_quantization is not None:
+            forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256(
+            json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
+        ).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort,
@@ -1592,7 +1610,8 @@ def _prepare_rank_body(
             native_dense_activations=config.native_dense_activations,
             lock_gpu_clocks=config.lock_gpu_clocks,
             device=device,
-            checkpoint=identity,
+            checkpoint=tuning_identity,
+            forward_namespace=forward_namespace,
             workload_schema="mistral5-hybrid-tp-v1",
             numerical_policy="default",
             coordinator=coordinator,
