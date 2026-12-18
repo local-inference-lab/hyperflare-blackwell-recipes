@@ -2701,12 +2701,9 @@ class PreparedMistral5MTP:
             pos_start = start_position + offset
             pos_vec = torch.arange(pos_start, pos_start + count, dtype=torch.int64, device=self.device)
             if self.context is None:
-                if self.context is None:
-                    page_cols = pos_vec // MTP_PAGE_SIZE
-                    phys_pages = pt_1d[page_cols].to(torch.int64)
-                    slots = phys_pages * MTP_PAGE_SIZE + (pos_vec % MTP_PAGE_SIZE)
-                else:
-                    slots = self.context.shards.token_slots(pos_vec, pt_1d.unsqueeze(0))
+                page_cols = pos_vec // MTP_PAGE_SIZE
+                phys_pages = pt_1d[page_cols].to(torch.int64)
+                slots = phys_pages * MTP_PAGE_SIZE + (pos_vec % MTP_PAGE_SIZE)
                 cache_lens = (pos_vec + 1).to(torch.int32)
             else:
                 slots = self.context.shards.token_slots(pos_vec, lane.metadata.page_table[:1])
