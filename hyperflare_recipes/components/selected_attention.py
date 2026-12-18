@@ -45,6 +45,7 @@ class Query:
     output_gate: tuple | None = None
     key_scales: tuple | None = None
     value_scales: tuple | None = None
+    return_lse: bool = False
 
     @property
     def rows(self):
@@ -65,11 +66,13 @@ CONTRACT = native_contract(
 
 
 @program_cache(scope="preparation")
-def compile_attention(operands, gate_facts, warps, ordinal, key_scales_facts=None, value_scales_facts=None):
+def compile_attention(operands, gate_facts, warps, ordinal, key_scales_facts=None, value_scales_facts=None,
+                      return_lse=False):
     q, k, v, requests, selected = map(metadata_tensor, operands)
     with torch.cuda.device(ordinal), compile_only_launches():
         return compile_sparse_paged_gqa(query=q, key_cache=k, value_cache=v,
             request_ids=requests, selected_positions=selected, direct_kv_warps=warps,
+            return_lse=bool(return_lse),
             output_gate=metadata_tensor(gate_facts) if gate_facts is not None else None,
             key_scales=metadata_tensor(key_scales_facts) if key_scales_facts is not None else None,
             value_scales=metadata_tensor(value_scales_facts) if value_scales_facts is not None else None)
@@ -83,7 +86,7 @@ class State:
 
 
 def _run(query, key, value, pages, requests, positions, selected, output, output_gate, descale, scratch, state,
-         key_scales=None, value_scales=None):
+         key_scales=None, value_scales=None, output_lse=None):
     rows, heads, dim = query.shape
     splits, warps = state.tactic
     partial = lse = None
@@ -96,55 +99,74 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
     v_descale = None if value_scales is not None else descale
     launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
         request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
-        partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
+        output_lse=output_lse, partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
         splits=splits, direct_kv_warps=warps, output_gate=output_gate,
         k_descale=k_descale, v_descale=v_descale,
         key_scales=key_scales, value_scales=value_scales, _prepared=state.programs)
 
 
-@torch.library.custom_op("flare::selected_gqa", mutates_args=("output", "scratch"))
+@torch.library.custom_op("flare::selected_gqa", mutates_args=("output", "output_lse", "scratch"))
 def _execute(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, pages: torch.Tensor,
              requests: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
              output: torch.Tensor, output_gate: torch.Tensor | None, descale: torch.Tensor | None,
              scratch: torch.Tensor, handle: int,
-             key_scales: torch.Tensor | None = None, value_scales: torch.Tensor | None = None) -> None:
+             key_scales: torch.Tensor | None = None, value_scales: torch.Tensor | None = None,
+             output_lse: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
     _run(query, key, value, pages, requests, positions, selected, output, output_gate, descale, scratch,
          require_prepared(plan, plan.component_id, query.device),
-         key_scales=key_scales, value_scales=value_scales)
+         key_scales=key_scales, value_scales=value_scales, output_lse=output_lse)
 
 
 @_execute.register_fake
 def _fake(query, key, value, pages, requests, positions, selected, output, output_gate, descale, scratch, handle,
-          key_scales=None, value_scales=None):
+          key_scales=None, value_scales=None, output_lse=None):
     pass
 
 
 class PreparedSelectedAttention:
     key_scales = None
     value_scales = None
+    output_lse = None
+    lse_layout = None
     scale_caches = (None, None)
 
     def __init__(self, query, key, value, pages, requests, positions, selected, output, *,
-                 output_gate=None, key_scales=None, value_scales=None, session, workspace, name):
+                 output_gate=None, output_lse=None, key_scales=None, value_scales=None, session, workspace, name):
         if (key_scales is None) != (value_scales is None):
             raise ValueError("key_scales and value_scales must be provided together")
+        if output_lse is not None and (
+            output_lse.ndim != 2
+            or int(output_lse.shape[0]) < int(query.shape[0])
+            or int(output_lse.shape[1]) != int(query.shape[1])
+            or output_lse.dtype != torch.float32
+            or not output_lse.is_contiguous()
+            or output_lse.device != query.device
+        ):
+            raise ValueError("output_lse must be contiguous float32 [>=rows, heads] on the query device")
         self.arguments = query, key, value, pages, requests, positions, selected, output
         paged.validate_output_gate(output_gate, query)
         self.output_gate = output_gate
+        self.output_lse = output_lse
         self.key_scales = key_scales
         self.value_scales = value_scales
         self.descale = None if key_scales is not None else persistent_empty((1,), torch.float32, query.device).fill_(1)
         q = Query(tuple(tensor_facts(x) for x in (query, key, value, requests, selected)),
                   tensor_facts(output_gate) if output_gate is not None else None,
                   tensor_facts(key_scales) if key_scales is not None else None,
-                  tensor_facts(value_scales) if value_scales is not None else None)
-        scale_facts = () if q.key_scales is None else (q.key_scales, q.value_scales)
+                  tensor_facts(value_scales) if value_scales is not None else None,
+                  return_lse=output_lse is not None)
+        if q.return_lse:
+            extra_args = (q.key_scales, q.value_scales, True)
+        elif q.key_scales is not None:
+            extra_args = (q.key_scales, q.value_scales)
+        else:
+            extra_args = ()
 
         device, heads, dim = query.device, query.shape[1], query.shape[2]
 
         def materialize(tactic):
-            programs = compile_attention(q.operands, q.output_gate, tactic[1], device.index, *scale_facts)
+            programs = compile_attention(q.operands, q.output_gate, tactic[1], device.index, *extra_args)
             load_programs(programs)
             return attach_programs(State(q, tactic, programs), *programs.values())
 
@@ -152,13 +174,14 @@ class PreparedSelectedAttention:
             scratch_bytes=lambda t: 0 if q.direct else q.rows * t[0] * heads * (dim + 1) * 4,
             materialize=materialize, compile_jobs=lambda t, d: (CompileJob.create(
                 "hyperflare_recipes.components.selected_attention:compile_attention",
-                q.operands, q.output_gate, t[1], d.ordinal, *scale_facts),))
+                q.operands, q.output_gate, t[1], d.ordinal, *extra_args),))
 
         declaration, declaration_gate = self.arguments, self.output_gate
         declaration_scales = (self.key_scales, self.value_scales)
+        declaration_lse = self.output_lse
 
         def call(state, benchmark=False):
-            args, gate = declaration, declaration_gate
+            args, gate, lse = declaration, declaration_gate, declaration_lse
             produce = None
             if benchmark:
                 def inputs():
@@ -178,13 +201,16 @@ class PreparedSelectedAttention:
                     gate = benchmark_resource(session, ("selected_gqa_gate", name),
                         lambda: torch.empty_strided(output_gate.shape, output_gate.stride(),
                             device=output_gate.device, dtype=output_gate.dtype).normal_())
+                if lse is not None:
+                    lse = benchmark_resource(session, ("selected_gqa_lse", name),
+                        lambda: torch.empty_like(declaration_lse))
             nbytes = 0 if q.direct else q.rows * state.tactic[0] * query.shape[1] * (query.shape[2] + 1) * 4
             scratch = planned_scratch((scratch_buffer_spec(CONTRACT.component_id, nbytes=nbytes,
                                                           device=query.device),), workspace)
             return PreparedCall(
-                run=lambda: _run(*args, gate, self.descale, scratch, state, *declaration_scales),
+                run=lambda: _run(*args, gate, self.descale, scratch, state, *declaration_scales, output_lse=lse),
                 output=args[-1], produce=produce,
-                owners=prime_owners(workspace, scratch, (args, gate, declaration_scales)),
+                owners=prime_owners(workspace, scratch, (args, gate, declaration_scales, lse)),
             )
 
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: replace(call(state, True), owners=()),
@@ -198,20 +224,30 @@ class PreparedSelectedAttention:
         self.cache = self.arguments[1:3]
         self.scale_caches = (self.key_scales, self.value_scales)
         self.output_layout = tuple(self.arguments[-1].shape), tuple(self.arguments[-1].stride())
+        self.lse_layout = (
+            None
+            if self.output_lse is None
+            else (tuple(self.output_lse.shape), tuple(self.output_lse.stride()), self.output_lse.dtype)
+        )
         register_finalizer(session, self._finalize_functional)
         return self
 
     def _finalize_functional(self):
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
-        self.arguments = self.output_gate = self.scratch = self.key_scales = self.value_scales = None
+        self.arguments = self.output_gate = self.output_lse = self.scratch = self.key_scales = self.value_scales = None
 
     def __call__(self, query=None, pages=None, requests=None, positions=None, selected=None, *, output_gate=None):
         if self.arguments is not None:
             _execute(*self.arguments, self.output_gate, self.descale, self.scratch, self.plan.handle,
-                     self.key_scales, self.value_scales)
-            return self.arguments[-1]
+                     self.key_scales, self.value_scales, self.output_lse)
+            return self.arguments[-1] if self.output_lse is None else (self.arguments[-1], self.output_lse)
         output = torch.empty_strided(*self.output_layout, dtype=query.dtype, device=query.device).zero_()
+        output_lse = (
+            None
+            if self.lse_layout is None
+            else torch.empty_strided(self.lse_layout[0], self.lse_layout[1], dtype=self.lse_layout[2], device=query.device)
+        )
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
         _execute(query, *self.cache, pages, requests, positions, selected, output, output_gate,
-                 self.descale, scratch, self.plan.handle, *self.scale_caches)
-        return output
+                 self.descale, scratch, self.plan.handle, *self.scale_caches, output_lse)
+        return output if output_lse is None else (output, output_lse)

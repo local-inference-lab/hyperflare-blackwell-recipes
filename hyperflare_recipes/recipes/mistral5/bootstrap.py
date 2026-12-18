@@ -17,10 +17,12 @@ from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import (
     PreparedAllGather,
     PreparedAllReduce,
+    _collective_reserve_sms,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     prepare_sampling_broadcast,
 )
+from hyperflare_recipes.components.head_exchange import create_head_exchange, pack_width
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.grammar_delivery import (
     attach_recipe_grammar_delivery,
@@ -71,6 +73,7 @@ from ignition.progress import phase
 
 from .config import Mistral5Config
 from .contract import prepare as prepare_contract
+from .dcp import SLICE_ROWS, ContextParallel, ContextShards
 from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
@@ -167,18 +170,23 @@ class PreparationConfig(BasePreparationConfig):
         return request_capacity(self.max_active)
 
     @property
+    def context_parallel(self) -> bool:
+        return self.parameters.context_parallel.enabled and len(self.devices) > 1
+
+    @property
     def page_tokens(self) -> int:
-        return PAGE_TOKENS
+        return PAGE_TOKENS * (len(self.devices) if self.context_parallel else 1)
 
     @property
     def page_capacity(self) -> int:
         if self.pages is not None:
             return self.pages
-        return self.minimum_pages or (self.context // PAGE_TOKENS + int(self.mtp)) * self.max_active
+        return self.minimum_pages or (self.context // self.page_tokens + int(self.mtp)) * self.max_active
 
     @property
     def preparation_pages(self) -> int:
-        return min(self.page_capacity, 2 * self.request_capacity)
+        min_prefill_pages = -(-self.prefill_chunk_size // self.page_tokens) + 2
+        return min(self.page_capacity, max(2 * self.request_capacity, min_prefill_pages))
 
     @property
     def completion_token_capacity(self) -> int:
@@ -214,8 +222,10 @@ class PreparationConfig(BasePreparationConfig):
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
-        if not PAGE_TOKENS <= self.context <= 1_048_576 or self.context % PAGE_TOKENS:
-            raise ValueError(f"Mistral 5 context must be {PAGE_TOKENS}-aligned in [{PAGE_TOKENS}, 1048576]")
+        if not self.page_tokens <= self.context <= 1_048_576 or self.context % self.page_tokens:
+            raise ValueError(
+                f"Mistral 5 context must be {self.page_tokens}-aligned in [{self.page_tokens}, 1048576]"
+            )
         if not PAGE_TOKENS <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % PAGE_TOKENS:
             raise ValueError(f"prefill chunk size must be {PAGE_TOKENS}-aligned in [{PAGE_TOKENS}, context]")
         request_capacity(self.max_active)
@@ -296,6 +306,7 @@ class _Mistral5Maintenance:
         capacity: int,
         admission_buffers: AdmissionBuffers,
         draft_tables: torch.Tensor | None = None,
+        page_tokens: int = PAGE_TOKENS,
     ) -> None:
         self.pool = pool
         self.commands = commands
@@ -308,7 +319,7 @@ class _Mistral5Maintenance:
             commands,
             inputs.page_tables,
             pages=pool.target_partial_pages(),
-            page_tokens=PAGE_TOKENS,
+            page_tokens=page_tokens,
             state_rows=inputs.request_state_rows,
             requests=requests,
             trailing_pages=() if draft_tables is None else pool.draft_pages(),
@@ -370,6 +381,7 @@ class _Mistral5Batch:
         shard: TensorParallelShard,
         pages: torch.Tensor,
         validate_prefill=None,
+        shards: ContextShards | None = None,
     ) -> None:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"Mistral 5 batch mode must be 'prefill' or 'decode', got {mode!r}")
@@ -390,6 +402,8 @@ class _Mistral5Batch:
         self.capacity = requests.capacity
         self.blocks = int(inputs.page_tables.shape[1])
         self.validate_prefill = validate_prefill
+        self.shards = shards
+        self.page_tokens = PAGE_TOKENS if shards is None else shards.page_tokens
         device = requests.generation.device
         self.token_ids_i64 = torch.zeros((tokens,), dtype=torch.int64, device=device)
         self.token_state = PreparedTokenState(
@@ -430,22 +444,23 @@ class _Mistral5Batch:
         positions = r.consumed_tokens[safe_slots]
         ends = positions + lengths
         valid = ~duplicate & (b.live_rows <= self.rows) & (lengths > 0) & (lengths <= self.tokens)
-        valid &= (positions >= 0) & (ends <= self.blocks * PAGE_TOKENS)
+        pt = self.page_tokens
+        valid &= (positions >= 0) & (ends <= self.blocks * pt)
         pages = b.page_tables[safe_slots]
         valid &= (
             ((pages >= 0) & (pages < self.pages))
-            | (block_ids >= (ends[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+            | (block_ids >= (ends[:, None] + pt - 1) // pt)
         ).all(1)
         if draft_tables is not None and self.mode == "prefill":
             skip = (positions == 0).long()
             draft_length = (lengths - skip).clamp_min(0)
             draft_start = (positions - 1).clamp_min(0)
             draft_end = draft_start + draft_length
-            valid &= draft_end <= draft_tables.shape[1] * PAGE_TOKENS
+            valid &= draft_end <= draft_tables.shape[1] * pt
             draft_pages = draft_tables[safe_slots]
             valid &= (
                 ((draft_pages >= 0) & (draft_pages < self.pages))
-                | (block_ids >= (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+                | (block_ids >= (draft_end[:, None] + pt - 1) // pt)
             ).all(1)
         pending = r.pending_token[safe_slots]
         uploaded = b.token_ids[: self.tokens]
@@ -507,15 +522,31 @@ class _Mistral5Batch:
             offsets = torch.arange(self.tokens, dtype=torch.int64, device=device)
             live = offsets < length[0].long()
             pos = start_pos + offsets
-            page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
-            phys_page = meta.sparse_mqa.page_table[0].index_select(0, page_col).to(torch.int64)
-            valid_pos = live & (phys_page >= 0)
             meta.sparse_mqa.request_ids.zero_()
-            meta.sparse_mqa.positions.copy_(torch.where(valid_pos, pos, -1))
-            meta.sparse_mqa.slots.copy_(
-                torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
-            )
-            meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+            if self.shards is None:
+                page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
+                phys_page = meta.sparse_mqa.page_table[0].index_select(0, page_col).to(torch.int64)
+                valid_pos = live & (phys_page >= 0)
+                global_pos = torch.where(valid_pos, pos, -1)
+                meta.sparse_mqa.positions.copy_(global_pos)
+                meta.sparse_mqa.slots.copy_(
+                    torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+                )
+                meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+                if meta.sparse_mqa.local_positions is not None:
+                    meta.sparse_mqa.local_positions.copy_(global_pos)
+            else:
+                local_pos = pos.clamp(min=0) // self.shards.world
+                page_col = (local_pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
+                phys_page = meta.sparse_mqa.page_table[0].index_select(0, page_col).to(torch.int64)
+                valid_pos = live & (phys_page >= 0)
+                global_pos = torch.where(valid_pos, pos, -1)
+                meta.sparse_mqa.positions.copy_(global_pos)
+                meta.sparse_mqa.slots.copy_(self.shards.token_slots(global_pos, meta.sparse_mqa.page_table[:1]))
+                local_lens = torch.where(valid_pos, self.shards.local_tokens(pos + 1).to(torch.int32), 0)
+                meta.sparse_mqa.cache_lengths.copy_(local_lens)
+                if meta.sparse_mqa.local_positions is not None:
+                    meta.sparse_mqa.local_positions.copy_(local_lens.to(torch.int64) - 1)
             tok_i64 = torch.where(live, b.token_ids[: self.tokens], 0)
             self.token_ids_i64.copy_(tok_i64)
             meta.token_ids.copy_(tok_i64.to(torch.int32))
@@ -541,16 +572,34 @@ class _Mistral5Batch:
             row_idx = (offsets[:, None] >= ends[None, :]).sum(1).clamp_max(self.rows - 1)
             live = offsets < ends[-1]
             pos = positions[row_idx]
-            page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
-            phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
-            valid_pos = live & (phys_page >= 0)
             meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
             meta.sparse_mqa.request_ids.copy_(row_idx.to(torch.int32))
-            meta.sparse_mqa.positions.copy_(torch.where(valid_pos, pos, -1))
-            meta.sparse_mqa.slots.copy_(
-                torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
-            )
-            meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+            if self.shards is None:
+                page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
+                phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
+                valid_pos = live & (phys_page >= 0)
+                global_pos = torch.where(valid_pos, pos, -1)
+                meta.sparse_mqa.positions.copy_(global_pos)
+                meta.sparse_mqa.slots.copy_(
+                    torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+                )
+                meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+                if meta.sparse_mqa.local_positions is not None:
+                    meta.sparse_mqa.local_positions.copy_(global_pos)
+            else:
+                local_pos = pos.clamp(min=0) // self.shards.world
+                page_col = (local_pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
+                phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
+                valid_pos = live & (phys_page >= 0)
+                global_pos = torch.where(valid_pos, pos, -1)
+                meta.sparse_mqa.positions.copy_(global_pos)
+                meta.sparse_mqa.slots.copy_(
+                    self.shards.token_slots(global_pos, meta.sparse_mqa.token_page_table)
+                )
+                local_lens = torch.where(valid_pos, self.shards.local_tokens(pos + 1).to(torch.int32), 0)
+                meta.sparse_mqa.cache_lengths.copy_(local_lens)
+                if meta.sparse_mqa.local_positions is not None:
+                    meta.sparse_mqa.local_positions.copy_(local_lens.to(torch.int64) - 1)
             tok_i64 = torch.where(valid_pos, pending_tokens[row_idx], 0)
             self.token_ids_i64.copy_(tok_i64)
             meta.token_ids.copy_(tok_i64.to(torch.int32))
@@ -808,6 +857,8 @@ class _SpeculativeContext:
         max_batch_size: int,
         max_draft_tokens: int,
         stream_overlap: bool,
+        context: ContextParallel | None = None,
+        page_tokens: int = PAGE_TOKENS,
     ) -> None:
         device = pool.backing.device
         blocks = int(inputs.page_tables.shape[1])
@@ -825,6 +876,9 @@ class _SpeculativeContext:
         self.coordinator = coordinator
         self.max_width = int(max_draft_tokens) + 1
         self.stream_overlap = stream_overlap
+        self.context = context
+        self.shards = None if context is None else context.shards
+        self.page_tokens = page_tokens
         self.collectives = dict(
             runtime=runtime,
             vocabulary_runtime=vocabulary_runtime,
@@ -879,6 +933,7 @@ class _SpeculativeContext:
             vocab_all_gather=None if self.mtp_collectives is None else self.mtp_collectives.vocab_all_gather,
             prefill_compute_logits=False,
             name="mistral5.mtp",
+            context=context,
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
@@ -948,6 +1003,7 @@ class _PreparedSpeculativeRound:
             runtime=ctx.runtime,
             vocabulary_runtime=ctx.vocabulary_runtime,
             coordinator=ctx.coordinator,
+            context=ctx.context,
         )
         self.conv_state = ctx.conv_state_for_batch(batch, width)
         self.validate_meta = Mistral5Metadata.allocate(batch, batch, blocks, device)
@@ -958,6 +1014,7 @@ class _PreparedSpeculativeRound:
             mode="decode",
             shard=ctx.weights.shard,
             pages=ctx.pool.memory_capacity[1:],
+            shards=ctx.shards,
         )
         val_buf = torch.zeros((1, max(8, 2 * ctx.requests.capacity)), dtype=torch.bfloat16, device=device)
         self.validation = PreparedAllReduce(
@@ -1084,7 +1141,9 @@ class _PreparedSpeculativeRound:
         d = mtp._decode
         b = self.batch
         src_pages = int(page_tables.shape[1])
-        meta = MTPMetadata.for_decode_batch(positions, page_tables, active_mask=active_mask)
+        meta = MTPMetadata.for_decode_batch(
+            positions, page_tables, active_mask=active_mask, shards=self.ctx.shards
+        )
 
         d.token_ids[:b].copy_(tokens)
         d.input_hidden[:b].copy_(hidden)
@@ -1145,17 +1204,32 @@ class _PreparedSpeculativeRound:
         col_idx = (offsets - starts[row_idx]).long()
         live = offsets < ends[-1]
         pos = before[row_idx] + col_idx
-        page_col = (pos // PAGE_TOKENS).clamp(0, blocks - 1)
-        phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
-        valid_pos = live & (phys_page >= 0)
-
         meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
         meta.sparse_mqa.request_ids.copy_(row_idx.to(torch.int32))
-        meta.sparse_mqa.positions.copy_(torch.where(valid_pos, pos, -1))
-        meta.sparse_mqa.slots.copy_(
-            torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
-        )
-        meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+        if ctx.shards is None:
+            page_col = (pos // PAGE_TOKENS).clamp(0, blocks - 1)
+            phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
+            valid_pos = live & (phys_page >= 0)
+            global_pos = torch.where(valid_pos, pos, -1)
+            meta.sparse_mqa.positions.copy_(global_pos)
+            meta.sparse_mqa.slots.copy_(
+                torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+            )
+            meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+            if meta.sparse_mqa.local_positions is not None:
+                meta.sparse_mqa.local_positions.copy_(global_pos)
+        else:
+            local_pos = pos.clamp(min=0) // ctx.shards.world
+            page_col = (local_pos // PAGE_TOKENS).clamp(0, blocks - 1)
+            phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
+            valid_pos = live & (phys_page >= 0)
+            global_pos = torch.where(valid_pos, pos, -1)
+            meta.sparse_mqa.positions.copy_(global_pos)
+            meta.sparse_mqa.slots.copy_(ctx.shards.token_slots(global_pos, meta.sparse_mqa.token_page_table))
+            local_lens = torch.where(valid_pos, ctx.shards.local_tokens(pos + 1).to(torch.int32), 0)
+            meta.sparse_mqa.cache_lengths.copy_(local_lens)
+            if meta.sparse_mqa.local_positions is not None:
+                meta.sparse_mqa.local_positions.copy_(local_lens.to(torch.int64) - 1)
 
         flat_src = (row_idx.long() * w + col_idx).clamp(0, b * w - 1)
         tok_i64 = torch.where(valid_pos, candidates.reshape(-1)[flat_src], 0)
@@ -1178,16 +1252,17 @@ class _PreparedSpeculativeRound:
         present_row = self.validator.present_rows()
         before_req = ctx.requests.consumed_tokens[safe]
         end = before_req + limits
-        bad = (limits < 1) | (limits > w) | (end > ctx.inputs.page_tables.shape[1] * PAGE_TOKENS)
+        pt = ctx.page_tokens
+        bad = (limits < 1) | (limits > w) | (end > ctx.inputs.page_tables.shape[1] * pt)
         pages = ctx.inputs.page_tables[safe]
         block_ids = torch.arange(pages.shape[1], device=device)
-        required = block_ids < (end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
+        required = block_ids < (end[:, None] + pt - 1) // pt
         bad |= (required & ((pages < 0) | (pages >= self.validator.pages))).any(1)
         draft_start = (before_req - 1).clamp_min(0)
         draft_end = draft_start + limits
-        bad |= draft_end > ctx.draft_tables.shape[1] * PAGE_TOKENS
+        bad |= draft_end > ctx.draft_tables.shape[1] * pt
         draft_pages = ctx.draft_tables[safe]
-        draft_required = block_ids < (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
+        draft_required = block_ids < (draft_end[:, None] + pt - 1) // pt
         bad |= (draft_required & ((draft_pages < 0) | (draft_pages >= self.validator.pages))).any(1)
         bad = present_row & bad
         slot_ids = torch.arange(ctx.requests.capacity, device=device)
@@ -1504,7 +1579,7 @@ def _prepare_rank_body(
         slots = config.request_capacity
         state_rows = snapshots + slots
         pages = config.preparation_pages if core_storage is not None else config.page_capacity
-        blocks = config.context // PAGE_TOKENS
+        blocks = config.context // config.page_tokens
         total_device_bytes = torch.cuda.mem_get_info(device)[1]
         max_cache_pages = minimum_across_ranks(total_device_bytes // bytes_per_page, group)
         max_state_rows = minimum_across_ranks(max(state_rows + 1, total_device_bytes // layout.row_bytes), group)
@@ -1540,11 +1615,20 @@ def _prepare_rank_body(
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = vocabulary_collective = None
+        context: ContextParallel | None = None
         sample_rows = _sample_rows(config, slots)
         max_absorb_tokens = _max_absorb_tokens(config, slots)
         max_tokens = max(config.prefill_chunk_size, sample_rows)
+        exchange_rows = min(SLICE_ROWS, max_tokens)
         if coordinator is not None and coordinator.spans_hosts:
             gather_bytes = sample_rows * (VOCABULARY // shard.world_size) * 4
+            if config.context_parallel:
+                gather_bytes = max(
+                    gather_bytes,
+                    exchange_rows * (model_cfg.n_heads // shard.world_size) * model_cfg.head_dim * 2,
+                    exchange_rows * pack_width(shard.world_size, model_cfg.n_heads, model_cfg.head_dim) * 2,
+                    exchange_rows * 4 * model_cfg.dsa.topk * 2,
+                )
             collective = vocabulary_collective = create_roce_runtime(
                 group,
                 device,
@@ -1557,6 +1641,15 @@ def _prepare_rank_body(
                 core_storage=core_storage,
             )
             cleanup.collectives.append(collective)
+            if config.context_parallel:
+                shards = ContextShards.on(rank, shard.world_size, device)
+                context = ContextParallel(
+                    shards=shards,
+                    heads=collective,
+                    candidates=collective,
+                    coordinator=coordinator,
+                    remote=True,
+                )
         elif group is not None:
             collective = create_all_reduce_runtime(
                 group,
@@ -1575,7 +1668,34 @@ def _prepare_rank_body(
                 ipc=ipc,
             )
             cleanup.collectives.append(vocabulary_collective)
+            if config.context_parallel:
+                shards = ContextShards.on(rank, shard.world_size, device)
+                head_runtime = create_head_exchange(
+                    group,
+                    device,
+                    max_rows=exchange_rows,
+                    heads=model_cfg.n_heads,
+                    head_dim=model_cfg.head_dim,
+                    ipc=ipc,
+                )
+                cleanup.collectives.append(head_runtime)
+                cand_runtime = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=exchange_rows,
+                    columns=4 * model_cfg.dsa.topk * shard.world_size,
+                    ipc=ipc,
+                )
+                cleanup.collectives.append(cand_runtime)
+                context = ContextParallel(
+                    shards=shards,
+                    heads=head_runtime,
+                    candidates=cand_runtime,
+                    coordinator=coordinator,
+                    remote=False,
+                )
 
+        dcp_shards = None if context is None else context.shards
         tuning_payload = {
             "params": json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
             "headers": [s.header_sha256 for s in manifest.shards],
@@ -1583,6 +1703,7 @@ def _prepare_rank_body(
             "contract": "mistral5.graph-inputs.v1",
             "vision": not config.language_model_only,
             "mtp": config.mtp,
+            "context_parallel": config.context_parallel,
         }
         identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
@@ -1601,7 +1722,18 @@ def _prepare_rank_body(
         )
         session.__enter__()
         cleanup.session = session
-        workspaces = DecoderWorkspaces.create(device, stream_overlap=config.stream_overlap, runtime=collective)
+        min_reserve_sms = 0
+        if config.stream_overlap and context is not None:
+            min_reserve_sms = max(
+                _collective_reserve_sms(context.heads),
+                _collective_reserve_sms(context.candidates),
+            )
+        workspaces = DecoderWorkspaces.create(
+            device,
+            stream_overlap=config.stream_overlap,
+            runtime=collective,
+            min_reserve_sms=min_reserve_sms,
+        )
         session.register_scratch(workspaces.main)
         if config.stream_overlap:
             session.add_auxiliary_streams(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
@@ -1657,6 +1789,8 @@ def _prepare_rank_body(
                 max_batch_size=slots,
                 max_draft_tokens=config.max_draft_tokens,
                 stream_overlap=config.stream_overlap,
+                context=context,
+                page_tokens=config.page_tokens,
             )
             buffers["draft_page_tables"] = spec_ctx.draft_tables
 
@@ -1755,6 +1889,7 @@ def _prepare_rank_body(
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
+                context=context,
             )
             cleanup.decoders.append(decoder)
             zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
@@ -1766,6 +1901,7 @@ def _prepare_rank_body(
                 shard=shard,
                 pages=pool.memory_capacity[1:],
                 validate_prefill=None if vision_state is None else vision_state.validate_prefill,
+                shards=dcp_shards,
             )
             generation = _PreparedTextGeneration(
                 decoder,
@@ -1816,6 +1952,7 @@ def _prepare_rank_body(
                         runtime=collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator,
+                        context=context,
                     )
                     decode_decoders[b_cap] = decoder
                     cleanup.decoders.append(decoder)
@@ -1827,6 +1964,7 @@ def _prepare_rank_body(
                         mode="decode",
                         shard=shard,
                         pages=pool.memory_capacity[1:],
+                        shards=dcp_shards,
                     )
                     generation = _PreparedTextGeneration(
                         decoder,
@@ -1902,6 +2040,7 @@ def _prepare_rank_body(
                         capacity=b_cap,
                         admission_buffers=admission,
                         draft_tables=spec_ctx.draft_tables if (enabled and spec_ctx is not None) else None,
+                        page_tokens=config.page_tokens,
                     )
                     m_fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(
@@ -1990,7 +2129,7 @@ def _prepare_rank_body(
         vocabulary=VOCABULARY,
         draft_lag=1 if config.mtp else None,
         include_vision=not config.language_model_only,
-        page_tokens=PAGE_TOKENS,
+        page_tokens=config.page_tokens,
     )
     server_config: dict[str, object] = {
         "identity": identity,
@@ -2000,7 +2139,7 @@ def _prepare_rank_body(
         "pages": pages,
         "state_rows": state_rows,
         "snapshots": snapshots,
-        "page_tokens": PAGE_TOKENS,
+        "page_tokens": config.page_tokens,
         "frontend": frontend_settings,
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
         "assets": assets,
@@ -2029,7 +2168,7 @@ def _prepare_rank_body(
         "state_row_bytes": layout.row_bytes,
         "pages": pages,
         "page_bytes": bytes_per_page,
-        "page_tokens": PAGE_TOKENS,
+        "page_tokens": config.page_tokens,
         "kv_bytes": pages * bytes_per_page,
         "completion_output_bytes": completion.nbytes,
         "operator_scratch_bytes": workspaces.total_bytes,
@@ -2080,8 +2219,9 @@ def _prepare_rank_body(
             )
         )
     )
+    dcp_collectives = () if context is None else (context.heads, context.candidates)
     close_resources = tuple(
-        c for c in dict.fromkeys((*decoders, vocabulary_collective, collective)) if c is not None
+        c for c in dict.fromkeys((*decoders, *dcp_collectives, vocabulary_collective, collective)) if c is not None
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,
@@ -2113,6 +2253,7 @@ def _prepare_rank_body(
             coordinator,
             collective,
             vocabulary_collective,
+            context,
             spec_ctx,
             vision_state,
             vision_inputs,

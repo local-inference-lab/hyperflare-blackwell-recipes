@@ -41,7 +41,9 @@ from b12x.attention.qsa import split_row_limit
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, compile_only_launches
 
+from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import (
     QuantizedProjection,
@@ -55,6 +57,15 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import DSAConfig, Mistral5Config, MTPConfig
+from .dcp import (
+    SLICE_ROWS,
+    ContextParallel,
+    ContextShards,
+    merge_owned_topk,
+    pack_candidates,
+    prepare_merge_owned_topk,
+    prepare_pack_candidates,
+)
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
 
@@ -418,6 +429,7 @@ def _init_rollout_state_kernel(
     work_slots_ptr,
     work_cache_lens_ptr,
     work_page_table_ptr,
+    rank_ptr,
     src_hidden_stride,
     src_pt_stride,
     work_pt_stride,
@@ -427,6 +439,7 @@ def _init_rollout_state_kernel(
     SRC_PAGES: tl.constexpr,
     MAX_PAGES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    WORLD: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_P: tl.constexpr,
 ):
@@ -441,7 +454,17 @@ def _init_rollout_state_kernel(
     tok = tl.load(src_tokens_ptr + row, mask=active, other=0).to(tl.int64)
     tl.store(work_tokens_ptr + row, tl.where(active, tok, 0))
     tl.store(work_positions_ptr + row, tl.where(active, pos, -1))
-    tl.store(work_cache_lens_ptr + row, tl.where(active, (pos + 1).to(tl.int32), 0))
+    if WORLD > 1:
+        rank = tl.load(rank_ptr).to(tl.int64)
+        length = pos + 1
+        local_len = length // WORLD + ((length % WORLD) > rank).to(tl.int64)
+        local_pos = pos // WORLD
+        owned = active & ((pos % WORLD) == rank)
+    else:
+        local_len = pos + 1
+        local_pos = pos
+        owned = active
+    tl.store(work_cache_lens_ptr + row, tl.where(active, local_len.to(tl.int32), 0))
 
     # Copy page table row into fixed work_page_table.
     for p0 in tl.range(0, MAX_PAGES, BLOCK_P):
@@ -451,10 +474,10 @@ def _init_rollout_state_kernel(
         page_val = tl.load(src_page_table_ptr + row * src_pt_stride + p, mask=p_in_src, other=-1)
         tl.store(work_page_table_ptr + row * work_pt_stride + p, tl.where(p_in_src, page_val, -1), mask=p_in_dst)
 
-    page_col = pos // PAGE_SIZE
-    valid_page_col = active & (page_col >= 0) & (page_col < SRC_PAGES)
+    page_col = local_pos // PAGE_SIZE
+    valid_page_col = owned & (page_col >= 0) & (page_col < SRC_PAGES)
     phys_page = tl.load(src_page_table_ptr + row * src_pt_stride + page_col, mask=valid_page_col, other=-1).to(tl.int64)
-    slot = tl.where(valid_page_col & (phys_page >= 0), phys_page * PAGE_SIZE + (pos % PAGE_SIZE), -1)
+    slot = tl.where(valid_page_col & (phys_page >= 0), phys_page * PAGE_SIZE + (local_pos % PAGE_SIZE), -1)
     tl.store(work_slots_ptr + row, slot)
 
     cols = tl.arange(0, BLOCK_D)
@@ -475,6 +498,7 @@ def _advance_rollout_step_kernel(
     work_page_table_ptr,
     out_tokens_ptr,
     out_hidden_ptr,
+    rank_ptr,
     out_tokens_row_stride,
     out_hidden_row_stride,
     out_hidden_step_stride,
@@ -485,6 +509,7 @@ def _advance_rollout_step_kernel(
     DIM: tl.constexpr,
     MAX_PAGES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    WORLD: tl.constexpr,
     ADVANCE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -511,16 +536,26 @@ def _advance_rollout_step_kernel(
     if ADVANCE:
         next_pos = tl.where(active, pos + 1, -1)
         tl.store(work_positions_ptr + row, next_pos)
-        tl.store(work_cache_lens_ptr + row, tl.where(active, (next_pos + 1).to(tl.int32), 0))
+        if WORLD > 1:
+            rank = tl.load(rank_ptr).to(tl.int64)
+            next_len = next_pos + 1
+            local_len = next_len // WORLD + ((next_len % WORLD) > rank).to(tl.int64)
+            local_pos = next_pos // WORLD
+            owned = active & ((next_pos % WORLD) == rank)
+        else:
+            local_len = next_pos + 1
+            local_pos = next_pos
+            owned = active
+        tl.store(work_cache_lens_ptr + row, tl.where(active, local_len.to(tl.int32), 0))
         tl.store(work_tokens_ptr + row, tl.where(active, tok, 0))
         tl.store(work_hidden_ptr + row * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
-        page_col = next_pos // PAGE_SIZE
-        valid_col = active & (page_col >= 0) & (page_col < MAX_PAGES)
+        page_col = local_pos // PAGE_SIZE
+        valid_col = owned & (page_col >= 0) & (page_col < MAX_PAGES)
         phys_page = tl.load(work_page_table_ptr + row * work_pt_stride + page_col, mask=valid_col, other=-1).to(
             tl.int64
         )
-        slot = tl.where(valid_col & (phys_page >= 0), phys_page * PAGE_SIZE + (next_pos % PAGE_SIZE), -1)
+        slot = tl.where(valid_col & (phys_page >= 0), phys_page * PAGE_SIZE + (local_pos % PAGE_SIZE), -1)
         tl.store(work_slots_ptr + row, slot)
 
 
@@ -534,6 +569,7 @@ def _pack_absorb_batch_kernel(
     dst_tokens_ptr,
     dst_hidden_ptr,
     dst_slots_ptr,
+    rank_ptr,
     src_tok_row_stride,
     src_tok_col_stride,
     src_hid_row_stride,
@@ -545,6 +581,7 @@ def _pack_absorb_batch_kernel(
     DIM: tl.constexpr,
     MAX_PAGES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    WORLD: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     """Flatten batched accepted (token, target_hidden) pairs and compute physical KV/index slots."""
@@ -562,10 +599,17 @@ def _pack_absorb_batch_kernel(
     tok = tl.load(src_tokens_ptr + b * src_tok_row_stride + j * src_tok_col_stride, mask=active, other=0).to(tl.int64)
     tl.store(dst_tokens_ptr + flat, tl.where(active, tok, 0))
 
-    page_col = pos // PAGE_SIZE
-    valid_col = active & (page_col >= 0) & (page_col < MAX_PAGES)
+    if WORLD > 1:
+        rank = tl.load(rank_ptr).to(tl.int64)
+        owned = active & ((pos % WORLD) == rank)
+        local_pos = pos // WORLD
+    else:
+        owned = active
+        local_pos = pos
+    page_col = local_pos // PAGE_SIZE
+    valid_col = owned & (page_col >= 0) & (page_col < MAX_PAGES)
     phys_page = tl.load(page_tables_ptr + b * pt_row_stride + page_col, mask=valid_col, other=-1).to(tl.int64)
-    slot = tl.where(valid_col & (phys_page >= 0), phys_page * PAGE_SIZE + (pos % PAGE_SIZE), -1)
+    slot = tl.where(valid_col & (phys_page >= 0), phys_page * PAGE_SIZE + (local_pos % PAGE_SIZE), -1)
     tl.store(dst_slots_ptr + flat, slot)
 
     cols = tl.arange(0, BLOCK_D)
@@ -757,6 +801,7 @@ class MTPMetadata:
         page_tables: torch.Tensor,
         *,
         active_mask: torch.Tensor | None = None,
+        shards: ContextShards | None = None,
     ) -> MTPMetadata:
         """Construct decode metadata for a batch of single-token MTP queries."""
         if positions.ndim != 1 or page_tables.ndim != 2 or positions.shape[0] != page_tables.shape[0]:
@@ -768,11 +813,27 @@ class MTPMetadata:
             pos = torch.where(active_mask.to(device=dev, dtype=torch.bool), pos, torch.full_like(pos, -1))
         pt = page_tables.to(dtype=torch.int32, device=dev).contiguous()
         active = pos >= 0
-        page_col = (pos // MTP_PAGE_SIZE).clamp(0, max_pages - 1)
-        phys_page = pt.gather(1, page_col.unsqueeze(1)).squeeze(1).to(torch.int64)
-        valid = active & (pos // MTP_PAGE_SIZE < max_pages) & (phys_page >= 0)
-        slot_mapping = torch.where(valid, phys_page * MTP_PAGE_SIZE + (pos % MTP_PAGE_SIZE), torch.full_like(pos, -1))
-        cache_lengths = torch.where(valid, (pos + 1).to(torch.int32), torch.zeros(batch, dtype=torch.int32, device=dev))
+        if shards is None:
+            page_col = (pos // MTP_PAGE_SIZE).clamp(0, max_pages - 1)
+            phys_page = pt.gather(1, page_col.unsqueeze(1)).squeeze(1).to(torch.int64)
+            valid = active & (pos // MTP_PAGE_SIZE < max_pages) & (phys_page >= 0)
+            slot_mapping = torch.where(
+                valid, phys_page * MTP_PAGE_SIZE + (pos % MTP_PAGE_SIZE), torch.full_like(pos, -1)
+            )
+            cache_lengths = torch.where(
+                valid, (pos + 1).to(torch.int32), torch.zeros(batch, dtype=torch.int32, device=dev)
+            )
+        else:
+            local_pos = pos.clamp(min=0) // shards.world
+            page_col = (local_pos // MTP_PAGE_SIZE).clamp(0, max_pages - 1)
+            phys_page = pt.gather(1, page_col.unsqueeze(1)).squeeze(1).to(torch.int64)
+            valid = active & ((local_pos // MTP_PAGE_SIZE) < max_pages) & (phys_page >= 0)
+            slot_mapping = shards.token_slots(torch.where(valid, pos, -1), pt)
+            cache_lengths = torch.where(
+                valid,
+                shards.local_tokens(pos + 1).to(torch.int32),
+                torch.zeros(batch, dtype=torch.int32, device=dev),
+            )
         request_ids = torch.arange(batch, dtype=torch.int32, device=dev)
         return cls(
             positions=pos,
@@ -1167,9 +1228,11 @@ class _MTPLane(_MTPCacheWriteLane):
         all_reduce: Callable[[torch.Tensor], torch.Tensor] | None,
         activation_mode: str,
         name: str,
+        context: ContextParallel | None = None,
     ) -> None:
         self.mode = mode
         self.max_pages = max_pages
+        self.context = context
         device = pool.device
         self.metadata = MTPMetadata.allocate(
             rows, max_pages, device, batch=rows if mode == "decode" else 1
@@ -1207,8 +1270,8 @@ class _MTPLane(_MTPCacheWriteLane):
         assert isinstance(weights.ffn, LatentMoEWeights)
 
         self.softmax_scale = head_dim**-0.5
-        self.splits = _select_qsa_splits(rows, kv_heads=1, selection_width=topk)
         self.direct_kv_warps = 2
+        total_q_heads = config.n_heads
 
         self.shortcut_in = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
         self.q_contig = torch.zeros((rows, local_q_heads, head_dim), dtype=torch.bfloat16, device=device)
@@ -1221,16 +1284,62 @@ class _MTPLane(_MTPCacheWriteLane):
         self.query_weights = torch.zeros((rows, idx_heads), dtype=torch.float32, device=device)
         self.selected_positions = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
 
-        self.partial_output = (
-            torch.zeros((rows, self.splits, local_q_heads, head_dim), dtype=torch.float32, device=device)
-            if self.splits > 1
-            else None
-        )
-        self.partial_lse = (
-            torch.zeros((rows, self.splits, local_q_heads), dtype=torch.float32, device=device)
-            if self.splits > 1
-            else None
-        )
+        if context is None:
+            self.splits = _select_qsa_splits(rows, kv_heads=1, selection_width=topk)
+            self.partial_output = (
+                torch.zeros((rows, self.splits, local_q_heads, head_dim), dtype=torch.float32, device=device)
+                if self.splits > 1
+                else None
+            )
+            self.partial_lse = (
+                torch.zeros((rows, self.splits, local_q_heads), dtype=torch.float32, device=device)
+                if self.splits > 1
+                else None
+            )
+            self.selected_scores = None
+            self.packed_candidates = None
+            self.gathered_candidates = None
+            self.q_gathered = None
+            self.attn_partial_out = None
+            self.attn_lse = None
+            self.local_query_positions = None
+            self.exchange_send = None
+            self.exchange_received = None
+        else:
+            slice_cap = min(rows, SLICE_ROWS)
+            slice_counts = sorted({end - start for start, end in context.slices(rows)})
+            max_splits = max(_select_qsa_splits(c, kv_heads=1, selection_width=topk) for c in slice_counts)
+            self.splits = max_splits
+            self.partial_output = (
+                torch.zeros((slice_cap, max_splits, total_q_heads, head_dim), dtype=torch.float32, device=device)
+                if max_splits > 1
+                else None
+            )
+            self.partial_lse = (
+                torch.zeros((slice_cap, max_splits, total_q_heads), dtype=torch.float32, device=device)
+                if max_splits > 1
+                else None
+            )
+            self.selected_scores = torch.zeros((rows, topk), dtype=torch.float32, device=device)
+            self.packed_candidates = torch.zeros((slice_cap, topk), dtype=torch.int64, device=device)
+            self.gathered_candidates = torch.zeros(
+                (slice_cap, context.shards.world * topk), dtype=torch.int64, device=device
+            )
+            self.q_gathered = torch.zeros((slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+            self.attn_partial_out = torch.zeros(
+                (slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device
+            )
+            self.attn_lse = torch.zeros((slice_cap, total_q_heads), dtype=torch.float32, device=device)
+            self.local_query_positions = torch.full((rows,), -1, dtype=torch.int64, device=device)
+            if context.remote:
+                width = pack_width(context.shards.world, total_q_heads, head_dim)
+                self.exchange_send = torch.zeros((slice_cap, width), dtype=torch.bfloat16, device=device)
+                self.exchange_received = torch.zeros(
+                    (slice_cap, context.shards.world * width), dtype=torch.bfloat16, device=device
+                )
+            else:
+                self.exchange_send = None
+                self.exchange_received = None
 
         self.router_logits = torch.zeros((rows, moe_cfg.num_experts), dtype=torch.float32, device=device)
         self.topk_ids = torch.zeros((rows, moe_cfg.num_experts_per_tok), dtype=torch.int32, device=device)
@@ -1350,17 +1459,103 @@ class _MTPLane(_MTPCacheWriteLane):
             session=session,
             name=f"{name}.dsa",
             workspace=workspace,
+            scores=self.selected_scores,
         )
 
-        # Precompile BF16 QSA sparse MQA kernels into frozen raw carriers.
-        with compile_only_launches():
-            self._qsa_programs = qsa.compile_sparse_paged_gqa(
-                query=self.q_contig,
-                key_cache=pool.key_cache,
-                value_cache=pool.value_cache,
-                request_ids=self.metadata.request_ids,
-                selected_positions=self.selected_positions,
-                direct_kv_warps=self.direct_kv_warps,
+        self._dcp_cand_gathers: tuple[tuple[int, int, PreparedAllGather], ...] = ()
+        self._dcp_attn_slices: tuple[tuple[int, int, PreparedAllGather, int, dict, PreparedLseReduceScatter], ...] = ()
+        self._dcp_pack_compiled = None
+        self._dcp_pack_opts = None
+        self._dcp_merge_compiled = None
+        self._dcp_merge_opts = None
+        self._qsa_programs = None
+
+        if context is None:
+            # Precompile BF16 QSA sparse MQA kernels into frozen raw carriers.
+            with compile_only_launches():
+                self._qsa_programs = qsa.compile_sparse_paged_gqa(
+                    query=self.q_contig,
+                    key_cache=pool.key_cache,
+                    value_cache=pool.value_cache,
+                    request_ids=self.metadata.request_ids,
+                    selected_positions=self.selected_positions,
+                    direct_kv_warps=self.direct_kv_warps,
+                )
+        else:
+            assert self.selected_scores is not None
+            assert self.packed_candidates is not None and self.gathered_candidates is not None
+            assert self.q_gathered is not None and self.attn_partial_out is not None and self.attn_lse is not None
+            world = context.shards.world
+            cand_gathers = []
+            attn_slices = []
+            compiled_qsa_by_count: dict[int, dict] = {}
+            for start, end in context.slices(rows):
+                count = end - start
+                packed_bf16 = self.packed_candidates[:count].view(torch.bfloat16).view(count, 4 * topk)
+                gathered_bf16 = self.gathered_candidates[:count].view(torch.bfloat16).view(count, 4 * topk * world)
+                cand_g = PreparedAllGather(
+                    packed_bf16,
+                    gathered_bf16,
+                    runtime=context.candidates,
+                    session=session,
+                    coordinator=context.coordinator,
+                    name=f"{name}.dcp_candidates{start}",
+                )
+                cand_gathers.append((start, end, cand_g))
+
+                q_g = PreparedAllGather(
+                    self.q_contig[start:end].view(count, -1),
+                    self.q_gathered[:count].view(count, -1),
+                    runtime=context.heads,
+                    session=session,
+                    coordinator=context.coordinator,
+                    name=f"{name}.dcp_gather_q{start}",
+                )
+                if count not in compiled_qsa_by_count:
+                    with compile_only_launches():
+                        compiled_qsa_by_count[count] = qsa.compile_sparse_paged_gqa(
+                            query=self.q_gathered[:count],
+                            key_cache=pool.key_cache,
+                            value_cache=pool.value_cache,
+                            request_ids=self.metadata.request_ids[start:end],
+                            selected_positions=self.selected_positions[start:end],
+                            direct_kv_warps=self.direct_kv_warps,
+                            return_lse=True,
+                        )
+                remote_kwargs = (
+                    {}
+                    if not context.remote
+                    else {
+                        "rank": context.shards.index,
+                        "staging": (self.exchange_send[:count], self.exchange_received[:count]),
+                    }
+                )
+                combine = PreparedLseReduceScatter(
+                    self.attn_partial_out[:count],
+                    self.attn_lse[:count],
+                    self.attn_heads_out[start:end],
+                    runtime=context.heads,
+                    session=session,
+                    coordinator=context.coordinator,
+                    name=f"{name}.dcp_combine{start}",
+                    **remote_kwargs,
+                )
+                slice_splits = _select_qsa_splits(count, kv_heads=1, selection_width=topk)
+                attn_slices.append((start, end, q_g, slice_splits, compiled_qsa_by_count[count], combine))
+            self._dcp_cand_gathers = tuple(cand_gathers)
+            self._dcp_attn_slices = tuple(attn_slices)
+            first_end = min(rows, int(self.packed_candidates.shape[0]))
+            self._dcp_pack_compiled, self._dcp_pack_opts = prepare_pack_candidates(
+                self.selected_positions[:first_end],
+                self.selected_scores[:first_end],
+                self.metadata.cache_lengths[:first_end],
+                self.packed_candidates[:first_end],
+                context.shards,
+            )
+            self._dcp_merge_compiled, self._dcp_merge_opts = prepare_merge_owned_topk(
+                self.gathered_candidates[:first_end],
+                self.selected_positions[:first_end],
+                context.shards,
             )
 
         dim_block = triton.next_power_of_2(dim)
@@ -1513,6 +1708,15 @@ class _MTPLane(_MTPCacheWriteLane):
             self.q_idx_fp8,
             self.query_weights,
             self.selected_positions,
+            self.selected_scores,
+            self.packed_candidates,
+            self.gathered_candidates,
+            self.q_gathered,
+            self.attn_partial_out,
+            self.attn_lse,
+            self.local_query_positions,
+            self.exchange_send,
+            self.exchange_received,
             self.partial_output,
             self.partial_lse,
             self.router_logits,
@@ -1592,6 +1796,30 @@ class _MTPLane(_MTPCacheWriteLane):
             **self._dsa_q_opts,
         )
         self.dsa()
+        if self.context is not None:
+            assert self.selected_scores is not None
+            assert self.packed_candidates is not None and self.gathered_candidates is not None
+            topk = self.dsa_cfg.topk
+            for start, end, cand_g in self._dcp_cand_gathers:
+                count = end - start
+                packed = self.packed_candidates[:count]
+                pack_candidates(
+                    self.selected_positions[start:end],
+                    self.selected_scores[start:end],
+                    self.metadata.cache_lengths[start:end],
+                    packed,
+                    self.context.shards,
+                    compiled=self._dcp_pack_compiled,
+                    options=self._dcp_pack_opts,
+                )
+                cand_g(packed.view(torch.bfloat16).view(count, 4 * topk))
+                merge_owned_topk(
+                    self.gathered_candidates[:count],
+                    self.selected_positions[start:end],
+                    self.context.shards,
+                    compiled=self._dcp_merge_compiled,
+                    options=self._dcp_merge_opts,
+                )
 
         # BF16 Sparse MQA over selected logical positions.
         launch_triton(
@@ -1601,23 +1829,56 @@ class _MTPLane(_MTPCacheWriteLane):
             self._extract_q_grid,
             **self._extract_q_opts,
         )
-        qsa.launch_sparse_paged_gqa(
-            query=self.q_contig,
-            key_cache=self.pool.key_cache,
-            value_cache=self.pool.value_cache,
-            block_table=self.metadata.page_table,
-            request_ids=self.metadata.request_ids,
-            selected_positions=self.selected_positions,
-            query_positions=self.metadata.positions,
-            output=self.attn_heads_out,
-            partial_output=self.partial_output,
-            partial_lse=self.partial_lse,
-            softmax_scale=self.softmax_scale,
-            block_n=16,
-            splits=self.splits,
-            direct_kv_warps=self.direct_kv_warps,
-            _prepared=self._qsa_programs,
-        )
+        if self.context is None:
+            qsa.launch_sparse_paged_gqa(
+                query=self.q_contig,
+                key_cache=self.pool.key_cache,
+                value_cache=self.pool.value_cache,
+                block_table=self.metadata.page_table,
+                request_ids=self.metadata.request_ids,
+                selected_positions=self.selected_positions,
+                query_positions=self.metadata.positions,
+                output=self.attn_heads_out,
+                partial_output=self.partial_output,
+                partial_lse=self.partial_lse,
+                softmax_scale=self.softmax_scale,
+                block_n=16,
+                splits=self.splits,
+                direct_kv_warps=self.direct_kv_warps,
+                _prepared=self._qsa_programs,
+            )
+        else:
+            assert (
+                self.q_gathered is not None
+                and self.attn_partial_out is not None
+                and self.attn_lse is not None
+                and self.local_query_positions is not None
+            )
+            self.local_query_positions.copy_(self.metadata.cache_lengths.to(torch.int64) - 1)
+            for start, end, q_g, slice_splits, qsa_progs, combine in self._dcp_attn_slices:
+                count = end - start
+                q_g(self.q_contig[start:end].view(count, -1))
+                p_out = None if slice_splits <= 1 else self.partial_output[:count, :slice_splits]
+                p_lse = None if slice_splits <= 1 else self.partial_lse[:count, :slice_splits]
+                qsa.launch_sparse_paged_gqa(
+                    query=self.q_gathered[:count],
+                    key_cache=self.pool.key_cache,
+                    value_cache=self.pool.value_cache,
+                    block_table=self.metadata.page_table,
+                    request_ids=self.metadata.request_ids[start:end],
+                    selected_positions=self.selected_positions[start:end],
+                    query_positions=self.local_query_positions[start:end],
+                    output=self.attn_partial_out[:count],
+                    output_lse=self.attn_lse[:count],
+                    partial_output=p_out,
+                    partial_lse=p_lse,
+                    softmax_scale=self.softmax_scale,
+                    block_n=16,
+                    splits=slice_splits,
+                    direct_kv_warps=self.direct_kv_warps,
+                    _prepared=qsa_progs,
+                )
+                combine(self.attn_partial_out[:count], self.attn_lse[:count])
         self.wo_proj(self.attn_heads_out.view(self.rows, self.q_size))
         self._reduce(self.attn_out)
 
@@ -1740,6 +2001,7 @@ class PreparedMistral5MTP:
         activation_mode: str = "quantized",
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
+        context: ContextParallel | None = None,
     ) -> None:
         if config.mtp is None:
             raise ValueError("Mistral5Config does not declare an MTP drafter")
@@ -1784,6 +2046,13 @@ class PreparedMistral5MTP:
         self.vocab_all_gather = vocab_all_gather
         self.sample_fn = sample_fn
         self.device = pool.device
+        self.context = context
+        self._dcp_world = 1 if context is None else context.shards.world
+        self._dcp_rank_index = (
+            torch.zeros((1,), dtype=torch.int64, device=self.device)
+            if context is None
+            else context.shards.index
+        )
 
         prepared_experts = _ensure_clamped_relu2_experts(weights.ffn.experts, config)
         self._prepared_experts = prepared_experts
@@ -1815,6 +2084,7 @@ class PreparedMistral5MTP:
             all_reduce=all_reduce,
             activation_mode=activation_mode,
             name=f"{name}.decode",
+            context=context,
         )
         self._prefill = _MTPLane(
             rows=self.max_prefill_tokens,
@@ -1834,6 +2104,7 @@ class PreparedMistral5MTP:
             all_reduce=all_reduce,
             activation_mode=activation_mode,
             name=f"{name}.prefill",
+            context=context,
         )
         self._absorb: _MTPCacheWriteLane | None = (
             _MTPCacheWriteLane(
@@ -1929,6 +2200,7 @@ class PreparedMistral5MTP:
                 SRC_PAGES=src_pages,
                 MAX_PAGES=self.max_pages_per_seq,
                 PAGE_SIZE=MTP_PAGE_SIZE,
+                WORLD=self._dcp_world,
                 BLOCK_D=block_d,
                 BLOCK_P=block_p,
                 num_warps=4,
@@ -1946,6 +2218,7 @@ class PreparedMistral5MTP:
                     d.metadata.slot_mapping,
                     d.metadata.cache_lengths,
                     d.metadata.page_table,
+                    self._dcp_rank_index,
                     d.input_hidden.stride(0),
                     d.metadata.page_table.stride(0),
                     d.metadata.page_table.stride(0),
@@ -1969,6 +2242,7 @@ class PreparedMistral5MTP:
                 DIM=self.config.dim,
                 MAX_PAGES=self.max_pages_per_seq,
                 PAGE_SIZE=MTP_PAGE_SIZE,
+                WORLD=self._dcp_world,
                 ADVANCE=advance,
                 BLOCK_D=block_d,
                 num_warps=4,
@@ -1987,6 +2261,7 @@ class PreparedMistral5MTP:
                     d.metadata.page_table,
                     self._rollout_draft_tokens,
                     self._rollout_hidden,
+                    self._dcp_rank_index,
                     self._rollout_draft_tokens.stride(0),
                     self._rollout_hidden.stride(0),
                     self._rollout_hidden.stride(1),
@@ -2054,9 +2329,10 @@ class PreparedMistral5MTP:
             raise ValueError(
                 f"page_table width {pages_avail} exceeds max_pages_per_seq {self.max_pages_per_seq}"
             )
-        if start_position + seq_len > pages_avail * MTP_PAGE_SIZE:
+        page_tokens = MTP_PAGE_SIZE if self.context is None else self.context.shards.page_tokens
+        if start_position + seq_len > pages_avail * page_tokens:
             raise ValueError(
-                f"Sequence extent {start_position + seq_len} exceeds page_table capacity {pages_avail * MTP_PAGE_SIZE}"
+                f"Sequence extent {start_position + seq_len} exceeds page_table capacity {pages_avail * page_tokens}"
             )
 
         lane = self._prefill
@@ -2088,15 +2364,20 @@ class PreparedMistral5MTP:
             count = min(chunk_cap, seq_len - offset)
             pos_start = start_position + offset
             pos_vec = torch.arange(pos_start, pos_start + count, dtype=torch.int64, device=self.device)
-            page_cols = pos_vec // MTP_PAGE_SIZE
-            phys_pages = pt_1d[page_cols].to(torch.int64)
-            slots = phys_pages * MTP_PAGE_SIZE + (pos_vec % MTP_PAGE_SIZE)
+            if self.context is None:
+                page_cols = pos_vec // MTP_PAGE_SIZE
+                phys_pages = pt_1d[page_cols].to(torch.int64)
+                slots = phys_pages * MTP_PAGE_SIZE + (pos_vec % MTP_PAGE_SIZE)
+                cache_lens = (pos_vec + 1).to(torch.int32)
+            else:
+                slots = self.context.shards.token_slots(pos_vec, lane.metadata.page_table[:1])
+                cache_lens = self.context.shards.local_tokens(pos_vec + 1).to(torch.int32)
 
             lane.token_ids[:count].copy_(tok_dev[offset : offset + count])
             lane.input_hidden[:count].copy_(hid_dev[offset : offset + count])
             lane.metadata.positions[:count].copy_(pos_vec)
             lane.metadata.slot_mapping[:count].copy_(slots)
-            lane.metadata.cache_lengths[:count].copy_((pos_vec + 1).to(torch.int32))
+            lane.metadata.cache_lengths[:count].copy_(cache_lens)
             if count < chunk_cap:
                 lane.token_ids[count:].zero_()
                 lane.input_hidden[count:].zero_()
@@ -2182,6 +2463,7 @@ class PreparedMistral5MTP:
                 DIM=self.config.dim,
                 MAX_PAGES=src_pages,
                 PAGE_SIZE=MTP_PAGE_SIZE,
+                WORLD=self._dcp_world,
                 BLOCK_D=triton.next_power_of_2(self.config.dim),
                 num_warps=4,
             )
@@ -2196,6 +2478,7 @@ class PreparedMistral5MTP:
                     lane.token_ids,
                     lane.input_hidden,
                     lane.slot_mapping,
+                    self._dcp_rank_index,
                     token_ids.stride(0),
                     token_ids.stride(1),
                     hidden_states.stride(0),
@@ -2220,6 +2503,7 @@ class PreparedMistral5MTP:
                 lane.token_ids,
                 lane.input_hidden,
                 lane.slot_mapping,
+                self._dcp_rank_index,
                 token_ids.stride(0),
                 token_ids.stride(1),
                 hidden_states.stride(0),
@@ -2385,6 +2669,7 @@ class PreparedMistral5MTP:
                 d.metadata.slot_mapping,
                 d.metadata.cache_lengths,
                 d.metadata.page_table,
+                self._dcp_rank_index,
                 hidden_states.stride(0),
                 page_table.stride(0),
                 d.metadata.page_table.stride(0),
@@ -2418,6 +2703,7 @@ class PreparedMistral5MTP:
                     d.metadata.page_table,
                     draft_dst,
                     hidden_dst,
+                    self._dcp_rank_index,
                     draft_dst.stride(0),
                     hidden_dst.stride(0),
                     hidden_dst.stride(1),

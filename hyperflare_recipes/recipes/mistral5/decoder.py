@@ -22,6 +22,7 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .attention import PreparedSparseMQA, SparseMQAMetadata, SparseMQAScratch
 from .config import FusedBlockSpec, Mistral5Config
+from .dcp import ContextParallel, ContextShards
 from .gdp import (
     GDPMetadata,
     GDPMultiLayerRecords,
@@ -169,6 +170,7 @@ class Mistral5Metadata:
         initial_state_slot: int | None = None,
         checkpoint_slot: int | None = None,
         checkpoint_offset: int | None = None,
+        shards: ContextShards | None = None,
     ) -> int:
         """Populate metadata buffers for one live sequence at ``start_pos``."""
         if isinstance(token_ids, torch.Tensor):
@@ -205,7 +207,8 @@ class Mistral5Metadata:
             self.gdp.checkpoint_offsets[0] = int(checkpoint_offset)
 
         total_len = start_pos + count
-        needed_pages = (total_len + PAGE_TOKENS - 1) // PAGE_TOKENS
+        page_tokens = PAGE_TOKENS if shards is None else shards.page_tokens
+        needed_pages = (total_len + page_tokens - 1) // page_tokens
         table_width = int(self.sparse_mqa.page_table.shape[1])
         if needed_pages > table_width:
             raise ValueError(f"Sequence length {total_len} needs {needed_pages} pages, exceeding table width {table_width}")
@@ -224,15 +227,27 @@ class Mistral5Metadata:
                 pages_t[:needed_pages].unsqueeze(0).expand(count, -1)
             )
         positions = torch.arange(start_pos, total_len, dtype=torch.int64, device=self.token_ids.device)
-        logical_pages = positions // PAGE_TOKENS
-        page_offsets = positions % PAGE_TOKENS
-        phys_pages = pages_t[logical_pages].to(torch.int64)
         self.sparse_mqa.request_ids[:count].zero_()
         self.sparse_mqa.positions[:count].copy_(positions)
-        self.sparse_mqa.slots[:count].copy_(phys_pages * PAGE_TOKENS + page_offsets)
-        self.sparse_mqa.cache_lengths[:count].copy_((positions + 1).to(torch.int32))
-        if self.sparse_mqa.active_width is not None:
-            self.sparse_mqa.active_width[0] = total_len
+        if shards is None:
+            logical_pages = positions // PAGE_TOKENS
+            page_offsets = positions % PAGE_TOKENS
+            phys_pages = pages_t[logical_pages].to(torch.int64)
+            self.sparse_mqa.slots[:count].copy_(phys_pages * PAGE_TOKENS + page_offsets)
+            self.sparse_mqa.cache_lengths[:count].copy_((positions + 1).to(torch.int32))
+            if self.sparse_mqa.local_positions is not None:
+                self.sparse_mqa.local_positions[:count].copy_(positions)
+            if self.sparse_mqa.active_width is not None:
+                self.sparse_mqa.active_width[0] = total_len
+        else:
+            self.sparse_mqa.slots[:count].copy_(shards.token_slots(positions, self.sparse_mqa.page_table[:1]))
+            local_lens = shards.local_tokens(positions + 1).to(torch.int32)
+            self.sparse_mqa.cache_lengths[:count].copy_(local_lens)
+            if self.sparse_mqa.local_positions is not None:
+                self.sparse_mqa.local_positions[:count].copy_(local_lens.to(torch.int64) - 1)
+            if self.sparse_mqa.active_width is not None:
+                total_t = torch.tensor([total_len], dtype=torch.int32, device=self.token_ids.device)
+                self.sparse_mqa.active_width.copy_(shards.local_tokens(total_t))
         if self.logit_row_indices is not None:
             self.logit_row_indices.fill_(count - 1)
         return count
@@ -269,6 +284,8 @@ class DecoderScratch:
         world_size: int = 1,
         logit_rows: int | None = None,
         compute_logits: bool = True,
+        context_parallel: bool = False,
+        remote: bool = False,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -318,7 +335,15 @@ class DecoderScratch:
             local_logits=local_logits,
             logits=logits,
             gdp=GDPScratch.allocate(tokens, dim, config.gdp, device, world_size=world_size),
-            sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
+            sparse_mqa=SparseMQAScratch.allocate(
+                tokens,
+                config,
+                device,
+                world_size=world_size,
+                has_indexer=True,
+                context_parallel=context_parallel,
+                remote=remote,
+            ),
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
             moe=LatentMoEScratch.allocate(tokens, dim, config.moe, device, world_size=world_size),
@@ -383,6 +408,7 @@ class PreparedMistral5Decoder:
         runtime=None,
         vocabulary_runtime=None,
         coordinator=None,
+        context: ContextParallel | None = None,
     ) -> None:
         if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"PreparedMistral5Decoder mode must be 'prefill', 'decode', or 'verify', got {mode!r}")
@@ -412,7 +438,14 @@ class PreparedMistral5Decoder:
             raise ValueError(
                 f"Decoder runtime world_size={self.world_size} disagrees with weights shard TP={weights.shard.world_size}"
             )
+        self.context = context
         moe_reserve_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
+        if self.stream_overlap and context is not None:
+            moe_reserve_sms = max(
+                moe_reserve_sms,
+                _collective_reserve_sms(context.heads),
+                _collective_reserve_sms(context.candidates),
+            )
         if moe_reserve_sms > 0 and isinstance(moe_workspace, ScratchArena):
             moe_workspace.require_reserve_sms(moe_reserve_sms)
 
@@ -425,6 +458,8 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
+                context_parallel=context is not None,
+                remote=False if context is None else context.remote,
             )
             if scratch is None
             else scratch
@@ -574,6 +609,7 @@ class PreparedMistral5Decoder:
                     activation_mode=activation_mode,
                     runtime=runtime,
                     coordinator=coordinator,
+                    context=context,
                 )
 
             mixer_write_ffn_read: PreparedWideWriteDualRead | None = None
@@ -659,13 +695,25 @@ class PreparedMistral5Decoder:
                     )
                     if self.stream_overlap:
                         if isinstance(moe_workspace, ScratchArena):
-                            for ar in (mixer.all_reduce, moe_layer.shared_all_reduce):
-                                if ar is not None and not ar.single:
+                            if isinstance(mixer, PreparedSparseMQA):
+                                for plan, rt in mixer.collective_plans():
                                     moe_workspace.register_parallel(
-                                        ar.plan,
+                                        plan,
                                         moe_layer.experts.plan,
-                                        reserve_sms=_collective_reserve_sms(ar.runtime),
+                                        reserve_sms=_collective_reserve_sms(rt),
                                     )
+                            elif mixer.all_reduce is not None and not mixer.all_reduce.single:
+                                moe_workspace.register_parallel(
+                                    mixer.all_reduce.plan,
+                                    moe_layer.experts.plan,
+                                    reserve_sms=_collective_reserve_sms(mixer.all_reduce.runtime),
+                                )
+                            if moe_layer.shared_all_reduce is not None and not moe_layer.shared_all_reduce.single:
+                                moe_workspace.register_parallel(
+                                    moe_layer.shared_all_reduce.plan,
+                                    moe_layer.experts.plan,
+                                    reserve_sms=_collective_reserve_sms(moe_layer.shared_all_reduce.runtime),
+                                )
                         layer_ref = moe_layer
                         if layer_ref.has_routed_collective:
                             def _run_side(inputs, outputs, _layer=layer_ref):
