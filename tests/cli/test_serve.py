@@ -709,13 +709,16 @@ def test_reuse_weights_passes_cached_metadata_through_export(host, monkeypatch, 
     from ignition.preparation.core_snapshot import _OPTIONS
 
     source = {'envelope': [1, 2, 3], 'publishers': []}
+    handle = types.SimpleNamespace(metadata=lambda: json.dumps(source))
     requests = []
+    seen_sources = []
 
     def reuse(cache, model, profiles):
         requests.append((cache, model, json.loads(profiles)))
-        return types.SimpleNamespace(metadata=lambda: json.dumps(source))
+        return handle
 
-    def prepare(args):
+    def prepare(args, *, weight_source=None):
+        seen_sources.append(weight_source)
         settings = _OPTIONS.get()
         assert settings.no_weights and settings.reuse_weights == source
         return 0, types.SimpleNamespace(entry_path=tmp_path / 'entry')
@@ -724,6 +727,7 @@ def test_reuse_weights_passes_cached_metadata_through_export(host, monkeypatch, 
     monkeypatch.setattr(serve, '_prepare', prepare)
     assert main(['export', 'qwen3.8-flash', '--reuse-weights']) == 0
     assert requests[0][1] == resolve('qwen3.8-flash').model_id
+    assert seen_sources in ([handle], [None])
     assert _OPTIONS.get() is None
 
 

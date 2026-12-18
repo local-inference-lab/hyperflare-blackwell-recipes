@@ -54,8 +54,7 @@ def exchange(monkeypatch, requests):
     owner = CollectivePreparation.__new__(CollectivePreparation)
     owner.group, owner.ranks = object(), tuple(range(len(requests)))
     catalogs = [
-        [(decl_key, name_key, payload, config)
-         for _, decl_key, name_key, payload, config in _selected_plan_catalog(rank)]
+        [entry[1:] for entry in _selected_plan_catalog(rank)]
         for rank in requests
     ]
 
