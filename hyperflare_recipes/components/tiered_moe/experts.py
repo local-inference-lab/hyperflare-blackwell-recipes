@@ -89,6 +89,7 @@ class PreparedTieredRoutedExperts:
         exact_reserve_sms: bool = False,
         spec_width: int | None = None,
         prequant_mxfp8: bool = False,
+        weight_pack: str | None = None,
     ) -> PreparedTieredRoutedExperts:
         """Construct from ``OffloadedLayerScales`` via ``PreparedRoutedExperts.__new__``."""
         runtime = experts.runtime
@@ -122,6 +123,7 @@ class PreparedTieredRoutedExperts:
             exact_reserve_sms=exact_reserve_sms,
             spec_width=effective_width,
             prequant_mxfp8=prequant_mxfp8,
+            weight_pack=weight_pack,
         )
 
     def __init__(
@@ -143,6 +145,7 @@ class PreparedTieredRoutedExperts:
         exact_reserve_sms: bool = False,
         spec_width: int = 1,
         prequant_mxfp8: bool = False,
+        weight_pack: str | None = None,
     ) -> None:
         from hyperflare_recipes.components.moe import (
             resolve_moe_reserve_sms,
@@ -180,7 +183,18 @@ class PreparedTieredRoutedExperts:
         self._hidden_size = int(runtime.config.hidden_size)
         self._i_atom = int(getattr(runtime.layout, "i_atom", 0))
         self._n64_repack = int(bool(getattr(runtime.layout, "n64_repack", False)))
-        self._canonical_presplit = int(getattr(runtime.layout, "weight_pack", "standard") == "canonical_presplit")
+        actual_weight_pack = getattr(getattr(runtime, "layout", None), "weight_pack", "standard")
+        if weight_pack is not None:
+            from hyperflare_recipes.components.weights import normalize_w4a8_weight_pack
+
+            expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
+            if normalize_w4a8_weight_pack(actual_weight_pack) != expected_weight_pack:
+                raise ValueError(
+                    f"PreparedTieredRoutedExperts weight_pack={expected_weight_pack!r} does not match "
+                    f"tiered MoE layout weight_pack={actual_weight_pack!r}"
+                )
+        self.w4a8_weight_pack = actual_weight_pack
+        self._canonical_presplit = int(actual_weight_pack == "canonical_presplit")
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])

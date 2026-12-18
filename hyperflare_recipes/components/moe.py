@@ -517,13 +517,35 @@ class PreparedRoutedExperts:
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
                  exact_reserve_sms: bool = False,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
-                 moe_asym_csf: bool = False, prequant_mxfp8: bool = False):
+                 moe_asym_csf: bool = False, prequant_mxfp8: bool = False,
+                 weight_pack: str | None = None):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
 
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
+
+        actual_weight_pack = getattr(experts, "w4a8_weight_pack", None)
+        if weight_pack is not None:
+            from hyperflare_recipes.components.weights import (
+                W4A8_WEIGHT_PACK_STANDARD,
+                normalize_w4a8_weight_pack,
+            )
+
+            expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
+            if actual_weight_pack is None:
+                if expected_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
+                    raise ValueError(
+                        "PreparedRoutedExperts weight_pack='canonical_presplit' requires "
+                        "W4A8 QMMA-repacked prepared experts"
+                    )
+            elif normalize_w4a8_weight_pack(actual_weight_pack) != expected_weight_pack:
+                raise ValueError(
+                    f"PreparedRoutedExperts weight_pack={expected_weight_pack!r} does not match "
+                    f"prepared experts weight_pack={actual_weight_pack!r}"
+                )
+        self.w4a8_weight_pack = actual_weight_pack
 
         reserve_sms = resolve_moe_reserve_sms(
             workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms), allow_none=True

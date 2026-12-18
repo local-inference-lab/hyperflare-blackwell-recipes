@@ -324,8 +324,12 @@ def test_load_mxfp4_csf_experts_supports_native_load_time_expansion(
     monkeypatch.setattr(b12x_quant, "expand_source_scales", fake_expand)
     monkeypatch.setattr(moe, "is_w13_normalized", lambda _w13, _s13: False)
 
-    def fake_prepare_weights(*, plan, weights, allocate=None):
+    def fake_prepare_weights(*, plan, weights, allocate=None, w4a8_weight_pack=None):
         assert plan.scale_compression is None
+        if activation_mode == "a8" and weights_mod.supports_w4a8_canonical_presplit():
+            assert w4a8_weight_pack == "canonical_presplit"
+        else:
+            assert w4a8_weight_pack is None
         prepared_calls.append((type(weights).__name__, weights, plan))
         s13 = getattr(weights, "w13_block_scales", None)
         s2 = getattr(weights, "w2_block_scales", None)

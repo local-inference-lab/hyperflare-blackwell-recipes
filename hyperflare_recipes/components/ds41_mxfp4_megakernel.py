@@ -115,19 +115,9 @@ def supports_w4a8_canonical_presplit() -> bool:
     """Return True when active b12x exposes W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and weight_pack kwargs."""
     if not _HAS_PERSISTENT_MOE:
         return False
-    try:
-        from b12x.moe import fused_moe as _fused_moe
-    except ImportError:
-        _fused_moe = None
-    try:
-        from b12x.moe import persistent as _persistent
-    except ImportError:
-        _persistent = None
-    has_const = bool(
-        (_fused_moe is not None and hasattr(_fused_moe, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT"))
-        or (_persistent is not None and hasattr(_persistent, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT"))
-    )
-    if not has_const:
+    from .weights import _has_w4a8_canonical_presplit_constant
+
+    if not _has_w4a8_canonical_presplit_constant():
         return False
     return all(
         _fn_accepts_kwarg(fn, "weight_pack")

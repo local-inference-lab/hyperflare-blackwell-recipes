@@ -98,10 +98,15 @@ def experts(request, tmp_path_factory):
         one = torch.ones(e, device="cuda:0")
         ordinary_plan = moe.plan_weights(source=compressed.plan.source, activation=compressed.plan.activation,
                                          geometry=compressed.plan.geometry)
+        pack_kwargs = (
+            {"w4a8_weight_pack": compressed.w4a8_weight_pack}
+            if getattr(compressed, "w4a8_weight_pack", None) == "canonical_presplit"
+            else {}
+        )
         ordinary = moe.prepare_weights(plan=ordinary_plan, weights=moe.PackedWeights(
             w13=torch.stack(w13).cuda(), w2=torch.stack(w2).cuda(),
             w13_block_scales=torch.stack(s13).cuda(), w2_block_scales=torch.stack(s2).cuda(),
-            w13_global_scales=one, w2_global_scales=one))
+            w13_global_scales=one, w2_global_scales=one), **pack_kwargs)
         for name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
             assert torch.equal(getattr(compressed._impl, name), getattr(ordinary._impl, name)), name
         owners.append((compressed, ordinary))

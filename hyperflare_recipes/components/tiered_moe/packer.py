@@ -387,6 +387,12 @@ def _normalize_w4a8_weight_pack(weight_pack: str | None) -> str:
     return norm
 
 
+def _layer_w4a8_weight_pack(impl: Any) -> str:
+    rep = getattr(impl, "representation", None)
+    rep_val = None if rep is None else getattr(rep, "value", None)
+    return _normalize_w4a8_weight_pack(getattr(rep_val, "weight_pack", "standard"))
+
+
 def _apply_w4a8_canonical_lane_u32(words_c4: torch.Tensor) -> torch.Tensor:
     """Apply canonical ``[4c..4c+3, 16+4c..16+4c+3]`` lane alignment along axis -2 (size 4)."""
     u = words_c4.to(torch.int64) & 0xFFFFFFFF
@@ -1619,6 +1625,7 @@ class TieredExpertExtentPacker:
             or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
             or int(meta.get("csf_destination", 0)) != int(layout.csf_destination)
             or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
+            or str(meta.get("weight_pack", "standard")) != layout.weight_pack
         ):
             return False
         segs = [self.extents_dir / name for name in meta.get("segments", ())]
@@ -2414,6 +2421,7 @@ class TieredExpertExtentPacker:
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
+        layer_weight_pack = _layer_w4a8_weight_pack(impl)
         want_canonical = (
             not csf_resident
             and self.lcm_shards is not None
@@ -2442,6 +2450,7 @@ class TieredExpertExtentPacker:
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     template_w13_normalized=layer_w13_normalized,
+                    weight_pack=layer_weight_pack,
                     csf_resident_scales=csf_resident,
                     csf_destination=layer_csf_destination,
                 )
@@ -2472,6 +2481,11 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
                 f"differs from layer 0 ({self.layout.template_w13_normalized})"
+            )
+        elif layer_weight_pack != self.layout.weight_pack:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} weight_pack={layer_weight_pack!r} "
+                f"differs from layer 0 ({self.layout.weight_pack!r})"
             )
 
         # Persist tiny FP32 per-expert scales (and optional resident NVFP4 CSF planes) in VRAM,
@@ -3293,6 +3307,7 @@ class TieredExpertExtentPacker:
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
+        layer_weight_pack = _layer_w4a8_weight_pack(impl)
         if self.layout is None:
             if want_canonical:
                 self.layout = self._init_canonical_layout(
@@ -3315,6 +3330,7 @@ class TieredExpertExtentPacker:
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     template_w13_normalized=layer_w13_normalized,
+                    weight_pack=layer_weight_pack,
                     csf_resident_scales=csf_resident,
                     csf_destination=layer_csf_destination,
                 )
@@ -3345,6 +3361,11 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
                 f"differs from layer 0 ({self.layout.template_w13_normalized})"
+            )
+        elif layer_weight_pack != self.layout.weight_pack:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} weight_pack={layer_weight_pack!r} "
+                f"differs from layer 0 ({self.layout.weight_pack!r})"
             )
 
         if not (self._canonical_mode and csf_resident):
@@ -4278,6 +4299,8 @@ class TieredExpertExtentPacker:
             "w13_normalized": bool(self.layout.template_w13_normalized),
             "segments": [p.name for p in self._seg_paths],
         }
+        if self.layout.weight_pack != "standard":
+            manifest_data["weight_pack"] = self.layout.weight_pack
         if not self._reuse_existing:
             if self._cur_seg_file is not None:
                 self._cur_seg_file.flush()

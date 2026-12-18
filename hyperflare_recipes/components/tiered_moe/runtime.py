@@ -1675,9 +1675,6 @@ class TieredMoeAttachment:
             fields["tiered_moe_atom_bytes"] = str(int(layout.atom_bytes))
             fields["tiered_moe_sfb_bytes"] = str(int(layout.sfb_aligned_bytes))
             fields["tiered_moe_n64_repack"] = str(int(bool(layout.n64_repack)))
-            weight_pack = str(getattr(layout, "weight_pack", "standard"))
-            if weight_pack != "standard":
-                fields["tiered_moe_weight_pack"] = weight_pack
         else:
             trellis_layout = self.trellis_layout
             if trellis_layout is not None:
@@ -1686,6 +1683,17 @@ class TieredMoeAttachment:
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
+        active_layout = layout
+        if active_layout is None:
+            for owner in (getattr(self, "packer", None), getattr(self, "slab_packer", None)):
+                candidate = None if owner is None else getattr(owner, "layout", None)
+                if candidate is not None:
+                    active_layout = candidate
+                    break
+        if active_layout is not None:
+            weight_pack = str(getattr(active_layout, "weight_pack", "standard"))
+            if weight_pack != "standard":
+                fields["tiered_moe_weight_pack"] = weight_pack
         if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
             fields["tiered_moe_csf_resident"] = "1"
             if int(self.packer.layout.csf_destination) != 0:

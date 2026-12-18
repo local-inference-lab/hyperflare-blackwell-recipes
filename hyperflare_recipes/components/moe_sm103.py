@@ -864,12 +864,21 @@ class Sm103RoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None,
                  router_plan=None, a4_prefill=False, a4_prefill_terms: int | None = None,
                  router=None, route_output=None, reserve_sms: int = 0,
-                 exact_reserve_sms: bool = False, prequant_mxfp8: bool = False):
+                 exact_reserve_sms: bool = False, prequant_mxfp8: bool = False,
+                 weight_pack: str | None = None):
         from hyperflare_recipes.components.moe import RouterScratch, resolve_moe_reserve_sms
 
         # Accepted for PreparedRoutedExperts.__new__ dispatch parity; SM103
         # NVFP4/W4A16 routed experts consume BF16 activations directly.
         del prequant_mxfp8
+        if weight_pack is not None:
+            from hyperflare_recipes.components.weights import (
+                W4A8_WEIGHT_PACK_STANDARD,
+                normalize_w4a8_weight_pack,
+            )
+
+            if normalize_w4a8_weight_pack(weight_pack) != W4A8_WEIGHT_PACK_STANDARD:
+                raise ValueError("SM103 routed experts do not support W4A8 canonical_presplit weight packing")
 
         reserve_sms = resolve_moe_reserve_sms(
             workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms)

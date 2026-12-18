@@ -181,6 +181,7 @@ jobs:
             tests/components/test_side_streams.py \
             tests/components/test_host_embedding.py \
             tests/components/test_ds41_canonical_presplit.py \
+            tests/components/test_w4a8_canonical_presplit_fleet.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
