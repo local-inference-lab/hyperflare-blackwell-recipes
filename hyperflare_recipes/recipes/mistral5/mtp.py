@@ -1525,6 +1525,15 @@ class _MTPLane(_MTPCacheWriteLane):
             self.shared_scratch.projected,
             self.shared_scratch.intermediate,
             self.shared_scratch.output,
+            *(
+                (
+                    self.shared_mlp.w2_mx.values,
+                    self.shared_mlp.w2_mx.scale_rows,
+                    self.shared_mlp.w2_mx.scale_mma,
+                )
+                if getattr(self.shared_mlp, "w2_mx", None) is not None
+                else ()
+            ),
             self.output_hidden,
             self.logits,
             self.draft_tokens_step,

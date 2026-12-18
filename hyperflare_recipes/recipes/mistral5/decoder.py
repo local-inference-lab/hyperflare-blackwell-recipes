@@ -29,7 +29,7 @@ from .gdp import (
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, _should_fuse_w2_mxfp8
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
@@ -269,6 +269,7 @@ class DecoderScratch:
         world_size: int = 1,
         logit_rows: int | None = None,
         compute_logits: bool = True,
+        allocate_w2_mx: bool = False,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -299,6 +300,7 @@ class DecoderScratch:
             dim,
             config.hidden_dim // world_size,
             device,
+            allocate_w2_mx=allocate_w2_mx,
         )
         reduced_dense_ffn = (
             dense_ffn.output
@@ -321,7 +323,34 @@ class DecoderScratch:
             sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
-            moe=LatentMoEScratch.allocate(tokens, dim, config.moe, device, world_size=world_size),
+            moe=LatentMoEScratch.allocate(
+                tokens, dim, config.moe, device, world_size=world_size, allocate_w2_mx=allocate_w2_mx
+            ),
+        )
+
+    def rows(self, tokens: int) -> DecoderScratch:
+        """Return an offset-zero prefix view of this scratch for a smaller token capacity."""
+        if type(tokens) is not int or not 0 < tokens <= self.embed_out.shape[0]:
+            raise ValueError("DecoderScratch rows exceed allocated capacity")
+        same_sel = self.selected_hidden.data_ptr() == self.final_hidden.data_ptr()
+        final_h = self.final_hidden[:tokens]
+        return DecoderScratch(
+            embed_out=self.embed_out[:tokens],
+            streams=self.streams[:tokens],
+            mixer_in=self.mixer_in[:tokens],
+            mixer_mx=self.mixer_mx.rows(tokens),
+            shortcut_in=self.shortcut_in[:tokens],
+            ffn_in=self.ffn_in[:tokens],
+            ffn_mx=self.ffn_mx.rows(tokens),
+            final_hidden=final_h,
+            selected_hidden=final_h if same_sel else self.selected_hidden,
+            local_logits=self.local_logits,
+            logits=self.logits,
+            gdp=self.gdp.rows(tokens),
+            sparse_mqa=self.sparse_mqa.rows(tokens),
+            dense_ffn=self.dense_ffn.rows(tokens),
+            reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
+            moe=self.moe.rows(tokens),
         )
 
 
@@ -412,10 +441,23 @@ class PreparedMistral5Decoder:
             raise ValueError(
                 f"Decoder runtime world_size={self.world_size} disagrees with weights shard TP={weights.shard.world_size}"
             )
-        moe_reserve_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
-        if moe_reserve_sms > 0 and isinstance(moe_workspace, ScratchArena):
-            moe_workspace.require_reserve_sms(moe_reserve_sms)
+        collective_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
+        if collective_sms > 0 and isinstance(moe_workspace, ScratchArena):
+            moe_workspace.require_reserve_sms(collective_sms)
+        # During decode/verify, persistent routed MoE is memory-bandwidth-bound while
+        # concurrent mixer kernels need SM headroom to avoid CTA starvation & L2 thrashing.
+        if self.stream_overlap and self.mode != "prefill" and self.device.type == "cuda":
+            sm_count = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
+            moe_reserve_sms = max(collective_sms, max(4, sm_count // 4))
+        else:
+            moe_reserve_sms = collective_sms
 
+        use_fused_mxfp8 = _should_fuse_w2_mxfp8(
+            self.tokens,
+            activation_mode=activation_mode,
+            session=session,
+            device=self.device,
+        )
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         self.scratch = (
             DecoderScratch.allocate(
@@ -425,6 +467,7 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
+                allocate_w2_mx=use_fused_mxfp8,
             )
             if scratch is None
             else scratch
@@ -613,6 +656,7 @@ class PreparedMistral5Decoder:
                         clamp_scale=config.squared_relu_tanh_clamp_scale,
                         activation_mode=activation_mode,
                         encoded=ffn_mx_rows if ffn_emit_mxfp8 else None,
+                        w2_mx=self.scratch.dense_ffn.w2_mx,
                     )
                     if self.world_size > 1:
                         dense_ffn_all_reduce = PreparedAllReduce(

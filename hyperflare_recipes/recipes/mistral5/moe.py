@@ -47,6 +47,7 @@ class LatentMoEScratch:
         world_size: int = 1,
         routed_buffers=None,
         shared_buffers=None,
+        allocate_w2_mx: bool = False,
     ) -> LatentMoEScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("LatentMoEScratch token capacity must be a positive integer")
@@ -75,6 +76,7 @@ class LatentMoEScratch:
             moe.shared_intermediate_dim // world_size,
             device,
             buffers=shared_buffers,
+            allocate_w2_mx=allocate_w2_mx,
         )
         reduced_shared_output = shared.output if world_size == 1 else make_shared((tokens, hidden), torch.bfloat16)
         return cls(
@@ -261,6 +263,7 @@ class PreparedLatentMoE:
             clamp_scale=clamp_scale,
             activation_mode=activation_mode,
             encoded=shared_encoded,
+            w2_mx=scratch.shared.w2_mx,
         )
         self.shared_all_reduce = (
             PreparedAllReduce(

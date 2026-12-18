@@ -327,6 +327,9 @@ def _rollback_conv_tail_32l_kernel(
         return
     k = tl.load(accepted_lens_ptr + row).to(tl.int32)
     k = tl.minimum(tl.maximum(k, 0), MAX_WIDTH)
+    # In-place k == 1 keeps [h1, h2, x0] already sitting in columns 0..2.
+    if (k == 1) & (src_slot == dst_slot):
+        return
 
     c = tile * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < CONV_DIM

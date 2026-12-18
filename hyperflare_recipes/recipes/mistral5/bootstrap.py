@@ -933,6 +933,7 @@ class _PreparedSpeculativeRound:
             device,
             logit_rows=batch * width,
         )
+        verify_overlap = ctx.stream_overlap and (ctx.weights.shard.world_size > 1 or batch * width >= 16)
         self.verify_decoder = PreparedMistral5Decoder(
             ctx.weights,
             ctx.pool,
@@ -940,9 +941,9 @@ class _PreparedSpeculativeRound:
             mode="verify",
             session=ctx.session,
             workspace=ctx.workspaces.main,
-            moe_workspace=ctx.workspaces.moe,
+            moe_workspace=ctx.workspaces.moe if verify_overlap else ctx.workspaces.main,
             name=f"{name}.target",
-            stream_overlap=ctx.stream_overlap,
+            stream_overlap=verify_overlap,
             max_width=width,
             gdp_records=self.gdp_records,
             runtime=ctx.runtime,
@@ -1061,6 +1062,40 @@ class _PreparedSpeculativeRound:
             proposal.functional(session=ctx.session)
         self.verify_op.functional(session=ctx.session)
         self.commit_op.functional(session=ctx.session)
+
+        self.commit_task: side_streams.Task | None = None
+        if ctx.stream_overlap and device.type == "cuda":
+            verify_dec = self.verify_decoder
+            verify_meta = self.verify_metadata
+            conv_st = self.conv_state
+
+            def _run_commit_and_rollback(
+                inputs,
+                _outputs,
+                _dec=verify_dec,
+                _meta=verify_meta,
+                _conv=conv_st,
+            ):
+                emitted_in = inputs[0]
+                _dec.commit_gdp_speculation(
+                    source_state_indices=_meta.gdp.initial_state_indices,
+                    accepted_lens=emitted_in,
+                    num_seqs=_meta.gdp.num_seqs,
+                    final_state_indices=_meta.gdp.final_state_indices,
+                )
+                _conv.rollback_speculative_tail(
+                    _meta.gdp.initial_state_indices,
+                    emitted_in,
+                    _meta.gdp.num_seqs,
+                    final_state_indices=_meta.gdp.final_state_indices,
+                )
+
+            self.commit_task = side_streams.register(_run_commit_and_rollback, "mistral5-spec-state", device)
+
+    def close(self) -> None:
+        """Deregister post-verify side-stream task."""
+        if self.commit_task is not None:
+            self.commit_task.close()
 
     def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
         return {
@@ -1310,18 +1345,31 @@ class _PreparedSpeculativeRound:
         committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
 
         emitted = committed.emitted_count.to(torch.int32)
-        self.verify_decoder.commit_gdp_speculation(
-            source_state_indices=self.verify_metadata.gdp.initial_state_indices,
-            accepted_lens=emitted,
-            num_seqs=self.verify_metadata.gdp.num_seqs,
-            final_state_indices=self.verify_metadata.gdp.final_state_indices,
-        )
-        self.conv_state.rollback_speculative_tail(
-            self.verify_metadata.gdp.initial_state_indices,
-            emitted,
-            self.verify_metadata.gdp.num_seqs,
-            final_state_indices=self.verify_metadata.gdp.final_state_indices,
-        )
+        commit_inputs: list[torch.Tensor] | None = None
+        commit_outputs: list[torch.Tensor] | None = None
+        if self.commit_task is not None:
+            gdp0 = ctx.pool.gdp_states()[0]
+            commit_inputs = [
+                emitted,
+                self.verify_metadata.gdp.initial_state_indices,
+                self.verify_metadata.gdp.final_state_indices,
+                self.verify_metadata.gdp.num_seqs,
+            ]
+            commit_outputs = [gdp0.recurrent_state]
+            self.commit_task.launch(verify_logits, commit_inputs, commit_outputs)
+        else:
+            self.verify_decoder.commit_gdp_speculation(
+                source_state_indices=self.verify_metadata.gdp.initial_state_indices,
+                accepted_lens=emitted,
+                num_seqs=self.verify_metadata.gdp.num_seqs,
+                final_state_indices=self.verify_metadata.gdp.final_state_indices,
+            )
+            self.conv_state.rollback_speculative_tail(
+                self.verify_metadata.gdp.initial_state_indices,
+                emitted,
+                self.verify_metadata.gdp.num_seqs,
+                final_state_indices=self.verify_metadata.gdp.final_state_indices,
+            )
 
         hidden_bw = self.verify_decoder.scratch.selected_hidden.view(b, w, dim)
         row_arange = torch.arange(b, device=device)
@@ -1341,6 +1389,9 @@ class _PreparedSpeculativeRound:
             counts=emitted,
             page_tables=ctx.draft_tables[safe],
         )
+        if self.commit_task is not None:
+            assert commit_inputs is not None and commit_outputs is not None
+            self.commit_task.join(ctx.mtp.pool.key_cache, commit_inputs, commit_outputs)
 
 
 def _decoder_scratch_tensors(scratch: DecoderScratch) -> list[torch.Tensor]:
@@ -1450,7 +1501,7 @@ class _RankCleanup:
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.graphs: dict[str, object] = {}
-        self.decoders: list[PreparedMistral5Decoder] = []
+        self.decoders: list[object] = []
         self.session: RecordedPreparationSession | None = None
         self.grammar_delivery: object | None = None
         self.collectives: list[object] = []
@@ -1733,6 +1784,20 @@ def _prepare_rank_body(
                 vision_owners.extend((v_meta, encoder, v_fwd))
 
         # Construct one shared backbone decoder per prefill capacity, reused by both MTP and non-MTP modes.
+        # On TP1 prefill there are no collectives to hide and both MoE and the mixer saturate SMs;
+        # running serially avoids L2/CTA contention and skips a dedicated prefill moe_workspace.
+        prefill_stream_overlap = config.stream_overlap and shard.world_size > 1
+        max_prefill_cap = max(config.prefill_capacities)
+        shared_prefill_scratch = DecoderScratch.allocate(
+            max_prefill_cap,
+            model_cfg,
+            device,
+            world_size=shard.world_size,
+            logit_rows=1,
+            compute_logits=True,
+            allocate_w2_mx=True,
+        )
+        zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         for cap in reversed(config.prefill_capacities):
             meta = Mistral5Metadata.allocate(
                 cap,
@@ -1749,15 +1814,15 @@ def _prepare_rank_body(
                 mode="prefill",
                 session=session,
                 workspace=workspaces.main,
-                moe_workspace=workspaces.moe,
+                moe_workspace=workspaces.moe if prefill_stream_overlap else workspaces.main,
+                scratch=shared_prefill_scratch.rows(cap),
                 name=f"prefill{cap}",
-                stream_overlap=config.stream_overlap,
+                stream_overlap=prefill_stream_overlap,
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
             )
             cleanup.decoders.append(decoder)
-            zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
             batch = _Mistral5Batch(
                 inputs,
                 requests,
@@ -1849,6 +1914,7 @@ def _prepare_rank_body(
                 name = f"speculative{b_cap}x{width}"
                 round_op = _PreparedSpeculativeRound(spec_ctx, b_cap, width, name)
                 speculative_rounds.append(round_op)
+                cleanup.decoders.append(round_op)
                 cleanup.decoders.append(round_op.verify_decoder)
                 zero_scratch_tensors.extend(_decoder_scratch_tensors(round_op.verify_decoder.scratch))
                 zero_scratch_tensors.extend(

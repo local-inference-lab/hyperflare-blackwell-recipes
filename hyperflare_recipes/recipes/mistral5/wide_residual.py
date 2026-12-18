@@ -39,6 +39,25 @@ class MXFP8Activation:
 
         return mxfp8.dense_rows_from_bases(self.values, self.scale_rows, self.scale_mma)
 
+    def rows(self, tokens: int) -> MXFP8Activation:
+        if type(tokens) is not int or not 0 < tokens <= self.values.shape[0]:
+            raise ValueError("MXFP8Activation rows exceed allocated capacity")
+        from b12x.quantization import mxfp8
+
+        hidden = int(self.values.shape[1])
+        v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(tokens, hidden)
+        v_n = 1
+        for d in v_shape: v_n *= d
+        r_n = 1
+        for d in r_shape: r_n *= d
+        m_n = 1
+        for d in m_shape: m_n *= d
+        return MXFP8Activation(
+            values=self.values.view(-1)[:v_n].view(v_shape),
+            scale_rows=self.scale_rows.view(-1)[:r_n].view(r_shape),
+            scale_mma=self.scale_mma.view(-1)[:m_n].view(m_shape),
+        )
+
 
 def allocate_mxfp8_activation(
     tokens: int,

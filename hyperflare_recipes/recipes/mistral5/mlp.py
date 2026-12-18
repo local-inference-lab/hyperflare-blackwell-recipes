@@ -13,9 +13,13 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
+
+from .wide_residual import MXFP8Activation, allocate_mxfp8_activation
 
 if TYPE_CHECKING:
     from b12x.gemm.blockscaled import Weight
@@ -38,6 +42,98 @@ def _clamped_relu2_kernel(
     clamped = clamp_scale * libdevice.tanh(x * inv_clamp_scale)
     relu = tl.maximum(0.0, clamped, tl.PropagateNan.ALL)
     tl.store(out_ptr + offsets, (relu * relu).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _clamped_relu2_mxfp8_kernel(
+    x_ptr,
+    q_ptr,
+    scale_rows_ptr,
+    scale_mma_ptr,
+    x_row_stride,
+    num_tokens,
+    clamp_scale,
+    inv_clamp_scale,
+    WIDTH: tl.constexpr,
+    K_TILES: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    """Fused clamped squared-ReLU + block-32 MXFP8 quantization (bit-exact to b12x)."""
+    row = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    sf_groups: tl.constexpr = BLOCK_COLS // 32
+    groups_local = tl.arange(0, sf_groups)
+    groups_global = col_block * sf_groups + groups_local
+    sf_k: tl.constexpr = WIDTH // 32
+
+    if row >= num_tokens:
+        group_mask = groups_global < (K_TILES * 4)
+        sf_offs = (
+            (row // 128) * (K_TILES * 512)
+            + (groups_global // 4) * 512
+            + (row % 32) * 16
+            + ((row % 128) // 32) * 4
+            + (groups_global % 4)
+        )
+        pad_u8 = tl.full((sf_groups,), 127, dtype=tl.uint8)
+        tl.store(scale_mma_ptr + sf_offs, pad_u8, mask=group_mask)
+        return
+
+    col_base = col_block * BLOCK_COLS
+    offs_2d = groups_local[:, None] * 32 + tl.arange(0, 32)[None, :]
+    cols_2d = col_base + offs_2d
+    c_mask = cols_2d < WIDTH
+    x = tl.load(x_ptr + row * x_row_stride + cols_2d, mask=c_mask, other=0.0).to(tl.float32)
+    clamped = clamp_scale * libdevice.tanh(x * inv_clamp_scale)
+    relu = tl.maximum(0.0, clamped, tl.PropagateNan.ALL)
+    y_bf16 = (relu * relu).to(tl.bfloat16)
+    y = y_bf16.to(tl.float32)
+
+    amax = tl.max(tl.abs(y), axis=1)
+    scaled_max = libdevice.div_rn(amax, 448.0)
+    bits = scaled_max.to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
+    inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
+    inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
+    q = tl.maximum(tl.minimum(y * inv_scale[:, None], 448.0), -448.0)
+    tl.store(
+        q_ptr + row * WIDTH + cols_2d,
+        q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=c_mask,
+    )
+    e8m0_u8 = tl.where(groups_global < sf_k, e8m0, 127).to(tl.uint8)
+    tl.store(scale_rows_ptr + row * sf_k + groups_global, e8m0_u8, mask=groups_global < sf_k)
+    sf_offs = (
+        (row // 128) * (K_TILES * 512)
+        + (groups_global // 4) * 512
+        + (row % 32) * 16
+        + ((row % 128) // 32) * 4
+        + (groups_global % 4)
+    )
+    tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups_global < (K_TILES * 4))
+
+
+def _should_fuse_w2_mxfp8(
+    tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None = None,
+) -> bool:
+    if activation_mode == "a16":
+        return False
+    if device is not None and sm103_projection.is_sm103(device):
+        return False
+    if activation_mode == "quantized":
+        return True
+    if activation_mode == "auto":
+        if bool(getattr(session, "native_dense_activations", False)):
+            return True
+        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
+    return False
 
 
 def clamped_relu2(
@@ -94,6 +190,7 @@ class UngatedMLPScratch:
     projected: torch.Tensor
     intermediate: torch.Tensor
     output: torch.Tensor
+    w2_mx: MXFP8Activation | None = None
 
     @classmethod
     def allocate(
@@ -104,6 +201,7 @@ class UngatedMLPScratch:
         device: torch.device | str,
         *,
         buffers=None,
+        allocate_w2_mx: bool = False,
     ) -> UngatedMLPScratch:
         if any(type(value) is not int or value <= 0 for value in (tokens, hidden, intermediate)):
             raise ValueError("UngatedMLPScratch dimensions must be positive integers")
@@ -113,12 +211,22 @@ class UngatedMLPScratch:
                 return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
             return buffers.zeros((tokens, width), torch.bfloat16)
 
-        return cls(make(intermediate), make(intermediate), make(hidden))
+        w2_mx = (
+            allocate_mxfp8_activation(tokens, intermediate, device)
+            if allocate_w2_mx and intermediate % 128 == 0
+            else None
+        )
+        return cls(make(intermediate), make(intermediate), make(hidden), w2_mx=w2_mx)
 
     def rows(self, tokens: int) -> UngatedMLPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
             raise ValueError("UngatedMLPScratch rows exceed allocated capacity")
-        return UngatedMLPScratch(self.projected[:tokens], self.intermediate[:tokens], self.output[:tokens])
+        return UngatedMLPScratch(
+            self.projected[:tokens],
+            self.intermediate[:tokens],
+            self.output[:tokens],
+            w2_mx=None if self.w2_mx is None else self.w2_mx.rows(tokens),
+        )
 
 
 class PreparedUngatedMLP:
@@ -146,6 +254,7 @@ class PreparedUngatedMLP:
         clamp_scale: float = 16.0,
         activation_mode: str = "auto",
         encoded=None,
+        w2_mx: MXFP8Activation | None = None,
     ) -> None:
         if clamp_scale <= 0.0:
             raise ValueError(f"clamp_scale must be positive, got {clamp_scale!r}")
@@ -185,23 +294,71 @@ class PreparedUngatedMLP:
                 encoded=preencoded,
             )
 
-        self.w1 = make_projection(source, w1_weight, projected, ".w1", preencoded=encoded)
-        self.w2 = make_projection(intermediate, w2_weight, output, ".w2")
-
-        num_elements = projected.numel()
-        self._act_block = 1024
-        self._act_grid = (triton.cdiv(num_elements, self._act_block), 1, 1) if num_elements > 0 else (0, 1, 1)
-        self._act_options = dict(BLOCK_SIZE=self._act_block, num_warps=4)
-        self._act_compiled = (
-            prepare_triton(
-                _clamped_relu2_kernel,
-                (projected, intermediate, num_elements, self.clamp_scale, self.inv_clamp_scale),
-                self._act_grid,
-                **self._act_options,
-            ).compiled
-            if num_elements > 0 and source.is_cuda
-            else None
+        tokens = int(source.shape[0])
+        width = int(projected.shape[1])
+        self._tokens = tokens
+        self._width = width
+        self._fuse_w2_mxfp8 = (
+            not isinstance(w2_weight, torch.Tensor)
+            and source.is_cuda
+            and tokens > 0
+            and width > 0
+            and width % 128 == 0
+            and _should_fuse_w2_mxfp8(
+                tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=source.device,
+            )
         )
+        self.w2_mx: MXFP8Activation | None = None
+        self.w1 = make_projection(source, w1_weight, projected, ".w1", preencoded=encoded)
+        if self._fuse_w2_mxfp8:
+            if w2_mx is not None and w2_mx.values.shape == (tokens, width):
+                self.w2_mx = w2_mx
+            else:
+                self.w2_mx = allocate_mxfp8_activation(tokens, width, source.device)
+            self.w2 = make_projection(
+                intermediate, w2_weight, output, ".w2", preencoded=self.w2_mx.as_mxfp8_rows()
+            )
+            block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+            k_tiles = width // 128
+            padded_rows = ((tokens + 127) // 128) * 128
+            self._fused_grid = (padded_rows, width // block_cols, 1)
+            self._fused_options = dict(WIDTH=width, K_TILES=k_tiles, BLOCK_COLS=block_cols, num_warps=4)
+            self._fused_compiled = prepare_triton(
+                _clamped_relu2_mxfp8_kernel,
+                (
+                    projected,
+                    self.w2_mx.values,
+                    self.w2_mx.scale_rows,
+                    self.w2_mx.scale_mma,
+                    int(projected.stride(0)),
+                    tokens,
+                    self.clamp_scale,
+                    self.inv_clamp_scale,
+                ),
+                self._fused_grid,
+                **self._fused_options,
+            ).compiled
+            self._act_compiled = None
+        else:
+            self.w2 = make_projection(intermediate, w2_weight, output, ".w2")
+            self._fused_compiled = None
+            num_elements = projected.numel()
+            self._act_block = 1024
+            self._act_grid = (triton.cdiv(num_elements, self._act_block), 1, 1) if num_elements > 0 else (0, 1, 1)
+            self._act_options = dict(BLOCK_SIZE=self._act_block, num_warps=4)
+            self._act_compiled = (
+                prepare_triton(
+                    _clamped_relu2_kernel,
+                    (projected, intermediate, num_elements, self.clamp_scale, self.inv_clamp_scale),
+                    self._act_grid,
+                    **self._act_options,
+                ).compiled
+                if num_elements > 0 and source.is_cuda
+                else None
+            )
 
     def functional(self, *, session: PreparationSession) -> PreparedUngatedMLP:
         """Move intermediate and projection storage to invocation-local allocations."""
@@ -214,6 +371,7 @@ class PreparedUngatedMLP:
             self.w1.functional(session=session)
             self.w2.functional(session=session)
             self.projected = self.intermediate = self.output = None
+            self.w2_mx = None
         return self
 
     def __call__(
@@ -225,6 +383,33 @@ class PreparedUngatedMLP:
     ) -> torch.Tensor:
         w1_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         proj = self.w1(source, **w1_kwargs)
+        if self._fuse_w2_mxfp8 and self._fused_compiled is not None:
+            if self._functional_layout is not None:
+                shape, stride, dtype = self._functional_layout
+                inter = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                mx = allocate_mxfp8_activation(self._tokens, self._width, source.device)
+            else:
+                inter = self.intermediate
+                assert self.w2_mx is not None
+                mx = self.w2_mx
+            launch_triton(
+                _clamped_relu2_mxfp8_kernel,
+                self._fused_compiled,
+                (
+                    proj,
+                    mx.values,
+                    mx.scale_rows,
+                    mx.scale_mma,
+                    int(proj.stride(0)),
+                    self._tokens,
+                    self.clamp_scale,
+                    self.inv_clamp_scale,
+                ),
+                self._fused_grid,
+                **self._fused_options,
+            )
+            w2_kwargs = {"encoded_bases": mx.bases, "prequantized": True}
+            return self.w2(inter, **w2_kwargs) if output is None else self.w2(inter, output=output, **w2_kwargs)
         if self._functional_layout is not None:
             shape, stride, dtype = self._functional_layout
             inter = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
