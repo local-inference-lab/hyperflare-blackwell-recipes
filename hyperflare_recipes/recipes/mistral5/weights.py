@@ -348,6 +348,7 @@ class BlockWeights:
     "attention",
     "ffn_norm",
     "ffn",
+    "draft_head",
 ))
 @dataclass(frozen=True)
 class MTPWeights:
@@ -361,6 +362,21 @@ class MTPWeights:
     attention: SparseMQAWeights
     ffn_norm: torch.Tensor
     ffn: LatentMoEWeights | UngatedMLPWeights
+    # Optional quantized proposal vocabulary head; None reuses target BF16 lm_head.
+    draft_head: object | None = None
+
+
+def _quantize_draft_head(lm_head: torch.Tensor, fmt: str | None) -> object | None:
+    """Quantize a rank-local BF16 vocabulary head shard for MTP draft proposals."""
+    if fmt is None:
+        return None
+    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+
+    if fmt == "nvfp4":
+        return nvfp4_draft_head(lm_head)
+    if fmt == "mxfp8":
+        return mxfp8_draft_head(lm_head)
+    raise ValueError(f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {fmt!r}")
 
 
 @dataclass(frozen=True)
@@ -386,8 +402,16 @@ class Mistral5Weights:
         shard: TensorParallelShard = TensorParallelShard(0, 1),
         include_mtp: bool = True,
         prepare_b12x_moe: bool = True,
+        draft_head_quantization: str | None = None,
         progress=None,
     ) -> Mistral5Weights:
+        if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+            raise ValueError(
+                f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {draft_head_quantization!r}"
+            )
+        load_mtp = bool(include_mtp and manifest.config.mtp is not None)
+        if draft_head_quantization is not None and not load_mtp:
+            raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
         before = allocated_tensor_bytes(device)
         with Mistral5WeightLoader(
             manifest,
@@ -404,8 +428,12 @@ class Mistral5Weights:
                 for block in manifest.config.blocks
             )
             mtp = (
-                loader.load_mtp(0, prepare_b12x=prepare_b12x_moe)
-                if include_mtp and manifest.config.mtp is not None
+                loader.load_mtp(
+                    0,
+                    prepare_b12x=prepare_b12x_moe,
+                    draft_head=_quantize_draft_head(lm_head, draft_head_quantization),
+                )
+                if load_mtp
                 else None
             )
         return cls(
@@ -1001,6 +1029,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        draft_head: object | None = None,
         temporary: bool = False,
     ) -> MTPWeights:
         """Load the 1-layer Mistral 5 MTP drafter weights."""
@@ -1048,4 +1077,5 @@ class Mistral5WeightLoader(DirectWeightLoader):
             attention=attention,
             ffn_norm=ffn_norm,
             ffn=ffn,
+            draft_head=draft_head,
         )

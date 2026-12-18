@@ -191,6 +191,7 @@ jobs:
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_image_sliding_attention.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
+            tests/components/test_owner_topk_fused.py \
             tests/components/test_tiered_moe_canonical_atoms.py \
             tests/recipes/test_deepseek41_dspark.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
@@ -211,13 +212,15 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Two parametrizations require canonical template bytes that are not available offline:
+          # Three parametrizations require canonical template bytes that are not available offline:
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
+          # - Qwen3.5 dense's patch is absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -236,7 +239,9 @@ jobs:
             tests/recipes/test_deepseek41_tp3_clean_port.py \
             tests/recipes/test_deepseek41_row_shard_prefill.py \
             tests/recipes/test_deepseek41_staged.py \
+            tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
+            tests/recipes/test_deepseek41_main_export_fixes.py \
             tests/recipes/test_ergo_sm103.py \
             tests/mistral5/
       - name: Run CPU Kimi draft KV layout contracts
@@ -260,7 +265,8 @@ jobs:
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
-            tests/recipes/test_qwen38_dense_dflash.py
+            tests/recipes/test_qwen38_dense_dflash.py \
+            tests/recipes/test_qwen38_dense_variants.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"
 

@@ -95,8 +95,7 @@ class PreparedCandidateSelection:
         if implementation == "replicated" and self.gather is not None:
             return (("transport", self.gather.plan), ("selection", self.fold.plan))
         if implementation == "owner" and self.owner is not None:
-            return (("transport", self.owner.transport.plan), ("selection", self.owner.fold.plan),
-                    ("replication", self.owner.broadcast.reduction.plan))
+            return self.owner.plans()
         if implementation == "published" and self.published is not None:
             return self.published.plans()
         raise ValueError("candidate selection implementation has no prepared plans")

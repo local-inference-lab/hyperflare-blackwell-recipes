@@ -1729,6 +1729,7 @@ def _start_engram_gather_kconcat_views3_seg_dma_on_p2p(
         return
     main = torch.cuda.current_stream(source_vals.device)
     target = torch.cuda.ExternalStream(stream_handle, device=source_vals.device)
+    target.wait_stream(main)
     if wait_rs_handle >= 0:
         from hyperflare_recipes.components import collectives as _hr_collectives
 
@@ -1737,10 +1738,6 @@ def _start_engram_gather_kconcat_views3_seg_dma_on_p2p(
         p2p_ev = getattr(rt, "p2p_done_event", None)
         if p2p_ev is not None:
             target.wait_event(p2p_ev)
-        else:
-            target.wait_stream(main)
-    else:
-        target.wait_stream(main)
     with torch.cuda.stream(target):
         op._pending_dma_views = _exec_engram_views3_seg_gather(op, source_vals, source_sc)
 
@@ -2863,7 +2860,7 @@ class PreparedEngram:
         )
         ag_runtime = dma_ag_runtime if (self.use_all_gather and is_dma) else runtime
         self.ag_is_dcp = False
-        if self.use_all_gather and is_dma and examples is not None and gathered.shape != (tokens, 6144):
+        if self.use_all_gather and examples is not None and gathered.shape != (tokens, 6144):
             gathered = declaration_tensor(examples, "engram.gathered", (tokens, 6144), torch.bfloat16, device)
         needs_gathered = (not self.direct_local) or self.use_all_gather
         checks = [(mask, (tokens,), torch.bool), (local, (chunk, local_cols), torch.bfloat16), (projected, (chunk, 25600), torch.bfloat16)]

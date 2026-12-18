@@ -22,7 +22,13 @@
   FFNs (tanh-clamped at 16.0); a 3-stream static-logit wide residual connects
   sublayers. Target Sparse MQA KV caches use FP8 E4M3 with block-128 scales and
   planar FP8 DSA index keys. Output logits accumulate in FP32
-  (`unemb_logits_in_fp32=true`).
+  (`unemb_logits_in_fp32=true`). In default `auto` activation mode on SM120,
+  dense MXFP8 projections across the backbone and MTP drafter use A16 kernels
+  below 29 tokens and quantized MXFP8 activations at or above 29 tokens (or for
+  all batch sizes when `--native-dense-activations` is passed); wide-residual
+  FFN transitions omit redundant BF16 normalized writes whenever fused MXFP8
+  activations are emitted, while Sparse MQA transitions retain BF16 inputs for
+  the DSA indexer.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
@@ -36,7 +42,10 @@
   mixer. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
   and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
   indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
-  stream everywhere.
+  stream everywhere. On single-host tensor-parallel topologies, prefill
+  all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
+  while decode, speculative verification, validation, and smaller prefill chunks
+  use the right-sized one-shot PCIe all-reduce channel.
 - **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
@@ -50,12 +59,22 @@
   the default. Speculative verification shapes share one offset-zero
   `DecoderScratch` allocation (`verify_scratch_for`), and post-verify GDP state
   commit/rollback overlaps with MTP absorption on a low-priority
-  `"mistral5-spec-state"` side stream. Speculative decode uses a compact
-  accept-absorption lane sized to the maximum speculative token capacity rather
-  than the full prefill lane; the single-row prefill indexer page table uses a
-  zero-stride view. Continuation rows persist GDP recurrent and convolution
-  state, target partial KV pages, and two trailing shifted MTP KV and index
-  pages for prefix snapshot and restore.
+  `"mistral5-spec-state"` side stream. Prepared speculative graphs match each
+  batch capacity with a dedicated MTP decode lane and vocabulary all-gather,
+  and match each prefill chunk and speculative verification token count with a
+  cache-write absorption lane sharing offset-zero slices of the prefill
+  cache-write scratch; TP all-reduces and vocabulary all-gathers write directly
+  into disjoint destination buffers without post-collective copies. On
+  tensor-parallel topologies, speculative MTP draft proposals, target
+  verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
+  and raw logprobs operate directly on rank-local FP32 vocabulary shards via
+  compact summary all-gathers instead of gathering full 262,144-wide FP32
+  logits. By default MTP reuses the target BF16 `lm_head`; passing
+  `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate quantized
+  A16 vocabulary projection for MTP draft proposals while keeping exact
+  BF16-to-FP32 target verification logits. Continuation rows persist GDP
+  recurrent and convolution state, target partial KV pages, and two trailing
+  shifted MTP KV and index pages for prefix snapshot and restore.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.
@@ -65,7 +84,8 @@
   `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
-  `--no-stream-overlap`, plus standard vision and speculation flags
+  `--no-stream-overlap`, `--draft-head-quantization {nvfp4,mxfp8}`, plus
+  standard vision and speculation flags
   (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).
 - **Qualification:** Presently qualified on single-host SM120 at TP1 and TP2

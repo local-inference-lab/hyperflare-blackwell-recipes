@@ -18,7 +18,13 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from hyperflare_recipes.components.collectives import PreparedAllGather
-from .markov_sampling import _row_live, _token_noise, _transition_bias, RowScaledFP8MarkovWeight
+from .markov_sampling import (
+    _row_live,
+    _token_noise,
+    _transition_bias,
+    _transition_bias_fullrow,
+    RowScaledFP8MarkovWeight,
+)
 from .speculation import SpeculativeAcceptance, TARGET_RNG_DOMAIN, _geometry, _metadata, _tensor
 from .vocabulary_logprobs import _raw_global_lse, _raw_local_statistics, _raw_tile_statistics
 
@@ -453,8 +459,9 @@ def _score_tiles(
                     tl.store(RawStats + raw_index, -float("inf"))
                     tl.store(RawStats + raw_index + 1, 0.0)
             return
+    vocab_offset = tl.load(VocabularyOffset)
     local_id = tile * BLOCK + tl.arange(0, BLOCK)
-    global_id = tl.load(VocabularyOffset) + local_id
+    global_id = vocab_offset + local_id
     present = (local_id < LOCAL) & (global_id < VOCAB)
     phys = tl.load(SampleIndices + lane_row) if HAS_INDICES else (request_row * WIDTH + position)
     if HAS_INDICES:
@@ -470,21 +477,31 @@ def _score_tiles(
             tl.store(RawStats + raw_index, raw_max)
             tl.store(RawStats + raw_index + 1, raw_mass)
     if MARKOV:
+        USE_FULLROW_MARKOV: tl.constexpr = (
+            (BLOCK == 64 or BLOCK == 128 or BLOCK == 256)
+            and (RANK == 64 or RANK == 128 or RANK == 256)
+        )
         if PRECOMPUTED_BIAS:
             # Tensor-core tiled bias [BATCH, LOCAL] computed once per step over the FP8 Markov head.
             value += tl.load(Embedding + request_row * LOCAL + local_id, present, other=0.0)
-        elif STAGED:
-            # ``Embedding`` is the [rows, RANK] copy _stage_markov_rows made of each request's
-            # predecessor row for this step; same BF16 values, read from VRAM instead of once per tile from the table.
-            value += _transition_bias(
-                Embedding, Head, HeadScale, request_row, local_id, present, RANK, MARKOV_CHUNK, BLOCK, FP8
-            )
         else:
-            predecessor = tl.load(Pending + request_row) if STEP == 0 else tl.load(Drafts + request_row * DRAFTS + STEP - 1)
-            predecessor = tl.minimum(tl.maximum(predecessor, 0), VOCAB - 1)
-            value += _transition_bias(
-                Embedding, Head, HeadScale, predecessor, local_id, present, RANK, MARKOV_CHUNK, BLOCK, FP8
-            )
+            if STAGED:
+                # ``Embedding`` is the [rows, RANK] copy _stage_markov_rows made of each request's
+                # predecessor row for this step; same BF16 values, read from VRAM instead of once per tile from the table.
+                markov_row = request_row
+            else:
+                predecessor = tl.load(Pending + request_row) if STEP == 0 else tl.load(Drafts + request_row * DRAFTS + STEP - 1)
+                markov_row = tl.minimum(tl.maximum(predecessor, 0), VOCAB - 1)
+            if USE_FULLROW_MARKOV:
+                valid_local = tl.minimum(LOCAL, tl.maximum(VOCAB - vocab_offset, 0))
+                value += _transition_bias_fullrow(
+                    Embedding, Head, HeadScale, markov_row, tile, local_id, present,
+                    valid_local, RANK, BLOCK, FP8,
+                )
+            else:
+                value += _transition_bias(
+                    Embedding, Head, HeadScale, markov_row, local_id, present, RANK, MARKOV_CHUNK, BLOCK, FP8
+                )
     slot = tl.minimum(tl.maximum(tl.load(Slots + request_row).to(tl.int64), 0), CAPACITY - 1)
     temperature = tl.load(Params + slot * PARAMETERS)
     repeat = tl.load(Params + slot * PARAMETERS + 3)

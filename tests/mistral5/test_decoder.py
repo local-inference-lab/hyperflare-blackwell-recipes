@@ -679,10 +679,44 @@ def test_full_40_block_backbone_prefill_decode_chunked_graph_and_vram() -> None:
             torch.cuda.synchronize(device)
             vram_after_prepare = torch.cuda.memory_allocated(device)
 
+            # Verify auto MXFP8 gating and dead-store skipping across decode (M=1) and prefill (M=32).
+            assert all(not b.mixer_emit_mxfp8 and not b.ffn_emit_mxfp8 for b in dec_decode.blocks)
+            assert all(not b.next_emit_mixer_mxfp8 for b in dec_decode.blocks)
+            for b in dec_decode.blocks:
+                assert b.end_write_next_read.grid == (1, 1, 1)
+                if b.spec.is_sparse_mqa:
+                    assert b.mixer.proj_qkv.encoded is None
+                    assert b.mixer.proj_qkv.plan.prepared.selection.config.mode == "a16"
+                if b.spec.has_ffn:
+                    assert b.mixer_write_ffn_read is not None
+                    assert b.mixer_write_ffn_read.store_normed_1 is True
+                    assert b.mixer_write_ffn_read.emit_mxfp8_1 is False
+                    assert b.mixer_write_ffn_read.grid == (1, 1, 1)
+                    ffn_w1 = b.dense_ffn.w1 if b.spec.is_dense_ffn else b.moe.shared_mlp.w1
+                    assert ffn_w1.encoded is None
+                    assert ffn_w1.plan.prepared.selection.config.mode == "a16"
+
+            for idx_b, b in enumerate(dec_prefill.blocks):
+                if b.spec.is_sparse_mqa:
+                    assert b.mixer_emit_mxfp8 is True
+                    assert b.mixer.proj_qkv.encoded is not None
+                    if idx_b > 0:
+                        prev_end = dec_prefill.blocks[idx_b - 1].end_write_next_read
+                        assert prev_end.emit_mxfp8_1 is True and prev_end.store_normed_1 is True
+                if b.spec.has_ffn:
+                    assert b.ffn_emit_mxfp8 is True
+                    assert b.mixer_write_ffn_read is not None
+                    assert b.mixer_write_ffn_read.emit_mxfp8_1 is True
+                    assert b.mixer_write_ffn_read.store_normed_1 is False
+
             # (a) Prefill + 5 greedy decode steps with stream_overlap=True.
+            # Poison scratch.ffn_in with NaN before prefill to confirm store_normed_1=False
+            # neither writes nor reads scratch.ffn_in on the fused MXFP8 FFN path.
             pool.clear_for_preparation()
+            dec_prefill.scratch.ffn_in.fill_(float("nan"))
             meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=1)
             logits_pre, _ = dec_prefill()
+            assert torch.isnan(dec_prefill.scratch.ffn_in).all(), "Fused MXFP8 FFN path unexpectedly wrote ffn_in"
             assert logits_pre is not None and logits_pre.dtype == torch.float32
             assert logits_pre.shape == (1, cfg.vocab_size)
             assert torch.isfinite(logits_pre).all()

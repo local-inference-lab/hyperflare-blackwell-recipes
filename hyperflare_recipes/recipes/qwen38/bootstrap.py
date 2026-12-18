@@ -738,6 +738,26 @@ def _collective_runtimes(
     )
 
 
+def _rebuild_weights(weights, mtp_weights, draft_weights, draft_head):
+    # A draft head shared with the target must have only one set of declared views.
+    return declare_weights({
+        'weights': weights,
+        'mtp': mtp_weights,
+        'draft': draft_weights,
+        'draft_head': None if draft_head is weights.lm_head else draft_head,
+    }, components={
+        'tree.model.language_model.embed_tokens': 'embedding',
+        'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
+        'tree.lm_head': 'head',
+        'lm_head': 'head',
+        'vision': 'vision',
+        'steering': 'steering',
+        'mtp': 'mtp',
+        'draft': 'draft',
+        'draft_head': 'head',
+    }, layers=('layers', 'tree.model.language_model.layers'))
+
+
 @with_autotune_effort
 def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                    progress=None, compile_decoder: bool = True, rank: int = 0,
@@ -1465,19 +1485,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         from .export import disposable_ranges
 
         export_zero_ranges = disposable_ranges(cache=final_cache)
-        # Omit the duplicated draft_head root when it shares weights.lm_head so every
-        # MXFP8LinearWeight leaf tensor is declared once in the export manifest.
-        declared_draft_head = None if draft_head is weights.lm_head else draft_head
-        return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': declared_draft_head}, components={
-        'tree.model.language_model.embed_tokens': 'embedding',
-        'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
-        'tree.lm_head': 'head',
-        'lm_head': 'head',
-        'vision': 'vision',
-        'mtp': 'mtp',
-        'draft': 'draft',
-        'draft_head': 'head',
-    }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+        return PreparedModel(rebuild_weights=_rebuild_weights(weights, mtp_weights, draft_weights, draft_head),
+            device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
             **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),

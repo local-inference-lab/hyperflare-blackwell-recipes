@@ -1300,3 +1300,161 @@ def test_decoder_early_and_deferred_l15_engram_publish_ordering_and_dag(monkeypa
         no_barrier_names.index("flare_test::layer1_step"),
         no_barrier_names.index("flare_test::engram_pub_l15"),
     )
+
+
+@pytest.mark.parametrize("use_indices", [False, True])
+@pytest.mark.parametrize("slice_range", [None, (0, 5, 6), (1, 4, 6)])
+def test_collapse_rmsnorm_cpu_fallback_is_bitwise(use_indices, slice_range):
+    from hyperflare_recipes.recipes.deepseek41.attention import collapse_rmsnorm, normalize
+
+    torch.manual_seed(17)
+    residual = torch.randn((12, 4, 64), dtype=torch.bfloat16)
+    pre_mix = torch.randn((12, 4), dtype=torch.float32)
+    weight = torch.randn((64,), dtype=torch.bfloat16)
+    indices = torch.tensor([11, 2, 0, 7, 5, 3, 1, 9, 8, 6, 4, 10], dtype=torch.int64) if use_indices else None
+
+    sel_res = residual if indices is None else residual[indices]
+    sel_mix = pre_mix if indices is None else pre_mix[indices]
+    ref_unnormed = (sel_res.float() * sel_mix[:, :, None]).sum(1).bfloat16()
+    if slice_range is not None:
+        start, stop, block = slice_range
+        head_in = ref_unnormed.view(-1, block, 64)[:, start:stop].reshape(-1, 64)
+    else:
+        head_in = ref_unnormed
+    ref_out = torch.empty_like(head_in)
+    normalize(head_in, weight, ref_out, 1e-6)
+
+    unnormed, out = collapse_rmsnorm(
+        residual, pre_mix, weight, 1e-6,
+        indices=indices, write_unnormed=True, slice_range=slice_range,
+    )
+    out_only = collapse_rmsnorm(
+        residual, pre_mix, weight, 1e-6,
+        indices=indices, write_unnormed=False, slice_range=slice_range,
+    )
+    torch.testing.assert_close(unnormed, ref_unnormed, rtol=0, atol=0)
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(out_only, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "bad_slice",
+    [(0, 2, 0), (0, 2, -1), (0, 2, 5), (-1, 2, 6), (4, 2, 6), (0, 7, 6)],
+)
+def test_collapse_rmsnorm_rejects_invalid_slice_range(bad_slice):
+    from hyperflare_recipes.recipes.deepseek41.attention import collapse_rmsnorm
+
+    residual = torch.zeros((12, 4, 64), dtype=torch.bfloat16)
+    pre_mix = torch.zeros((12, 4), dtype=torch.float32)
+    weight = torch.ones((64,), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="invalid collapse_rmsnorm slice_range"):
+        collapse_rmsnorm(residual, pre_mix, weight, 1e-6, slice_range=bad_slice)
+
+
+def test_prepared_draft_rejects_non_divisible_sample_indices_for_logit_slice():
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.deepseek41.dspark import PreparedDraft
+
+    draft = object.__new__(PreparedDraft)
+    draft.embedding = lambda *, token_ids, num_rows: torch.zeros((5, 16), dtype=torch.bfloat16)
+    draft.window_metadata = lambda metadata: None
+    draft.layers = ()
+    draft.logit_slice = (0, 2)
+    draft.weights = SimpleNamespace(
+        draft=SimpleNamespace(norm=torch.ones((16,), dtype=torch.bfloat16)),
+        config=SimpleNamespace(text={"rms_norm_eps": 1e-6}),
+    )
+    metadata = SimpleNamespace(
+        token_ids=torch.zeros((5,), dtype=torch.int64),
+        live_counts=torch.tensor([5, 2], dtype=torch.int32),
+        starts=torch.zeros((2,), dtype=torch.int32),
+        sample_indices=torch.arange(5, dtype=torch.int64),
+    )
+    with pytest.raises(ValueError, match="not divisible by rows"):
+        draft(metadata)
+
+
+def test_global_kv_plans_and_dual_proj_guards():
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.deepseek41.attention import (
+        PreparedAttention,
+        PreparedCompressor,
+        PreparedGlobalKV,
+    )
+
+    gkv = object.__new__(PreparedGlobalKV)
+    gkv.compressor = SimpleNamespace(plan="comp_plan", project_values=None, project_gates=None)
+    gkv.index_key = SimpleNamespace(plan="ik_plan")
+    gkv.writer = SimpleNamespace(plan="wr_plan")
+    gkv.index_norm = None
+    assert gkv.plans() == ("comp_plan", "ik_plan", "wr_plan")
+
+    attn = object.__new__(PreparedAttention)
+    attn.projections = {}
+    attn.norm_quant = None
+    attn.query_norm = None
+    attn.window_norm = None
+    attn.window_writer = SimpleNamespace(plan="ww_plan")
+    attn.global_kv = gkv
+    attn.selectors = ()
+    attn.attention = SimpleNamespace(plan="attn_plan")
+    attn.output_projection = SimpleNamespace(plan="out_plan")
+    assert attn.plans() == ("ww_plan", "comp_plan", "ik_plan", "wr_plan", "attn_plan", "out_plan")
+
+    comp = object.__new__(PreparedCompressor)
+    comp._dual_proj = (None, None, None, 512, 512, 4, 1, 1)
+    with pytest.raises(ValueError, match="exceeding prepared max_rows=4"):
+        comp._run_dual_proj(torch.empty((5, 5120), dtype=torch.bfloat16))
+
+
+def test_collapse_and_normalize_delegates_with_out_collapsed_order():
+    from hyperflare_recipes.recipes.deepseek41.attention import collapse_rmsnorm
+    from hyperflare_recipes.recipes.deepseek41.decoder import _collapse_and_normalize
+
+    torch.manual_seed(29)
+    residual = torch.randn((6, 4, 64), dtype=torch.bfloat16)
+    pre_mix = torch.randn((6, 4), dtype=torch.float32)
+    weight = torch.randn((64,), dtype=torch.bfloat16)
+    samples = torch.tensor([5, 1, 3], dtype=torch.int64)
+
+    ref_collapsed, ref_out = collapse_rmsnorm(
+        residual, pre_mix, weight, 1e-6, indices=samples, write_unnormed=True
+    )
+    out, collapsed = _collapse_and_normalize(
+        residual, pre_mix, weight, 1e-6, samples=samples, return_collapsed=True
+    )
+    out_only = _collapse_and_normalize(residual, pre_mix, weight, 1e-6, samples=samples)
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(collapsed, ref_collapsed, rtol=0, atol=0)
+    torch.testing.assert_close(out_only, ref_out, rtol=0, atol=0)
+
+
+def test_index_side_chain_skips_gates_task_when_dual_proj_replaces_project_gates(monkeypatch):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import side_streams
+    from hyperflare_recipes.recipes.deepseek41.attention import IndexSideChain
+
+    registered = []
+    monkeypatch.setattr(
+        side_streams,
+        "register",
+        lambda fn, purpose, device: registered.append((fn.__name__, purpose)) or f"task:{fn.__name__}",
+    )
+
+    attn = SimpleNamespace(
+        global_kv=SimpleNamespace(
+            compressor=SimpleNamespace(ratio=2, project_values=None, project_gates=None)
+        ),
+        selectors=(),
+        layer=2,
+        candidate_source=24,
+        concurrent_query=None,
+    )
+    chain = IndexSideChain(attn, torch.device("cpu"))
+    assert chain.compressor is None
+    assert chain.gates_task is None
+    assert chain.query_task == "task:_run_query"
+    assert registered == [("_run_query", IndexSideChain.PURPOSE)]

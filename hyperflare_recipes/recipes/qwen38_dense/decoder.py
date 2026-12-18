@@ -46,13 +46,27 @@ class Scratch:
     def allocate(cls, tokens, rows, config, device):
         def zeros(shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
-        quantized_width = (max(config.hidden, config.text["num_attention_heads"] * config.text["head_dim"], 6144)
-            if any(linear_format(config.quantization, name) == "tensor_fp8" for name in config.quantization) else 0)
+        has_tensor_fp8 = any(linear_format(config.quantization, name) == "tensor_fp8" for name in config.quantization)
+        has_mlp_down_tensor_fp8 = any(
+            name.endswith(".mlp.down_proj") and linear_format(config.quantization, name) == "tensor_fp8"
+            for name in config.quantization
+        )
+        quantized_width = (
+            max(
+                config.hidden,
+                config.text["num_attention_heads"] * config.text["head_dim"],
+                config.gdn_value_dim,
+                config.text["intermediate_size"] if has_mlp_down_tensor_fp8 else 0,
+            )
+            if has_tensor_fp8
+            else 0
+        )
         quantized_shape = (tokens * quantized_width,)
         quantized = torch.zeros(quantized_shape, dtype=torch.uint8, device=device)
         return cls(zeros((tokens, config.hidden)), zeros((rows, config.hidden)),
                    zeros((rows, config.vocabulary)),
                    GDNScratch.allocate(tokens, device, hidden_size=config.hidden,
+                                       key_heads=config.gdn_key_heads, value_heads=config.gdn_value_heads,
                                        pack_ba=config.pack_gdn_inputs), quantized)
 
     def rows(self, tokens, rows):
@@ -513,9 +527,16 @@ class PreparedDecoder:
                     weight = weights.projections[prefix + "mlp." + field]
                     inputs = source if field != "down_proj" else mlp_input
                     output = mlp_buffers[field]
-                    setattr(layer.mlp, field, Projection(prepare_projection(inputs, weight, output,
-                        activation_mode="auto", session=session, workspace=workspace,
-                        name=name + "." + prefix + field).functional(session=session)))
+                    if isinstance(weight, TensorFP8Weight):
+                        op = TensorFP8Projection(
+                            inputs, weight, output, session=session, name=name + "." + prefix + field,
+                            staging=scratch.quantized,
+                        ).functional(session=session)
+                    else:
+                        op = prepare_projection(inputs, weight, output,
+                            activation_mode="auto", session=session, workspace=workspace,
+                            name=name + "." + prefix + field).functional(session=session)
+                    setattr(layer.mlp, field, Projection(op))
             self.layers.append(ResidualNormalizedLayer(layer))
             previous_attended = attended
         for left, right in zip(self.layers, self.layers[1:]):
@@ -554,7 +575,7 @@ class PreparedDecoder:
             counts = torch.zeros(metadata.starts.numel(), dtype=torch.int32, device=source.device)
             states = {i: pool.region(f"layer{i}.recurrent") for i in records.layers}
             self.replay = PreparedGDNCommit(pool.backing, states, records, self.delta, counts,
-                key_heads=16, value_heads=48).functional(session=session, dynamic_metadata=True)
+                key_heads=config.gdn_key_heads, value_heads=config.gdn_value_heads).functional(session=session, dynamic_metadata=True)
             regions = [pool.layout.region(f"layer{i}.convolution") for i in records.layers]
             self.convolution_offsets = persistent_empty((len(regions),), torch.int64, source.device)
             self.convolution_offsets.copy_(torch.tensor([r.offset // 2 for r in regions], dtype=torch.int64))
@@ -625,7 +646,8 @@ class PreparedDecoder:
             else:
                 self.vision_state.inject(m, hidden)
         records = (GDNLayerRecords.allocate(self.record_layers, self.record_rows, hidden.device,
-            key_heads=16, value_heads=48, width=self.record_width) if self.record_layers else None)
+            key_heads=self.weights.config.gdn_key_heads, value_heads=self.weights.config.gdn_value_heads,
+            width=self.record_width) if self.record_layers else None)
         if self.context_capture is not None:
             capture = self.context_capture.begin(m)
         taps = () if self.context_capture is None else self.weights.config.draft.target_layers

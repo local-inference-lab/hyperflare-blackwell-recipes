@@ -13,9 +13,12 @@ import triton
 import triton.language as tl
 from b12x.preparation import PreparationSession
 
-from hyperflare_recipes.components import side_streams
+from hyperflare_recipes.components import side_streams, sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from hyperflare_recipes.components.dense_epilogues import (
+    SWIGLU_QUANT_MIN_AUTO_ROWS,
+    uses_quantized_dense_activation,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
@@ -272,6 +275,7 @@ class DecoderScratch:
         compute_logits: bool = True,
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
+        gather_logits: bool = True,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -293,7 +297,7 @@ class DecoderScratch:
             local_logits = torch.zeros((eff_logit_rows, local_vocab), dtype=logits_dtype, device=device)
             logits = (
                 local_logits
-                if world_size == 1
+                if world_size == 1 or not gather_logits
                 else torch.zeros((eff_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
 
@@ -444,6 +448,35 @@ def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
 
 
+def _should_emit_fused_mxfp8(
+    tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None = None,
+) -> bool:
+    """Return whether wide-residual transitions should fuse MXFP8 activation quantization.
+
+    In ``auto`` mode on SM120/SM121, ``b12x`` selects single-launch BF16-activation
+    A16 kernels below ``SWIGLU_QUANT_MIN_AUTO_ROWS`` (29) without quantizing activations.
+    Gating fused MXFP8 emission to ``tokens >= SWIGLU_QUANT_MIN_AUTO_ROWS`` (or explicit
+    quantized activations via ``activation_mode="quantized"`` or
+    ``session.native_dense_activations``) preserves the A16 path at small batch sizes
+    and avoids padded 128-row scale stores.
+    """
+    if activation_mode == "a16":
+        return False
+    if device is not None and sm103_projection.is_sm103(device):
+        return False
+    if activation_mode == "quantized":
+        return True
+    if activation_mode == "auto":
+        if bool(getattr(session, "native_dense_activations", False)):
+            return True
+        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
+    raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
+
+
 class PreparedMistral5Decoder:
     """Prepared 40-block Mistral 5 backbone decoder with Shortcut MoE side-stream overlap.
 
@@ -477,6 +510,7 @@ class PreparedMistral5Decoder:
         checkpoint_export: bool = False,
         gdp_records: GDPMultiLayerRecords | None = None,
         compute_logits: bool = True,
+        gather_logits: bool = True,
         activation_mode: str = "auto",
         runtime=None,
         vocabulary_runtime=None,
@@ -504,6 +538,7 @@ class PreparedMistral5Decoder:
         self.tokens = int(metadata.token_ids.numel())
         self.stream_overlap = bool(stream_overlap)
         self.compute_logits = bool(compute_logits)
+        self.gather_logits = bool(gather_logits)
         self.gdp_records = gdp_records
         self.world_size = 1 if runtime is None else int(getattr(runtime, "world_size", 1))
         if self.world_size != weights.shard.world_size:
@@ -522,7 +557,7 @@ class PreparedMistral5Decoder:
             collective_sms=collective_sms,
         )
 
-        use_fused_mxfp8 = (
+        allocate_w2_mx = (
             workspace is not None
             and decoder_weights_support_fused_w2_mxfp8(weights, self.device)
             and uses_quantized_dense_activation(
@@ -541,7 +576,8 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
-                allocate_w2_mx=use_fused_mxfp8,
+                allocate_w2_mx=allocate_w2_mx,
+                gather_logits=self.gather_logits,
             )
             if scratch is None
             else scratch
@@ -600,8 +636,15 @@ class PreparedMistral5Decoder:
                 **self._gather_options,
             ).compiled
 
+        use_fused_mxfp8 = _should_emit_fused_mxfp8(
+            self.tokens,
+            activation_mode=activation_mode,
+            session=session,
+            device=self.device,
+        )
+
         def _block_mixer_emit_mxfp8(block_w: BlockWeights) -> bool:
-            return block_w.spec.is_sparse_mqa and _is_mxfp8_weight(block_w.mixer.qkv_proj)
+            return use_fused_mxfp8 and block_w.spec.is_sparse_mqa and _is_mxfp8_weight(block_w.mixer.qkv_proj)
 
         def _block_shortcut_read(block_w: BlockWeights) -> tuple[torch.Tensor | None, torch.Tensor | None]:
             if block_w.spec.is_moe and block_w.spec.has_shortcut_moe:
@@ -635,8 +678,8 @@ class PreparedMistral5Decoder:
         )
 
         mqa_mode = "prefill" if mode == "prefill" else "decode"
-        mixer_mx_rows = self.scratch.mixer_mx.as_mxfp8_rows()
-        ffn_mx_rows = self.scratch.ffn_mx.as_mxfp8_rows()
+        mixer_mx_rows = self.scratch.mixer_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
+        ffn_mx_rows = self.scratch.ffn_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
 
         prepared_blocks: list[_PreparedBlock] = []
         gdp_block_indices: list[int] = []
@@ -704,7 +747,7 @@ class PreparedMistral5Decoder:
                 assert block_w.ffn_norm is not None and block_w.ffn_connection is not None
                 if spec.is_dense_ffn:
                     assert block_w.ffn is not None
-                    ffn_emit_mxfp8 = _is_mxfp8_weight(block_w.ffn.w1)
+                    ffn_emit_mxfp8 = use_fused_mxfp8 and _is_mxfp8_weight(block_w.ffn.w1)
                     mixer_write_ffn_read = PreparedWideWriteDualRead(
                         self.scratch.streams,
                         block_w.ffn_connection.read_logit,
@@ -714,7 +757,7 @@ class PreparedMistral5Decoder:
                         retention_logit=block_w.attention_connection.retention_logit,
                         max_forget=max_forget,
                         eps_1=eps,
-                        store_normed_1=True,
+                        store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
                     )
                     dense_ffn = PreparedUngatedMLP(
@@ -743,7 +786,7 @@ class PreparedMistral5Decoder:
                         )
                 else:
                     assert isinstance(block_w.ffn, LatentMoEWeights)
-                    ffn_emit_mxfp8 = _is_mxfp8_weight(block_w.ffn.shared_experts.w1)
+                    ffn_emit_mxfp8 = use_fused_mxfp8 and _is_mxfp8_weight(block_w.ffn.shared_experts.w1)
                     mixer_write_ffn_read = PreparedWideWriteDualRead(
                         self.scratch.streams,
                         block_w.ffn_connection.read_logit,
@@ -753,7 +796,7 @@ class PreparedMistral5Decoder:
                         retention_logit=block_w.attention_connection.retention_logit,
                         max_forget=max_forget,
                         eps_1=eps,
-                        store_normed_1=True,
+                        store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
                     )
                     moe_layer = PreparedLatentMoE(
@@ -873,12 +916,13 @@ class PreparedMistral5Decoder:
         self.lm_head: PreparedVocabularyProjection | None = None
         if compute_logits:
             assert self.scratch.local_logits is not None and self.scratch.logits is not None
+            gather = self.world_size > 1 and self.gather_logits
             vocab_rt = runtime if vocabulary_runtime is None else vocabulary_runtime
-            if self.world_size > 1 and (
+            if gather and (
                 vocab_rt is None or not (hasattr(vocab_rt, "max_batch_size") or hasattr(vocab_rt, "max_gather_bytes"))
             ):
                 raise ValueError(
-                    "PreparedMistral5Decoder(compute_logits=True) with world_size > 1 requires "
+                    "PreparedMistral5Decoder(compute_logits=True, gather_logits=True) with world_size > 1 requires "
                     "an all-gather vocabulary_runtime (with max_batch_size or max_gather_bytes)"
                 )
             self.lm_head = PreparedVocabularyProjection(
@@ -886,11 +930,11 @@ class PreparedMistral5Decoder:
                 weights.lm_head,
                 self.scratch.local_logits,
                 self.scratch.logits,
-                runtime=vocab_rt,
+                runtime=vocab_rt if gather else None,
                 session=session,
                 coordinator=coordinator,
                 name=f"{name}.lm_head",
-                gather=self.world_size > 1,
+                gather=gather,
             )
 
     def commit_gdp_speculation(
@@ -996,14 +1040,19 @@ class PreparedMistral5Decoder:
                     streams,
                     mixer_out,
                     out_streams=streams,
-                    out_1=scratch.ffn_in,
+                    out_1=None if block.ffn_emit_mxfp8 else scratch.ffn_in,
                     mxfp8_out_1=scratch.ffn_mx if block.ffn_emit_mxfp8 else None,
                 )
-                assert ffn_in is not None
+                if block.ffn_emit_mxfp8:
+                    assert ffn_mx is not None
+                    ffn_source = scratch.ffn_in
+                else:
+                    assert ffn_in is not None
+                    ffn_source = ffn_in
                 if spec.is_dense_ffn:
                     assert block.dense_ffn is not None
                     local_ffn = block.dense_ffn(
-                        ffn_in,
+                        ffn_source,
                         encoded_bases=None if ffn_mx is None else ffn_mx.bases,
                     )
                     end_update = (
@@ -1013,7 +1062,7 @@ class PreparedMistral5Decoder:
                 else:
                     assert block.moe is not None
                     shared_out = block.moe.run_shared(
-                        ffn_in,
+                        ffn_source,
                         encoded_bases=None if ffn_mx is None else ffn_mx.bases,
                     )
                     if block.routed_task is not None:

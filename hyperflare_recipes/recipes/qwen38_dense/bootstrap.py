@@ -57,7 +57,8 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
-from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
+from ignition.declaration import SamplingDefaults
+from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.host_memory import release_unused
@@ -74,6 +75,7 @@ from hyperflare_recipes.recipes.qwen38.vision import PreparedVision, VisionMetad
 from .config import PAGE_TOKENS
 from .contract import PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .frontend import chat_template_asset
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .vision_state import (
     FEATURES, IMAGE_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
@@ -98,6 +100,7 @@ class PreparationConfig(BasePreparationConfig):
     device: int = 0
     benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
+    sampling_defaults: SamplingDefaults = field(default_factory=lambda: RECIPE.sampling_defaults)
 
     @property
     def native_dense_activations(self) -> bool:
@@ -164,6 +167,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Qwen38DenseParameters):
             raise TypeError("Qwen 3.8 Dense PreparationConfig requires Qwen38DenseParameters")
+        if not isinstance(self.sampling_defaults, SamplingDefaults):
+            raise TypeError("Qwen dense PreparationConfig requires SamplingDefaults")
         if self.mtp_only and (not self.mtp
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -305,11 +310,18 @@ def _declared_weight_roots(weights):
     return roots, components
 
 
+def _declared_weight_aliases(weights):
+    """Declare a tied vocabulary head alias when head shares embed_tokens.weight storage."""
+    embed = getattr(weights.tree, "embed_tokens", None)
+    embed_weight = None if embed is None else getattr(embed, "weight", None)
+    if isinstance(weights.head, torch.Tensor) and embed_weight is not None and weights.head is embed_weight:
+        return (("head", "embedding.weight"),)
+    return ()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare(snapshot, config, *, progress=None, core_storage):
-    from .recipe import RECIPE
-
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
@@ -609,7 +621,14 @@ def prepare(snapshot, config, *, progress=None, core_storage):
 
             owners = []
             for capacity in reversed(patches):
-                s = VisionScratch.allocate(capacity, device, weights.config.vision["out_hidden_size"])
+                s = VisionScratch.allocate(
+                    capacity,
+                    device,
+                    weights.config.vision["out_hidden_size"],
+                    hidden_size=weights.config.vision["hidden_size"],
+                    num_heads=weights.config.vision["num_heads"],
+                    intermediate_size=weights.config.vision["intermediate_size"],
+                )
                 with torch.device("meta"):
                     module = Qwen3_5VisionModel(Qwen3_5VisionConfig.from_dict(weights.config.vision))
                 module.eval().requires_grad_(False)
@@ -684,8 +703,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     torch.cuda.synchronize(device)
     release_unused()
     assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
-    assets["chat_template"] = annotated_template_asset(
-        (snapshot / "chat_template.jinja").read_bytes(), Path(__file__).parents[1] / "qwen38" / "assets" / "chat_template.patch.json")
+    assets["chat_template"] = chat_template_asset(snapshot)
     eos = weights.config.text["eos_token_id"]
     tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
     eos_text = tokenizer["eos_token"]
@@ -698,7 +716,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(), assets=assets,
+        sampling_defaults=config.sampling_defaults.as_dict(), assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
             image_slots=config.image_concurrency))
     if config.mtp and config.speculative_round_shapes:
@@ -747,7 +765,11 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                      for field in dataclass_fields(study_owner.rng))
         state.update({f"study{width}.generation": study_owner.generation, f"study{width}.offset": study_owner.offset})
     roots, components = _declared_weight_roots(weights)
-    prepared = PreparedModel(rebuild_weights=declare_weights(roots, components=components, layers=()), device=config.device, graphs=graphs, buffers=buffers, signatures=signatures,
+    prepared = PreparedModel(
+        rebuild_weights=declare_weights(
+            roots, components=components, layers=(), aliases=_declared_weight_aliases(weights),
+        ),
+        device=config.device, graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         benchmark_state=state, benchmark_pool=pool if state is not None else None,
         benchmark_requests=requests if state is not None else None,

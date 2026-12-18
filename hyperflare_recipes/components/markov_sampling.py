@@ -149,6 +149,63 @@ def _transition_bias(Embed, Head, HeadScale, row, token, inside,
 
 
 @triton.jit
+def _slab64_transition_bias(Head, base_row, embedding, valid_local, RANK: tl.constexpr):
+    tok = base_row + tl.arange(0, 64)
+    col = tl.arange(0, RANK)
+    inside = tok < valid_local
+    weights = tl.load(
+        Head + tok[:, None].to(tl.int64) * RANK + col[None, :],
+        inside[:, None],
+        other=0.0,
+        eviction_policy="evict_last",
+    ).to(tl.float32)
+    return tl.sum(weights * embedding[None, :], 1)
+
+
+@triton.jit
+def _transition_bias_fullrow(
+    Embed,
+    Head,
+    HeadScale,
+    row,
+    tile,
+    local_id,
+    inside,
+    valid_local,
+    RANK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FP8: tl.constexpr,
+):
+    """Compute transition bias by streaming contiguous 64 x RANK slabs of ``Head``.
+
+    Reading complete rows (64 x 256 = 16 KiB per slab for E4M3 rank-256 heads)
+    eliminates strided 32-byte column-chunk passes across vocabulary rows while
+    bounding per-thread register usage to avoid local-memory spills and pinning
+    the head in L2 with ``evict_last`` across sequential proposal steps.
+    """
+    col = tl.arange(0, RANK)
+    embedding = tl.load(Embed + row.to(tl.int64) * RANK + col).to(tl.float32)
+    base = tile * BLOCK
+    if BLOCK == 256:
+        q0 = _slab64_transition_bias(Head, base + 0, embedding, valid_local, RANK)
+        q1 = _slab64_transition_bias(Head, base + 64, embedding, valid_local, RANK)
+        q2 = _slab64_transition_bias(Head, base + 128, embedding, valid_local, RANK)
+        q3 = _slab64_transition_bias(Head, base + 192, embedding, valid_local, RANK)
+        h0 = tl.reshape(tl.trans(tl.join(q0, q1)), (128,))
+        h1 = tl.reshape(tl.trans(tl.join(q2, q3)), (128,))
+        bias = tl.reshape(tl.trans(tl.join(h0, h1)), (256,))
+    elif BLOCK == 128:
+        h0 = _slab64_transition_bias(Head, base + 0, embedding, valid_local, RANK)
+        h1 = _slab64_transition_bias(Head, base + 64, embedding, valid_local, RANK)
+        bias = tl.reshape(tl.trans(tl.join(h0, h1)), (128,))
+    else:
+        bias = _slab64_transition_bias(Head, base, embedding, valid_local, RANK)
+    if FP8:
+        bias *= tl.load(HeadScale + local_id, inside, other=0.0).to(tl.float32)
+    return bias
+
+
+@triton.jit
 def _row_scaled_projection(Source, Head, HeadScale, Output, V: tl.constexpr,
                            RANK: tl.constexpr, BLOCK: tl.constexpr, CHUNK: tl.constexpr):
     block, row = tl.program_id(0), tl.program_id(1)
@@ -157,6 +214,32 @@ def _row_scaled_projection(Source, Head, HeadScale, Output, V: tl.constexpr,
     bias = _transition_bias(Source, Head, HeadScale, row, token, inside,
                             RANK, CHUNK, BLOCK, True)
     tl.store(Output + row * V + token, bias, inside)
+
+
+@triton.jit
+def _row_scaled_projection_batched(Source, Head, HeadScale, Output, V: tl.constexpr,
+                                   RANK: tl.constexpr, BATCH: tl.constexpr,
+                                   BLOCK_V: tl.constexpr, BLOCK_B: tl.constexpr,
+                                   CHUNK: tl.constexpr):
+    block_v = tl.program_id(0)
+    block_b = tl.program_id(1)
+    token = block_v * BLOCK_V + tl.arange(0, BLOCK_V)
+    inside = token < V
+    rows = block_b * BLOCK_B + tl.arange(0, BLOCK_B)
+    r_valid = rows < BATCH
+    h_scale = tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+    acc = tl.zeros((BLOCK_V, BLOCK_B), dtype=tl.float32)
+    for start in tl.static_range(0, RANK, CHUNK):
+        cols = start + tl.arange(0, CHUNK)
+        # E4M3 -> BF16 widening is exact for every finite E4M3 value; tl.dot accumulates in FP32.
+        w = tl.load(Head + token[:, None].to(tl.int64) * RANK + cols[None, :],
+                    inside[:, None], other=0.0).to(tl.bfloat16)
+        emb = tl.load(Source + rows[:, None].to(tl.int64) * RANK + cols[None, :],
+                      r_valid[:, None], other=0.0)
+        acc = tl.dot(w, tl.trans(emb), acc=acc)
+    acc = acc * h_scale[:, None]
+    tl.store(Output + rows[None, :].to(tl.int64) * V + token[:, None],
+             acc, inside[:, None] & r_valid[None, :])
 
 
 class PreparedRowScaledFP8MarkovProjection:
@@ -178,9 +261,21 @@ class PreparedRowScaledFP8MarkovProjection:
 
     def prepare(self):
         weight = self.weight
+        batch = self.source.shape[0]
+        if batch >= 2 and weight.in_features % 64 == 0:
+            block_b = 16 if batch <= 16 else 32
+            self.kernel = prepare_triton(
+                _row_scaled_projection_batched,
+                (self.source, weight.values, weight.scale, self.output),
+                (triton.cdiv(weight.out_features, 128), triton.cdiv(batch, block_b), 1),
+                V=weight.out_features, RANK=weight.in_features, BATCH=batch,
+                BLOCK_V=128, BLOCK_B=block_b, CHUNK=64,
+                num_warps=4, enable_fp_fusion=False,
+            )
+            return
         self.kernel = prepare_triton(_row_scaled_projection,
             (self.source, weight.values, weight.scale, self.output),
-            (triton.cdiv(weight.out_features, 256), self.source.shape[0], 1),
+            (triton.cdiv(weight.out_features, 256), batch, 1),
             V=weight.out_features, RANK=weight.in_features, BLOCK=256, CHUNK=64,
             num_warps=4, enable_fp_fusion=False)
 

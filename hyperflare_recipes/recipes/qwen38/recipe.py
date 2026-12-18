@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
+from hashlib import file_digest
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -225,7 +226,9 @@ class Qwen38Parameters(RecipeParameters):
         value_type=str,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        help="path to a safetensors steering sidecar (v1 rank 2 or v2 rank 1..3); v2 accepts scalar or vector"
+             " strength in [0, 2] and optional post_o_proj read_basis, not pre_o_proj; scaled per request by"
+             " core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     target_head_quantization: str | None = param(
@@ -343,6 +346,19 @@ class Qwen38Parameters(RecipeParameters):
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        if self.steering_sidecar is not None:
+            # Weight reuse compares target parameters independently of the forward cache.
+            path = Path(self.steering_sidecar).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
+            entries.append(("qwen38.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)

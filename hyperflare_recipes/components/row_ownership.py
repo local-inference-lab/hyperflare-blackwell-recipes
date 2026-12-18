@@ -1,19 +1,407 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare exact candidate transport and byte-preserving row-owner broadcasts."""
 
+from dataclasses import dataclass
+import inspect
 import itertools
 import weakref
 
 import torch
+import torch.distributed as dist
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from b12x.comm import pcie
+from b12x.preparation import (
+    CollectiveRequirement,
+    CompileJob,
+    FixedMemoryRequirements,
+    MemoryRequirements,
+    PersistentMemory,
+    PreparedCall,
+    attach_programs,
+    custom_plan,
+    load_programs,
+    make_fixed_contract,
+)
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import (
+    PreparedAllReduce,
+    _row_shard_capacity_bytes,
+    row_shard_surfaces,
+)
 from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
+_AG_OWNERS = weakref.WeakValueDictionary()
+_AG_HANDLES = itertools.count()
+
+
+@dataclass(frozen=True)
+class _OwnedRowAllGatherQuery:
+    rank: int
+    world_size: int
+    rows: int
+    owner_rows: int
+    cols: int
+    dtype: str
+    shard_capacity: int
+    threads: int = 0
+
+
+@dataclass(frozen=True)
+class _OwnedRowAllGatherState:
+    runtime: object
+    launcher: object = None
+
+
+_OWNED_ROW_ALLGATHER_CONTRACT = make_fixed_contract(
+    component_id="comm.pcie.sm_p2p_owned_row_allgather",
+    query_type=_OwnedRowAllGatherQuery,
+    backend="sm_p2p",
+)
+
+
+def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
+    """Return True when ``tensor`` is concrete (not compiling, proxied, fake, or meta)."""
+    return (
+        not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and not isinstance(tensor, FakeTensor)
+        and not getattr(tensor, "is_meta", False)
+    )
+
+
+def _sm_p2p_allgather_cls():
+    return getattr(pcie, "SmP2PAllGather", None) or getattr(pcie, "PCIeSmP2PAllGather", None)
+
+
+def _is_sm_p2p_allgather_runtime(runtime) -> bool:
+    """Return True when ``runtime`` exposes the ``SmP2PAllGather`` surface (never ``DmaAllReduce``)."""
+    if runtime is None:
+        return False
+    dma_cls = getattr(pcie, "DmaAllReduce", None)
+    if dma_cls is not None and isinstance(runtime, dma_cls):
+        return False
+    ag_fn = getattr(runtime, "all_gather_to_dst", None)
+    prepare_fn = getattr(runtime, "prepare_kernel", None)
+    if not (callable(ag_fn) and callable(prepare_fn)):
+        return False
+    try:
+        params = inspect.signature(ag_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "out" not in params:
+        return False
+    plan_param = params.get("plan")
+    if plan_param is not None and plan_param.default is inspect.Parameter.empty:
+        return False
+    return True
+
+
+def _owned_allgather_shard_capacity(runtime) -> int | None:
+    """Return verified positive per-rank shard byte capacity, or ``None`` if unavailable."""
+    world = getattr(runtime, "world_size", None)
+    if isinstance(world, bool) or not isinstance(world, int) or world <= 0:
+        return None
+    caps: list[int] = []
+    shard_cap = getattr(runtime, "shard_capacity", None)
+    if shard_cap is not None:
+        if isinstance(shard_cap, bool) or not isinstance(shard_cap, int) or shard_cap <= 0:
+            return None
+        caps.append(shard_cap)
+    if row_shard_surfaces(runtime):
+        total_cap = _row_shard_capacity_bytes(runtime)
+        if isinstance(total_cap, int) and not isinstance(total_cap, bool) and total_cap > 0:
+            caps.append(total_cap // world)
+    return min(caps) if caps else None
+
+
+def _owned_row_allgather_runtime_error(
+    runtime,
+    *,
+    shard_bytes: int,
+    expected_world: int | None = None,
+    expected_rank: int | None = None,
+) -> tuple[str | None, int | None]:
+    """Validate ``SmP2PAllGather`` runtime capability, rank geometry, alignment, and capacity."""
+    if not _is_sm_p2p_allgather_runtime(runtime):
+        return (
+            "owned-row allgather requires an SmP2PAllGather-compatible runtime "
+            "(exposing prepare_kernel and plan-optional all_gather_to_dst)",
+            None,
+        )
+    world = getattr(runtime, "world_size", None)
+    if isinstance(world, bool) or not isinstance(world, int) or world <= 0:
+        return (f"owned-row allgather requires a positive integer runtime world_size, got {world!r}", None)
+    rank = getattr(runtime, "rank", None)
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (0 <= rank < world):
+        return (f"owned-row allgather requires a valid runtime rank in [0, {world}), got {rank!r}", None)
+    if expected_world is not None and world != expected_world:
+        return (
+            f"owned-row allgather runtime world_size ({world}) must match owner world_size ({expected_world})",
+            None,
+        )
+    if expected_rank is not None and rank != expected_rank:
+        return (
+            f"owned-row allgather runtime rank ({rank}) must match owner rank ({expected_rank})",
+            None,
+        )
+    if shard_bytes <= 0 or shard_bytes % 16 != 0:
+        return (
+            f"owned-row allgather shard bytes ({shard_bytes}) must be a positive multiple of 16",
+            None,
+        )
+    shard_cap = _owned_allgather_shard_capacity(runtime)
+    if shard_cap is None:
+        return ("owned-row allgather runtime must expose a positive integer shard_capacity", None)
+    if shard_bytes > shard_cap:
+        return (
+            f"owned-row allgather shard bytes ({shard_bytes}) exceeds runtime shard_capacity ({shard_cap})",
+            None,
+        )
+    return (None, shard_cap)
+
+
+def _validate_owned_row_allgather_runtime(
+    runtime,
+    *,
+    shard_bytes: int,
+    expected_world: int | None = None,
+    expected_rank: int | None = None,
+) -> int:
+    """Validate an ``SmP2PAllGather`` runtime for a given shard byte size and return ``shard_capacity``."""
+    error, shard_cap = _owned_row_allgather_runtime_error(
+        runtime,
+        shard_bytes=shard_bytes,
+        expected_world=expected_world,
+        expected_rank=expected_rank,
+    )
+    if error is not None:
+        raise ValueError(error)
+    assert shard_cap is not None
+    return shard_cap
+
+
+def _owned_row_allgather_tensors_error(
+    source,
+    runtime,
+    *,
+    output=None,
+) -> tuple[str | None, int | None]:
+    """Validate runtime and tensor geometry/alignment for owned-row all-gather."""
+    if source is None or source.ndim != 2 or min(source.shape) <= 0 or not source.is_contiguous():
+        return ("owned-row allgather requires contiguous matching row partitions", None)
+    shard_bytes = int(source.numel()) * int(source.element_size())
+    error, shard_cap = _owned_row_allgather_runtime_error(runtime, shard_bytes=shard_bytes)
+    if error is not None:
+        return (error, None)
+    world = int(runtime.world_size)
+    if output is not None and (
+        output.ndim != 2
+        or min(output.shape) <= 0
+        or source.shape != (-(-output.shape[0] // world), output.shape[1])
+        or source.dtype != output.dtype
+        or source.device != output.device
+        or not output.is_contiguous()
+    ):
+        return ("owned-row allgather requires contiguous matching row partitions", None)
+    if torch.device(source.device).type == "cuda" and _is_concrete_tensor(source):
+        if (int(source.data_ptr()) % 16) != 0:
+            return ("owned-row allgather requires 16-byte aligned CUDA source pointer", None)
+        if output is not None and _is_concrete_tensor(output) and (int(output.data_ptr()) % 16) != 0:
+            return ("owned-row allgather requires 16-byte aligned CUDA output pointer", None)
+    return (None, shard_cap)
+
+
+def _owned_row_allgather_collective(
+    runtime, *, key: str, device, require_group: bool
+) -> CollectiveRequirement:
+    """Resolve collective ranks from the runtime's process group.
+
+    Coordinated sessions and CUDA runtimes require an established process group
+    whose size matches ``runtime.world_size``; synthesizing ``range(world_size)``
+    is restricted to uninitialized single-process CPU test doubles.
+    """
+    group = getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)
+    world = int(runtime.world_size)
+    if group is not None:
+        ranks = tuple(int(r) for r in dist.get_process_group_ranks(group))
+        if len(ranks) != world:
+            raise ValueError(
+                f"owned-row allgather process group size ({len(ranks)}) must match "
+                f"runtime world_size ({world})"
+            )
+    elif require_group or torch.device(device).type == "cuda":
+        raise ValueError("owned-row allgather requires a runtime with an established process group")
+    else:
+        ranks = tuple(range(world))
+    return CollectiveRequirement(key=key, ranks=ranks)
+
+
+def _owned_row_allgather_plan(
+    runtime,
+    *,
+    rows: int,
+    owner_rows: int,
+    cols: int,
+    dtype: torch.dtype,
+    shard_capacity: int,
+    device,
+):
+    sm_cls = _sm_p2p_allgather_cls()
+    is_cuda_sm = (
+        sm_cls is not None
+        and isinstance(runtime, sm_cls)
+        and torch.device(device).type == "cuda"
+    )
+    threads = int(getattr(runtime, "threads", 0) or 0)
+    if is_cuda_sm and threads <= 0:
+        raise RuntimeError(
+            f"SmP2PAllGather reported invalid threads={threads}; cannot declare CompileJob"
+        )
+    use_cuda_sm_compile_job = is_cuda_sm
+    query = _OwnedRowAllGatherQuery(
+        rank=int(runtime.rank),
+        world_size=int(runtime.world_size),
+        rows=int(rows),
+        owner_rows=int(owner_rows),
+        cols=int(cols),
+        dtype=str(dtype),
+        shard_capacity=int(shard_capacity),
+        threads=threads,
+    )
+    slab_bytes = getattr(runtime, "slab_bytes", 0)
+    persistent = (
+        (
+            PersistentMemory(
+                ("comm.pcie.sm_p2p_owned_row_allgather", id(runtime), "slab"),
+                int(slab_bytes),
+                int(slab_bytes),
+            ),
+        )
+        if isinstance(slab_bytes, int) and not isinstance(slab_bytes, bool) and slab_bytes > 0
+        else ()
+    )
+    memory = FixedMemoryRequirements(MemoryRequirements(persistent=persistent))
+
+    def compile_jobs(_config, _detected):
+        if not use_cuda_sm_compile_job:
+            return ()
+        return (
+            CompileJob.create(
+                "b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather",
+                world_size=int(runtime.world_size),
+                rank=int(runtime.rank),
+                threads=threads,
+                device_index=CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def materialize(_selection, _detected):
+        runtime.prepare_kernel()
+        if use_cuda_sm_compile_job:
+            launcher = getattr(runtime, "_prepared_launcher", None)
+            if launcher is None:
+                raise RuntimeError(
+                    "SmP2PAllGather.prepare_kernel() did not populate a prepared launcher"
+                )
+            load_programs(launcher)
+            return attach_programs(
+                _OwnedRowAllGatherState(runtime=runtime, launcher=launcher),
+                launcher,
+            )
+        return _OwnedRowAllGatherState(runtime=runtime)
+
+    return custom_plan(
+        contract=_OWNED_ROW_ALLGATHER_CONTRACT,
+        query=query,
+        compile_jobs=compile_jobs,
+        memory_requirements=memory,
+        materialize=materialize,
+        device=device,
+    )
+
+
+_ACTIVE_CAPTURE_RUNTIMES: set[int] = set()
+_SESSION_PREPARED_RUNTIMES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _register_prepare_kernel_once(session, runtime) -> None:
+    """Register ``runtime.prepare_kernel`` at most once per ``(session, runtime)``."""
+    if session is None:
+        register_finalizer(None, runtime.prepare_kernel)
+        return
+    try:
+        seen = _SESSION_PREPARED_RUNTIMES.get(session)
+        if seen is None:
+            seen = weakref.WeakSet()
+            _SESSION_PREPARED_RUNTIMES[session] = seen
+        if runtime in seen:
+            return
+        seen.add(runtime)
+    except TypeError:
+        pass
+    register_finalizer(session, runtime.prepare_kernel)
+
+
+def _runtime_in_capture_context(runtime) -> bool:
+    """Return True when ``runtime`` is already inside an active channel capture context."""
+    if id(runtime) in _ACTIVE_CAPTURE_RUNTIMES:
+        return True
+    if hasattr(runtime, "_capture_context_depth"):
+        return int(runtime._capture_context_depth) > 0
+    sm_cls = _sm_p2p_allgather_cls()
+    if sm_cls is not None and isinstance(runtime, sm_cls):
+        raise RuntimeError(
+            "SmP2PAllGather is missing capture-state attribute '_capture_context_depth'; "
+            "cannot safely decide whether to enter runtime.capture()"
+        )
+    return False
+
+
+def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor) -> None:
+    capture = getattr(runtime, "capture", None)
+    # Enter runtime.capture() when recording a CUDA graph outside an outer capture context
+    # (SmP2PAllGather.capture() is non-reentrant until a public plan/capture contract lands).
+    if (
+        source.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(capture)
+        and not _runtime_in_capture_context(runtime)
+    ):
+        rt_id = id(runtime)
+        _ACTIVE_CAPTURE_RUNTIMES.add(rt_id)
+        try:
+            with capture():
+                runtime.all_gather_to_dst(source, out=out)
+        finally:
+            _ACTIVE_CAPTURE_RUNTIMES.discard(rt_id)
+    else:
+        runtime.all_gather_to_dst(source, out=out)
+
+
+@torch.library.custom_op("flare::owned_row_allgather", mutates_args=("out",))
+def _owned_row_allgather_op(
+    source: torch.Tensor,
+    out: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    if source.is_cuda and _is_concrete_tensor(source) and (int(source.data_ptr()) % 16) != 0:
+        raise ValueError("owned-row allgather requires 16-byte aligned CUDA source pointer")
+    if out.is_cuda and _is_concrete_tensor(out) and (int(out.data_ptr()) % 16) != 0:
+        raise ValueError("owned-row allgather requires 16-byte aligned CUDA output pointer")
+    operation = _AG_OWNERS[handle]
+    _run_owned_row_allgather(operation.runtime, source, out=out)
+
+
+@_owned_row_allgather_op.register_fake
+def _fake_owned_row_allgather(source, out, dependencies, handle):
+    pass
 
 
 @torch.library.custom_op("flare::candidate_owner_stage", mutates_args=("indices", "scores"))
@@ -152,21 +540,214 @@ class PreparedOwnedRowBroadcast:
         self.reduction.functional(session=session)
         return self
 
-    def __call__(self, source=None):
+    def reduce_and_decode(self, send, output=None):
+        """All-reduce pre-encoded BF16 byte rows in ``send`` and decode bit-exact into ``output``."""
+        if output is None:
+            if self.output is not None:
+                output = self.output
+            else:
+                shape, dtype = self.output_layout
+                output = torch.empty(shape, dtype=dtype, device=send.device)
+        received = self.reduction(send)
+        if received.is_cuda:
+            grid = (self.rows, triton.cdiv(self.row_bytes, 1024))
+            torch.library.wrap_triton(_decode_owned_rows)[grid](
+                received, output.view(torch.uint8), ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
+        else:
+            output.view(torch.uint8).reshape(self.rows, self.row_bytes).copy_(received.to(torch.uint8))
+        return output
+
+    def __call__(self, source=None, *, output=None):
         if source is None:
-            source, output, send = self.source, self.output, self.send
+            source, send = self.source, self.send
+            out_dst = self.output if output is None else output
         else:
             shape, dtype = self.output_layout
-            output = torch.empty(shape, dtype=dtype, device=source.device)
+            out_dst = torch.empty(shape, dtype=dtype, device=source.device) if output is None else output
             send = torch.empty((self.rows, self.row_bytes), dtype=torch.bfloat16, device=source.device)
         grid = (self.rows, triton.cdiv(self.row_bytes, 1024))
         torch.library.wrap_triton(_encode_owned_rows)[grid](
             source.view(torch.uint8), self.rank, send,
             ROWS=self.rows, OWNER_ROWS=self.owner_rows, ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
-        received = self.reduction(send)
-        torch.library.wrap_triton(_decode_owned_rows)[grid](
-            received, output.view(torch.uint8), ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
-        return output
+        return self.reduce_and_decode(send, output=out_dst)
+
+
+class PreparedOwnedRowAllGather:
+    """Replicate contiguous owned row partitions raw via ``SmP2PAllGather``.
+
+    Rank ``r`` supplies its owned slice ``[owner_rows, cols]`` (for global rows
+    ``[r * owner_rows : min(rows, (r + 1) * owner_rows)]``) directly in raw payload
+    bytes (e.g. ``int32``, 4 B/elem, zero BF16 encoding/decoding and zero all-reduce
+    zero-padding bloat). When ``rows % world == 0`` and caller passes a contiguous
+    16-byte-aligned ``output``, writes directly into ``output.view(world, owner_rows, cols)``
+    with zero copy.
+    """
+
+    @staticmethod
+    def fits(source, runtime, *, output=None) -> bool:
+        """Return True when ``runtime`` can carry ``source`` (and optional ``output``) raw."""
+        error, _ = _owned_row_allgather_tensors_error(source, runtime, output=output)
+        return error is None
+
+    def __init__(self, source, output, *, runtime, session, coordinator, name, buffers):
+        error, shard_cap = _owned_row_allgather_tensors_error(source, runtime, output=output)
+        if error is not None:
+            raise ValueError(error)
+        assert shard_cap is not None
+        if buffers is None:
+            raise ValueError("owned-row allgather requires a SharedBuffers-compatible buffer allocator")
+        world = int(runtime.world_size)
+        self.runtime = runtime
+        self.source, self.output = source, output
+        self._device = source.device
+        self.world = world
+        self.rows, self.cols = int(output.shape[0]), int(output.shape[1])
+        self.owner_rows = int(source.shape[0])
+        self.output_layout = (tuple(output.shape), output.dtype)
+        # Pre-allocate staging via a dedicated 2D SharedBuffers key (so shape[1:] == (cols,) stays
+        # invariant across capacities and never collides with PreparedOwnedRowBroadcast ordinals)
+        # when rows % world != 0; functional() defers releasing it to session finalization.
+        if self.rows != self.world * self.owner_rows:
+            staging_shape = (self.world, self.owner_rows, self.cols)
+            staging_2d = (
+                buffers.buffer(
+                    "owned_row_allgather.staging",
+                    (self.world * self.owner_rows, self.cols),
+                    output.dtype,
+                )
+                if callable(getattr(buffers, "buffer", None))
+                else buffers.zeros((self.world * self.owner_rows, self.cols), output.dtype)
+            )
+            self._gather_staging = staging_2d.view(*staging_shape)
+        else:
+            self._gather_staging = None
+        self.plan = _owned_row_allgather_plan(
+            runtime,
+            rows=self.rows,
+            owner_rows=self.owner_rows,
+            cols=self.cols,
+            dtype=output.dtype,
+            shard_capacity=shard_cap,
+            device=source.device,
+        )
+        staging = self._gather_staging
+
+        def prepare(state):
+            staged = (
+                staging
+                if staging is not None
+                else output.view(self.world, self.owner_rows, self.cols)
+            )
+            rt = getattr(state, "runtime", state)
+            return PreparedCall(
+                run=lambda: _run_owned_row_allgather(rt, source, out=staged),
+                output=output,
+                capture_safe=True,
+                owners=(state, rt, source, output, staged),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=prepare,
+                    collective=_owned_row_allgather_collective(
+                        runtime,
+                        key=name,
+                        device=source.device,
+                        require_group=coordinator is not None,
+                    ),
+                ),
+            ),
+            coordinator=coordinator,
+        )
+        if torch.device(source.device).type == "cuda":
+            _register_prepare_kernel_once(session, runtime)
+        self.handle = next(_AG_HANDLES)
+        _AG_OWNERS[self.handle] = self
+
+    def functional(self, *, session):
+        register_finalizer(session, self._release_examples)
+        return self
+
+    def _release_examples(self):
+        self.source = self.output = self._gather_staging = None
+
+    def __call__(self, source=None, *, output=None, dependencies=()):
+        """Execute owned-row all-gather.
+
+        When ``rows == world * owner_rows`` and ``target`` is contiguous and 16-byte aligned, the
+        all-gather writes directly into ``target``. When ``rows % world != 0``, eager mode reuses
+        the pre-allocated ``_gather_staging`` buffer for CUDA-graph capture safety while functional
+        mode allocates an intermediate staging tensor for whole-forward graph lowering.
+        """
+        src = self.source if source is None else source
+        if src is None:
+            raise ValueError("functional owned-row allgather requires an explicit source tensor")
+        exp_dtype = self.output_layout[1]
+        if (
+            tuple(src.shape) != (self.owner_rows, self.cols)
+            or src.dtype != exp_dtype
+            or src.device != self._device
+        ):
+            raise ValueError(
+                f"owned-row allgather source must have shape {(self.owner_rows, self.cols)}, "
+                f"dtype {exp_dtype}, and device {self._device}, "
+                f"got {tuple(src.shape)} {src.dtype} on {src.device}"
+            )
+        owned = src.contiguous()
+        target = self.output if output is None else output
+        if target is not None:
+            if (
+                target.device != owned.device
+                or tuple(target.shape) != (self.rows, self.cols)
+                or target.dtype != owned.dtype
+            ):
+                raise ValueError(
+                    f"owned-row allgather output must have shape {(self.rows, self.cols)}, "
+                    f"dtype {owned.dtype}, and device {owned.device}"
+                )
+        direct_aligned = True
+        if target is not None and target.is_cuda and _is_concrete_tensor(target):
+            direct_aligned = (int(target.data_ptr()) % 16) == 0
+        if (
+            target is not None
+            and direct_aligned
+            and self.rows == self.world * self.owner_rows
+            and target.is_contiguous()
+        ):
+            gathered = target.view(self.world, self.owner_rows, self.cols)
+            _owned_row_allgather_op(owned, gathered, [*dependencies, owned], self.handle)
+            return target
+        if (
+            self._gather_staging is not None
+            and self._gather_staging.device == owned.device
+            and self._gather_staging.dtype == owned.dtype
+        ):
+            gathered = self._gather_staging
+        else:
+            if (
+                self.output is not None
+                and owned.is_cuda
+                and _is_concrete_tensor(owned)
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise ValueError(
+                    "owned-row allgather requires contiguous 16-byte-aligned output during eager "
+                    "CUDA graph capture when staging is not pre-allocated"
+                )
+            gathered = torch.empty(
+                (self.world, self.owner_rows, self.cols),
+                dtype=owned.dtype,
+                device=owned.device,
+            )
+        _owned_row_allgather_op(owned, gathered, [*dependencies, owned], self.handle)
+        result = gathered.view(self.world * self.owner_rows, self.cols)[: self.rows]
+        if target is not None:
+            target.copy_(result)
+            return target
+        return result
 
 
 class PreparedGatheredRows:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from safetensors.torch import save_file
 import torch
 
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext
+from ignition.parameters import ParameterContext, ParameterScope
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -34,7 +35,7 @@ from hyperflare_recipes.recipes.deepseek41.steering import (
 )
 from hyperflare_recipes.recipes.qwen38 import contract as qw_contract
 from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs as QwenDecoderInputs
-from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters, Qwen4Parameters
 from hyperflare_recipes.recipes.qwen38.steering import (
     SUBSPACE_RANK as QW_RANK,
     SteeringSidecar as QwenSteeringSidecar,
@@ -492,6 +493,129 @@ def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: 
     Qwen38Parameters(steering_sidecar=str(syn)).validate(ctx)
     with pytest.raises(UsageError, match="cannot accompany --shard-hyperconnections"):
         Qwen38Parameters(steering_sidecar=str(syn), shard_hyperconnections=True).validate(ctx)
+
+
+@pytest.mark.parametrize("hidden", [QW_HIDDEN, 2048])
+@pytest.mark.parametrize("metadata", [
+    None,
+    {"schema_version": "1"},
+    {"format": "flare-runtime-steering-v1"},
+    {"format": "warmind-qwen4-duo-steering-sidecar", "model": "Qwen4-35B-A3B"},
+])
+def test_qwen_v1_preserves_uncapped_scalar_strength(tmp_path, hidden, metadata):
+    path = tmp_path / "legacy.safetensors"
+    basis = torch.zeros(2, hidden, dtype=torch.bfloat16)
+    basis[0, 0] = 1
+    save_file({"layers.0.basis": basis, "layers.0.strength": torch.tensor(3.25)}, path, metadata=metadata)
+    layer = QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=hidden).layers[0]
+    output = torch.ones(1, hidden)
+    expected = output.clone()
+    expected[0, 0] = -2.25
+    assert torch.equal(qw_steer_attention(output, layer, torch.ones(1, 1)), expected)
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3])
+@pytest.mark.parametrize("hidden", [QW_HIDDEN, 2048])
+@pytest.mark.parametrize("oblique", [False, True])
+def test_qwen_v2_projection_and_rebuild_views(tmp_path, rank, hidden, oblique):
+    from ignition.preparation.rebuild_manifest import declared_views
+    from hyperflare_recipes.recipes.qwen38.bootstrap import _rebuild_weights
+    from hyperflare_recipes.recipes.qwen38.decoder import ModelWeights
+
+    basis = torch.eye(rank, hidden, dtype=torch.bfloat16)
+    strength = torch.tensor([2.0, 0.25, 0.0])[:rank] if oblique else torch.tensor(2.0)
+    tensors = {"layers.3.basis": basis, "layers.3.strength": strength}
+    read = basis.roll(3, dims=1) * 3 if oblique else basis
+    if oblique:
+        tensors["layers.3.read_basis"] = read
+    path = tmp_path / "directions.safetensors"
+    save_file(tensors, path, metadata={"schema_version": "2", "read_site": "post_o_proj"})
+    sidecar = QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=hidden, layer_count=4)
+    assert sidecar.sha256 == hashlib.sha256(path.read_bytes()).digest()
+    layer = sidecar.layers[3]
+    output = torch.arange(3 * hidden, dtype=torch.float32).view(3, hidden)
+    output[0, 0] = -0.0
+    output[0, 1].view(torch.int32).fill_(0x7FC01234)
+    original = output.clone()
+    scales = torch.tensor([[0.0], [0.5], [1.0]])
+    expected = original.clone()
+    expected[1:] -= ((original[1:] @ read.float().T) * (strength * scales[1:])) @ basis.float()
+    actual = qw_steer_attention(output, layer, scales)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    assert torch.equal(output.view(torch.int32), original.view(torch.int32))
+
+    tree = torch.nn.Module()
+    tree.model = torch.nn.Module()
+    tree.model.language_model = torch.nn.Module()
+    tree.model.language_model.embed_tokens = tree.model.language_model.hyper_connection_mixer = None
+    tree.lm_head = None
+    head = torch.ones(1)
+    weights = ModelWeights(tree, (), None, 0, steering=sidecar, lm_head=head)
+    views = [(name, tensor) for name, _, tensor, _, _ in declared_views(_rebuild_weights(weights, None, None, head))]
+    expected_views = {"weights.lm_head": head, "weights.steering.layers[3].basis": layer.basis}
+    if oblique:
+        expected_views["weights.steering.layers[3].read_basis"] = layer.read_basis
+        expected_views["weights.steering.layers[3].strength"] = layer.strength
+    assert sorted(name for name, _ in views) == sorted(expected_views)
+    for name, tensor in views:
+        assert tensor is expected_views[name]
+        assert tensor.dtype == torch.float32
+
+
+@pytest.mark.parametrize("metadata,rank,strength,read_shape,error", [
+    ({"schema_version": "2"}, 2, 2.01, None, "at most 2.0"),
+    ({"format": "flare-runtime-steering-v2"}, 2, 2.01, None, "at most 2.0"),
+    ({}, 1, 2.01, None, "at most 2.0"),
+    ({}, 2, 2.01, (2, 8), "at most 2.0"),
+    ({}, 3, [1.0, 2.01, 1.0], None, "at most 2.0"),
+    ({}, 2, [0.5], None, "strength"),
+    ({}, 2, [0.5, float("nan")], None, "strength"),
+    ({}, 0, 1.0, None, "rank"),
+    ({}, 4, 1.0, None, "rank"),
+    ({}, 2, 1.0, (2, 7), "read_basis"),
+    ({}, 2, 1.0, (1, 8), "read_basis"),
+    ({"read_site": "pre_o_proj"}, 2, 1.0, None, "pre_o_proj"),
+    ({"schema_version": "2", "read_site": "pre_o_proj"}, 3, 1.0, (3, 8), "pre_o_proj"),
+    ({"schema_version": "1"}, 2, [1.0, 1.0], None, "schema v1"),
+    ({"format": "warmind-qwen4-duo-steering-sidecar"}, 2, [1.0, 1.0], None, "steering format"),
+    ({"format": "warmind-qwen4-duo-steering-sidecar"}, 2, 1.0, (2, 8), "steering format"),
+    ({"format": "flare-runtime-steering-v99"}, 2, 1.0, None, "steering format"),
+])
+def test_qwen_sidecar_rejects_invalid_directions(tmp_path, metadata, rank, strength, read_shape, error):
+    path = tmp_path / "invalid.safetensors"
+    tensors = {"layers.0.basis": torch.eye(rank, 8), "layers.0.strength": torch.tensor(strength)}
+    if read_shape is not None:
+        tensors["layers.0.read_basis"] = torch.ones(read_shape)
+    save_file(tensors, path, metadata=metadata)
+    with pytest.raises(ValueError, match=error):
+        QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=8)
+
+
+@pytest.mark.parametrize("parameters", [Qwen38Parameters, Qwen4Parameters])
+def test_qwen_weight_reuse_tracks_sidecar_content(tmp_path, parameters):
+    path = tmp_path / "profile.safetensors"
+    params = parameters(steering_sidecar=str(path))
+    tensors = {"layers.0.basis": torch.eye(2, 8), "layers.0.strength": torch.tensor(3.0)}
+    save_file(tensors, path)
+
+    def target_weights():
+        return {key: value for key, scope, value in params.manifest_parameters(ParameterContext())
+                if scope is ParameterScope.TARGET_WEIGHT}
+
+    first = target_weights()
+    tensors.update({"layers.1.basis": torch.eye(1, 8), "layers.1.strength": torch.tensor(1.0)})
+    save_file(tensors, path)
+    with pytest.raises(ValueError, match="at most 2.0"):
+        QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=8)
+    tensors["layers.0.strength"] = torch.tensor(2.0)
+    save_file(tensors, path)
+    second = target_weights()
+    assert first != second
+    loaded = QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=8)
+    assert second["qwen38.steering_sidecar_sha256"] == loaded.sha256.hex()
+    path.unlink()
+    with pytest.raises(UsageError, match="--steering-sidecar"):
+        target_weights()
 
 
 def _build_deepseek_bootstrap_signatures(steering: bool) -> tuple[dict[str, SimpleNamespace], dict[str, torch.Tensor]]:
@@ -1218,7 +1342,7 @@ def test_sidecar_loaders_require_hidden_size_and_check_layer_count_before_alloca
 ) -> None:
     """Sidecar loaders require explicit hidden_size, check layer_count before allocating buffers, and support Qwen4 hidden_size=2048."""
     import hyperflare_recipes.recipes.deepseek41.steering as ds_steering_mod
-    import hyperflare_recipes.recipes.qwen38.steering as qw_steering_mod
+    import hyperflare_recipes.components.steering as shared_steering
 
     ds_path = _write_deepseek_sidecar(tmp_path / "ds_req.safetensors")
     qw_path = _write_qwen_sidecar(tmp_path / "qw_req.safetensors")
@@ -1229,10 +1353,10 @@ def test_sidecar_loaders_require_hidden_size_and_check_layer_count_before_alloca
         QwenSteeringSidecar.load(qw_path, torch.device("cpu"))
 
     def fail_alloc(*_args, **_kwargs):
-        raise AssertionError("persistent_copy should not run when layer_count validation fails")
+        raise AssertionError("layer_count validation must precede persistent allocation")
 
     monkeypatch.setattr(ds_steering_mod, "persistent_copy", fail_alloc)
-    monkeypatch.setattr(qw_steering_mod, "persistent_copy", fail_alloc)
+    monkeypatch.setattr(shared_steering, "persistent_empty", fail_alloc)
 
     with pytest.raises(ValueError, match="layer outside the DeepSeek V4.1 decoder"):
         DeepSeekSteeringSidecar.load(ds_path, torch.device("cpu"), hidden_size=DS_HIDDEN, layer_count=6)

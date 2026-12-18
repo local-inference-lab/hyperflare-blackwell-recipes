@@ -1,9 +1,13 @@
-# Qwen3.8 and Qwen4 recipes
+# Qwen3.5, Qwen3.8, and Qwen4 recipes
 
-Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`), and
-`qwen38_dense` (`Qwen3.8-27B`). All three share `SamplingDefaults(temperature=1.0,
-top_p=0.95, top_k=20, min_p=0.0)` and vision support (`--image-concurrency`
-defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
+Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`),
+`qwen38_dense` (`Qwen3.8-27B`), and `qwen35_dense` (`Qwen3.5-4B`, `Qwen3.5-9B`).
+All four support vision (`--image-concurrency` defaults to `min(4, max_concurrency)`;
+`--language-model-only` omits vision). `qwen38`, `qwen4_35b`, and `qwen38_dense`
+share `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0,
+presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
+(`presence_penalty=1.5`, `temperature` in `[0.6, 1.0]`, `top_p` in `[0.8, 1.0]`,
+`top_k` in `[20, 40]`, `presence_penalty` in `[0.0, 2.0]`).
 
 ## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`)
 
@@ -84,9 +88,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with
     `--steering-sidecar`).
-  - `--steering-sidecar PATH`: removes up to two orthonormal directions from
-    attention outputs scaled per request by `core_parameters.steering_scale` in
-    `[0, 1]`.
+  - `--steering-sidecar PATH`: loads a safetensors file for attention-output
+    steering. Set `core_parameters.steering_scale` per request in `[0, 1]`.
+    Zero leaves the output unchanged. GPU export and native serving with
+    schema v2 remain unqualified (see [docs/TODO.txt](../TODO.txt)).
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
@@ -125,6 +130,27 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).
+
+### Attention-output steering
+
+Set `schema_version` to `"2"` in the safetensors metadata. For each selected
+layer `i`, supply `layers.i.basis` as an FP32 or BF16 matrix of shape `[R, H]`.
+`R` is 1, 2, or 3. `H` is 2,560 for Qwen3.8 Flash Next and 2,048 for
+Qwen4-35B-A3B. Nonzero rows must be orthonormal. `layers.i.strength` is an
+FP32 scalar or an FP32 vector of length `R`, with each value in `[0, 2]`.
+At least one nonzero direction must have positive strength.
+
+The decoder reads the reduced attention output (`read_site="post_o_proj"`).
+By default it measures each component along the corresponding write direction.
+For oblique steering, provide `layers.i.read_basis` of the same shape in FP32
+or BF16. The decoder uses those rows without normalization, then subtracts
+components along `basis` weighted by strength and request scale. Preparation
+rejects `read_site="pre_o_proj"`.
+
+Schema v1 retains rank 2, a nonnegative finite scalar without an upper bound,
+and no separate read basis. Without a version or format tag, a file matching
+that layout in every layer uses v1 rules. Replacing the sidecar at the same
+path changes the target weight identity for `--reuse-weights`.
 
 ### Qwen4 Tether on one GPU
 
@@ -202,3 +228,60 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   qualified on GB10 (SM121) and RTX 5090 (SM120, 1 image slot / concurrency 4 /
   chunk 2048). `qwen3.8-27b-qad` image qualification and biased BF16 vision
   projections on SM103 are tracked in [docs/TODO.txt](../TODO.txt).
+
+## `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`) and dense replacement checkpoints
+
+`qwen35_dense` shares the single-GPU preparation, decoder, vision, and chat-template
+machinery of `qwen38_dense` while declaring the Qwen3.5 model-card sampling
+defaults (`temperature=1.0` in `[0.6, 1.0]`, `top_p=0.95` in `[0.8, 1.0]`,
+`top_k=20` in `[20, 40]`, `min_p=0.0`, `presence_penalty=1.5` in `[0.0, 2.0]`,
+`repetition_penalty=1.0`, `frequency_penalty=0.0`) and no pinned speculative
+draft (`speculation=None`).
+
+- **Checkpoints (TP1, 262,144-token context, 128-token pages, 32 layers: 24 GDN
+  layers with 16 key heads / 32 value heads / 8,192 convolution channels + 8 full
+  attention layers with 16 query heads / 4 KV heads / `head_dim=256`):**
+  - `qwen3.5-4b`: `Qwen/Qwen3.5-4B` (8.7 GiB stored / 7.8 GiB language-model
+    device bytes, hidden width 2,560, MLP intermediate width 9,216). Declares
+    `tie_word_embeddings=true` and omits `lm_head.weight`; the vocabulary head
+    aliases `embed_tokens.weight` directly in BF16 with zero duplicate weight
+    storage and a declared rebuild alias (`head` -> `embedding.weight`). Vision
+    tower geometry is 1,024 width, 24 blocks, 16 heads (`head_dim=64`), 4,096
+    MLP width (`636.1 MiB` weights, `80 MiB`/slot features).
+  - `qwen3.5-9b`: `Qwen/Qwen3.5-9B` (18.0 GiB stored / 16.7 GiB language-model
+    device bytes, hidden width 4,096, MLP intermediate width 12,288). Declares
+    top-level `tie_word_embeddings=false` (omitted inside `text_config`) with an
+    untied BF16 `lm_head.weight`. Vision tower geometry is 1,152 width, 27
+    blocks, 16 heads (`head_dim=72`), 4,304 MLP width (`869.8 MiB` weights,
+    `128 MiB`/slot features).
+- **Precision, vision, and chat templates:** Plain BF16 checkpoints without a
+  `quantization_config` load directly for both text and vision; `--online-mxfp8`
+  converts eligible BF16 linear projections while retaining BF16 embeddings and
+  vocabulary heads. Vision validation accepts `vision_config.model_type` of
+  `qwen3_5_vision` or `qwen3_5` for the supported 24-block (`1024/16/4096`) and
+  27-block (`1152/16/4304`) towers. Chat-template annotation dispatches by exact
+  source SHA-256 against the Qwen3.8 patch
+  (`qwen38/assets/chat_template.patch.json`) and the Qwen3.5 patch
+  (`qwen38_dense/assets/chat_template.qwen35.patch.json`), failing closed on any
+  unmatched template digest.
+- **Unregistered replacement routing:** Pinned aliases `qwen3.5-4b` and
+  `qwen3.5-9b`, their bare repository IDs (`Qwen/Qwen3.5-4B`,
+  `Qwen/Qwen3.5-9B`), and their pinned revisions resolve through `qwen35_dense`
+  with the Qwen3.5 model-card `SamplingDefaults`. Unpinned `@<revision>`
+  references to those repositories, other unregistered
+  `Qwen3_5ForConditionalGeneration` Hub repositories, and local directories
+  resolve through `qwen38_dense` (retaining its Qwen3.8-27B `SamplingDefaults`);
+  `inspect_replacement` reads `config.json` to derive exact continuation-row and
+  KV-page costs, conservative `stored_bytes - tower_bytes` language-model byte
+  budgets (retaining unconsumed checkpoint tensors such as `mtp.*`), vision
+  budgets, context limit, vision support, and DFlash2 eligibility. On non-27B
+  replacements, planning disables DFlash2 when speculation flags are omitted and
+  rejects explicit speculation flags fail-closed.
+- **Qualification:** On SM120 (RTX PRO 5000 72GB, TP1), `qwen3.5-4b`,
+  `qwen3.5-9b`, and unregistered 4B replacement directories pass CUDA
+  vision/decoder parity tests, `ignition export`, and native
+  `flare run --verify-weights` text, thinking, and image serving across BF16
+  and `--online-mxfp8` (both `--language-model-only` and vision-enabled,
+  including default autotune effort on `qwen3.5-4b` BF16 and
+  `qwen3.5-9b --online-mxfp8`). SM121 and SM103 qualification is tracked in
+  [docs/TODO.txt](../TODO.txt).
