@@ -375,6 +375,6 @@ def test_qwen38_dense_prepare_resolves_draft_snapshot(tmp_path, monkeypatch):
         bootstrap.prepare(model_snapshot, config, core_storage=storage)
 
     expected = draft_real.resolve()
-    assert validated == [expected]
+    assert validated == [model_snapshot.resolve(), expected]
     assert inspected == [model_snapshot.resolve(), expected]
     assert loaded == [expected]

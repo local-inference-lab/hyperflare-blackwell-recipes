@@ -13,6 +13,7 @@ from ignition.preparation.frontend import annotated_template_asset
 PATCHES = (
     Path(__file__).parents[1] / "qwen38" / "assets" / "chat_template.patch.json",
     Path(__file__).with_name("assets") / "chat_template.qwen35.patch.json",
+    Path(__file__).with_name("assets") / "chat_template.qwen35_08b.patch.json",
 )
 
 

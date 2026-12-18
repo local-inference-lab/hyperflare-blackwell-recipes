@@ -10,7 +10,7 @@ Repository layout:
   (`deepseek4`, `deepseek41`, `ergo`, `ergo_parallax`, `gemma4`, `glm53`,
   `inkling2` including `inkling2_mini`, `inkling2_parallax`, `kimi3`, `kimi31`,
   `mimo_v2`, `minimax_m3`, `mistral5`, `muse_spark`, `nemotron_h`, `qwen38`
-  including `qwen4_35b`, `qwen38_dense` including `qwen35_dense`, `step5`).
+  including `qwen4_35b`, `qwen38_dense` including `qwen35_dense` and `qwen35_08b`, `step5`).
 - `hyperflare_recipes/components/`: reusable b12x, Triton, and CUDA model blocks
   and collective wrappers (independent of any rigid model framework).
 - `hyperflare_recipes/parameters.py`, `hyperflare_recipes/cli.py`: shared

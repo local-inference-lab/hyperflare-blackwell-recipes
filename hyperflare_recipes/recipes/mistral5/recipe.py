@@ -191,11 +191,13 @@ RECIPE = Recipe(
     page_tokens=64,
     max_images=4,
     image_bytes=_VISION_SLOT_BYTES,
+    verification_rows=0,
+    # Reserve continuation memory for the supported eight-token verification capacity (max_draft_tokens=7).
     ranks=MappingProxyType(
         {
-            1: _rank_costs(32_146_176, _SPECULATIVE_PAGE_BYTES, ranks=1),
-            2: _rank_costs(16_319_232, _SPECULATIVE_PAGE_BYTES, ranks=2),
-            4: _rank_costs(8_405_760, _SPECULATIVE_PAGE_BYTES, ranks=4),
+            1: _rank_costs(36_471_552, _SPECULATIVE_PAGE_BYTES, ranks=1),
+            2: _rank_costs(18_481_920, _SPECULATIVE_PAGE_BYTES, ranks=2),
+            4: _rank_costs(9_487_104, _SPECULATIVE_PAGE_BYTES, ranks=4),
         }
     ),
     plain_ranks=MappingProxyType(
@@ -211,7 +213,7 @@ RECIPE = Recipe(
         prefill_chunk=4096,
         speculation=SpeculationParameters(
             draft_tokens=3,
-            max_draft_tokens=3,
+            max_draft_tokens=7,
             token_capacity=64,
         ),
         vision=VisionParameters(),

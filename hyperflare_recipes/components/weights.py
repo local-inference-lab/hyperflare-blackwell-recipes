@@ -1034,7 +1034,8 @@ class DirectWeightLoader:
 
     @cached_property
     def quantization(self):
-        return quantized_layers(json.loads((self.manifest.metadata_path / "config.json").read_text()))
+        raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
+        return quantized_layers(raw) if raw.get("quantization_config") is not None else {}
 
     def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
         """Load one projection using its checkpoint quantization declaration."""

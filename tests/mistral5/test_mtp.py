@@ -840,22 +840,22 @@ def _prepare_serial_gdp_plan(
     return session, plan, scratch
 
 
-@pytest.mark.parametrize("conv_mode", ("pos_channel_3", "short_conv_tail_6"))
+@pytest.mark.parametrize("width", (4, 8))
+@pytest.mark.parametrize("conv_mode", ("pos_channel_3", "short_conv_tail"))
 @torch.no_grad()
-def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_mode: str) -> None:
+def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_mode: str, width: int) -> None:
     snap = _snapshot_path()
     device = _require_cuda()
     cfg = Mistral5Config.load(snap)
 
     num_layers = 32
-    max_seqs = 6  # 5 active sequences covering accepted_len in (0, 1, 2, 3, 4) + 1 null slot (0)
-    max_slots = 8  # slot 0 = null, slots 1..5 = active, slot 6 = untouched sentinel
+    max_seqs = width + 2  # width + 1 active sequences covering accepted_len in 0..width + 1 null slot (0)
+    max_slots = width + 4  # slot 0 = null, slots 1..width+1 = active, slot width+2 = untouched sentinel
     heads = cfg.gdp.n_v_heads
     H = cfg.gdp.num_householder
     kd = cfg.gdp.qk_head_dim
     vd = cfg.gdp.v_head_dim
     conv_dim = cfg.gdp.conv_dim
-    width = MAX_VERIFY_WIDTH
 
     gen = torch.Generator(device=device)
     gen.manual_seed(202607 if conv_mode == "pos_channel_3" else 202608)
@@ -888,9 +888,9 @@ def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_
             conv_spec[l][:, :, :GDP_CONV_STATE_LEN].copy_(init_hist.transpose(1, 2))
             conv_serial.append(init_hist.clone())
 
-    # Active requests: slots [1, 2, 3, 4, 5, 0] with accepted_lens [0, 1, 2, 3, 4, 2].
-    slots = torch.tensor([1, 2, 3, 4, 5, 0], dtype=torch.int32, device=device)
-    accepted_lens = torch.tensor([0, 1, 2, 3, 4, 2], dtype=torch.int32, device=device)
+    # Active requests: slots [1..width+1, 0] with accepted_lens [0..width, 2].
+    slots = torch.tensor([*range(1, width + 2), 0], dtype=torch.int32, device=device)
+    accepted_lens = torch.tensor([*range(width + 1), 2], dtype=torch.int32, device=device)
     query_start_loc = torch.arange(0, (max_seqs + 1) * width, width, dtype=torch.int32, device=device)
     num_seqs = torch.tensor([max_seqs], dtype=torch.int32, device=device)
     num_tokens = torch.tensor([max_seqs * width], dtype=torch.int32, device=device)
@@ -916,7 +916,7 @@ def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_
         # Optional b12x short_conv plan when testing the 6-column speculative-tail mode.
         sc_plan = None
         sc_scratch = None
-        if conv_mode == "short_conv_tail_6":
+        if conv_mode == "short_conv_tail":
             sc_caps = short_conv.Caps(
                 device=device,
                 mode="decode",
@@ -1058,17 +1058,17 @@ def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_
             source_state_indices=slots,
             accepted_lens=accepted_lens,
             num_seqs=num_seqs,
-            use_conv_tail=(conv_mode == "short_conv_tail_6"),
+            use_conv_tail=(conv_mode == "short_conv_tail"),
             target_hidden=target_hidden,
             query_start_loc=query_start_loc,
         )
         torch.cuda.synchronize(device)
 
-        # Verify last_hidden updates for accepted_lens [0, 1, 2, 3, 4, 2] on slots [1, 2, 3, 4, 5, 0].
+        # Verify last_hidden updates for accepted_lens [0..width, 2] on slots [1..width+1, 0].
         assert torch.equal(spec_state.last_hidden[1], init_last_hidden[1])  # accepted_len == 0 untouched
         assert torch.equal(spec_state.last_hidden[0], init_last_hidden[0])  # null slot 0 untouched
-        assert torch.equal(spec_state.last_hidden[6], init_last_hidden[6])  # unscheduled slot 6 untouched
-        for r in (1, 2, 3, 4):
+        assert torch.equal(spec_state.last_hidden[width + 2], init_last_hidden[width + 2])  # unscheduled sentinel untouched
+        for r in range(1, width + 1):
             slot = int(slots[r].item())
             acc = int(accepted_lens[r].item())
             expected_h = target_hidden[r * width + acc - 1]
@@ -1147,7 +1147,7 @@ def test_speculative_state_32layer_gdp_and_conv_rollback_all_accepted_lens(conv_
             )
         print(
             f"\n[32-layer GDP + conv ({conv_mode}) rollback] "
-            f"0-ULP bitwise match across all 32 layers and accepted_len in (0, 1, 2, 3, 4) + null/untouched slots! "
+            f"0-ULP bitwise match across all 32 layers (width={width}) and accepted_len in 0..{width} + null/untouched slots! "
             f"spec_state={spec_state.nbytes / (1024**2):.2f} MiB"
         )
     finally:

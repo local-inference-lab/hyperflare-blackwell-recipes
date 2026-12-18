@@ -58,7 +58,7 @@ from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.declaration import SamplingDefaults
-from ignition.preparation.frontend import prepare_frontend
+from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.host_memory import release_unused
@@ -75,7 +75,7 @@ from hyperflare_recipes.recipes.qwen38.vision import PreparedVision, VisionMetad
 from .config import PAGE_TOKENS
 from .contract import PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
-from .frontend import chat_template_asset
+from .frontend import chat_template_asset, chat_template_patch
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .vision_state import (
     FEATURES, IMAGE_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
@@ -100,7 +100,7 @@ class PreparationConfig(BasePreparationConfig):
     device: int = 0
     benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
-    sampling_defaults: SamplingDefaults = field(default_factory=lambda: RECIPE.sampling_defaults)
+    sampling_defaults: SamplingDefaults | dict | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -167,8 +167,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Qwen38DenseParameters):
             raise TypeError("Qwen 3.8 Dense PreparationConfig requires Qwen38DenseParameters")
-        if not isinstance(self.sampling_defaults, SamplingDefaults):
-            raise TypeError("Qwen dense PreparationConfig requires SamplingDefaults")
+        if self.sampling_defaults is not None and not isinstance(self.sampling_defaults, (SamplingDefaults, dict)):
+            raise TypeError("Qwen dense PreparationConfig requires SamplingDefaults or dict")
         if self.mtp_only and (not self.mtp
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -310,6 +310,12 @@ def _declared_weight_roots(weights):
     return roots, components
 
 
+def _chat_template_asset(snapshot: Path):
+    """Load and annotate the checkpoint chat template by matching bundled patch source SHA-256."""
+    source = (Path(snapshot) / "chat_template.jinja").read_bytes()
+    return annotated_template_asset(source, chat_template_patch(source))
+
+
 def _declared_weight_aliases(weights):
     """Declare a tied vocabulary head alias when head shares embed_tokens.weight storage."""
     embed = getattr(weights.tree, "embed_tokens", None)
@@ -319,18 +325,43 @@ def _declared_weight_aliases(weights):
     return ()
 
 
+_weight_aliases = _declared_weight_aliases
+
+
+def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
+    """Resolve explicit sampling defaults or match canonical 27B/0.8B geometry fail-closed."""
+    if config.sampling_defaults is not None:
+        if isinstance(config.sampling_defaults, SamplingDefaults):
+            return config.sampling_defaults.as_dict()
+        return dict(config.sampling_defaults)
+    from .recipe import (
+        CANONICAL_08B_GEOMETRY,
+        CANONICAL_27B_GEOMETRY,
+        QWEN35_08B_RECIPE,
+        _text_config_geometry,
+    )
+
+    geometry = _text_config_geometry(model_config.text)
+    if geometry == CANONICAL_27B_GEOMETRY:
+        return RECIPE.sampling_defaults.as_dict()
+    if geometry == CANONICAL_08B_GEOMETRY:
+        return QWEN35_08B_RECIPE.sampling_defaults.as_dict()
+    raise ValueError(f"sampling_defaults must be provided for non-canonical Qwen dense geometry {geometry}")
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare(snapshot, config, *, progress=None, core_storage):
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
     draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+        validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
         if config.mtp:
-            from hyperflare_recipes.components.model import validate_max_position_embeddings
-
             validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.mtp else [])
@@ -703,7 +734,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     torch.cuda.synchronize(device)
     release_unused()
     assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
-    assets["chat_template"] = chat_template_asset(snapshot)
+    assets["chat_template"] = _chat_template_asset(snapshot)
     eos = weights.config.text["eos_token_id"]
     tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
     eos_text = tokenizer["eos_token"]
@@ -716,7 +747,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,
-        sampling_defaults=config.sampling_defaults.as_dict(), assets=assets,
+        sampling_defaults=_resolve_sampling_defaults(config, weights.config), assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
             image_slots=config.image_concurrency))
     if config.mtp and config.speculative_round_shapes:

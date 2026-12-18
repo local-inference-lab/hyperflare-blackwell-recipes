@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-SUPPORTED_VISION_GEOMETRIES = ((1152, 16, 4304, 27), (1024, 16, 4096, 24))
+SUPPORTED_VISION_GEOMETRIES = ((1152, 16, 4304, 27), (1024, 16, 4096, 24), (768, 12, 3072, 12))
 
 
 @dataclass(frozen=True)

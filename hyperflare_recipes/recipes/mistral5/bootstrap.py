@@ -416,8 +416,8 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
-        if self.mtp and max(self.speculative_widths) > 4:
-            raise ValueError("Mistral 5 MTP verification supports at most three draft tokens (width <= 4)")
+        if self.mtp and max(self.speculative_widths) > 8:
+            raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
             type(self.speculative_fixed_width) is not int
             or self.speculative_fixed_width not in self.speculative_widths

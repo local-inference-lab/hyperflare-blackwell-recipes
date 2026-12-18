@@ -258,19 +258,21 @@ draft (`speculation=None`).
   `quantization_config` load directly for both text and vision; `--online-mxfp8`
   converts eligible BF16 linear projections while retaining BF16 embeddings and
   vocabulary heads. Vision validation accepts `vision_config.model_type` of
-  `qwen3_5_vision` or `qwen3_5` for the supported 24-block (`1024/16/4096`) and
-  27-block (`1152/16/4304`) towers. Chat-template annotation dispatches by exact
-  source SHA-256 against the Qwen3.8 patch
-  (`qwen38/assets/chat_template.patch.json`) and the Qwen3.5 patch
-  (`qwen38_dense/assets/chat_template.qwen35.patch.json`), failing closed on any
-  unmatched template digest.
+  `qwen3_5_vision` or `qwen3_5` for the supported 12-block (`768/12/3072`),
+  24-block (`1024/16/4096`), and 27-block (`1152/16/4304`) towers.
+  Chat-template annotation dispatches by exact source SHA-256 against the
+  Qwen3.8 patch (`qwen38/assets/chat_template.patch.json`), the Qwen3.5 4B/9B
+  patch (`qwen38_dense/assets/chat_template.qwen35.patch.json`), and the
+  Qwen3.5-0.8B patch (`qwen38_dense/assets/chat_template.qwen35_08b.patch.json`),
+  failing closed on any unmatched template digest.
 - **Unregistered replacement routing:** Pinned aliases `qwen3.5-4b` and
   `qwen3.5-9b`, their bare repository IDs (`Qwen/Qwen3.5-4B`,
   `Qwen/Qwen3.5-9B`), and their pinned revisions resolve through `qwen35_dense`
   with the Qwen3.5 model-card `SamplingDefaults`. Unpinned `@<revision>`
   references to those repositories, other unregistered
   `Qwen3_5ForConditionalGeneration` Hub repositories, and local directories
-  resolve through `qwen38_dense` (retaining its Qwen3.8-27B `SamplingDefaults`);
+  resolve through `qwen38_dense` (retaining its Qwen3.8-27B `SamplingDefaults`,
+  or `qwen35_08b` defaults when matching canonical 0.8B geometry);
   `inspect_replacement` reads `config.json` to derive exact continuation-row and
   KV-page costs, conservative `stored_bytes - tower_bytes` language-model byte
   budgets (retaining unconsumed checkpoint tensors such as `mtp.*`), vision
@@ -285,3 +287,20 @@ draft (`speculation=None`).
   including default autotune effort on `qwen3.5-4b` BF16 and
   `qwen3.5-9b --online-mxfp8`). SM121 and SM103 qualification is tracked in
   [docs/TODO.txt](../TODO.txt).
+
+## `qwen35_08b` (`qwen3.5-0.8b`)
+
+- **Checkpoint (TP1, 262,144-token context, 128-token pages):**
+  - `qwen3.5-0.8b`: `Qwen/Qwen3.5-0.8B` (unquantized BF16, 1.63 GiB stored /
+    1.40 GiB language-model device, `tie_word_embeddings=true` aliasing
+    `lm_head` onto `embed_tokens.weight`). Uses 24 layers (`18` linear
+    attention with `16` key / `16` value GDN heads, `1:1` head ratio; `6` full
+    attention with `8` Q / `2` KV `head_dim=256` heads) and `speculation=None`.
+- **Vision:** Uses the shared `qwen38/vision.py` encoder parameterized by
+  `vision_config` (`hidden_size=768`, `num_heads=12`, `intermediate_size=3072`,
+  `depth=12`, `out_hidden_size=1024`, `201,185,792` B tower, `32 MiB`/slot).
+- **Qualification:** Full text + vision core export and native `flare run`
+  serving smoke checks passed on GB10 (SM121) using
+  `local-inference-lab/flashinfer#570` (`b12x` 1:1 scalar-GDN). SM120/SM103
+  exports, full numerical qualification, and upstream template-fixture wiring
+  are tracked in [docs/TODO.txt](../TODO.txt).

@@ -32,13 +32,14 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     qwen35 = recipe.name == "qwen35_dense"
+    qwen35_08b = recipe.name == "qwen35_08b"
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5") else
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b") else
         .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
     expected = dict(
         seed=0, temperature=1., top_p=top_p,
-        top_k=20 if (qwen or qwen35) else 64 if recipe.name == "gemma4" else -1,
+        top_k=20 if (qwen or qwen35 or qwen35_08b) else 64 if recipe.name == "gemma4" else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
         repetition_penalty=1.,
         presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,
@@ -51,6 +52,9 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
             "temperature": {"min": .6, "max": 1.}, "top_p": {"min": .8, "max": 1.},
             "top_k": {"min": 20, "max": 40}, "presence_penalty": {"min": 0., "max": 2.},
         }
+    elif qwen35_08b:
+        expected["ranges"] = {"temperature": {"min": .6, "max": 1.}, "top_p": {"min": .8, "max": 1.},
+                              "presence_penalty": {"min": 0., "max": 2.}}
     elif recipe.name == "deepseek41":
         expected["ranges"] = {"repetition_penalty": {"min": 1., "max": 1.1}}
     elif recipe.name == "glm53":

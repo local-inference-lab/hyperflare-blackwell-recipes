@@ -518,7 +518,7 @@ def test_vision_scratch_and_prepared_vision_parameterization():
 
     # Unsupported vision tower geometry fails closed.
     bad_cfg = SimpleNamespace(
-        hidden_size=768, num_heads=12, intermediate_size=3072, depth=12, out_hidden_size=2560, spatial_merge_size=2,
+        hidden_size=512, num_heads=8, intermediate_size=2048, depth=12, out_hidden_size=2560, spatial_merge_size=2,
     )
     with pytest.raises(ValueError, match="vision geometry differs"):
         PreparedVision(SimpleNamespace(config=bad_cfg), wrong_scratch, None, None, session=None)
@@ -545,7 +545,7 @@ def test_decoder_scratch_parameterizes_gdn_and_mlp_tensor_fp8_width():
 
 
 def test_chat_template_patch_dispatch_and_fail_closed(tmp_path, monkeypatch):
-    assert len(frontend.PATCHES) == 2
+    assert len(frontend.PATCHES) == 3
     digests = {}
     for path in frontend.PATCHES:
         payload = json.loads(path.read_text())
