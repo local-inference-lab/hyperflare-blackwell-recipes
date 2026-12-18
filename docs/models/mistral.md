@@ -36,12 +36,15 @@
   omit vision weights and graphs.
 - **Speculation (MTP):** 1-layer Megatron-norm depth-3 Shortcut Latent MoE
   drafter with BF16 Sparse MQA KV cache and FP8 DSA index cache (1-token
-  shifted draft page table). Speculative decode uses a compact accept-absorption
-  lane sized to the maximum speculative token capacity rather than the full
-  prefill lane; the single-row prefill indexer page table uses a zero-stride
-  view. Continuation rows persist GDP recurrent and convolution state, target
-  partial KV pages, and two trailing shifted MTP KV and index pages for prefix
-  snapshot and restore.
+  shifted draft page table). Prepared speculative graphs match each batch
+  capacity with a dedicated MTP decode lane and vocabulary all-gather, and
+  match each prefill chunk and speculative verification token count with a
+  cache-write absorption lane sharing offset-zero slices of the prefill
+  cache-write scratch. TP all-reduces and vocabulary all-gathers write directly
+  into disjoint destination buffers without post-collective copies. Continuation
+  rows persist GDP recurrent and convolution state, target partial KV pages,
+  and two trailing shifted MTP KV and index pages for prefix snapshot and
+  restore.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.
