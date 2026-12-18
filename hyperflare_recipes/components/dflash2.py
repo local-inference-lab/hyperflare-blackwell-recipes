@@ -473,9 +473,17 @@ class PreparedDraft:
                  shortlist_only=False, shortlist_runtime=None,
                  logit_slice: tuple[int, int] | None = None,
                  selector_softcap_mode="before_correction", valid_vocabulary=None,
-                 embedding_norm_weight=None, head_activation_mode="a16"):
+                 embedding_norm_weight=None, head_activation_mode="a16",
+                 ternary_draft_head: bool = False, ternary_head_refinement_top_k: int = 64,
+                 ternary_head_max_rows: int = 256):
         if selector_softcap_mode not in ("before_correction", "after_correction"):
             raise ValueError(f"unsupported DFlash2 selector softcap mode: {selector_softcap_mode!r}")
+        if type(ternary_draft_head) is not bool:
+            raise ValueError("ternary_draft_head must be a bool")
+        if type(ternary_head_refinement_top_k) is not int or ternary_head_refinement_top_k < 0:
+            raise ValueError("ternary_head_refinement_top_k must be a non-negative integer")
+        if type(ternary_head_max_rows) is not int or ternary_head_max_rows < 1:
+            raise ValueError("ternary_head_max_rows must be a positive integer")
         rows = metadata.starts.numel()
         if rows <= 0 or scratch.tokens != rows * scratch.block_size:
             raise ValueError("DFlash2 draft requires complete proposal blocks for every batch row")
@@ -542,9 +550,24 @@ class PreparedDraft:
         if self.shortlist_output:
             if self.world_size > 1 and shortlist_runtime is None:
                 raise ValueError("distributed DFlash2 shortlist selection requires shortlist_runtime")
-            self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_local_logits,
-                runtime=None, coordinator=coordinator, session=session, name=name + ".head",
-                activation_mode=head_activation_mode, workspace=workspace, gather=False).functional(session=session)
+            if ternary_draft_head:
+                from hyperflare_recipes.components.ternary_draft_lm_head import PreparedTernaryDraftLMHead
+
+                self.head = PreparedTernaryDraftLMHead(
+                    head_hidden,
+                    head,
+                    head_local_logits[:, :head.out_features] if hasattr(head, "out_features") else head_local_logits,
+                    session=session,
+                    name=name + ".head",
+                    workspace=workspace,
+                    activation_mode=head_activation_mode,
+                    k_ref=ternary_head_refinement_top_k,
+                    max_batch=ternary_head_max_rows,
+                ).functional(session=session)
+            else:
+                self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_local_logits,
+                    runtime=None, coordinator=coordinator, session=session, name=name + ".head",
+                    activation_mode=head_activation_mode, workspace=workspace, gather=False).functional(session=session)
             self.vocab_offset = persistent_copy(torch.tensor(
                 weights.shard.rank * scratch.local_vocabulary_size, dtype=torch.int32, device=embedding.device))
             if self.world_size > 1:
@@ -559,9 +582,36 @@ class PreparedDraft:
                 self.shortlist_cols = 0
                 self.shortlist_gather = None
         else:
-            self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_gathered_logits,
-                runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
-                activation_mode=head_activation_mode, workspace=workspace).functional(session=session)
+            if ternary_draft_head:
+                if self.world_size > 1 or vocabulary_runtime is not None:
+                    raise ValueError(
+                        "ternary_draft_head full-vocabulary mode requires world_size == 1 without vocabulary_runtime; "
+                        "enable shortlist_only=True on sharded draft heads"
+                    )
+                from hyperflare_recipes.components.ternary_draft_lm_head import PreparedTernaryDraftLMHead
+
+                if hasattr(head, "out_features") and head.out_features < valid_vocab:
+                    raise ValueError("ternary draft head rows must cover valid_vocabulary")
+                target_out = (
+                    head_gathered_logits[:, :head.out_features]
+                    if hasattr(head, "out_features") and head.out_features == head_gathered_logits.shape[1]
+                    else None
+                )
+                self.head = PreparedTernaryDraftLMHead(
+                    head_hidden,
+                    head,
+                    target_out,
+                    session=session,
+                    name=name + ".head",
+                    workspace=workspace,
+                    activation_mode=head_activation_mode,
+                    k_ref=ternary_head_refinement_top_k,
+                    max_batch=ternary_head_max_rows,
+                ).functional(session=session)
+            else:
+                self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_gathered_logits,
+                    runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+                    activation_mode=head_activation_mode, workspace=workspace).functional(session=session)
             self.vocab_offset = None
             self.shortlist_cols = 0
             self.shortlist_gather = None
