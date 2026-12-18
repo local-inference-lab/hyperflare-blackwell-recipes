@@ -21,6 +21,7 @@ from hyperflare_recipes.components.collectives import (
     create_all_reduce_runtime,
     prepare_sampling_broadcast,
 )
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.grammar_delivery import (
     attach_recipe_grammar_delivery,
@@ -74,7 +75,6 @@ from .contract import prepare as prepare_contract
 from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
-from .mlp import _should_fuse_w2_mxfp8
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import RECIPE, Mistral5Parameters
@@ -1824,7 +1824,7 @@ def _prepare_rank_body(
             world_size=shard.world_size,
             logit_rows=1,
             compute_logits=True,
-            allocate_w2_mx=_should_fuse_w2_mxfp8(
+            allocate_w2_mx=uses_quantized_dense_activation(
                 max_prefill_cap,
                 activation_mode="auto",
                 session=session,

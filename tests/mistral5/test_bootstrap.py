@@ -938,24 +938,29 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
     assert selected_attention.CONTRACT.semantic_version == 2
 
 
-def test_should_fuse_w2_mxfp8_gating_cpu(monkeypatch) -> None:
+def test_uses_quantized_dense_activation_gating_cpu(monkeypatch) -> None:
     """Shared auto-MXFP8 predicate gates on activation_mode, row threshold, native flag, and SM103."""
     from hyperflare_recipes.components import sm103_projection
     from hyperflare_recipes.components.dense_epilogues import (
         SWIGLU_QUANT_MIN_AUTO_ROWS,
         uses_quantized_dense_activation,
     )
-    from hyperflare_recipes.recipes.mistral5.mlp import _should_fuse_w2_mxfp8
 
     monkeypatch.setattr(sm103_projection, "is_sm103", lambda dev: str(dev) == "cuda:1")
     default_session = SimpleNamespace(native_dense_activations=False)
     native_session = SimpleNamespace(native_dense_activations=True)
 
-    assert _should_fuse_w2_mxfp8(64, activation_mode="a16", session=default_session, device="cuda:0") is False
-    assert _should_fuse_w2_mxfp8(64, activation_mode="quantized", session=default_session, device="cuda:0") is True
-    assert _should_fuse_w2_mxfp8(1, activation_mode="quantized", session=default_session, device="cuda:0") is True
+    assert uses_quantized_dense_activation(64, activation_mode="a16", session=default_session, device="cuda:0") is False
     assert (
-        _should_fuse_w2_mxfp8(
+        uses_quantized_dense_activation(64, activation_mode="quantized", session=default_session, device="cuda:0")
+        is True
+    )
+    assert (
+        uses_quantized_dense_activation(1, activation_mode="quantized", session=default_session, device="cuda:0")
+        is True
+    )
+    assert (
+        uses_quantized_dense_activation(
             SWIGLU_QUANT_MIN_AUTO_ROWS - 1,
             activation_mode="auto",
             session=default_session,
@@ -964,7 +969,7 @@ def test_should_fuse_w2_mxfp8_gating_cpu(monkeypatch) -> None:
         is False
     )
     assert (
-        _should_fuse_w2_mxfp8(
+        uses_quantized_dense_activation(
             SWIGLU_QUANT_MIN_AUTO_ROWS,
             activation_mode="auto",
             session=default_session,
@@ -972,12 +977,14 @@ def test_should_fuse_w2_mxfp8_gating_cpu(monkeypatch) -> None:
         )
         is True
     )
-    assert _should_fuse_w2_mxfp8(1, activation_mode="auto", session=native_session, device="cuda:0") is True
-    assert _should_fuse_w2_mxfp8(128, activation_mode="auto", session=native_session, device="cuda:1") is False
-    assert _should_fuse_w2_mxfp8(128, activation_mode="quantized", session=native_session, device="cuda:1") is False
+    assert uses_quantized_dense_activation(1, activation_mode="auto", session=native_session, device="cuda:0") is True
     assert (
-        uses_quantized_dense_activation(64, activation_mode="auto", session=default_session, device="cuda:0")
-        is True
+        uses_quantized_dense_activation(128, activation_mode="auto", session=native_session, device="cuda:1")
+        is False
+    )
+    assert (
+        uses_quantized_dense_activation(128, activation_mode="quantized", session=native_session, device="cuda:1")
+        is False
     )
 
 
@@ -1105,7 +1112,15 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
     ref_inter = clamped_relu2(x, clamp_scale)
     ref_mx = allocate_mxfp8_activation(tokens, width, device)
     ref_mx.scale_mma.zero_()
-    plan = mxfp8.plan(mxfp8.query_from_call(ref_inter, ref_mx.as_mxfp8_rows()))
+    ref_encoded = ref_mx.as_mxfp8_rows()
+    plan = mxfp8.plan(
+        mxfp8.query_from_call(
+            ref_inter,
+            ref_encoded.values,
+            ref_encoded.scale_rows,
+            ref_encoded.scale_mma,
+        )
+    )
     mxfp8.quantize_dense_rows(ref_inter, *ref_mx.bases, plan=plan)
 
     fused_mx = allocate_mxfp8_activation(tokens, width, device)
@@ -1148,17 +1163,18 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
-def test_rollback_conv_tail_k1_inplace_vs_copy_parity_cuda() -> None:
-    """In-place k == 1 fast path preserves columns 0..2 identically to cross-slot k == 1 copy."""
+@pytest.mark.parametrize("accepted_len", [0, 1, 2])
+def test_rollback_conv_tail_inplace_vs_copy_parity_cuda(accepted_len: int) -> None:
+    """In-place rollback (including k == 1 fast path) matches cross-slot copy and snapshot layout."""
     from hyperflare_recipes.recipes.mistral5.speculative_state import _rollback_conv_tail_32l_kernel
 
     device = torch.device("cuda")
-    torch.manual_seed(1)
+    torch.manual_seed(1 + accepted_len)
     slots, conv_dim, width = 4, 128, 6
     state_in = torch.randn((slots, conv_dim, width), dtype=torch.bfloat16, device=device)
     state_copy = state_in.clone()
-    snapshot = torch.randn((1, 1, conv_dim, 3), dtype=torch.bfloat16, device=device)
-    accepted = torch.tensor([1], dtype=torch.int32, device=device)
+    snapshot = torch.randn((1, 1, 3, conv_dim), dtype=torch.bfloat16, device=device)
+    accepted = torch.tensor([accepted_len], dtype=torch.int32, device=device)
     num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
 
     for state, src, dst in ((state_in, 1, 1), (state_copy, 1, 2)):
@@ -1174,7 +1190,7 @@ def test_rollback_conv_tail_k1_inplace_vs_copy_parity_cuda() -> None:
             num_seqs,
             snapshot.stride(0),
             snapshot.stride(1),
-            snapshot.stride(3),
+            snapshot.stride(2),
             NUM_LAYERS=1,
             MAX_SEQS=1,
             MAX_WIDTH=4,
@@ -1189,3 +1205,5 @@ def test_rollback_conv_tail_k1_inplace_vs_copy_parity_cuda() -> None:
         )
     torch.cuda.synchronize()
     assert torch.equal(state_in[1, :, :3], state_copy[2, :, :3])
+    if accepted_len == 0:
+        assert torch.equal(state_in[1, :, :3], snapshot[0, 0].transpose(0, 1))

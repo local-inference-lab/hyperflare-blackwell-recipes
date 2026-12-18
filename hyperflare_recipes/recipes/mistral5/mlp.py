@@ -66,7 +66,6 @@ def _clamped_relu2_mxfp8_kernel(
     sf_k: tl.constexpr = WIDTH // 32
 
     if row >= num_tokens:
-        group_mask = groups_global < (K_TILES * 4)
         sf_offs = (
             (row // 128) * (K_TILES * 512)
             + (groups_global // 4) * 512
@@ -75,14 +74,13 @@ def _clamped_relu2_mxfp8_kernel(
             + (groups_global % 4)
         )
         pad_u8 = tl.full((sf_groups,), 127, dtype=tl.uint8)
-        tl.store(scale_mma_ptr + sf_offs, pad_u8, mask=group_mask)
+        tl.store(scale_mma_ptr + sf_offs, pad_u8)
         return
 
     col_base = col_block * BLOCK_COLS
     offs_2d = groups_local[:, None] * 32 + tl.arange(0, 32)[None, :]
     cols_2d = col_base + offs_2d
-    c_mask = cols_2d < WIDTH
-    x = tl.load(x_ptr + row * x_row_stride + cols_2d, mask=c_mask, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + row * x_row_stride + cols_2d).to(tl.float32)
     clamped = clamp_scale * libdevice.tanh(x * inv_clamp_scale)
     relu = tl.maximum(0.0, clamped, tl.PropagateNan.ALL)
     y_bf16 = (relu * relu).to(tl.bfloat16)
@@ -101,10 +99,9 @@ def _clamped_relu2_mxfp8_kernel(
     tl.store(
         q_ptr + row * WIDTH + cols_2d,
         q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
-        mask=c_mask,
     )
-    e8m0_u8 = tl.where(groups_global < sf_k, e8m0, 127).to(tl.uint8)
-    tl.store(scale_rows_ptr + row * sf_k + groups_global, e8m0_u8, mask=groups_global < sf_k)
+    e8m0_u8 = e8m0.to(tl.uint8)
+    tl.store(scale_rows_ptr + row * sf_k + groups_global, e8m0_u8)
     sf_offs = (
         (row // 128) * (K_TILES * 512)
         + (groups_global // 4) * 512
@@ -112,22 +109,7 @@ def _clamped_relu2_mxfp8_kernel(
         + ((row % 128) // 32) * 4
         + (groups_global % 4)
     )
-    tl.store(scale_mma_ptr + sf_offs, e8m0_u8, mask=groups_global < (K_TILES * 4))
-
-
-def _should_fuse_w2_mxfp8(
-    tokens: int,
-    *,
-    activation_mode: str,
-    session: PreparationSession | None,
-    device: torch.device | str | None = None,
-) -> bool:
-    return uses_quantized_dense_activation(
-        tokens,
-        activation_mode=activation_mode,
-        session=session,
-        device=device,
-    )
+    tl.store(scale_mma_ptr + sf_offs, e8m0_u8)
 
 
 def clamped_relu2(
@@ -305,7 +287,7 @@ class PreparedUngatedMLP:
             and tokens > 0
             and width > 0
             and width % 128 == 0
-            and _should_fuse_w2_mxfp8(
+            and uses_quantized_dense_activation(
                 tokens,
                 activation_mode=activation_mode,
                 session=session,

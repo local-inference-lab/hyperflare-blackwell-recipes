@@ -533,7 +533,6 @@ def supports_fused_swiglu_down(
         rows,
         activation_mode=activation_mode,
         session=session,
-        device=intermediate.device,
     ):
         return False
     return blockscaled.supports_swiglu_down_policy(
@@ -1365,7 +1364,6 @@ def supports_fused_act_mxfp8_down(
         rows,
         activation_mode=activation_mode,
         session=session,
-        device=intermediate.device,
     )
 
 

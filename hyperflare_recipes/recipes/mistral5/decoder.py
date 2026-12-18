@@ -15,6 +15,7 @@ from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
@@ -29,7 +30,7 @@ from .gdp import (
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch, _should_fuse_w2_mxfp8
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
@@ -481,7 +482,7 @@ class PreparedMistral5Decoder:
             collective_sms=collective_sms,
         )
 
-        use_fused_mxfp8 = _should_fuse_w2_mxfp8(
+        use_fused_mxfp8 = uses_quantized_dense_activation(
             self.tokens,
             activation_mode=activation_mode,
             session=session,

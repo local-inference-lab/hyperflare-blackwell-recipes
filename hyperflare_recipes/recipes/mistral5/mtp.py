@@ -42,6 +42,7 @@ from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import (
     QuantizedProjection,
@@ -1244,7 +1245,18 @@ class _MTPLane(_MTPCacheWriteLane):
         self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
         self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
         self.routed_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.shared_scratch = UngatedMLPScratch.allocate(rows, dim, shared_inter, device)
+        self.shared_scratch = UngatedMLPScratch.allocate(
+            rows,
+            dim,
+            shared_inter,
+            device,
+            allocate_w2_mx=uses_quantized_dense_activation(
+                rows,
+                activation_mode=activation_mode,
+                session=session,
+                device=device,
+            ),
+        )
         self.output_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
 
         self.wo_proj = prepare_projection(
@@ -1308,6 +1320,7 @@ class _MTPLane(_MTPCacheWriteLane):
             workspace=workspace,
             clamp_scale=config.squared_relu_tanh_clamp_scale,
             activation_mode=activation_mode,
+            w2_mx=self.shared_scratch.w2_mx,
         )
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
