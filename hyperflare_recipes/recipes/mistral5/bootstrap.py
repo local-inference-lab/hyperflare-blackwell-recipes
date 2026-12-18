@@ -1595,6 +1595,7 @@ def _prepare_rank_body(
             speculative_tokens=config.max_draft_tokens,
             include_mtp=config.mtp,
             mtp_trailing_pages=config.mtp,
+            page_tokens=config.page_tokens,
             storage=core_storage,
             maximum_pages=max_cache_pages,
             maximum_rows=max_state_rows,
@@ -1704,8 +1705,9 @@ def _prepare_rank_body(
             "contract": "mistral5.graph-inputs.v1",
             "vision": not config.language_model_only,
             "mtp": config.mtp,
-            "context_parallel": config.context_parallel,
         }
+        if config.context_parallel:
+            tuning_payload["context_parallel"] = True
         identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,

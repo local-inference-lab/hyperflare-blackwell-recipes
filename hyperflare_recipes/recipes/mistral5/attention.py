@@ -393,9 +393,10 @@ class DSAIndexerScratch:
 
         if context_world > 1:
             slice_rows = min(tokens, SLICE_ROWS)
+            n_buf = 2 if tokens > SLICE_ROWS else 1
             selected_scores = make((tokens, dsa.topk), torch.float32)
-            packed_scores = make((2, slice_rows, dsa.topk), torch.float32)
-            gathered_scores = make((2, slice_rows, context_world * dsa.topk), torch.float32)
+            packed_scores = make((n_buf, slice_rows, dsa.topk), torch.float32)
+            gathered_scores = make((n_buf, slice_rows, context_world * dsa.topk), torch.float32)
             merge_gate = make((1,), torch.int32)
         else:
             selected_scores = packed_scores = gathered_scores = merge_gate = None
@@ -926,10 +927,11 @@ class SparseMQAScratch:
         )
         if dcp_world > 1:
             slice_rows = min(tokens, SLICE_ROWS)
-            query_slice = make((2, slice_rows, local_q_heads, config.head_dim), torch.bfloat16)
-            gathered_query = make((2, slice_rows, config.n_heads, config.head_dim), torch.bfloat16)
-            partial_attn_out = make((2, slice_rows, config.n_heads, config.head_dim), torch.bfloat16)
-            partial_lse = make((2, slice_rows, config.n_heads), torch.float32)
+            n_buf = 2 if tokens > SLICE_ROWS else 1
+            query_slice = make((n_buf, slice_rows, local_q_heads, config.head_dim), torch.bfloat16)
+            gathered_query = make((n_buf, slice_rows, config.n_heads, config.head_dim), torch.bfloat16)
+            partial_attn_out = make((n_buf, slice_rows, config.n_heads, config.head_dim), torch.bfloat16)
+            partial_lse = make((n_buf, slice_rows, config.n_heads), torch.float32)
             if remote:
                 width = pack_width(dcp_world, config.n_heads, config.head_dim)
                 exchange_send = make((slice_rows, width), torch.bfloat16)

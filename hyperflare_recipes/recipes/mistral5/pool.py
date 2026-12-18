@@ -190,6 +190,7 @@ class Mistral5StatePool(PagedStateStorage):
     speculative_tokens: int
     include_mtp: bool
     mtp_trailing_pages: bool = False
+    page_tokens: int = PAGE_TOKENS
 
     @classmethod
     def for_model(
@@ -203,9 +204,12 @@ class Mistral5StatePool(PagedStateStorage):
         speculative_tokens: int = 0,
         include_mtp: bool = False,
         mtp_trailing_pages: bool = False,
+        page_tokens: int = PAGE_TOKENS,
         **kwargs,
     ) -> Mistral5StatePool:
-        """Allocate continuation rows and 64-token KV/indexer pages for ``config``."""
+        """Allocate continuation rows and KV/indexer pages for ``config``."""
+        if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_TOKENS != 0:
+            raise ValueError(f"Mistral5StatePool page_tokens must be a positive multiple of {PAGE_TOKENS}, got {page_tokens!r}")
         layout = continuation_layout(
             config,
             shard,
@@ -226,6 +230,7 @@ class Mistral5StatePool(PagedStateStorage):
             speculative_tokens=speculative_tokens,
             include_mtp=include_mtp,
             mtp_trailing_pages=bool(mtp_trailing_pages),
+            page_tokens=page_tokens,
         )
 
     def target_partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
@@ -371,8 +376,9 @@ class Mistral5StatePool(PagedStateStorage):
         draft_page_tables: torch.Tensor | None,
         snapshot: bool,
     ) -> None:
-        if consumed > 0 and consumed % PAGE_TOKENS != 0:
-            logical_page = consumed // PAGE_TOKENS
+        pt = self.page_tokens
+        if consumed > 0 and consumed % pt != 0:
+            logical_page = consumed // pt
             physical_page = self._lookup_physical_page(page_tables, idx, logical_page, "target")
             for name, page_plane in self.target_partial_pages():
                 if snapshot:
@@ -384,8 +390,8 @@ class Mistral5StatePool(PagedStateStorage):
         if self.mtp_trailing_pages:
             # Match PreparedStateTransfer's shifted two-page trailing draft contract.
             for part in (0, 1):
-                logical = consumed // PAGE_TOKENS + part - 1
-                active = consumed > 1 and logical >= 0 and (part == 0 or consumed % PAGE_TOKENS >= 2)
+                logical = consumed // pt + part - 1
+                active = consumed > 1 and logical >= 0 and (part == 0 or consumed % pt >= 2)
                 if not active:
                     continue
                 physical_page = self._lookup_physical_page(draft_page_tables, idx, logical, "draft")
@@ -396,8 +402,8 @@ class Mistral5StatePool(PagedStateStorage):
                         page_plane[physical_page].copy_(self.region(name)[saved_slot, part])
         else:
             draft_consumed = consumed - 1
-            if draft_consumed > 0 and draft_consumed % PAGE_TOKENS != 0:
-                logical = draft_consumed // PAGE_TOKENS
+            if draft_consumed > 0 and draft_consumed % pt != 0:
+                logical = draft_consumed // pt
                 physical_page = self._lookup_physical_page(draft_page_tables, idx, logical, "draft")
                 for name, page_plane in self.draft_pages():
                     if snapshot:

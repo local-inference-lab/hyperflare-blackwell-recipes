@@ -939,7 +939,162 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
 
 
 def test_selected_attention_contract_semantic_version_cpu() -> None:
-    """PreparedSelectedAttention.CONTRACT uses semantic_version 2 after adding block scale query fields."""
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 3 with return_lse and matches b12x QSA."""
+    import inspect
+
+    from b12x.attention.qsa import compile_sparse_paged_gqa, launch_sparse_paged_gqa
+
     from hyperflare_recipes.components import selected_attention
 
-    assert selected_attention.CONTRACT.semantic_version == 2
+    assert selected_attention.CONTRACT.semantic_version == 3
+    assert "return_lse" in selected_attention.CONTRACT.query_fields
+    assert "return_lse" in inspect.signature(compile_sparse_paged_gqa).parameters
+    assert "output_lse" in inspect.signature(launch_sparse_paged_gqa).parameters
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_context_shards_mapping_cpu(world: int) -> None:
+    """ContextShards partitions logical pages across ranks with exact local counts and slots on CPU."""
+    from hyperflare_recipes.recipes.mistral5.dcp import ContextShards
+
+    device = torch.device("cpu")
+    shards = [ContextShards.on(rank, world, device) for rank in range(world)]
+    assert all(s.page_tokens == PAGE_TOKENS * world for s in shards)
+
+    lengths = torch.tensor([0, 1, 5, 64, 127, 128, 129, 300], dtype=torch.int64)
+    totals = sum(s.local_tokens(lengths) for s in shards)
+    assert torch.equal(totals, lengths)
+
+    # Every global token position maps to exactly one rank with consistent page/slot indexing.
+    pt = PAGE_TOKENS * world
+    pages = torch.tensor([[3, 7, 11]], dtype=torch.int32)
+    positions = torch.arange(pt * 2 + 13, dtype=torch.int64)
+    for rank, shard in enumerate(shards):
+        slots = shard.token_slots(positions, pages)
+        for pos in range(positions.numel()):
+            owner = pos % world
+            if owner == rank:
+                logical_page = pos // pt
+                local_in_page = (pos % pt) // world
+                expected = int(pages[0, logical_page].item()) * PAGE_TOKENS + local_in_page
+                assert int(slots[pos].item()) == expected
+            else:
+                assert int(slots[pos].item()) == -1
+
+
+def test_state_pool_dcp_partial_page_snapshot_restore_cpu() -> None:
+    """Mistral5StatePool snapshot/restore indexes partial pages by configured DCP page_tokens."""
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=5,
+        pages=8,
+        device="cpu",
+        shard=TensorParallelShard(0, 2),
+        speculative_tokens=3,
+        include_mtp=True,
+        mtp_trailing_pages=True,
+        page_tokens=128,
+    )
+    assert pool.page_tokens == 128
+    # Populate distinct bytes in physical pages 1 (logical 0) and 4 (logical 2).
+    for _, plane in pool.target_partial_pages():
+        plane[1].reshape(-1).view(torch.uint8).fill_(3)
+        plane[4].reshape(-1).view(torch.uint8).fill_(7)
+    page_tables = torch.full((2, 4), -1, dtype=torch.int32)
+    page_tables[0, 0] = 1  # consumed=100 -> logical page 0 under page_tokens=128 (NOT page 1)
+    page_tables[1, 2] = 4  # consumed=300 -> logical page 2 under page_tokens=128 (NOT page 4)
+
+    pool.snapshot_slots([1, 2], [3, 4], page_tables=page_tables, consumed_tokens=[100, 300])
+    for _, plane in pool.target_partial_pages():
+        plane[1].reshape(-1).view(torch.uint8).zero_()
+        plane[4].reshape(-1).view(torch.uint8).zero_()
+    pool.restore_slots([3, 4], [1, 2], page_tables=page_tables, consumed_tokens=[100, 300])
+    for _, plane in pool.target_partial_pages():
+        assert torch.all(plane[1].reshape(-1).view(torch.uint8) == 3)
+        assert torch.all(plane[4].reshape(-1).view(torch.uint8) == 7)
+
+
+def test_dcp_scratch_single_vs_multi_slice_buffers_cpu() -> None:
+    """Single-slice capacities (<= SLICE_ROWS) allocate 1 DCP buffer; multi-slice capacities allocate 2."""
+    from hyperflare_recipes.recipes.mistral5.attention import (
+        DSAIndexerScratch,
+        SparseMQAScratch,
+    )
+    from hyperflare_recipes.recipes.mistral5.dcp import SLICE_ROWS
+
+    cfg = _tiny_mistral5_config()
+    idx_single = DSAIndexerScratch.allocate(16, cfg.dim, cfg.dsa, "cpu", context_world=2)
+    idx_multi = DSAIndexerScratch.allocate(SLICE_ROWS + 16, cfg.dim, cfg.dsa, "cpu", context_world=2)
+    assert idx_single.packed_scores is not None and idx_single.packed_scores.shape[0] == 1
+    assert idx_single.gathered_scores is not None and idx_single.gathered_scores.shape[0] == 1
+    assert idx_multi.packed_scores is not None and idx_multi.packed_scores.shape[0] == 2
+    assert idx_multi.gathered_scores is not None and idx_multi.gathered_scores.shape[0] == 2
+
+    mqa_single = SparseMQAScratch.allocate(16, cfg, "cpu", world_size=2, context_parallel=True)
+    mqa_multi = SparseMQAScratch.allocate(SLICE_ROWS + 16, cfg, "cpu", world_size=2, context_parallel=True)
+    assert mqa_single.query_slice is not None and mqa_single.query_slice.shape[0] == 1
+    assert mqa_single.partial_attn_out is not None and mqa_single.partial_attn_out.shape[0] == 1
+    assert mqa_multi.query_slice is not None and mqa_multi.query_slice.shape[0] == 2
+    assert mqa_multi.partial_attn_out is not None and mqa_multi.partial_attn_out.shape[0] == 2
+
+
+def test_preparation_config_and_recipe_dcp_planning_cpu() -> None:
+    """PreparationConfig page_tokens, alignment, and RECIPE planning reflect TP1/TP2/TP4 DCP."""
+    from hyperflare_recipes.parameters import ContextParallelParameters
+    from hyperflare_recipes.recipes.mistral5.recipe import Mistral5Parameters
+
+    cfg_tp1 = PreparationConfig(devices=(0,))
+    assert cfg_tp1.context_parallel is False
+    assert cfg_tp1.page_tokens == 64
+    assert cfg_tp1.preparation_pages >= -(-cfg_tp1.prefill_chunk_size // 64) + 2
+
+    cfg_tp2 = PreparationConfig(devices=(0, 1))
+    assert cfg_tp2.context_parallel is True
+    assert cfg_tp2.page_tokens == 128
+
+    cfg_tp4 = PreparationConfig(devices=(0, 1, 2, 3))
+    assert cfg_tp4.context_parallel is True
+    assert cfg_tp4.page_tokens == 256
+
+    cfg_tp2_off = PreparationConfig(
+        devices=(0, 1),
+        parameters=Mistral5Parameters(context_parallel=ContextParallelParameters(enabled=False)),
+    )
+    assert cfg_tp2_off.context_parallel is False
+    assert cfg_tp2_off.page_tokens == 64
+
+    with pytest.raises(ValueError, match="128-aligned"):
+        PreparationConfig(devices=(0, 1), context=192)
+    with pytest.raises(ValueError, match="256-aligned"):
+        PreparationConfig(devices=(0, 1, 2, 3), context=384)
+
+    for world_size, expected_dcp_pt in ((2, 128), (4, 256)):
+        gpus = tuple(
+            planning.Gpu(
+                index=i,
+                name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+                capability=(12, 0),
+                total_bytes=96 << 30,
+                free_bytes=94 << 30,
+                uuid=f"GPU-00000000-0000-0000-0000-00000000000{i}",
+            )
+            for i in range(world_size)
+        )
+        plan_dcp = planning.plan(
+            RECIPE,
+            RECIPE.checkpoints[0],
+            gpus,
+            selected=tuple(range(world_size)),
+        )
+        plan_nodcp = planning.plan(
+            RECIPE,
+            RECIPE.checkpoints[0],
+            gpus,
+            selected=tuple(range(world_size)),
+            parameters=replace(RECIPE.parameters, context_parallel=ContextParallelParameters(enabled=False)),
+        )
+        assert plan_dcp.page_tokens == expected_dcp_pt
+        assert plan_nodcp.page_tokens == 64

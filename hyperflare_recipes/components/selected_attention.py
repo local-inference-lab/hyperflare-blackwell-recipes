@@ -61,7 +61,7 @@ def _tactics(query):
 
 
 CONTRACT = native_contract(
-    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=2
+    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=3
 )
 
 
@@ -69,13 +69,14 @@ CONTRACT = native_contract(
 def compile_attention(operands, gate_facts, warps, ordinal, key_scales_facts=None, value_scales_facts=None,
                       return_lse=False):
     q, k, v, requests, selected = map(metadata_tensor, operands)
+    lse_kwargs = {"return_lse": True} if bool(return_lse) else {}
     with torch.cuda.device(ordinal), compile_only_launches():
         return compile_sparse_paged_gqa(query=q, key_cache=k, value_cache=v,
             request_ids=requests, selected_positions=selected, direct_kv_warps=warps,
-            return_lse=bool(return_lse),
             output_gate=metadata_tensor(gate_facts) if gate_facts is not None else None,
             key_scales=metadata_tensor(key_scales_facts) if key_scales_facts is not None else None,
-            value_scales=metadata_tensor(value_scales_facts) if value_scales_facts is not None else None)
+            value_scales=metadata_tensor(value_scales_facts) if value_scales_facts is not None else None,
+            **lse_kwargs)
 
 
 @dataclass(frozen=True)
@@ -97,12 +98,13 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
         lse = values[size:size + rows * splits * heads].view(rows, splits, heads)
     k_descale = None if key_scales is not None else descale
     v_descale = None if value_scales is not None else descale
+    lse_kwargs = {"output_lse": output_lse} if output_lse is not None else {}
     launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
         request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
-        output_lse=output_lse, partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
+        partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
         splits=splits, direct_kv_warps=warps, output_gate=output_gate,
         k_descale=k_descale, v_descale=v_descale,
-        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs)
+        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs, **lse_kwargs)
 
 
 @torch.library.custom_op("flare::selected_gqa", mutates_args=("output", "output_lse", "scratch"))

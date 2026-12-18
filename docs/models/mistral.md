@@ -4,10 +4,11 @@
   `mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3` (58.9 GiB stored /
   55.8 GiB sharded text and draft device bytes plus 3.11 GiB replicated vision
   weights per rank; 1.75 GiB draft weights; declared TP1, TP2, or TP4;
-  1,048,576-token context; 64-token logical pages;
+  1,048,576-token context; 64-token logical pages on TP1 (`128` on TP2 / `256`
+  on TP4 with DCP);
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from the model card). Default preparation targets concurrency 8 (max
-  16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
+  64), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
   (rectangular shapes capped at 64 tokens).
 - **Backbone architecture and precision:** 72 sublayers (`n_layers=72`,
   `dim=3072`) fused into 40 blocks combining 32 Gated DeltaProduct (GDP, 24
@@ -60,8 +61,8 @@
   `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
-  `--no-stream-overlap`, plus standard vision and speculation flags
-  (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
+  `--no-stream-overlap`, `--no-context-parallel`, plus standard vision and
+  speculation flags (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).
 - **Qualification:** Presently qualified on single-host SM120 at TP1 and TP2
   (text, Pixtral vision, and depth-3 MTP core export and live `flare run`

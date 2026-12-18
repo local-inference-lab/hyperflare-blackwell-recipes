@@ -153,7 +153,10 @@ def _mini_config() -> Mistral5Config:
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
 @pytest.mark.parametrize("world", [2, 4])
 def test_context_shards_mapping(world: int):
     device = torch.device("cuda:0")
@@ -184,7 +187,10 @@ def test_context_shards_mapping(world: int):
             assert all_slots[pos % world][i] == expected_slot
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
 @pytest.mark.parametrize("world", [2, 4])
 def test_pack_and_merge_owned_topk_exact(world: int) -> None:
     """Score-only pack + bitonic merge agrees across all ranks on exact global top-2048 and honors merge gate."""
@@ -297,7 +303,10 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
     assert int(gate.item()) == 1
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
 @pytest.mark.parametrize("rows", [4, 128])
 @pytest.mark.parametrize("fp8_kv", [False, True])
 def test_selected_attention_output_lse_dcp_combine(rows: int, fp8_kv: bool):
@@ -800,7 +809,12 @@ def _worker_tp2_dcp2_mtp_parity(rank: int, port: int, result_path: str):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires 2 CUDA GPUs")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
+    or torch.cuda.device_count() < 2,
+    reason="requires FLARE_RUN_CUDA_TESTS=1, FLARE_RUN_TP_CUDA_TESTS=1, and two assigned GPUs",
+)
 def test_tp2_dcp2_sparse_mqa_parity():
     port = _free_port()
     with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
@@ -817,7 +831,12 @@ def test_tp2_dcp2_sparse_mqa_parity():
             os.remove(result_path)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires 2 CUDA GPUs")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
+    or torch.cuda.device_count() < 2,
+    reason="requires FLARE_RUN_CUDA_TESTS=1, FLARE_RUN_TP_CUDA_TESTS=1, and two assigned GPUs",
+)
 def test_tp2_dcp2_mtp_depth3_rollout_parity():
     port = _free_port()
     with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
