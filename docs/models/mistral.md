@@ -42,6 +42,15 @@
   view. Continuation rows persist GDP recurrent and convolution state, target
   partial KV pages, and two trailing shifted MTP KV and index pages for prefix
   snapshot and restore.
+- **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
+  disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
+  (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
+  4-byte float32 scores only (2× lower collective volume than 8-byte keys) with
+  a device gate skipping cross-rank merge when `max(pos) < topk` (`2048`). For
+  multi-slice prefill (`tokens > 256`) on single-host TP with
+  `stream_overlap=true`, Sparse MQA double-buffers slices across a high-priority
+  `"mistral5-dcp-comm"` side stream to overlap candidate/query all-gather and
+  LSE reduce-scatter with local selected attention.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.

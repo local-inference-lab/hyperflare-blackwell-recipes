@@ -46,7 +46,6 @@ from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import (
-    QuantizedProjection,
     UnquantizedProjection,
     prepare_projection,
 )
@@ -61,10 +60,12 @@ from .dcp import (
     SLICE_ROWS,
     ContextParallel,
     ContextShards,
+    compute_merge_gate,
     merge_owned_topk,
-    pack_candidates,
+    pack_scores,
+    prepare_compute_merge_gate,
     prepare_merge_owned_topk,
-    prepare_pack_candidates,
+    prepare_pack_scores,
 )
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
@@ -1297,8 +1298,9 @@ class _MTPLane(_MTPCacheWriteLane):
                 else None
             )
             self.selected_scores = None
-            self.packed_candidates = None
-            self.gathered_candidates = None
+            self.packed_scores = None
+            self.gathered_scores = None
+            self.merge_gate = None
             self.q_gathered = None
             self.attn_partial_out = None
             self.attn_lse = None
@@ -1321,10 +1323,11 @@ class _MTPLane(_MTPCacheWriteLane):
                 else None
             )
             self.selected_scores = torch.zeros((rows, topk), dtype=torch.float32, device=device)
-            self.packed_candidates = torch.zeros((slice_cap, topk), dtype=torch.int64, device=device)
-            self.gathered_candidates = torch.zeros(
-                (slice_cap, context.shards.world * topk), dtype=torch.int64, device=device
+            self.packed_scores = torch.zeros((slice_cap, topk), dtype=torch.float32, device=device)
+            self.gathered_scores = torch.zeros(
+                (slice_cap, context.shards.world * topk), dtype=torch.float32, device=device
             )
+            self.merge_gate = torch.zeros((1,), dtype=torch.int32, device=device)
             self.q_gathered = torch.zeros((slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device)
             self.attn_partial_out = torch.zeros(
                 (slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device
@@ -1464,6 +1467,9 @@ class _MTPLane(_MTPCacheWriteLane):
 
         self._dcp_cand_gathers: tuple[tuple[int, int, PreparedAllGather], ...] = ()
         self._dcp_attn_slices: tuple[tuple[int, int, PreparedAllGather, int, dict, PreparedLseReduceScatter], ...] = ()
+        self._dcp_use_gate = False
+        self._dcp_gate_compiled = None
+        self._dcp_gate_opts = None
         self._dcp_pack_compiled = None
         self._dcp_pack_opts = None
         self._dcp_merge_compiled = None
@@ -1483,7 +1489,7 @@ class _MTPLane(_MTPCacheWriteLane):
                 )
         else:
             assert self.selected_scores is not None
-            assert self.packed_candidates is not None and self.gathered_candidates is not None
+            assert self.packed_scores is not None and self.gathered_scores is not None and self.merge_gate is not None
             assert self.q_gathered is not None and self.attn_partial_out is not None and self.attn_lse is not None
             world = context.shards.world
             cand_gathers = []
@@ -1491,8 +1497,8 @@ class _MTPLane(_MTPCacheWriteLane):
             compiled_qsa_by_count: dict[int, dict] = {}
             for start, end in context.slices(rows):
                 count = end - start
-                packed_bf16 = self.packed_candidates[:count].view(torch.bfloat16).view(count, 4 * topk)
-                gathered_bf16 = self.gathered_candidates[:count].view(torch.bfloat16).view(count, 4 * topk * world)
+                packed_bf16 = self.packed_scores[:count].view(torch.bfloat16).view(count, 2 * topk)
+                gathered_bf16 = self.gathered_scores[:count].view(torch.bfloat16).view(count, 2 * topk * world)
                 cand_g = PreparedAllGather(
                     packed_bf16,
                     gathered_bf16,
@@ -1500,6 +1506,7 @@ class _MTPLane(_MTPCacheWriteLane):
                     session=session,
                     coordinator=context.coordinator,
                     name=f"{name}.dcp_candidates{start}",
+                    has_gate=True,
                 )
                 cand_gathers.append((start, end, cand_g))
 
@@ -1544,18 +1551,29 @@ class _MTPLane(_MTPCacheWriteLane):
                 attn_slices.append((start, end, q_g, slice_splits, compiled_qsa_by_count[count], combine))
             self._dcp_cand_gathers = tuple(cand_gathers)
             self._dcp_attn_slices = tuple(attn_slices)
-            first_end = min(rows, int(self.packed_candidates.shape[0]))
-            self._dcp_pack_compiled, self._dcp_pack_opts = prepare_pack_candidates(
+            self._dcp_use_gate = bool(cand_gathers and cand_gathers[0][2].gated)
+            gate_tensor = self.merge_gate if self._dcp_use_gate else None
+            if self._dcp_use_gate:
+                self._dcp_gate_compiled, self._dcp_gate_opts = prepare_compute_merge_gate(
+                    self.metadata.positions,
+                    self.merge_gate,
+                    topk=topk,
+                )
+            first_end = min(rows, int(self.packed_scores.shape[0]))
+            self._dcp_pack_compiled, self._dcp_pack_opts = prepare_pack_scores(
                 self.selected_positions[:first_end],
                 self.selected_scores[:first_end],
                 self.metadata.cache_lengths[:first_end],
-                self.packed_candidates[:first_end],
-                context.shards,
+                self.packed_scores[:first_end],
+                gate=gate_tensor,
             )
             self._dcp_merge_compiled, self._dcp_merge_opts = prepare_merge_owned_topk(
-                self.gathered_candidates[:first_end],
+                self.gathered_scores[:first_end],
+                self.selected_positions[:first_end],
+                self.metadata.cache_lengths[:first_end],
                 self.selected_positions[:first_end],
                 context.shards,
+                gate=gate_tensor,
             )
 
         dim_block = triton.next_power_of_2(dim)
@@ -1709,8 +1727,9 @@ class _MTPLane(_MTPCacheWriteLane):
             self.query_weights,
             self.selected_positions,
             self.selected_scores,
-            self.packed_candidates,
-            self.gathered_candidates,
+            self.packed_scores,
+            self.gathered_scores,
+            self.merge_gate,
             self.q_gathered,
             self.attn_partial_out,
             self.attn_lse,
@@ -1798,25 +1817,37 @@ class _MTPLane(_MTPCacheWriteLane):
         self.dsa()
         if self.context is not None:
             assert self.selected_scores is not None
-            assert self.packed_candidates is not None and self.gathered_candidates is not None
+            assert self.packed_scores is not None and self.gathered_scores is not None
             topk = self.dsa_cfg.topk
+            gate = self.merge_gate if self._dcp_use_gate else None
+            if gate is not None:
+                compute_merge_gate(
+                    self.metadata.positions,
+                    gate,
+                    topk=topk,
+                    compiled=self._dcp_gate_compiled,
+                    options=self._dcp_gate_opts,
+                )
             for start, end, cand_g in self._dcp_cand_gathers:
                 count = end - start
-                packed = self.packed_candidates[:count]
-                pack_candidates(
+                packed = self.packed_scores[:count]
+                pack_scores(
                     self.selected_positions[start:end],
                     self.selected_scores[start:end],
                     self.metadata.cache_lengths[start:end],
                     packed,
-                    self.context.shards,
+                    gate=gate,
                     compiled=self._dcp_pack_compiled,
                     options=self._dcp_pack_opts,
                 )
-                cand_g(packed.view(torch.bfloat16).view(count, 4 * topk))
+                cand_g(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
                 merge_owned_topk(
-                    self.gathered_candidates[:count],
+                    self.gathered_scores[:count],
+                    self.selected_positions[start:end],
+                    self.metadata.cache_lengths[start:end],
                     self.selected_positions[start:end],
                     self.context.shards,
+                    gate=gate,
                     compiled=self._dcp_merge_compiled,
                     options=self._dcp_merge_opts,
                 )

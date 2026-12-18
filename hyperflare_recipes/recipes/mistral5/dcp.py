@@ -8,11 +8,13 @@ belongs to rank ``t % W`` at local index ``t // W``. Each rank stores ``PAGE_TOK
 local records per physical KV/index page, so one shared logical page covers ``64 * W``
 global positions across the rank group (128 tokens at TP2, 256 at TP4).
 
-During Sparse MQA and MTP attention, every rank scores its local index cache, packs
-descending ``(orderable_score, global_pos)`` 64-bit keys, all-gathers across ranks, merges
-the exact global top-2048 via a bitonic split, and filters/compacts the indices it owns.
-Queries are all-gathered across head shards, attended locally with ``output_lse`` (base e),
-and combined back to each rank's head shard via ``PreparedLseReduceScatter``.
+During Sparse MQA and MTP attention, every rank scores its local index cache, sanitizes
+its top-2048 float32 scores (4 bytes/candidate), all-gathers scores across ranks (skipping
+the exchange completely via a device gate when all rows have ``global_pos < topk``),
+merges the exact global top-2048 via a deterministic total-order bitonic split, and
+filters/compacts the local indices it owns. Queries are all-gathered across head shards,
+attended locally with ``output_lse`` (base e), and combined back to each rank's head shard
+via ``PreparedLseReduceScatter``.
 """
 
 from __future__ import annotations
@@ -29,8 +31,8 @@ from .pool import PAGE_TOKENS
 
 # Rows per collective slice: bounds head-exchange and candidate-gather scratch during chunked prefill.
 SLICE_ROWS = 256
-_EMPTY_KEY = -9223372036854775808
-_POS_BIAS = 2147483647
+_EMPTY_KEY = tl.constexpr(-9223372036854775808)
+_LOCAL_IDX_MASK = tl.constexpr(0x3FFFFFFF)  # 30 bits -> supports >1B local tokens (2B-4B global context)
 
 
 @dataclass(frozen=True)
@@ -89,74 +91,129 @@ def _orderable(scores):
 
 
 @triton.jit
-def _pack_candidates_kernel(
+def _compute_merge_gate_kernel(
+    positions_ptr,
+    gate_ptr,
+    ROWS: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Set ``gate[0] = 1`` iff any row has ``global_pos >= TOPK`` (needs cross-rank top-k merge)."""
+    need = tl.zeros((), dtype=tl.int32)
+    offs = tl.arange(0, BLOCK)
+    for start in range(0, ROWS, BLOCK):
+        idx = start + offs
+        mask = idx < ROWS
+        pos = tl.load(positions_ptr + idx, mask=mask, other=-1).to(tl.int64)
+        if tl.max((pos >= TOPK).to(tl.int32), axis=0) > 0:
+            need = 1
+    tl.store(gate_ptr, need)
+
+
+@triton.jit
+def _pack_scores_kernel(
     indices_ptr,
     scores_ptr,
     local_lens_ptr,
     packed_ptr,
-    rank_ptr,
+    gate_ptr,
     idx_stride,
     score_stride,
     packed_stride,
-    WORLD: tl.constexpr,
     TOPK: tl.constexpr,
+    HAS_GATE: tl.constexpr,
 ):
-    """Pack valid local (score, global_pos) candidates into descending int64 sort keys."""
+    """Sanitize local top-k float32 scores into ``packed_ptr`` (invalid/out-of-range -> ``-inf``)."""
+    if HAS_GATE:
+        if tl.load(gate_ptr) == 0:
+            return
     row = tl.program_id(0).to(tl.int64)
-    rank = tl.load(rank_ptr).to(tl.int64)
     local_len = tl.load(local_lens_ptr + row).to(tl.int32)
-    col = tl.arange(0, TOPK)
-    local_idx = tl.load(indices_ptr + row * idx_stride + col)
-    score = tl.load(scores_ptr + row * score_stride + col)
-    valid = (local_idx >= 0) & (local_idx < local_len) & (score == score)
-    global_pos = local_idx.to(tl.int64) * WORLD + rank
-    keys = tl.where(
-        valid,
-        (_orderable(score).to(tl.int64) << 32) | (2147483647 - global_pos),
-        -9223372036854775808,
-    )
-    keys = tl.sort(keys, descending=True)
-    tl.store(packed_ptr + row * packed_stride + col, keys)
+    cols = tl.arange(0, TOPK)
+    idx = tl.load(indices_ptr + row * idx_stride + cols).to(tl.int32)
+    score = tl.load(scores_ptr + row * score_stride + cols).to(tl.float32)
+    valid = (idx >= 0) & (idx < local_len) & (score == score)
+    out = tl.where(valid, score, -float("inf"))
+    tl.store(packed_ptr + row * packed_stride + cols, out)
+
+
+@triton.jit
+def _score_to_key(score, rank_tag: tl.constexpr, own_idx_enc, is_valid):
+    """Build monotonic descending int64 key: ``(orderable_f32 << 32) | (rank_tag << 30) | own_idx_enc``."""
+    ord_s = _orderable(score).to(tl.int64)
+    key = (ord_s << 32) | (tl.full((), rank_tag, dtype=tl.int64) << 30) | own_idx_enc.to(tl.int64)
+    return tl.where(is_valid, key, _EMPTY_KEY)
 
 
 @triton.jit
 def _merge_owned_topk_kernel(
-    gathered_ptr,
-    out_ptr,
+    gathered_scores_ptr,
+    own_indices_ptr,
+    local_lens_ptr,
+    out_indices_ptr,
     rank_ptr,
+    gate_ptr,
     gathered_stride,
+    own_stride,
     out_stride,
     WORLD: tl.constexpr,
     TOPK: tl.constexpr,
+    HAS_GATE: tl.constexpr,
 ):
-    """Exact bitonic top-K merge across W ranks, filtering and compacting this rank's local indices."""
-    row = tl.program_id(0).to(tl.int64)
-    rank = tl.load(rank_ptr).to(tl.int64)
-    col = tl.arange(0, TOPK)
-    base = gathered_ptr + row * gathered_stride
-    if WORLD == 2:
-        a = tl.load(base + col)
-        b = tl.load(base + (2 * TOPK - 1) - col)
-        keys = tl.maximum(a, b)
-    elif WORLD == 4:
-        a0 = tl.load(base + col)
-        a1 = tl.load(base + (2 * TOPK - 1) - col)
-        m01 = tl.sort(tl.maximum(a0, a1), descending=True)
-        b0 = tl.load(base + 2 * TOPK + col)
-        b1 = tl.load(base + (4 * TOPK - 1) - col)
-        m23 = tl.sort(tl.maximum(b0, b1), descending=False)
-        keys = tl.maximum(m01, m23)
-    else:
-        keys = tl.load(base + col)
+    """Merge ``WORLD`` rank score lists into the exact global top-``TOPK`` and compact this rank's owned indices.
 
-    present = keys != -9223372036854775808
-    global_pos = 2147483647 - (keys & 4294967295)
-    owned = present & ((global_pos % WORLD) == rank)
-    local_idx = (global_pos // WORLD).to(tl.int32)
-    slot = tl.cumsum(owned.to(tl.int32), 0) - 1
-    tl.store(out_ptr + row * out_stride + col, tl.full((TOPK,), -1, tl.int32))
-    tl.debug_barrier()
-    tl.store(out_ptr + row * out_stride + slot, local_idx, mask=owned)
+    Uses a deterministic total order across all ranks: ``(orderable_f32(score), 3 - rank, -local_idx)``.
+    Because distinct ranks have distinct ``3 - rank`` tags in bits ``[31:30]``, peer indices never
+    affect cross-rank comparisons, so every rank agrees on the exact same global top-``TOPK`` partition
+    while only exchanging 4-byte float32 scores over the interconnect.
+    """
+    if HAS_GATE:
+        if tl.load(gate_ptr) == 0:
+            return
+    row = tl.program_id(0).to(tl.int64)
+    rank = tl.load(rank_ptr).to(tl.int32)
+    local_len = tl.load(local_lens_ptr + row).to(tl.int32)
+    cols = tl.arange(0, TOPK)
+    base_g = gathered_scores_ptr + row * gathered_stride
+
+    own_idx = tl.load(own_indices_ptr + row * own_stride + cols).to(tl.int32)
+    own_valid = (own_idx >= 0) & (own_idx < local_len)
+    own_enc = tl.where(own_valid, _LOCAL_IDX_MASK - own_idx, 0)
+
+    s0 = tl.load(base_g + cols).to(tl.float32)
+    s1 = tl.load(base_g + TOPK + cols).to(tl.float32)
+    is_r0 = rank == 0
+    is_r1 = rank == 1
+    v0 = (s0 > -float("inf")) & (s0 == s0) & tl.where(is_r0, own_valid, True)
+    v1 = (s1 > -float("inf")) & (s1 == s1) & tl.where(is_r1, own_valid, True)
+    k0 = tl.sort(_score_to_key(s0, 3, tl.where(is_r0, own_enc, 0), v0), descending=True)
+    k1 = tl.sort(_score_to_key(s1, 2, tl.where(is_r1, own_enc, 0), v1), descending=False)
+    top = tl.maximum(k0, k1)
+
+    if WORLD == 4:
+        s2 = tl.load(base_g + 2 * TOPK + cols).to(tl.float32)
+        s3 = tl.load(base_g + 3 * TOPK + cols).to(tl.float32)
+        is_r2 = rank == 2
+        is_r3 = rank == 3
+        v2 = (s2 > -float("inf")) & (s2 == s2) & tl.where(is_r2, own_valid, True)
+        v3 = (s3 > -float("inf")) & (s3 == s3) & tl.where(is_r3, own_valid, True)
+        k2 = tl.sort(_score_to_key(s2, 1, tl.where(is_r2, own_enc, 0), v2), descending=True)
+        k3 = tl.sort(_score_to_key(s3, 0, tl.where(is_r3, own_enc, 0), v3), descending=False)
+        top23 = tl.maximum(k2, k3)
+        top = tl.maximum(tl.sort(top, descending=True), tl.sort(top23, descending=False))
+
+    own_tag = 3 - rank
+    valid = top != _EMPTY_KEY
+    owner_tag = ((top >> 30) & 3).to(tl.int32)
+    owned = valid & (owner_tag == own_tag)
+    local_idx = (_LOCAL_IDX_MASK - (top & _LOCAL_IDX_MASK)).to(tl.int32)
+
+    # Compact owned indices to the front via descending sort on validity bit.
+    compact_keys = (owned.to(tl.int64) << 32) | tl.where(owned, (_LOCAL_IDX_MASK - local_idx).to(tl.int64), 0)
+    compacted = tl.sort(compact_keys, descending=True)
+    keep = (compacted >> 32) != 0
+    out_idx = tl.where(keep, (_LOCAL_IDX_MASK - (compacted & _LOCAL_IDX_MASK)).to(tl.int32), -1)
+    tl.store(out_indices_ptr + row * out_stride + cols, out_idx)
 
 
 def _launch(kernel, grid, args, **meta):
@@ -168,114 +225,166 @@ def _launch(kernel, grid, args, **meta):
         kernel[grid](*args, **meta)
 
 
-def prepare_pack_candidates(
+def prepare_compute_merge_gate(positions: torch.Tensor, gate: torch.Tensor, *, topk: int):
+    rows = int(positions.shape[0])
+    block = min(1024, triton.next_power_of_2(max(rows, 32)))
+    options = dict(ROWS=rows, TOPK=int(topk), BLOCK=block, num_warps=4)
+    compiled = prepare_triton(_compute_merge_gate_kernel, (positions, gate), (1, 1, 1), **options).compiled
+    return compiled, options
+
+
+def compute_merge_gate(
+    positions: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    topk: int,
+    compiled=None,
+    options: dict | None = None,
+) -> None:
+    if compiled is not None:
+        assert options is not None
+        launch_triton(_compute_merge_gate_kernel, compiled, (positions, gate), (1, 1, 1), **options)
+    else:
+        rows = int(positions.shape[0])
+        block = min(1024, triton.next_power_of_2(max(rows, 32)))
+        _launch(_compute_merge_gate_kernel, (1,), (positions, gate), ROWS=rows, TOPK=int(topk), BLOCK=block, num_warps=4)
+
+
+def prepare_pack_scores(
     indices: torch.Tensor,
     scores: torch.Tensor,
     local_lens: torch.Tensor,
     packed: torch.Tensor,
-    shards: ContextShards,
     *,
-    num_warps: int = 8,
+    gate: torch.Tensor | None = None,
 ):
-    """Precompile ``_pack_candidates_kernel`` so CUDA graph capture performs zero JIT work."""
-    topk = int(indices.shape[1])
-    opts = dict(WORLD=shards.world, TOPK=topk, num_warps=num_warps)
+    rows, topk = int(indices.shape[0]), int(indices.shape[1])
+    gate_arg = local_lens if gate is None else gate
+    has_gate = gate is not None
+    options = dict(TOPK=topk, HAS_GATE=has_gate, num_warps=4)
     compiled = prepare_triton(
-        _pack_candidates_kernel,
+        _pack_scores_kernel,
         (
             indices,
             scores,
             local_lens,
             packed,
-            shards.index,
+            gate_arg,
             int(indices.stride(0)),
             int(scores.stride(0)),
             int(packed.stride(0)),
         ),
-        (int(indices.shape[0]), 1, 1),
-        **opts,
+        (rows, 1, 1),
+        **options,
     ).compiled
-    return compiled, opts
+    return compiled, options
 
 
-def pack_candidates(
+def pack_scores(
     indices: torch.Tensor,
     scores: torch.Tensor,
     local_lens: torch.Tensor,
     packed: torch.Tensor,
-    shards: ContextShards,
     *,
+    gate: torch.Tensor | None = None,
     compiled=None,
     options: dict | None = None,
-    num_warps: int = 8,
 ) -> None:
-    """Pack valid local (score, global_pos) candidates into descending int64 keys in ``packed``."""
     rows, topk = int(indices.shape[0]), int(indices.shape[1])
+    gate_arg = local_lens if gate is None else gate
     args = (
         indices,
         scores,
         local_lens,
         packed,
-        shards.index,
+        gate_arg,
         int(indices.stride(0)),
         int(scores.stride(0)),
         int(packed.stride(0)),
     )
     if compiled is not None:
         assert options is not None
-        launch_triton(_pack_candidates_kernel, compiled, args, (rows, 1, 1), **options)
+        launch_triton(_pack_scores_kernel, compiled, args, (rows, 1, 1), **options)
     else:
-        _launch(_pack_candidates_kernel, (rows,), args, WORLD=shards.world, TOPK=topk, num_warps=num_warps)
+        _launch(_pack_scores_kernel, (rows,), args, TOPK=topk, HAS_GATE=gate is not None, num_warps=4)
 
 
 def prepare_merge_owned_topk(
-    gathered: torch.Tensor,
-    out: torch.Tensor,
+    gathered_scores: torch.Tensor,
+    own_indices: torch.Tensor,
+    local_lens: torch.Tensor,
+    out_indices: torch.Tensor,
     shards: ContextShards,
     *,
-    num_warps: int = 8,
+    gate: torch.Tensor | None = None,
 ):
-    """Precompile ``_merge_owned_topk_kernel`` so CUDA graph capture performs zero JIT work."""
-    topk = int(out.shape[1])
-    opts = dict(WORLD=shards.world, TOPK=topk, num_warps=num_warps)
+    if shards.world not in (2, 4):
+        raise ValueError(f"Mistral 5 DCP merge supports world sizes 2 and 4, got {shards.world}")
+    assert shards.index is not None
+    rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
+    num_warps = 8 if shards.world == 2 else 16
+    gate_arg = local_lens if gate is None else gate
+    options = dict(WORLD=shards.world, TOPK=topk, HAS_GATE=gate is not None, num_warps=num_warps)
     compiled = prepare_triton(
         _merge_owned_topk_kernel,
         (
-            gathered,
-            out,
+            gathered_scores,
+            own_indices,
+            local_lens,
+            out_indices,
             shards.index,
-            int(gathered.stride(0)),
-            int(out.stride(0)),
+            gate_arg,
+            int(gathered_scores.stride(0)),
+            int(own_indices.stride(0)),
+            int(out_indices.stride(0)),
         ),
-        (int(out.shape[0]), 1, 1),
-        **opts,
+        (rows, 1, 1),
+        **options,
     ).compiled
-    return compiled, opts
+    return compiled, options
 
 
 def merge_owned_topk(
-    gathered: torch.Tensor,
-    out: torch.Tensor,
+    gathered_scores: torch.Tensor,
+    own_indices: torch.Tensor,
+    local_lens: torch.Tensor,
+    out_indices: torch.Tensor,
     shards: ContextShards,
     *,
+    gate: torch.Tensor | None = None,
     compiled=None,
     options: dict | None = None,
-    num_warps: int = 8,
 ) -> None:
-    """Merge gathered candidates across ranks and compact this rank's owned local indices into ``out``."""
-    rows, topk = int(out.shape[0]), int(out.shape[1])
+    if shards.world not in (2, 4):
+        raise ValueError(f"Mistral 5 DCP merge supports world sizes 2 and 4, got {shards.world}")
+    assert shards.index is not None
+    rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
+    num_warps = 8 if shards.world == 2 else 16
+    gate_arg = local_lens if gate is None else gate
     args = (
-        gathered,
-        out,
+        gathered_scores,
+        own_indices,
+        local_lens,
+        out_indices,
         shards.index,
-        int(gathered.stride(0)),
-        int(out.stride(0)),
+        gate_arg,
+        int(gathered_scores.stride(0)),
+        int(own_indices.stride(0)),
+        int(out_indices.stride(0)),
     )
     if compiled is not None:
         assert options is not None
         launch_triton(_merge_owned_topk_kernel, compiled, args, (rows, 1, 1), **options)
     else:
-        _launch(_merge_owned_topk_kernel, (rows,), args, WORLD=shards.world, TOPK=topk, num_warps=num_warps)
+        _launch(
+            _merge_owned_topk_kernel,
+            (rows,),
+            args,
+            WORLD=shards.world,
+            TOPK=topk,
+            HAS_GATE=gate is not None,
+            num_warps=num_warps,
+        )
 
 
 @dataclass(frozen=True)
@@ -296,8 +405,10 @@ __all__ = [
     "ContextParallel",
     "ContextShards",
     "SLICE_ROWS",
+    "compute_merge_gate",
     "merge_owned_topk",
-    "pack_candidates",
+    "pack_scores",
+    "prepare_compute_merge_gate",
     "prepare_merge_owned_topk",
-    "prepare_pack_candidates",
+    "prepare_pack_scores",
 ]

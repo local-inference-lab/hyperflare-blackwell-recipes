@@ -71,6 +71,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from .attention import DCP_COMM_STREAM_PURPOSE
 from .config import Mistral5Config
 from .contract import prepare as prepare_contract
 from .dcp import SLICE_ROWS, ContextParallel, ContextShards
@@ -1627,7 +1628,7 @@ def _prepare_rank_body(
                     gather_bytes,
                     exchange_rows * (model_cfg.n_heads // shard.world_size) * model_cfg.head_dim * 2,
                     exchange_rows * pack_width(shard.world_size, model_cfg.n_heads, model_cfg.head_dim) * 2,
-                    exchange_rows * 4 * model_cfg.dsa.topk * 2,
+                    exchange_rows * 2 * model_cfg.dsa.topk * 2,
                 )
             collective = vocabulary_collective = create_roce_runtime(
                 group,
@@ -1683,7 +1684,7 @@ def _prepare_rank_body(
                     group,
                     device,
                     max_rows=exchange_rows,
-                    columns=4 * model_cfg.dsa.topk * shard.world_size,
+                    columns=2 * model_cfg.dsa.topk * shard.world_size,
                     ipc=ipc,
                 )
                 cleanup.collectives.append(cand_runtime)
@@ -1737,6 +1738,10 @@ def _prepare_rank_body(
         session.register_scratch(workspaces.main)
         if config.stream_overlap:
             session.add_auxiliary_streams(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
+            if context is not None and not context.remote:
+                session.add_auxiliary_streams(
+                    side_streams.side_stream(device, DCP_COMM_STREAM_PURPOSE, high_priority=True)
+                )
 
         buffers: dict[str, torch.Tensor] = dict(
             inputs.buffers(),

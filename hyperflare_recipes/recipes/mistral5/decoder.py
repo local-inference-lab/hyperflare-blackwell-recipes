@@ -610,6 +610,7 @@ class PreparedMistral5Decoder:
                     runtime=runtime,
                     coordinator=coordinator,
                     context=context,
+                    stream_overlap=self.stream_overlap,
                 )
 
             mixer_write_ffn_read: PreparedWideWriteDualRead | None = None
@@ -992,10 +993,12 @@ class PreparedMistral5Decoder:
         return logits, final_hidden
 
     def close(self) -> None:
-        """Deregister side-stream closures so deleted decoders release pinned MoE weights."""
+        """Deregister side-stream closures so deleted decoders release pinned MoE and DCP tasks."""
         for block in self.blocks:
             if block.routed_task is not None:
                 block.routed_task.close()
+            if isinstance(block.mixer, PreparedSparseMQA):
+                block.mixer.close()
 
     def __call__(
         self,

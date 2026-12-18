@@ -31,22 +31,15 @@ from hyperflare_recipes.recipes.mistral5.attention import (
     SparseMQAMetadata,
     SparseMQAScratch,
 )
-from hyperflare_recipes.recipes.mistral5.config import (
-    DSAConfig,
-    GDPConfig,
-    Mistral5Config,
-    MoEConfig,
-    MTPConfig,
-    QuantizationConfig,
-    WideResidualConfig,
-)
+from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
 from hyperflare_recipes.recipes.mistral5.dcp import (
     ContextParallel,
     ContextShards,
+    compute_merge_gate,
     merge_owned_topk,
-    pack_candidates,
+    pack_scores,
 )
-from hyperflare_recipes.recipes.mistral5.mtp import MTPMetadata, MTPPool, PreparedMistral5MTP, _ensure_clamped_relu2_experts
+from hyperflare_recipes.recipes.mistral5.mtp import MTPPool, PreparedMistral5MTP, _ensure_clamped_relu2_experts
 from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS, Mistral5StatePool
 from hyperflare_recipes.recipes.mistral5.weights import (
     DSAIndexerWeights,
@@ -160,29 +153,7 @@ def _mini_config() -> Mistral5Config:
     )
 
 
-def _reference_topk(scores_by_rank, indices_by_rank, local_lens_by_rank, world: int, topk: int):
-    """Exact CPU reference matching (score desc, global_pos asc) tie-breaking."""
-    rows = scores_by_rank[0].shape[0]
-    expected = [torch.full((rows, topk), -1, dtype=torch.int32) for _ in range(world)]
-    for r in range(rows):
-        items = []
-        for rank in range(world):
-            ll = int(local_lens_by_rank[rank][r].item())
-            idxs = indices_by_rank[rank][r].tolist()
-            scrs = scores_by_rank[rank][r].tolist()
-            for idx, scr in zip(idxs, scrs):
-                if 0 <= idx < ll and scr == scr:
-                    gpos = idx * world + rank
-                    items.append((float(scr), -gpos, gpos))
-        items.sort(reverse=True)
-        top = items[:topk]
-        for rank in range(world):
-            owned = [gpos // world for _, _, gpos in top if gpos % world == rank]
-            if owned:
-                expected[rank][r, : len(owned)] = torch.tensor(owned, dtype=torch.int32)
-    return expected
-
-
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("world", [2, 4])
 def test_context_shards_mapping(world: int):
     device = torch.device("cuda:0")
@@ -213,77 +184,120 @@ def test_context_shards_mapping(world: int):
             assert all_slots[pos % world][i] == expected_slot
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("world", [2, 4])
-def test_pack_and_merge_owned_topk_exact(world: int):
-    device = torch.device("cuda:0")
-    torch.manual_seed(42 + world)
+def test_pack_and_merge_owned_topk_exact(world: int) -> None:
+    """Score-only pack + bitonic merge agrees across all ranks on exact global top-2048 and honors merge gate."""
+    device = torch.device("cuda", 0)
     topk = 2048
-    # Exercise local_len==0, boundary lengths, tie scores, negative scores, and >topk total lengths.
-    global_lens = [0, 1, 2, 3, 64, 127, 128, 129, 2048, 2500, 5000]
-    rows = len(global_lens)
+    rows = 6
+    gen = torch.Generator(device="cpu").manual_seed(1234 + world)
 
-    indices_by_rank = []
-    scores_by_rank = []
-    local_lens_by_rank = []
-    packed_by_rank = []
+    # Row 0: global_len=1 (only rank 0 has local_len=1; others have local_len=0!)
+    # Row 1: global_len=128 (all local tokens fit in topk)
+    # Row 2: global_len=2048 (exact boundary)
+    # Row 3: global_len=2500 (> topk, mixed positive/negative scores)
+    # Row 4: global_len=5000 (exact ties across ranks & within rank!)
+    # Row 5: global_len=5000 with negative scores and out-of-range/NaN garbage
+    global_lens = [1, 128, 2048, 2500, 5000, 5000]
 
-    for rank in range(world):
-        shards = ContextShards.on(rank, world, device)
-        g_t = torch.tensor(global_lens, dtype=torch.int32, device=device)
-        local_lens = shards.local_tokens(g_t)
-        local_lens_by_rank.append(local_lens.cpu())
+    local_indices_per_rank = []
+    local_scores_per_rank = []
+    local_lens_per_rank = []
+    packed_per_rank = []
 
-        idxs = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
-        scrs = torch.full((rows, topk), float("-inf"), dtype=torch.float32, device=device)
-        for r, ll in enumerate(local_lens.tolist()):
-            if ll == 0:
-                # Deliberately plant garbage index 0 with high score to verify local_len guard!
-                idxs[r, 0] = 0
-                scrs[r, 0] = 999.0
-            else:
-                n = min(ll, topk)
-                perm = torch.randperm(ll, device=device)[:n].to(torch.int32)
-                idxs[r, :n] = perm
-                vals = torch.randn(n, device=device, dtype=torch.float32)
-                # Inject exact score ties and negative zeros to exercise tie-breaking & orderable sign bit.
-                if n >= 8:
-                    vals[:4] = 1.5
-                    vals[4:6] = -0.0
-                    vals[6:8] = -2.25
-                scrs[r, :n] = vals
-                if n < topk:
-                    # Plant out-of-range local_idx >= local_len to verify upper guard!
-                    idxs[r, n] = ll + 5
-                    scrs[r, n] = 1000.0
+    for r in range(world):
+        idx_r = torch.full((rows, topk), -1, dtype=torch.int32)
+        scr_r = torch.full((rows, topk), -1e9, dtype=torch.float32)
+        ll_r = torch.zeros((rows,), dtype=torch.int32)
+        for row, glen in enumerate(global_lens):
+            ll = glen // world + (1 if glen % world > r else 0)
+            ll_r[row] = ll
+            n = min(ll, topk)
+            if n > 0:
+                perm = torch.randperm(ll, generator=gen)[:n].to(torch.int32)
+                idx_r[row, :n] = perm
+                if row == 4:
+                    # Heavy ties across ranks & within rank
+                    scr_r[row, :n] = torch.randint(-3, 4, (n,), generator=gen).to(torch.float32)
+                elif row == 5:
+                    scr_r[row, :n] = -torch.rand(n, generator=gen) * 100.0 - 0.1
+                else:
+                    scr_r[row, :n] = torch.randn(n, generator=gen) * 10.0
+            # Poison unused slots with out-of-range indices and huge/NaN scores to verify guards
+            if n < topk:
+                idx_r[row, n] = ll + 5  # out of range!
+                scr_r[row, n] = 1e6
+                if n + 1 < topk:
+                    idx_r[row, n + 1] = 0 if ll > 0 else -1
+                    scr_r[row, n + 1] = float("nan")
+        idx_d = idx_r.to(device)
+        scr_d = scr_r.to(device)
+        ll_d = ll_r.to(device)
+        packed_d = torch.empty((rows, topk), dtype=torch.float32, device=device)
+        pack_scores(idx_d, scr_d, ll_d, packed_d)
+        local_indices_per_rank.append(idx_d)
+        local_scores_per_rank.append(scr_d)
+        local_lens_per_rank.append(ll_d)
+        packed_per_rank.append(packed_d)
 
-        packed = torch.empty((rows, topk), dtype=torch.int64, device=device)
-        pack_candidates(idxs, scrs, local_lens, packed, shards)
-        indices_by_rank.append(idxs.cpu())
-        scores_by_rank.append(scrs.cpu())
-        packed_by_rank.append(packed)
+    gathered = torch.cat(packed_per_rank, dim=1).contiguous()
 
-    gathered = torch.cat(packed_by_rank, dim=1).contiguous()
-    expected = _reference_topk(scores_by_rank, indices_by_rank, local_lens_by_rank, world, topk)
+    # Exact Python reference under deterministic total order (score, 3 - rank, -local_idx)
+    ref_owned = [[[] for _ in range(rows)] for _ in range(world)]
+    for row, glen in enumerate(global_lens):
+        all_cands = []
+        for r in range(world):
+            ll = int(local_lens_per_rank[r][row].item())
+            idxs = local_indices_per_rank[r][row].cpu().tolist()
+            scrs = local_scores_per_rank[r][row].cpu().tolist()
+            for li, sc in zip(idxs, scrs):
+                if 0 <= li < ll and sc == sc:
+                    all_cands.append((sc, 3 - r, -li, r, li))
+        all_cands.sort(reverse=True)
+        for _sc, _rt, _nli, r, li in all_cands[:topk]:
+            ref_owned[r][row].append(li)
 
-    for rank in range(world):
-        shards = ContextShards.on(rank, world, device)
-        out = torch.empty((rows, topk), dtype=torch.int32, device=device)
-        merge_owned_topk(gathered, out, shards)
-        # Compare as multisets (sorted valid entries) and verify compaction (all -1s are trailing).
+    total_owned_per_row = [0] * rows
+    for r in range(world):
+        shards = ContextShards.on(r, world, device)
+        out = torch.full((rows, topk), -99, dtype=torch.int32, device=device)
+        merge_owned_topk(gathered, local_indices_per_rank[r], local_lens_per_rank[r], out, shards)
         out_cpu = out.cpu()
-        for r in range(rows):
-            got_row = out_cpu[r].tolist()
-            exp_row = expected[rank][r].tolist()
-            got_valid = [x for x in got_row if x >= 0]
-            exp_valid = [x for x in exp_row if x >= 0]
-            # Verify compacted to front with -1 padding at back.
-            assert got_row[: len(got_valid)] == got_valid
-            assert all(x == -1 for x in got_row[len(got_valid) :])
-            assert sorted(got_valid) == sorted(exp_valid), (
-                f"world={world} rank={rank} row={r} (global_len={global_lens[r]}): mismatch"
+        for row, glen in enumerate(global_lens):
+            got = [x for x in out_cpu[row].tolist() if x >= 0]
+            pad = out_cpu[row].tolist()[len(got):]
+            assert all(x == -1 for x in pad), f"rank={r} row={row} non--1 padding"
+            assert sorted(got) == sorted(ref_owned[r][row]), (
+                f"rank={r} row={row} mismatch: got {len(got)} vs ref {len(ref_owned[r][row])}"
             )
+            total_owned_per_row[row] += len(got)
+
+    for row, glen in enumerate(global_lens):
+        assert total_owned_per_row[row] == min(topk, glen)
+
+    # Verify merge_gate bypasses pack + merge when max(pos) < topk, and activates when any pos >= topk
+    gate = torch.full((1,), -1, dtype=torch.int32, device=device)
+    short_pos = torch.tensor([0, 10, 500, 2047, -1, 1024], dtype=torch.int64, device=device)
+    compute_merge_gate(short_pos, gate, topk=topk)
+    assert int(gate.item()) == 0
+
+    sentinel_pack = torch.full((rows, topk), 7.5, dtype=torch.float32, device=device)
+    pack_scores(local_indices_per_rank[0], local_scores_per_rank[0], local_lens_per_rank[0], sentinel_pack, gate=gate)
+    assert torch.all(sentinel_pack == 7.5)
+
+    sentinel_out = torch.full((rows, topk), 42, dtype=torch.int32, device=device)
+    merge_owned_topk(
+        gathered, local_indices_per_rank[0], local_lens_per_rank[0], sentinel_out, ContextShards.on(0, world, device), gate=gate
+    )
+    assert torch.all(sentinel_out == 42)
+
+    long_pos = torch.tensor([0, 10, 2048, 100, -1, 50], dtype=torch.int64, device=device)
+    compute_merge_gate(long_pos, gate, topk=topk)
+    assert int(gate.item()) == 1
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("rows", [4, 128])
 @pytest.mark.parametrize("fp8_kv", [False, True])
 def test_selected_attention_output_lse_dcp_combine(rows: int, fp8_kv: bool):
@@ -485,7 +499,7 @@ def _worker_tp2_dcp2_sparse_mqa_parity(rank: int, port: int, result_path: str):
             dist.group.WORLD, device, max_rows=256, heads=config.n_heads, head_dim=config.head_dim
         )
         cand_rt = create_all_gather_runtime(
-            dist.group.WORLD, device, max_rows=256, columns=4 * config.dsa.topk * 2
+            dist.group.WORLD, device, max_rows=256, columns=2 * config.dsa.topk * 2
         )
         coord = CollectivePreparation(dist.group.WORLD)
         shards = ContextShards.on(rank, 2, device)
@@ -681,7 +695,7 @@ def _worker_tp2_dcp2_mtp_parity(rank: int, port: int, result_path: str):
             dist.group.WORLD, device, max_rows=256, heads=config.n_heads, head_dim=config.head_dim
         )
         cand_rt = create_all_gather_runtime(
-            dist.group.WORLD, device, max_rows=256, columns=4 * config.dsa.topk * 2
+            dist.group.WORLD, device, max_rows=256, columns=2 * config.dsa.topk * 2
         )
         coord = CollectivePreparation(dist.group.WORLD)
         shards = ContextShards.on(rank, 2, device)
