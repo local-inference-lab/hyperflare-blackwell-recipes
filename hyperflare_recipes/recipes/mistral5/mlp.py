@@ -13,8 +13,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from hyperflare_recipes.components import sm103_projection
-from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -123,17 +122,12 @@ def _should_fuse_w2_mxfp8(
     session: PreparationSession | None,
     device: torch.device | str | None = None,
 ) -> bool:
-    if activation_mode == "a16":
-        return False
-    if device is not None and sm103_projection.is_sm103(device):
-        return False
-    if activation_mode == "quantized":
-        return True
-    if activation_mode == "auto":
-        if bool(getattr(session, "native_dense_activations", False)):
-            return True
-        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
-    return False
+    return uses_quantized_dense_activation(
+        tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
 
 
 def clamped_relu2(
@@ -185,10 +179,10 @@ class UngatedMLPWeights:
 
 @dataclass(frozen=True)
 class UngatedMLPScratch:
-    """Caller-owned BF16 scratch buffers for one ``PreparedUngatedMLP`` call."""
+    """Caller-owned scratch buffers for one ``PreparedUngatedMLP`` call."""
 
     projected: torch.Tensor
-    intermediate: torch.Tensor
+    intermediate: torch.Tensor | None
     output: torch.Tensor
     w2_mx: MXFP8Activation | None = None
 
@@ -216,14 +210,15 @@ class UngatedMLPScratch:
             if allocate_w2_mx and intermediate % 128 == 0
             else None
         )
-        return cls(make(intermediate), make(intermediate), make(hidden), w2_mx=w2_mx)
+        inter = None if w2_mx is not None else make(intermediate)
+        return cls(make(intermediate), inter, make(hidden), w2_mx=w2_mx)
 
     def rows(self, tokens: int) -> UngatedMLPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
             raise ValueError("UngatedMLPScratch rows exceed allocated capacity")
         return UngatedMLPScratch(
             self.projected[:tokens],
-            self.intermediate[:tokens],
+            None if self.intermediate is None else self.intermediate[:tokens],
             self.output[:tokens],
             w2_mx=None if self.w2_mx is None else self.w2_mx.rows(tokens),
         )
@@ -245,7 +240,7 @@ class PreparedUngatedMLP:
         w1_weight: Weight | torch.Tensor,
         w2_weight: Weight | torch.Tensor,
         projected: torch.Tensor,
-        intermediate: torch.Tensor,
+        intermediate: torch.Tensor | None,
         output: torch.Tensor,
         *,
         session: PreparationSession,
@@ -261,12 +256,12 @@ class PreparedUngatedMLP:
         if (
             source.ndim != 2
             or projected.ndim != 2
-            or projected.shape != intermediate.shape
             or projected.shape[0] != source.shape[0]
             or output.shape != source.shape
+            or (intermediate is not None and intermediate.shape != projected.shape)
             or any(
                 t.dtype != torch.bfloat16 or t.device != source.device or not t.is_contiguous()
-                for t in (source, projected, intermediate, output)
+                for t in (source, projected, output, *((intermediate,) if intermediate is not None else ()))
             )
         ):
             raise ValueError("PreparedUngatedMLP buffers require matching contiguous BF16 rows")
@@ -274,7 +269,6 @@ class PreparedUngatedMLP:
         self.clamp_scale = float(clamp_scale)
         self.inv_clamp_scale = 1.0 / self.clamp_scale
         self.projected = projected
-        self.intermediate = intermediate
         self.output = output
         self._functional_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
 
@@ -298,9 +292,16 @@ class PreparedUngatedMLP:
         width = int(projected.shape[1])
         self._tokens = tokens
         self._width = width
+        is_mxfp8_w2 = False
+        if source.is_cuda and workspace is not None and not isinstance(w2_weight, torch.Tensor):
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+            is_mxfp8_w2 = (
+                isinstance(w2_weight, MXFP8LinearWeight)
+                and int(w2_weight.padded_in_features) == width
+            )
         self._fuse_w2_mxfp8 = (
-            not isinstance(w2_weight, torch.Tensor)
-            and source.is_cuda
+            is_mxfp8_w2
             and tokens > 0
             and width > 0
             and width % 128 == 0
@@ -311,6 +312,9 @@ class PreparedUngatedMLP:
                 device=source.device,
             )
         )
+        if not self._fuse_w2_mxfp8 and intermediate is None:
+            intermediate = torch.zeros_like(projected)
+        self.intermediate = intermediate
         self.w2_mx: MXFP8Activation | None = None
         self.w1 = make_projection(source, w1_weight, projected, ".w1", preencoded=encoded)
         if self._fuse_w2_mxfp8:
@@ -319,7 +323,7 @@ class PreparedUngatedMLP:
             else:
                 self.w2_mx = allocate_mxfp8_activation(tokens, width, source.device)
             self.w2 = make_projection(
-                intermediate, w2_weight, output, ".w2", preencoded=self.w2_mx.as_mxfp8_rows()
+                projected, w2_weight, output, ".w2", preencoded=self.w2_mx.as_mxfp8_rows()
             )
             block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
             k_tiles = width // 128
@@ -343,6 +347,7 @@ class PreparedUngatedMLP:
             ).compiled
             self._act_compiled = None
         else:
+            assert intermediate is not None
             self.w2 = make_projection(intermediate, w2_weight, output, ".w2")
             self._fused_compiled = None
             num_elements = projected.numel()
@@ -364,9 +369,9 @@ class PreparedUngatedMLP:
         """Move intermediate and projection storage to invocation-local allocations."""
         if self._functional_layout is None:
             self._functional_layout = (
-                tuple(self.intermediate.shape),
-                self.intermediate.stride(),
-                self.intermediate.dtype,
+                tuple(self.projected.shape),
+                self.projected.stride(),
+                self.projected.dtype,
             )
             self.w1.functional(session=session)
             self.w2.functional(session=session)
@@ -385,11 +390,8 @@ class PreparedUngatedMLP:
         proj = self.w1(source, **w1_kwargs)
         if self._fuse_w2_mxfp8 and self._fused_compiled is not None:
             if self._functional_layout is not None:
-                shape, stride, dtype = self._functional_layout
-                inter = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                 mx = allocate_mxfp8_activation(self._tokens, self._width, source.device)
             else:
-                inter = self.intermediate
                 assert self.w2_mx is not None
                 mx = self.w2_mx
             launch_triton(
@@ -409,11 +411,12 @@ class PreparedUngatedMLP:
                 **self._fused_options,
             )
             w2_kwargs = {"encoded_bases": mx.bases, "prequantized": True}
-            return self.w2(inter, **w2_kwargs) if output is None else self.w2(inter, output=output, **w2_kwargs)
+            return self.w2(proj, **w2_kwargs) if output is None else self.w2(proj, output=output, **w2_kwargs)
         if self._functional_layout is not None:
             shape, stride, dtype = self._functional_layout
             inter = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         else:
+            assert self.intermediate is not None
             inter = self.intermediate
         num_elements = proj.numel()
         if num_elements > 0:

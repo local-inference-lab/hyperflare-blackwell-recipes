@@ -332,8 +332,22 @@ class DecoderScratch:
         """Return an offset-zero prefix view of this scratch for a smaller token capacity."""
         if type(tokens) is not int or not 0 < tokens <= self.embed_out.shape[0]:
             raise ValueError("DecoderScratch rows exceed allocated capacity")
-        same_sel = self.selected_hidden.data_ptr() == self.final_hidden.data_ptr()
+        same_sel = self.selected_hidden is self.final_hidden
         final_h = self.final_hidden[:tokens]
+        local_logits = (
+            None
+            if self.local_logits is None
+            else (self.local_logits[:tokens] if same_sel else self.local_logits)
+        )
+        logits = (
+            None
+            if self.logits is None
+            else (
+                local_logits
+                if self.logits is self.local_logits
+                else (self.logits[:tokens] if same_sel else self.logits)
+            )
+        )
         return DecoderScratch(
             embed_out=self.embed_out[:tokens],
             streams=self.streams[:tokens],
@@ -344,14 +358,28 @@ class DecoderScratch:
             ffn_mx=self.ffn_mx.rows(tokens),
             final_hidden=final_h,
             selected_hidden=final_h if same_sel else self.selected_hidden,
-            local_logits=self.local_logits,
-            logits=self.logits,
+            local_logits=local_logits,
+            logits=logits,
             gdp=self.gdp.rows(tokens),
             sparse_mqa=self.sparse_mqa.rows(tokens),
             dense_ffn=self.dense_ffn.rows(tokens),
             reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
             moe=self.moe.rows(tokens),
         )
+
+
+def _decoder_moe_reserve_sms(
+    *,
+    stream_overlap: bool,
+    mode: str,
+    device: torch.device,
+    collective_sms: int,
+) -> int:
+    """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
+    if stream_overlap and mode != "prefill" and device.type == "cuda":
+        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        return max(collective_sms, max(4, sm_count // 4))
+    return collective_sms
 
 
 @dataclass
@@ -446,11 +474,12 @@ class PreparedMistral5Decoder:
             moe_workspace.require_reserve_sms(collective_sms)
         # During decode/verify, persistent routed MoE is memory-bandwidth-bound while
         # concurrent mixer kernels need SM headroom to avoid CTA starvation & L2 thrashing.
-        if self.stream_overlap and self.mode != "prefill" and self.device.type == "cuda":
-            sm_count = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
-            moe_reserve_sms = max(collective_sms, max(4, sm_count // 4))
-        else:
-            moe_reserve_sms = collective_sms
+        moe_reserve_sms = _decoder_moe_reserve_sms(
+            stream_overlap=self.stream_overlap,
+            mode=self.mode,
+            device=self.device,
+            collective_sms=collective_sms,
+        )
 
         use_fused_mxfp8 = _should_fuse_w2_mxfp8(
             self.tokens,

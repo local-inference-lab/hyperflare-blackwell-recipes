@@ -74,6 +74,7 @@ from .contract import prepare as prepare_contract
 from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
+from .mlp import _should_fuse_w2_mxfp8
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import RECIPE, Mistral5Parameters
@@ -1096,6 +1097,7 @@ class _PreparedSpeculativeRound:
         """Deregister post-verify side-stream task."""
         if self.commit_task is not None:
             self.commit_task.close()
+            self.commit_task = None
 
     def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
         return {
@@ -1392,6 +1394,33 @@ class _PreparedSpeculativeRound:
         if self.commit_task is not None:
             assert commit_inputs is not None and commit_outputs is not None
             self.commit_task.join(ctx.mtp.pool.key_cache, commit_inputs, commit_outputs)
+
+
+def _collect_close_resources(
+    decoders,
+    speculative_rounds,
+    vocabulary_collective,
+    collective,
+) -> tuple[object, ...]:
+    """Return deduplicated non-None resources owned by ``PreparedModel`` teardown."""
+    return tuple(
+        c for c in dict.fromkeys((*decoders, *speculative_rounds, vocabulary_collective, collective)) if c is not None
+    )
+
+
+def _moe_workspace_required_bytes(decoders) -> int:
+    """Return max routed-expert scratch bytes required across overlapped decoders bound to ``workspaces.moe``."""
+    required = 0
+    for decoder in decoders:
+        if not getattr(decoder, "stream_overlap", False):
+            continue
+        for block in getattr(decoder, "blocks", ()):
+            moe = getattr(block, "moe", None)
+            experts = None if moe is None else getattr(moe, "experts", None)
+            plan = None if experts is None else getattr(experts, "plan", None)
+            if plan is not None:
+                required = max(required, int(plan.memory_requirements().scratch_nbytes))
+    return required
 
 
 def _decoder_scratch_tensors(scratch: DecoderScratch) -> list[torch.Tensor]:
@@ -1795,7 +1824,12 @@ def _prepare_rank_body(
             world_size=shard.world_size,
             logit_rows=1,
             compute_logits=True,
-            allocate_w2_mx=True,
+            allocate_w2_mx=_should_fuse_w2_mxfp8(
+                max_prefill_cap,
+                activation_mode="auto",
+                session=session,
+                device=device,
+            ),
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         for cap in reversed(config.prefill_capacities):
@@ -1982,15 +2016,18 @@ def _prepare_rank_body(
 
         # Finalize the dedicated side-stream MoE scratch arena inside session.tune()'s retained storage scope.
         if workspaces.moe is not workspaces.main:
-            def _finalize_moe_workspace() -> None:
-                moe_required = max(
+            overlapped_decoders = tuple(
+                dict.fromkeys(
                     (
-                        req.plan.memory_requirements().scratch_nbytes
-                        for req_name, req in session._recorded_requests.items()
-                        if req_name.endswith(".experts")
-                    ),
-                    default=0,
+                        *(dec for dec, _, _ in prefill_decoders.values()),
+                        *decode_decoders.values(),
+                        *(round_op.verify_decoder for round_op in speculative_rounds),
+                    )
                 )
+            )
+
+            def _finalize_moe_workspace() -> None:
+                moe_required = _moe_workspace_required_bytes(overlapped_decoders)
                 workspaces.moe.tensor = torch.empty(0, dtype=torch.uint8, device=device)
                 if moe_required > 0:
                     workspaces.moe.reserve(moe_required)
@@ -2146,8 +2183,11 @@ def _prepare_rank_body(
             )
         )
     )
-    close_resources = tuple(
-        c for c in dict.fromkeys((*decoders, vocabulary_collective, collective)) if c is not None
+    close_resources = _collect_close_resources(
+        decoders,
+        speculative_rounds,
+        vocabulary_collective,
+        collective,
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,

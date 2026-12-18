@@ -1523,7 +1523,11 @@ class _MTPLane(_MTPCacheWriteLane):
             self.routed_normed,
             self.routed_out,
             self.shared_scratch.projected,
-            self.shared_scratch.intermediate,
+            *(
+                (self.shared_scratch.intermediate,)
+                if self.shared_scratch.intermediate is not None
+                else ()
+            ),
             self.shared_scratch.output,
             *(
                 (

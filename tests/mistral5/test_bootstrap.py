@@ -936,3 +936,248 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
     from hyperflare_recipes.components import selected_attention
 
     assert selected_attention.CONTRACT.semantic_version == 2
+
+
+def test_should_fuse_w2_mxfp8_gating_cpu(monkeypatch) -> None:
+    """Shared auto-MXFP8 predicate gates on activation_mode, row threshold, native flag, and SM103."""
+    from hyperflare_recipes.components import sm103_projection
+    from hyperflare_recipes.components.dense_epilogues import (
+        SWIGLU_QUANT_MIN_AUTO_ROWS,
+        uses_quantized_dense_activation,
+    )
+    from hyperflare_recipes.recipes.mistral5.mlp import _should_fuse_w2_mxfp8
+
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda dev: str(dev) == "cuda:1")
+    default_session = SimpleNamespace(native_dense_activations=False)
+    native_session = SimpleNamespace(native_dense_activations=True)
+
+    assert _should_fuse_w2_mxfp8(64, activation_mode="a16", session=default_session, device="cuda:0") is False
+    assert _should_fuse_w2_mxfp8(64, activation_mode="quantized", session=default_session, device="cuda:0") is True
+    assert _should_fuse_w2_mxfp8(1, activation_mode="quantized", session=default_session, device="cuda:0") is True
+    assert (
+        _should_fuse_w2_mxfp8(
+            SWIGLU_QUANT_MIN_AUTO_ROWS - 1,
+            activation_mode="auto",
+            session=default_session,
+            device="cuda:0",
+        )
+        is False
+    )
+    assert (
+        _should_fuse_w2_mxfp8(
+            SWIGLU_QUANT_MIN_AUTO_ROWS,
+            activation_mode="auto",
+            session=default_session,
+            device="cuda:0",
+        )
+        is True
+    )
+    assert _should_fuse_w2_mxfp8(1, activation_mode="auto", session=native_session, device="cuda:0") is True
+    assert _should_fuse_w2_mxfp8(128, activation_mode="auto", session=native_session, device="cuda:1") is False
+    assert _should_fuse_w2_mxfp8(128, activation_mode="quantized", session=native_session, device="cuda:1") is False
+    assert (
+        uses_quantized_dense_activation(64, activation_mode="auto", session=default_session, device="cuda:0")
+        is True
+    )
+
+
+def test_decoder_and_ungated_mlp_scratch_rows_cpu() -> None:
+    """Shared scratch slicing handles optional w2_mx/intermediate and logit_rows=None (including meta)."""
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPScratch
+
+    cfg = _tiny_mistral5_config()
+
+    # Fused scratch omits dead BF16 intermediate when w2_mx is allocated.
+    fused_mlp = UngatedMLPScratch.allocate(64, 128, 256, "cpu", allocate_w2_mx=True)
+    assert fused_mlp.w2_mx is not None
+    assert fused_mlp.intermediate is None
+    sub_mlp = fused_mlp.rows(16)
+    assert sub_mlp.projected.shape == (16, 256)
+    assert sub_mlp.intermediate is None
+    assert sub_mlp.output.shape == (16, 128)
+    assert sub_mlp.w2_mx is not None
+    assert sub_mlp.w2_mx.values.shape == (16, 256)
+    assert sub_mlp.w2_mx.values.data_ptr() == fused_mlp.w2_mx.values.data_ptr()
+
+    # Non-fused scratch retains BF16 intermediate and slices it.
+    plain_mlp = UngatedMLPScratch.allocate(64, 128, 256, "cpu", allocate_w2_mx=False)
+    assert plain_mlp.w2_mx is None
+    assert plain_mlp.intermediate is not None
+    assert plain_mlp.rows(16).intermediate.shape == (16, 256)
+
+    # DecoderScratch.rows slices local_logits & logits when logit_rows=None, preserving TP1 alias.
+    sc_all = DecoderScratch.allocate(64, cfg, "cpu", world_size=1, logit_rows=None, compute_logits=True, allocate_w2_mx=True)
+    assert sc_all.dense_ffn.intermediate is None
+    assert sc_all.moe.shared.intermediate is None
+    sub_all = sc_all.rows(16)
+    assert sub_all.selected_hidden is sub_all.final_hidden
+    assert sub_all.local_logits is not None and sub_all.local_logits.shape == (16, cfg.vocab_size)
+    assert sub_all.logits is sub_all.local_logits
+
+    # TP2 with logit_rows=None slices both local_logits and gathered logits independently.
+    sc_tp2 = DecoderScratch.allocate(64, cfg, "cpu", world_size=2, logit_rows=None, compute_logits=True, allocate_w2_mx=False)
+    sub_tp2 = sc_tp2.rows(16)
+    assert sub_tp2.local_logits is not None and sub_tp2.local_logits.shape == (16, cfg.vocab_size // 2)
+    assert sub_tp2.logits is not None and sub_tp2.logits.shape == (16, cfg.vocab_size)
+
+    # Fixed logit_rows=1 stays unsliced, including on meta tensors where data_ptr() == 0.
+    sc_meta = DecoderScratch.allocate(64, cfg, "meta", world_size=1, logit_rows=1, compute_logits=True, allocate_w2_mx=True)
+    sub_meta = sc_meta.rows(16)
+    assert sub_meta.selected_hidden.shape == (1, cfg.dim)
+    assert sub_meta.local_logits is not None and sub_meta.local_logits.shape == (1, cfg.vocab_size)
+    assert sub_meta.logits is sub_meta.local_logits
+
+
+def test_moe_workspace_required_bytes_skips_serialized_decoders_cpu() -> None:
+    """_moe_workspace_required_bytes sizes workspaces.moe only from stream_overlap=True decoders."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _moe_workspace_required_bytes
+
+    def _fake_decoder(overlap: bool, scratch_bytes: int):
+        plan = SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=scratch_bytes))
+        block = SimpleNamespace(moe=SimpleNamespace(experts=SimpleNamespace(plan=plan)))
+        return SimpleNamespace(stream_overlap=overlap, blocks=(block,))
+
+    prefill_serial = _fake_decoder(False, 512 * 1024 * 1024)
+    decode_overlap = _fake_decoder(True, 32 * 1024 * 1024)
+    verify_overlap = _fake_decoder(True, 48 * 1024 * 1024)
+    assert _moe_workspace_required_bytes((prefill_serial, decode_overlap, verify_overlap)) == 48 * 1024 * 1024
+    assert _moe_workspace_required_bytes((prefill_serial,)) == 0
+
+
+def test_speculative_round_close_resources_deregisters_side_stream_task_cpu(monkeypatch) -> None:
+    """PreparedModel close_resources includes speculative rounds and cleans side_streams._TASKS."""
+    from hyperflare_recipes.components import side_streams
+    from hyperflare_recipes.recipes.mistral5.bootstrap import (
+        _PreparedSpeculativeRound,
+        _collect_close_resources,
+    )
+
+    monkeypatch.setattr(side_streams, "side_stream", lambda *args, **kwargs: SimpleNamespace(cuda_stream=7))
+    task = side_streams.register(lambda inputs, outputs: None, "mistral5-spec-state", torch.device("cpu"))
+    handle = task.handle
+    assert handle in side_streams._TASKS
+
+    round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
+    round_op.commit_task = task
+    closed: list[str] = []
+    decoder = SimpleNamespace(close=lambda: closed.append("decoder"))
+    collective = SimpleNamespace(close=lambda: closed.append("collective"))
+
+    resources = _collect_close_resources((decoder,), (round_op,), None, collective)
+    assert round_op in resources
+    for resource in resources:
+        resource.close()
+
+    assert handle not in side_streams._TASKS
+    assert round_op.commit_task is None
+    assert closed == ["decoder", "collective"]
+    # Second close is idempotent.
+    round_op.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+@pytest.mark.parametrize(("tokens", "width"), [(37, 256), (131, 1024)])
+def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None:
+    """_clamped_relu2_mxfp8_kernel matches clamped_relu2 + b12x quantize_dense_rows bit-for-bit."""
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.recipes.mistral5.mlp import _clamped_relu2_mxfp8_kernel, clamped_relu2
+    from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    x = torch.randn((tokens, width), dtype=torch.bfloat16, device=device) * 8.0
+    x[0, :32] = 0.0  # Zero block edge case.
+    clamp_scale = 16.0
+
+    ref_inter = clamped_relu2(x, clamp_scale)
+    ref_mx = allocate_mxfp8_activation(tokens, width, device)
+    ref_mx.scale_mma.zero_()
+    plan = mxfp8.plan(mxfp8.query_from_call(ref_inter, ref_mx.as_mxfp8_rows()))
+    mxfp8.quantize_dense_rows(ref_inter, *ref_mx.bases, plan=plan)
+
+    fused_mx = allocate_mxfp8_activation(tokens, width, device)
+    fused_mx.scale_mma.zero_()
+    block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+    k_tiles = width // 128
+    padded_rows = ((tokens + 127) // 128) * 128
+    _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
+        x,
+        fused_mx.values,
+        fused_mx.scale_rows,
+        fused_mx.scale_mma,
+        int(x.stride(0)),
+        tokens,
+        clamp_scale,
+        1.0 / clamp_scale,
+        WIDTH=width,
+        K_TILES=k_tiles,
+        BLOCK_COLS=block_cols,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(fused_mx.values.view(torch.uint8), ref_mx.values.view(torch.uint8))
+    assert torch.equal(fused_mx.scale_rows, ref_mx.scale_rows)
+    sf_k = width // 32
+    ref_mma = ref_mx.scale_mma.view(-1)
+    fused_mma = fused_mx.scale_mma.view(-1)
+    for r in range(tokens):
+        for g in range(sf_k):
+            off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
+            assert int(fused_mma[off].item()) == int(ref_mma[off].item())
+    for r in range(tokens, padded_rows):
+        for g in range(k_tiles * 4):
+            off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
+            assert int(fused_mma[off].item()) == 127
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+def test_rollback_conv_tail_k1_inplace_vs_copy_parity_cuda() -> None:
+    """In-place k == 1 fast path preserves columns 0..2 identically to cross-slot k == 1 copy."""
+    from hyperflare_recipes.recipes.mistral5.speculative_state import _rollback_conv_tail_32l_kernel
+
+    device = torch.device("cuda")
+    torch.manual_seed(1)
+    slots, conv_dim, width = 4, 128, 6
+    state_in = torch.randn((slots, conv_dim, width), dtype=torch.bfloat16, device=device)
+    state_copy = state_in.clone()
+    snapshot = torch.randn((1, 1, conv_dim, 3), dtype=torch.bfloat16, device=device)
+    accepted = torch.tensor([1], dtype=torch.int32, device=device)
+    num_seqs = torch.tensor([1], dtype=torch.int32, device=device)
+
+    for state, src, dst in ((state_in, 1, 1), (state_copy, 1, 2)):
+        addrs = torch.tensor([state.data_ptr()], dtype=torch.int64, device=device)
+        strides = torch.tensor([state.stride(0)], dtype=torch.int64, device=device)
+        _rollback_conv_tail_32l_kernel[(1, 1, 1)](
+            addrs,
+            strides,
+            snapshot,
+            torch.tensor([src], dtype=torch.int64, device=device),
+            torch.tensor([dst], dtype=torch.int64, device=device),
+            accepted,
+            num_seqs,
+            snapshot.stride(0),
+            snapshot.stride(1),
+            snapshot.stride(3),
+            NUM_LAYERS=1,
+            MAX_SEQS=1,
+            MAX_WIDTH=4,
+            CONV_DIM=conv_dim,
+            STATE_LEN=3,
+            POS_STRIDE=state.stride(2),
+            CHAN_STRIDE=state.stride(1),
+            HAS_NULL_SLOT=True,
+            NULL_SLOT=0,
+            BLOCK_C=128,
+            num_warps=4,
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(state_in[1, :, :3], state_copy[2, :, :3])

@@ -23,11 +23,17 @@
   planar FP8 DSA index keys. Output logits accumulate in FP32
   (`unemb_logits_in_fp32=true`).
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
-  Shortcut MoE blocks launch routed experts on a dedicated side stream
-  concurrently with the paired mixer and shared-expert TP all-reduces, reserving
-  collective SMs and registering each concurrent collective/expert pair with
-  the shared MoE workspace. Pass `--no-stream-overlap` to serialize routed
-  experts on the main stream.
+  multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
+  dedicated side stream concurrently with the paired mixer and shared-expert TP
+  all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
+  SMs during decode/verify) and registering each concurrent collective/expert
+  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
+  speculative verify (`batch * width < 16`) serialize routed experts on the
+  main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
+  while decode and larger verify batches (`batch * width >= 16`) retain
+  side-stream overlap with `max(4, sm_count // 4)` SMs reserved for the paired
+  mixer. Pass `--no-stream-overlap` to serialize routed experts on the main
+  stream everywhere.
 - **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
