@@ -104,7 +104,7 @@ from .recipe import DeepSeek41Parameters, RECIPE
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
-from .decoder import PreparedDecoder, Scratch, DraftScratch
+from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
 from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -1284,10 +1284,72 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     return collective, prefill, vocabulary, result, draft_vocabulary
 
 
+class _CaptureCollectives:
+    """Combine multiple collective runtimes into one capture and warmup handle."""
+
+    def __init__(self, *collectives):
+        seen: set[int] = set()
+        items = []
+        for item in collectives:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                items.append(item)
+        self._items = tuple(items)
+        self._saved_spin_limits: list[tuple[object, list[tuple[object, object]]]] = []
+
+    @property
+    def spin_limit(self):
+        limits = [
+            limit
+            for item in self._items
+            if (limit := getattr(item, "spin_limit", None)) is not None
+        ]
+        return min(limits) if limits else None
+
+    @spin_limit.setter
+    def spin_limit(self, value) -> None:
+        if self._saved_spin_limits and value == self._saved_spin_limits[-1][0]:
+            _, saved = self._saved_spin_limits.pop()
+            for item, prev in saved:
+                item.spin_limit = prev
+            return
+        targets = [
+            (item, limit)
+            for item in self._items
+            if (limit := getattr(item, "spin_limit", None)) is not None
+        ]
+        if value is not None and targets:
+            self._saved_spin_limits.append((min(limit for _, limit in targets), targets))
+        for item, _ in targets:
+            item.spin_limit = value
+
+    @contextlib.contextmanager
+    def capture(self, stream=None):
+        with contextlib.ExitStack() as stack:
+            for item in self._items:
+                stack.enter_context(item.capture(stream=stream))
+            yield
+
+
+def _capture_collective_target(collective, prefill_collective):
+    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
+    if collective is None:
+        return prefill_collective
+    if prefill_collective is None or prefill_collective is collective:
+        return collective
+    return _CaptureCollectives(collective, prefill_collective)
+
+
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
     if tight_tp3_resident:
-        session.clear_tuning_owners()
+        clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
+        if callable(clear_tuning_owners):
+            clear_tuning_owners()
+        else:
+            clear_private_tuning_owners = getattr(session, "_clear_tuning_owners", None)
+            if callable(clear_private_tuning_owners):
+                clear_private_tuning_owners()
     if hasattr(session, "release_example_owners"):
         session.release_example_owners()
     if hasattr(session, "reclaim_programs"):
@@ -2900,7 +2962,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         prefill_scratch_options = dict(
             engram_chunk_rows=prefill_engram_chunk_rows,
             share_engram_residual=share_engram_residual,
-            engram_full_projection=load_engram_full,
+            engram_full_projection=(
+                load_engram_full and _is_dma_runtime(prefill_collective)
+            ),
         )
         split_count = 0 if policy is None else int(policy.memory.scratch_pool_split)
         if split_count > 1:
@@ -3406,11 +3470,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
                     _gc.collect()
                     torch.cuda.empty_cache()
-        capture_collectives = (
-            (collective, prefill_collective)
-            if (prefill_collective is not None and prefill_collective is not collective)
-            else collective
-        )
+        capture_collectives = _capture_collective_target(collective, prefill_collective)
         with compile_scope:
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,

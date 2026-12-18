@@ -4,8 +4,10 @@ Covers `inkling2` (`Inkling-2-Small-NVFP4`), `inkling2_mini` (`Inkling-2-Mini`
 and `TML-d24-varloop-research`), and `inkling2_parallax`
 (`Inkling-2-Small-NVFP4-CSF` single-GPU SM103 Parallax). All three use native
 TMLv0 prompt encoding/parsing (default reasoning effort `0.9`),
-`SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`, 1,048,576-token
-context, vision support, and bundled DSpark drafting (7 drafts default).
+`SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)` with fixed inclusive
+filter ranges (`top_p=1.0`, `top_k=-1`, `min_p=0.0`, because DSpark's target
+sampling computes an unfiltered full softmax), 1,048,576-token context, vision
+support, and bundled DSpark drafting (7 drafts default).
 
 ## `inkling2` (`inkling-2-small-nvfp4`)
 

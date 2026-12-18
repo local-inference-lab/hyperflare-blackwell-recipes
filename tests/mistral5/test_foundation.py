@@ -538,6 +538,32 @@ def test_wide_residual_triton_parity_and_mxfp8_emission(tokens: int) -> None:
     assert torch.equal(p_sec[0], out2)
     assert torch.equal(p_mx1.values.view(torch.uint8), mx1.values.view(torch.uint8))
 
+    # 3e-ii. PreparedWideWriteDualRead with store_normed_1=False skips BF16 out_1 stores
+    # while preserving bit-exact stream updates and MXFP8 activation planes.
+    prep_no_bf16 = PreparedWideWriteDualRead(
+        streams,
+        r_logit_1,
+        norm_w_1,
+        update=update,
+        extra_update=extra_update,
+        write_logit=w_logit,
+        retention_logit=ret_logit,
+        max_forget=0.1,
+        eps_1=cfg.norm_eps,
+        store_normed_1=False,
+        emit_mxfp8_1=True,
+    )
+    sentinel_out1 = torch.full((tokens, hidden), -7.5, dtype=torch.bfloat16, device=device)
+    p2_s, (p2_o1, p2_mx1), p2_sec = prep_no_bf16(
+        streams, update, extra_update=extra_update, out_1=sentinel_out1
+    )
+    assert p2_o1 is None and p2_mx1 is not None and p2_sec is None
+    assert torch.equal(sentinel_out1, torch.full_like(sentinel_out1, -7.5))
+    assert torch.equal(p2_s, p_s)
+    assert torch.equal(p2_mx1.values.view(torch.uint8), p_mx1.values.view(torch.uint8))
+    assert torch.equal(p2_mx1.scale_rows, p_mx1.scale_rows)
+    assert torch.equal(p2_mx1.scale_mma, p_mx1.scale_mma)
+
     # 3f. readout_norm (check both FP32 exactness and BF16 1-ULP parity; final_norm reaches ~6.53).
     final_out_f32 = readout_norm(new_s.float(), readout_logit, final_norm.float(), eps=cfg.norm_eps)
     final_ref_f32 = wide_residual_read_norm_ref(new_s.float(), readout_logit, final_norm.float(), eps=cfg.norm_eps)

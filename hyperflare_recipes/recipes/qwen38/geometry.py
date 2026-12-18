@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+SUPPORTED_VISION_GEOMETRIES = ((1152, 16, 4304, 27), (1024, 16, 4096, 24))
+
 
 @dataclass(frozen=True)
 class QwenGeometry:

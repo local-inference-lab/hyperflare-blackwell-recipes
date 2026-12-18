@@ -75,12 +75,14 @@ def test_serving_modes_select_before_graph_construction(enabled, mtp_only, expec
         serving_modes(False, True)
 
 
-@pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
+@pytest.mark.parametrize("recipe", [r for r in recipes() if r.speculation is not None], ids=lambda recipe: recipe.name)
 @pytest.mark.parametrize("mtp_only", [False, True])
 def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypatch, tmp_path, recipe, mtp_only):
     import huggingface_hub
 
-    name = {"kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38"}.get(recipe.name, recipe.name)
+    name = {
+        "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38",
+    }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
     world = default_world_sizes(recipe)[0]
     devices = tuple(replace(gpu(i, 4096), total_bytes=4096 << 30) for i in range(world))
@@ -111,6 +113,41 @@ def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypat
     else:
         with pytest.raises(ValueError, match="positive learned draft depth"):
             replace(config.parameters.speculation, draft_tokens=0)
+
+
+def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypatch, tmp_path):
+    non_speculative = [recipe for recipe in recipes() if recipe.speculation is None]
+    assert "qwen35_dense" in [recipe.name for recipe in non_speculative]
+    for recipe in non_speculative:
+        alias = recipe.checkpoints[0].alias
+        for flags in (("--include-no-mtp",), ("--no-mtp",), ("--mtp-draft-tokens", "1")):
+            with pytest.raises(UsageError, match="is not supported"):
+                parse_args(["export", alias, *flags], recipes=recipes())
+        name = {"qwen35_dense": "qwen38_dense"}.get(recipe.name, recipe.name)
+        bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
+        world = default_world_sizes(recipe)[0]
+        devices = tuple(replace(gpu(i, 4096), total_bytes=4096 << 30) for i in range(world))
+        plan = derive(model=recipe, gpus=devices, selected=tuple(range(world)))
+        original = bootstrap.PreparationConfig
+        captured = []
+
+        class ConfigurationCaptured(Exception):
+            pass
+
+        def intercept(**kwargs):
+            captured.append(original(**kwargs))
+            raise ConfigurationCaptured
+
+        monkeypatch.setattr(bootstrap, "PreparationConfig", intercept)
+        with pytest.raises(ConfigurationCaptured):
+            recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)
+        config, = captured
+        assert config.mtp_only is False
+        assert config.speculative_widths == (1,)
+        assert config.speculative_round_shapes == ()
+        match = "DFlash2 speculation requires" if recipe.name == "qwen35_dense" else None
+        with pytest.raises(UsageError, match=match):
+            replace(plan, parameters=replace(plan.parameters, speculation=SpeculationParameters(1, mtp_only=True)))
 
 
 @pytest.mark.parametrize("concurrency,normal,only", [(1, 34, 23), (4, 94, 73)])

@@ -447,3 +447,277 @@ def test_deepseek41_tight_integrated_preparation_scopes(monkeypatch):
         discrete_resources = compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4)
         assert discrete_resources.capacity == 3
 
+
+
+def test_roce_row_shard_and_packed_prefill_engram_scratch_geometry(tmp_path, monkeypatch):
+    """Non-DMA prefill runtimes retain full Engram partial rows; DMA keeps the 512-row trim."""
+    import contextlib
+    import json
+    from dataclasses import dataclass, replace
+
+    import torch
+    from b12x.comm import pcie
+
+    from hyperflare_recipes.components import model as model_mod
+    from hyperflare_recipes.components import tiered_moe_offload
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import decoder, engram as ds_engram
+    from ignition.components import roce
+
+    class _StopAtPrefillScratch(RuntimeError):
+        pass
+
+    @dataclass(frozen=True)
+    class _StubTables:
+        geometry: object
+        timings: object = None
+        readiness_runtime: object = None
+        share_token_map: bool = False
+
+    class _StubSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def register_benchmark_resource(self, *args, **kwargs):
+            pass
+
+        def register_scratch(self, *args, **kwargs):
+            pass
+
+    # 1. Drive bootstrap.prepare_rank through Scratch.allocate on cross-host RoCE vs single-host PCIe.
+    model_snapshot = tmp_path / "ds41_roce_scratch"
+    model_snapshot.mkdir()
+    (model_snapshot / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "mxfp4"}}))
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    monkeypatch.setattr(model_mod, "validate_max_position_embeddings", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(snapshot=model_snapshot, metadata_path=model_snapshot, shards=()),
+    )
+    monkeypatch.setattr(
+        tiered_moe_offload.TieredMoeAttachment,
+        "configure",
+        classmethod(
+            lambda cls, *a, **kw: SimpleNamespace(
+                enabled=False,
+                packer=None,
+                shares_resident_slabs=False,
+                bind_weights=lambda *a, **kw: None,
+                identity_fields=lambda: {},
+            )
+        ),
+    )
+
+    loaded_flags: list[bool] = []
+    allocated_scratch: list[object] = []
+
+    def _fake_load_weights(*args, **kwargs):
+        loaded_flags.append(bool(kwargs.get("engram_full_projection", False)))
+        return SimpleNamespace(
+            config=SimpleNamespace(decoder_start=None, text={"candidate_source_layer_id": 24}),
+            head=object(),
+            allocated_bytes=0,
+            steering=None,
+            vision_host_region=None,
+        )
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(_fake_load_weights))
+    monkeypatch.setattr(bootstrap, "persistent_zeros", lambda shape, dtype, _dev: torch.zeros(shape, dtype=dtype))
+    monkeypatch.setattr(
+        bootstrap.Tables,
+        "prepare",
+        staticmethod(lambda *a, **kw: _StubTables(geometry=SimpleNamespace(layer_ids=(1, 14)))),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "continuation_layout",
+        lambda *a, **kw: SimpleNamespace(snapshot_capacity=lambda _b: 4, row_bytes=1024),
+    )
+    monkeypatch.setattr(bootstrap, "page_bytes", lambda _c: 4096)
+    monkeypatch.setattr(bootstrap, "virtual_device_memory", lambda *a, **kw: 128 << 30)
+    monkeypatch.setattr(
+        bootstrap.ContinuationPool,
+        "allocate",
+        staticmethod(lambda *a, **kw: SimpleNamespace(clear_for_preparation=lambda: None)),
+    )
+    monkeypatch.setattr(
+        bootstrap.DeviceRequestState,
+        "allocate",
+        staticmethod(lambda *a, **kw: SimpleNamespace()),
+    )
+    monkeypatch.setattr(bootstrap.BatchInputs, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bootstrap.AdmissionBuffers, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bootstrap.StateCommands, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bootstrap.CompletionOutputs, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bootstrap, "_pack_dataclass_persistent", lambda obj, **kw: (obj, ()))
+    monkeypatch.setattr(bootstrap, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "_kv_gather_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "_context_gather_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "_allocate_push_v2_inbox", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "RecordedPreparationSession", _StubSession)
+    monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: object())
+
+    orig_allocate = decoder.Scratch.allocate
+
+    def _intercept_allocate(tokens, samples, world, _device, **kwargs):
+        scr = orig_allocate(tokens, samples, world, "meta", **kwargs)
+        allocated_scratch.append((tokens, samples, kwargs, scr))
+        raise _StopAtPrefillScratch()
+
+    monkeypatch.setattr(bootstrap.Scratch, "allocate", _intercept_allocate)
+
+    roce_prefill_rt = object.__new__(roce.AllReduce)
+    dma_prefill_rt = object.__new__(pcie.DmaAllReduce)
+
+    for spans_hosts, hosts, devices, prefill_rt, expected_trim in (
+        (True, ("s0", "s1", "s2", "s3"), (0, 0, 0, 0), roce_prefill_rt, False),
+        (False, None, (0, 1, 2, 3), None, False),
+        (False, None, (0, 1, 2, 3), dma_prefill_rt, True),
+    ):
+        loaded_flags.clear()
+        allocated_scratch.clear()
+        monkeypatch.setattr(
+            bootstrap,
+            "_collective_runtimes",
+            lambda *a, prt=prefill_rt, **kw: (object(), prt, object(), None, None),
+        )
+        monkeypatch.setattr(
+            bootstrap,
+            "CollectivePreparation",
+            lambda _g, sh=spans_hosts: SimpleNamespace(spans_hosts=sh),
+        )
+        cfg = bootstrap.PreparationConfig(
+            devices=devices,
+            hosts=hosts,
+            parameters=replace(
+                recipe.RECIPE.parameters,
+                prefill_chunk=2048,
+                row_shard_prefill=True,
+                packed_prefill=True,
+            ),
+        )
+        class _StubPool:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def release_backing(self):
+                pass
+
+        storage = SimpleNamespace(
+            transient=lambda: contextlib.nullcontext(),
+            scratch_pool=_StubPool,
+            peer_storage=None,
+            host_allocate=lambda n: torch.zeros((n,), dtype=torch.uint8),
+        )
+        with pytest.raises(_StopAtPrefillScratch):
+            bootstrap.prepare_rank(model_snapshot, cfg, rank=0, group=object(), core_storage=storage)
+
+        assert loaded_flags == [True]
+        assert len(allocated_scratch) == 1
+        tok, batch, kw, scr = allocated_scratch[0]
+        assert tok == 2048 and batch >= 2
+        assert kw["engram_full_projection"] is expected_trim
+        assert scr.engram.partial.shape == ((512 if expected_trim else 2048), 25600)
+
+    # 2. Verify PreparedEngram.__init__ on cross-host RoCE for packed-prefill (row_shard=None ->
+    #    use_all_gather=False, requiring full partial rows) and row_shard_roce with declaration examples.
+    class _FakeLookup:
+        def __init__(self, *args, **kwargs):
+            self.wait = SimpleNamespace(handle=0)
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeOp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(ds_engram, "PreparedEngramLookup", _FakeLookup)
+    monkeypatch.setattr(ds_engram, "PreparedGatherShards", _FakeOp)
+    monkeypatch.setattr(ds_engram, "PreparedChunkedAllReduce", _FakeOp)
+    monkeypatch.setattr(ds_engram, "QuantizedProjection", _FakeOp)
+    monkeypatch.setattr(
+        ds_engram.hyperconnection,
+        "plan",
+        lambda caps, *, invocation: SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs)),
+    )
+    monkeypatch.setattr(ds_engram, "declare", lambda session, reqs: None)
+
+    world = 4
+    pcie_storage = orig_allocate(2048, 4, world, "cpu", engram_full_projection=True)
+    roce_storage = orig_allocate(2048, 4, world, "cpu", engram_full_projection=False)
+
+    roce_rt = object.__new__(roce.AllReduce)
+    roce_rt.world_size = world
+    roce_rt.rank = 0
+    roce_rt.device = torch.device("cpu")
+    roce_rt.max_size = 2 << 20
+    roce_rt.pipe_bytes = 32 << 20
+    roce_rt.gather_bytes = 32 << 20
+    roce_rt._closed = False
+    roce_rt._proxy = object()
+
+    weights_full = {
+        "projection_full": "proj_full_w",
+        "projection": "proj_sharded_w",
+        "weight": torch.ones(5120, dtype=torch.bfloat16),
+    }
+    pool = SimpleNamespace(config=SimpleNamespace(text={"rms_norm_eps": 1e-6}))
+    tokens = 1024
+    tables = SimpleNamespace(
+        columns=torch.arange(0, 6144 // world, dtype=torch.int64),
+        shard=TensorParallelShard(0, world),
+        inputs={1: SimpleNamespace(hashes=torch.zeros((tokens, 24 // world), dtype=torch.int64))},
+        token_map=(0, 1),
+        geometry=object(),
+        readiness_runtime=None,
+        no_readiness_barrier=True,
+    )
+    meta = Metadata.allocate(tokens, 2, 16, "cpu")
+    src = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+    out = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="Engram scratch must match the contiguous lookup and projection geometry"):
+        ds_engram.PreparedEngram(
+            1, weights_full, tables, src, out, meta, pool,
+            scratch=pcie_storage.rows(tokens, 2).engram,
+            session=None, name="roce_packed_trimmed_fail", workspace=None,
+            runtime=roce_rt, row_shard=None,
+        )
+
+    packed_roce_engram = ds_engram.PreparedEngram(
+        1, weights_full, tables, src, out, meta, pool,
+        scratch=roce_storage.rows(tokens, 2).engram,
+        session=None, name="roce_packed_ok", workspace=None,
+        runtime=roce_rt, row_shard=None,
+    )
+    assert packed_roce_engram.use_all_gather is False
+
+    examples: dict[object, torch.Tensor] = {}
+    no_gather_scratch = ds_engram.EngramScratch.allocate(tokens, "cpu", world=world, needs_gathered=False)
+    sharded_roce_engram = ds_engram.PreparedEngram(
+        1, weights_full, tables, src, out, meta, pool,
+        scratch=no_gather_scratch,
+        session=None, name="roce_sharded_examples_ok", workspace=None,
+        runtime=roce_rt, row_shard=(0, tokens // world), examples=examples,
+    )
+    assert sharded_roce_engram.use_all_gather is True
+    key = ("engram.gathered", torch.bfloat16, torch.device("cpu"))
+    assert key in examples
+    assert tuple(examples[key].shape) == (tokens, 6144)

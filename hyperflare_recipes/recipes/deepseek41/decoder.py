@@ -53,6 +53,7 @@ from hyperflare_recipes.components.mhc_overlap import (
     PreparedFusedMhcAllReducePostYNorm,
     SplitLaggedMHC,
     link_fused_mhc_layers as _link_fused_mhc_layers,
+    link_fused_mhc_sublayer as _link_fused_mhc_sublayer,
     pack_mxfp8_scale_mma,
 )
 from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
@@ -101,6 +102,7 @@ from .attention import (
     _split_kv_pack_r1_views3,
     _split_kv_pack_r2,
     _split_kv_pack_r2_views3,
+    collapse_rmsnorm,
     commit_compressor_pending_3l,
     normalize,
     query_dep_tensor,
@@ -384,16 +386,13 @@ def _engram_lookup_a2a_chunk_on_stream(
         return
     main = torch.cuda.current_stream(source.device)
     target = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    target.wait_stream(main)
     if wait_rs_handle >= 0:
         owner = collectives._OWNERS.get(int(wait_rs_handle))
         rt = getattr(owner, "runtime", None)
         p2p_ev = getattr(rt, "p2p_done_event", None)
         if p2p_ev is not None:
             target.wait_event(p2p_ev)
-        else:
-            target.wait_stream(main)
-    else:
-        target.wait_stream(main)
     with torch.cuda.stream(target):
         _run_lookup_a2a_chunk(
             weight, scales, hashes, count, rank_tensor, out,
@@ -2338,118 +2337,19 @@ def initial_mix(rows, device, *, functional=False):
     return (torch.arange(4, device=device) == 0).to(torch.float32).expand(rows, 4).contiguous()
 
 
-@triton.jit
-def _collapse_rms_norm_kernel(
-    Res,
-    Mix,
-    Samples,
-    W,
-    Out,
-    CollapsedOut,
-    RES_ROW_STRIDE,
-    RES_STREAM_STRIDE,
-    MIX_STRIDE,
-    OUT_STRIDE,
-    COLLAPSED_STRIDE,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-    EPS: tl.constexpr,
-    INDEXED: tl.constexpr,
-    SAVE_COLLAPSED: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    src_row = tl.load(Samples + pid).to(tl.int64) if INDEXED else pid
-    mix_base = Mix + src_row * MIX_STRIDE
-    m0 = tl.load(mix_base + 0)
-    m1 = tl.load(mix_base + 1)
-    m2 = tl.load(mix_base + 2)
-    m3 = tl.load(mix_base + 3)
-    res_base = Res + src_row * RES_ROW_STRIDE
-    sq = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in tl.static_range(0, WIDTH, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        mask = cols < WIDTH
-        r0 = tl.load(res_base + 0 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r1 = tl.load(res_base + 1 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r2 = tl.load(res_base + 2 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r3 = tl.load(res_base + 3 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        a0 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r0, m0], dtype=tl.float32, is_pure=True, pack=1)
-        a1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r1, m1], dtype=tl.float32, is_pure=True, pack=1)
-        a2 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r2, m2], dtype=tl.float32, is_pure=True, pack=1)
-        a3 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r3, m3], dtype=tl.float32, is_pure=True, pack=1)
-        s01 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [a0, a1], dtype=tl.float32, is_pure=True, pack=1)
-        s012 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s01, a2], dtype=tl.float32, is_pure=True, pack=1)
-        c_bf = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s012, a3], dtype=tl.float32, is_pure=True, pack=1).to(tl.bfloat16)
-        if SAVE_COLLAPSED:
-            tl.store(CollapsedOut + pid * COLLAPSED_STRIDE + cols, c_bf, mask=mask)
-        c = c_bf.to(tl.float32)
-        sq += c * c
-    inv = tl.extra.cuda.libdevice.rsqrt(tl.sum(sq, 0) / WIDTH + EPS)
-    out_base = Out + pid * OUT_STRIDE
-    for start in tl.static_range(0, WIDTH, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        mask = cols < WIDTH
-        r0 = tl.load(res_base + 0 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r1 = tl.load(res_base + 1 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r2 = tl.load(res_base + 2 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        r3 = tl.load(res_base + 3 * RES_STREAM_STRIDE + cols, mask=mask, other=0.0).to(tl.float32)
-        a0 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r0, m0], dtype=tl.float32, is_pure=True, pack=1)
-        a1 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r1, m1], dtype=tl.float32, is_pure=True, pack=1)
-        a2 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r2, m2], dtype=tl.float32, is_pure=True, pack=1)
-        a3 = tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=f,f,f", [r3, m3], dtype=tl.float32, is_pure=True, pack=1)
-        s01 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [a0, a1], dtype=tl.float32, is_pure=True, pack=1)
-        s012 = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s01, a2], dtype=tl.float32, is_pure=True, pack=1)
-        c = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [s012, a3], dtype=tl.float32, is_pure=True, pack=1).to(tl.bfloat16).to(tl.float32)
-        w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_base + cols, (c * inv * w).to(Out.dtype.element_ty), mask=mask)
-
-
 def _collapse_and_normalize(residual, pre_mix, weight, eps, *, samples=None, return_collapsed=False):
-    width = residual.shape[-1]
-    rows = residual.shape[0] if samples is None else samples.numel()
-    if (
-        residual.is_cuda
-        and residual.ndim == 3
-        and residual.shape[1] == 4
-        and residual.stride(2) == 1
-        and pre_mix.stride(1) == 1
-        and weight.is_contiguous()
-    ):
-        out = torch.empty((rows, width), dtype=torch.bfloat16, device=residual.device)
-        collapsed = (
-            torch.empty((rows, width), dtype=torch.bfloat16, device=residual.device)
-            if return_collapsed
-            else torch.empty((1, 1), dtype=torch.bfloat16, device=residual.device)
-        )
-        if rows > 0:
-            block = min(1024, triton.next_power_of_2(width))
-            idx = residual if samples is None else samples
-            torch.library.wrap_triton(_collapse_rms_norm_kernel)[(rows,)](
-                residual,
-                pre_mix,
-                idx,
-                weight,
-                out,
-                collapsed,
-                residual.stride(0),
-                residual.stride(1),
-                pre_mix.stride(0),
-                out.stride(0),
-                collapsed.stride(0),
-                WIDTH=width,
-                BLOCK=block,
-                EPS=float(eps),
-                INDEXED=samples is not None,
-                SAVE_COLLAPSED=return_collapsed,
-                num_warps=4,
-            )
-        return (out, collapsed) if return_collapsed else out
-    head_residual = residual if samples is None else residual[samples]
-    head_mix = pre_mix if samples is None else pre_mix[samples]
-    collapsed = (head_residual.float() * head_mix[:, :, None]).sum(1).bfloat16()
-    out = torch.empty_like(collapsed)
-    normalize(collapsed, weight, out, eps)
-    return (out, collapsed) if return_collapsed else out
+    result = collapse_rmsnorm(
+        residual,
+        pre_mix,
+        weight,
+        eps,
+        indices=samples,
+        write_unnormed=return_collapsed,
+    )
+    if return_collapsed:
+        collapsed, out = result
+        return out, collapsed
+    return result
 
 
 @triton.jit
@@ -2886,7 +2786,7 @@ class PreparedDecoderBoundary:
                 p
                 for p in (
                     getattr(self.mhc, "plan", None),
-                    self.global_kv.compressor.project_values.plan,
+                    getattr(self.global_kv.compressor.project_values, "plan", None),
                 )
                 if p is not None
             )
@@ -3686,6 +3586,8 @@ class PreparedLayer:
         self.attn_fused_mhc = None
         self.ffn_fused_mhc = None
         self.defer_mlp_reduce = False
+        self.defer_ffn_sinkhorn = False
+        self.prev_ffn_hc = None
         self.fused_mhc_runtime = None
         self.attn_hc_emit_mxfp8 = False
         _mega_max_rows = int(decode_pol.cute_megakernel_max_rows)
@@ -5579,6 +5481,7 @@ class PreparedLayer:
                             early_release_dependents=(self.cute_megakernel is not None),
                             experts=None if self.cute_megakernel is not None else self.experts,
                         )
+                        _link_fused_mhc_sublayer(self.attention_hc, self.ffn_fused_mhc)
                         self.attention_reduce = self.ffn_fused_mhc
                         self.fused_mhc_runtime = runtime
                 else:
@@ -9783,11 +9686,15 @@ class PreparedLayer:
             and not getattr(self, "pipelined_attn", None)
         )
         # Never launch a side-stream Engram collective concurrently with attn_fused_mhc on the same oneshot channel.
+        has_engram_side_collective = (
+            getattr(self, "engram_side", None) is not None
+            or getattr(self, "engram_side_stage2", None) is not None
+        )
         defer_after_attn_reduce = bool(
-            has_engram_side
+            has_engram_side_collective
             and not defer_engram_side
             and not getattr(self, "pipelined_attn", None)
-            and len(incoming) == 5
+            and len(incoming) in (3, 4, 5)
             and getattr(self, "attn_fused_mhc", None) is not None
         )
         side = prelaunched_engram_side
@@ -9968,21 +9875,53 @@ class PreparedLayer:
                 residual = post = comb = attn_mix = None
             elif boundary is None:
                 if getattr(self, "split_mhc", False):
+                    attn_fused = getattr(self, "attn_fused_mhc", None)
+                    prev_ffn_hc = getattr(self, "prev_ffn_hc", None)
                     if len(incoming) == 3 and getattr(self, "mega_post_norm_fused", False):
                         residual, normalized, prequant_qkv_bases = incoming
                         attn_pq_0 = attn_pq_1 = None
-                    elif len(incoming) == 5 and getattr(self, "attn_fused_mhc", None) is not None:
+                    elif (
+                        len(incoming) == 3
+                        and attn_fused is not None
+                        and getattr(attn_fused, "wait_sinkhorn_flag", False)
+                        and prev_ffn_hc is not None
+                    ):
+                        prev_routed, prev_shared, prev_res = incoming
+                        pending_prev_ffn = prev_ffn_hc.start_sinkhorn(
+                            prev_res,
+                            prev_shared,
+                            prev_routed,
+                            done_flag=attn_fused.sinkhorn_done_flag,
+                        )
+                        residual, normalized, attn_pq_0, attn_pq_1 = attn_fused(
+                            prev_routed,
+                            prev_res,
+                            pending_prev_ffn.post_out,
+                            pending_prev_ffn.comb_out,
+                            pre_mix=pending_prev_ffn.pre_out,
+                            input_addend=prev_shared,
+                            sinkhorn_done_flag=attn_fused.sinkhorn_done_flag,
+                        )
+                        join_anchors = (
+                            residual,
+                            normalized,
+                            *(x for x in (attn_pq_0, attn_pq_1) if x is not None),
+                        )
+                        prev_ffn_hc.finish_sinkhorn(
+                            pending_prev_ffn, residual, anchors=join_anchors
+                        )
+                    elif len(incoming) == 5 and attn_fused is not None:
                         prev_routed, prev_shared, prev_res, prev_post, prev_comb = incoming
-                        residual, normalized, attn_pq_0, attn_pq_1 = self.attn_fused_mhc(
+                        residual, normalized, attn_pq_0, attn_pq_1 = attn_fused(
                             prev_routed, prev_res, prev_post, prev_comb, pre_mix=pre_mix, input_addend=prev_shared
                         )
                     elif (
                         len(incoming) == 4
                         and getattr(self, "attn_fused_mhc_deferred_mega", False)
-                        and getattr(self, "attn_fused_mhc", None) is not None
+                        and attn_fused is not None
                     ):
                         prev_mlp, prev_res, prev_post, prev_comb = incoming
-                        residual, normalized, attn_pq_0, attn_pq_1 = self.attn_fused_mhc(
+                        residual, normalized, attn_pq_0, attn_pq_1 = attn_fused(
                             prev_mlp, prev_res, prev_post, prev_comb, pre_mix=pre_mix
                         )
                     else:
@@ -9990,9 +9929,10 @@ class PreparedLayer:
                             *incoming, pre_mix=pre_mix, **({} if mma_pads is None else {"mma_pads": mma_pads})
                         )
                     post = comb = attn_mix = None
-                    if getattr(self, "ffn_fused_mhc", None) is not None or getattr(
-                        self, "cute_megakernel_full_layer", False
-                    ):
+                    ffn_fused = getattr(self, "ffn_fused_mhc", None)
+                    if (
+                        ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False)
+                    ) or getattr(self, "cute_megakernel_full_layer", False):
                         if isinstance(attn_pq_0, tuple):
                             sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
                         elif attn_pq_0 is not None and attn_pq_1 is not None:
@@ -10086,7 +10026,10 @@ class PreparedLayer:
                 engram_handoff.append(self.engram_side.finish_side(side, attended))
             elif self.engram_side_post_megakernel is not None:
                 partial = self.engram_side_post_megakernel.finish_stage1(side, attended)
-                engram_handoff.append(self.engram_side_post_megakernel.reduce_partial(partial))
+                reduced = self.engram_side_post_megakernel.reduce_partial(partial)
+                engram_handoff.append(reduced)
+                if isinstance(reduced, torch.Tensor):
+                    att_reduce_deps = (*att_reduce_deps, reduced)
             elif self.engram_side_stage1 is not None:
                 engram_stage1_handoff.append(self.engram_side_stage1.finish_stage1(side, attended))
             else:
@@ -10302,17 +10245,48 @@ class PreparedLayer:
         ar_live_kw = {"live_rows": metadata.live_counts[:1]} if getattr(self, "dynamic_live_rows", False) else {}
         prequant_v = prequant_s = None
         pending_ffn_hc = None
-        if split_mhc and getattr(self, "ffn_fused_mhc", None) is not None:
-            if pending_attn_hc is None:
-                pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
+        ffn_fused = getattr(self, "ffn_fused_mhc", None)
+        if split_mhc and ffn_fused is not None:
             if steering is not None:
                 attended = steer_attention(attended, steering, token_scale)
-            post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attended)
-            residual, normalized, prequant_v, prequant_s = self.ffn_fused_mhc(
-                attended, residual, post, comb, pre_mix=attn_mix, dependencies=att_reduce_deps
-            )
+            if getattr(ffn_fused, "wait_sinkhorn_flag", False):
+                start_trigger2 = att_reduce_deps[0] if att_reduce_deps else None
+                pending_attn_hc = self.attention_hc.start_sinkhorn(
+                    residual,
+                    attended,
+                    start_trigger2,
+                    done_flag=ffn_fused.sinkhorn_done_flag,
+                )
+                prev_res = residual
+                residual, normalized, prequant_v, prequant_s = ffn_fused(
+                    attended,
+                    prev_res,
+                    pending_attn_hc.post_out,
+                    pending_attn_hc.comb_out,
+                    pre_mix=pending_attn_hc.pre_out,
+                    dependencies=att_reduce_deps,
+                    sinkhorn_done_flag=ffn_fused.sinkhorn_done_flag,
+                )
+                join_anchors = (
+                    residual,
+                    normalized,
+                    *(x for x in (prequant_v, prequant_s) if x is not None),
+                )
+                self.attention_hc.finish_sinkhorn(
+                    pending_attn_hc, residual, anchors=join_anchors
+                )
+            else:
+                if pending_attn_hc is None:
+                    pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
+                post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attended)
+                residual, normalized, prequant_v, prequant_s = ffn_fused(
+                    attended, residual, post, comb, pre_mix=attn_mix, dependencies=att_reduce_deps
+                )
             pending_ffn_hc = (
-                self.ffn_hc.start_sinkhorn(residual, normalized) if getattr(self, "defer_mlp_reduce", False) else None
+                self.ffn_hc.start_sinkhorn(residual, normalized)
+                if getattr(self, "defer_mlp_reduce", False)
+                and not getattr(self, "defer_ffn_sinkhorn", False)
+                else None
             )
             next_mix = None
         else:
@@ -10418,6 +10392,15 @@ class PreparedLayer:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
             p_eng_handoff.append(joined_blk0)
             packed_blk0_dep = p_eng_b0.proj_block_dep(joined_blk0)
+        if getattr(self, "defer_ffn_sinkhorn", False):
+            shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            if steering is not None:
+                shared = steer_shared_expert(shared, steering, token_scale)
+            incoming = (routed, shared, residual)
+            next_mix = None
+            observations = {"attention." + key: value for key, value in observations.items()}
+            observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
+            return incoming, next_mix, records, selection, observations
         if pending_ffn_hc is not None:
             shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
             if steering is not None:

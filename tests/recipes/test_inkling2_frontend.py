@@ -20,7 +20,24 @@ FILES = ("tokenizer.json", "tokenizer_config.json", "config.json", "processor_co
 
 def test_sampling_defaults_disable_filters_at_the_evaluated_settings():
     assert inkling2.SAMPLING_DEFAULTS.as_dict() == dict(seed=0, temperature=1., top_p=1., top_k=-1, min_p=0.,
-        repetition_penalty=1., presence_penalty=0., frequency_penalty=0.)
+        repetition_penalty=1., presence_penalty=0., frequency_penalty=0.,
+        ranges={"top_p": {"min": 1., "max": 1.}, "top_k": {"min": -1, "max": -1},
+                "min_p": {"min": 0., "max": 0.}})
+
+
+def test_sampling_ranges_fix_the_filters_the_dspark_path_cannot_vary():
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.inkling2.recipe import MINI_SAMPLING_DEFAULTS
+
+    for defaults in (inkling2.SAMPLING_DEFAULTS, MINI_SAMPLING_DEFAULTS):
+        assert defaults.as_dict()["ranges"] == {"top_p": {"min": 1., "max": 1.},
+            "top_k": {"min": -1, "max": -1}, "min_p": {"min": 0., "max": 0.}}
+        assert "temperature" not in defaults.ranges
+        # Declaring a filtered default for a fixed range fails when the recipe loads
+        # instead of surfacing as an invalid DSpark round at request time.
+        with pytest.raises(ValueError, match="invalid sampling range for top_p"):
+            replace(defaults, top_p=.95)
 
 
 def test_frontend_contract_matches_the_native_fixture():

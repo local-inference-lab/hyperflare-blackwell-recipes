@@ -12,12 +12,12 @@ import torch
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary, resolve_split_swa_h24
+from .attention import AttentionGeometry, AttentionIndices, Rotary, collapse_rmsnorm, resolve_split_swa_h24
 from .decoder import (
     PreparedLayer,
-    _collapse_and_normalize,
     _link_cute_megakernel_post_norm_layers,
     _link_fused_mhc_layers,
     allocate_mma_pads,
@@ -179,6 +179,7 @@ class PreparedDraft:
         self.head_hidden = torch.zeros_like(scratch.hidden)
         self.logit_shape, self.logit_dtype = tuple(head_out.shape), head_out.dtype
         self.local_logit_shape, self.local_logit_dtype = tuple(head_local_out.shape), head_local_out.dtype
+        record_numeric_tensor(weights.draft.norm)
         head = weights.head if weights.draft.draft_head is None else weights.draft.draft_head
         self.draft_columns = getattr(weights.draft, "draft_columns", None)
         local_logits = head_local_out
@@ -243,16 +244,27 @@ class PreparedDraft:
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
         residual, = incoming
-        hidden, head_hidden = _collapse_and_normalize(
-            residual, pre_mix, self.weights.draft.norm, self.weights.config.text["rms_norm_eps"],
-            samples=metadata.sample_indices, return_collapsed=True,
-        )
         rows = metadata.starts.numel()
-        features = {"head_hidden": head_hidden.view(rows, -1, head_hidden.shape[-1])}
         logit_slice = getattr(self, "logit_slice", None)
+        slice_range = None
         if logit_slice is not None:
             start, stop = logit_slice
-            hidden = hidden.view(rows, -1, head_hidden.shape[-1])[:, start:stop].reshape(-1, head_hidden.shape[-1])
+            if rows <= 0 or metadata.sample_indices.numel() % rows != 0:
+                raise ValueError(
+                    f"sample_indices length {metadata.sample_indices.numel()} is not divisible by rows {rows}"
+                )
+            block = metadata.sample_indices.numel() // rows
+            slice_range = (start, stop, block)
+        head_hidden, hidden = collapse_rmsnorm(
+            residual,
+            pre_mix,
+            self.weights.draft.norm,
+            self.weights.config.text["rms_norm_eps"],
+            indices=metadata.sample_indices,
+            write_unnormed=True,
+            slice_range=slice_range,
+        )
+        features = {"head_hidden": head_hidden.view(rows, -1, head_hidden.shape[-1])}
         logits = self.head(hidden)
         if self.draft_columns is not None:
             full = torch.full(

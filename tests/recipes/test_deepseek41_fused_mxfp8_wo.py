@@ -427,3 +427,118 @@ def test_prepared_compressed_mla_and_fixture_validate_fused_mxfp8_geometry_and_d
             query, window, None, binding, "deepseek_v41", 128, 64,
             fused_mxfp8_wo=True, mxfp8_heads_per_group=0,
         )
+
+
+def test_fused_mxfp8_wo_respects_already_mapped_guard():
+    """Verify run_half, run_mla_wo_half, and _run suppress page_table iff dedup_map_indexed mapped selected."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
+
+    class _FakeCudaSelected:
+        def __init__(self, inner: torch.Tensor):
+            self._inner = inner
+            self.is_cuda = True
+
+        def __getitem__(self, sl):
+            return self._inner[sl]
+
+    h = 2
+    n = 4
+    token_pt = torch.arange(n * 4, dtype=torch.int32).view(n, 4)
+    selected_t = _FakeCudaSelected(torch.arange(n * 8, dtype=torch.int32).view(n, 8))
+    angles_t = torch.zeros((n, 64), dtype=torch.float32)
+    win_idx = torch.zeros((n, 4), dtype=torch.int32)
+    win_len = torch.ones((n,), dtype=torch.int32)
+    win_slots = torch.arange(n, dtype=torch.int32)
+    idx_len = torch.full((n,), 8, dtype=torch.int32)
+    geom = SimpleNamespace(lengths=idx_len, index_lengths=idx_len, active_width=torch.tensor(8, dtype=torch.int32))
+    indices = SimpleNamespace(
+        angles={(True, 0): angles_t, (False, 0): angles_t},
+        window_indices=win_idx,
+        window_lengths=win_len,
+        window_slots=win_slots,
+        compressed=lambda ratio: geom,
+    )
+    metadata = SimpleNamespace(token_page_table=token_pt, state_rows=torch.arange(n, dtype=torch.int32))
+    window_cache = torch.zeros((n, 16), dtype=torch.uint8)
+    query_full = torch.zeros((n, 4, 8), dtype=torch.bfloat16)
+
+    def _make_stub(*, dedup_map_indexed: bool):
+        captured: list[dict] = []
+        attn = object.__new__(PreparedAttention)
+        attn.fused_mxfp8_wo = True
+        attn.mla_fuses_mxfp8_wo = False
+        attn.dedup_map_indexed = dedup_map_indexed
+        attn.ratio = 2
+        attn.half_tokens = h
+        attn.token_offsets = torch.arange(n, dtype=torch.int32)
+        attn.external_tail = False
+        attn.dfly_indexed = False
+        attn.split_swa_h24 = False
+        attn.mode = "decode"
+        attn.owns_window_metadata = False
+        attn.window = window_cache
+        attn.use_compressed_rope = True
+        attn.split_k_norm = False
+        attn.fused_qkv_norm_rope = False
+        attn.norm_quant = None
+        attn.concurrent_query = None
+        attn.index_side = None
+        attn.global_kv = None
+        attn.selectors = ()
+        attn.projections = {"qkv_a": lambda x: torch.zeros((x.shape[0], 1344), dtype=x.dtype)}
+        attn.query_norm = lambda x: x
+        attn.window_norm = lambda x: x
+        attn.angles = SimpleNamespace(apply=lambda vals, ang: None)
+        attn._project_q_b_with_rope = lambda q_low, ang, encoded_bases=None: query_full[: q_low.shape[0]]
+        attn.window_writer = lambda vals, slots, history_rows=None, cache=None: None
+
+        def _fake_attend_and_project(query, w_idx, w_len, **kwargs):
+            captured.append(dict(kwargs))
+            return None, torch.zeros((query.shape[0], 8), dtype=torch.bfloat16)
+
+        attn._attend_and_project = _fake_attend_and_project
+        return attn, captured
+
+    for dedup in (True, False):
+        # 1. run_half
+        attn, cap = _make_stub(dedup_map_indexed=dedup)
+        attn.run_half(
+            torch.zeros((h, 16), dtype=torch.bfloat16),
+            metadata,
+            (selected_t, None, None),
+            indices=indices,
+            window_cache=window_cache,
+            half_idx=0,
+        )
+        assert len(cap) == 1
+        if dedup:
+            assert cap[0]["page_table"] is None
+        else:
+            assert torch.equal(cap[0]["page_table"], token_pt[:h])
+
+        # 2. run_mla_wo_half
+        attn, cap = _make_stub(dedup_map_indexed=dedup)
+        prefix_state = (query_full, window_cache, None, (selected_t, None, None), geom, angles_t)
+        attn.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1)
+        assert len(cap) == 1
+        if dedup:
+            assert cap[0]["page_table"] is None
+        else:
+            assert torch.equal(cap[0]["page_table"], token_pt[h : 2 * h])
+
+        # 3. _run
+        attn, cap = _make_stub(dedup_map_indexed=dedup)
+        attn._run(
+            torch.zeros((n, 16), dtype=torch.bfloat16),
+            metadata,
+            (selected_t, None, None),
+            indices=indices,
+            window_cache=window_cache,
+        )
+        assert len(cap) == 1
+        if dedup:
+            assert cap[0]["page_table"] is None
+        else:
+            assert torch.equal(cap[0]["page_table"], token_pt)
+

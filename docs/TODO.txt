@@ -330,6 +330,13 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
+[ ] Qualify schema-v2 `post_o_proj` steering for Qwen3.8 Flash Next and
+    Qwen4-35B-A3B at TP1, TP2 and TP4. Export rank-3 sidecars with vector
+    strengths and unnormalized read bases, then compare native `flare run`
+    prefill and decode against reference projections at request scales 0,
+    0.5 and 1. Verify `--reuse-weights` with unchanged and replaced sidecars.
+    Close when replay matches the reference and no stale weights are reused.
+
 [ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
     GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed
     TP1 and TP2 `ignition export` and TP1 `--enable-offload` native `flare run`;
@@ -642,3 +649,11 @@
     execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
     MTP serving are qualified; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
+
+[ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
+    4B/9B dense replacement checkpoints) `ignition export` and native
+    `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and
+    `--online-mxfp8` text+vision export and serving, including default autotune
+    effort and local replacement inspection, are qualified). Close when SM121
+    and SM103 pass numerical parity and serving checks and
+    `docs/models/qwen38.md` records the result.

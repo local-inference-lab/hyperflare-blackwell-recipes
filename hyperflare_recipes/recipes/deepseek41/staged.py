@@ -704,6 +704,8 @@ def _unpack_incoming_from_carry(
         return (f["mlp_out"], f["residual"], f["post"], f["comb"]), f["pre_mix"]
     if mode == "deferred5":
         return (f["mlp_out"], f["shared_out"], f["residual"], f["post"], f["comb"]), f["pre_mix"]
+    if mode == "deferred3":
+        return (f["mlp_out"], f["shared_out"], f["residual"]), f["pre_mix"]
     if mode == "mega_pn":
         return (f["residual"], f["normalized"], f["qkv_bases"]), f["pre_mix"]
     raise ValueError(f"unsupported carry incoming mode: {mode!r}")
@@ -711,7 +713,7 @@ def _unpack_incoming_from_carry(
 
 def _store_outgoing_to_carry(
     incoming: tuple,
-    next_mix: torch.Tensor,
+    next_mix: torch.Tensor | None,
     dst_bundle: tuple[torch.Tensor, ...],
     layout: _CarryLayout,
     mode: str,
@@ -752,6 +754,15 @@ def _store_outgoing_to_carry(
         if next_mix is not f["pre_mix"]:
             f["pre_mix"].copy_(next_mix)
         return
+    if mode == "deferred3":
+        routed, shared, res = incoming
+        if routed is not f["mlp_out"]:
+            f["mlp_out"].copy_(routed)
+        if shared is not f["shared_out"]:
+            f["shared_out"].copy_(shared)
+        if res is not f["residual"]:
+            f["residual"].copy_(res)
+        return
     if mode == "mega_pn":
         res, norm, qkv_bases = incoming
         if res is not f["residual"]:
@@ -780,6 +791,8 @@ def _layer_out_mode(layer) -> str:
         if getattr(layer, "cute_megakernel", None) is not None and not getattr(layer, "cute_megakernel_full_layer", False):
             return "mhc4"
         if getattr(layer, "ffn_fused_mhc", None) is not None and getattr(layer, "cute_megakernel", None) is None:
+            if getattr(layer, "defer_ffn_sinkhorn", False):
+                return "deferred3"
             return "deferred5"
     if getattr(layer, "post", None) is not None:
         return "single"
@@ -846,6 +859,7 @@ def _mhc_sig(mhc) -> tuple:
         bool(getattr(mhc, "_supports_inplace_post_pre", False)),
         bool(getattr(mhc, "in_place_pre", False)),
         bool(getattr(mhc, "compile_post_y", True)),
+        bool(getattr(mhc, "emit_done_flag", False)),
         getattr(mhc, "dense_encoded_layout", None),
         float(getattr(mhc, "mxfp8_min_amax", 0.0)) if getattr(mhc, "emit_mxfp8_dense", False) else 0.0,
     )
@@ -1019,9 +1033,13 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_post_a_to_engram", False)),
         bool(getattr(layer, "split_mhc", False)),
         getattr(layer, "attn_fused_mhc", None) is not None,
+        bool(getattr(getattr(layer, "attn_fused_mhc", None), "wait_sinkhorn_flag", False)),
         bool(getattr(layer, "attn_fused_mhc_deferred_mega", False)),
         getattr(layer, "ffn_fused_mhc", None) is not None,
+        bool(getattr(getattr(layer, "ffn_fused_mhc", None), "wait_sinkhorn_flag", False)),
         bool(getattr(layer, "defer_mlp_reduce", False)),
+        bool(getattr(layer, "defer_ffn_sinkhorn", False)),
+        getattr(layer, "prev_ffn_hc", None) is not None,
         _cute_megakernel_sig(layer),
         getattr(layer, "steering", None) is not None,
         _engram_obj_sig(getattr(layer, "engram", None)),
@@ -1981,7 +1999,7 @@ def _infer_standard_carry_layout(
         mode = _layer_out_mode(layer)
         if mode == "mhc4":
             has_mhc4 = True
-        elif mode == "deferred5":
+        elif mode in ("deferred5", "deferred3"):
             has_deferred5 = True
         elif mode == "mega_pn":
             has_mega_pn = True
@@ -2298,7 +2316,10 @@ class _PackedProposalStage:
         self.gather = packed.gather
         self.broadcast = packed.broadcast
         self.send_shape = getattr(packed, "send_shape", None)
+        self.slot_offset = getattr(packed, "slot_offset", 0)
+        self.pl_offset = getattr(packed, "pl_offset", 0)
         self.sv_offset = getattr(packed, "sv_offset", 0)
+        self.sub_offset = getattr(packed, "sub_offset", 0)
         self.row_bytes = getattr(packed, "row_bytes", 0)
         self.layout = layout
 
@@ -2365,11 +2386,17 @@ class _PackedProposalStage:
             torch.library.wrap_triton(_pack_confidence_and_valid_kernel)[(1,)](
                 confidence,
                 proposal.active,
+                slots,
+                prefix_lim,
+                submitted,
                 send,
                 confidence.stride(0),
                 B=batch,
                 D=depth,
+                SLOT_OFFSET=self.slot_offset,
+                PL_OFFSET=self.pl_offset,
                 SV_OFFSET=self.sv_offset,
+                SUB_OFFSET=self.sub_offset,
                 BLOCK_B=triton.next_power_of_2(batch),
                 num_warps=4,
             )
@@ -2387,7 +2414,10 @@ class _PackedProposalStage:
                 D=depth,
                 CAP=cap,
                 OUT_D=out_d,
+                SLOT_OFFSET=self.slot_offset,
+                PL_OFFSET=self.pl_offset,
                 SV_OFFSET=self.sv_offset,
+                SUB_OFFSET=self.sub_offset,
                 ROW_BYTES=self.row_bytes,
                 WORLD=self.world,
                 BLOCK_CAP=block_cap,

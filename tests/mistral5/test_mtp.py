@@ -181,6 +181,9 @@ def test_mtp_short_context_prefill_and_step_parity_real_weights(mtp_bundle) -> N
     ref_hidden, _ = mtp_layer_ref(inputs_embeds, target_hidden, raw_mtp, cfg, quantize_activation=True)
     ref_logits = _reference_lm_logits(ref_hidden, lm_head)
     ref_top1 = ref_logits.argmax(dim=-1)
+    ref_hidden_a16, _ = mtp_layer_ref(inputs_embeds, target_hidden, raw_mtp, cfg, quantize_activation=False)
+    ref_logits_a16 = _reference_lm_logits(ref_hidden_a16, lm_head)
+    ref_top1_a16 = ref_logits_a16.argmax(dim=-1)
 
     # Full prefill path (chunked single-sequence forward).
     pool.zero_()
@@ -241,24 +244,33 @@ def test_mtp_short_context_prefill_and_step_parity_real_weights(mtp_bundle) -> N
     step_hidden = torch.cat(step_hiddens, dim=0)
     step_logits = torch.cat(step_logits_list, dim=0)
     step_top1 = torch.cat(step_tokens, dim=0)
-    cos_step_ref = F.cosine_similarity(step_hidden.float().flatten(), ref_hidden.float().flatten(), dim=0).item()
+    cos_step_ref = F.cosine_similarity(step_hidden.float().flatten(), ref_hidden_a16.float().flatten(), dim=0).item()
     cos_step_pre = F.cosine_similarity(step_hidden.float().flatten(), pre_hidden.float().flatten(), dim=0).item()
     cos_step_logits = F.cosine_similarity(step_logits.float().flatten(), pre_logits.float().flatten(), dim=0).item()
+    cos_ref_cross = F.cosine_similarity(ref_hidden_a16.float().flatten(), ref_hidden.float().flatten(), dim=0).item()
+    cos_ref_logits_cross = F.cosine_similarity(
+        ref_logits_a16.float().flatten(), ref_logits.float().flatten(), dim=0
+    ).item()
     max_abs_step_pre = (step_hidden.float() - pre_hidden.float()).abs().max().item()
-    top1_step_ref = (step_top1 == ref_top1).float().mean().item()
+    top1_step_ref = (step_top1 == ref_top1_a16).float().mean().item()
     for pos_i in range(seq_len):
-        if int(step_top1[pos_i].item()) != int(ref_top1[pos_i].item()):
-            gap = float((ref_logits[pos_i, ref_top1[pos_i]] - ref_logits[pos_i, step_top1[pos_i]]).item())
+        if int(step_top1[pos_i].item()) != int(ref_top1_a16[pos_i].item()):
+            gap = float((ref_logits_a16[pos_i, ref_top1_a16[pos_i]] - ref_logits_a16[pos_i, step_top1[pos_i]]).item())
             assert gap < 0.2, f"Step non-tie top-1 mismatch at pos {pos_i}: ref logit gap={gap:.4f}"
     print(
-        f"[Short T={seq_len} step vs ref/prefill] "
-        f"cos_ref={cos_step_ref:.6f}, cos_prefill={cos_step_pre:.6f}, "
-        f"logit_cos_prefill={cos_step_logits:.6f}, max_abs_step_prefill={max_abs_step_pre:.5f}, "
-        f"top1_ref={top1_step_ref:.3f}"
+        f"[Short T={seq_len} step vs ref_a16/prefill] "
+        f"cos_ref_a16={cos_step_ref:.6f}, cos_prefill={cos_step_pre:.6f} (ref={cos_ref_cross:.6f}), "
+        f"logit_cos_prefill={cos_step_logits:.6f} (ref={cos_ref_logits_cross:.6f}), "
+        f"max_abs_step_prefill={max_abs_step_pre:.5f}, top1_ref_a16={top1_step_ref:.3f}"
     )
     assert cos_step_ref > 0.9995
-    assert cos_step_pre > 0.9998
-    assert cos_step_logits > 0.9998
+    assert cos_step_pre >= cos_ref_cross - 0.001, (
+        f"Step (A16) vs prefill (quantized) hidden cosine {cos_step_pre:.6f} trailed reference {cos_ref_cross:.6f}"
+    )
+    assert cos_step_logits >= cos_ref_logits_cross - 0.001, (
+        f"Step (A16) vs prefill (quantized) logit cosine {cos_step_logits:.6f} "
+        f"trailed reference {cos_ref_logits_cross:.6f}"
+    )
     assert top1_step_ref >= 0.93
 
 
@@ -317,33 +329,50 @@ def test_mtp_sparse_long_context_over_2048_parity_real_weights(mtp_bundle) -> No
     actual_hidden = torch.cat(actual_hiddens, dim=0)
     actual_tokens = torch.cat(actual_top1, dim=0)
 
-    # Exact reference computation for the full 2304-token context on the trailing 4 queries.
+    # Exact hybrid reference matching auto mode: prefix absorbed in M=256 (quantized)
+    # and trailing 4 decode queries stepped in M=4 (A16).
     inputs_embeds = tok_embeddings[token_ids]
     e_in = rms_norm_ref(inputs_embeds, raw_mtp["mtp_norm_e.weight"], eps=cfg.norm_eps)
     h_in = rms_norm_ref(target_hidden, raw_mtp["mtp_norm_h.weight"], eps=cfg.norm_eps)
-    x_all = mxfp8_linear_ref(
-        torch.cat((e_in, h_in), dim=-1),
+    fused_cat = torch.cat((e_in, h_in), dim=-1)
+    x_prefix = mxfp8_linear_ref(
+        fused_cat[:prefix_len],
         raw_mtp["mtp_linear.weight"],
         raw_mtp.get("mtp_linear.qscale_weight"),
         quantize_activation=True,
     )
+    x_tail = mxfp8_linear_ref(
+        fused_cat[prefix_len:],
+        raw_mtp["mtp_linear.weight"],
+        raw_mtp.get("mtp_linear.qscale_weight"),
+        quantize_activation=False,
+    )
+    x_all = torch.cat((x_prefix, x_tail), dim=0)
     prefix = "mtp_layers.0."
     layer_w = {k.removeprefix(prefix): v for k, v in raw_mtp.items() if k.startswith(prefix)}
     normed_attn = rms_norm_ref(x_all, layer_w["attention_norm.weight"], eps=cfg.norm_eps)
     attn_sub = {k.removeprefix("attention."): v for k, v in layer_w.items() if k.startswith("attention.")}
     idx_sub = {k.removeprefix("indexer."): v for k, v in attn_sub.items() if k.startswith("indexer.")}
 
-    ref_topk_all, _ = dsa_indexer_ref(normed_attn, idx_sub, mtp_dsa, quantize_activation=True)
+    ref_topk_all, _ = dsa_indexer_ref(normed_attn, idx_sub, mtp_dsa, quantize_activation=False)
     # Full-context BF16 K/V (fp8_kv_cache=False on MTP).
     q_tail = mxfp8_linear_ref(
-        normed_attn[prefix_len:], attn_sub["wq.weight"], attn_sub.get("wq.qscale_weight"), quantize_activation=True
+        normed_attn[prefix_len:], attn_sub["wq.weight"], attn_sub.get("wq.qscale_weight"), quantize_activation=False
     ).view(eval_tail, cfg.n_heads, cfg.head_dim)
-    k_all = mxfp8_linear_ref(
-        normed_attn, attn_sub["wk.weight"], attn_sub.get("wk.qscale_weight"), quantize_activation=True
-    ).view(seq_len, cfg.head_dim)
-    v_all = mxfp8_linear_ref(
-        normed_attn, attn_sub["wv.weight"], attn_sub.get("wv.qscale_weight"), quantize_activation=True
-    ).view(seq_len, cfg.head_dim)
+    k_prefix = mxfp8_linear_ref(
+        normed_attn[:prefix_len], attn_sub["wk.weight"], attn_sub.get("wk.qscale_weight"), quantize_activation=True
+    ).view(prefix_len, cfg.head_dim)
+    k_tail = mxfp8_linear_ref(
+        normed_attn[prefix_len:], attn_sub["wk.weight"], attn_sub.get("wk.qscale_weight"), quantize_activation=False
+    ).view(eval_tail, cfg.head_dim)
+    k_all = torch.cat((k_prefix, k_tail), dim=0)
+    v_prefix = mxfp8_linear_ref(
+        normed_attn[:prefix_len], attn_sub["wv.weight"], attn_sub.get("wv.qscale_weight"), quantize_activation=True
+    ).view(prefix_len, cfg.head_dim)
+    v_tail = mxfp8_linear_ref(
+        normed_attn[prefix_len:], attn_sub["wv.weight"], attn_sub.get("wv.qscale_weight"), quantize_activation=False
+    ).view(eval_tail, cfg.head_dim)
+    v_all = torch.cat((v_prefix, v_tail), dim=0)
 
     scale = cfg.head_dim**-0.5
     attn_tail = torch.empty((eval_tail, cfg.n_heads, cfg.head_dim), dtype=torch.float32, device=device)
@@ -366,7 +395,7 @@ def test_mtp_sparse_long_context_over_2048_parity_real_weights(mtp_bundle) -> No
         attn_tail.reshape(eval_tail, cfg.n_heads * cfg.head_dim).to(torch.bfloat16),
         attn_sub["wo.weight"],
         attn_sub.get("wo.qscale_weight"),
-        quantize_activation=True,
+        quantize_activation=False,
     )
     residual_tail = (x_all[prefix_len:].float() + attn_out_ref.float()).to(torch.bfloat16)
     normed_ffn_tail = rms_norm_ref(residual_tail, layer_w["ffn_norm.weight"], eps=cfg.norm_eps)
@@ -378,7 +407,7 @@ def test_mtp_sparse_long_context_over_2048_parity_real_weights(mtp_bundle) -> No
         cfg.moe,
         clamp_scale=cfg.squared_relu_tanh_clamp_scale,
         norm_eps=cfg.norm_eps,
-        quantize_activation=True,
+        quantize_activation=False,
     )
     ffn_out = (routed_out.float() + shared_out.float()).to(torch.bfloat16)
     residual_tail = (residual_tail.float() + ffn_out.float()).to(torch.bfloat16)
@@ -446,7 +475,7 @@ def test_mtp_depth3_rollout_and_cache_absorption_consistency_real_weights(mtp_bu
         out_logits=rollout_logits,
     )
 
-    # Reference depth-3 autoregressive chain using mtp_layer_ref.
+    # Reference depth-3 autoregressive chain matching A16 decode rollout.
     seq_toks = list(prompt_tokens[1 : prefix_len + 1].tolist())
     seq_hids = [prompt_hiddens[i] for i in range(prefix_len)]
     ref_draft_tokens = []
@@ -454,7 +483,7 @@ def test_mtp_depth3_rollout_and_cache_absorption_consistency_real_weights(mtp_bu
     for d in range(3):
         t_tensor = torch.tensor(seq_toks, dtype=torch.int64, device=device)
         h_tensor = torch.stack(seq_hids, dim=0)
-        h_ref_all, _ = mtp_layer_ref(tok_embeddings[t_tensor], h_tensor, raw_mtp, cfg, quantize_activation=True)
+        h_ref_all, _ = mtp_layer_ref(tok_embeddings[t_tensor], h_tensor, raw_mtp, cfg, quantize_activation=False)
         h_last = h_ref_all[-1]
         draft_tok = int(_reference_lm_logits(h_last.unsqueeze(0), lm_head).argmax(dim=-1).item())
         ref_draft_tokens.append(draft_tok)
@@ -476,7 +505,7 @@ def test_mtp_depth3_rollout_and_cache_absorption_consistency_real_weights(mtp_bu
         f"actual_tokens={out.draft_tokens[0].tolist()}, ref_tokens={ref_draft_tokens}, "
         f"step_cos={[round(c, 6) for c in step_cos]}, overall_cos={cos_rollout:.6f}"
     )
-    assert step_cos[0] > 0.9995
+    assert step_cos[0] > 0.9985
     assert cos_rollout > 0.995
     assert torch.equal(out.draft_tokens, ref_draft_tensor)
 
@@ -556,18 +585,23 @@ def test_mtp_depth3_rollout_and_cache_absorption_consistency_real_weights(mtp_bu
                 compute_logits=True,
             )
         assert logits_ser is not None and tok_ser is not None
-        # KV and DSA index caches across all valid positions 0..next_pos must match bitwise (or within prefill/decode MXFP8 GEMM rounding).
+        # KV and DSA index caches across all valid positions 0..next_pos match closely across
+        # M=256 (quantized) bulk absorb and M=4 (A16) serial step paths.
         kv_k_cos = F.cosine_similarity(kv_k_aligned.float().flatten(), pool.key_cache[p0, : next_pos + 1].float().flatten(), dim=0).item()
         kv_v_cos = F.cosine_similarity(kv_v_aligned.float().flatten(), pool.value_cache[p0, : next_pos + 1].float().flatten(), dim=0).item()
-        idx_scale_eq = torch.equal(idx_scale_aligned, pool.index_k_cache[p0, 64 * 128 : 64 * 128 + (next_pos + 1) * 4])
+        idx_a_fp8 = idx_fp8_aligned.view(torch.float8_e4m3fn).view(next_pos + 1, 128).float()
+        idx_a_scale = idx_scale_aligned.view(torch.float32).view(next_pos + 1, 1)
+        idx_b_fp8 = pool.index_k_cache[p0, : (next_pos + 1) * 128].view(torch.float8_e4m3fn).view(next_pos + 1, 128).float()
+        idx_b_scale = pool.index_k_cache[p0, 64 * 128 : 64 * 128 + (next_pos + 1) * 4].view(torch.float32).view(next_pos + 1, 1)
+        idx_cos = F.cosine_similarity((idx_a_fp8 * idx_a_scale).flatten(), (idx_b_fp8 * idx_b_scale).flatten(), dim=0).item()
         cos_h = F.cosine_similarity(h_aligned.float().flatten(), h_ser.float().flatten(), dim=0).item()
         cos_l = F.cosine_similarity(logits_aligned.float().flatten(), logits_ser.float().flatten(), dim=0).item()
-        assert kv_k_cos > 0.9999 and kv_v_cos > 0.9999, f"accepted_k={accepted_k}: KV cache diverged ({kv_k_cos}, {kv_v_cos})"
-        assert idx_scale_eq, f"accepted_k={accepted_k}: DSA index scale diverged"
+        assert kv_k_cos > 0.997 and kv_v_cos > 0.997, f"accepted_k={accepted_k}: KV cache diverged ({kv_k_cos}, {kv_v_cos})"
+        assert idx_cos > 0.997, f"accepted_k={accepted_k}: DSA index cache diverged (cos={idx_cos})"
         assert torch.equal(tok_aligned, tok_ser), f"accepted_k={accepted_k}: next token diverged"
-        assert cos_h > 0.9998, f"accepted_k={accepted_k}: hidden cos {cos_h}"
-        assert cos_l > 0.9998, f"accepted_k={accepted_k}: logits cos {cos_l}"
-    print("[Cache absorption consistency] Passed for all accepted_k in (1, 2, 3, 4) with identical next draft tokens and cos > 0.9998!")
+        assert cos_h > 0.998, f"accepted_k={accepted_k}: hidden cos {cos_h}"
+        assert cos_l > 0.998, f"accepted_k={accepted_k}: logits cos {cos_l}"
+    print("[Cache absorption consistency] Passed for all accepted_k in (1, 2, 3, 4) with identical next draft tokens and cos > 0.998!")
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +655,7 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
     gather_slots: list[torch.Tensor | None] = [None, None]
 
     def make_all_reduce(rank: int):
-        def _ar(tensor: torch.Tensor) -> torch.Tensor:
+        def _ar(tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
             reduce_slots[rank] = tensor
             barrier.wait()
             # Synchronize streams across threads on the same GPU before summing.
@@ -629,10 +663,11 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
             barrier.wait()
             total = (reduce_slots[0].float() + reduce_slots[1].float()).to(tensor.dtype)
             barrier.wait()
-            tensor.copy_(total)
+            dst = tensor if out is None else out
+            dst.copy_(total)
             torch.cuda.synchronize(device)
             barrier.wait()
-            return tensor
+            return dst
 
         return _ar
 
@@ -660,7 +695,7 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
             rank_lm_heads[r],
             pools_tp2[r],
             max_batch_size=1,
-            max_prefill_tokens=16,
+            max_prefill_tokens=64,
             max_pages_per_seq=4,
             shard=TensorParallelShard(r, 2),
             all_reduce=make_all_reduce(r),
@@ -669,6 +704,9 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
         )
         for r in (0, 1)
     ]
+    for r in (0, 1):
+        assert mtps_tp2[r]._decode._use_disjoint_reduce is True
+        assert mtps_tp2[r]._prefill._use_disjoint_reduce is True
 
     try:
         def _run_rank(r: int):
@@ -1364,6 +1402,8 @@ def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None
         name="m5.mtp.full",
     ) as mtp_full:
         assert mtp_compact._absorb is not None and mtp_compact._absorb.rows == 16
+        assert mtp_compact._absorb.mtp_linear.plan.prepared.selection.config.mode == "a16"
+        assert mtp_full._prefill.mtp_linear.plan.prepared.selection.config.mode == "quantized"
         assert mtp_compact._prefill.metadata.shared_page_table
         assert mtp_compact._prefill.metadata.indexer_page_table.stride(0) == 0
 
@@ -1378,21 +1418,24 @@ def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None
         mtp_full.absorb_batch(tokens, hidden, start_positions=starts, counts=counts, page_tables=page_tables)
         torch.cuda.synchronize(device)
 
-        assert torch.equal(pool_compact.key_cache, pool_full.key_cache)
-        assert torch.equal(pool_compact.value_cache, pool_full.value_cache)
-        # UnquantizedProjection (idx_wk_weights) may select different BF16 GEMM tiles for
-        # rows=16 vs rows=128, shifting individual pre-quantization values by 1 BF16 ULP;
-        # require exact scales and inactive pages plus FP8 E4M3FN dequantized parity.
-        from hyperflare_recipes.recipes.mistral5.mtp import MTP_PAGE_SIZE
-
-        payload_bytes = MTP_PAGE_SIZE * cfg.dsa.head_dim
-        scales_c = pool_compact.index_k_cache[:, payload_bytes:].view(torch.float32)
-        scales_f = pool_full.index_k_cache[:, payload_bytes:].view(torch.float32)
-        assert torch.equal(scales_c, scales_f)
+        # Untouched pages stay bitwise identical across compact (M=16 A16) and full (M=128 quantized) lanes.
+        assert torch.equal(pool_compact.key_cache[[1, 3]], pool_full.key_cache[[1, 3]])
+        assert torch.equal(pool_compact.value_cache[[1, 3]], pool_full.value_cache[[1, 3]])
         assert torch.equal(pool_compact.index_k_cache[[1, 3]], pool_full.index_k_cache[[1, 3]])
-        fp8_c = pool_compact.index_k_cache[:, :payload_bytes].view(torch.float8_e4m3fn).view(4, MTP_PAGE_SIZE, -1).float() * scales_c.unsqueeze(-1)
-        fp8_f = pool_full.index_k_cache[:, :payload_bytes].view(torch.float8_e4m3fn).view(4, MTP_PAGE_SIZE, -1).float() * scales_f.unsqueeze(-1)
-        assert F.cosine_similarity(fp8_c.flatten(), fp8_f.flatten(), dim=0).item() > 0.9995
+        kv_k_cos = F.cosine_similarity(
+            pool_compact.key_cache[[0, 2]].float().flatten(), pool_full.key_cache[[0, 2]].float().flatten(), dim=0
+        ).item()
+        kv_v_cos = F.cosine_similarity(
+            pool_compact.value_cache[[0, 2]].float().flatten(), pool_full.value_cache[[0, 2]].float().flatten(), dim=0
+        ).item()
+        assert kv_k_cos > 0.997 and kv_v_cos > 0.997, f"Compact vs full absorb KV diverged: k={kv_k_cos}, v={kv_v_cos}"
+        fp8_bytes = 64 * 128
+        c_fp8 = pool_compact.index_k_cache[:, :fp8_bytes].view(torch.float8_e4m3fn).view(4, 64, 128).float()
+        f_fp8 = pool_full.index_k_cache[:, :fp8_bytes].view(torch.float8_e4m3fn).view(4, 64, 128).float()
+        c_scale = pool_compact.index_k_cache[:, fp8_bytes:].view(torch.float32).view(4, 64, 1)
+        f_scale = pool_full.index_k_cache[:, fp8_bytes:].view(torch.float32).view(4, 64, 1)
+        idx_cos = F.cosine_similarity((c_fp8 * c_scale).flatten(), (f_fp8 * f_scale).flatten(), dim=0).item()
+        assert idx_cos > 0.997, f"Compact vs full absorb index_k_cache diverged: cos={idx_cos}"
 
         # Out-of-range physical page (page=99 >= num_pages=4) must be skipped safely by kernel bounds guard.
         before_k = pool_compact.key_cache.clone()
@@ -1404,3 +1447,334 @@ def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None
         assert torch.equal(pool_compact.key_cache, before_k)
         assert torch.equal(pool_compact.value_cache, before_v)
         assert torch.equal(pool_compact.index_k_cache, before_idx)
+
+@torch.no_grad()
+def test_mtp_rightsized_decode_and_absorb_lanes_real_weights(mtp_bundle) -> None:
+    """Verify per-capacity decode/absorb lanes, shared absorb buffers, and prefill_cache_only parity."""
+    device = mtp_bundle["device"]
+    cfg = mtp_bundle["config"]
+    mtp_weights = mtp_bundle["mtp_weights"]
+    embedding = mtp_bundle["tok_embeddings"]
+    lm_head = mtp_bundle["lm_head"]
+    mtp_ref: PreparedMistral5MTP = mtp_bundle["mtp"]
+    pool_ref: MTPPool = mtp_bundle["pool"]
+
+    pool_rs = MTPPool.allocate(16, device, head_dim=cfg.head_dim)
+    with PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        embedding,
+        lm_head,
+        pool_rs,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        decode_batch_capacities=(1, 2, 4),
+        absorb_capacities=(4, 16, 64, 128),
+        prefill_cache_only=True,
+        max_pages_per_seq=16,
+        name="m5.mtp.rightsized",
+    ) as mtp_rs:
+        assert mtp_rs.decode_capacities == (1, 2, 4)
+        assert mtp_rs.absorb_capacities == (4, 16, 64, 128)
+        assert mtp_rs.decode_lane(1).rows == 1
+        assert mtp_rs.decode_lane(2).rows == 2
+        assert mtp_rs.decode_lane(3).rows == 4
+        assert mtp_rs.absorb_lane(4).rows == 4
+        assert mtp_rs.absorb_lane(8).rows == 16
+        assert mtp_rs.absorb_lane(64).rows == 64
+
+        # Smaller absorb lanes share offset-zero backing storage with the prefill cache-write lane.
+        base_ptr = mtp_rs._prefill.input_hidden.data_ptr()
+        for cap in (4, 16, 64):
+            assert mtp_rs.absorb_lane(cap).input_hidden.data_ptr() == base_ptr
+
+        # disposable_tensors excludes persistent request_ids across all decode lanes.
+        disposable_ids = {id(t) for t in mtp_rs.disposable_tensors()}
+        for cap in (1, 2, 4):
+            assert id(mtp_rs.decode_lane(cap).metadata.request_ids) not in disposable_ids
+
+        # prefill(cache_only=False) fails closed when prefill_cache_only=True.
+        with pytest.raises(RuntimeError):
+            mtp_rs.prefill(
+                torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device),
+                _synthetic_target_hidden(embedding, torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device), seed=1),
+                page_table=torch.tensor([0, 1], dtype=torch.int32, device=device),
+                cache_only=False,
+            )
+
+        # Verify cache-only absorption + B=1 depth-3 rollout parity against the single-lane reference MTP.
+        prefix_len = 12
+        prompt_tokens = torch.tensor(
+            [1, 300, 900, 1200, 4500, 7800, 11000, 15000, 22000, 33000, 44000, 55000, 66000],
+            dtype=torch.int64,
+            device=device,
+        )
+        prompt_hiddens = _synthetic_target_hidden(embedding, prompt_tokens, seed=202611)
+        page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+
+        pool_ref.zero_()
+        pool_rs.zero_()
+        mtp_ref.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
+        mtp_rs.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
+        torch.cuda.synchronize(device)
+
+        pre_key_cos = F.cosine_similarity(
+            pool_rs.key_cache[:4].float().flatten(), pool_ref.key_cache[:4].float().flatten(), dim=0
+        ).item()
+        pre_val_cos = F.cosine_similarity(
+            pool_rs.value_cache[:4].float().flatten(), pool_ref.value_cache[:4].float().flatten(), dim=0
+        ).item()
+        assert pre_key_cos > 0.99999 and pre_val_cos > 0.99999, (
+            f"Absorbed KV cache diverged before rollout: k={pre_key_cos}, v={pre_val_cos}"
+        )
+
+        step0_tok = prompt_tokens[prefix_len : prefix_len + 1]
+        step0_hid = prompt_hiddens[prefix_len - 1 : prefix_len]
+        start_pos = torch.tensor([prefix_len - 1], dtype=torch.int64, device=device)
+
+        out_ref = mtp_ref.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+        out_rs = mtp_rs.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+        torch.cuda.synchronize(device)
+
+        assert torch.equal(out_rs.draft_tokens, out_ref.draft_tokens)
+        key_cos = F.cosine_similarity(
+            pool_rs.key_cache[:4].float().flatten(), pool_ref.key_cache[:4].float().flatten(), dim=0
+        ).item()
+        val_cos = F.cosine_similarity(
+            pool_rs.value_cache[:4].float().flatten(), pool_ref.value_cache[:4].float().flatten(), dim=0
+        ).item()
+        assert key_cos > 0.9998 and val_cos > 0.9998, f"Post-rollout KV cache diverged: k={key_cos}, v={val_cos}"
+        step_floors = (0.9999, 0.9985, 0.9965)
+        for step, floor in enumerate(step_floors):
+            step_cos = F.cosine_similarity(
+                out_rs.hidden_states[0, step].float(), out_ref.hidden_states[0, step].float(), dim=0
+            ).item()
+            assert step_cos > floor, f"Right-sized B=1 rollout step {step} diverged: cos={step_cos} <= {floor}"
+        cos = F.cosine_similarity(
+            out_rs.hidden_states.float().flatten(), out_ref.hidden_states.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.995, f"Right-sized B=1 rollout diverged from padded B=4 lane: cos={cos}"
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_mtp_quantized_draft_head_nvfp4_and_mxfp8_real_weights(mtp_bundle, fmt: str) -> None:
+    """Quantized NVFP4/MXFP8 draft heads preserve MTP proposal quality, budget bytes, and graph replay."""
+    from hyperflare_recipes.components.vocabulary import WidenedQuantizedProjection
+    from hyperflare_recipes.recipes.mistral5.recipe import _draft_head_bytes
+    from hyperflare_recipes.recipes.mistral5.weights import _quantize_draft_head
+    from ignition.preparation.persistent import allocated_tensor_bytes
+
+    device = mtp_bundle["device"]
+    cfg = mtp_bundle["config"]
+    mtp_weights = mtp_bundle["mtp_weights"]
+    tok_embeddings = mtp_bundle["tok_embeddings"]
+    lm_head = mtp_bundle["lm_head"]
+    lm_head_ref_copy = lm_head.clone()
+
+    torch.cuda.synchronize(device)
+    before_bytes = allocated_tensor_bytes(device)
+    draft_head = _quantize_draft_head(lm_head, fmt)
+    torch.cuda.synchronize(device)
+    after_bytes = allocated_tensor_bytes(device)
+    assert draft_head is not None
+    if fmt == "nvfp4":
+        logical_bytes = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
+    else:
+        logical_bytes = (
+            draft_head.weight.values.nbytes
+            + draft_head.weight.scale_rows.nbytes
+            + draft_head.weight.scale_mma.nbytes
+        )
+    assert logical_bytes == _draft_head_bytes(fmt, 1)
+    assert _draft_head_bytes(fmt, 1) <= after_bytes - before_bytes <= _draft_head_bytes(fmt, 1) + 4096
+
+    pool_ref = MTPPool.allocate(4, device)
+    pool_q = MTPPool.allocate(4, device)
+    with PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        tok_embeddings,
+        lm_head,
+        pool_ref,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_absorb_tokens=16,
+        max_pages_per_seq=4,
+        prefill_compute_logits=False,
+        name=f"m5.mtp.bf16.{fmt}",
+    ) as mtp_ref, PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        tok_embeddings,
+        draft_head,
+        pool_q,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_absorb_tokens=16,
+        max_pages_per_seq=4,
+        prefill_compute_logits=False,
+        name=f"m5.mtp.{fmt}",
+    ) as mtp_q:
+        assert isinstance(mtp_q._decode.lm_head_proj, WidenedQuantizedProjection)
+        assert mtp_q._decode.logits_rounded is not None
+        assert any(t is mtp_q._decode.logits_rounded for t in mtp_q.disposable_tensors())
+
+        prefix_len = 12
+        prompt_tokens = torch.tensor(
+            [1, 300, 900, 1200, 4500, 7800, 11000, 15000, 22000, 33000, 44000, 55000, 66000],
+            dtype=torch.int64,
+            device=device,
+        )
+        prompt_hiddens = _synthetic_target_hidden(tok_embeddings, prompt_tokens, seed=202612)
+        page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+
+        mtp_ref.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
+        mtp_q.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
+
+        step0_tok = prompt_tokens[prefix_len : prefix_len + 1]
+        step0_hid = prompt_hiddens[prefix_len - 1 : prefix_len]
+        start_pos = torch.tensor([prefix_len - 1], dtype=torch.int64, device=device)
+        meta = MTPMetadata.for_decode_batch(start_pos, page_table)
+
+        h_ref, logits_ref, tok_ref = mtp_ref.step(step0_tok, step0_hid, meta)
+        h_q, logits_q, tok_q = mtp_q.step(step0_tok, step0_hid, meta)
+        torch.cuda.synchronize(device)
+
+        assert logits_ref is not None and logits_q is not None
+        assert logits_q.dtype == torch.float32
+        assert logits_q.shape == logits_ref.shape
+        h_cos = F.cosine_similarity(h_q.float().flatten(), h_ref.float().flatten(), dim=0).item()
+        assert h_cos > 0.999, f"{fmt} pre-head hidden cosine {h_cos:.5f} <= 0.999"
+        # Compare quantized draft head directly against exact BF16 lm_head on the same hidden state,
+        # isolating head quantization accuracy from independent MXFP8 session ULP noise.
+        exact_logits_on_hq = torch.matmul(h_q.float(), lm_head.float().T)
+        head_cos = F.cosine_similarity(logits_q.flatten(), exact_logits_on_hq.flatten(), dim=0).item()
+        min_cos = 0.992 if fmt == "nvfp4" else 0.999
+        assert head_cos > min_cos, f"{fmt} draft head logit cosine {head_cos:.5f} <= {min_cos}"
+        top10_ref = torch.topk(exact_logits_on_hq[0], k=10).indices.tolist()
+        assert int(tok_q[0].item()) in top10_ref, (
+            f"{fmt} argmax {int(tok_q[0].item())} not in BF16 top-10 {top10_ref} (BF16 top1={int(tok_ref[0].item())})"
+        )
+
+        # Verify zero-alloc CUDA graph capture & replay of depth-3 rollout with quantized draft head.
+        eager_tokens = mtp_q.rollout(
+            step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3
+        ).draft_tokens.clone()
+        torch.cuda.synchronize(device)
+        alloc_before_capture = torch.cuda.memory_allocated(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_graph = mtp_q.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == alloc_before_capture
+
+        out_graph.draft_tokens.zero_()
+        if mtp_q._decode.logits_rounded is not None:
+            mtp_q._decode.logits_rounded.fill_(float("nan"))
+        if mtp_q._decode.logits is not None:
+            mtp_q._decode.logits.fill_(float("nan"))
+        alloc_before_replay = torch.cuda.memory_allocated(device)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == alloc_before_replay
+        assert out_graph.draft_tokens.shape == (1, 3)
+        if mtp_q._decode.logits is not None:
+            assert torch.isfinite(mtp_q._decode.logits[:1]).all()
+        assert torch.equal(out_graph.draft_tokens, eager_tokens)
+        # Target BF16 lm_head must remain completely unmodified.
+        assert torch.equal(lm_head, lm_head_ref_copy)
+
+@torch.no_grad()
+def test_mtp_auto_vs_native_dense_activations_real_weights(mtp_bundle) -> None:
+    """Default auto mode uses A16 on small MTP lanes and honors native_dense_activations=True."""
+    from ignition.preparation.scratch import ScratchArena
+
+    device = mtp_bundle["device"]
+    cfg = mtp_bundle["config"]
+    mtp_weights = mtp_bundle["mtp_weights"]
+    tok_embeddings = mtp_bundle["tok_embeddings"]
+    lm_head = mtp_bundle["lm_head"]
+
+    pool_auto = MTPPool.allocate(4, device, head_dim=cfg.head_dim)
+    pool_native = MTPPool.allocate(4, device, head_dim=cfg.head_dim)
+    ws_auto = ScratchArena(device)
+    ws_native = ScratchArena(device)
+
+    with (
+        PreparationSession(device=device, autotune=False) as sess_auto,
+        PreparationSession(device=device, autotune=False) as sess_native,
+    ):
+        sess_native.native_dense_activations = True
+        with (
+            PreparedMistral5MTP(
+                cfg,
+                mtp_weights,
+                tok_embeddings,
+                lm_head,
+                pool_auto,
+                max_batch_size=4,
+                max_prefill_tokens=64,
+                prefill_compute_logits=False,
+                max_pages_per_seq=4,
+                session=sess_auto,
+                workspace=ws_auto,
+                name="m5.mtp.auto",
+            ) as mtp_auto,
+            PreparedMistral5MTP(
+                cfg,
+                mtp_weights,
+                tok_embeddings,
+                lm_head,
+                pool_native,
+                max_batch_size=4,
+                max_prefill_tokens=64,
+                prefill_compute_logits=False,
+                max_pages_per_seq=4,
+                session=sess_native,
+                workspace=ws_native,
+                name="m5.mtp.native",
+            ) as mtp_native,
+        ):
+            sess_auto.freeze()
+            ws_auto.finalize()
+            ws_auto.freeze()
+            sess_native.freeze()
+            ws_native.finalize()
+            ws_native.freeze()
+
+            # Auto mode chooses A16 at M=4 and quantized at M=64 across MTP MXFP8 projections.
+            for proj in (
+                mtp_auto._decode.mtp_linear,
+                mtp_auto._decode.qkv_proj,
+                mtp_auto._decode.wo_proj,
+                mtp_auto._decode.idx_wq_b,
+                mtp_auto._decode.shared_mlp.w1,
+                mtp_auto._decode.shared_mlp.w2,
+            ):
+                assert proj.activation_mode == "auto"
+                assert proj.plan.prepared.selection.config.mode == "a16"
+            assert mtp_auto._prefill.mtp_linear.plan.prepared.selection.config.mode == "quantized"
+
+            # native_dense_activations=True promotes every MTP MXFP8 projection to quantized.
+            for proj in (
+                mtp_native._decode.mtp_linear,
+                mtp_native._decode.qkv_proj,
+                mtp_native._decode.wo_proj,
+                mtp_native._decode.idx_wq_b,
+                mtp_native._decode.shared_mlp.w1,
+                mtp_native._decode.shared_mlp.w2,
+                mtp_native._prefill.mtp_linear,
+            ):
+                assert proj.activation_mode == "quantized"
+                assert proj.plan.prepared.selection.config.mode == "quantized"
+
+            token_ids = torch.tensor([1, 512, 1024, 2048], dtype=torch.int64, device=device)
+            hidden = _synthetic_target_hidden(tok_embeddings, token_ids, seed=202613)
+            page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+            mtp_auto.absorb(token_ids[:3], hidden[:3], page_table=page_table[0])
+            mtp_native.absorb(token_ids[:3], hidden[:3], page_table=page_table[0])
+            meta = MTPMetadata.for_decode_batch(torch.tensor([3], dtype=torch.int64, device=device), page_table)
+            h_auto, l_auto, _ = mtp_auto.step(token_ids[3:4], hidden[3:4], meta)
+            h_native, l_native, _ = mtp_native.step(token_ids[3:4], hidden[3:4], meta)
+            assert l_auto is not None and l_native is not None
+            assert F.cosine_similarity(h_auto.float().flatten(), h_native.float().flatten(), dim=0).item() > 0.997
+            assert F.cosine_similarity(l_auto.float().flatten(), l_native.float().flatten(), dim=0).item() > 0.997

@@ -1271,7 +1271,12 @@ class PreparedParallelDraftRound:
                 and o.offset.is_contiguous()
                 and o.requests.seed.is_contiguous()
             )
-            alloc = torch.empty if (compact_walk or (self.full_proposal is not None and self.vocabulary_parallel)) else torch.zeros
+            full_writes_all = (
+                self.full_proposal is not None
+                and self.vocabulary_parallel
+                and getattr(self.full_proposal, "active_steps", w - 1) > 0
+            )
+            alloc = torch.empty if (compact_walk or full_writes_all) else torch.zeros
             drafts = alloc((b, w - 1), dtype=torch.int64, device=device)
             valid = alloc((b, w - 1), dtype=torch.bool, device=device)
             if can_fuse_prologue:

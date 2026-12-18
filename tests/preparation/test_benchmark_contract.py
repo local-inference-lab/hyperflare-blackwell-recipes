@@ -141,7 +141,10 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.paged_tma": {"PreparedTma": 1},
     "components.peer_record_gather": {"PreparedPeerRecordGather": 1},
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
-    "components.row_ownership": {"PreparedCandidateOwnerStage": 1},
+    "components.row_ownership": {
+        "PreparedCandidateOwnerStage": 1,
+        "PreparedOwnedRowAllGather": 1,
+    },
     "components.row_topk": {"PreparedRowTopK": 1},
     "components.sm103_mhc_overlap": {
         "FastRMSNormF8:op_plan": 1,

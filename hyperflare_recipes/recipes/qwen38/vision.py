@@ -16,6 +16,8 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 from ignition.preparation.rebuild_manifest import weight_container
 
+from .geometry import SUPPORTED_VISION_GEOMETRIES
+
 
 @dataclass(frozen=True)
 class VisionMetadata:
@@ -51,16 +53,29 @@ class VisionScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches: int, device: torch.device, out_hidden_size: int = 2560) -> VisionScratch:
+    def allocate(
+        cls,
+        patches: int,
+        device: torch.device,
+        out_hidden_size: int = 2560,
+        *,
+        hidden_size: int = 1152,
+        num_heads: int = 16,
+        intermediate_size: int = 4304,
+    ) -> VisionScratch:
         if patches <= 0 or patches % 4:
             raise ValueError("vision patch capacity must be positive and divisible by four")
+        if (type(hidden_size) is not int or type(num_heads) is not int or type(intermediate_size) is not int
+                or hidden_size <= 0 or num_heads <= 0 or intermediate_size <= 0 or hidden_size % num_heads):
+            raise ValueError("vision scratch requires positive widths and head count dividing hidden_size")
+        head_dim = hidden_size // num_heads
         def zeros(*shape):
             return torch.zeros(shape, device=device, dtype=torch.bfloat16)
-        hidden, projected = (zeros(patches, 1152) for _ in range(2))
-        query, key, value = (zeros(patches, 16, 72) for _ in range(3))
-        return cls(zeros(patches, 1536), hidden, zeros(patches, 3456), query, key, value,
-                   zeros(patches, 1152), projected, zeros(patches, 4304),
-                   zeros(patches // 4, 4608), zeros(patches // 4, out_hidden_size))
+        hidden, projected = (zeros(patches, hidden_size) for _ in range(2))
+        query, key, value = (zeros(patches, num_heads, head_dim) for _ in range(3))
+        return cls(zeros(patches, 1536), hidden, zeros(patches, 3 * hidden_size), query, key, value,
+                   zeros(patches, hidden_size), projected, zeros(patches, intermediate_size),
+                   zeros(patches // 4, hidden_size * 4), zeros(patches // 4, out_hidden_size))
 
     def rows(self, patches: int) -> VisionScratch:
         if patches <= 0 or patches % 4 or patches > self.patches.shape[0]:
@@ -160,6 +175,9 @@ class _Attention(torch.nn.Module):
         super().__init__()
         self.scratch = scratch
         self.rope = rope
+        self.num_heads = scratch.query.shape[1]
+        self.head_dim = scratch.query.shape[2]
+        self.hidden_size = scratch.hidden.shape[1]
         self.qkv = _bind_projection(scratch.hidden, weights["qkv"], scratch.qkv,
             session=session, name=f"{name}.qkv", bias=module.qkv.bias, workspace=projection_workspace)
         self.proj = _bind_projection(scratch.attention, weights["proj"], scratch.projected,
@@ -175,7 +193,7 @@ class _Attention(torch.nn.Module):
                 name=name, math_mode=attention_math_mode)
 
     def forward(self, hidden_states, cu_seqlens, position_embeddings=None, **kwargs):
-        projected = self.qkv(hidden_states).view(-1, 3, 16, 72)
+        projected = self.qkv(hidden_states).view(-1, 3, self.num_heads, self.head_dim)
         rope = self.rope
         if rope is None:
             from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb_vision
@@ -184,7 +202,7 @@ class _Attention(torch.nn.Module):
         query = query.contiguous()
         key = key.contiguous()
         value = projected[:, 2].contiguous()
-        return self.proj(self.attention(query, key, value, cu_seqlens).view(-1, 1152))
+        return self.proj(self.attention(query, key, value, cu_seqlens).view(-1, self.hidden_size))
 
 
 class PreparedVision:
@@ -206,8 +224,18 @@ class PreparedVision:
         if math_mode not in ("flash", "eager_bf16", "torch_flash"):
             raise ValueError(f"unknown vision math mode {math_mode!r}")
         config = module.config
-        if (config.hidden_size, config.num_heads, config.intermediate_size, config.depth) != (1152, 16, 4304, 27):
+        if (config.hidden_size, config.num_heads, config.intermediate_size, config.depth) not in SUPPORTED_VISION_GEOMETRIES:
             raise ValueError("vision geometry differs from the checkpoint contract")
+        if getattr(config, "spatial_merge_size", 2) != 2:
+            raise ValueError("vision spatial_merge_size must be 2")
+        head_dim = config.hidden_size // config.num_heads
+        merger_width = config.hidden_size * 4
+        if (scratch.hidden.shape[1] != config.hidden_size
+                or scratch.qkv.shape[1] != 3 * config.hidden_size
+                or tuple(scratch.query.shape[1:]) != (config.num_heads, head_dim)
+                or scratch.intermediate.shape[1] != config.intermediate_size
+                or scratch.merger_intermediate.shape[1] != merger_width):
+            raise ValueError("vision scratch geometry differs from the vision module configuration")
         if scratch.output.shape[1] != config.out_hidden_size:
             raise ValueError(f"vision scratch output width {scratch.output.shape[1]} differs from"
                              f" the module out_hidden_size {config.out_hidden_size}")
@@ -243,7 +271,7 @@ class PreparedVision:
                     weights.projections[f"{prefix}.mlp.{key}"], destination, session=session,
                     name=f"{name}.blocks.{i}.mlp.{key}", activation_mode="a16", bias=original.bias,
                     workspace=projection_workspace)))
-        for key, source, destination in (("linear_fc1", scratch.hidden.view(capacity // 4, 4608), scratch.merger_intermediate),
+        for key, source, destination in (("linear_fc1", scratch.hidden.view(capacity // 4, merger_width), scratch.merger_intermediate),
                                          ("linear_fc2", scratch.merger_intermediate, scratch.output)):
             original = getattr(module.merger, key)
             setattr(module.merger, key, _Linear(_bind_projection(source,
