@@ -1163,14 +1163,14 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
-@pytest.mark.parametrize("accepted_len", [0, 1, 2])
+@pytest.mark.parametrize("accepted_len", [0, 1, 2, 3, 4, 5, 6, 7])
 def test_rollback_conv_tail_inplace_vs_copy_parity_cuda(accepted_len: int) -> None:
-    """In-place rollback (including k == 1 fast path) matches cross-slot copy and snapshot layout."""
+    """In-place rollback (k=0..7, including k == 1 fast path) matches cross-slot copy and snapshot layout."""
     from hyperflare_recipes.recipes.mistral5.speculative_state import _rollback_conv_tail_32l_kernel
 
     device = torch.device("cuda")
     torch.manual_seed(1 + accepted_len)
-    slots, conv_dim, width = 4, 128, 6
+    slots, conv_dim, width = 4, 128, 10
     state_in = torch.randn((slots, conv_dim, width), dtype=torch.bfloat16, device=device)
     state_copy = state_in.clone()
     snapshot = torch.randn((1, 1, 3, conv_dim), dtype=torch.bfloat16, device=device)
@@ -1193,7 +1193,7 @@ def test_rollback_conv_tail_inplace_vs_copy_parity_cuda(accepted_len: int) -> No
             snapshot.stride(2),
             NUM_LAYERS=1,
             MAX_SEQS=1,
-            MAX_WIDTH=4,
+            MAX_WIDTH=8,
             CONV_DIM=conv_dim,
             STATE_LEN=3,
             POS_STRIDE=state.stride(2),
@@ -1323,18 +1323,38 @@ def test_preparation_config_max_draft_tokens_up_to_7_cpu() -> None:
         PreparationConfig(parameters=params_8)
 
 
+def test_w2_weight_and_decoder_fused_mxfp8_gating_cpu() -> None:
+    """BF16 Tensor weights and non-CUDA devices never enable fused MXFP8 scratch elision."""
+    from hyperflare_recipes.recipes.mistral5.decoder import decoder_weights_support_fused_w2_mxfp8
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights, w2_weight_supports_fused_mxfp8
+
+    bf16_w2 = torch.zeros((256, 512), dtype=torch.bfloat16)
+    assert w2_weight_supports_fused_mxfp8(bf16_w2, "cpu", 512) is False
+    assert w2_weight_supports_fused_mxfp8(bf16_w2, "cuda:0", 512) is False
+
+    cfg = _tiny_mistral5_config()
+    fake_weights = SimpleNamespace(
+        config=cfg,
+        shard=TensorParallelShard(0, 1),
+        blocks=(SimpleNamespace(ffn=UngatedMLPWeights(w1=bf16_w2, w2=bf16_w2)),),
+    )
+    assert decoder_weights_support_fused_w2_mxfp8(fake_weights, "cpu") is False
+    assert decoder_weights_support_fused_w2_mxfp8(fake_weights, "cuda:0") is False
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
 def test_wide_residual_num_warps_32_parity_cuda() -> None:
-    """32-warp wide_residual prefill kernel matches 16-warp outputs on CUDA."""
+    """32-warp wide_residual prefill kernel matches 16-warp BF16 and MXFP8 outputs on CUDA."""
     from hyperflare_recipes.recipes.mistral5.wide_residual import (
         PreparedWideWriteDualRead,
         write_and_dual_read_norm,
     )
 
     dev = torch.device("cuda:0")
+    torch.manual_seed(0)
     tokens, num_streams, hidden = 1024, 3, 3072
     streams = torch.randn((tokens, num_streams, hidden), dtype=torch.bfloat16, device=dev)
     upd = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=dev)
@@ -1357,12 +1377,34 @@ def test_wide_residual_num_warps_32_parity_cuda() -> None:
         emit_mxfp8_1=True,
     )
     assert pw.options["num_warps"] == 32
-    ns32, (o1_32, _), (o2_32, _) = write_and_dual_read_norm(
+    ns32, (o1_32, mx1_32), (o2_32, _) = write_and_dual_read_norm(
         streams, upd, wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
     )
-    ns16, (o1_16, _), (o2_16, _) = write_and_dual_read_norm(
+    ns16, (o1_16, mx1_16), (o2_16, _) = write_and_dual_read_norm(
         streams[:512], upd[:512], wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
     )
     assert torch.equal(ns32[:512], ns16)
     assert (o1_32[:512] - o1_16).abs().max().item() <= 0.032
     assert (o2_32[:512] - o2_16).abs().max().item() <= 0.032
+    assert mx1_32 is not None and mx1_16 is not None
+
+    def _dequant(mx, n_rows: int) -> torch.Tensor:
+        scales = torch.pow(2.0, mx.scale_rows[:n_rows].to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
+        return mx.values[:n_rows].to(torch.float32) * scales
+
+    dq32 = _dequant(mx1_32, 512)
+    dq16 = _dequant(mx1_16, 512)
+    assert torch.allclose(dq32, dq16, atol=0.125, rtol=0.0625)
+    # Exercise a non-128-multiple row count with 32 warps (1030 rows -> padded to 1152).
+    streams_pad = torch.cat((streams, streams[:6]), dim=0)
+    upd_pad = torch.cat((upd, upd[:6]), dim=0)
+    _, (_, mx_pad), _ = write_and_dual_read_norm(
+        streams_pad, upd_pad, wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
+    )
+    assert mx_pad is not None
+    k_tiles = hidden // 128
+    mma = mx_pad.scale_mma.view(-1)
+    for r in range(1030, 1152):
+        for g in range(k_tiles * 4):
+            off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
+            assert int(mma[off].item()) == 127

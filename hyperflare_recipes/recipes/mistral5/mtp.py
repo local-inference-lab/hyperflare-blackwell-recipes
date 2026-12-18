@@ -56,7 +56,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import DSAConfig, Mistral5Config, MTPConfig
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
 
 if TYPE_CHECKING:
@@ -1250,11 +1250,15 @@ class _MTPLane(_MTPCacheWriteLane):
             dim,
             shared_inter,
             device,
-            allocate_w2_mx=uses_quantized_dense_activation(
-                rows,
-                activation_mode=activation_mode,
-                session=session,
-                device=device,
+            allocate_w2_mx=(
+                workspace is not None
+                and w2_weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+                and uses_quantized_dense_activation(
+                    rows,
+                    activation_mode=activation_mode,
+                    session=session,
+                    device=device,
+                )
             ),
         )
         self.output_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
@@ -1537,8 +1541,8 @@ class _MTPLane(_MTPCacheWriteLane):
             self.routed_out,
             self.shared_scratch.projected,
             *(
-                (self.shared_scratch.intermediate,)
-                if self.shared_scratch.intermediate is not None
+                (self.shared_mlp.intermediate,)
+                if getattr(self.shared_mlp, "intermediate", None) is not None
                 else ()
             ),
             self.shared_scratch.output,

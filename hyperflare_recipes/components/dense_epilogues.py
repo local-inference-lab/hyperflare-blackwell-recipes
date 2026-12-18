@@ -53,7 +53,6 @@ def uses_quantized_dense_activation(
     activation_mode: str,
     session,
     device: torch.device | str | None = None,
-    min_auto_rows: int = SWIGLU_QUANT_MIN_AUTO_ROWS,
 ) -> bool:
     """Return True when SM120/SM121 dense MXFP8 execution quantizes activations for ``rows``."""
     if activation_mode == "a16":
@@ -65,7 +64,7 @@ def uses_quantized_dense_activation(
     if activation_mode == "auto":
         if bool(getattr(session, "native_dense_activations", False)):
             return True
-        return int(rows) >= min_auto_rows
+        return int(rows) >= SWIGLU_QUANT_MIN_AUTO_ROWS
     return False
 
 # In auto activation mode, M <= 80 admits SM120 NVFP4 A16 TC-GEMV candidates.
@@ -504,8 +503,6 @@ def supports_fused_swiglu_down(
         down_weight, blockscaled.MXFP8LinearWeight
     ):
         return False
-    if sm103_projection.is_sm103(intermediate.device):
-        return False
     if (
         intermediate.ndim != 2
         or output.ndim != 2
@@ -533,6 +530,7 @@ def supports_fused_swiglu_down(
         rows,
         activation_mode=activation_mode,
         session=session,
+        device=intermediate.device,
     ):
         return False
     return blockscaled.supports_swiglu_down_policy(
@@ -1330,8 +1328,6 @@ def supports_fused_act_mxfp8_down(
         or not isinstance(down_weight, blockscaled.MXFP8LinearWeight)
     ):
         return False
-    if sm103_projection.is_sm103(intermediate.device):
-        return False
     if intermediate.device.type == "cuda" and not mxfp8.is_supported(
         intermediate.device
     ):
@@ -1364,6 +1360,7 @@ def supports_fused_act_mxfp8_down(
         rows,
         activation_mode=activation_mode,
         session=session,
+        device=intermediate.device,
     )
 
 

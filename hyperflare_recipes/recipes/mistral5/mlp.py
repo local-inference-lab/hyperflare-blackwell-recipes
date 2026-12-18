@@ -112,6 +112,21 @@ def _clamped_relu2_mxfp8_kernel(
     tl.store(scale_mma_ptr + sf_offs, e8m0_u8)
 
 
+def w2_weight_supports_fused_mxfp8(
+    w2_weight: Weight | torch.Tensor,
+    device: torch.device | str,
+    width: int,
+) -> bool:
+    """Return True when ``w2_weight`` on ``device`` can consume fused MXFP8 activations."""
+    if torch.device(device).type != "cuda" or width <= 0 or width % 128 != 0:
+        return False
+    if isinstance(w2_weight, torch.Tensor):
+        return False
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(w2_weight, MXFP8LinearWeight) and int(w2_weight.padded_in_features) == width
+
+
 def clamped_relu2(
     x: torch.Tensor,
     clamp_scale: float = 16.0,
@@ -276,19 +291,10 @@ class PreparedUngatedMLP:
         width = int(projected.shape[1])
         self._tokens = tokens
         self._width = width
-        is_mxfp8_w2 = False
-        if source.is_cuda and workspace is not None and not isinstance(w2_weight, torch.Tensor):
-            from b12x.gemm.blockscaled import MXFP8LinearWeight
-
-            is_mxfp8_w2 = (
-                isinstance(w2_weight, MXFP8LinearWeight)
-                and int(w2_weight.padded_in_features) == width
-            )
         self._fuse_w2_mxfp8 = (
-            is_mxfp8_w2
+            workspace is not None
             and tokens > 0
-            and width > 0
-            and width % 128 == 0
+            and w2_weight_supports_fused_mxfp8(w2_weight, source.device, width)
             and uses_quantized_dense_activation(
                 tokens,
                 activation_mode=activation_mode,

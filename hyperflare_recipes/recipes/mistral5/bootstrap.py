@@ -70,10 +70,15 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .attention import MQA_KV_STREAM_PURPOSE
 from .config import Mistral5Config
 from .contract import prepare as prepare_contract
-from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
+from .decoder import (
+    DecoderScratch,
+    DecoderWorkspaces,
+    Mistral5Metadata,
+    PreparedMistral5Decoder,
+    decoder_weights_support_fused_w2_mxfp8,
+)
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
@@ -886,13 +891,14 @@ class _SpeculativeContext:
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
-        verify_w2_mx = uses_quantized_dense_activation(
+        weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
+        verify_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
             max_verify_tokens,
             activation_mode="auto",
             session=session,
             device=device,
         )
-        verify_all_fused = uses_quantized_dense_activation(
+        verify_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
             min_verify_tokens,
             activation_mode="auto",
             session=session,
@@ -1717,12 +1723,8 @@ def _prepare_rank_body(
         cleanup.session = session
         workspaces = DecoderWorkspaces.create(device, stream_overlap=config.stream_overlap, runtime=collective)
         session.register_scratch(workspaces.main)
-        aux_streams = [side_streams.side_stream(device, MQA_KV_STREAM_PURPOSE)]
         if config.stream_overlap:
-            aux_streams.append(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
-        if config.mtp:
-            aux_streams.append(side_streams.side_stream(device, "mistral5-spec-state", low_priority=True))
-        session.add_auxiliary_streams(aux_streams)
+            session.add_auxiliary_streams([side_streams.side_stream(device, _SIDE_STREAM_PURPOSE)])
 
         buffers: dict[str, torch.Tensor] = dict(
             inputs.buffers(),
@@ -1858,13 +1860,14 @@ def _prepare_rank_body(
         prefill_stream_overlap = config.stream_overlap and shard.world_size > 1
         max_prefill_cap = max(config.prefill_capacities)
         min_prefill_cap = min(config.prefill_capacities)
-        prefill_w2_mx = uses_quantized_dense_activation(
+        weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
+        prefill_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
             max_prefill_cap,
             activation_mode="auto",
             session=session,
             device=device,
         )
-        prefill_all_fused = uses_quantized_dense_activation(
+        prefill_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
             min_prefill_cap,
             activation_mode="auto",
             session=session,

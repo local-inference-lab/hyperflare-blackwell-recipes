@@ -30,7 +30,7 @@ from .gdp import (
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
@@ -388,6 +388,27 @@ class DecoderScratch:
         )
 
 
+def decoder_weights_support_fused_w2_mxfp8(
+    weights: Mistral5Weights,
+    device: torch.device | str,
+) -> bool:
+    """Return True when every dense FFN and shared-expert w2 in ``weights`` supports fused MXFP8."""
+    if torch.device(device).type != "cuda":
+        return False
+    world_size = int(weights.shard.world_size)
+    dense_width = int(weights.config.hidden_dim) // world_size
+    shared_width = int(weights.config.moe.shared_intermediate_dim) // world_size
+    for block in weights.blocks:
+        ffn = block.ffn
+        if isinstance(ffn, UngatedMLPWeights):
+            if not w2_weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
+                return False
+        elif isinstance(ffn, LatentMoEWeights):
+            if not w2_weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
+                return False
+    return True
+
+
 def _decoder_moe_reserve_sms(
     *,
     stream_overlap: bool,
@@ -501,11 +522,15 @@ class PreparedMistral5Decoder:
             collective_sms=collective_sms,
         )
 
-        use_fused_mxfp8 = uses_quantized_dense_activation(
-            self.tokens,
-            activation_mode=activation_mode,
-            session=session,
-            device=self.device,
+        use_fused_mxfp8 = (
+            workspace is not None
+            and decoder_weights_support_fused_w2_mxfp8(weights, self.device)
+            and uses_quantized_dense_activation(
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
         )
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         self.scratch = (
