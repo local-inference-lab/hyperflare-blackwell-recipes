@@ -51,6 +51,7 @@ from hyperflare_recipes.components.linear import (
 )
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.vocabulary import WidenedQuantizedProjection
 from hyperflare_recipes.components.weights import prepare_experts_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -1244,6 +1245,30 @@ class _MTPCacheWriteLane:
         )
 
 
+def _lm_head_out_features(lm_head: object) -> int:
+    """Return local vocabulary row count for a BF16 tensor or packed b12x vocabulary head."""
+    if isinstance(lm_head, torch.Tensor):
+        return int(lm_head.shape[0])
+    out_features = getattr(lm_head, "out_features", None)
+    if isinstance(out_features, int):
+        return out_features
+    raise TypeError(f"unsupported MTP lm_head weight type: {type(lm_head).__name__}")
+
+
+def _lm_head_device(lm_head: object) -> torch.device:
+    """Return device for a BF16 tensor or packed b12x vocabulary head."""
+    if isinstance(lm_head, torch.Tensor):
+        return lm_head.device
+    values = getattr(lm_head, "values", None)
+    if isinstance(values, torch.Tensor):
+        return values.device
+    inner = getattr(lm_head, "weight", None)
+    inner_values = None if inner is None else getattr(inner, "values", None)
+    if isinstance(inner_values, torch.Tensor):
+        return inner_values.device
+    raise TypeError(f"unsupported MTP lm_head weight type: {type(lm_head).__name__}")
+
+
 class _MTPLane(_MTPCacheWriteLane):
     """Fixed-capacity prepared MTP execution lane (decode batch or prefill chunk)."""
 
@@ -1259,7 +1284,7 @@ class _MTPLane(_MTPCacheWriteLane):
         weights: MTPWeights,
         prepared_experts: PreparedExperts,
         tok_embeddings: torch.Tensor,
-        lm_head: torch.Tensor | None,
+        lm_head: object | None,
         pool: MTPPool,
         shard: TensorParallelShard,
         session: PreparationSession,
@@ -1426,17 +1451,43 @@ class _MTPLane(_MTPCacheWriteLane):
         )
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
+        self.logits_rounded: torch.Tensor | None = None
         if lm_head is not None:
-            local_vocab = int(lm_head.shape[0])
+            local_vocab = _lm_head_out_features(lm_head)
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
             self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
-            self.lm_head_proj: UnquantizedProjection | None = UnquantizedProjection(
-                self.output_hidden,
-                lm_head,
-                self.logits,
-                session=session,
-                name=f"{name}.lm_head",
-            )
+            if isinstance(lm_head, torch.Tensor):
+                self.lm_head_proj: UnquantizedProjection | QuantizedProjection | WidenedQuantizedProjection | None = (
+                    UnquantizedProjection(
+                        self.output_hidden,
+                        lm_head,
+                        self.logits,
+                        session=session,
+                        name=f"{name}.lm_head",
+                    )
+                )
+            elif logits_dtype == torch.float32:
+                self.logits_rounded = torch.zeros((rows, local_vocab), dtype=torch.bfloat16, device=device)
+                self.lm_head_proj = WidenedQuantizedProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
+                    activation_mode="a16",
+                    workspace=workspace,
+                    rounded=self.logits_rounded,
+                )
+            else:
+                self.lm_head_proj = QuantizedProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
+                    activation_mode="a16",
+                    workspace=workspace,
+                )
             self.draft_tokens_step: torch.Tensor | None = torch.zeros((rows,), dtype=torch.int64, device=device)
         else:
             self.logits = None
@@ -1645,6 +1696,7 @@ class _MTPLane(_MTPCacheWriteLane):
             self.shared_scratch.output,
             self.reduced_shared_out,
             self.output_hidden,
+            self.logits_rounded,
             self.logits,
             self.draft_tokens_step,
             # Exclude metadata.request_ids: initialized once to arange(rows) for decode and never rewritten per call.
@@ -1843,7 +1895,7 @@ class PreparedMistral5MTP:
         config: Mistral5Config,
         weights: MTPWeights,
         tok_embeddings: torch.Tensor,
-        lm_head: torch.Tensor | None,
+        lm_head: object | None,
         pool: MTPPool,
         *,
         max_batch_size: int = 8,
@@ -1914,7 +1966,7 @@ class PreparedMistral5MTP:
             raise ValueError("TP > 1 PreparedMistral5MTP requires an explicit all_reduce callback")
         if tok_embeddings.device != pool.device:
             raise ValueError("tok_embeddings must reside on the MTPPool device")
-        if lm_head is not None and lm_head.device != pool.device:
+        if lm_head is not None and _lm_head_device(lm_head) != pool.device:
             raise ValueError("lm_head must reside on the MTPPool device")
 
         self.config = config

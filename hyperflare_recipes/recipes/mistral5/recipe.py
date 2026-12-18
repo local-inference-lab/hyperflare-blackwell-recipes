@@ -11,13 +11,19 @@ from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.parameters import (
+    ParameterContext,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
+from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
+    NativeDenseActivationsParameters,
+    StreamOverlapParameters,
+    mxfp8_packed_bytes,
+)
 
 # Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
 _VISION_BYTES = 3_339_231_232
@@ -28,6 +34,8 @@ _GRAPH_BYTES = 4 << 30
 # Logical 64-token page bytes: 8 Sparse MQA FP8 KV + scale + DSA index planes (+ MTP BF16 KV + index when speculating).
 _PLAIN_PAGE_BYTES = 337_920
 _SPECULATIVE_PAGE_BYTES = 411_904
+_VOCAB_SIZE = 262_144
+_HIDDEN_SIZE = 3_072
 
 _CHECKPOINT_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 _CHECKPOINT_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
@@ -35,6 +43,28 @@ _STORED_BYTES = 63_283_851_710
 # Sharded text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
 _DEVICE_BYTES = 59_944_620_478
 _DRAFT_BYTES = 1_878_470_656
+
+
+def _nvfp4_draft_head_bytes(world_size: int) -> int:
+    """Per-rank persistent NVFP4 draft head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
+    local_rows = _VOCAB_SIZE // world_size
+    scale_rows = -(-local_rows // 128) * 128
+    scale_cols = -(-(_HIDDEN_SIZE // 16) // 4) * 4
+    return local_rows * (_HIDDEN_SIZE // 2) + scale_rows * scale_cols + 4
+
+
+def _mxfp8_draft_head_bytes(world_size: int) -> int:
+    """Per-rank persistent MXFP8 draft head bytes (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+    local_rows = _VOCAB_SIZE // world_size
+    return mxfp8_packed_bytes(local_rows, _HIDDEN_SIZE)
+
+
+def _draft_head_bytes(fmt: str, world_size: int) -> int:
+    if fmt == "nvfp4":
+        return _nvfp4_draft_head_bytes(world_size)
+    if fmt == "mxfp8":
+        return _mxfp8_draft_head_bytes(world_size)
+    raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
 
 
 def _rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
@@ -65,6 +95,25 @@ class Mistral5Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_head_choices=("nvfp4", "mxfp8"),
+        draft_head_help_extra=(
+            "adds ~432 MiB / world_size (NVFP4) or ~816 MiB / world_size (MXFP8) per rank "
+            "(~216 MiB or ~408 MiB/rank at TP2)"
+        ),
+    )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        fmt = self.draft_quantization.draft_head_quantization
+        if (
+            fmt is not None
+            and self.speculation is not None
+            and self.speculation.draft_tokens > 0
+            and context.world_size is not None
+        ):
+            weights_bytes += _draft_head_bytes(fmt, context.world_size)
+        return weights_bytes
 
 
 def prepare(

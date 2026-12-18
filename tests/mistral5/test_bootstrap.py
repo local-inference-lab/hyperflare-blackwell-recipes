@@ -2160,3 +2160,144 @@ def test_mtp_collectives_direct_output_and_lane_dispatch_cpu() -> None:
             page_table=torch.zeros((1,), dtype=torch.int32),
             cache_only=False,
         )
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+@pytest.mark.parametrize("fmt", [None, "nvfp4", "mxfp8"])
+def test_draft_head_quantization_parameters_and_weight_budget_cpu(
+    tmp_path,
+    world_size: int,
+    fmt: str | None,
+) -> None:
+    """Opt-in --draft-head-quantization budgets exact NVFP4/MXFP8 bytes and preserves default BF16 behavior."""
+    from hyperflare_recipes.recipes import ResolvedModel
+    from ignition import planning
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        _draft_head_bytes,
+        _mxfp8_draft_head_bytes,
+        _nvfp4_draft_head_bytes,
+    )
+
+    assert RECIPE.parameters.draft_quantization.draft_head_quantization is None
+    assert RECIPE.parameters.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
+
+    # Exact persistent per-rank bytes at TP1/TP2/TP4 for 262,144 x 3,072.
+    assert _nvfp4_draft_head_bytes(1) == 262_144 * 1_536 + 262_144 * 192 + 4
+    assert _nvfp4_draft_head_bytes(2) == 131_072 * 1_536 + 131_072 * 192 + 4
+    assert _nvfp4_draft_head_bytes(4) == 65_536 * 1_536 + 65_536 * 192 + 4
+    assert _mxfp8_draft_head_bytes(1) == 262_144 * 3_072 + 2 * (262_144 * 3_072 // 32)
+    assert _mxfp8_draft_head_bytes(2) == 131_072 * 3_072 + 2 * (131_072 * 3_072 // 32)
+    assert _mxfp8_draft_head_bytes(4) == 65_536 * 3_072 + 2 * (65_536 * 3_072 // 32)
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    configuration = Configuration.load(cfg_path)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    flags = [] if fmt is None else ["--draft-head-quantization", fmt]
+    args = parse_args(["export", "nemochonk-nano", *flags], recipes=(RECIPE,))
+    params = preparation.resolve_parameters(model, args, configuration)
+    assert params.draft_quantization.draft_head_quantization == fmt
+
+    devices = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 5000 Blackwell", f"GPU-{i:04d}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(world_size)
+    )
+    host = preparation.Host(devices, None)
+    gpu_sel = ",".join(str(i) for i in range(world_size))
+    base_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=RECIPE.parameters)
+    plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params)
+    expected_extra = 0 if fmt is None else _draft_head_bytes(fmt, world_size)
+    assert plan.weights_bytes - base_plan.weights_bytes == expected_extra
+    assert plan.to_dict()["speculation"]["draft_head_quantization"] == fmt
+
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=world_size, root=params)
+    if fmt is None:
+        assert "--draft-head-quantization" not in params.reproduction_args(ctx)
+    else:
+        assert "--draft-head-quantization" in params.reproduction_args(ctx)
+        assert fmt in params.reproduction_args(ctx)
+
+    # Disabling speculation rejects --draft-head-quantization cleanly.
+    if fmt is not None:
+        no_mtp_args = parse_args(
+            ["export", "nemochonk-nano", "--no-mtp", "--draft-head-quantization", fmt],
+            recipes=(RECIPE,),
+        )
+        with pytest.raises(UsageError):
+            preparation.resolve_parameters(model, no_mtp_args, configuration)
+
+
+def test_draft_head_quantization_config_weight_container_and_mtp_helpers_cpu() -> None:
+    """PreparationConfig, Mistral5Weights, MTPWeights weight container, and MTP head helpers validate cleanly."""
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights
+    from hyperflare_recipes.recipes.mistral5.mtp import _lm_head_device, _lm_head_out_features
+    from hyperflare_recipes.recipes.mistral5.weights import (
+        MTPWeights,
+        Mistral5Weights,
+        SparseMQAWeights,
+        _quantize_draft_head,
+    )
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+
+    # PreparationConfig validation.
+    params_nvfp4 = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4"),
+    )
+    cfg_ok = PreparationConfig(parameters=params_nvfp4)
+    assert cfg_ok.draft_head_quantization == "nvfp4"
+
+    with pytest.raises(ValueError, match="enabled MTP speculation"):
+        PreparationConfig(parameters=replace(params_nvfp4, speculation=None))
+
+    params_bad = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="fp16"),
+    )
+    with pytest.raises(ValueError, match="draft_head_quantization"):
+        PreparationConfig(parameters=params_bad)
+
+    # Mistral5Weights.load validation before touching safetensors.
+    fake_manifest = SimpleNamespace(config=SimpleNamespace(mtp=None))
+    with pytest.raises(ValueError, match="draft_head_quantization"):
+        Mistral5Weights.load(fake_manifest, "cpu", draft_head_quantization="int4")
+    with pytest.raises(ValueError, match="include_mtp=True"):
+        Mistral5Weights.load(fake_manifest, "cpu", include_mtp=False, draft_head_quantization="nvfp4")
+    assert _quantize_draft_head(torch.empty((64, 128), dtype=torch.bfloat16), None) is None
+
+    # MTPWeights weight_container exposes draft_head for rebuild manifest declaration.
+    dummy_t = torch.zeros((4, 4), dtype=torch.bfloat16)
+    dummy_draft_head = torch.ones((64, 128), dtype=torch.uint8)
+    mtp_w = MTPWeights(
+        norm_e=dummy_t,
+        norm_h=dummy_t,
+        linear=dummy_t,
+        norm=dummy_t,
+        attention_norm=dummy_t,
+        attention=SparseMQAWeights(qkv_proj=dummy_t, wo=dummy_t, indexer=None, q_size=4, kv_size=4, local_q_heads=1),
+        ffn_norm=dummy_t,
+        ffn=UngatedMLPWeights(w1=dummy_t, w2=dummy_t),
+        draft_head=dummy_draft_head,
+    )
+    declared = declare_weights({"mtp": mtp_w}, components={"mtp": "mtp"})
+    views = list(declared_views(declared))
+    assert any(path.endswith("draft_head") and tensor is dummy_draft_head for path, _owner, tensor, _group, _st in views)
+
+    # _lm_head_device and _lm_head_out_features handle BF16 Tensor, NVFP4-shaped, and MXFP8-shaped weights.
+    bf16_w = torch.zeros((128, 256), dtype=torch.bfloat16)
+    nvfp4_like = SimpleNamespace(values=torch.zeros((128, 128), dtype=torch.uint8), out_features=128)
+    mxfp8_like = SimpleNamespace(
+        weight=SimpleNamespace(values=torch.zeros((128, 256), dtype=torch.uint8)),
+        out_features=128,
+    )
+    for w in (bf16_w, nvfp4_like, mxfp8_like):
+        assert _lm_head_out_features(w) == 128
+        assert _lm_head_device(w) == torch.device("cpu")
+    with pytest.raises(TypeError):
+        _lm_head_out_features(object())
+    with pytest.raises(TypeError):
+        _lm_head_device(object())
