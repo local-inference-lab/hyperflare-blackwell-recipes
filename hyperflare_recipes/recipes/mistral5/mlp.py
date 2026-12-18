@@ -178,6 +178,7 @@ class UngatedMLPScratch:
         *,
         buffers=None,
         allocate_w2_mx: bool = False,
+        allocate_intermediate: bool | None = None,
     ) -> UngatedMLPScratch:
         if any(type(value) is not int or value <= 0 for value in (tokens, hidden, intermediate)):
             raise ValueError("UngatedMLPScratch dimensions must be positive integers")
@@ -192,7 +193,8 @@ class UngatedMLPScratch:
             if allocate_w2_mx and intermediate % 128 == 0
             else None
         )
-        inter = None if w2_mx is not None else make(intermediate)
+        need_inter = (w2_mx is None) if allocate_intermediate is None else bool(allocate_intermediate)
+        inter = make(intermediate) if need_inter else None
         return cls(make(intermediate), inter, make(hidden), w2_mx=w2_mx)
 
     def rows(self, tokens: int) -> UngatedMLPScratch:

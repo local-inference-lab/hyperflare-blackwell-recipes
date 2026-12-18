@@ -8,7 +8,8 @@
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from the model card). Default preparation targets concurrency 8 (max
   16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
-  (rectangular shapes capped at 64 tokens).
+  (rectangular shapes capped at 64 tokens; opt-in up to 7 recurrent drafts via
+  `--mtp-draft-tokens`).
 - **Backbone architecture and precision:** 72 sublayers (`n_layers=72`,
   `dim=3072`) fused into 40 blocks combining 32 Gated DeltaProduct (GDP, 24
   heads, `qk_head_dim=128`, `v_head_dim=64`, kernel size 4, 3 Householder
@@ -32,7 +33,9 @@
   main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
   while decode and larger verify batches (`batch * width >= 16`) retain
   side-stream overlap with `max(4, sm_count // 4)` SMs reserved for the paired
-  mixer. Pass `--no-stream-overlap` to serialize routed experts on the main
+  mixer. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
+  and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
+  indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
   stream everywhere.
 - **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
@@ -42,12 +45,17 @@
   omit vision weights and graphs.
 - **Speculation (MTP):** 1-layer Megatron-norm depth-3 Shortcut Latent MoE
   drafter with BF16 Sparse MQA KV cache and FP8 DSA index cache (1-token
-  shifted draft page table). Speculative decode uses a compact accept-absorption
-  lane sized to the maximum speculative token capacity rather than the full
-  prefill lane; the single-row prefill indexer page table uses a zero-stride
-  view. Continuation rows persist GDP recurrent and convolution state, target
-  partial KV pages, and two trailing shifted MTP KV and index pages for prefix
-  snapshot and restore.
+  shifted draft page table), supporting opt-in recurrent drafting up to
+  `max_draft_tokens=7` while keeping `draft_tokens=3` / `token_capacity=64` as
+  the default. Speculative verification shapes share one offset-zero
+  `DecoderScratch` allocation (`verify_scratch_for`), and post-verify GDP state
+  commit/rollback overlaps with MTP absorption on a low-priority
+  `"mistral5-spec-state"` side stream. Speculative decode uses a compact
+  accept-absorption lane sized to the maximum speculative token capacity rather
+  than the full prefill lane; the single-row prefill indexer page table uses a
+  zero-stride view. Continuation rows persist GDP recurrent and convolution
+  state, target partial KV pages, and two trailing shifted MTP KV and index
+  pages for prefix snapshot and restore.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.

@@ -23,6 +23,7 @@ from b12x.preparation import (
     program_cache,
 )
 
+from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
@@ -40,6 +41,7 @@ from .config import DSAConfig, Mistral5Config
 from .pool import PAGE_TOKENS, SparseMQACacheView
 from .weights import DSAIndexerWeights, SparseMQAWeights
 
+MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
 
 
@@ -916,9 +918,30 @@ class PreparedSparseMQA:
             else None
         )
         self._functional_mode = False
+        self._kv_task: side_streams.Task | None = None
+        if (
+            mode == "prefill"
+            and self.indexer is not None
+            and self.tokens >= 256
+            and self.device.type == "cuda"
+        ):
+            def _run_kv_and_query(inputs, outputs) -> None:
+                qkv_in, slots_in = inputs
+                _, query_out = outputs
+                self._write_kv(qkv_in, slots_in)
+                query_out.copy_(qkv_in[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
+
+            self._kv_task = side_streams.register(_run_kv_and_query, MQA_KV_STREAM_PURPOSE, self.device)
+
+    def close(self) -> None:
+        """Deregister Sparse MQA prefill KV-write side-stream task."""
+        if self._kv_task is not None:
+            self._kv_task.close()
+            self._kv_task = None
 
     def functional(self, *, session: PreparationSession) -> PreparedSparseMQA:
         if not self._functional_mode:
+            self.close()
             self._functional_mode = True
             self.proj_qkv.functional(session=session)
             if self.indexer is not None:
@@ -969,9 +992,9 @@ class PreparedSparseMQA:
         meta = self.metadata if metadata is None else metadata
         qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         qkv = self.proj_qkv(source, **qkv_kwargs)
-        self._write_kv(qkv, meta.slots)
 
         if self._functional_mode:
+            self._write_kv(qkv, meta.slots)
             selected = (
                 selected_positions
                 if selected_positions is not None
@@ -987,13 +1010,23 @@ class PreparedSparseMQA:
         if selected_positions is None:
             if self.indexer is None:
                 raise ValueError("Sparse MQA layer without indexer requires selected_positions")
-            selected = self.indexer(source, metadata=meta)
+            if self._kv_task is not None:
+                kv_inputs = (qkv, meta.slots)
+                kv_outputs = (self.cache.key_cache, self.scratch.query)
+                self._kv_task.launch(qkv, kv_inputs, kv_outputs)
+                selected = self.indexer(source, metadata=meta)
+                self._kv_task.join(selected, kv_inputs, kv_outputs)
+            else:
+                self._write_kv(qkv, meta.slots)
+                selected = self.indexer(source, metadata=meta)
+                self.scratch.query.copy_(qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
         else:
+            self._write_kv(qkv, meta.slots)
             selected = selected_positions
             if selected is not self._decl_selected:
                 self._decl_selected.copy_(selected)
+            self.scratch.query.copy_(qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
         self.last_selected_positions = selected
-        self.scratch.query.copy_(qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
         self.attention()
         local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
         return local if self.all_reduce is None else self.all_reduce(local)
@@ -1001,6 +1034,7 @@ class PreparedSparseMQA:
 
 __all__ = [
     "DSAIndexerScratch",
+    "MQA_KV_STREAM_PURPOSE",
     "PreparedDSAIndexer",
     "PreparedSparseMQA",
     "SparseMQAMetadata",

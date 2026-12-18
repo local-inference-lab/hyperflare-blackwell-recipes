@@ -159,7 +159,7 @@ RECIPE = Recipe(
         prefill_chunk=4096,
         speculation=SpeculationParameters(
             draft_tokens=3,
-            max_draft_tokens=3,
+            max_draft_tokens=7,
             token_capacity=64,
         ),
         vision=VisionParameters(),

@@ -271,6 +271,7 @@ class DecoderScratch:
         logit_rows: int | None = None,
         compute_logits: bool = True,
         allocate_w2_mx: bool = False,
+        allocate_intermediate: bool | None = None,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -302,6 +303,7 @@ class DecoderScratch:
             config.hidden_dim // world_size,
             device,
             allocate_w2_mx=allocate_w2_mx,
+            allocate_intermediate=allocate_intermediate,
         )
         reduced_dense_ffn = (
             dense_ffn.output
@@ -325,30 +327,47 @@ class DecoderScratch:
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
             moe=LatentMoEScratch.allocate(
-                tokens, dim, config.moe, device, world_size=world_size, allocate_w2_mx=allocate_w2_mx
+                tokens,
+                dim,
+                config.moe,
+                device,
+                world_size=world_size,
+                allocate_w2_mx=allocate_w2_mx,
+                allocate_intermediate=allocate_intermediate,
             ),
         )
 
-    def rows(self, tokens: int) -> DecoderScratch:
+    def rows(self, tokens: int, *, logit_rows: int | None = None) -> DecoderScratch:
         """Return an offset-zero prefix view of this scratch for a smaller token capacity."""
         if type(tokens) is not int or not 0 < tokens <= self.embed_out.shape[0]:
             raise ValueError("DecoderScratch rows exceed allocated capacity")
         same_sel = self.selected_hidden is self.final_hidden
         final_h = self.final_hidden[:tokens]
-        local_logits = (
-            None
-            if self.local_logits is None
-            else (self.local_logits[:tokens] if same_sel else self.local_logits)
-        )
-        logits = (
-            None
-            if self.logits is None
-            else (
-                local_logits
-                if self.logits is self.local_logits
-                else (self.logits[:tokens] if same_sel else self.logits)
-            )
-        )
+        if logit_rows is None:
+            if same_sel:
+                sel_h = final_h
+                eff_logit_rows: int | None = tokens
+            else:
+                sel_h = self.selected_hidden
+                eff_logit_rows = None
+        else:
+            if type(logit_rows) is not int or not 0 < logit_rows <= self.selected_hidden.shape[0]:
+                raise ValueError("DecoderScratch logit_rows exceed allocated capacity")
+            sel_h = final_h[:logit_rows] if same_sel else self.selected_hidden[:logit_rows]
+            eff_logit_rows = logit_rows
+
+        if eff_logit_rows is None:
+            local_logits = self.local_logits
+            logits = self.logits
+        else:
+            local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]
+            if self.logits is None:
+                logits = None
+            elif self.logits is self.local_logits:
+                logits = local_logits
+            else:
+                logits = self.logits[:eff_logit_rows]
+
         return DecoderScratch(
             embed_out=self.embed_out[:tokens],
             streams=self.streams[:tokens],
@@ -358,7 +377,7 @@ class DecoderScratch:
             ffn_in=self.ffn_in[:tokens],
             ffn_mx=self.ffn_mx.rows(tokens),
             final_hidden=final_h,
-            selected_hidden=final_h if same_sel else self.selected_hidden,
+            selected_hidden=sel_h,
             local_logits=local_logits,
             logits=logits,
             gdp=self.gdp.rows(tokens),
@@ -518,7 +537,7 @@ class PreparedMistral5Decoder:
             HIDDEN_SIZE=config.dim,
             NUM_STREAMS=config.wide_residual.num_residuals,
             BLOCK_SIZE=expand_block,
-            num_warps=_num_warps_for_block(expand_block),
+            num_warps=_num_warps_for_block(expand_block, self.tokens),
         )
         self._expand_compiled = prepare_triton(
             _expand_embedding_kernel,
@@ -1018,10 +1037,12 @@ class PreparedMistral5Decoder:
         return logits, final_hidden
 
     def close(self) -> None:
-        """Deregister side-stream closures so deleted decoders release pinned MoE weights."""
+        """Deregister side-stream closures so deleted decoders release pinned MoE and MQA tasks."""
         for block in self.blocks:
             if block.routed_task is not None:
                 block.routed_task.close()
+            if hasattr(block.mixer, "close"):
+                block.mixer.close()
 
     def __call__(
         self,

@@ -1207,3 +1207,162 @@ def test_rollback_conv_tail_inplace_vs_copy_parity_cuda(accepted_len: int) -> No
     assert torch.equal(state_in[1, :, :3], state_copy[2, :, :3])
     if accepted_len == 0:
         assert torch.equal(state_in[1, :, :3], snapshot[0, 0].transpose(0, 1))
+
+
+def test_shared_verify_scratch_logit_rows_and_mixed_intermediate_cpu() -> None:
+    """Shared verify DecoderScratch slices explicit logit_rows and retains mixed BF16+MXFP8 scratch."""
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+
+    cfg = _tiny_mistral5_config()
+
+    # TP1 verify scratch with both w2_mx (for >=29 tok shapes) and intermediate (for <29 tok shapes).
+    ver_tp1 = DecoderScratch.allocate(
+        64,
+        cfg,
+        "cpu",
+        world_size=1,
+        logit_rows=64,
+        compute_logits=True,
+        allocate_w2_mx=True,
+        allocate_intermediate=True,
+    )
+    assert ver_tp1.selected_hidden is not ver_tp1.final_hidden
+    assert ver_tp1.dense_ffn.w2_mx is not None and ver_tp1.dense_ffn.intermediate is not None
+    assert ver_tp1.moe.shared.w2_mx is not None and ver_tp1.moe.shared.intermediate is not None
+    sub_tp1 = ver_tp1.rows(16, logit_rows=16)
+    assert sub_tp1.selected_hidden.shape == (16, cfg.dim)
+    assert sub_tp1.local_logits is not None and sub_tp1.local_logits.shape == (16, cfg.vocab_size)
+    assert sub_tp1.logits is sub_tp1.local_logits
+    assert sub_tp1.dense_ffn.intermediate is not None and sub_tp1.dense_ffn.intermediate.shape == (16, cfg.hidden_dim)
+    assert sub_tp1.dense_ffn.w2_mx is not None and sub_tp1.dense_ffn.w2_mx.values.shape == (16, cfg.hidden_dim)
+
+    # TP2 verify scratch slices local_logits and gathered logits independently without aliasing.
+    ver_tp2 = DecoderScratch.allocate(
+        64,
+        cfg,
+        "cpu",
+        world_size=2,
+        logit_rows=64,
+        compute_logits=True,
+        allocate_w2_mx=True,
+        allocate_intermediate=True,
+    )
+    assert ver_tp2.logits is not ver_tp2.local_logits
+    sub_tp2 = ver_tp2.rows(24, logit_rows=24)
+    assert sub_tp2.selected_hidden.shape == (24, cfg.dim)
+    assert sub_tp2.local_logits is not None and sub_tp2.local_logits.shape == (24, cfg.vocab_size // 2)
+    assert sub_tp2.logits is not None and sub_tp2.logits.shape == (24, cfg.vocab_size)
+    assert sub_tp2.logits is not sub_tp2.local_logits
+
+    with pytest.raises(ValueError, match="logit_rows exceed allocated capacity"):
+        ver_tp1.rows(16, logit_rows=65)
+
+
+def test_wide_residual_num_warps_32_cpu() -> None:
+    """Wide-residual kernels select 32 warps for block_size >= 4096 and tokens >= 1024."""
+    from hyperflare_recipes.recipes.mistral5.wide_residual import _num_warps_for_block
+
+    assert _num_warps_for_block(4096, 1024) == 32
+    assert _num_warps_for_block(4096, 8192) == 32
+    assert _num_warps_for_block(4096, 512) == 16
+    assert _num_warps_for_block(4096, 64) == 16
+    assert _num_warps_for_block(2048, 1024) == 8
+
+
+def test_decoder_close_deregisters_mqa_kv_side_stream_task_cpu(monkeypatch) -> None:
+    """PreparedMistral5Decoder.close() closes PreparedSparseMQA._kv_task and cleans side_streams._TASKS."""
+    from hyperflare_recipes.components import side_streams
+    from hyperflare_recipes.recipes.mistral5.attention import MQA_KV_STREAM_PURPOSE, PreparedSparseMQA
+    from hyperflare_recipes.recipes.mistral5.decoder import PreparedMistral5Decoder
+
+    monkeypatch.setattr(side_streams, "side_stream", lambda *args, **kwargs: SimpleNamespace(cuda_stream=11))
+    task = side_streams.register(lambda inputs, outputs: None, MQA_KV_STREAM_PURPOSE, torch.device("cpu"))
+    handle = task.handle
+    assert handle in side_streams._TASKS
+
+    mixer = PreparedSparseMQA.__new__(PreparedSparseMQA)
+    mixer._kv_task = task
+
+    decoder = PreparedMistral5Decoder.__new__(PreparedMistral5Decoder)
+    decoder.blocks = (SimpleNamespace(routed_task=None, mixer=mixer),)
+
+    decoder.close()
+    assert handle not in side_streams._TASKS
+    assert mixer._kv_task is None
+    # Second close is idempotent.
+    decoder.close()
+
+
+def test_preparation_config_max_draft_tokens_up_to_7_cpu() -> None:
+    """Mistral 5 keeps draft_tokens=3 default while allowing opt-in recurrent drafts up to 7 (width <= 8)."""
+    from dataclasses import replace
+
+    from ignition.parameters import SpeculationParameters
+
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    default_spec = RECIPE.parameters.speculation
+    assert default_spec is not None
+    assert default_spec.draft_tokens == 3
+    assert default_spec.max_draft_tokens == 7
+    assert default_spec.token_capacity == 64
+
+    params_7 = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64),
+    )
+    cfg_7 = PreparationConfig(parameters=params_7)
+    assert cfg_7.max_draft_tokens == 7
+    assert max(cfg_7.speculative_widths) == 8
+
+    params_8 = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(draft_tokens=8, max_draft_tokens=8, token_capacity=64),
+    )
+    with pytest.raises(ValueError, match="at most seven draft tokens"):
+        PreparationConfig(parameters=params_8)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
+)
+def test_wide_residual_num_warps_32_parity_cuda() -> None:
+    """32-warp wide_residual prefill kernel matches 16-warp outputs on CUDA."""
+    from hyperflare_recipes.recipes.mistral5.wide_residual import (
+        PreparedWideWriteDualRead,
+        write_and_dual_read_norm,
+    )
+
+    dev = torch.device("cuda:0")
+    tokens, num_streams, hidden = 1024, 3, 3072
+    streams = torch.randn((tokens, num_streams, hidden), dtype=torch.bfloat16, device=dev)
+    upd = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=dev)
+    wl = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    rl = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    r1 = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    r2 = torch.randn((num_streams,), dtype=torch.float32, device=dev)
+    w1 = torch.randn((hidden,), dtype=torch.bfloat16, device=dev)
+    w2 = torch.randn((hidden,), dtype=torch.bfloat16, device=dev)
+
+    pw = PreparedWideWriteDualRead(
+        streams,
+        r1,
+        w1,
+        update=upd,
+        write_logit=wl,
+        retention_logit=rl,
+        read_logit_2=r2,
+        norm_weight_2=w2,
+        emit_mxfp8_1=True,
+    )
+    assert pw.options["num_warps"] == 32
+    ns32, (o1_32, _), (o2_32, _) = write_and_dual_read_norm(
+        streams, upd, wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
+    )
+    ns16, (o1_16, _), (o2_16, _) = write_and_dual_read_norm(
+        streams[:512], upd[:512], wl, rl, r1, w1, read_logit_2=r2, norm_weight_2=w2, emit_mxfp8_1=True
+    )
+    assert torch.equal(ns32[:512], ns16)
+    assert (o1_32[:512] - o1_16).abs().max().item() <= 0.032
+    assert (o2_32[:512] - o2_16).abs().max().item() <= 0.032

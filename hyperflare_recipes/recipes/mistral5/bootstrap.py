@@ -70,6 +70,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from .attention import MQA_KV_STREAM_PURPOSE
 from .config import Mistral5Config
 from .contract import prepare as prepare_contract
 from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
@@ -192,8 +193,8 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("compile_decoder and stream_overlap must be booleans")
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
-        if self.mtp and max(self.speculative_widths) > 4:
-            raise ValueError("Mistral 5 MTP verification supports at most three draft tokens (width <= 4)")
+        if self.mtp and max(self.speculative_widths) > 8:
+            raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
             type(self.speculative_fixed_width) is not int
             or self.speculative_fixed_width not in self.speculative_widths
@@ -807,6 +808,8 @@ class _SpeculativeContext:
         max_prefill_tokens: int,
         max_absorb_tokens: int,
         max_batch_size: int,
+        max_verify_tokens: int,
+        min_verify_tokens: int,
         max_draft_tokens: int,
         stream_overlap: bool,
     ) -> None:
@@ -883,6 +886,31 @@ class _SpeculativeContext:
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
+        verify_w2_mx = uses_quantized_dense_activation(
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        verify_all_fused = uses_quantized_dense_activation(
+            min_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        self.shared_verify_scratch = DecoderScratch.allocate(
+            max_verify_tokens,
+            weights.config,
+            device,
+            world_size=weights.shard.world_size,
+            logit_rows=max_verify_tokens,
+            compute_logits=True,
+            allocate_w2_mx=verify_w2_mx,
+            allocate_intermediate=not verify_all_fused,
+        )
+
+    def verify_scratch_for(self, tokens: int) -> DecoderScratch:
+        return self.shared_verify_scratch.rows(tokens, logit_rows=tokens)
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
         existing = self.conv_states_by_batch.get(batch)
@@ -943,6 +971,7 @@ class _PreparedSpeculativeRound:
             session=ctx.session,
             workspace=ctx.workspaces.main,
             moe_workspace=ctx.workspaces.moe if verify_overlap else ctx.workspaces.main,
+            scratch=ctx.verify_scratch_for(batch * width),
             name=f"{name}.target",
             stream_overlap=verify_overlap,
             max_width=width,
@@ -1091,7 +1120,12 @@ class _PreparedSpeculativeRound:
                     final_state_indices=_meta.gdp.final_state_indices,
                 )
 
-            self.commit_task = side_streams.register(_run_commit_and_rollback, "mistral5-spec-state", device)
+            self.commit_task = side_streams.register(
+                _run_commit_and_rollback,
+                "mistral5-spec-state",
+                device,
+                low_priority=True,
+            )
 
     def close(self) -> None:
         """Deregister post-verify side-stream task."""
@@ -1683,8 +1717,12 @@ def _prepare_rank_body(
         cleanup.session = session
         workspaces = DecoderWorkspaces.create(device, stream_overlap=config.stream_overlap, runtime=collective)
         session.register_scratch(workspaces.main)
+        aux_streams = [side_streams.side_stream(device, MQA_KV_STREAM_PURPOSE)]
         if config.stream_overlap:
-            session.add_auxiliary_streams(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
+            aux_streams.append(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
+        if config.mtp:
+            aux_streams.append(side_streams.side_stream(device, "mistral5-spec-state", low_priority=True))
+        session.add_auxiliary_streams(aux_streams)
 
         buffers: dict[str, torch.Tensor] = dict(
             inputs.buffers(),
@@ -1735,6 +1773,8 @@ def _prepare_rank_body(
                 max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
                 max_absorb_tokens=max_absorb_tokens,
                 max_batch_size=slots,
+                max_verify_tokens=max((b * w for b, w in config.speculative_shapes), default=config.max_active),
+                min_verify_tokens=min((b * w for b, w in config.speculative_shapes), default=1),
                 max_draft_tokens=config.max_draft_tokens,
                 stream_overlap=config.stream_overlap,
             )
@@ -1817,6 +1857,19 @@ def _prepare_rank_body(
         # running serially avoids L2/CTA contention and skips a dedicated prefill moe_workspace.
         prefill_stream_overlap = config.stream_overlap and shard.world_size > 1
         max_prefill_cap = max(config.prefill_capacities)
+        min_prefill_cap = min(config.prefill_capacities)
+        prefill_w2_mx = uses_quantized_dense_activation(
+            max_prefill_cap,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        prefill_all_fused = uses_quantized_dense_activation(
+            min_prefill_cap,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         shared_prefill_scratch = DecoderScratch.allocate(
             max_prefill_cap,
             model_cfg,
@@ -1824,12 +1877,8 @@ def _prepare_rank_body(
             world_size=shard.world_size,
             logit_rows=1,
             compute_logits=True,
-            allocate_w2_mx=uses_quantized_dense_activation(
-                max_prefill_cap,
-                activation_mode="auto",
-                session=session,
-                device=device,
-            ),
+            allocate_w2_mx=prefill_w2_mx,
+            allocate_intermediate=not prefill_all_fused,
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         for cap in reversed(config.prefill_capacities):
@@ -1944,13 +1993,13 @@ def _prepare_rank_body(
                     add(name, generation, "decode", b_cap, 1, base_decode_fields, enabled=False)
 
         if spec_ctx is not None:
+            zero_scratch_tensors.extend(_decoder_scratch_tensors(spec_ctx.shared_verify_scratch))
             for b_cap, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{b_cap}x{width}"
                 round_op = _PreparedSpeculativeRound(spec_ctx, b_cap, width, name)
                 speculative_rounds.append(round_op)
                 cleanup.decoders.append(round_op)
                 cleanup.decoders.append(round_op.verify_decoder)
-                zero_scratch_tensors.extend(_decoder_scratch_tensors(round_op.verify_decoder.scratch))
                 zero_scratch_tensors.extend(
                     (
                         round_op.gdp_records.delta_cache,
