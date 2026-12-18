@@ -103,24 +103,11 @@ def test_mismatched_rank_operations_fail_before_kernel_entry(monkeypatch):
         owner(progress())
 
 
-def _stub_pickled_all_gather(monkeypatch, expected_group, peer_payloads):
-    import pickle
-    import struct
-
-    remaining = list(peer_payloads)
-
-    def gather(received, packet, *, group):
-        assert group is expected_group
-        assert len(received) == 2
-        received[0].copy_(packet)
-        data = pickle.dumps(remaining.pop(0), protocol=pickle.DEFAULT_PROTOCOL)
-        view = memoryview(received[1].numpy())
-        assert len(data) <= len(view) - 8
-        struct.pack_into("<Q", view, 0, len(data))
-        view[8:8 + len(data)] = data
+def _forbid_all_gather(monkeypatch):
+    def gather(*args, **kwargs):
+        raise AssertionError("full-group inline samples must not trigger a second all_gather")
 
     monkeypatch.setattr(dist, "all_gather", gather)
-    return remaining
 
 
 def test_collective_timing_waits_for_a_compiling_peer(monkeypatch):
@@ -132,10 +119,9 @@ def test_collective_timing_waits_for_a_compiling_peer(monkeypatch):
     peers = [((), None), ((), contribution)]
     monkeypatch.setattr(dist, "all_gather_object",
         lambda states, local, **kwargs: states.__setitem__(slice(None), [local, peers.pop(0)]))
-    remaining = _stub_pickled_all_gather(monkeypatch, owner.group, [contribution])
+    _forbid_all_gather(monkeypatch)
     assert owner(state) is None
     assert owner(state) == (contribution, contribution)
-    assert not remaining
 
 
 def test_collective_race_contributions_are_exchanged_without_sharding(monkeypatch):
@@ -151,10 +137,9 @@ def test_collective_race_contributions_are_exchanged_without_sharding(monkeypatc
                           result=lambda: "prepared")
     monkeypatch.setattr(dist, "all_gather_object",
         lambda states, local, **kwargs: states.__setitem__(slice(None), [local, peers.pop(0)]))
-    remaining = _stub_pickled_all_gather(monkeypatch, owner.group, [theirs])
+    _forbid_all_gather(monkeypatch)
     assert owner.prepare(SimpleNamespace(begin=lambda *args, **kwargs: job), ()) == "prepared"
     assert advances == [{"collective_key": None}, {"collective_tuning": (mine, theirs)}]
-    assert not remaining
 
 
 def test_entry_barrier_rejects_incomplete_group(monkeypatch):
@@ -340,6 +325,7 @@ def test_ranks_report_whether_a_value_matches_every_rank(monkeypatch):
 def _check_progress_exchange(owner):
     from b12x.preparation.types import CollectiveTuningRequirement, FrozenMapping
     from ignition.preparation import forward_metadata
+    from ignition.preparation.collectives import _CollectiveTuningHeader
 
     rank = dist.get_rank()
 
@@ -349,9 +335,20 @@ def _check_progress_exchange(owner):
                                  "diagnostic": "x" * (8192 if peer == large_rank else 0)})
         return CollectiveTuningRequirement("reduce", owner.ranks, "samples/100/0/0", payload)
 
+    def expected_progress(peer, large_rank):
+        requirement = value(peer, large_rank)
+        if peer == large_rank:
+            return ((), _CollectiveTuningHeader(requirement.key, requirement.ranks, requirement.step))
+        return ((), requirement)
+
     for large_rank in (None, *owner.ranks, None):
-        states = owner._exchange_progress(value(rank, large_rank))
-        assert states == [value(peer, large_rank) for peer in owner.ranks]
+        local = value(rank, large_rank)
+        states = owner._exchange_progress(((), local))
+        assert states == [expected_progress(peer, large_rank) for peer in owner.ranks]
+        entries = tuple(item[1] for item in states)
+        assert owner._tuning_values(local, owner.ranks, entries) == tuple(
+            value(peer, large_rank) for peer in owner.ranks
+        )
 
     restored = forward_metadata.loads(forward_metadata.dumps(owner))
     assert restored.ranks == owner.ranks
