@@ -1582,3 +1582,383 @@ def test_tp2_sharded_fp32_vocab_sampling_and_logprobs_parity_cuda(tmp_path) -> N
 
     rendezvous = f"file://{tmp_path / 'mistral5_tp2_sharded_vocab_rdzv'}"
     mp.spawn(_mistral5_tp2_sharded_vocab_parity_rank, args=(rendezvous,), nprocs=2, join=True)
+
+@pytest.mark.parametrize("prefill_chunk", [512, 768, 1024, 4096, 16384])
+@pytest.mark.parametrize("include_mtp", [False, True])
+def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
+    monkeypatch,
+    prefill_chunk: int,
+    include_mtp: bool,
+) -> None:
+    """Single-host PCIe allocates DMA for >=1024-token prefills and right-sizes one-shot staging."""
+    from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        prefill_chunk=prefill_chunk,
+        speculation=RECIPE.parameters.speculation if include_mtp else None,
+    )
+    cfg = PreparationConfig(parameters=params, devices=(0, 1))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    vocab_gather_rows = m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
+    model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+    ipc = object()
+    group = object()
+    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+
+    oneshot_calls: list[dict[str, object]] = []
+    dma_calls: list[dict[str, object]] = []
+    gather_calls: list[dict[str, object]] = []
+    oneshot_rt = SimpleNamespace(kind="oneshot", world_size=2)
+    dma_rt = SimpleNamespace(kind="dma", world_size=2)
+    gather_rt = SimpleNamespace(kind="gather", world_size=2)
+
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_reduce_runtime",
+        lambda _group, _device, **kw: oneshot_calls.append(kw) or oneshot_rt,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_prefill_dma_all_reduce_runtime",
+        lambda _group, _device, **kw: dma_calls.append(kw) or dma_rt,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _group, _device, **kw: gather_calls.append(kw) or gather_rt,
+    )
+
+    collective, prefill_collective, vocabulary_collective = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=group,
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=ipc),
+        cleanup=cleanup,
+    )
+
+    assert collective is oneshot_rt
+    assert vocabulary_collective is gather_rt
+    assert gather_calls == [
+        {"max_rows": vocab_gather_rows, "columns": 2 * frontend.VOCABULARY, "ipc": ipc}
+    ]
+    if prefill_chunk >= DMA_PREFILL_TOKENS:
+        assert prefill_collective is dma_rt
+        assert dma_calls == [
+            {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
+        ]
+        assert oneshot_calls == [{"max_tokens": 512, "hidden_size": 3072, "ipc": ipc}]
+        assert cleanup.collectives == [dma_rt, oneshot_rt, gather_rt]
+        for cap in cfg.prefill_capacities:
+            routed = m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective)
+            if cap >= DMA_PREFILL_TOKENS:
+                assert routed is dma_rt
+            else:
+                assert routed is oneshot_rt
+                assert cap <= int(oneshot_calls[0]["max_tokens"])
+    else:
+        assert prefill_collective is None
+        assert dma_calls == []
+        assert oneshot_calls == [
+            {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
+        ]
+        assert cleanup.collectives == [oneshot_rt, gather_rt]
+        for cap in cfg.prefill_capacities:
+            assert m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective) is oneshot_rt
+
+
+def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatch) -> None:
+    """TP1 allocates no collectives, RoCE shares one runtime, and partial setup failure tracks DMA cleanup."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+
+    params = replace(RECIPE.parameters, max_concurrency=8, prefill_chunk=4096)
+    cfg = PreparationConfig(parameters=params, devices=(0, 1))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    vocab_gather_rows = m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
+    model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+
+    # TP1 returns no collectives.
+    assert m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=1,
+        group=None,
+        device=torch.device("cpu"),
+        coordinator=None,
+        core_storage=None,
+    ) == (None, None, None)
+
+    # Multi-host RoCE shares one runtime with one-shot max_tokens=512 and pipe_tokens=4096.
+    roce_calls: list[dict[str, object]] = []
+    roce_rt = SimpleNamespace(kind="roce", world_size=2)
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_roce_runtime",
+        lambda _group, _device, **kw: roce_calls.append(kw) or roce_rt,
+    )
+    roce_cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    c, p_c, v_c = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=object(),
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=True),
+        core_storage=None,
+        cleanup=roce_cleanup,
+    )
+    assert c is roce_rt and p_c is roce_rt and v_c is roce_rt
+    assert roce_cleanup.collectives == [roce_rt]
+    assert len(roce_calls) == 1
+    assert roce_calls[0]["max_tokens"] == 512
+    assert roce_calls[0]["pipe_tokens"] == 4096
+    assert roce_calls[0]["hidden_size"] == 3072
+    assert roce_calls[0]["gather_bytes"] == max(
+        m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
+        * (frontend.VOCABULARY // 2)
+        * 4,
+        sample_rows * 256 * 4,
+    )
+
+    # Partial failure after DMA allocation still registers DMA runtime in _RankCleanup.
+    closed: list[str] = []
+
+    class _FakeDmaRuntime:
+        def close(self) -> None:
+            closed.append("dma")
+
+    dma_rt = _FakeDmaRuntime()
+    monkeypatch.setattr(m5_bootstrap, "create_prefill_dma_all_reduce_runtime", lambda *a, **kw: dma_rt)
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("simulated oneshot OOM")
+
+    monkeypatch.setattr(m5_bootstrap, "create_all_reduce_runtime", _boom)
+    fail_cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="simulated oneshot OOM"):
+        m5_bootstrap._collective_runtimes(
+            cfg,
+            model_cfg,
+            slots=slots,
+            world_size=2,
+            group=object(),
+            device=torch.device("cpu"),
+            coordinator=SimpleNamespace(spans_hosts=False),
+            core_storage=None,
+            cleanup=fail_cleanup,
+        )
+    fail_cleanup.close()
+    assert closed == ["dma"]
+
+
+def test_mtp_collectives_routes_prefill_rows_over_prefill_runtime_cpu(monkeypatch) -> None:
+    """_MTPCollectives routes >=1024-row reductions to prefill_runtime and smaller rows to runtime."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+
+    recorded_ar: list[tuple[str, tuple[int, ...], object]] = []
+
+    class _FakeAR:
+        def __init__(self, src, _dst, *, runtime, name, **_kw) -> None:
+            self.runtime = runtime
+            self.name = name
+            recorded_ar.append((name, tuple(src.shape), runtime))
+
+        def functional(self, **_kw):
+            return self
+
+    class _FakeAG:
+        def __init__(self, _src, _dst, *, runtime, name, **_kw) -> None:
+            self.runtime = runtime
+            self.name = name
+
+        def functional(self, **_kw):
+            return self
+
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllReduce", _FakeAR)
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllGather", _FakeAG)
+
+    oneshot_rt = SimpleNamespace(kind="oneshot", world_size=2)
+    dma_rt = SimpleNamespace(kind="dma", world_size=2)
+    vocab_rt = SimpleNamespace(kind="vocab", world_size=2)
+
+    m5_bootstrap._MTPCollectives(
+        row_counts=(8, 32, 4096),
+        vocab_rows=8,
+        dim=3072,
+        latent_dim=768,
+        vocab_size=256,
+        local_vocab=128,
+        device=torch.device("cpu"),
+        runtime=oneshot_rt,
+        prefill_runtime=dma_rt,
+        vocabulary_runtime=vocab_rt,
+        coordinator=None,
+        session=SimpleNamespace(),
+        name="mistral5.mtp",
+    )
+
+    by_name = {name: (shape, rt) for name, shape, rt in recorded_ar}
+    assert by_name["mistral5.mtp.ar_dim_8"] == ((8, 3072), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_latent_8"] == ((8, 768), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_dim_32"] == ((32, 3072), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_latent_32"] == ((32, 768), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_dim_4096"] == ((4096, 3072), dma_rt)
+    assert by_name["mistral5.mtp.ar_latent_4096"] == ((4096, 768), dma_rt)
+
+    # Without a separate prefill runtime, all rows fall back to runtime.
+    recorded_ar.clear()
+    m5_bootstrap._MTPCollectives(
+        row_counts=(8, 32, 512),
+        vocab_rows=8,
+        dim=3072,
+        latent_dim=768,
+        vocab_size=256,
+        local_vocab=128,
+        device=torch.device("cpu"),
+        runtime=oneshot_rt,
+        prefill_runtime=None,
+        vocabulary_runtime=vocab_rt,
+        coordinator=None,
+        session=SimpleNamespace(),
+        name="mistral5.mtp",
+    )
+    assert all(rt is oneshot_rt for _, _, rt in recorded_ar)
+
+
+def test_dma_prefill_runtime_matches_overlapped_moe_workspace_sm_reservation_cpu(monkeypatch) -> None:
+    """Single-host DMA prefill runtime satisfies DecoderWorkspaces cooperative SM reservation floor."""
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderWorkspaces
+
+    monkeypatch.setattr(collectives, "_roce", lambda _rt: False)
+    oneshot_rt = SimpleNamespace(world_size=2, kind="oneshot")
+    dma_rt = SimpleNamespace(world_size=2, kind="dma")
+
+    workspaces = DecoderWorkspaces.create("cpu", stream_overlap=True, runtime=oneshot_rt)
+    assert workspaces.moe is not workspaces.main
+    assert workspaces.moe.reserve_sms_floor == 2
+    assert collectives._collective_reserve_sms(dma_rt) == 2
+    workspaces.moe.require_reserve_sms(collectives._collective_reserve_sms(dma_rt))
+
+
+def _mistral5_tp2_dma_prefill_parity_rank(rank: int, rendezvous: str) -> None:
+    from dataclasses import replace
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    from hyperflare_recipes.components.collectives import PreparedAllReduce
+    from hyperflare_recipes.recipes.mistral5.bootstrap import (
+        PreparationConfig,
+        _RankCleanup,
+        _collective_runtimes,
+        _prefill_collective_runtime,
+    )
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=rendezvous,
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        prefill_chunk = 4096
+        hidden = 3072
+        latent = 768
+        params = replace(RECIPE.parameters, max_concurrency=4, prefill_chunk=prefill_chunk)
+        cfg = PreparationConfig(parameters=params, devices=(0, 1))
+        model_cfg = SimpleNamespace(dim=hidden, unemb_logits_in_fp32=True)
+        cleanup = _RankCleanup(device)
+        storage = CoreStorage(rank=rank, world=2, device=rank)
+        try:
+            with storage:
+                one_shot, prefill_dma, vocab_rt = _collective_runtimes(
+                    cfg,
+                    model_cfg,
+                    slots=cfg.request_capacity,
+                    world_size=2,
+                    group=dist.group.WORLD,
+                    device=device,
+                    coordinator=coordinator,
+                    core_storage=storage,
+                    cleanup=cleanup,
+                )
+                assert one_shot is not None
+                assert prefill_dma is not None
+                assert vocab_rt is not None
+                rt_small = _prefill_collective_runtime(512, one_shot, prefill_dma)
+                rt_large = _prefill_collective_runtime(prefill_chunk, one_shot, prefill_dma)
+                assert rt_small is one_shot
+                assert rt_large is prefill_dma
+                with RecordedPreparationSession(
+                    device=device,
+                    checkpoint="mistral5-tp2-dma-prefill-parity",
+                    workload_schema="mistral5-tp2-dma-v1",
+                    numerical_policy="default",
+                    coordinator=coordinator,
+                    benchmark_storage=storage,
+                    compile_workers=2,
+                ) as session:
+                    gen = torch.Generator().manual_seed(202612 + rank)
+                    cases = [
+                        ("oneshot.512x3072", 512, hidden, rt_small),
+                        ("dma.4096x3072", prefill_chunk, hidden, rt_large),
+                        ("dma.4096x768", prefill_chunk, latent, rt_large),
+                    ]
+                    ops = []
+                    for name, rows, cols, rt in cases:
+                        h = (torch.randint(-512, 513, (rows, cols), generator=gen).float() / 512).to(torch.bfloat16)
+                        peers = [torch.empty_like(h) for _ in range(2)]
+                        dist.all_gather(peers, h)
+                        src = h.to(device)
+                        out = torch.empty_like(src)
+                        op = PreparedAllReduce(
+                            src, out, runtime=rt, session=session, coordinator=coordinator, name=name
+                        )
+                        exp = torch.stack(peers).float().sum(0).to(torch.bfloat16).to(device)
+                        ops.append((name, op, src, out, exp))
+
+                    session.tune(show_progress=False)
+                    for _, op, src, _, _ in ops:
+                        op(src)
+                    torch.cuda.synchronize(device)
+                    for name, _, _, out, exp in ops:
+                        torch.testing.assert_close(out, exp, atol=2e-2, rtol=2e-2, msg=f"{name} mismatch")
+        finally:
+            cleanup.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
+    or not torch.cuda.is_available()
+    or torch.cuda.device_count() < 2,
+    reason="requires FLARE_RUN_CUDA_TESTS=1, FLARE_RUN_TP_CUDA_TESTS=1, and >=2 CUDA devices",
+)
+def test_tp2_prefill_dma_allreduce_parity_cuda(tmp_path) -> None:
+    """Verify Mistral 5 TP2 _collective_runtimes BF16 parity on 4096x{3072,768} DMA and 512x3072 one-shot."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / 'mistral5_tp2_dma_rdzv'}"
+    mp.spawn(_mistral5_tp2_dma_prefill_parity_rank, args=(rendezvous,), nprocs=2, join=True)

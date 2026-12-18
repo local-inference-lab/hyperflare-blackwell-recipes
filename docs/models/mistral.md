@@ -27,7 +27,10 @@
   concurrently with the paired mixer and shared-expert TP all-reduces, reserving
   collective SMs and registering each concurrent collective/expert pair with
   the shared MoE workspace. Pass `--no-stream-overlap` to serialize routed
-  experts on the main stream.
+  experts on the main stream. On single-host tensor-parallel topologies, prefill
+  all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
+  while decode, speculative verification, validation, and smaller prefill chunks
+  use the right-sized one-shot PCIe all-reduce channel.
 - **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
