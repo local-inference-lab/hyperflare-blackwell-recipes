@@ -1419,6 +1419,7 @@ class PreparedSparseMQA:
         q_strided = qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim)
 
         if self._dcp_pipelined and selected_positions is None:
+            self._write_kv(qkv, meta.slots)
             assert self.indexer is not None and self.indexer.scratch is not None and self.context is not None
             assert self.scratch.query_slice is not None
             assert self.scratch.gathered_query is not None
