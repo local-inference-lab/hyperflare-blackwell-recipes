@@ -347,3 +347,173 @@ def test_packed_proposal_capacity_matches_full_prefix_under_replay(capacity, voc
         assert (tokens[:, capacity:] == 0).all() and not valid[:, capacity:].any()
         assert (probabilities[:, capacity:, 0] == 1).all()
         assert (probabilities[:, capacity:, 1:] == 0).all()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("batch,fp8,rank,live_count", [
+    (16, False, 256, 16),
+    (16, True, 256, 11),
+    (32, False, 256, 32),
+    (32, True, 256, 7),
+    (32, True, 256, 19),
+    (64, False, 256, 19),
+    (64, False, 256, 47),
+    (64, True, 64, 64),
+    (128, False, 256, 128),
+    (128, True, 256, 97),
+])
+def test_markov_step_tiled_2d_matches_batched8(batch, fp8, rank, live_count):
+    from hyperflare_recipes.components import markov_sampling as ms
+
+    vocab, depth = 1091, 4  # non-multiple of BLOCK=128 to exercise tail masking
+    ref = fixture(batch=batch, depth=depth, vocab=vocab, rank=rank, random=True, fp8=fp8)
+    # Exercise mixed penalties, mixed grammar masks, temperatures, NaN/+inf rows, and inactive tail rows.
+    ref.live_rows.fill_(live_count)
+    for row in range(batch):
+        if row % 5 == 0:
+            ref.state.parameters[row] = torch.tensor([0.75, 1.0, 0.0, 1.15, 0.25, 0.1], device="cuda")
+            ref.state.histogram[row, (row * 13) % vocab] = 2
+        elif row % 5 == 1:
+            ref.state.parameters[row] = torch.tensor([1.3, 1.0, 0.0, 1.0, 0.0, 0.0], device="cuda")
+        if row % 7 == 0:
+            ref.state.grammar_enabled[row] = True
+            ref.state.grammar_mask[row].zero_()
+            allowed = (row * 31 + 5) % vocab
+            ref.state.grammar_mask[row, allowed // 32] = 1 << (allowed % 32)
+    if live_count > 3:
+        ref.base[3, 1, 7] = float("nan")
+        ref.base[2, 2, 19] = float("inf")
+
+    got_tokens = torch.full_like(ref.tokens, -7)
+    got_probs = torch.full_like(ref.probabilities, float("nan"))
+    got_valid = torch.zeros_like(ref.valid)
+    got = PreparedMarkovProposals(
+        ref.base, ref.embedding, ref.head, ref.pending, got_tokens, got_probs, got_valid,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    got.prepare()
+    assert got.step_ops[0].kernel is ms._markov_step_tiled_2d
+    # Poison scratch maxima/arguments to catch any OOB read on inactive rows (BLOCKS < PAD).
+    for scratch_buf in got.scratch.values():
+        if scratch_buf.is_floating_point():
+            scratch_buf.fill_(float("nan"))
+        else:
+            scratch_buf.fill_(-1)
+    got()
+
+    # Reuse one batch=8 reference op across all slices so comparison stays fast while checking every row.
+    s_base = torch.empty((8, depth, vocab), device="cuda", dtype=ref.base.dtype)
+    s_pend = torch.empty((8,), device="cuda", dtype=torch.int64)
+    s_tok = torch.empty((8, depth), device="cuda", dtype=torch.int64)
+    s_prob = torch.empty((8, depth, vocab), device="cuda", dtype=torch.float32)
+    s_val = torch.empty((8, depth), device="cuda", dtype=torch.bool)
+    s_slots = torch.empty((8,), device="cuda", dtype=torch.int32)
+    s_gens = torch.empty((8,), device="cuda", dtype=torch.int64)
+    s_live = torch.tensor([8], device="cuda", dtype=torch.int32)
+    s_seeds = torch.empty((8,), device="cuda", dtype=torch.int64)
+    s_offs = torch.empty((8,), device="cuda", dtype=torch.int64)
+    s_op = None
+    for start in range(0, batch, 8):
+        end = start + 8
+        s_base.copy_(ref.base[start:end])
+        s_pend.copy_(ref.pending[start:end])
+        s_slots.copy_(ref.slots[start:end])
+        s_gens.copy_(ref.generations[start:end])
+        s_live.fill_(max(0, min(8, live_count - start)))
+        s_seeds.copy_(ref.seeds[start:end])
+        s_offs.copy_(ref.offsets[start:end])
+        s_tok.fill_(-7)
+        s_prob.fill_(float("nan"))
+        s_val.zero_()
+        if s_op is None:
+            s_op = PreparedMarkovProposals(
+                s_base, ref.embedding, ref.head, s_pend, s_tok, s_prob, s_val,
+                ref.state, s_slots, s_gens, s_live, s_seeds, s_offs,
+            )
+            s_op.prepare()
+            assert s_op.step_ops[0].kernel is ms._markov_step_batched8
+        else:
+            s_op()
+        assert torch.equal(got_tokens[start:end], s_tok)
+        assert torch.equal(got_valid[start:end], s_val)
+        # Raw scores are bitwise identical; normalized FP32 probabilities may vary by a few ULPs
+        # from intra-block warp reduction order across num_warps=4 vs num_warps=2.
+        torch.testing.assert_close(got_probs[start:end], s_prob, rtol=1e-6, atol=1e-6)
+
+    # Batch-permutation invariance within the tiled kernel must remain bitwise exact.
+    perm = torch.arange(batch, device="cuda")
+    if live_count > 1:
+        live_perm = torch.randperm(live_count, device="cuda")
+        perm[:live_count] = live_perm
+    saved_tok, saved_val, saved_prob = got_tokens.clone(), got_valid.clone(), got_probs.clone()
+    for buf in (ref.base, ref.pending, ref.slots, ref.generations, ref.seeds, ref.offsets):
+        buf.copy_(buf[perm])
+    got()
+    assert torch.equal(saved_tok[perm], got_tokens)
+    assert torch.equal(saved_val[perm], got_valid)
+    assert torch.equal(saved_prob[perm].view(torch.int32), got_probs.view(torch.int32))
+
+
+@pytest.mark.parametrize("batch,fp8", [(16, False), (32, True)])
+def test_markov_step_tiled_2d_padded_base_stride(batch, fp8):
+    """Cover 64-bit base-row stride addressing when base.stride(1) > vocab."""
+    vocab, padded_vocab, depth, rank, live_count = 1091, 1536, 4, 256, batch - 3
+    ref = fixture(batch=batch, depth=depth, vocab=vocab, rank=rank, random=True, fp8=fp8)
+    ref.live_rows.fill_(live_count)
+
+    contig_tok = torch.full_like(ref.tokens, -7)
+    contig_prob = torch.full_like(ref.probabilities, float("nan"))
+    contig_val = torch.zeros_like(ref.valid)
+    contig_op = PreparedMarkovProposals(
+        ref.base, ref.embedding, ref.head, ref.pending, contig_tok, contig_prob, contig_val,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    contig_op.prepare()
+
+    padded_storage = torch.full((batch, depth, padded_vocab), float("nan"), device="cuda", dtype=ref.base.dtype)
+    padded_storage[:, :, :vocab].copy_(ref.base)
+    padded_base = padded_storage[:, :, :vocab]
+    assert padded_base.stride(1) == padded_vocab > vocab
+
+    pad_tok = torch.full_like(ref.tokens, -7)
+    pad_prob = torch.full_like(ref.probabilities, float("nan"))
+    pad_val = torch.zeros_like(ref.valid)
+    pad_op = PreparedMarkovProposals(
+        padded_base, ref.embedding, ref.head, ref.pending, pad_tok, pad_prob, pad_val,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    pad_op.prepare()
+
+    assert torch.equal(pad_tok, contig_tok)
+    assert torch.equal(pad_val, contig_val)
+    assert torch.equal(pad_prob.view(torch.int32), contig_prob.view(torch.int32))
+
+
+@torch.no_grad()
+def test_markov_step_tiled_2d_cuda_graph_replay_with_shrinking_live_rows():
+    """CUDA-graph replay must stay zero-alloc and OOB-safe when live_rows drops below row_base."""
+    batch, vocab, depth, rank = 64, 1091, 4, 256
+    ref = fixture(batch=batch, depth=depth, vocab=vocab, rank=rank, random=True, fp8=False)
+    ref.live_rows.fill_(47)
+    got = PreparedMarkovProposals(
+        ref.base, ref.embedding, ref.head, ref.pending, ref.tokens, ref.probabilities, ref.valid,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    got.prepare()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got()
+    for live_count in (47, 19, 0, 32):
+        ref.live_rows.fill_(live_count)
+        for scratch_buf in got.scratch.values():
+            if scratch_buf.is_floating_point():
+                scratch_buf.fill_(float("nan"))
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        assert not ref.valid[live_count:].any()
+        assert (ref.tokens[live_count:] == 0).all()
+    graph.reset()

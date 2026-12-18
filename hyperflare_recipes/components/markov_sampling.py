@@ -107,8 +107,11 @@ def _token_noise(Seed, Offset, token):
 def _previous(Maximum, Arg, row, BLOCKS: tl.constexpr, PAD: tl.constexpr):
     index = tl.arange(0, PAD)
     maximum = tl.load(Maximum + row * BLOCKS + index, index < BLOCKS, other=-float("inf"))
+    # Inactive rows can leave NaN in scratch["maxima"] when _markov_step_tiled_2d skips
+    # row >= live_rows; sanitize NaN before argmax and guard the Arg load on BLOCKS < PAD.
+    maximum = tl.where(maximum == maximum, maximum, -float("inf"))
     selected = tl.argmax(maximum, 0, tie_break_left=True)
-    return tl.load(Arg + row * BLOCKS + selected)
+    return tl.load(Arg + row * BLOCKS + selected, mask=selected < BLOCKS, other=0)
 
 
 @triton.jit
@@ -442,11 +445,15 @@ def _normalize_fast(
                 tl.store(TileMass + (row * DEPTH + step) * BLOCKS + block, (block == 0).to(tl.float32))
             return
     valid = tl.load(Valid + row * DEPTH + step)
+    if not valid:
+        tl.store(Scores + (row * DEPTH + step) * V + token, (token == 0).to(tl.float32), inside)
+        if HAS_MASSES:
+            tl.store(TileMass + (row * DEPTH + step) * BLOCKS + block, (block == 0).to(tl.float32))
+        return
     maximum = tl.load(OutMax + row * DEPTH + step)
     total = tl.load(OutTotal + row * DEPTH + step)
     score = tl.load(Scores + (row * DEPTH + step) * V + token, inside, other=-float("inf"))
-    q = tl.exp(score - maximum) / total
-    final_q = tl.where(valid, q, (token == 0).to(tl.float32))
+    final_q = tl.exp(score - maximum) / total
     tl.store(Scores + (row * DEPTH + step) * V + token, final_q, inside)
     if HAS_MASSES:
         masked_q = tl.where(inside, final_q, 0.0)
@@ -851,6 +858,156 @@ def _markov_step_batched8(
 
 
 @triton.jit
+def _markov_step_tiled_2d(
+    Base,
+    Embed,
+    Head,
+    HeadScale,
+    Pending,
+    Tokens,
+    Scores,
+    LseMax,
+    LseSum,
+    Bad,
+    PreviousMax,
+    PreviousArg,
+    Maximum,
+    Arg,
+    Seeds,
+    Offsets,
+    Histogram,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Params,
+    Grammar,
+    GrammarEnabled,
+    base_row_stride,
+    base_step_stride,
+    hist_stride,
+    mask_stride,
+    V: tl.constexpr,
+    RANK: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STEP: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    FP8: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+):
+    """Vectorized 2D Markov transition step with row-tile-first grid for L2 Head reuse.
+
+    Invariant: rows at ``row >= live_rows`` are skipped and their scratch slots
+    (``lse_max``, ``lse_sum``, ``bad``, ``maximum``, ``arg``) are left untouched;
+    downstream ``_previous`` sanitizes ``NaN`` maxima and masks ``Arg`` loads by
+    ``selected < BLOCKS``, ``_resolve_previous`` / ``_reduce_lse_kernel`` gate
+    outputs on ``_row_live``, and ``_normalize_fast`` exits early on ``not valid``.
+    """
+    row_base = tl.program_id(0) * ROW_TILE
+    block = tl.program_id(1)
+    live_rows = tl.minimum(tl.maximum(tl.load(LiveRows), 0), BATCH)
+    if row_base >= live_rows:
+        return
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    cols = tl.arange(0, ROW_TILE)
+    rows = row_base + cols
+    row_live = rows < live_rows
+    if STEP == 0:
+        p_vec = tl.minimum(tl.maximum(tl.load(Pending + rows, mask=row_live, other=0), 0), V - 1)
+    else:
+        p_vec = tl.minimum(tl.maximum(tl.load(Tokens + rows * DEPTH + STEP - 1, mask=row_live, other=0), 0), V - 1)
+    acc = tl.zeros((BLOCK, ROW_TILE), dtype=tl.float32)
+    for start in tl.static_range(0, RANK, CHUNK):
+        column = start + tl.arange(0, CHUNK)
+        weights = tl.load(
+            Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+            inside[:, None],
+            other=0.0,
+            eviction_policy="evict_last",
+        ).to(tl.bfloat16)
+        e = tl.load(Embed + p_vec[None, :].to(tl.int64) * RANK + column[:, None]).to(tl.bfloat16)
+        acc = tl.dot(weights, e, acc, out_dtype=tl.float32)
+    if FP8:
+        scale = tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+        acc *= scale[:, None]
+    mask2d = inside[:, None] & row_live[None, :]
+    rows_i64 = rows.to(tl.int64)
+    step_off = tl.full((), STEP, tl.int64) * base_step_stride
+    base_ptrs = Base + rows_i64[None, :] * base_row_stride + step_off + token[:, None]
+    score = tl.load(base_ptrs, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32) + acc
+    safe = tl.where(
+        row_live,
+        tl.minimum(tl.maximum(tl.load(Slots + rows, mask=row_live, other=0).to(tl.int64), 0), CAPACITY - 1),
+        0,
+    )
+    temperature = tl.load(Params + safe * 6)
+    repetition = tl.load(Params + safe * 6 + 3)
+    presence = tl.load(Params + safe * 6 + 4)
+    frequency = tl.load(Params + safe * 6 + 5)
+    neutral = (
+        (repetition == 1.0)
+        & (presence.to(tl.int32, bitcast=True) == 0)
+        & (frequency.to(tl.int32, bitcast=True) == 0)
+    )
+    if tl.sum((row_live & (~neutral)).to(tl.int32), axis=0) != 0:
+        count = tl.load(
+            Histogram + safe[None, :] * hist_stride + token[:, None],
+            mask=mask2d & (~neutral[None, :]),
+            other=0,
+        )
+        for index in tl.static_range(STEP):
+            if index == STEP - 1:
+                candidate = p_vec
+            else:
+                candidate = tl.load(Tokens + rows * DEPTH + index, mask=row_live, other=0)
+            count += (token[:, None] == candidate[None, :]).to(tl.int32)
+        adjusted = tl.where(score > 0, tl.div_rn(score, repetition[None, :]), score * repetition[None, :])
+        has_count = count > 0
+        penalized = (
+            tl.where(has_count, adjusted, score)
+            - has_count.to(tl.float32) * presence[None, :]
+            - count.to(tl.float32) * frequency[None, :]
+        )
+        score = tl.where(neutral[None, :], score, penalized)
+    score = tl.div_rn(score, tl.where(temperature > 0, temperature, 1.0)[None, :])
+    gram_en = row_live & (tl.load(GrammarEnabled + safe) != 0)
+    if tl.sum(gram_en.to(tl.int32), axis=0) != 0:
+        word = tl.load(
+            Grammar + safe[None, :] * mask_stride + (token // 32)[:, None],
+            mask=mask2d & gram_en[None, :],
+            other=0,
+        )
+        allowed = ((word >> (token % 32)[:, None]) & 1) != 0
+        score = tl.where((~gram_en[None, :]) | allowed, score, -float("inf"))
+    score = tl.where(inside[:, None], score, -float("inf"))
+    score_max = tl.max(score, axis=0)
+    finite_max = (score_max == score_max) & (tl.abs(score_max) < float("inf"))
+    exponential = tl.exp(score - tl.where(finite_max, score_max, 0.0)[None, :])
+    partial = (rows * DEPTH + STEP) * BLOCKS + block
+    tl.store(LseMax + partial, score_max, mask=row_live)
+    tl.store(LseSum + partial, tl.sum(exponential, axis=0), mask=row_live)
+    bad = tl.sum((inside[:, None] & ((score != score) | (score == float("inf")))).to(tl.int32), axis=0) != 0
+    tl.store(Bad + partial, bad, mask=row_live)
+    score_ptrs = Scores + (rows_i64[None, :] * DEPTH + STEP) * V + token[:, None]
+    tl.store(score_ptrs, score, mask=mask2d, eviction_policy="evict_first")
+    draw = tl.load(Offsets + rows, mask=row_live, other=0) + 4 * STEP
+    seeds = tl.load(Seeds + rows, mask=row_live, other=0)
+    noised = score + _token_noise(seeds[None, :], draw[None, :], token[:, None])
+    noised = tl.where(inside[:, None] & (noised == noised), noised, -float("inf"))
+    noised_max, noised_idx = tl.max(noised, axis=0, return_indices=True, return_indices_tie_break_left=True)
+    tl.store(Maximum + rows * BLOCKS + block, noised_max, mask=row_live)
+    tl.store(Arg + rows * BLOCKS + block, block * BLOCK + noised_idx, mask=row_live)
+
+
+@triton.jit
 def _markov_step(
     Base,
     Embed,
@@ -1149,7 +1306,10 @@ class PreparedMarkovProposals:
         b, d, v, block = self.batch, self.depth, self.vocab, self.block
         n = triton.cdiv(v, block)
         rank = self.head_values.shape[1]
-        use_b8 = b >= 8 and b % 8 == 0
+        is_fp8 = self.head_scale is not None
+        use_tiled_2d = b >= 16 and b % 16 == 0 and rank >= 64
+        tiled_rows = 32 if (use_tiled_2d and b % 32 == 0 and (b >= 128 or (not is_fp8 and b >= 32))) else 16
+        use_b8 = (not use_tiled_2d) and b >= 8 and b % 8 == 0
         chunk = 128 if (rank >= 128 and rank % 128 == 0) else 64
         step_warps = 2 if ((b == 4 or use_b8) and rank >= 256) else 4
         common = dict(
@@ -1163,14 +1323,17 @@ class PreparedMarkovProposals:
             RUNNING=RUNNING,
             BLOCK=block,
             CHUNK=chunk,
-            FP8=self.head_scale is not None,
+            FP8=is_fp8,
             num_warps=step_warps,
             enable_fp_fusion=False,
         )
         kernels = []
         s = self.scratch
         self.pre_resolve = b >= 1
-        if use_b8:
+        if use_tiled_2d:
+            step_kernel = _markov_step_tiled_2d
+            step_grid = (b // tiled_rows, n, 1)
+        elif use_b8:
             step_kernel = _markov_step_batched8
             step_grid = (n, b // 8, 1)
         elif b == 4:
@@ -1218,7 +1381,12 @@ class PreparedMarkovProposals:
                 kernels.append(rop)
             else:
                 resolve_ops.append(None)
-            step_extra = dict(PRE_RESOLVED=self.pre_resolve) if step_kernel is _markov_step else {}
+            if step_kernel is _markov_step:
+                step_extra = dict(PRE_RESOLVED=self.pre_resolve)
+            elif step_kernel is _markov_step_tiled_2d:
+                step_extra = dict(ROW_TILE=tiled_rows, num_stages=2)
+            else:
+                step_extra = {}
             sop = prepare_triton(
                 step_kernel,
                 (

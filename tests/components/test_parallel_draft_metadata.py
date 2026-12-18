@@ -264,8 +264,8 @@ def test_draft_round_builds_its_batch_from_the_layout_declaration(monkeypatch):
     (2, "_markov_step_batched", (8, 1, 1), 128, 4),
     (4, "_markov_step_batched4", (8, 1, 1), 128, 2),
     (8, "_markov_step_batched8", (8, 1, 1), 128, 2),
-    (16, "_markov_step_batched8", (8, 2, 1), 128, 2),
-    (32, "_markov_step_batched8", (8, 4, 1), 128, 2),
+    (16, "_markov_step_tiled_2d", (1, 8, 1), 128, 4),
+    (32, "_markov_step_tiled_2d", (1, 8, 1), 128, 4),
 ])
 def test_markov_proposals_selects_batched8_through_32_and_pre_resolves_batch_one(
         monkeypatch, batch, expected_kernel, expected_grid, expected_chunk, expected_warps):
@@ -395,3 +395,99 @@ def test_parallel_draft_round_enables_fused_markov_for_batches_16_and_32(monkeyp
     op.prepare()
     assert (op.full_proposal is not None) == expected_fused
     assert len(fused_calls) == (1 if expected_fused else 0)
+
+
+def test_markov_previous_and_tiled_2d_inactive_rows_nan_safe_in_interpreter():
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import torch
+import triton
+import triton.language as tl
+import hyperflare_recipes.components.markov_sampling as ms
+from ignition.components.sampling import DeviceRequestState, RUNNING
+
+# Triton's CPU interpreter does not lower CUDA libdevice.log1p; substitute an equivalent
+# Triton expression in this CPU-only subprocess so _markov_step_tiled_2d executes end-to-end.
+@triton.jit
+def _interp_log1p(x):
+    return tl.log(1.0 + x)
+
+ms.libdevice.log1p = _interp_log1p
+
+batch, vocab, depth, rank, live_count = 32, 1091, 2, 64, 7
+blocks = triton.cdiv(vocab, 128)  # 9 < PAD=16
+pad = triton.next_power_of_2(blocks)
+assert blocks == 9 and pad == 16
+
+state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=batch)
+state.status.fill_(RUNNING)
+state.generation.fill_(1)
+state.parameters[:, 0] = 1.0
+state.parameters[:, 3] = 1.0
+slots = torch.arange(batch, dtype=torch.int32)
+generations = torch.ones((batch,), dtype=torch.int64)
+live_rows = torch.tensor([live_count], dtype=torch.int32)
+seeds = torch.arange(batch, dtype=torch.int64)
+offsets = torch.zeros((batch,), dtype=torch.int64)
+pending = torch.zeros((batch,), dtype=torch.int64)
+base = torch.randn((batch, depth, vocab), dtype=torch.bfloat16)
+embed = torch.randn((vocab, rank), dtype=torch.bfloat16) * 0.05
+head = torch.randn((vocab, rank), dtype=torch.bfloat16) * 0.05
+head_scale = torch.ones((vocab,), dtype=torch.float32)
+
+tokens = torch.full((batch, depth), -7, dtype=torch.int64)
+scores = torch.full((batch, depth, vocab), float("nan"), dtype=torch.float32)
+valid = torch.ones((batch, depth), dtype=torch.bool)
+# Poison scratch maxima/arguments with NaN/-1 to verify row >= live_rows does not read Arg OOB.
+lse_max = torch.full((batch, depth, blocks), float("nan"), dtype=torch.float32)
+lse_sum = torch.full((batch, depth, blocks), float("nan"), dtype=torch.float32)
+bad = torch.zeros((batch, depth, blocks), dtype=torch.bool)
+maxima = torch.full((batch, blocks), float("nan"), dtype=torch.float32)
+arg = torch.full((batch, blocks), -1, dtype=torch.int64)
+out_max = torch.full((batch, depth), float("nan"), dtype=torch.float32)
+out_total = torch.full((batch, depth), float("nan"), dtype=torch.float32)
+
+# Run step 0 with ROW_TILE=16 (tile 0 has rows 0..15 with 7..15 inactive; tile 1 has row_base=16 >= live_count).
+ms._markov_step_tiled_2d[(batch // 16, blocks, 1)](
+    base, embed, head, head_scale, pending, tokens, scores, lse_max, lse_sum, bad,
+    maxima, arg, maxima, arg, seeds, offsets, state.histogram, slots, generations, live_rows,
+    state.generation, state.status, state.parameters, state.grammar_mask, state.grammar_enabled,
+    base.stride(0), base.stride(1), state.histogram.stride(0), state.grammar_mask.stride(0),
+    vocab, rank, depth, 0, blocks, pad, batch, batch, RUNNING, 128, 64, False, 16,
+)
+# _resolve_prev_kernel reads maxima/arg for every row including row=31 (last row, NaN maxima, BLOCKS < PAD).
+ms._resolve_prev_kernel[(batch,)](
+    pending, tokens, lse_max, bad, maxima, arg, slots, generations, live_rows,
+    state.generation, state.status, vocab, depth, 1, blocks, pad, batch, batch, RUNNING,
+)
+assert (tokens[live_count:, 0] == 0).all()
+assert (tokens[:live_count, 0] >= 0).all() and (tokens[:live_count, 0] < vocab).all()
+
+# Run step 1 and _reduce_lse_kernel + _normalize_fast on NaN-poisoned inactive rows.
+ms._markov_step_tiled_2d[(batch // 16, blocks, 1)](
+    base, embed, head, head_scale, pending, tokens, scores, lse_max, lse_sum, bad,
+    maxima, arg, maxima, arg, seeds, offsets, state.histogram, slots, generations, live_rows,
+    state.generation, state.status, state.parameters, state.grammar_mask, state.grammar_enabled,
+    base.stride(0), base.stride(1), state.histogram.stride(0), state.grammar_mask.stride(0),
+    vocab, rank, depth, 1, blocks, pad, batch, batch, RUNNING, 128, 64, False, 16,
+)
+ms._reduce_lse_kernel[(batch, depth)](
+    lse_max, lse_sum, bad, maxima, arg, tokens, valid, out_max, out_total,
+    slots, generations, live_rows, state.generation, state.status,
+    depth, depth, blocks, pad, batch, batch, RUNNING,
+)
+ms._normalize_fast[(blocks, batch, depth)](
+    scores, out_max, out_total, valid, lse_sum, vocab, depth, depth, 128, blocks, False,
+)
+assert valid[:live_count].all()
+assert not valid[live_count:].any()
+assert (tokens[live_count:] == 0).all()
+assert torch.allclose(scores[live_count:, :, 0], torch.ones((batch - live_count, depth)))
+assert (scores[live_count:, :, 1:] == 0.0).all()
+assert torch.allclose(scores[:live_count].sum(dim=-1), torch.ones((live_count, depth)), atol=1e-5)
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
