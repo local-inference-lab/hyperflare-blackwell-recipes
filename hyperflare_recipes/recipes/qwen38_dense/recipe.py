@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-GPU Qwen3.8-27B NVFP4 text and image preparation without host-mapped storage."""
+"""Single-GPU NVFP4 text and image preparation for the Qwen3.8-27B family (base and the
+DaisyRose-27B RL fine-tune) without host-mapped storage."""
 
 from __future__ import annotations
 
@@ -141,6 +142,16 @@ RECIPE = Recipe(
             stored_bytes=25_578_292_192, device_bytes=27_761_099_776, draft_bytes=3_953_666_560,
             # Target expansion only. DFlash2 shares the BF16 head unless conversion is requested.
             expansion_bytes=307_871_744,
+        ),
+        # RadixArk's RL-only fine-tune of the base (2026-11-19): identical architecture,
+        # tokenizer, and NVFP4 layout as the pinned base -- the same tensor key set,
+        # the same group targets, and a byte-identical stored total -- so the device
+        # footprint carries over from the base entry.
+        Checkpoint(
+            alias="daisyrose-27b", repository="RadixArk/DaisyRose-27B-NVFP4",
+            revision="d7a485994f1cc0c756efb9f157a9842b2df703fc", architecture="Qwen3_5ForConditionalGeneration",
+            stored_bytes=21_921_428_072, device_bytes=24_104_235_656, draft_bytes=3_953_666_560,
+            expansion_bytes=307_871_744, served_model_name="DaisyRose-27B",
         ),
     ),
     context=262144,
