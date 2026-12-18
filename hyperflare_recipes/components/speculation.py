@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from ignition.components.flashinfer_sampling import filter_probabilities_out, probability_filter_workspace_size, verify_chain
+from hyperflare_recipes.components.block_verification import should_use_block_verification, verify_joint_block
 
 from ignition.components.capacity import BATCH_CAPACITIES
 from ignition.components.completion import VECTOR_TOKENS_FIELD, validate_completion_buffers
@@ -1121,7 +1122,14 @@ class PreparedStochasticVerification:
 
     def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
-                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False):
+                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False,
+                 joint_block_verification: bool = False, joint_block_max_batch: int = 8):
+        if type(joint_block_verification) is not bool:
+            raise ValueError("joint_block_verification must be a bool")
+        if type(joint_block_max_batch) is not int or joint_block_max_batch < 1:
+            raise ValueError("joint_block_max_batch must be a positive integer")
+        self.joint_block_verification = joint_block_verification
+        self.joint_block_max_batch = joint_block_max_batch
         batch, width, vocab = target_probs.shape
         _geometry(batch, width)
         device = target_probs.device
@@ -1332,8 +1340,20 @@ class PreparedStochasticVerification:
         scratch["offset"].copy_(torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0))
         scratch["independent_accepted"].zero_()
         scratch["emitted_drafts"].zero_()
-        tokens, _, _ = verify_chain(safe_draft_probs, scratch["safe_ids"], safe_target_probs,
-            scratch["independent_accepted"], scratch["emitted_drafts"], seed=scratch["seed_bits"], offset=scratch["offset"])
+        if self.joint_block_verification and should_use_block_verification(
+            safe_draft_probs.shape[0], safe_draft_probs.shape[1], max_batch=self.joint_block_max_batch
+        ):
+            tokens = verify_joint_block(
+                safe_draft_probs, scratch["safe_ids"], safe_target_probs,
+                scratch["independent_accepted"], scratch["emitted_drafts"],
+                scratch["seed_bits"], scratch["offset"],
+            )
+        else:
+            tokens, _, _ = verify_chain(
+                safe_draft_probs, scratch["safe_ids"], safe_target_probs,
+                scratch["independent_accepted"], scratch["emitted_drafts"],
+                seed=scratch["seed_bits"], offset=scratch["offset"],
+            )
         accepted = scratch["emitted_drafts"]
         if token_limits is None:
             out.offered_drafts.fill_(drafts.shape[1])
