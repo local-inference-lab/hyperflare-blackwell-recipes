@@ -1737,7 +1737,7 @@ class PreparedMistral5MTP:
         all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
         vocab_all_gather: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         sample_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
-        activation_mode: str = "quantized",
+        activation_mode: str = "auto",
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
     ) -> None:
@@ -1783,6 +1783,7 @@ class PreparedMistral5MTP:
         self.all_reduce = all_reduce
         self.vocab_all_gather = vocab_all_gather
         self.sample_fn = sample_fn
+        self.activation_mode = activation_mode
         self.device = pool.device
 
         prepared_experts = _ensure_clamped_relu2_experts(weights.ffn.experts, config)

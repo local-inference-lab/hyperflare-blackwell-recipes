@@ -21,7 +21,13 @@
   FFNs (tanh-clamped at 16.0); a 3-stream static-logit wide residual connects
   sublayers. Target Sparse MQA KV caches use FP8 E4M3 with block-128 scales and
   planar FP8 DSA index keys. Output logits accumulate in FP32
-  (`unemb_logits_in_fp32=true`).
+  (`unemb_logits_in_fp32=true`). In default `auto` activation mode on SM120,
+  dense MXFP8 projections across the backbone and MTP drafter use A16 kernels
+  below 29 tokens and quantized MXFP8 activations at or above 29 tokens (or for
+  all batch sizes when `--native-dense-activations` is passed); wide-residual
+  FFN transitions omit redundant BF16 normalized writes whenever fused MXFP8
+  activations are emitted, while Sparse MQA transitions retain BF16 inputs for
+  the DSA indexer.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   Shortcut MoE blocks launch routed experts on a dedicated side stream
   concurrently with the paired mixer and shared-expert TP all-reduces, reserving

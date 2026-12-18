@@ -936,3 +936,48 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
     from hyperflare_recipes.components import selected_attention
 
     assert selected_attention.CONTRACT.semantic_version == 2
+
+
+def test_mxfp8_auto_gating_and_mtp_default_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fused MXFP8 gating matches the 29-row auto cutoff and honors native_dense_activations."""
+    import inspect
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import sm103_projection
+    from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
+    from hyperflare_recipes.recipes.mistral5.decoder import (
+        PreparedMistral5Decoder,
+        _should_emit_fused_mxfp8,
+    )
+    from hyperflare_recipes.recipes.mistral5.mtp import PreparedMistral5MTP
+
+    assert SWIGLU_QUANT_MIN_AUTO_ROWS == 29
+    assert inspect.signature(PreparedMistral5Decoder.__init__).parameters["activation_mode"].default == "auto"
+    assert inspect.signature(PreparedMistral5MTP.__init__).parameters["activation_mode"].default == "auto"
+
+    auto_session = SimpleNamespace(native_dense_activations=False)
+    native_session = SimpleNamespace(native_dense_activations=True)
+
+    # Small batches (M <= 28) keep BF16 A16 GEMV in auto mode unless native_dense_activations or quantized is requested.
+    for tokens in (1, 4, 8, 16, 28):
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=None) is False
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=auto_session) is False
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=native_session) is True
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="quantized", session=auto_session) is True
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="a16", session=native_session) is False
+
+    # Larger batches (M >= 29) fuse MXFP8 quantization in auto and quantized modes, never in a16.
+    for tokens in (29, 32, 64, 4096):
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=None) is True
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=auto_session) is True
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=native_session) is True
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="quantized", session=auto_session) is True
+        assert _should_emit_fused_mxfp8(tokens, activation_mode="a16", session=native_session) is False
+
+    with pytest.raises(ValueError, match="activation_mode"):
+        _should_emit_fused_mxfp8(32, activation_mode="fp16", session=auto_session)
+
+    # SM103 disables pre-encoded wide-residual MXFP8 fusion regardless of row count or mode.
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: True)
+    assert _should_emit_fused_mxfp8(4096, activation_mode="auto", session=native_session, device="cuda:0") is False
+    assert _should_emit_fused_mxfp8(4096, activation_mode="quantized", session=auto_session, device="cuda:0") is False
