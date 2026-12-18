@@ -700,6 +700,8 @@ def test_speculative_validation_masks_inactive_rows_and_checks_draft_tables_cpu(
         batch.capacity = requests.capacity
         batch.blocks = int(inputs.page_tables.shape[1])
         batch.validate_prefill = None
+        batch.shards = None
+        batch.page_tokens = PAGE_TOKENS
         return batch
 
     meta_dec = Mistral5Metadata.allocate(2, 2, blocks, device)
@@ -708,7 +710,12 @@ def test_speculative_validation_masks_inactive_rows_and_checks_draft_tables_cpu(
     draft_tables[0, 0] = 2
 
     round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
-    round_op.ctx = SimpleNamespace(requests=requests, inputs=inputs, draft_tables=draft_tables)
+    round_op.ctx = SimpleNamespace(
+        requests=requests,
+        inputs=inputs,
+        draft_tables=draft_tables,
+        page_tokens=PAGE_TOKENS,
+    )
     round_op.batch = 2
     round_op.width = 4
     round_op.validator = batch_dec
