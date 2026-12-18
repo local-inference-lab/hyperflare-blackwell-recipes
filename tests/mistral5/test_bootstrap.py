@@ -1061,8 +1061,16 @@ def test_speculative_round_close_resources_deregisters_side_stream_task_cpu(monk
     round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
     round_op.commit_task = task
     closed: list[str] = []
-    decoder = SimpleNamespace(close=lambda: closed.append("decoder"))
-    collective = SimpleNamespace(close=lambda: closed.append("collective"))
+
+    class _Closable:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def close(self) -> None:
+            closed.append(self.label)
+
+    decoder = _Closable("decoder")
+    collective = _Closable("collective")
 
     resources = _collect_close_resources((decoder,), (round_op,), None, collective)
     assert round_op in resources
