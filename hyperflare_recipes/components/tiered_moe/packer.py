@@ -25,7 +25,12 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     require_nvfp4_w1_rows,
     temporary_expert_loading,
 )
-from hyperflare_recipes.components.weights import retained_storage_context
+from hyperflare_recipes.components.weights import (
+    W4A8_WEIGHT_PACK_STANDARD,
+    expert_w4a8_weight_pack,
+    normalize_w4a8_weight_pack as _normalize_w4a8_weight_pack,
+    retained_storage_context,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -371,26 +376,8 @@ def _w4a8_n64_perm_indices(size_n: int, group_rows: int, q_cols: int) -> tuple[t
     return fwd_idx, inv_idx
 
 
-_VALID_W4A8_WEIGHT_PACKS: tuple[str, ...] = ("standard", "canonical_presplit")
-
-
-def _normalize_w4a8_weight_pack(weight_pack: str | None) -> str:
-    if weight_pack is None:
-        return "standard"
-    if not isinstance(weight_pack, str):
-        raise TypeError(f"weight_pack must be a str, got {type(weight_pack).__name__}")
-    norm = weight_pack.strip().lower()
-    if norm not in _VALID_W4A8_WEIGHT_PACKS:
-        raise ValueError(
-            f"unsupported W4A8 weight_pack {weight_pack!r}; expected one of {_VALID_W4A8_WEIGHT_PACKS}"
-        )
-    return norm
-
-
 def _layer_w4a8_weight_pack(impl: Any) -> str:
-    rep = getattr(impl, "representation", None)
-    rep_val = None if rep is None else getattr(rep, "value", None)
-    return _normalize_w4a8_weight_pack(getattr(rep_val, "weight_pack", "standard"))
+    return expert_w4a8_weight_pack(impl) or W4A8_WEIGHT_PACK_STANDARD
 
 
 def _apply_w4a8_canonical_lane_u32(words_c4: torch.Tensor) -> torch.Tensor:
@@ -1610,6 +1597,10 @@ class TieredExpertExtentPacker:
             meta = json.loads(self._manifest_path.read_text())
         except Exception:
             return False
+        try:
+            meta_weight_pack = _normalize_w4a8_weight_pack(meta.get("weight_pack"))
+        except (TypeError, ValueError):
+            return False
         if (
             meta.get("format", "single_slab_v1") != "single_slab_v1"
             or meta.get("num_layers") != self.config.num_layers
@@ -1625,7 +1616,7 @@ class TieredExpertExtentPacker:
             or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
             or int(meta.get("csf_destination", 0)) != int(layout.csf_destination)
             or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
-            or str(meta.get("weight_pack", "standard")) != layout.weight_pack
+            or meta_weight_pack != _normalize_w4a8_weight_pack(layout.weight_pack)
         ):
             return False
         segs = [self.extents_dir / name for name in meta.get("segments", ())]

@@ -186,10 +186,17 @@ def test_loader_weight_pack_forwarding_and_sm103_rejection(monkeypatch) -> None:
             activation_mode="a8",
             weight_pack="canonical_presplit",
         )
+    with pytest.raises(ValueError, match="SM103 MXFP4-CSF experts do not support W4A8 canonical_presplit"):
+        sm103_loader.load_mxfp4_csf_experts(
+            ("e0",),
+            hidden_size=256,
+            intermediate_size=128,
+            weight_pack="canonical_presplit",
+        )
 
 
-def test_prepared_routed_experts_weight_pack_validation() -> None:
-    """PreparedRoutedExperts, Sm103RoutedExperts, and PreparedTieredRoutedExperts reject mismatched weight_pack."""
+def test_prepared_routed_experts_weight_pack_validation(monkeypatch) -> None:
+    """PreparedRoutedExperts, Sm103RoutedExperts, and PreparedTieredRoutedExperts validate and expose weight_pack."""
     src = torch.zeros((2, 256), dtype=torch.bfloat16)
     ids = torch.zeros((2, 2), dtype=torch.int32)
     wts = torch.full((2, 2), 0.5, dtype=torch.float32)
@@ -199,6 +206,21 @@ def test_prepared_routed_experts_weight_pack_validation() -> None:
     with pytest.raises(ValueError, match="does not match prepared experts"):
         moe_comp.PreparedRoutedExperts(
             src, std_experts, ids, wts, out, session=None, name="x", weight_pack="canonical_presplit"  # type: ignore[arg-type]
+        )
+
+    nested_std = SimpleNamespace(
+        _impl=SimpleNamespace(representation=SimpleNamespace(value=SimpleNamespace(weight_pack="standard")))
+    )
+    with pytest.raises(ValueError, match="does not match prepared experts"):
+        moe_comp.PreparedRoutedExperts(
+            src, nested_std, ids, wts, out, session=None, name="x", weight_pack="canonical_presplit"  # type: ignore[arg-type]
+        )
+    nested_pre = SimpleNamespace(
+        _impl=SimpleNamespace(representation=SimpleNamespace(value=SimpleNamespace(weight_pack="CANONICAL_PRESPLIT")))
+    )
+    with pytest.raises(ValueError, match="does not match prepared experts"):
+        moe_comp.PreparedRoutedExperts(
+            src, nested_pre, ids, wts, out, session=None, name="x", weight_pack="standard"  # type: ignore[arg-type]
         )
 
     nvfp4_experts = SimpleNamespace(w4a8_weight_pack=None)
@@ -211,6 +233,19 @@ def test_prepared_routed_experts_weight_pack_validation() -> None:
         moe_sm103.Sm103RoutedExperts(
             src, SimpleNamespace(hidden_size=256), ids, wts, out, session=None, name="x", weight_pack="canonical_presplit"
         )
+
+    fake_plan = SimpleNamespace(
+        component_id="sm103_moe",
+        request=lambda **kw: kw,
+    )
+    monkeypatch.setattr(moe_sm103, "plan_routed_experts", lambda *_a, **_kw: fake_plan)
+    monkeypatch.setattr(moe_sm103, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(moe_sm103, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(moe_sm103, "record_numeric_tensor", lambda *_a, **_kw: None)
+    sm103_inst = moe_sm103.Sm103RoutedExperts(
+        src, SimpleNamespace(hidden_size=256), ids, wts, out, session=None, name="x", weight_pack="standard"
+    )
+    assert sm103_inst.w4a8_weight_pack is None
 
     fake_runtime = SimpleNamespace(
         stream_handle=0,
@@ -229,6 +264,12 @@ def test_prepared_routed_experts_weight_pack_validation() -> None:
     with pytest.raises(ValueError, match="does not match tiered MoE layout"):
         tiered_experts.PreparedTieredRoutedExperts.from_offloaded_scales(
             src, offloaded, ids, wts, out, session=None, name="x", weight_pack="canonical_presplit"  # type: ignore[arg-type]
+        )
+
+    fake_runtime.layout.weight_pack = "bogus"
+    with pytest.raises(ValueError, match="unsupported W4A8 weight_pack"):
+        tiered_experts.PreparedTieredRoutedExperts.from_offloaded_scales(
+            src, offloaded, ids, wts, out, session=None, name="x"  # type: ignore[arg-type]
         )
 
 
@@ -336,6 +377,14 @@ def test_tiered_moe_single_slab_weight_pack_manifest_and_reuse(tmp_path: Path) -
     (extents_dir / "extents_manifest.json").write_text(json.dumps({**base_meta, "weight_pack": "canonical_presplit"}))
     assert checker._check_existing(pre_layout) is True
     assert checker._check_existing(std_layout) is False
+    (extents_dir / "extents_manifest.json").write_text(json.dumps({**base_meta, "weight_pack": None}))
+    assert checker._check_existing(std_layout) is True
+    assert checker._check_existing(pre_layout) is False
+    (extents_dir / "extents_manifest.json").write_text(json.dumps({**base_meta, "weight_pack": "CANONICAL_PRESPLIT"}))
+    assert checker._check_existing(pre_layout) is True
+    (extents_dir / "extents_manifest.json").write_text(json.dumps({**base_meta, "weight_pack": "bogus"}))
+    assert checker._check_existing(std_layout) is False
+    assert checker._check_existing(pre_layout) is False
     checker.close()
 
     # 3. Single-slab finalize writes weight_pack only when non-standard.
@@ -378,3 +427,70 @@ def test_tiered_attachment_identity_fields_single_slab() -> None:
     assert "tiered_moe_weight_pack" not in att.identity_fields()
     layout.weight_pack = "canonical_presplit"
     assert att.identity_fields()["tiered_moe_weight_pack"] == "canonical_presplit"
+
+
+def test_qmma_owner_provenance_separates_weight_packs_cpu() -> None:
+    """_record_fp4_expert_owner_provenance emits distinct piece_encoding and packing_parameters per pack."""
+    from ignition.preparation import provenance
+
+    assert weights_comp.expert_w4a8_weight_pack(SimpleNamespace(_impl=None)) is None
+    assert weights_comp.expert_w4a8_weight_pack(SimpleNamespace(w4a8_weight_pack="STANDARD")) == "standard"
+    assert (
+        weights_comp.expert_w4a8_weight_pack(
+            SimpleNamespace(_impl=SimpleNamespace(w4a8_weight_pack="canonical_presplit"))
+        )
+        == "canonical_presplit"
+    )
+    assert (
+        weights_comp.expert_w4a8_weight_pack(
+            SimpleNamespace(representation=SimpleNamespace(value=SimpleNamespace(weight_pack="canonical_presplit")))
+        )
+        == "canonical_presplit"
+    )
+
+    hidden, local = 256, 256
+    sources = {
+        "e0.up_proj.weight": {"shape": (local, hidden // 2), "stride": (hidden // 2, 1)},
+        "e0.gate_proj.weight": {"shape": (local, hidden // 2), "stride": (hidden // 2, 1)},
+        "e0.down_proj.weight": {"shape": (hidden, local // 2), "stride": (local // 2, 1)},
+    }
+    for pack, expected_encoding, expect_param in (
+        ("standard", "w4a8_qmma_n256_k128_v1", False),
+        ("canonical_presplit", "w4a8_qmma_canonical_presplit_n256_k128_v1", True),
+    ):
+        w13 = torch.zeros((1, (2 * local) // 256, hidden // 128, 4, 8, 32, 4), dtype=torch.int32)
+        w2 = torch.zeros((1, hidden // 256, local // 128, 4, 8, 32, 4), dtype=torch.int32)
+        prepared = SimpleNamespace(
+            _impl=SimpleNamespace(
+                w1_fp4=w13,
+                w2_fp4=w2,
+                w1_blockscale=None,
+                w2_blockscale=None,
+                plan=SimpleNamespace(transforms=("w4a8_qmma",)),
+                representation=SimpleNamespace(value=SimpleNamespace(weight_pack=pack)),
+            )
+        )
+        weights_comp._record_fp4_expert_owner_provenance(
+            prepared,
+            prefixes=("e0",),
+            sources=sources,
+            projection_names=("up_proj", "gate_proj", "down_proj"),
+            weight_name="weight",
+            scale_name="weight_scale",
+            first=0,
+            last=local,
+            hidden_size=hidden,
+            local=local,
+            group=32,
+            format="mxfp4",
+            w13_layout="w13",
+        )
+        for owner in (w13, w2):
+            entry = provenance.lookup(owner)
+            assert entry is not None
+            assert all(src["piece_encoding"] == expected_encoding for src in entry["sources"])
+            params = entry["packing_parameters"]
+            if expect_param:
+                assert params["weight_pack"] == "canonical_presplit"
+            else:
+                assert "weight_pack" not in params

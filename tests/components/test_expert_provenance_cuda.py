@@ -12,7 +12,11 @@ import torch
 from safetensors.torch import save_file
 from b12x._lib.quant.csf_encode import encode_csf_source
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, record_final_fp4_expert_provenance
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader,
+    record_final_fp4_expert_provenance,
+    supports_w4a8_canonical_presplit,
+)
 from ignition.preparation import provenance
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 
@@ -85,8 +89,17 @@ def test_transformed_fp4_owner_provenance_declares_layout_identity(tmp_path, fmt
             assert_weight_pieces(retained[0], recorded[0], 4, "w4a16_mma_k16_n64_v1")
             assert_weight_pieces(retained[2], recorded[2], 2, "w4a16_mma_k16_n64_v1")
         else:
-            assert_weight_pieces(retained[0], recorded[0], 4, "w4a8_qmma_n256_k128_v1")
-            assert_weight_pieces(retained[2], recorded[2], 2, "w4a8_qmma_n256_k128_v1")
+            presplit = supports_w4a8_canonical_presplit()
+            expected_encoding = (
+                "w4a8_qmma_canonical_presplit_n256_k128_v1" if presplit else "w4a8_qmma_n256_k128_v1"
+            )
+            assert_weight_pieces(retained[0], recorded[0], 4, expected_encoding)
+            assert_weight_pieces(retained[2], recorded[2], 2, expected_encoding)
+            for idx in (0, 2):
+                if presplit:
+                    assert recorded[idx]["packing_parameters"]["weight_pack"] == "canonical_presplit"
+                else:
+                    assert "weight_pack" not in recorded[idx]["packing_parameters"]
         assert not any(source.get("pieces") for source in recorded[1]["sources"])
         assert not any(source.get("pieces") for source in recorded[3]["sources"])
 
@@ -274,8 +287,11 @@ def test_w4a16_tp2_piece_metadata_reconstructs_tp1_tiles(tmp_path):
                                 rank, source["tensor"], kt, nt, shard_offset, canonical_offset)
 
 
+@pytest.mark.parametrize("weight_pack", ["standard", "canonical_presplit"])
 @torch.no_grad()
-def test_qmma_piece_metadata_matches_tp1_and_excludes_unaligned_w13(tmp_path):
+def test_qmma_piece_metadata_matches_tp1_and_excludes_unaligned_w13(tmp_path, weight_pack):
+    if weight_pack == "canonical_presplit" and not supports_w4a8_canonical_presplit():
+        pytest.skip("b12x lacks canonical_presplit support")
     gen = torch.Generator().manual_seed(817)
     hidden, intermediate = 256, 512
     rows = {}
@@ -287,12 +303,18 @@ def test_qmma_piece_metadata_matches_tp1_and_excludes_unaligned_w13(tmp_path):
         f"experts.{expert}.{projection}.{name}": value
         for (expert, projection), tensors in rows.items() for name, value in tensors.items()}
     manifest = checkpoint(tmp_path, checkpoint_tensors)
+    expected_encoding = (
+        "w4a8_qmma_canonical_presplit_n256_k128_v1"
+        if weight_pack == "canonical_presplit"
+        else "w4a8_qmma_n256_k128_v1"
+    )
 
     def load(intermediate_range):
         with DirectWeightLoader(manifest, "cuda:0") as loader:
             return loader.load_fp4_experts(
                 ("experts.0", "experts.1"), hidden_size=hidden, intermediate_size=intermediate,
-                intermediate_range=intermediate_range, format="mxfp4", activation_mode="a8")
+                intermediate_range=intermediate_range, format="mxfp4", activation_mode="a8",
+                weight_pack=weight_pack)
 
     def owner_bytes(owner):
         return owner.contiguous().view(torch.uint8).reshape(-1)
@@ -305,8 +327,8 @@ def test_qmma_piece_metadata_matches_tp1_and_excludes_unaligned_w13(tmp_path):
             shard_entry = provenance.lookup(shard_owner)
             canonical_entry = provenance.lookup(canonical_owner)
             expected_sources = 4 if shard_owner is shard._impl.w1_fp4 else 2
-            assert_weight_pieces(shard_owner, shard_entry, expected_sources, "w4a8_qmma_n256_k128_v1")
-            assert_weight_pieces(canonical_owner, canonical_entry, expected_sources, "w4a8_qmma_n256_k128_v1")
+            assert_weight_pieces(shard_owner, shard_entry, expected_sources, expected_encoding)
+            assert_weight_pieces(canonical_owner, canonical_entry, expected_sources, expected_encoding)
             shard_bytes, canonical_bytes = owner_bytes(shard_owner), owner_bytes(canonical_owner)
             for source in shard_entry["sources"]:
                 canonical_source = next(item for item in canonical_entry["sources"]
@@ -332,6 +354,50 @@ def test_qmma_piece_metadata_matches_tp1_and_excludes_unaligned_w13(tmp_path):
                             shard_bytes[shard_offset:shard_offset + 16384],
                             canonical_bytes[canonical_offset:canonical_offset + 16384]), (
                                 rank, source["tensor"], kt, nt, shard_offset, canonical_offset)
+
+
+@torch.no_grad()
+def test_qmma_provenance_separates_standard_and_canonical_presplit(tmp_path):
+    if not supports_w4a8_canonical_presplit():
+        pytest.skip("b12x lacks canonical_presplit support")
+    gen = torch.Generator().manual_seed(819)
+    hidden, intermediate = 256, 256
+    rows = {}
+    for expert in range(2):
+        for projection in ("up_proj", "gate_proj"):
+            rows[(expert, projection)] = packed(intermediate, hidden, "mxfp4", gen)
+        rows[(expert, "down_proj")] = packed(hidden, intermediate, "mxfp4", gen)
+    checkpoint_tensors = {
+        f"experts.{expert}.{projection}.{name}": value
+        for (expert, projection), tensors in rows.items() for name, value in tensors.items()}
+    manifest = checkpoint(tmp_path, checkpoint_tensors)
+    with DirectWeightLoader(manifest, "cuda:0") as loader:
+        std = loader.load_fp4_experts(
+            ("experts.0", "experts.1"), hidden_size=hidden, intermediate_size=intermediate,
+            format="mxfp4", activation_mode="a8", weight_pack="standard")
+        pre = loader.load_fp4_experts(
+            ("experts.0", "experts.1"), hidden_size=hidden, intermediate_size=intermediate,
+            format="mxfp4", activation_mode="a8", weight_pack="canonical_presplit")
+        assert not torch.equal(std._impl.w1_fp4, pre._impl.w1_fp4)
+        assert not torch.equal(std._impl.w2_fp4, pre._impl.w2_fp4)
+        assert torch.equal(std._impl.w1_blockscale, pre._impl.w1_blockscale)
+        assert torch.equal(std._impl.w2_blockscale, pre._impl.w2_blockscale)
+        for attr, expected_sources in (("w1_fp4", 4), ("w2_fp4", 2)):
+            std_owner = getattr(std._impl, attr)
+            pre_owner = getattr(pre._impl, attr)
+            std_entry = provenance.lookup(std_owner)
+            pre_entry = provenance.lookup(pre_owner)
+            assert_weight_pieces(std_owner, std_entry, expected_sources, "w4a8_qmma_n256_k128_v1")
+            assert_weight_pieces(
+                pre_owner, pre_entry, expected_sources, "w4a8_qmma_canonical_presplit_n256_k128_v1"
+            )
+            assert "weight_pack" not in std_entry["packing_parameters"]
+            assert pre_entry["packing_parameters"]["weight_pack"] == "canonical_presplit"
+        for attr in ("w1_blockscale", "w2_blockscale"):
+            std_entry = provenance.lookup(getattr(std._impl, attr))
+            pre_entry = provenance.lookup(getattr(pre._impl, attr))
+            assert "weight_pack" not in std_entry["packing_parameters"]
+            assert "weight_pack" not in pre_entry["packing_parameters"]
 
 
 @torch.no_grad()

@@ -125,6 +125,9 @@ def test_megakernel_canonical_presplit_fail_closed_when_b12x_lacks_support(monke
     def _modern_fn(*, x=0, weight_pack="standard"):
         pass
 
+    def _var_kw_fn(**kwargs):
+        return kwargs
+
     monkeypatch.setattr(mxfp4_mega, "_HAS_PERSISTENT_MOE", True)
     monkeypatch.delattr(fused_moe, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT", raising=False)
     monkeypatch.delattr(persistent, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT", raising=False)
@@ -159,6 +162,13 @@ def test_megakernel_canonical_presplit_fail_closed_when_b12x_lacks_support(monke
         "weight_pack": "canonical_presplit"
     }
     assert mxfp4_mega._weight_pack_kwargs(_modern_fn, "standard") == {"weight_pack": "standard"}
+
+    # VAR_KEYWORD (**kwargs) wrapper must not be treated as declaring weight_pack support.
+    monkeypatch.setattr(mxfp4_mega, "launch_w4a8_persistent_ffn", _var_kw_fn)
+    assert mxfp4_mega.supports_w4a8_canonical_presplit() is False
+    assert mxfp4_mega._weight_pack_kwargs(_var_kw_fn, "standard") == {}
+    with pytest.raises(ValueError, match="W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT"):
+        mxfp4_mega._weight_pack_kwargs(_var_kw_fn, "canonical_presplit")
 
 
 def test_pool_workspace_selection_trellismx_kwarg_and_staged_signature() -> None:

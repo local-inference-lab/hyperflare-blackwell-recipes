@@ -27,7 +27,6 @@ mismatches when loading rank-0 compiled forwards on ranks ``1..TP-1``.
 
 from __future__ import annotations
 
-import inspect
 import itertools
 import weakref
 
@@ -89,7 +88,6 @@ _HANDLES = itertools.count(1)
 _OWNERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
 _LOGGED_REJECTIONS: set[str] = set()
 _LOGGED_ACTIVATIONS: set[tuple] = set()
-_VALID_W4A8_WEIGHT_PACKS: tuple[str, ...] = ("standard", "canonical_presplit")
 
 
 def _resolve_w4a8_weight_pack(val) -> str | None:
@@ -97,30 +95,24 @@ def _resolve_w4a8_weight_pack(val) -> str | None:
     raw = getattr(val, "weight_pack", "standard")
     if not isinstance(raw, str):
         return None
-    norm = raw.strip().lower()
-    return norm if norm in _VALID_W4A8_WEIGHT_PACKS else None
+    from .weights import normalize_w4a8_weight_pack
 
-
-def _fn_accepts_kwarg(fn, name: str) -> bool:
-    if fn is None:
-        return False
     try:
-        params = inspect.signature(fn).parameters
-        return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return normalize_w4a8_weight_pack(raw)
     except (TypeError, ValueError):
-        return False
+        return None
 
 
 def supports_w4a8_canonical_presplit() -> bool:
     """Return True when active b12x exposes W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and weight_pack kwargs."""
     if not _HAS_PERSISTENT_MOE:
         return False
-    from .weights import _has_w4a8_canonical_presplit_constant
+    from .weights import _accepts_explicit_kwarg, _has_w4a8_canonical_presplit_constant
 
     if not _has_w4a8_canonical_presplit_constant():
         return False
     return all(
-        _fn_accepts_kwarg(fn, "weight_pack")
+        _accepts_explicit_kwarg(fn, "weight_pack")
         for fn in (
             compile_w4a8_persistent_ffn,
             launch_w4a8_persistent_ffn,
@@ -132,7 +124,9 @@ def supports_w4a8_canonical_presplit() -> bool:
 
 def _weight_pack_kwargs(fn, weight_pack: str) -> dict[str, str]:
     """Return ``{'weight_pack': weight_pack}`` if accepted, or fail closed on unsupported canonical_presplit."""
-    if _fn_accepts_kwarg(fn, "weight_pack"):
+    from .weights import _accepts_explicit_kwarg
+
+    if _accepts_explicit_kwarg(fn, "weight_pack"):
         return {"weight_pack": weight_pack}
     if weight_pack != "standard":
         raise ValueError(

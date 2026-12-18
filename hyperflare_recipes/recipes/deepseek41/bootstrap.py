@@ -2272,12 +2272,19 @@ def _capture_w4a8_resident_repack(
         if impl is None or rep_val is None or not hasattr(rep_val, "w13_rp") or not hasattr(rep_val, "w2_rp"):
             raise ValueError(f"resident layer {layer_idx} does not expose b12x W4A8 repacked weights")
         n64_repack = bool(getattr(rep_val, "n64_repack", False))
-        weight_pack = str(getattr(rep_val, "weight_pack", "standard")).strip().lower()
-        if weight_pack not in ("standard", "canonical_presplit"):
+        from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+            normalize_w4a8_weight_pack,
+        )
+
+        raw_weight_pack = getattr(rep_val, "weight_pack", "standard")
+        try:
+            weight_pack = normalize_w4a8_weight_pack(raw_weight_pack)
+        except (TypeError, ValueError) as exc:
             raise ValueError(
-                f"resident layer {layer_idx} unsupported W4A8 weight_pack {weight_pack!r}"
-            )
-        canonical_presplit = int(weight_pack == "canonical_presplit")
+                f"resident layer {layer_idx} unsupported W4A8 weight_pack {raw_weight_pack!r}"
+            ) from exc
+        canonical_presplit = int(weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT)
         w13_layout = str(getattr(getattr(impl, "plan", None), "w13_layout", "w13")).lower()
         if w13_layout != "w13":
             raise ValueError(

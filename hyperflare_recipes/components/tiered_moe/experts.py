@@ -183,18 +183,23 @@ class PreparedTieredRoutedExperts:
         self._hidden_size = int(runtime.config.hidden_size)
         self._i_atom = int(getattr(runtime.layout, "i_atom", 0))
         self._n64_repack = int(bool(getattr(runtime.layout, "n64_repack", False)))
-        actual_weight_pack = getattr(getattr(runtime, "layout", None), "weight_pack", "standard")
-        if weight_pack is not None:
-            from hyperflare_recipes.components.weights import normalize_w4a8_weight_pack
+        from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+            normalize_w4a8_weight_pack,
+        )
 
+        actual_weight_pack = normalize_w4a8_weight_pack(
+            getattr(getattr(runtime, "layout", None), "weight_pack", None)
+        )
+        if weight_pack is not None:
             expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
-            if normalize_w4a8_weight_pack(actual_weight_pack) != expected_weight_pack:
+            if actual_weight_pack != expected_weight_pack:
                 raise ValueError(
                     f"PreparedTieredRoutedExperts weight_pack={expected_weight_pack!r} does not match "
                     f"tiered MoE layout weight_pack={actual_weight_pack!r}"
                 )
         self.w4a8_weight_pack = actual_weight_pack
-        self._canonical_presplit = int(actual_weight_pack == "canonical_presplit")
+        self._canonical_presplit = int(actual_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT)
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])

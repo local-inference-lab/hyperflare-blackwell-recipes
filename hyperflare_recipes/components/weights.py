@@ -136,6 +136,21 @@ def normalize_w4a8_weight_pack(weight_pack: str | None) -> str:
     return normalized
 
 
+def expert_w4a8_weight_pack(experts) -> str | None:
+    """Return the normalized W4A8 weight pack on a prepared experts object or its ``_impl``."""
+    raw = getattr(experts, "w4a8_weight_pack", None)
+    if raw is None:
+        impl = getattr(experts, "_impl", None)
+        if impl is None:
+            impl = experts
+        raw = getattr(impl, "w4a8_weight_pack", None)
+        if raw is None:
+            rep = getattr(impl, "representation", None)
+            rep_val = None if rep is None else getattr(rep, "value", None)
+            raw = getattr(rep_val, "weight_pack", None)
+    return None if raw is None else normalize_w4a8_weight_pack(raw)
+
+
 def _accepts_explicit_kwarg(fn, name: str) -> bool:
     import inspect
 
@@ -639,6 +654,16 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
     if flipped:
         first_name, second_name = second_name, first_name
 
+    qmma_weight_pack = (
+        (expert_w4a8_weight_pack(prepared) or W4A8_WEIGHT_PACK_STANDARD)
+        if 'w4a8_qmma' in transforms
+        else None
+    )
+    qmma_piece_encoding = (
+        'w4a8_qmma_n256_k128_v1'
+        if qmma_weight_pack in (None, W4A8_WEIGHT_PACK_STANDARD)
+        else f'w4a8_qmma_{qmma_weight_pack}_n256_k128_v1'
+    )
     if 'w4a16_packed' in transforms:
         layout = 'w4a16_mma_packed'
     elif 'w4a8_qmma' in transforms:
@@ -653,9 +678,13 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
         rotation = local if str(w13_layout).lower() in ('w13', 'up_gate') else 0
         w13_parameters['row_rotation'] = rotation
         s13_parameters['row_rotation'] = rotation
-    elif not ungated and 'w4a8_qmma' in transforms:
-        rotation = local if str(w13_layout).lower() in ('w31', 'gate_up') else 0
-        w13_parameters['row_rotation'] = rotation
+    elif 'w4a8_qmma' in transforms:
+        if not ungated:
+            rotation = local if str(w13_layout).lower() in ('w31', 'gate_up') else 0
+            w13_parameters['row_rotation'] = rotation
+        if qmma_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
+            w13_parameters['weight_pack'] = qmma_weight_pack
+            w2_parameters['weight_pack'] = qmma_weight_pack
 
     w13_native = (w13_ok and w13_stable
                   and tuple(w13.shape) == (count, w1_rows, half)
@@ -710,7 +739,7 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                     k_tiles = hidden_size // 128
                     n_tiles = local // 256
                     qmma_half = ((1 - offset) if gate_first else offset) * n_tiles
-                    entry['piece_encoding'] = 'w4a8_qmma_n256_k128_v1'
+                    entry['piece_encoding'] = qmma_piece_encoding
                     entry['pieces'] = (dict(
                         source_offset=(first // 256) * k_tiles * 16384,
                         destination_offset=index * w13.stride(0) * 4 + (
@@ -754,7 +783,7 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                 full_ktiles = _source_shape(source)[1] * 2 // 128
                 n_tiles = hidden_size // 256
                 k_tiles = local // 128
-                entry['piece_encoding'] = 'w4a8_qmma_n256_k128_v1'
+                entry['piece_encoding'] = qmma_piece_encoding
                 entry['pieces'] = (dict(
                     source_offset=(first // 128) * 16384,
                     destination_offset=index * w2.stride(0) * 4,
@@ -2296,9 +2325,12 @@ class DirectWeightLoader:
         """
         import torch
         from b12x.moe import fused_moe as moe
+        from .sm103 import is_sm103
 
         self._require_open()
         resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
+        if is_sm103(self.device) and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM103 MXFP4-CSF experts do not support W4A8 canonical_presplit weight packing")
         pack_kwargs = {} if resolved_weight_pack is None else {"w4a8_weight_pack": resolved_weight_pack}
         prefixes = tuple(prefixes)
         if not prefixes or hidden_size <= 0 or hidden_size % 128:

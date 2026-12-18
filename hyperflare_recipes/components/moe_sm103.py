@@ -879,6 +879,7 @@ class Sm103RoutedExperts:
 
             if normalize_w4a8_weight_pack(weight_pack) != W4A8_WEIGHT_PACK_STANDARD:
                 raise ValueError("SM103 routed experts do not support W4A8 canonical_presplit weight packing")
+        self.w4a8_weight_pack = None
 
         reserve_sms = resolve_moe_reserve_sms(
             workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms)

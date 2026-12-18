@@ -526,13 +526,14 @@ class PreparedRoutedExperts:
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
 
-        actual_weight_pack = getattr(experts, "w4a8_weight_pack", None)
-        if weight_pack is not None:
-            from hyperflare_recipes.components.weights import (
-                W4A8_WEIGHT_PACK_STANDARD,
-                normalize_w4a8_weight_pack,
-            )
+        from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_STANDARD,
+            expert_w4a8_weight_pack,
+            normalize_w4a8_weight_pack,
+        )
 
+        actual_weight_pack = expert_w4a8_weight_pack(experts)
+        if weight_pack is not None:
             expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
             if actual_weight_pack is None:
                 if expected_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
@@ -540,7 +541,7 @@ class PreparedRoutedExperts:
                         "PreparedRoutedExperts weight_pack='canonical_presplit' requires "
                         "W4A8 QMMA-repacked prepared experts"
                     )
-            elif normalize_w4a8_weight_pack(actual_weight_pack) != expected_weight_pack:
+            elif actual_weight_pack != expected_weight_pack:
                 raise ValueError(
                     f"PreparedRoutedExperts weight_pack={expected_weight_pack!r} does not match "
                     f"prepared experts weight_pack={actual_weight_pack!r}"
