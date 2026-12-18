@@ -3404,6 +3404,12 @@ class PreparedVocabularySoftmax:
             skip.add("step_gates")
         if staged is not None:
             skip.add("staged")
+        if probabilities is not None:
+            skip.add("probabilities")
+        if valid is not None:
+            skip.add("valid")
+        if tokens is not None:
+            skip.add("tokens")
         local = {
             name: torch.empty(shape, dtype=dtype, device=logits.device)
             for name, (shape, dtype) in self.local_layout.items()

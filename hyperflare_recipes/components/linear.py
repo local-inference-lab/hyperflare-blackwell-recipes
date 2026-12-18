@@ -332,11 +332,15 @@ class UnquantizedProjection:
         shape, stride, dtype = self.output_layout
         return torch.empty_strided(shape, stride, dtype=dtype, device=device)
 
-    def run_into(self, source: torch.Tensor, output: torch.Tensor, *, weight: torch.Tensor | None = None) -> torch.Tensor:
+    def run_into(self, source: torch.Tensor, output: torch.Tensor, *, weight: torch.Tensor | None = None,
+                 workspace: torch.Tensor | None = None) -> torch.Tensor:
         """Launch the selected projection into ``output`` on the current stream."""
         rhs = self.weight if weight is None else weight
         if self.dense:
-            sm103_projection.dense_out(source, rhs, output, self.plan.handle)
+            if workspace is not None:
+                sm103_projection._dense_out_workspace(source, rhs, output, workspace, self.plan.handle)
+            else:
+                sm103_projection.dense_out(source, rhs, output, self.plan.handle)
             return output
         if self.fused:
             expected_source = (self.options["ROWS"], self.options["K"])
@@ -375,11 +379,11 @@ class UnquantizedProjection:
         return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, **extra)
 
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
-                 *, weight: torch.Tensor | None = None) -> torch.Tensor:
+                 *, weight: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
         output = _resolve_projection_output(
             self.output, getattr(self, "output_layout", None), output, source.device
         )
-        return self.run_into(source, output, weight=weight)
+        return self.run_into(source, output, weight=weight, workspace=workspace)
 
 
 def mxfp8_dense_bases(layout, device):

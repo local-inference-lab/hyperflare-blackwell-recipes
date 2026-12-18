@@ -167,7 +167,8 @@ def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.cons
     if p == 0:
         keep = score == maximum.to(tl.float32)
     if minimum > 0:
-        keep &= tl.exp(score.to(tl.float64) - maximum) >= minimum
+        min_thresh = maximum + tl.log(minimum.to(tl.float64))
+        keep &= score.to(tl.float64) >= min_thresh
     score = tl.where(keep, score, -float("inf"))
     tl.store(ptr, score, col < LOCAL)
     # The winner cannot change. Empty tiles contribute zero at their original origin.
@@ -176,6 +177,77 @@ def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.cons
     tl.store(base + BLOCKS, tl.sum(weights, 0))
     if PARTIAL_WORDS > 5:
         tl.store(base + 5 * BLOCKS, tl.sum(weights * weights, 0))
+
+
+@triton.jit
+def _radix_search_local(Scores, Indices, Search, HAS_INDICES: tl.constexpr,
+                        LOCAL: tl.constexpr, BLOCK: tl.constexpr):
+    """Single-launch single-rank radix cutoff search replacing 48 multi-rank passes.
+
+    Exits immediately when neither top-k nor top-p is active on a row (e.g., min-p only).
+    """
+    row = tl.program_id(0)
+    state = Search + row * 10
+    want_k = tl.load(state + 1)
+    want_p = tl.load(state + 2)
+    if (want_k == 0.0) & (want_p == 0.0):
+        return
+    physical = tl.load(Indices + row).to(tl.int64) if HAS_INDICES else row.to(tl.int64)
+    origin = tl.load(state)
+    digit = tl.arange(0, 16)
+    offs = tl.arange(0, BLOCK)
+
+    floor = tl.full((), 0, tl.uint32)
+    if want_k != 0.0:
+        prefix = tl.full((), 0, tl.uint32)
+        strictly_above = tl.full((), 0.0, tl.float64)
+        for pass_idx in range(8):
+            shift = tl.full((), 28, tl.uint32) - tl.cast(pass_idx * 4, tl.uint32)
+            half_span = tl.full((), 1, tl.uint32) << shift
+            window_max = prefix + half_span * 15 + (half_span - 1)
+            threshold = prefix | (digit.to(tl.uint32) << shift)
+            totals = tl.full((16,), 0.0, tl.float64)
+            for start in range(0, LOCAL, BLOCK):
+                col = start + offs
+                score = tl.load(Scores + physical * LOCAL + col, col < LOCAL, other=-float("inf"))
+                key = f32_u32_to_ord(score.to(tl.uint32, bitcast=True)).to(tl.uint32)
+                in_window = (score > -float("inf")) & (key >= prefix) & (key <= window_max)
+                if tl.sum(in_window.to(tl.int32), 0) != 0:
+                    above = (key[None, :] >= threshold[:, None]) & in_window[None, :]
+                    totals += tl.sum(above.to(tl.int32), 1).to(tl.float64)
+            total_ge = strictly_above + totals
+            digit_index = tl.max(tl.where(total_ge >= want_k, digit, 0), 0)
+            prefix = prefix | (digit_index.to(tl.uint32) << shift)
+            strictly_above = strictly_above + tl.sum(tl.where(digit == (digit_index + 1), totals, 0.0), 0)
+        floor = prefix
+        tl.store(state + 4, floor.to(tl.float64))
+
+    if want_p != 0.0:
+        prefix = tl.full((), 0, tl.uint32)
+        strictly_above = tl.full((), 0.0, tl.float64)
+        goal = tl.full((), 0.0, tl.float64)
+        for pass_idx in range(8):
+            shift = tl.full((), 28, tl.uint32) - tl.cast(pass_idx * 4, tl.uint32)
+            half_span = tl.full((), 1, tl.uint32) << shift
+            window_max = prefix + half_span * 15 + (half_span - 1)
+            threshold = prefix | (digit.to(tl.uint32) << shift)
+            totals = tl.full((16,), 0.0, tl.float64)
+            for start in range(0, LOCAL, BLOCK):
+                col = start + offs
+                score = tl.load(Scores + physical * LOCAL + col, col < LOCAL, other=-float("inf"))
+                key = f32_u32_to_ord(score.to(tl.uint32, bitcast=True)).to(tl.uint32)
+                in_window = (score > -float("inf")) & (key >= floor) & (key >= prefix) & (key <= window_max)
+                if tl.sum(in_window.to(tl.int32), 0) != 0:
+                    above = (key[None, :] >= threshold[:, None]) & in_window[None, :]
+                    weight = tl.exp(tl.where(in_window, score.to(tl.float64) - origin, 0.0))
+                    totals += tl.sum(tl.where(above, weight[None, :], 0.0), 1)
+            if pass_idx == 0:
+                goal = want_p * tl.max(totals, 0)
+            total_ge = strictly_above + totals
+            digit_index = tl.max(tl.where(total_ge >= goal, digit, 0), 0)
+            prefix = prefix | (digit_index.to(tl.uint32) << shift)
+            strictly_above = strictly_above + tl.sum(tl.where(digit == (digit_index + 1), totals, 0.0), 0)
+        tl.store(state + 5, prefix.to(tl.float64))
 
 
 def _launch(kernel, grid, *args, **options):
@@ -198,27 +270,31 @@ def filter_scores(scores, indices, partials, records, slots, params, top_k, gath
         raise ValueError(f"partials must have 5 or 6 words, got {partial_words}")
     if type(block) is not int or block <= 0 or (block & (block - 1)) != 0 or blocks != triton.cdiv(local, block):
         raise ValueError(f"filter_scores block={block} does not match partials tiles={blocks} for local={local}")
-    chunks = min(triton.cdiv(local, _TALLY_BLOCK), 64)
     ranks = triton.next_power_of_2(world)
     capacity = params.shape[0]
     has_indices = indices is not None
     indices_arg = indices if has_indices else slots
     search = torch.empty((rows, 10), dtype=torch.float64, device=scores.device)
     gates = torch.empty((3, 4), dtype=torch.int32, device=scores.device)
-    partial = torch.empty((rows, 16, chunks), dtype=torch.float64, device=scores.device)
-    packet = torch.empty((rows, 16), dtype=torch.float64, device=scores.device)
-    radix_gathered = torch.empty_like(records)
     _launch(_begin, (1,), records, slots, params, top_k, search, gates, WIDTH=width, VOCAB=vocabulary,
             CAPACITY=capacity, WORLD=world, RANK_PAD=ranks, ROWS=rows, PAD=triton.next_power_of_2(rows))
-    for count in (True, False):
-        gate = gates[0 if count else 1, :1]
-        for _ in range(8):
-            _launch(_tally, (chunks, rows), scores, indices_arg, search, partial, COUNT=count,
-                    HAS_INDICES=has_indices, LOCAL=local, CHUNKS=chunks, BLOCK=_TALLY_BLOCK)
-            _launch(_packet, (rows,), partial, packet, CHUNKS=chunks, PAD=triton.next_power_of_2(chunks))
-            gathered = gather(packet.view(torch.float32), output=radix_gathered, gate=gate)
-            _launch(_advance, (rows,), gathered.view(torch.float64), search, COUNT=count,
-                    WORLD=world, RANK_PAD=ranks, num_warps=1)
+    if world == 1:
+        _launch(_radix_search_local, (rows,), scores, indices_arg, search,
+                HAS_INDICES=has_indices, LOCAL=local, BLOCK=_TALLY_BLOCK, num_warps=4)
+    else:
+        chunks = min(triton.cdiv(local, _TALLY_BLOCK), 64)
+        partial = torch.empty((rows, 16, chunks), dtype=torch.float64, device=scores.device)
+        packet = torch.empty((rows, 16), dtype=torch.float64, device=scores.device)
+        radix_gathered = torch.empty_like(records)
+        for count in (True, False):
+            gate = gates[0 if count else 1, :1]
+            for _ in range(8):
+                _launch(_tally, (chunks, rows), scores, indices_arg, search, partial, COUNT=count,
+                        HAS_INDICES=has_indices, LOCAL=local, CHUNKS=chunks, BLOCK=_TALLY_BLOCK)
+                _launch(_packet, (rows,), partial, packet, CHUNKS=chunks, PAD=triton.next_power_of_2(chunks))
+                gathered = gather(packet.view(torch.float32), output=radix_gathered, gate=gate)
+                _launch(_advance, (rows,), gathered.view(torch.float64), search, COUNT=count,
+                        WORLD=world, RANK_PAD=ranks, num_warps=1)
     _launch(_mask, (blocks, rows), scores, indices_arg, search, partials, params, slots,
             HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local,
             BLOCKS=blocks, BLOCK=block, PARTIAL_WORDS=partial_words)

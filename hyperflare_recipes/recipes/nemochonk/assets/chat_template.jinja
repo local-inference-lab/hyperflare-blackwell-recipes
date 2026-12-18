@@ -1,0 +1,69 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+SPDX-License-Identifier: Apache-2.0 #}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- set effort = reasoning_effort -%}
+{%- else -%}
+    {%- set effort = 'high' -%}
+{%- endif -%}
+{%- if effort not in ['low', 'high', 'max'] -%}
+    {{- raise_exception("NemoChonk reasoning_effort must be one of 'low', 'high', or 'max'") -}}
+{%- endif -%}
+{%- macro render_content(value) -%}
+    {%- if value is string -%}
+        {{- value -}}
+    {%- elif value is mapping -%}
+        {{- value | tojson -}}
+    {%- elif value is sequence -%}
+        {%- for part in value -%}
+            {%- if part is string -%}
+                {{- part -}}
+            {%- elif part.type is defined and part.type in ['image', 'image_url'] -%}
+                [IMG]
+            {%- elif part.type is defined and part.type == 'thinking' and part.thinking is defined -%}
+                [THINK]{{- part.thinking -}}[/THINK]
+            {%- elif part.text is defined -%}
+                {{- part.text -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(preamble_emitted=false) -%}
+<s>
+{%- for m in messages -%}
+    {%- if m.role == 'system' -%}
+        [SYSTEM_PROMPT]{{- render_content(m.content) -}}[/SYSTEM_PROMPT]{%- mark -%}
+    {%- elif m.role == 'user' -%}
+        {%- if not ns.preamble_emitted -%}
+            {%- if tools is defined and tools is not none and tools | length > 0 -%}
+                [AVAILABLE_TOOLS]{{- tools | tojson -}}[/AVAILABLE_TOOLS]
+            {%- endif -%}
+            [MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]
+            {%- set ns.preamble_emitted = true -%}
+        {%- endif -%}
+        [INST]{{- render_content(m.content) -}}[/INST]{%- mark -%}
+    {%- elif m.role == 'assistant' -%}
+        {%- set reasoning = m.reasoning_content if m.reasoning_content is defined and m.reasoning_content is not none else (m.reasoning if m.reasoning is defined and m.reasoning is not none else none) -%}
+        {%- if reasoning is not none and reasoning != '' -%}
+            [THINK]{{- reasoning -}}[/THINK]
+        {%- endif -%}
+        {{- render_content(m.content) -}}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {%- for call in m.tool_calls -%}
+                {%- set fn = call.function if call.function is defined else call -%}
+                [TOOL_CALLS]{{- fn.name -}}[ARGS]
+                {%- if fn.arguments is not defined or fn.arguments is none -%}
+                    {}
+                {%- elif fn.arguments is string -%}
+                    {{- fn.arguments -}}
+                {%- else -%}
+                    {{- fn.arguments | tojson -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        </s>{%- mark -%}
+    {%- elif m.role == 'tool' -%}
+        [TOOL_RESULTS]{{- render_content(m.content) -}}[/TOOL_RESULTS]{%- mark -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported message role: ' + (m.role | string)) -}}
+    {%- endif -%}
+{%- endfor -%}
