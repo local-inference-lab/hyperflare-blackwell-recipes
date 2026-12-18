@@ -39,7 +39,11 @@
   shifted draft page table). Speculative decode uses a compact accept-absorption
   lane sized to the maximum speculative token capacity rather than the full
   prefill lane; the single-row prefill indexer page table uses a zero-stride
-  view. Continuation rows persist GDP recurrent and convolution state, target
+  view. On tensor-parallel topologies, speculative MTP draft proposals, target
+  verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
+  and raw logprobs operate directly on rank-local FP32 vocabulary shards via
+  compact summary all-gathers instead of gathering full 262,144-wide FP32
+  logits. Continuation rows persist GDP recurrent and convolution state, target
   partial KV pages, and two trailing shifted MTP KV and index pages for prefix
   snapshot and restore.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`

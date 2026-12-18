@@ -38,6 +38,14 @@ from hyperflare_recipes.components.speculation import (
     SpeculativeRngState,
 )
 from hyperflare_recipes.components.token_state import PreparedTokenState
+from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+from hyperflare_recipes.components.vocabulary_sampling import (
+    NORM_STATS_WORDS,
+    PreparedVocabularyBlockVerification,
+    PreparedVocabularySoftmax,
+    sampling_policy_uses_filters,
+    verification_summary_words,
+)
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from ignition.components.capacity import (
     batch_capacities,
@@ -111,6 +119,68 @@ def _sample_rows(config: PreparationConfig, slots: int) -> int:
 def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
     """Return max accepted tokens absorbed by MTP in one speculative decode round."""
     return max((b * w for b, w in config.speculative_shapes if w > 1), default=slots)
+
+
+def _uses_vocabulary_parallel_sampling(config: PreparationConfig, world_size: int) -> bool:
+    """True when tensor-parallel speculative rounds sample directly from sharded FP32 logits."""
+    return bool(config.mtp and world_size > 1)
+
+
+def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size: int) -> int:
+    """Return max rows gathered over the full-vocabulary channel (prefill/decode/resume vs speculative)."""
+    if _uses_vocabulary_parallel_sampling(config, world_size):
+        return slots
+    return _sample_rows(config, slots)
+
+
+def _sampling_summary_columns(world_size: int, max_width: int) -> int:
+    """Return BF16 column count for the sharded vocabulary softmax/verification summary channel."""
+    return 2 * verification_summary_words(max_width) * world_size
+
+
+def _logprob_summary_columns(world_size: int) -> int:
+    """Return BF16 column count for the sharded vocabulary parallel logprobs summary channel."""
+    return 512 * world_size
+
+
+def _speculative_sampling_collectives(
+    config: PreparationConfig,
+    *,
+    slots: int,
+    world_size: int,
+    group,
+    device: torch.device,
+    coordinator,
+    collective,
+    ipc,
+    cleanup: _RankCleanup | None = None,
+) -> tuple[object | None, object | None]:
+    """Allocate compact summary gather channels for sharded speculative sampling and logprobs."""
+    if group is None or not _uses_vocabulary_parallel_sampling(config, world_size):
+        return None, None
+    if coordinator is not None and coordinator.spans_hosts:
+        return collective, collective
+    sample_rows = _sample_rows(config, slots)
+    max_width = max((width for _, width in config.speculative_shapes), default=1)
+    sampling_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=_sampling_summary_columns(world_size, max_width),
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(sampling_collective)
+    logprob_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=_logprob_summary_columns(world_size),
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(logprob_collective)
+    return sampling_collective, logprob_collective
 
 
 @dataclass(frozen=True)
@@ -723,6 +793,7 @@ class _MTPCollectives:
         coordinator,
         session,
         name: str,
+        include_vocab_gather: bool = True,
     ) -> None:
         self._dim = dim
         self._latent_dim = latent_dim
@@ -755,18 +826,19 @@ class _MTPCollectives:
                 ar_l.functional(session=session)
                 self._latent_ar[rows] = ar_l
 
-            local_logits = torch.zeros((vocab_rows, local_vocab), dtype=torch.float32, device=device)
-            full_logits = torch.zeros((vocab_rows, vocab_size), dtype=torch.float32, device=device)
-            ag = PreparedAllGather(
-                local_logits,
-                full_logits,
-                runtime=vocabulary_runtime,
-                coordinator=coordinator,
-                session=session,
-                name=f"{name}.vocab_ag",
-            )
-            ag.functional(session=session)
-            self._vocab_ag = ag
+            if include_vocab_gather:
+                local_logits = torch.zeros((vocab_rows, local_vocab), dtype=torch.float32, device=device)
+                full_logits = torch.zeros((vocab_rows, vocab_size), dtype=torch.float32, device=device)
+                ag = PreparedAllGather(
+                    local_logits,
+                    full_logits,
+                    runtime=vocabulary_runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.vocab_ag",
+                )
+                ag.functional(session=session)
+                self._vocab_ag = ag
 
     def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
         rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
@@ -803,6 +875,8 @@ class _SpeculativeContext:
         runtime,
         vocabulary_runtime,
         coordinator,
+        sampling_runtime=None,
+        logprob_runtime=None,
         max_prefill_tokens: int,
         max_absorb_tokens: int,
         max_batch_size: int,
@@ -822,6 +896,9 @@ class _SpeculativeContext:
         self.session = session
         self.runtime = runtime
         self.vocabulary_runtime = vocabulary_runtime
+        self.sampling_runtime = sampling_runtime
+        self.logprob_runtime = logprob_runtime
+        self.vocabulary_parallel = sampling_runtime is not None and weights.shard.world_size > 1
         self.coordinator = coordinator
         self.max_width = int(max_draft_tokens) + 1
         self.stream_overlap = stream_overlap
@@ -856,6 +933,7 @@ class _SpeculativeContext:
                 coordinator=coordinator,
                 session=session,
                 name="mistral5.mtp",
+                include_vocab_gather=not self.vocabulary_parallel,
             )
             if weights.shard.world_size > 1
             else None
@@ -876,7 +954,11 @@ class _SpeculativeContext:
             session=session,
             workspace=workspaces.main,
             all_reduce=None if self.mtp_collectives is None else self.mtp_collectives.all_reduce,
-            vocab_all_gather=None if self.mtp_collectives is None else self.mtp_collectives.vocab_all_gather,
+            vocab_all_gather=(
+                None
+                if self.mtp_collectives is None or self.vocabulary_parallel
+                else self.mtp_collectives.vocab_all_gather
+            ),
             prefill_compute_logits=False,
             name="mistral5.mtp",
         )
@@ -911,10 +993,12 @@ class _PreparedSpeculativeRound:
         self.batch = batch
         self.width = width
         self.name = name
+        self.vocabulary_parallel = ctx.vocabulary_parallel
         device = ctx.pool.backing.device
         blocks = int(ctx.inputs.page_tables.shape[1])
         vocab = ctx.requests.vocab_size
         cfg = ctx.weights.config
+        self.local_vocab = cfg.local_vocab_size(ctx.weights.shard) if self.vocabulary_parallel else vocab
 
         self.gdp_records = GDPMultiLayerRecords.allocate(
             cfg.num_gdp_blocks,
@@ -945,6 +1029,7 @@ class _PreparedSpeculativeRound:
             stream_overlap=ctx.stream_overlap,
             max_width=width,
             gdp_records=self.gdp_records,
+            gather_logits=not self.vocabulary_parallel,
             runtime=ctx.runtime,
             vocabulary_runtime=ctx.vocabulary_runtime,
             coordinator=ctx.coordinator,
@@ -970,25 +1055,11 @@ class _PreparedSpeculativeRound:
         )
         self.validation.functional(session=ctx.session)
 
-        self.sampling_layouts = {
-            "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, vocab),
-            "verify": PreparedStochasticVerification.scratch_layout(batch, width, vocab),
-        }
-        if width > 1:
-            self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(batch, 1, vocab)
-
-        draft_logits_example = torch.zeros((batch, 1, vocab), dtype=torch.float32, device=device)
         drafts_example = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
         candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
-        probs_example = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
         valid_example = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
         seed_example = torch.zeros((batch,), dtype=torch.int64, device=device)
         offset_example = torch.zeros((batch,), dtype=torch.int64, device=device)
-        sampled_example = torch.zeros((batch,), dtype=torch.int64, device=device)
-        sampling_scratch = self._sampling_scratch(device)
-
-        assert self.verify_decoder.scratch.logits is not None
-        logits_bw = self.verify_decoder.scratch.logits.view(batch, width, vocab)
         row_args = (
             ctx.requests,
             ctx.inputs.row_slot_ids[:batch],
@@ -997,70 +1068,200 @@ class _PreparedSpeculativeRound:
         )
         limits = ctx.inputs.query_lengths[:batch]
 
-        self.target_dist = PreparedSpeculativeDistributions(
-            logits_bw,
-            *row_args,
-            drafts_example,
-            token_limits=limits,
-            row_offsets=self.verify_metadata.gdp.query_start_loc[:batch],
-            workspace=sampling_scratch["target"],
-        )
-        self.proposals = tuple(
-            PreparedDraftDistribution(
-                draft_logits_example,
+        self.sharded_proposal: PreparedVocabularySoftmax | None = None
+        self.sharded_logprobs: PreparedVocabularyParallelLogprobs | None = None
+        self._has_raw_lse = False
+        if self.vocabulary_parallel:
+            self.sampling_layouts = {}
+            assert self.verify_decoder.scratch.local_logits is not None
+            local_vocab = self.local_vocab
+            start = ctx.weights.shard.rank * local_vocab
+            logits_bw = self.verify_decoder.scratch.local_logits.view(batch, width, local_vocab)
+            probs_example = torch.zeros((batch, width - 1, local_vocab), dtype=torch.float32, device=device)
+            draft_norm_stats_example = torch.zeros(
+                (batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device
+            )
+            target_probs_example = torch.empty((batch, width, local_vocab), dtype=torch.float32, device=device)
+            target_valid_example = torch.empty((batch, width), dtype=torch.bool, device=device)
+            target_norm_stats_example = torch.empty(
+                (batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device
+            )
+            raw_lse_example = (
+                torch.empty((batch, width), dtype=torch.float32, device=device)
+                if ctx.completion.logprobs is not None
+                else None
+            )
+            self._has_raw_lse = raw_lse_example is not None
+            sharded_options = dict(
+                start=start,
+                runtime=ctx.sampling_runtime,
+                session=ctx.session,
+                coordinator=ctx.coordinator,
+                token_limits=limits,
+            )
+            self.proposals = ()
+            if width > 1:
+                assert ctx.mtp._decode.logits is not None
+                draft_logits_example = ctx.mtp._decode.logits[:batch, None, :].expand(batch, width - 1, -1)
+                self.sharded_proposal = PreparedVocabularySoftmax(
+                    draft_logits_example,
+                    probs_example,
+                    valid_example,
+                    *row_args,
+                    drafts_example,
+                    seeds=seed_example,
+                    offsets=offset_example,
+                    tokens=drafts_example,
+                    norm_stats=draft_norm_stats_example,
+                    name=f"{name}.proposal",
+                    **sharded_options,
+                )
+                self.sharded_proposal.prepare()
+            row_offsets = (
+                self.verify_metadata.gdp.query_start_loc[:batch]
+                if getattr(ctx.requests, "grammar_delivery", None) is not None
+                else None
+            )
+            self.target_dist = PreparedVocabularySoftmax(
+                logits_bw,
+                target_probs_example,
+                target_valid_example,
                 *row_args,
                 drafts_example,
-                prefix_offset=step,
-                seed=seed_example,
-                offset=offset_example,
-                sampled=sampled_example,
-                workspace=sampling_scratch["proposal"],
+                apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
+                norm_stats=target_norm_stats_example,
+                raw_lse=raw_lse_example,
+                logprob_requested=ctx.completion.requested if raw_lse_example is not None else None,
+                row_offsets=row_offsets,
+                name=f"{name}.target",
+                **sharded_options,
             )
-            for step in range(width - 1)
-        )
-        self.target_dist.prepare()
-        for proposal in self.proposals:
-            proposal.prepare()
-        self.verify_op = PreparedStochasticVerification(
-            probs_example,
-            drafts_example,
-            self.target_dist.probabilities,
-            *row_args,
-            rng=ctx.rng,
-            draft_valid=valid_example,
-            target_valid=self.target_dist.valid,
-            token_limits=limits,
-            workspace=sampling_scratch["verify"],
-        )
-        self.verify_op.prepare()
-        prepare_sampling_broadcasts(
-            self.proposals,
-            self.verify_op,
-            collectives=ctx.collectives,
-            session=ctx.session,
-            name=name,
-        )
-        self.commit_op = PreparedSpeculativeCommit(
-            ctx.requests,
-            self.verify_op.output,
-            candidates_example,
-            ctx.inputs.row_slot_ids[:batch],
-            ctx.inputs.row_generations[:batch],
-            ctx.inputs.live_rows,
-            ctx.completion,
-            ctx.frame,
-            ctx.sequence,
-            logits=logits_bw,
-            rng=ctx.rng,
-            token_limits=limits,
-        )
-        self.commit_op.prepare()
+            self.target_dist.prepare()
+            self.verify_op = PreparedVocabularyBlockVerification(
+                probs_example,
+                drafts_example,
+                target_probs_example,
+                *row_args,
+                rng=ctx.rng,
+                draft_valid=valid_example,
+                target_valid=target_valid_example,
+                draft_norm_stats=draft_norm_stats_example,
+                target_norm_stats=target_norm_stats_example,
+                name=f"{name}.verification",
+                **sharded_options,
+            )
+            self.verify_op.prepare()
+            self.sharded_logprobs = PreparedVocabularyParallelLogprobs(
+                logits_bw,
+                ctx.completion,
+                *row_args[1:],
+                ctx.frame,
+                vocabulary=vocab,
+                offset=start,
+                runtime=ctx.logprob_runtime,
+                session=ctx.session,
+                coordinator=ctx.coordinator,
+                name=f"{name}.logprobs",
+                raw_lse=raw_lse_example,
+            )
+            self.commit_op = PreparedSpeculativeCommit(
+                ctx.requests,
+                self.verify_op.output,
+                candidates_example,
+                *row_args[1:],
+                ctx.completion,
+                ctx.frame,
+                ctx.sequence,
+                logprobs=self.sharded_logprobs,
+                rng=ctx.rng,
+                token_limits=limits,
+            )
+            self.commit_op.prepare()
+            if self.sharded_proposal is not None:
+                self.sharded_proposal.functional(session=ctx.session)
+            self.target_dist.functional(session=ctx.session)
+            self.verify_op.functional(session=ctx.session)
+            self.commit_op.functional(session=ctx.session)
+        else:
+            self.sampling_layouts = {
+                "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, vocab),
+                "verify": PreparedStochasticVerification.scratch_layout(batch, width, vocab),
+            }
+            if width > 1:
+                self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(batch, 1, vocab)
 
-        self.target_dist.functional(session=ctx.session)
-        for proposal in self.proposals:
-            proposal.functional(session=ctx.session)
-        self.verify_op.functional(session=ctx.session)
-        self.commit_op.functional(session=ctx.session)
+            draft_logits_example = torch.zeros((batch, 1, vocab), dtype=torch.float32, device=device)
+            probs_example = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
+            sampled_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+            sampling_scratch = self._sampling_scratch(device)
+
+            assert self.verify_decoder.scratch.logits is not None
+            logits_bw = self.verify_decoder.scratch.logits.view(batch, width, vocab)
+
+            self.target_dist = PreparedSpeculativeDistributions(
+                logits_bw,
+                *row_args,
+                drafts_example,
+                token_limits=limits,
+                row_offsets=self.verify_metadata.gdp.query_start_loc[:batch],
+                workspace=sampling_scratch["target"],
+            )
+            self.proposals = tuple(
+                PreparedDraftDistribution(
+                    draft_logits_example,
+                    *row_args,
+                    drafts_example,
+                    prefix_offset=step,
+                    seed=seed_example,
+                    offset=offset_example,
+                    sampled=sampled_example,
+                    workspace=sampling_scratch["proposal"],
+                )
+                for step in range(width - 1)
+            )
+            self.target_dist.prepare()
+            for proposal in self.proposals:
+                proposal.prepare()
+            self.verify_op = PreparedStochasticVerification(
+                probs_example,
+                drafts_example,
+                self.target_dist.probabilities,
+                *row_args,
+                rng=ctx.rng,
+                draft_valid=valid_example,
+                target_valid=self.target_dist.valid,
+                token_limits=limits,
+                workspace=sampling_scratch["verify"],
+            )
+            self.verify_op.prepare()
+            prepare_sampling_broadcasts(
+                self.proposals,
+                self.verify_op,
+                collectives=ctx.collectives,
+                session=ctx.session,
+                name=name,
+            )
+            self.commit_op = PreparedSpeculativeCommit(
+                ctx.requests,
+                self.verify_op.output,
+                candidates_example,
+                ctx.inputs.row_slot_ids[:batch],
+                ctx.inputs.row_generations[:batch],
+                ctx.inputs.live_rows,
+                ctx.completion,
+                ctx.frame,
+                ctx.sequence,
+                logits=logits_bw,
+                rng=ctx.rng,
+                token_limits=limits,
+            )
+            self.commit_op.prepare()
+
+            self.target_dist.functional(session=ctx.session)
+            for proposal in self.proposals:
+                proposal.functional(session=ctx.session)
+            self.verify_op.functional(session=ctx.session)
+            self.commit_op.functional(session=ctx.session)
 
     def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
         return {
@@ -1102,12 +1303,11 @@ class _PreparedSpeculativeRound:
 
         d.run_full(compute_logits=True)
         assert d.logits is not None
-        if mtp.vocab_all_gather is not None:
+        if not self.vocabulary_parallel and mtp.vocab_all_gather is not None:
             assert mtp._full_logits is not None
             full_logits = mtp.vocab_all_gather(d.logits, mtp._full_logits)
-        else:
-            full_logits = d.logits
-        return d.output_hidden[:b].clone(), full_logits[:b]
+            return d.output_hidden[:b].clone(), full_logits[:b]
+        return d.output_hidden[:b].clone(), d.logits[:b]
 
     def _populate_verify_metadata(
         self,
@@ -1226,9 +1426,18 @@ class _PreparedSpeculativeRound:
         )
         seed = ctx.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        probabilities = torch.zeros((b, w - 1, vocab), dtype=torch.float32, device=device)
+        probabilities = torch.zeros((b, w - 1, self.local_vocab), dtype=torch.float32, device=device)
         valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
-        sampled = torch.zeros_like(before)
+        draft_norm_stats = (
+            torch.zeros((b, w - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            if self.vocabulary_parallel
+            else None
+        )
+        gates = None
+        if self.vocabulary_parallel and self.sharded_proposal is not None:
+            gates = self.sharded_proposal.prepare_proposal_step_gates(limits, valid=valid, tokens=drafts)
+        else:
+            sampled = torch.zeros_like(before)
 
         draft_hidden = previous
         for step in range(w - 1):
@@ -1243,17 +1452,33 @@ class _PreparedSpeculativeRound:
                 ctx.draft_tables[safe],
                 proposing,
             )
-            self.proposals[step].run(
-                scratch["proposal"],
-                draft_logits.view(b, 1, vocab),
-                candidates=drafts,
-                seed=seed,
-                offset=base_offset + 4 * step,
-                sampled=sampled,
-            )
-            probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
-            drafts[:, step].copy_(sampled)
-            valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
+            if self.vocabulary_parallel:
+                assert self.sharded_proposal is not None
+                self.sharded_proposal.run_step(
+                    step,
+                    draft_logits[:, None, :].expand(b, w - 1, -1),
+                    drafts,
+                    seeds=seed,
+                    offsets=base_offset,
+                    tokens=drafts,
+                    probabilities=probabilities,
+                    valid=valid,
+                    norm_stats=draft_norm_stats,
+                    token_limits=limits,
+                    step_gates=gates,
+                )
+            else:
+                self.proposals[step].run(
+                    scratch["proposal"],
+                    draft_logits.view(b, 1, vocab),
+                    candidates=drafts,
+                    seed=seed,
+                    offset=base_offset + 4 * step,
+                    sampled=sampled,
+                )
+                probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
+                drafts[:, step].copy_(sampled)
+                valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
 
         match = active[None, :] & (slots[None, :] == slot_ids[:, None])
         matched = match.any(1)
@@ -1291,23 +1516,46 @@ class _PreparedSpeculativeRound:
         )
         verify_logits, _ = self.verify_decoder()
         assert verify_logits is not None
-        logits_bw = verify_logits.view(b, w, vocab)
-
-        self.target_dist.run(
-            scratch["target"],
-            logits_bw,
-            candidates=drafts,
-            **({"row_offsets": cu_i32} if gd is not None else {}),
-        )
-        acceptance = self.verify_op.run(
-            scratch["verify"],
-            probabilities,
-            scratch["target"]["probabilities"],
-            scratch["target"]["valid"],
-            drafts=drafts,
-            draft_valid=valid,
-        )
-        committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
+        if self.vocabulary_parallel:
+            logits_bw = verify_logits.view(b, w, self.local_vocab)
+            target_norm_stats = torch.empty((b, w, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            raw_lse = torch.empty((b, w), dtype=torch.float32, device=device) if self._has_raw_lse else None
+            target_probs, target_valid, _ = self.target_dist.run(
+                logits_bw,
+                drafts,
+                norm_stats=target_norm_stats,
+                token_limits=limits,
+                raw_lse=raw_lse,
+                **({"row_offsets": cu_i32} if gd is not None else {}),
+            )
+            acceptance = self.verify_op.run(
+                probabilities,
+                drafts,
+                target_probs,
+                valid,
+                target_valid,
+                token_limits=limits,
+                draft_norm_stats=draft_norm_stats,
+                target_norm_stats=target_norm_stats,
+            )
+            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates, raw_lse=raw_lse)
+        else:
+            logits_bw = verify_logits.view(b, w, vocab)
+            self.target_dist.run(
+                scratch["target"],
+                logits_bw,
+                candidates=drafts,
+                **({"row_offsets": cu_i32} if gd is not None else {}),
+            )
+            acceptance = self.verify_op.run(
+                scratch["verify"],
+                probabilities,
+                scratch["target"]["probabilities"],
+                scratch["target"]["valid"],
+                drafts=drafts,
+                draft_valid=valid,
+            )
+            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
 
         emitted = committed.emitted_count.to(torch.int32)
         self.verify_decoder.commit_gdp_speculation(
@@ -1539,12 +1787,16 @@ def _prepare_rank_body(
 
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
-        collective = vocabulary_collective = None
+        collective = vocabulary_collective = sampling_collective = logprob_collective = None
         sample_rows = _sample_rows(config, slots)
+        vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=shard.world_size)
         max_absorb_tokens = _max_absorb_tokens(config, slots)
         max_tokens = max(config.prefill_chunk_size, sample_rows)
         if coordinator is not None and coordinator.spans_hosts:
-            gather_bytes = sample_rows * (VOCABULARY // shard.world_size) * 4
+            gather_bytes = max(
+                vocab_gather_rows * (VOCABULARY // shard.world_size) * 4,
+                sample_rows * 256 * 4,
+            )
             collective = vocabulary_collective = create_roce_runtime(
                 group,
                 device,
@@ -1570,11 +1822,22 @@ def _prepare_rank_body(
             vocabulary_collective = create_all_gather_runtime(
                 group,
                 device,
-                max_rows=sample_rows,
+                max_rows=vocab_gather_rows,
                 columns=(2 if model_cfg.unemb_logits_in_fp32 else 1) * VOCABULARY,
                 ipc=ipc,
             )
             cleanup.collectives.append(vocabulary_collective)
+        sampling_collective, logprob_collective = _speculative_sampling_collectives(
+            config,
+            slots=slots,
+            world_size=shard.world_size,
+            group=group,
+            device=device,
+            coordinator=coordinator,
+            collective=collective,
+            ipc=ipc,
+            cleanup=cleanup,
+        )
 
         tuning_payload = {
             "params": json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
@@ -1652,6 +1915,8 @@ def _prepare_rank_body(
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
+                sampling_runtime=sampling_collective,
+                logprob_runtime=logprob_collective,
                 max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
                 max_absorb_tokens=max_absorb_tokens,
                 max_batch_size=slots,
@@ -2081,7 +2346,11 @@ def _prepare_rank_body(
         )
     )
     close_resources = tuple(
-        c for c in dict.fromkeys((*decoders, vocabulary_collective, collective)) if c is not None
+        c
+        for c in dict.fromkeys(
+            (*decoders, sampling_collective, logprob_collective, vocabulary_collective, collective)
+        )
+        if c is not None
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,
@@ -2113,6 +2382,8 @@ def _prepare_rank_body(
             coordinator,
             collective,
             vocabulary_collective,
+            sampling_collective,
+            logprob_collective,
             spec_ctx,
             vision_state,
             vision_inputs,
