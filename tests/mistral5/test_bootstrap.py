@@ -936,3 +936,649 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
     from hyperflare_recipes.components import selected_attention
 
     assert selected_attention.CONTRACT.semantic_version == 2
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+@pytest.mark.parametrize("include_mtp", [False, True])
+def test_sharded_vocab_sampling_collectives_and_sizing_cpu(
+    monkeypatch,
+    world_size: int,
+    include_mtp: bool,
+) -> None:
+    """TP > 1 with MTP enables sharded FP32 sampling, shrinks full-vocab gather to slots, and registers cleanup."""
+    from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+
+    assert sampling_policy_uses_filters(RECIPE.sampling_defaults) is True
+
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        speculation=RECIPE.parameters.speculation if include_mtp else None,
+    )
+    cfg = PreparationConfig(parameters=params, devices=tuple(range(world_size)))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    use_vp = m5_bootstrap._uses_vocabulary_parallel_sampling(cfg, world_size)
+    assert use_vp is (include_mtp and world_size > 1)
+
+    if use_vp:
+        assert m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=world_size) == slots
+    else:
+        assert m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=world_size) == sample_rows
+
+    assert m5_bootstrap._sampling_summary_columns(world_size, 4) == 64 * world_size
+    assert m5_bootstrap._logprob_summary_columns(world_size) == 512 * world_size
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeGather:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _group, _device, **kw: calls.append(kw) or _FakeGather(f"ag{len(calls)}"),
+    )
+
+    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    ipc = object()
+    group = None if world_size == 1 else object()
+    sampling_rt, logprob_rt = m5_bootstrap._speculative_sampling_collectives(
+        cfg,
+        slots=slots,
+        world_size=world_size,
+        group=group,
+        device=torch.device("cpu"),
+        coordinator=None if group is None else SimpleNamespace(spans_hosts=False),
+        collective=None,
+        ipc=ipc,
+        cleanup=cleanup,
+    )
+    if use_vp:
+        assert sampling_rt is not None and logprob_rt is not None
+        assert sampling_rt is not logprob_rt
+        assert calls == [
+            {"max_rows": sample_rows, "columns": 64 * world_size, "ipc": ipc},
+            {"max_rows": sample_rows, "columns": 512 * world_size, "ipc": ipc},
+        ]
+        assert cleanup.collectives == [sampling_rt, logprob_rt]
+        cleanup.close()
+        assert sampling_rt.closed and logprob_rt.closed
+    else:
+        assert sampling_rt is None and logprob_rt is None
+        assert calls == []
+
+    # Multi-host RoCE reuses the shared RoCE collective without allocating extra channels.
+    if use_vp:
+        roce_rt = _FakeGather("roce")
+        calls.clear()
+        s_roce, l_roce = m5_bootstrap._speculative_sampling_collectives(
+            cfg,
+            slots=slots,
+            world_size=world_size,
+            group=group,
+            device=torch.device("cpu"),
+            coordinator=SimpleNamespace(spans_hosts=True),
+            collective=roce_rt,
+            ipc=None,
+        )
+        assert s_roce is roce_rt and l_roce is roce_rt
+        assert calls == []
+
+
+def test_mtp_collectives_skips_vocab_gather_and_decoder_scratch_local_logits_cpu(monkeypatch) -> None:
+    """Sharded speculative mode skips MTP vocab_ag declaration and aliases local_logits in DecoderScratch."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+
+    ag_calls: list[str] = []
+
+    class _FakeAR:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def functional(self, **_kw):
+            return self
+
+    class _FakeAG:
+        def __init__(self, *_a, name: str, **_kw) -> None:
+            ag_calls.append(name)
+
+        def functional(self, **_kw):
+            return self
+
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllReduce", _FakeAR)
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllGather", _FakeAG)
+
+    comm_sharded = m5_bootstrap._MTPCollectives(
+        row_counts=(8, 32, 4096),
+        vocab_rows=8,
+        dim=3072,
+        latent_dim=768,
+        vocab_size=256,
+        local_vocab=128,
+        device=torch.device("cpu"),
+        runtime=SimpleNamespace(world_size=2),
+        vocabulary_runtime=SimpleNamespace(world_size=2),
+        coordinator=None,
+        session=SimpleNamespace(),
+        name="mistral5.mtp",
+        include_vocab_gather=False,
+    )
+    assert comm_sharded._vocab_ag is None
+    assert ag_calls == []
+
+    # Verify DecoderScratch(gather_logits=False) omits the full-vocabulary FP32 allocation.
+    cfg = _tiny_mistral5_config()
+    scratch_local = DecoderScratch.allocate(
+        4, cfg, "cpu", world_size=2, logit_rows=4, compute_logits=True, gather_logits=False
+    )
+    assert scratch_local.local_logits is not None
+    assert scratch_local.logits is scratch_local.local_logits
+    assert scratch_local.logits.shape == (4, cfg.vocab_size // 2)
+    assert scratch_local.logits.dtype is torch.float32
+
+    scratch_full = DecoderScratch.allocate(
+        4, cfg, "cpu", world_size=2, logit_rows=4, compute_logits=True, gather_logits=True
+    )
+    assert scratch_full.logits is not scratch_full.local_logits
+    assert scratch_full.logits.shape == (4, cfg.vocab_size)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
+@pytest.mark.parametrize("width", [1, 4])
+def test_sharded_fp32_vocab_sampling_and_verification_parity_cuda(width: int) -> None:
+    """Deferred-norm PreparedVocabularySoftmax + BlockVerification + ParallelLogprobs match FP32 reference."""
+    from hyperflare_recipes.components.speculation import (
+        DRAFT_RNG_DOMAIN,
+        PreparedSpeculativeCommit,
+        SpeculativeRngState,
+    )
+    from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        NORM_STATS_WORDS,
+        PreparedVocabularyBlockVerification,
+        PreparedVocabularySoftmax,
+    )
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.sampling import RUNNING, DeviceRequestState
+
+    device = torch.device("cuda", 0)
+    batch, vocab = 2, 1024
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(5)
+    state.max_new_tokens.fill_(16)
+    state.consumed_tokens.fill_(4)
+    state.pending_token.copy_(torch.tensor([3, 7], dtype=torch.int64, device=device))
+    state.seed.copy_(torch.tensor([101, 202], dtype=torch.int64, device=device))
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    epochs = torch.full((batch,), 5, dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    limits = torch.full((batch,), width, dtype=torch.int32, device=device)
+    rng = SpeculativeRngState.allocate(device, capacity=batch)
+    rng.generation.fill_(5)
+    completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + max(width, 1)), device=device)
+    completion.requested.fill_(1)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    sequence = torch.ones(1, dtype=torch.int64, device=device)
+
+    gen = torch.Generator(device=device).manual_seed(77 + width)
+    target_logits = torch.randn((batch, width, vocab), generator=gen, device=device, dtype=torch.float32) * 2.0
+    draft_step_logits = torch.randn((batch, width - 1, vocab), generator=gen, device=device, dtype=torch.float32) * 2.0
+
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
+    q_buf = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
+    q_valid = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
+    q_ns = torch.zeros((batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+    p_buf = torch.empty((batch, width, vocab), dtype=torch.float32, device=device)
+    p_valid = torch.empty((batch, width), dtype=torch.bool, device=device)
+    p_ns = torch.empty((batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+    raw_lse = torch.empty((batch, width), dtype=torch.float32, device=device)
+    seeds = state.seed.view(torch.int64) ^ DRAFT_RNG_DOMAIN
+    offsets = torch.zeros((batch,), dtype=torch.int64, device=device)
+
+    proposal = None
+    if width > 1:
+        proposal = PreparedVocabularySoftmax(
+            draft_step_logits[:, :1, :].expand(batch, width - 1, -1),
+            q_buf,
+            q_valid,
+            state,
+            slots,
+            epochs,
+            live,
+            drafts,
+            start=0,
+            runtime=None,
+            session=None,
+            coordinator=None,
+            name=f"test.prop.w{width}",
+            seeds=seeds,
+            offsets=offsets,
+            tokens=drafts,
+            norm_stats=q_ns,
+            token_limits=limits,
+        )
+        proposal.prepare()
+
+    target = PreparedVocabularySoftmax(
+        target_logits,
+        p_buf,
+        p_valid,
+        state,
+        slots,
+        epochs,
+        live,
+        drafts,
+        start=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name=f"test.tgt.w{width}",
+        apply_filters=True,
+        norm_stats=p_ns,
+        raw_lse=raw_lse,
+        logprob_requested=completion.requested,
+        token_limits=limits,
+    )
+    target.prepare()
+
+    verify = PreparedVocabularyBlockVerification(
+        q_buf,
+        drafts,
+        p_buf,
+        state,
+        slots,
+        epochs,
+        live,
+        start=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name=f"test.ver.w{width}",
+        rng=rng,
+        draft_valid=q_valid,
+        target_valid=p_valid,
+        token_limits=limits,
+        draft_norm_stats=q_ns,
+        target_norm_stats=p_ns,
+    )
+    verify.prepare()
+
+    logprobs = PreparedVocabularyParallelLogprobs(
+        target_logits,
+        completion,
+        slots,
+        epochs,
+        live,
+        frame,
+        vocabulary=vocab,
+        offset=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name=f"test.lp.w{width}",
+        raw_lse=raw_lse,
+    )
+    candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
+    commit = PreparedSpeculativeCommit(
+        state,
+        verify.output,
+        candidates_example,
+        slots,
+        epochs,
+        live,
+        completion,
+        frame,
+        sequence,
+        logprobs=logprobs,
+        rng=rng,
+        token_limits=limits,
+    )
+    commit.prepare()
+    if proposal is not None:
+        proposal.functional(session=None)
+    target.functional(session=None)
+    verify.functional(session=None)
+    commit.functional(session=None)
+
+    # Row 0: Mistral 5 default (temp=1.0, top_p=1.0, top_k=-1, min_p=0.005); Row 1: greedy (temp=0.0).
+    state.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
+    state.top_k[0] = -1
+    state.parameters[1].copy_(torch.tensor([0.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
+    state.top_k[1] = -1
+
+    gates = proposal.prepare_proposal_step_gates(limits, valid=q_valid, tokens=drafts) if proposal is not None else None
+    for step in range(width - 1):
+        assert proposal is not None
+        proposal.run_step(
+            step,
+            draft_step_logits[:, step : step + 1, :].expand(batch, width - 1, -1),
+            drafts,
+            seeds=seeds,
+            offsets=offsets,
+            tokens=drafts,
+            probabilities=q_buf,
+            valid=q_valid,
+            norm_stats=q_ns,
+            token_limits=limits,
+            step_gates=gates,
+        )
+
+    p_out, pv_out, _ = target.run(target_logits, drafts, norm_stats=p_ns, token_limits=limits, raw_lse=raw_lse)
+    acc = verify.run(q_buf, drafts, p_out, q_valid, pv_out, token_limits=limits, draft_norm_stats=q_ns, target_norm_stats=p_ns)
+    candidates = torch.cat((state.pending_token[:, None], drafts), dim=1)
+    committed = commit(target_logits, acceptance=acc, inputs=candidates, raw_lse=raw_lse)
+    torch.cuda.synchronize(device)
+
+    assert pv_out.all()
+    assert acc.valid.all()
+    assert (committed.emitted_count >= 1).all()
+    # Raw LSE matches exact FP64 logsumexp on unfiltered FP32 target logits.
+    ref_lse = torch.logsumexp(target_logits.double(), dim=-1).float()
+    torch.testing.assert_close(raw_lse, ref_lse, rtol=1e-5, atol=1e-5)
+    # Row 0 (min_p=0.005) filtered probabilities match exact FP64 min_p filtering.
+    r0_scores = target_logits[0].double()
+    r0_max = r0_scores.max(dim=-1, keepdim=True).values
+    r0_keep = torch.exp(r0_scores - r0_max) >= 0.005
+    r0_masked = torch.where(r0_keep, r0_scores, torch.full_like(r0_scores, -float("inf")))
+    r0_ref_probs = torch.softmax(r0_masked, dim=-1).float()
+    r0_got_probs = torch.exp(p_out[0] - p_ns[0, :, 0:1]) / p_ns[0, :, 1:2]
+    torch.testing.assert_close(r0_got_probs, r0_ref_probs, rtol=1e-4, atol=1e-5)
+    # Row 1 (greedy temp=0) emits exact argmax token at position 0.
+    assert int(acc.token_ids[1, 0].item()) == int(target_logits[1, 0].argmax().item())
+    # Published raw logprobs match exact FP64 (raw_logit - raw_lse) for emitted tokens.
+    assert completion.logprobs is not None
+    for row_idx in range(batch):
+        emitted_tok = int(committed.emitted_ids[row_idx, 0].item())
+        assert int(completion.logprobs[0, row_idx, 0, 0].item()) == emitted_tok
+        got_lp = float(completion.logprobs[0, row_idx, 0, 1:2].view(torch.float32).item())
+        ref_lp = float((target_logits[row_idx, 0, emitted_tok].double() - ref_lse[row_idx, 0].double()).item())
+        assert abs(got_lp - ref_lp) < 1e-4, f"row {row_idx} logprob mismatch: {got_lp} vs {ref_lp}"
+
+
+def _mistral5_tp2_sharded_vocab_parity_rank(rank: int, rendezvous: str) -> None:
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.sampling import RUNNING, DeviceRequestState
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    from hyperflare_recipes.components.collectives import create_all_gather_runtime
+    from hyperflare_recipes.components.speculation import (
+        DRAFT_RNG_DOMAIN,
+        PreparedSpeculativeCommit,
+        SpeculativeRngState,
+    )
+    from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        NORM_STATS_WORDS,
+        PreparedVocabularyBlockVerification,
+        PreparedVocabularySoftmax,
+    )
+    from hyperflare_recipes.recipes.mistral5.bootstrap import (
+        _logprob_summary_columns,
+        _sampling_summary_columns,
+    )
+    from tests.components.test_generation_logprobs_cuda import _assert_entry
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=rendezvous,
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        batch, width, vocab = 2, 4, 1024
+        local_vocab = vocab // 2
+        start = rank * local_vocab
+        sampling_rt = create_all_gather_runtime(
+            dist.group.WORLD,
+            device,
+            max_rows=batch * width,
+            columns=_sampling_summary_columns(2, width),
+        )
+        logprob_rt = create_all_gather_runtime(
+            dist.group.WORLD,
+            device,
+            max_rows=batch * width,
+            columns=_logprob_summary_columns(2),
+        )
+        try:
+            gen = torch.Generator().manual_seed(20261204)
+            full_target = (torch.randn((batch, width, vocab), generator=gen, dtype=torch.float32) * 2.0).to(device)
+            full_draft = (torch.randn((batch, width - 1, vocab), generator=gen, dtype=torch.float32) * 2.0).to(device)
+            local_target = full_target[:, :, start : start + local_vocab].contiguous()
+            local_draft = full_draft[:, :, start : start + local_vocab].contiguous()
+
+            state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+            state.status.fill_(RUNNING)
+            state.generation.fill_(5)
+            state.max_new_tokens.fill_(16)
+            state.consumed_tokens.fill_(4)
+            state.pending_token.copy_(torch.tensor([3, 7], dtype=torch.int64, device=device))
+            state.seed.copy_(torch.tensor([101, 202], dtype=torch.int64, device=device))
+            # Row 0: Mistral 5 default (temp=1.0, min_p=0.005); Row 1: greedy (temp=0.0).
+            state.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
+            state.top_k[0] = -1
+            state.parameters[1].copy_(torch.tensor([0.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
+            state.top_k[1] = -1
+
+            slots = torch.arange(batch, dtype=torch.int32, device=device)
+            epochs = torch.full((batch,), 5, dtype=torch.int64, device=device)
+            live = torch.tensor([batch], dtype=torch.int32, device=device)
+            limits = torch.full((batch,), width, dtype=torch.int32, device=device)
+            rng = SpeculativeRngState.allocate(device, capacity=batch)
+            rng.generation.fill_(5)
+            completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + width), device=device)
+            completion.requested.fill_(1)
+            frame = torch.zeros(1, dtype=torch.int32, device=device)
+            sequence = torch.ones(1, dtype=torch.int64, device=device)
+
+            drafts = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
+            q_buf = torch.zeros((batch, width - 1, local_vocab), dtype=torch.float32, device=device)
+            q_valid = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
+            q_ns = torch.zeros((batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            p_buf = torch.empty((batch, width, local_vocab), dtype=torch.float32, device=device)
+            p_valid = torch.empty((batch, width), dtype=torch.bool, device=device)
+            p_ns = torch.empty((batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            raw_lse = torch.empty((batch, width), dtype=torch.float32, device=device)
+            seeds = state.seed.view(torch.int64) ^ DRAFT_RNG_DOMAIN
+            offsets = torch.zeros((batch,), dtype=torch.int64, device=device)
+
+            with RecordedPreparationSession(
+                device=device,
+                checkpoint="mistral5-tp2-sharded-vocab-parity",
+                workload_schema="mistral5-tp2-sharded-v1",
+                numerical_policy="fp32",
+                coordinator=coordinator,
+                autotune_effort="off",
+                compile_workers=2,
+            ) as session:
+                opts = dict(start=start, runtime=sampling_rt, session=session, coordinator=coordinator)
+                proposal = PreparedVocabularySoftmax(
+                    local_draft[:, :1, :].expand(batch, width - 1, -1),
+                    q_buf,
+                    q_valid,
+                    state,
+                    slots,
+                    epochs,
+                    live,
+                    drafts,
+                    **opts,
+                    name="tp2.prop",
+                    seeds=seeds,
+                    offsets=offsets,
+                    tokens=drafts,
+                    norm_stats=q_ns,
+                    token_limits=limits,
+                )
+                target = PreparedVocabularySoftmax(
+                    local_target,
+                    p_buf,
+                    p_valid,
+                    state,
+                    slots,
+                    epochs,
+                    live,
+                    drafts,
+                    **opts,
+                    name="tp2.tgt",
+                    apply_filters=True,
+                    norm_stats=p_ns,
+                    raw_lse=raw_lse,
+                    logprob_requested=completion.requested,
+                    token_limits=limits,
+                )
+                verify = PreparedVocabularyBlockVerification(
+                    q_buf,
+                    drafts,
+                    p_buf,
+                    state,
+                    slots,
+                    epochs,
+                    live,
+                    **opts,
+                    name="tp2.ver",
+                    rng=rng,
+                    draft_valid=q_valid,
+                    target_valid=p_valid,
+                    token_limits=limits,
+                    draft_norm_stats=q_ns,
+                    target_norm_stats=p_ns,
+                )
+                logprobs = PreparedVocabularyParallelLogprobs(
+                    local_target,
+                    completion,
+                    slots,
+                    epochs,
+                    live,
+                    frame,
+                    vocabulary=vocab,
+                    offset=start,
+                    runtime=logprob_rt,
+                    session=session,
+                    coordinator=coordinator,
+                    name="tp2.lp",
+                    raw_lse=raw_lse,
+                )
+                candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
+                commit = PreparedSpeculativeCommit(
+                    state,
+                    verify.output,
+                    candidates_example,
+                    slots,
+                    epochs,
+                    live,
+                    completion,
+                    frame,
+                    sequence,
+                    logprobs=logprobs,
+                    rng=rng,
+                    token_limits=limits,
+                )
+                session.tune(show_progress=False)
+                proposal.prepare()
+                target.prepare()
+                verify.prepare()
+                commit.prepare()
+                proposal.functional(session=session)
+                target.functional(session=session)
+                verify.functional(session=session)
+                commit.functional(session=session)
+
+                gates = proposal.prepare_proposal_step_gates(limits, valid=q_valid, tokens=drafts)
+                for step in range(width - 1):
+                    proposal.run_step(
+                        step,
+                        local_draft[:, step : step + 1, :].expand(batch, width - 1, -1),
+                        drafts,
+                        seeds=seeds,
+                        offsets=offsets,
+                        tokens=drafts,
+                        probabilities=q_buf,
+                        valid=q_valid,
+                        norm_stats=q_ns,
+                        token_limits=limits,
+                        step_gates=gates,
+                    )
+                p_out, pv_out, _ = target.run(
+                    local_target, drafts, norm_stats=p_ns, token_limits=limits, raw_lse=raw_lse
+                )
+                acc = verify.run(
+                    q_buf, drafts, p_out, q_valid, pv_out, token_limits=limits, draft_norm_stats=q_ns, target_norm_stats=p_ns
+                )
+                candidates = torch.cat((state.pending_token[:, None], drafts), dim=1)
+                committed = commit(local_target, acceptance=acc, inputs=candidates, raw_lse=raw_lse)
+                torch.cuda.synchronize(device)
+
+                assert pv_out.all()
+                assert acc.valid.all()
+                assert (committed.emitted_count >= 1).all()
+
+                # Both ranks must agree bit-for-bit on emitted tokens, raw_lse, and published logprobs.
+                peer_ids = [None, None]
+                dist.all_gather_object(peer_ids, committed.emitted_ids.cpu().tolist())
+                assert peer_ids[0] == peer_ids[1], f"TP2 emitted token mismatch: {peer_ids}"
+
+                ref_lse = torch.logsumexp(full_target.double(), dim=-1).float()
+                torch.testing.assert_close(raw_lse, ref_lse, rtol=1e-5, atol=1e-5)
+
+                # Local shard filtered probabilities match exact FP64 full-vocab min_p=0.005 slice.
+                r0_scores = full_target[0].double()
+                r0_max = r0_scores.max(dim=-1, keepdim=True).values
+                r0_keep = torch.exp(r0_scores - r0_max) >= 0.005
+                r0_masked = torch.where(r0_keep, r0_scores, torch.full_like(r0_scores, -float("inf")))
+                r0_ref_probs = torch.softmax(r0_masked, dim=-1)[:, start : start + local_vocab].float()
+                r0_got_probs = torch.exp(p_out[0] - p_ns[0, :, 0:1]) / p_ns[0, :, 1:2]
+                torch.testing.assert_close(r0_got_probs, r0_ref_probs, rtol=1e-4, atol=1e-5)
+
+                # Row 1 (greedy) emits exact global argmax across both vocabulary shards.
+                assert int(acc.token_ids[1, 0].item()) == int(full_target[1, 0].argmax().item())
+
+                # Published parallel logprobs match exact FP64 chosen + top-20 scores across both shards.
+                assert completion.logprobs is not None
+                for row_idx in range(batch):
+                    emitted_tok = int(committed.emitted_ids[row_idx, 0].item())
+                    _assert_entry(
+                        completion.logprobs[0, row_idx, 0],
+                        full_target[row_idx, 0],
+                        emitted_tok,
+                        atol=1e-4,
+                    )
+        finally:
+            logprob_rt.close()
+            sampling_rt.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
+    or not torch.cuda.is_available()
+    or torch.cuda.device_count() < 2,
+    reason="requires FLARE_RUN_CUDA_TESTS=1, FLARE_RUN_TP_CUDA_TESTS=1, and >=2 CUDA devices",
+)
+def test_tp2_sharded_fp32_vocab_sampling_and_logprobs_parity_cuda(tmp_path) -> None:
+    """Verify world=2 sharded apply_filters + deferred norm_stats + raw_lse + ParallelLogprobs parity."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / 'mistral5_tp2_sharded_vocab_rdzv'}"
+    mp.spawn(_mistral5_tp2_sharded_vocab_parity_rank, args=(rendezvous,), nprocs=2, join=True)

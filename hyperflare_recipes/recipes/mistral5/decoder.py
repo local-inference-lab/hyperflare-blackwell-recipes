@@ -269,6 +269,7 @@ class DecoderScratch:
         world_size: int = 1,
         logit_rows: int | None = None,
         compute_logits: bool = True,
+        gather_logits: bool = True,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -290,7 +291,7 @@ class DecoderScratch:
             local_logits = torch.zeros((eff_logit_rows, local_vocab), dtype=logits_dtype, device=device)
             logits = (
                 local_logits
-                if world_size == 1
+                if world_size == 1 or not gather_logits
                 else torch.zeros((eff_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
 
@@ -379,6 +380,7 @@ class PreparedMistral5Decoder:
         checkpoint_export: bool = False,
         gdp_records: GDPMultiLayerRecords | None = None,
         compute_logits: bool = True,
+        gather_logits: bool = True,
         activation_mode: str = "auto",
         runtime=None,
         vocabulary_runtime=None,
@@ -406,6 +408,7 @@ class PreparedMistral5Decoder:
         self.tokens = int(metadata.token_ids.numel())
         self.stream_overlap = bool(stream_overlap)
         self.compute_logits = bool(compute_logits)
+        self.gather_logits = bool(gather_logits)
         self.gdp_records = gdp_records
         self.world_size = 1 if runtime is None else int(getattr(runtime, "world_size", 1))
         if self.world_size != weights.shard.world_size:
@@ -425,6 +428,7 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
+                gather_logits=self.gather_logits,
             )
             if scratch is None
             else scratch
@@ -755,12 +759,13 @@ class PreparedMistral5Decoder:
         self.lm_head: PreparedVocabularyProjection | None = None
         if compute_logits:
             assert self.scratch.local_logits is not None and self.scratch.logits is not None
+            gather = self.world_size > 1 and self.gather_logits
             vocab_rt = runtime if vocabulary_runtime is None else vocabulary_runtime
-            if self.world_size > 1 and (
+            if gather and (
                 vocab_rt is None or not (hasattr(vocab_rt, "max_batch_size") or hasattr(vocab_rt, "max_gather_bytes"))
             ):
                 raise ValueError(
-                    "PreparedMistral5Decoder(compute_logits=True) with world_size > 1 requires "
+                    "PreparedMistral5Decoder(compute_logits=True, gather_logits=True) with world_size > 1 requires "
                     "an all-gather vocabulary_runtime (with max_batch_size or max_gather_bytes)"
                 )
             self.lm_head = PreparedVocabularyProjection(
@@ -768,11 +773,11 @@ class PreparedMistral5Decoder:
                 weights.lm_head,
                 self.scratch.local_logits,
                 self.scratch.logits,
-                runtime=vocab_rt,
+                runtime=vocab_rt if gather else None,
                 session=session,
                 coordinator=coordinator,
                 name=f"{name}.lm_head",
-                gather=self.world_size > 1,
+                gather=gather,
             )
 
     def commit_gdp_speculation(
