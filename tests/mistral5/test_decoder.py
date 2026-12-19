@@ -1037,11 +1037,14 @@ def test_mxfp8_gdp_quantize_and_prepared_gdp_modes_cuda() -> None:
     # Verify non-128-aligned allocate_mxfp8_activation zero-initializes scale_mma M-tail pad rows.
     act_32 = allocate_mxfp8_activation(32, dim, device)
     assert bool((act_32.scale_mma == 0).all().item())
-    # Verify GDPScratch.rows rejects slicing when gated_mx is present.
+    # Verify GDPScratch.rows slices gated_mx at offset zero when present.
     s_check = GDPScratch.allocate(32, dim, gdp_cfg, device, include_mxfp8_gated=True, include_bf16_gated=False)
     assert s_check.gated is None and s_check.gated_mx is not None
-    with pytest.raises(ValueError, match="gated_mx"):
-        s_check.rows(16)
+    s_sub = s_check.rows(16)
+    assert s_sub.gated is None and s_sub.gated_mx is not None
+    assert s_sub.gated_mx.values.shape == (16, out_dim)
+    assert s_sub.gated_mx.values.data_ptr() == s_check.gated_mx.values.data_ptr()
+    assert s_sub.gated_mx.scale_mma.data_ptr() == s_check.gated_mx.scale_mma.data_ptr()
 
     torch.manual_seed(7)
     wqkv_bf = torch.randn((q_dim + k_dim + v_dim_tot + out_dim, dim), device=device, dtype=torch.bfloat16) * 0.05

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare exact candidate transport and byte-preserving row-owner broadcasts."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import importlib
 import inspect
 import itertools
+import sys
 import weakref
 
 import torch
@@ -74,8 +77,40 @@ def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
     )
 
 
+_SM_ALLGATHER_COMPILE_ENTRYPOINT = (
+    "b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather"
+)
+
+
 def _sm_p2p_allgather_cls():
     return getattr(pcie, "SmP2PAllGather", None) or getattr(pcie, "PCIeSmP2PAllGather", None)
+
+
+def _dcp_kv_reconstruct_cls():
+    cls = getattr(pcie, "PCIeDCPKVReconstruct", None)
+    if cls is not None:
+        return cls
+    mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+    return None if mod is None else getattr(mod, "PCIeDCPKVReconstruct", None)
+
+
+def _sm_allgather_compile_entrypoint_available() -> bool:
+    """Return True when the CuTe-DSL SM-P2P AllGather compile entrypoint is importable."""
+    module_name, _, attr_name = _SM_ALLGATHER_COMPILE_ENTRYPOINT.partition(":")
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return False
+    fn = getattr(mod, attr_name, None)
+    if not callable(fn):
+        return False
+    try:
+        inspect.signature(fn).bind_partial(world_size=2, rank=0, threads=128, device_index=0)
+    except TypeError:
+        return False
+    except ValueError:
+        return True
+    return True
 
 
 def _is_sm_p2p_allgather_runtime(runtime) -> bool:
@@ -160,6 +195,26 @@ def _owned_row_allgather_runtime_error(
     if shard_bytes > shard_cap:
         return (
             f"owned-row allgather shard bytes ({shard_bytes}) exceeds runtime shard_capacity ({shard_cap})",
+            None,
+        )
+    for cls in (_sm_p2p_allgather_cls(), _dcp_kv_reconstruct_cls()):
+        if cls is not None and isinstance(runtime, cls) and not hasattr(runtime, "_capture_context_depth"):
+            return (
+                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
+                "cannot safely decide whether to enter runtime.capture()",
+                None,
+            )
+    sm_cls = _sm_p2p_allgather_cls()
+    rt_device = getattr(runtime, "device", None)
+    if (
+        sm_cls is not None
+        and isinstance(runtime, sm_cls)
+        and rt_device is not None
+        and torch.device(rt_device).type == "cuda"
+        and not _sm_allgather_compile_entrypoint_available()
+    ):
+        return (
+            f"owned-row allgather requires compile entrypoint {_SM_ALLGATHER_COMPILE_ENTRYPOINT}",
             None,
         )
     return (None, shard_cap)
@@ -250,6 +305,7 @@ def _owned_row_allgather_plan(
     dtype: torch.dtype,
     shard_capacity: int,
     device,
+    prepare_kernel=None,
 ):
     sm_cls = _sm_p2p_allgather_cls()
     is_cuda_sm = (
@@ -292,7 +348,7 @@ def _owned_row_allgather_plan(
             return ()
         return (
             CompileJob.create(
-                "b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather",
+                _SM_ALLGATHER_COMPILE_ENTRYPOINT,
                 world_size=int(runtime.world_size),
                 rank=int(runtime.rank),
                 threads=threads,
@@ -301,7 +357,10 @@ def _owned_row_allgather_plan(
         )
 
     def materialize(_selection, _detected):
-        runtime.prepare_kernel()
+        if prepare_kernel is not None:
+            prepare_kernel()
+        elif getattr(runtime, "_prepared_launcher", None) is None:
+            runtime.prepare_kernel()
         if use_cuda_sm_compile_job:
             launcher = getattr(runtime, "_prepared_launcher", None)
             if launcher is None:
@@ -325,40 +384,109 @@ def _owned_row_allgather_plan(
     )
 
 
-_ACTIVE_CAPTURE_RUNTIMES: set[int] = set()
+_ACTIVE_CAPTURE_DEPTH: dict[int, int] = {}
 _SESSION_PREPARED_RUNTIMES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def _register_prepare_kernel_once(session, runtime) -> None:
-    """Register ``runtime.prepare_kernel`` at most once per ``(session, runtime)``."""
-    if session is None:
-        register_finalizer(None, runtime.prepare_kernel)
-        return
-    try:
-        seen = _SESSION_PREPARED_RUNTIMES.get(session)
-        if seen is None:
-            seen = weakref.WeakSet()
-            _SESSION_PREPARED_RUNTIMES[session] = seen
-        if runtime in seen:
+class _PrepareKernelGate:
+    """Invoke ``runtime.prepare_kernel()`` at most once across plan materialization and finalization."""
+
+    def __init__(self, runtime) -> None:
+        self.runtime = runtime
+        self.prepared = False
+        self.registered = False
+
+    def __call__(self) -> None:
+        if self.prepared:
             return
-        seen.add(runtime)
+        if getattr(self.runtime, "_prepared_launcher", None) is not None:
+            self.prepared = True
+            return
+        self.runtime.prepare_kernel()
+        self.prepared = True
+
+
+def _get_prepare_kernel_gate(session, runtime) -> _PrepareKernelGate:
+    """Return a shared ``_PrepareKernelGate`` per ``(session, runtime)`` when weakrefable."""
+    if session is None:
+        return _PrepareKernelGate(runtime)
+    try:
+        gates = _SESSION_PREPARED_RUNTIMES.get(session)
+        if gates is None:
+            gates = weakref.WeakKeyDictionary()
+            _SESSION_PREPARED_RUNTIMES[session] = gates
+        gate = gates.get(runtime)
+        if gate is None:
+            gate = _PrepareKernelGate(runtime)
+            gates[runtime] = gate
+        return gate
     except TypeError:
-        pass
-    register_finalizer(session, runtime.prepare_kernel)
+        return _PrepareKernelGate(runtime)
+
+
+def _register_prepare_kernel_once(
+    session,
+    runtime,
+    *,
+    gate: _PrepareKernelGate | None = None,
+) -> _PrepareKernelGate:
+    """Register ``runtime.prepare_kernel`` at most once per ``(session, runtime)``."""
+    resolved = _get_prepare_kernel_gate(session, runtime) if gate is None else gate
+    if resolved.registered:
+        return resolved
+    resolved.registered = True
+    try:
+        register_finalizer(session, resolved)
+    except Exception:
+        resolved.registered = False
+        raise
+    return resolved
+
+
+def _capture_accepts_stream(cap_fn) -> bool:
+    try:
+        sig = inspect.signature(cap_fn)
+    except (TypeError, ValueError):
+        return False
+    return "stream" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+@contextmanager
+def enter_runtime_capture(runtime, stream=None, *, accepts_stream: bool | None = None):
+    """Enter ``runtime.capture(...)`` when present, refcounting active capture depth."""
+    cap_fn = getattr(runtime, "capture", None)
+    if not callable(cap_fn):
+        yield runtime
+        return
+    use_stream = _capture_accepts_stream(cap_fn) if accepts_stream is None else bool(accepts_stream)
+    rt_id = id(runtime)
+    ctx = cap_fn(stream=stream) if use_stream else cap_fn()
+    _ACTIVE_CAPTURE_DEPTH[rt_id] = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) + 1
+    try:
+        with ctx:
+            yield runtime
+    finally:
+        depth = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) - 1
+        if depth <= 0:
+            _ACTIVE_CAPTURE_DEPTH.pop(rt_id, None)
+        else:
+            _ACTIVE_CAPTURE_DEPTH[rt_id] = depth
 
 
 def _runtime_in_capture_context(runtime) -> bool:
     """Return True when ``runtime`` is already inside an active channel capture context."""
-    if id(runtime) in _ACTIVE_CAPTURE_RUNTIMES:
+    if _ACTIVE_CAPTURE_DEPTH.get(id(runtime), 0) > 0:
         return True
     if hasattr(runtime, "_capture_context_depth"):
         return int(runtime._capture_context_depth) > 0
-    sm_cls = _sm_p2p_allgather_cls()
-    if sm_cls is not None and isinstance(runtime, sm_cls):
-        raise RuntimeError(
-            "SmP2PAllGather is missing capture-state attribute '_capture_context_depth'; "
-            "cannot safely decide whether to enter runtime.capture()"
-        )
+    for cls in (_sm_p2p_allgather_cls(), _dcp_kv_reconstruct_cls()):
+        if cls is not None and isinstance(runtime, cls):
+            raise RuntimeError(
+                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
+                "cannot safely decide whether to enter runtime.capture()"
+            )
     return False
 
 
@@ -372,13 +500,8 @@ def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor
         and callable(capture)
         and not _runtime_in_capture_context(runtime)
     ):
-        rt_id = id(runtime)
-        _ACTIVE_CAPTURE_RUNTIMES.add(rt_id)
-        try:
-            with capture():
-                runtime.all_gather_to_dst(source, out=out)
-        finally:
-            _ACTIVE_CAPTURE_RUNTIMES.discard(rt_id)
+        with enter_runtime_capture(runtime, stream=torch.cuda.current_stream(source.device)):
+            runtime.all_gather_to_dst(source, out=out)
     else:
         runtime.all_gather_to_dst(source, out=out)
 
@@ -621,6 +744,11 @@ class PreparedOwnedRowAllGather:
             self._gather_staging = staging_2d.view(*staging_shape)
         else:
             self._gather_staging = None
+        prepare_gate = (
+            _get_prepare_kernel_gate(session, runtime)
+            if torch.device(source.device).type == "cuda"
+            else None
+        )
         self.plan = _owned_row_allgather_plan(
             runtime,
             rows=self.rows,
@@ -629,6 +757,7 @@ class PreparedOwnedRowAllGather:
             dtype=output.dtype,
             shard_capacity=shard_cap,
             device=source.device,
+            prepare_kernel=prepare_gate,
         )
         staging = self._gather_staging
 
@@ -662,8 +791,8 @@ class PreparedOwnedRowAllGather:
             ),
             coordinator=coordinator,
         )
-        if torch.device(source.device).type == "cuda":
-            _register_prepare_kernel_once(session, runtime)
+        if prepare_gate is not None:
+            _register_prepare_kernel_once(session, runtime, gate=prepare_gate)
         self.handle = next(_AG_HANDLES)
         _AG_OWNERS[self.handle] = self
 

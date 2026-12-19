@@ -64,21 +64,27 @@ def test_scale_priming_drops_binding_templates_from_arena_owned_payload(arena_ow
 
 
 @pytest.mark.parametrize("counts", [False, True])
-def test_router_returns_local_routes_and_requires_declared_metadata(monkeypatch, counts):
+@pytest.mark.parametrize("prime", (False, True, None))
+def test_router_returns_local_routes_and_requires_declared_metadata(monkeypatch, counts, prime):
     declarations = []
     monkeypatch.setattr(moe.fused_moe, "plan_route_topk", lambda query: SimpleNamespace(
         query=query, request=lambda **kwargs: SimpleNamespace(**kwargs)))
     logits = torch.zeros((3, 8))
     templates = moe.RouterScratch.allocate(3, "cpu", experts=8, top_k=2)
     live = torch.tensor([2], dtype=torch.int32) if counts else None
-    owner = moe.PreparedRouter(logits, templates,
-        session=SimpleNamespace(prepare=lambda requests: declarations.extend(requests)),
-        name="route", num_valid_tokens=live)
+    session = SimpleNamespace(prepare=declarations.extend)
+    if prime is not None:
+        session.prime = prime
+    owner = moe.PreparedRouter(logits, templates, session=session, name="route", num_valid_tokens=live)
     old_logits, old_ids = weakref.ref(logits), weakref.ref(templates.ids)
     owner.functional(session=None)
-    declarations.clear()
-    del logits, templates, live
-    assert old_logits() is None and old_ids() is None
+    retained_owners = declarations.pop().prepare_call(None).owners
+    if prime is False:
+        assert not retained_owners
+        del logits, templates
+        assert old_logits() is None and old_ids() is None
+    else:
+        assert retained_owners == (logits, templates)
     seen = []
     def route(plan, logits, selected, ids, weights, **options):
         seen.append((selected, ids, weights, options))

@@ -8,31 +8,26 @@ from contextlib import nullcontext
 
 import torch
 
-from .resources import candidate_inputs, restore_seed
-
-
-def _tensor_byte_span(tensor):
-    elems = 1 + sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride(), strict=True)) if tensor.numel() else 0
-    start = tensor.storage_offset() * tensor.element_size()
-    end = start + elems * tensor.element_size()
-    base = tensor.untyped_storage().data_ptr()
-    return base + start, base + end, start, end
+from .resources import candidate_inputs, restore_seed, tensor_byte_span, vmm_span_is_backed
 
 
 class Inputs:
     def __init__(self, source, output, *, reuse_disposable=False):
         borrow = False
         if reuse_disposable and source.is_cuda and output.is_cuda and source.device == output.device:
-            s_lo, s_hi, s_off, s_end = _tensor_byte_span(source)
-            o_lo, o_hi, o_off, o_end = _tensor_byte_span(output)
+            s_lo, s_hi, s_off, s_end = tensor_byte_span(source)
+            o_lo, o_hi, o_off, o_end = tensor_byte_span(output)
             need_bytes = (s_end - s_off) + (o_end - o_off)
             if s_hi <= o_lo or o_hi <= s_lo:
                 try:
                     free_bytes, _ = torch.cuda.mem_get_info(source.device)
                 except Exception:
                     free_bytes = None
-                if free_bytes is not None and free_bytes < need_bytes + (256 << 20):
-                    borrow = True
+                borrow = (
+                    free_bytes is not None and free_bytes < need_bytes + (256 << 20)
+                    and vmm_span_is_backed(s_lo, s_hi, device=source.device)
+                    and vmm_span_is_backed(o_lo, o_hi, device=output.device)
+                )
         if borrow:
             src_storage = source.untyped_storage()[s_off:s_end]
             out_storage = output.untyped_storage()[o_off:o_end]

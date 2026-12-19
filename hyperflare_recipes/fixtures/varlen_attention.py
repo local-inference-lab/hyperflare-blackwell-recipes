@@ -10,7 +10,7 @@ import torch
 from b12x.preparation import PreparedCall
 
 from ignition.preparation.scratch import planned_scratch
-from .resources import candidate_inputs, restore_seed
+from .resources import candidate_inputs, restore_seed, tensor_byte_span, vmm_span_is_backed
 
 
 @dataclass(frozen=True)
@@ -22,11 +22,12 @@ class AttentionBenchmarkInputs:
     seed_k: torch.Tensor
     seed_v: torch.Tensor
     cu_seqlens_q: torch.Tensor
+    out: torch.Tensor | None = None
 
     @property
     def nbytes(self):
         return sum({value.untyped_storage()._cdata: value.untyped_storage().nbytes()
-                    for value in vars(self).values()}.values())
+                    for value in vars(self).values() if value is not None}.values())
 
     def produce(self):
         restored = set()
@@ -37,22 +38,18 @@ class AttentionBenchmarkInputs:
                 restored.add(storage)
 
 
-def _ranges_disjoint(tensor_a, byte_start_a, byte_end_a, tensor_b):
-    if tensor_b is None or tensor_b.device != tensor_a.device:
-        return True
-    base_a = tensor_a.untyped_storage().data_ptr()
-    lo_a, hi_a = base_a + byte_start_a, base_a + byte_end_a
-    base_b = tensor_b.untyped_storage().data_ptr()
-    b_elems = 1 + sum((s - 1) * st for s, st in zip(tensor_b.shape, tensor_b.stride(), strict=True)) if tensor_b.numel() else 0
-    lo_b = base_b + tensor_b.storage_offset() * tensor_b.element_size()
-    hi_b = lo_b + b_elems * tensor_b.element_size()
-    return hi_a <= lo_b or hi_b <= lo_a
-
-
 def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
-    """Private finite QKV and one full-capacity image for attention tuning."""
+    """Build finite QKV and one full-capacity image for attention tuning."""
     query = arguments["q"]
     out = arguments.get("out")
+    private_out = None
+    if out is not None and out.is_cuda and out.numel():
+        out_lo, out_hi, _, _ = tensor_byte_span(out)
+        if not vmm_span_is_backed(out_lo, out_hi, device=out.device):
+            private_out = torch.empty_strided(out.shape, out.stride(), dtype=out.dtype, device=out.device)
+            out_lo, out_hi, _, _ = tensor_byte_span(private_out)
+    else:
+        out_lo = out_hi = 0
     generator = torch.Generator(device=query.device).manual_seed(89017)
     result, groups = {}, {}
     for name in ("q", "k", "v"):
@@ -69,13 +66,18 @@ def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
         byte_end = last * source.element_size()
         need_bytes = byte_end - byte_start
         borrow = False
-        if reuse_disposable and source.is_cuda and _ranges_disjoint(source, byte_start, byte_end, out):
-            try:
-                free_bytes, _ = torch.cuda.mem_get_info(source.device)
-            except Exception:
-                free_bytes = None
-            if free_bytes is not None and free_bytes < need_bytes + (256 << 20):
-                borrow = True
+        if reuse_disposable and source.is_cuda:
+            base = source.untyped_storage().data_ptr()
+            lo, hi = base + byte_start, base + byte_end
+            if out is None or out.device != source.device or hi <= out_lo or out_hi <= lo:
+                try:
+                    free_bytes, _ = torch.cuda.mem_get_info(source.device)
+                except Exception:
+                    free_bytes = None
+                borrow = (
+                    free_bytes is not None and free_bytes < need_bytes + (256 << 20)
+                    and vmm_span_is_backed(lo, hi, device=source.device)
+                )
         if borrow:
             slice_storage = source.untyped_storage()[byte_start:byte_end]
             backing = torch.empty(0, dtype=source.dtype, device=source.device).set_(
@@ -100,7 +102,7 @@ def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
     if (count - 1) * maximum < query.shape[0]:
         raise ValueError("attention benchmark segments cannot hold the prepared query rows")
     lengths = (torch.arange(count, device=query.device, dtype=torch.int32) * maximum).clamp_max(query.shape[0])
-    return AttentionBenchmarkInputs(**result, cu_seqlens_q=lengths)
+    return AttentionBenchmarkInputs(**result, cu_seqlens_q=lengths, out=private_out)
 
 
 def input_factory(arguments, *, storage=None, session=None):
@@ -112,10 +114,12 @@ def input_factory(arguments, *, storage=None, session=None):
 
 
 def benchmark_call(state, *, arguments, inputs, workspace):
-    """Keep candidate inputs private and reuse the caller's disposable output."""
+    """Reuse the caller's output only while its backing is available."""
     inputs = inputs()
     arguments = {**arguments, **{key: getattr(inputs, key)
                                   for key in ("q", "k", "v", "cu_seqlens_q")}}
+    if inputs.out is not None:
+        arguments["out"] = inputs.out
     scratch = planned_scratch(state.scratch_plan.scratch_specs(), workspace)
     binding = state.bind(scratch=scratch, **arguments)
     return PreparedCall(run=lambda: state.run(binding), produce=inputs.produce,

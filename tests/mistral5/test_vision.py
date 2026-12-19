@@ -779,3 +779,67 @@ def test_real_checkpoint_vision_generation_aot_publication_and_injection(real_vi
         finally:
             worker.close()
             graph.reset()
+
+
+
+def test_vision_persistent_allocations_record_numeric_metadata_cpu(monkeypatch) -> None:
+    """Verify Pixtral vision rotary cache and persistent weights call record_numeric_tensor."""
+    from hyperflare_recipes.recipes.mistral5 import vision as vision_mod
+
+    recorded: list[int] = []
+    monkeypatch.setattr(vision_mod, "record_numeric_tensor", lambda t: recorded.append(id(t)))
+
+    spec = vision_mod.PixtralVisionSpec(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        patch_size=2,
+        spatial_merge_size=2,
+        text_hidden_size=16,
+        image_size=8,
+        max_image_size=8,
+    )
+    cos_sin = vision_mod.build_pixtral_rotary_cache(spec, torch.device("cpu"))
+    assert id(cos_sin) in recorded
+
+    recorded.clear()
+    h = spec.hidden_size
+    inter = spec.intermediate_size
+    m2 = spec.patches_per_feature
+    p0 = "vision_encoder.transformer.layers.0"
+    tensors = {
+        "vision_encoder.patch_conv.weight": torch.zeros((h, 3, spec.patch_size, spec.patch_size), dtype=torch.bfloat16),
+        "vision_encoder.ln_pre.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "pre_mm_projector_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "patch_merger.merging_layer.weight": torch.zeros((h, h * m2), dtype=torch.bfloat16),
+        "vision_language_adapter.w_in.weight": torch.zeros((spec.text_hidden_size, h), dtype=torch.bfloat16),
+        "vision_language_adapter.w_out.weight": torch.zeros((spec.text_hidden_size, spec.text_hidden_size), dtype=torch.bfloat16),
+        f"{p0}.attention_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        f"{p0}.attention.wq.weight": torch.zeros((h, h), dtype=torch.bfloat16),
+        f"{p0}.attention.wk.weight": torch.zeros((h, h), dtype=torch.bfloat16),
+        f"{p0}.attention.wv.weight": torch.zeros((h, h), dtype=torch.bfloat16),
+        f"{p0}.attention.wo.weight": torch.zeros((h, h), dtype=torch.bfloat16),
+        f"{p0}.ffn_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        f"{p0}.feed_forward.w1.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
+        f"{p0}.feed_forward.w2.weight": torch.zeros((h, inter), dtype=torch.bfloat16),
+        f"{p0}.feed_forward.w3.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
+    }
+    weights = vision_mod.PixtralVisionWeights.from_reader(tensors.__getitem__, torch.device("cpu"), spec=spec)
+    layer = weights.layers[0]
+    expected_tensors = (
+        weights.patch_conv,
+        weights.ln_pre,
+        weights.pre_mm_projector_norm,
+        weights.patch_merger,
+        weights.adapter_w_in,
+        weights.adapter_w_out,
+        layer.attention_norm,
+        layer.qkv,
+        layer.wo,
+        layer.ffn_norm,
+        layer.mlp.gate_up,
+        layer.mlp.down,
+    )
+    assert len(recorded) == len(expected_tensors)
+    assert set(recorded) == {id(t) for t in expected_tensors}

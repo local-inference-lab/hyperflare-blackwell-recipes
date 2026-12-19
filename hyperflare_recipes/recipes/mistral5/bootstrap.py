@@ -25,6 +25,7 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
     prepare_sampling_broadcast,
 )
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import create_head_exchange, pack_width
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.grammar_delivery import (
@@ -86,7 +87,14 @@ from .attention import DCP_COMM_STREAM_PURPOSE
 from .config import Mistral5Config
 from .contract import prepare as prepare_contract
 from .dcp import SLICE_ROWS, ContextParallel, ContextShards
-from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
+from .decoder import (
+    DecoderScratch,
+    DecoderWorkspaces,
+    Mistral5Metadata,
+    PreparedMistral5Decoder,
+    decoder_gdp_gated_scratch_flags,
+    decoder_weights_support_fused_w2_mxfp8,
+)
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
@@ -1101,6 +1109,8 @@ class _SpeculativeContext:
         max_prefill_tokens: int,
         decode_batch_capacities: tuple[int, ...],
         absorb_capacities: tuple[int, ...],
+        max_verify_tokens: int,
+        min_verify_tokens: int,
         max_draft_tokens: int,
         stream_overlap: bool,
         context: ContextParallel | None = None,
@@ -1202,6 +1212,45 @@ class _SpeculativeContext:
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
+        weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
+        verify_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        verify_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
+            min_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        verify_gdp_mx, verify_gdp_bf16 = decoder_gdp_gated_scratch_flags(
+            weights,
+            min_verify_tokens,
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        self.shared_verify_scratch = DecoderScratch.allocate(
+            max_verify_tokens,
+            weights.config,
+            device,
+            world_size=weights.shard.world_size,
+            logit_rows=max_verify_tokens,
+            compute_logits=True,
+            context_parallel=context is not None,
+            remote=False if context is None else context.remote,
+            gather_logits=not self.vocabulary_parallel,
+            allocate_w2_mx=verify_w2_mx,
+            allocate_intermediate=not verify_all_fused,
+            include_mxfp8_gdp_gated=verify_gdp_mx,
+            include_bf16_gdp_gated=verify_gdp_bf16,
+        )
+
+    def verify_scratch_for(self, tokens: int) -> DecoderScratch:
+        return self.shared_verify_scratch.rows(tokens, logit_rows=tokens)
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
         existing = self.conv_states_by_batch.get(batch)
@@ -1256,6 +1305,7 @@ class _PreparedSpeculativeRound:
             use_local_positions=ctx.context is not None,
             logit_rows=batch * width,
         )
+        verify_overlap = ctx.stream_overlap and (ctx.weights.shard.world_size > 1 or batch * width >= 16)
         self.verify_decoder = PreparedMistral5Decoder(
             ctx.weights,
             ctx.pool,
@@ -1263,9 +1313,10 @@ class _PreparedSpeculativeRound:
             mode="verify",
             session=ctx.session,
             workspace=ctx.workspaces.main,
-            moe_workspace=ctx.workspaces.moe,
+            moe_workspace=ctx.workspaces.moe if verify_overlap else ctx.workspaces.main,
+            scratch=ctx.verify_scratch_for(batch * width),
             name=f"{name}.target",
-            stream_overlap=ctx.stream_overlap,
+            stream_overlap=verify_overlap,
             max_width=width,
             gdp_records=self.gdp_records,
             gather_logits=not self.vocabulary_parallel,
@@ -1503,6 +1554,46 @@ class _PreparedSpeculativeRound:
                 proposal.functional(session=ctx.session)
             self.verify_op.functional(session=ctx.session)
             self.commit_op.functional(session=ctx.session)
+
+        self.commit_task: side_streams.Task | None = None
+        if ctx.stream_overlap and device.type == "cuda":
+            verify_dec = self.verify_decoder
+            verify_meta = self.verify_metadata
+            conv_st = self.conv_state
+
+            def _run_commit_and_rollback(
+                inputs,
+                _outputs,
+                _dec=verify_dec,
+                _meta=verify_meta,
+                _conv=conv_st,
+            ):
+                emitted_in = inputs[0]
+                _dec.commit_gdp_speculation(
+                    source_state_indices=_meta.gdp.initial_state_indices,
+                    accepted_lens=emitted_in,
+                    num_seqs=_meta.gdp.num_seqs,
+                    final_state_indices=_meta.gdp.final_state_indices,
+                )
+                _conv.rollback_speculative_tail(
+                    _meta.gdp.initial_state_indices,
+                    emitted_in,
+                    _meta.gdp.num_seqs,
+                    final_state_indices=_meta.gdp.final_state_indices,
+                )
+
+            self.commit_task = side_streams.register(
+                _run_commit_and_rollback,
+                "mistral5-spec-state",
+                device,
+                low_priority=True,
+            )
+
+    def close(self) -> None:
+        """Deregister post-verify side-stream task."""
+        if self.commit_task is not None:
+            self.commit_task.close()
+            self.commit_task = None
 
     def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
         return {
@@ -1818,18 +1909,31 @@ class _PreparedSpeculativeRound:
             committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
 
         emitted = committed.emitted_count.to(torch.int32)
-        self.verify_decoder.commit_gdp_speculation(
-            source_state_indices=self.verify_metadata.gdp.initial_state_indices,
-            accepted_lens=emitted,
-            num_seqs=self.verify_metadata.gdp.num_seqs,
-            final_state_indices=self.verify_metadata.gdp.final_state_indices,
-        )
-        self.conv_state.rollback_speculative_tail(
-            self.verify_metadata.gdp.initial_state_indices,
-            emitted,
-            self.verify_metadata.gdp.num_seqs,
-            final_state_indices=self.verify_metadata.gdp.final_state_indices,
-        )
+        commit_inputs: list[torch.Tensor] | None = None
+        commit_outputs: list[torch.Tensor] | None = None
+        if self.commit_task is not None:
+            gdp0 = ctx.pool.gdp_states()[0]
+            commit_inputs = [
+                emitted,
+                self.verify_metadata.gdp.initial_state_indices,
+                self.verify_metadata.gdp.final_state_indices,
+                self.verify_metadata.gdp.num_seqs,
+            ]
+            commit_outputs = [gdp0.recurrent_state]
+            self.commit_task.launch(verify_logits, commit_inputs, commit_outputs)
+        else:
+            self.verify_decoder.commit_gdp_speculation(
+                source_state_indices=self.verify_metadata.gdp.initial_state_indices,
+                accepted_lens=emitted,
+                num_seqs=self.verify_metadata.gdp.num_seqs,
+                final_state_indices=self.verify_metadata.gdp.final_state_indices,
+            )
+            self.conv_state.rollback_speculative_tail(
+                self.verify_metadata.gdp.initial_state_indices,
+                emitted,
+                self.verify_metadata.gdp.num_seqs,
+                final_state_indices=self.verify_metadata.gdp.final_state_indices,
+            )
 
         hidden_bw = self.verify_decoder.scratch.selected_hidden.view(b, w, dim)
         row_arange = torch.arange(b, device=device)
@@ -1849,6 +1953,33 @@ class _PreparedSpeculativeRound:
             counts=emitted,
             page_tables=ctx.draft_tables[safe],
         )
+        if self.commit_task is not None:
+            assert commit_inputs is not None and commit_outputs is not None
+            self.commit_task.join(ctx.mtp.pool.key_cache, commit_inputs, commit_outputs)
+
+
+def _collect_close_resources(
+    decoders,
+    speculative_rounds,
+    *collectives,
+) -> tuple[object, ...]:
+    """Return deduplicated non-None resources owned by ``PreparedModel`` teardown."""
+    return tuple(c for c in dict.fromkeys((*decoders, *speculative_rounds, *collectives)) if c is not None)
+
+
+def _moe_workspace_required_bytes(decoders) -> int:
+    """Return max routed-expert scratch bytes required across overlapped decoders bound to ``workspaces.moe``."""
+    required = 0
+    for decoder in decoders:
+        if not getattr(decoder, "stream_overlap", False):
+            continue
+        for block in getattr(decoder, "blocks", ()):
+            moe = getattr(block, "moe", None)
+            experts = None if moe is None else getattr(moe, "experts", None)
+            plan = None if experts is None else getattr(experts, "plan", None)
+            if plan is not None:
+                required = max(required, int(plan.memory_requirements().scratch_nbytes))
+    return required
 
 
 def _decoder_scratch_tensors(scratch: DecoderScratch) -> list[torch.Tensor]:
@@ -1990,7 +2121,7 @@ class _RankCleanup:
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.graphs: dict[str, object] = {}
-        self.decoders: list[PreparedMistral5Decoder] = []
+        self.decoders: list[object] = []
         self.session: RecordedPreparationSession | None = None
         self.grammar_delivery: object | None = None
         self.collectives: list[object] = []
@@ -2180,11 +2311,12 @@ def _prepare_rank_body(
         )
         session.register_scratch(workspaces.main)
         if config.stream_overlap:
-            session.add_auxiliary_streams(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
+            aux_streams = [side_streams.side_stream(device, _SIDE_STREAM_PURPOSE)]
             if context is not None and not context.remote:
-                session.add_auxiliary_streams(
+                aux_streams.append(
                     side_streams.side_stream(device, DCP_COMM_STREAM_PURPOSE, high_priority=True)
                 )
+            session.add_auxiliary_streams(aux_streams)
 
         buffers: dict[str, torch.Tensor] = dict(
             inputs.buffers(),
@@ -2238,6 +2370,8 @@ def _prepare_rank_body(
                 max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
                 decode_batch_capacities=_decode_batch_capacities(config, slots),
                 absorb_capacities=_absorb_capacities(config, slots),
+                max_verify_tokens=max((b * w for b, w in config.speculative_shapes), default=config.max_active),
+                min_verify_tokens=min((b * w for b, w in config.speculative_shapes), default=1),
                 max_draft_tokens=config.max_draft_tokens,
                 stream_overlap=config.stream_overlap,
                 context=context,
@@ -2318,6 +2452,47 @@ def _prepare_rank_body(
                 vision_owners.extend((v_meta, encoder, v_fwd))
 
         # Construct one shared backbone decoder per prefill capacity, reused by both MTP and non-MTP modes.
+        # On TP1 prefill there are no collectives to hide and both MoE and the mixer saturate SMs;
+        # running serially avoids L2/CTA contention and skips a dedicated prefill moe_workspace.
+        prefill_stream_overlap = config.stream_overlap and shard.world_size > 1
+        max_prefill_cap = max(config.prefill_capacities)
+        min_prefill_cap = min(config.prefill_capacities)
+        weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
+        prefill_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
+            max_prefill_cap,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        prefill_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
+            min_prefill_cap,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        prefill_gdp_mx, prefill_gdp_bf16 = decoder_gdp_gated_scratch_flags(
+            weights,
+            min_prefill_cap,
+            max_prefill_cap,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
+        shared_prefill_scratch = DecoderScratch.allocate(
+            max_prefill_cap,
+            model_cfg,
+            device,
+            world_size=shard.world_size,
+            logit_rows=1,
+            compute_logits=True,
+            context_parallel=context is not None,
+            remote=False if context is None else context.remote,
+            allocate_w2_mx=prefill_w2_mx,
+            allocate_intermediate=not prefill_all_fused,
+            include_mxfp8_gdp_gated=prefill_gdp_mx,
+            include_bf16_gdp_gated=prefill_gdp_bf16,
+        )
+        zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         for cap in reversed(config.prefill_capacities):
             prefill_runtime = _prefill_collective_runtime(cap, collective, prefill_collective)
             meta = Mistral5Metadata.allocate(
@@ -2336,16 +2511,16 @@ def _prepare_rank_body(
                 mode="prefill",
                 session=session,
                 workspace=workspaces.main,
-                moe_workspace=workspaces.moe,
+                moe_workspace=workspaces.moe if prefill_stream_overlap else workspaces.main,
+                scratch=shared_prefill_scratch.rows(cap),
                 name=f"prefill{cap}",
-                stream_overlap=config.stream_overlap,
+                stream_overlap=prefill_stream_overlap,
                 runtime=prefill_runtime,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 context=context,
             )
             cleanup.decoders.append(decoder)
-            zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
             batch = _Mistral5Batch(
                 inputs,
                 requests,
@@ -2443,12 +2618,13 @@ def _prepare_rank_body(
                     add(name, generation, "decode", b_cap, 1, base_decode_fields, enabled=False)
 
         if spec_ctx is not None:
+            zero_scratch_tensors.extend(_decoder_scratch_tensors(spec_ctx.shared_verify_scratch))
             for b_cap, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{b_cap}x{width}"
                 round_op = _PreparedSpeculativeRound(spec_ctx, b_cap, width, name)
                 speculative_rounds.append(round_op)
+                cleanup.decoders.append(round_op)
                 cleanup.decoders.append(round_op.verify_decoder)
-                zero_scratch_tensors.extend(_decoder_scratch_tensors(round_op.verify_decoder.scratch))
                 zero_scratch_tensors.extend(
                     (
                         round_op.gdp_records.delta_cache,
@@ -2515,15 +2691,18 @@ def _prepare_rank_body(
 
         # Finalize the dedicated side-stream MoE scratch arena inside session.tune()'s retained storage scope.
         if workspaces.moe is not workspaces.main:
-            def _finalize_moe_workspace() -> None:
-                moe_required = max(
+            overlapped_decoders = tuple(
+                dict.fromkeys(
                     (
-                        req.plan.memory_requirements().scratch_nbytes
-                        for req_name, req in session._recorded_requests.items()
-                        if req_name.endswith(".experts")
-                    ),
-                    default=0,
+                        *(dec for dec, _, _ in prefill_decoders.values()),
+                        *decode_decoders.values(),
+                        *(round_op.verify_decoder for round_op in speculative_rounds),
+                    )
                 )
+            )
+
+            def _finalize_moe_workspace() -> None:
+                moe_required = _moe_workspace_required_bytes(overlapped_decoders)
                 workspaces.moe.tensor = torch.empty(0, dtype=torch.uint8, device=device)
                 if moe_required > 0:
                     workspaces.moe.reserve(moe_required)
@@ -2680,20 +2859,15 @@ def _prepare_rank_body(
         )
     )
     dcp_collectives = () if context is None else (context.heads, context.candidates)
-    close_resources = tuple(
-        c
-        for c in dict.fromkeys(
-            (
-                *decoders,
-                *dcp_collectives,
-                prefill_collective,
-                sampling_collective,
-                logprob_collective,
-                vocabulary_collective,
-                collective,
-            )
-        )
-        if c is not None
+    close_resources = _collect_close_resources(
+        decoders,
+        speculative_rounds,
+        *dcp_collectives,
+        prefill_collective,
+        sampling_collective,
+        logprob_collective,
+        vocabulary_collective,
+        collective,
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,

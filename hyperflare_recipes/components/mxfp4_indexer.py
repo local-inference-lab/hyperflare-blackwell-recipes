@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import inspect
 import threading
 import weakref
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from weakref import WeakKeyDictionary
 
 import torch
@@ -32,11 +33,50 @@ _SESSION_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 _STORAGE_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 
 
-def _bind_accepts_request_ids(fn) -> bool:
+def _inspect_callable_accepts_kwargs(
+    fn,
+    names: tuple[str, ...],
+    allow_var_keyword: bool,
+) -> bool:
     try:
-        return "request_ids" in inspect.signature(fn).parameters
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
+    if allow_var_keyword and any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(name in params for name in names)
+
+
+@lru_cache(maxsize=64)
+def _cached_callable_accepts_kwargs(
+    fn,
+    names: tuple[str, ...],
+    allow_var_keyword: bool,
+) -> bool:
+    return _inspect_callable_accepts_kwargs(fn, names, allow_var_keyword)
+
+
+def _callable_accepts_kwargs(
+    fn,
+    names: tuple[str, ...],
+    *,
+    allow_var_keyword: bool = False,
+) -> bool:
+    target = fn.__func__ if inspect.ismethod(fn) else fn
+    try:
+        return _cached_callable_accepts_kwargs(target, names, allow_var_keyword)
+    except TypeError:
+        return _inspect_callable_accepts_kwargs(fn, names, allow_var_keyword)
+
+
+def _dsa_caps_supports_field(name: str) -> bool:
+    if dataclasses.is_dataclass(dsa.Caps):
+        return any(field.name == name for field in dataclasses.fields(dsa.Caps))
+    return _callable_accepts_kwargs(dsa.Caps, (name,))
+
+
+def _bind_accepts_request_ids(fn) -> bool:
+    return _callable_accepts_kwargs(fn, ("request_ids",))
 
 
 def supports_wide_mxfp4_indexer() -> bool:
@@ -51,34 +91,45 @@ def supports_mxfp4_request_ids() -> bool:
 
 @cache
 def _dsa_quantize_supports_angles() -> bool:
-    try:
-        return "angles" in inspect.signature(dsa.quantize_q_mxfp4).parameters
-    except (TypeError, ValueError):
-        return False
+    return _callable_accepts_kwargs(dsa.quantize_q_mxfp4, ("angles",))
 
 
 @cache
 def _dsa_bind_supports_request_mapping() -> bool:
-    try:
-        params = inspect.signature(dsa.bind).parameters
-        return "request_ids" in params and "query_start_loc" in params
-    except (TypeError, ValueError):
-        return False
+    return _callable_accepts_kwargs(dsa.bind, ("request_ids", "query_start_loc"))
 
 
 def _dsa_supports_persistent_merge_state() -> bool:
-    try:
-        bind_ok = "persistent_merge_state" in inspect.signature(dsa.bind).parameters
-    except (TypeError, ValueError):
-        return False
-    if not bind_ok:
-        return False
-    if dataclasses.is_dataclass(dsa.Caps):
-        return any(field.name == "persistent_merge_state" for field in dataclasses.fields(dsa.Caps))
-    try:
-        return "persistent_merge_state" in inspect.signature(dsa.Caps).parameters
-    except (TypeError, ValueError):
-        return False
+    return _callable_accepts_kwargs(dsa.bind, ("persistent_merge_state",)) and _dsa_caps_supports_field(
+        "persistent_merge_state"
+    )
+
+
+def _require_dsa_dcp_extension(
+    feature: str,
+    caps_field: str | None,
+    bind_kwargs: tuple[str, ...],
+    bind_fn=None,
+    *,
+    check_invocation: bool = False,
+) -> None:
+    target_bind = dsa.bind if bind_fn is None else bind_fn
+    caps_ok = True if caps_field is None else _dsa_caps_supports_field(caps_field)
+    bind_ok = _callable_accepts_kwargs(target_bind, bind_kwargs)
+    inv_ok = (
+        True
+        if not check_invocation
+        else _callable_accepts_kwargs(dsa.invocation_from_tensors, bind_kwargs, allow_var_keyword=True)
+    )
+    if not (caps_ok and bind_ok and inv_ok):
+        missing: list[str] = []
+        if not caps_ok and caps_field:
+            missing.append(f"dsa.Caps.{caps_field}")
+        if not bind_ok:
+            missing.append(", ".join(bind_kwargs))
+        if not inv_ok:
+            missing.append(f"dsa.invocation_from_tensors({', '.join(bind_kwargs)})")
+        raise RuntimeError(f"{feature} requires b12x dsa_indexer support for {' and '.join(missing)}")
 
 
 def _state_uses_multiquery(state) -> bool:
@@ -259,6 +310,10 @@ def _bind_mxfp4_plan(
     request_ids=None,
     query_start_loc=None,
     persistent_merge_state=None,
+    output_scores=None,
+    output_block_indices=None,
+    output_block_scores=None,
+    force_newest_rows=None,
 ):
     if request_ids is not None and query_start_loc is not None:
         raise ValueError("specify at most one of request_ids or query_start_loc")
@@ -277,26 +332,52 @@ def _bind_mxfp4_plan(
         candidate_output=candidate_output,
         candidate_output_lengths=candidate_output_lengths,
     )
+    dcp_kwargs: list[str] = []
+    if output_scores is not None:
+        base["output_scores"] = output_scores
+    if output_block_indices is not None:
+        base["output_block_indices"] = output_block_indices
+        dcp_kwargs.append("output_block_indices")
+    if output_block_scores is not None:
+        base["output_block_scores"] = output_block_scores
+        dcp_kwargs.append("output_block_scores")
+    if force_newest_rows is not None:
+        base["force_newest_rows"] = force_newest_rows
+        dcp_kwargs.append("force_newest_rows")
     extra_pms = (
         {"persistent_merge_state": persistent_merge_state}
         if persistent_merge_state is not None and _dsa_supports_persistent_merge_state()
         else {}
     )
-    if request_ids is None and query_start_loc is None:
-        return dsa.bind(plan, **base, **extra_pms)
-    state = require_prepared(plan, "attention.dsa_indexer", q_mxfp4.device)
-    if not _state_uses_multiquery(state):
-        raise RuntimeError(
-            "request mapping binding requires a multiquery MXFP4 indexer state; "
-            "bind caller-owned per-token pages with request_ids=None and query_start_loc=None instead"
+    state = None
+    use_state_bind = False
+    req_kwargs: dict[str, object] = {}
+    if request_ids is not None or query_start_loc is not None:
+        state = require_prepared(plan, "attention.dsa_indexer", q_mxfp4.device)
+        if not _state_uses_multiquery(state):
+            raise RuntimeError(
+                "request mapping binding requires a multiquery MXFP4 indexer state; "
+                "bind caller-owned per-token pages with request_ids=None and query_start_loc=None instead"
+            )
+        if _dsa_bind_supports_request_mapping():
+            req_kwargs = {"request_ids": request_ids, "query_start_loc": query_start_loc}
+        elif request_ids is not None:
+            if not supports_mxfp4_request_ids():
+                raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
+            req_kwargs = {"request_ids": request_ids}
+        else:
+            use_state_bind = True
+            req_kwargs = {"request_ids": request_ids, "query_start_loc": query_start_loc}
+    if dcp_kwargs:
+        _require_dsa_dcp_extension(
+            "MXFP4 indexer DCP kwargs",
+            None,
+            tuple(dcp_kwargs),
+            bind_fn=state.bind if use_state_bind else None,
         )
-    if _dsa_bind_supports_request_mapping():
-        return dsa.bind(plan, **base, request_ids=request_ids, query_start_loc=query_start_loc, **extra_pms)
-    if request_ids is not None:
-        if not supports_mxfp4_request_ids():
-            raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
-        return dsa.bind(plan, **base, request_ids=request_ids, **extra_pms)
-    runtime_binding = state.bind(**base, request_ids=request_ids, query_start_loc=query_start_loc, **extra_pms)
+    if not use_state_bind:
+        return dsa.bind(plan, **base, **req_kwargs, **extra_pms)
+    runtime_binding = state.bind(**base, **req_kwargs, **extra_pms)
     return dsa.Binding(
         plan=plan,
         runtime=runtime_binding,
@@ -306,7 +387,7 @@ def _bind_mxfp4_plan(
         query_weights=query_weights,
         index_k_cache=index_k_cache,
         output_indices=output_indices,
-        output_scores=None,
+        output_scores=output_scores,
     )
 
 
@@ -462,7 +543,16 @@ def _write_fake(keys, cache, slots, handle):
 
 @torch.library.custom_op(
     "flare::mxfp4_index",
-    mutates_args=("output", "scratch", "candidates_out", "counts_out", "merge_state"),
+    mutates_args=(
+        "output",
+        "scratch",
+        "candidates_out",
+        "counts_out",
+        "merge_state",
+        "output_scores",
+        "output_block_indices",
+        "output_block_scores",
+    ),
 )
 def _select(
     query: torch.Tensor,
@@ -482,6 +572,10 @@ def _select(
     handle: int,
     query_start_loc: torch.Tensor | None = None,
     merge_state: torch.Tensor | None = None,
+    output_scores: torch.Tensor | None = None,
+    output_block_indices: torch.Tensor | None = None,
+    output_block_scores: torch.Tensor | None = None,
+    force_newest_rows: torch.Tensor | None = None,
 ) -> None:
     binding = _bind_mxfp4_plan(
         plan_from_handle(handle),
@@ -501,6 +595,10 @@ def _select(
         request_ids=request_ids,
         query_start_loc=query_start_loc,
         persistent_merge_state=merge_state,
+        output_scores=output_scores,
+        output_block_indices=output_block_indices,
+        output_block_scores=output_block_scores,
+        force_newest_rows=force_newest_rows,
     )
     dsa.run(binding)
 
@@ -524,8 +622,74 @@ def _select_fake(
     handle,
     query_start_loc=None,
     merge_state=None,
+    output_scores=None,
+    output_block_indices=None,
+    output_block_scores=None,
+    force_newest_rows=None,
 ):
     pass
+
+
+def _dispatch_select(
+    *core_args,
+    query_start_loc=None,
+    merge_state=None,
+    output_scores=None,
+    output_block_indices=None,
+    output_block_scores=None,
+    force_newest_rows=None,
+) -> None:
+    if (
+        output_scores is not None
+        or output_block_indices is not None
+        or output_block_scores is not None
+        or force_newest_rows is not None
+    ):
+        _select(
+            *core_args,
+            query_start_loc,
+            merge_state,
+            output_scores,
+            output_block_indices,
+            output_block_scores,
+            force_newest_rows,
+        )
+    elif merge_state is not None or query_start_loc is not None:
+        _select(*core_args, query_start_loc, merge_state)
+    else:
+        _select(*core_args)
+
+
+def _assemble_select_outputs(
+    output,
+    output_scores,
+    candidates_out,
+    counts_out,
+    output_block_indices,
+    output_block_scores,
+    *,
+    emit_block_outputs: bool,
+    include_legacy_candidates: bool,
+):
+    """Return the select output tuple; emit_block_outputs uses a fixed 6-tuple with None in unused middle slots."""
+    if emit_block_outputs:
+        return (
+            output,
+            output_scores,
+            candidates_out,
+            counts_out,
+            output_block_indices,
+            output_block_scores,
+        )
+    if output_scores is not None:
+        return (
+            (output, output_scores)
+            if candidates_out is None
+            else (output, output_scores, candidates_out, counts_out)
+        )
+    if include_legacy_candidates and candidates_out is not None:
+        return (output, candidates_out, counts_out)
+    return output
 
 
 class PreparedMXFP4Indexer:
@@ -547,9 +711,16 @@ class PreparedMXFP4Indexer:
         counts=None,
         candidates_out=None,
         counts_out=None,
+        output_scores=None,
+        output_block_indices=None,
+        output_block_scores=None,
+        force_newest_rows=None,
+        emit_block_outputs: bool = False,
+        dynamic_force_newest: bool = False,
         request_ids=None,
         query_start_loc=None,
         token_pages=None,
+        select_cache=None,
         buffers=None,
         mode="decode",
         examples=None,
@@ -608,6 +779,8 @@ class PreparedMXFP4Indexer:
             raise ValueError("token_pages must be int32 [rows, blocks] on the query device")
         self.token_pages = token_pages
         self.query, self.cache, self.output = query, cache, output
+        self.select_cache = cache if select_cache is None else select_cache
+        self._requires_explicit_cache = select_cache is not None and select_cache is not cache
         if examples is not None and (not isinstance(example_role, str) or not example_role):
             raise ValueError("shared indexer declarations require an explicit operand role")
         packed, scales = (*query.shape[:-1], 64), (*query.shape[:-1], 4)
@@ -631,11 +804,41 @@ class PreparedMXFP4Indexer:
             and persistent_merge_state_max_rows > 0
             and query.shape[0] <= persistent_merge_state_max_rows
         )
+        self.has_output_scores = output_scores is not None
+        self.emit_block_outputs = bool(emit_block_outputs)
+        self.dynamic_force_newest = bool(dynamic_force_newest)
+        if self.emit_block_outputs and (output_block_indices is None or output_block_scores is None):
+            raise ValueError("emit_block_outputs=True requires output_block_indices and output_block_scores")
+        if not self.emit_block_outputs and (output_block_indices is not None or output_block_scores is not None):
+            raise ValueError("output_block_indices and output_block_scores require emit_block_outputs=True")
+        if self.dynamic_force_newest and force_newest_rows is None:
+            raise ValueError("dynamic_force_newest=True requires force_newest_rows")
+        if not self.dynamic_force_newest and force_newest_rows is not None:
+            raise ValueError("force_newest_rows requires dynamic_force_newest=True")
         caps_extra = (
             {"persistent_merge_state": True}
             if self._declared_persistent_merge_state
             else {}
         )
+        required_dcp_operands: list[str] = []
+        if self.emit_block_outputs:
+            _require_dsa_dcp_extension(
+                "emit_block_outputs=True",
+                "emit_block_outputs",
+                ("output_block_indices", "output_block_scores"),
+                check_invocation=True,
+            )
+            caps_extra["emit_block_outputs"] = True
+            required_dcp_operands.extend(("output_block_indices", "output_block_scores"))
+        if self.dynamic_force_newest:
+            _require_dsa_dcp_extension(
+                "dynamic_force_newest=True",
+                "dynamic_force_newest",
+                ("force_newest_rows",),
+                check_invocation=True,
+            )
+            caps_extra["dynamic_force_newest"] = True
+            required_dcp_operands.append("force_newest_rows")
         caps = dsa.Caps(
             device=query.device,
             num_q_heads=query.shape[1],
@@ -653,7 +856,7 @@ class PreparedMXFP4Indexer:
             q_mxfp4=self.packed,
             q_scales=self.scales,
             query_weights=weights,
-            index_k_cache=cache,
+            index_k_cache=self.select_cache,
             page_table=pages,
             cache_lengths=lengths,
             active_width=active,
@@ -663,6 +866,14 @@ class PreparedMXFP4Indexer:
             candidate_output=candidates_out,
             candidate_output_lengths=counts_out,
         )
+        if output_scores is not None:
+            self.arguments["output_scores"] = output_scores
+        if output_block_indices is not None:
+            self.arguments["output_block_indices"] = output_block_indices
+        if output_block_scores is not None:
+            self.arguments["output_block_scores"] = output_block_scores
+        if force_newest_rows is not None:
+            self.arguments["force_newest_rows"] = force_newest_rows
         if request_ids is not None:
             self.arguments["request_ids"] = request_ids
         if query_start_loc is not None:
@@ -670,7 +881,25 @@ class PreparedMXFP4Indexer:
         invocation_args = dict(self.arguments)
         if self._declared_persistent_merge_state:
             invocation_args["persistent_merge_state"] = torch.empty((1,), dtype=torch.int32, device=query.device)
-        self.plan = dsa.plan(caps, invocation=dsa.invocation_from_tensors(caps, **invocation_args))
+        invocation = dsa.invocation_from_tensors(caps, **invocation_args)
+        if required_dcp_operands:
+            operands = (
+                invocation.get("operands")
+                if isinstance(invocation, Mapping)
+                else getattr(invocation, "operands", None)
+            )
+            if not isinstance(operands, Mapping):
+                raise RuntimeError(
+                    "MXFP4 indexer DCP operands require b12x dsa_indexer invocation_from_tensors to return "
+                    f"an operands mapping containing {', '.join(required_dcp_operands)}"
+                )
+            dropped = [operand for operand in required_dcp_operands if operands.get(operand) is None]
+            if dropped:
+                raise RuntimeError(
+                    "MXFP4 indexer DCP operands require b12x dsa_indexer invocation_from_tensors support for "
+                    f"{', '.join(dropped)}"
+                )
+        self.plan = dsa.plan(caps, invocation=invocation)
         self.workspace = workspace
 
         declaration = self.arguments
@@ -780,7 +1009,16 @@ class PreparedMXFP4Indexer:
         self.layouts = {
             key: None if value is None else (tuple(value.shape), tuple(value.stride()), value.dtype)
             for key, value in self.arguments.items()
-            if key in ("q_mxfp4", "q_scales", "output_indices", "candidate_output", "candidate_output_lengths")
+            if key in (
+                "q_mxfp4",
+                "q_scales",
+                "output_indices",
+                "output_scores",
+                "candidate_output",
+                "candidate_output_lengths",
+                "output_block_indices",
+                "output_block_scores",
+            )
         }
         register_finalizer(session, self._finalize_functional)
         return self
@@ -792,6 +1030,8 @@ class PreparedMXFP4Indexer:
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in specs)
         self.query = self.output = self.packed = self.scales = self.arguments = self.workspace = self.scratch = None
         self.token_pages = None
+        if self.select_cache is not self.cache:
+            self.select_cache = None
 
     def __call__(
         self,
@@ -805,13 +1045,34 @@ class PreparedMXFP4Indexer:
         counts=None,
         quantized=None,
         output=None,
+        output_scores=None,
+        output_block_indices=None,
+        output_block_scores=None,
+        force_newest_rows=None,
         request_ids=None,
         query_start_loc=None,
         token_pages=None,
+        cache=None,
     ):
         if request_ids is not None and query_start_loc is not None:
             raise ValueError("specify at most one of request_ids or query_start_loc")
+        emit_block_outputs = getattr(self, "emit_block_outputs", False)
+        dynamic_force_newest = getattr(self, "dynamic_force_newest", False)
+        if not emit_block_outputs and (output_block_indices is not None or output_block_scores is not None):
+            raise ValueError("output_block_indices and output_block_scores require emit_block_outputs=True")
+        if not dynamic_force_newest and force_newest_rows is not None:
+            raise ValueError("force_newest_rows requires dynamic_force_newest=True")
+        select_cache = getattr(self, "select_cache", None)
+        active_cache = cache if cache is not None else (getattr(self, "cache", None) if select_cache is None else select_cache)
         if self.arguments is None:
+            if getattr(self, "_requires_explicit_cache", False) and cache is None:
+                raise ValueError(
+                    "functional MXFP4 indexer prepared with distinct select_cache requires explicit cache= on call"
+                )
+            if dynamic_force_newest and force_newest_rows is None:
+                raise ValueError(
+                    "functional MXFP4 indexer prepared with dynamic_force_newest=True requires force_newest_rows"
+                )
             has_call_mapping = request_ids is not None or query_start_loc is not None
             has_prepared_mapping = getattr(self, "has_request_mapping", getattr(self, "has_request_ids", False))
             if not has_prepared_mapping and has_call_mapping:
@@ -847,48 +1108,49 @@ class PreparedMXFP4Indexer:
                 packed, scales = quantized
             if output is None:
                 output = allocate("output_indices")
+            if output_scores is None and getattr(self, "has_output_scores", False):
+                output_scores = allocate("output_scores")
             candidates_out, counts_out = allocate("candidate_output"), allocate("candidate_output_lengths")
+            if emit_block_outputs:
+                if output_block_indices is None:
+                    output_block_indices = allocate("output_block_indices")
+                if output_block_scores is None:
+                    output_block_scores = allocate("output_block_scores")
             scratch, = (torch.empty(shape, dtype=dtype, device=dev) for shape, dtype in self.scratch_layout)
             merge_state = getattr(self, "merge_state", None)
-            if merge_state is not None or active_qsl is not None:
-                _select(
-                    packed,
-                    scales,
-                    weights,
-                    self.cache,
-                    active_pages,
-                    lengths,
-                    active,
-                    output,
-                    scratch,
-                    candidates,
-                    counts,
-                    candidates_out,
-                    counts_out,
-                    active_req_ids,
-                    self.plan.handle,
-                    active_qsl,
-                    merge_state,
-                )
-            else:
-                _select(
-                    packed,
-                    scales,
-                    weights,
-                    self.cache,
-                    active_pages,
-                    lengths,
-                    active,
-                    output,
-                    scratch,
-                    candidates,
-                    counts,
-                    candidates_out,
-                    counts_out,
-                    active_req_ids,
-                    self.plan.handle,
-                )
-            return output if candidates_out is None else (output, candidates_out, counts_out)
+            _dispatch_select(
+                packed,
+                scales,
+                weights,
+                active_cache,
+                active_pages,
+                lengths,
+                active,
+                output,
+                scratch,
+                candidates,
+                counts,
+                candidates_out,
+                counts_out,
+                active_req_ids,
+                self.plan.handle,
+                query_start_loc=active_qsl,
+                merge_state=merge_state,
+                output_scores=output_scores,
+                output_block_indices=output_block_indices,
+                output_block_scores=output_block_scores,
+                force_newest_rows=force_newest_rows,
+            )
+            return _assemble_select_outputs(
+                output,
+                output_scores,
+                candidates_out,
+                counts_out,
+                output_block_indices,
+                output_block_scores,
+                emit_block_outputs=emit_block_outputs,
+                include_legacy_candidates=True,
+            )
         _quantize(self.query, self.packed, self.scales, self.plan.handle)
         a = self.arguments
         has_prepared_mapping = getattr(self, "has_request_mapping", getattr(self, "has_request_ids", False))
@@ -903,42 +1165,40 @@ class PreparedMXFP4Indexer:
             eager_req_ids = a.get("request_ids")
             eager_qsl = a.get("query_start_loc")
         merge_state = getattr(self, "merge_state", None)
-        if merge_state is not None or eager_qsl is not None:
-            _select(
-                self.packed,
-                self.scales,
-                a["query_weights"],
-                self.cache,
-                eager_pages,
-                a["cache_lengths"],
-                a["active_width"],
-                self.output,
-                self.scratch,
-                a["candidate_indices"],
-                a["candidate_lengths"],
-                a["candidate_output"],
-                a["candidate_output_lengths"],
-                eager_req_ids,
-                self.plan.handle,
-                eager_qsl,
-                merge_state,
-            )
-        else:
-            _select(
-                self.packed,
-                self.scales,
-                a["query_weights"],
-                self.cache,
-                eager_pages,
-                a["cache_lengths"],
-                a["active_width"],
-                self.output,
-                self.scratch,
-                a["candidate_indices"],
-                a["candidate_lengths"],
-                a["candidate_output"],
-                a["candidate_output_lengths"],
-                eager_req_ids,
-                self.plan.handle,
-            )
-        return self.output
+        eager_scores = a.get("output_scores") if output_scores is None else output_scores
+        eager_blk_idx = a.get("output_block_indices") if output_block_indices is None else output_block_indices
+        eager_blk_sc = a.get("output_block_scores") if output_block_scores is None else output_block_scores
+        eager_fnr = a.get("force_newest_rows") if force_newest_rows is None else force_newest_rows
+        _dispatch_select(
+            self.packed,
+            self.scales,
+            a["query_weights"],
+            active_cache,
+            eager_pages,
+            a["cache_lengths"],
+            a["active_width"],
+            self.output,
+            self.scratch,
+            a["candidate_indices"],
+            a["candidate_lengths"],
+            a["candidate_output"],
+            a["candidate_output_lengths"],
+            eager_req_ids,
+            self.plan.handle,
+            query_start_loc=eager_qsl,
+            merge_state=merge_state,
+            output_scores=eager_scores,
+            output_block_indices=eager_blk_idx,
+            output_block_scores=eager_blk_sc,
+            force_newest_rows=eager_fnr,
+        )
+        return _assemble_select_outputs(
+            self.output,
+            eager_scores,
+            a["candidate_output"],
+            a["candidate_output_lengths"],
+            eager_blk_idx,
+            eager_blk_sc,
+            emit_block_outputs=emit_block_outputs,
+            include_legacy_candidates=False,
+        )

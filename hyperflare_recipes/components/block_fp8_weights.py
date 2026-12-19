@@ -5,6 +5,7 @@
 """Lossless expansion of square-block UE8M0 scales into native MXFP8 rows."""
 
 from dataclasses import replace
+import inspect
 
 import torch
 
@@ -305,17 +306,22 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         group_width = c["num_attention_heads"] * c["head_dim"] // c["o_groups"]
         rank = c["o_lora_rank"]
         hidden = c["hidden_size"]
+        pack_kwargs = {
+            "groups": num_groups,
+            "group_width": group_width,
+            "rank": rank,
+            "hidden": hidden,
+            "block_size": (ra, ca),
+            "allocate": torch.empty if pack_transient else _wo_allocate(tiled=tiled, retain_scale_rows=retain_scale_rows),
+        }
+        if not tiled and "include_tiled" in inspect.signature(wo_projection.pack_weights).parameters:
+            pack_kwargs["include_tiled"] = False
         packed = wo_projection.pack_weights(
             a,
             sa.view(torch.float8_e8m0fnu),
             b,
             sb.view(torch.float8_e8m0fnu),
-            groups=num_groups,
-            group_width=group_width,
-            rank=rank,
-            hidden=hidden,
-            block_size=(ra, ca),
-            allocate=torch.empty if pack_transient else _wo_allocate(tiled=tiled, retain_scale_rows=retain_scale_rows),
+            **pack_kwargs,
         )
         if not pack_transient and tiled and retain_scale_rows:
             return packed

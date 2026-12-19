@@ -102,12 +102,15 @@ PIN_MID_QKV_NORM: dict[str, dict[str, Any]] = {
 
 # Canonical prefill capacity ladders for 768-aligned TP=3 chunks.
 # Every bucket must be a positive multiple of 64 (required by Helios catalog.rs).
+# Dropping 512 keeps every capacity >= 512 on the 768-aligned DMA path; dropping
+# redundant intermediate buckets (2304, 6144, 9216, 15360) trims graph-catalog
+# CUDA nodes/cubins while retaining 8448, 12288, and 18432 for tail balancing.
 _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
-    7680: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 7680),
-    9216: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216),
-    12288: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216, 12288),
-    15360: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360),
-    18432: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432),
+    7680: (64, 128, 256, 768, 1536, 3072, 4608, 7680),
+    9216: (64, 128, 256, 768, 1536, 3072, 4608, 8448, 9216),
+    12288: (64, 128, 256, 768, 1536, 3072, 4608, 8448, 12288),
+    15360: (64, 128, 256, 768, 1536, 3072, 4608, 8448, 12288, 15360),
+    18432: (64, 128, 256, 768, 1536, 3072, 4608, 8448, 12288, 18432),
 }
 
 # Default encoder-only skip-suffix capacities for TP=3 chunks.
@@ -130,7 +133,7 @@ def default_tp3_skip_suffix(
     if chunk in (9216, 12288, 15360, 18432):
         return (chunk,)
     if chunk == 7680:
-        return (3072, 4608, 6144, 7680)
+        return (3072, 4608, 7680)
     if chunk == 3840:
         return (3072, 3584, 3840)
     if chunk == 4096:
@@ -139,6 +142,60 @@ def default_tp3_skip_suffix(
         selected = tuple(c for c in prefill_graphs if c >= 3072)
         return selected or (chunk,)
     return (chunk,) if chunk >= 3072 else None
+
+
+def default_trellismx_prefill_ladder(
+    chunk_size: int,
+    *,
+    world_size: int = 2,
+) -> tuple[int, ...] | None:
+    """Return the thinned prefill ladder for TrellisMX TP=1/TP=2, or None for default ladder."""
+    chunk = int(chunk_size)
+    if int(world_size) in (1, 2) and chunk == 8192:
+        # Drop redundant intermediate 6144 bucket (4096 -> 8192 stays 2x).
+        return (256, 512, 1024, 2048, 4096, 8192)
+    return None
+
+
+def default_trellismx_skip_suffix(
+    chunk_size: int,
+    *,
+    world_size: int = 2,
+) -> tuple[int, ...] | None:
+    """Return encoder-only twin capacities for TrellisMX, dropping small duplicate terminal graphs."""
+    chunk = int(chunk_size)
+    if chunk < 3072:
+        return None
+    if int(world_size) in (1, 2):
+        if chunk == 8192:
+            return (4096, 8192)
+        if chunk == 4096:
+            return (3072, 4096)
+    return (chunk,)
+
+
+def _trellismx_host_staging_kwargs(
+    *,
+    use_dspark_markov: bool,
+    use_vp: bool,
+    shard_host_embed: bool,
+) -> dict[str, Any]:
+    """Shared host-staging placement fields for TrellisMX resident and offload policies."""
+    return {
+        "embed_host": True,
+        "embed_rows": True,
+        "host_embed_max_ctas": 128,
+        "shard_host_embed": shard_host_embed,
+        "vision_host": True,
+        "vision_stage": True,
+        "vision_stage_copy": "kernel",
+        "vision_arena_host": True,
+        "shared_vision_slab": True,
+        "markov_embed_host": use_dspark_markov,
+        "markov_stage_rows": use_dspark_markov and use_vp,
+        "engram_staging_host": True,
+        "admission_histogram_host": True,
+    }
 
 
 def compute_row_shard_splits(
@@ -389,6 +446,10 @@ class PrefillSchedulePolicy:
     row_shard_weights: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.precompact_wob_mode not in ("off", "l0", "hiprio", "all"):
+            raise ValueError(
+                f"precompact_wob_mode must be 'off', 'l0', 'hiprio', or 'all', got {self.precompact_wob_mode!r}"
+            )
         if self.defer_cr_mlp1_mode not in ("off", "512", "all"):
             raise ValueError(f"defer_cr_mlp1_mode must be 'off', '512', or 'all', got {self.defer_cr_mlp1_mode!r}")
         if self.engram_lookup_mode not in ("vec4", "legacy", "h2d_hbm"):
@@ -561,6 +622,7 @@ class DeepSeek41TP3Policy:
     prefill: PrefillSchedulePolicy = field(default_factory=PrefillSchedulePolicy)
     decode: DecodeFusionPolicy = field(default_factory=DecodeFusionPolicy)
     resident_budget_bytes: int | None = None
+    tiered_offload: bool = False
 
     @classmethod
     def resolve(
@@ -600,7 +662,7 @@ class DeepSeek41TP3Policy:
         is_tp3_resident = is_pcie_resident and not shared_extents and world == 3
         is_tp4_resident = is_pcie_resident and world == 4
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
-        is_trellismx_resident = is_trellismx_pcie and not tiered_offload and world >= 2
+        is_trellismx_resident = is_trellismx_pcie and not tiered_offload
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
         # Tight VRAM on 96 GiB SM120 cards at TP=3 all-resident (HOT=384, 0 parked experts).
         tight_tp3 = is_tp3_resident and (
@@ -903,17 +965,23 @@ class DeepSeek41TP3Policy:
         if is_trellismx_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
-            use_rsa = bool(row_shard_prefill and row_shard_attention)
-            use_rs = bool(row_shard_prefill and stream_overlap)
+            sharded = world > 1
+            use_rsa = bool(sharded and row_shard_prefill and row_shard_attention)
+            use_rs = bool(sharded and row_shard_prefill and stream_overlap)
             # Standalone non-unified TP=2 resident (2.35 bpw on 2x96 GiB) can use zero-rep
             # attention when --row-shard-attention is explicitly enabled; unified multi-TP /
             # shared-extent exports keep zero_rep_attention=False & weight_prepack=False so
             # LCM weight layouts and fingerprints remain 100% identical across TP=1/2/3.
             use_tp2_zra = bool(world == 2 and use_rsa and not shared_extents and not multi_tp)
-            rs_stage_max = 2 * world * 1024
+            rs_stage_max = 2 * world * 1024 if sharded else 0
+            tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
+            tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
             memory = MemoryPlacementPolicy(
-                vision_host=False,
-                markov_embed_host=False,
+                **_trellismx_host_staging_kwargs(
+                    use_dspark_markov=use_dspark_markov,
+                    use_vp=use_vp,
+                    shard_host_embed=use_rs,
+                ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
                 skip_draft_vocab_gather=use_vp and use_dspark_markov,
@@ -923,18 +991,20 @@ class DeepSeek41TP3Policy:
                 rep_wob=False,
                 engram_projection_gather=False,
                 engram_full_projection=True,
-                peer_slab=True,
+                peer_slab=sharded,
                 compact_oneshot=False,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
             )
             prefill = PrefillSchedulePolicy(
-                prefill_dma=True,
+                prefill_dma=sharded,
                 rs_only_dma=False,
-                half_slot_prefill_ar=True,
+                half_slot_prefill_ar=sharded,
                 chunked_live_rows_ar=True,
                 non_ar_packed_prefill_max_tokens=2048,
+                prefill_graphs=tmx_ladder,
+                prefill_skip_suffix=tmx_skip_suffix,
                 weight_prepack=use_tp2_zra,
                 phased_wg_l1_19=use_tp2_zra,
                 asym_wg_dma=use_tp2_zra,
@@ -942,12 +1012,12 @@ class DeepSeek41TP3Policy:
                 wg_scratch_views=use_tp2_zra,
                 wg_decouple_wob=use_tp2_zra,
                 wob_double_buf=use_tp2_zra,
-                moe_reserve_sms=2,
+                moe_reserve_sms=2 if sharded else None,
                 indexer_query_rows=2048,
                 index_side_prefill=True,
                 row_shard_index_overlap=use_rsa,
-                prefill_shared_overlap=True,
-                prefill_shared_preinit_scatter=True,
+                prefill_shared_overlap=sharded,
+                prefill_shared_preinit_scatter=sharded,
                 prefill_strided_ffn_a=False,
                 async_csf_decode=False,
                 defer_cr_mlp1_mode="512" if use_rsa else "off",
@@ -964,7 +1034,7 @@ class DeepSeek41TP3Policy:
                 decouple_engram_dma=use_rs,
                 decollide_engram1_mlp0=use_rs,
                 fix_l14_engram_overlap=use_rs,
-                engram_prefill_chunk_rows=rs_stage_max,
+                engram_prefill_chunk_rows=rs_stage_max if rs_stage_max > 0 else 6144,
                 engram_chunk_rows=0,
                 engram_split_mb_pool=use_rs,
                 overlap_l1_engram_w4a8=use_rs,
@@ -989,17 +1059,18 @@ class DeepSeek41TP3Policy:
                 qkv_sk5_max_m=64,
                 qb_tile_n=128,
                 fuse_window_writer=True,
-                hoist_decode_l1_engram=True,
-                engram_side_layers=frozenset({1, 14}),
-                engram_side_split=True,
-                engram2_dsa_overlap=True,
-                engram2_stage1_layer=10,
-                engram2_stage2_layer=13,
-                l0_engram_post_megakernel=True,
+                hoist_decode_l1_engram=sharded,
+                engram_side_layers=frozenset({1, 14}) if sharded else frozenset(),
+                engram_side_split=sharded,
+                engram2_dsa_overlap=sharded,
+                engram2_stage1_layer=10 if sharded else None,
+                engram2_stage2_layer=13 if sharded else None,
+                l0_engram_post_megakernel=sharded,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
                 context_side_stream=use_dspark_markov,
+                overlap_host_embed=True,
                 defer_aux_mhc=True,
                 vocab_fused_summary=use_vp,
                 deferred_vocab_norm=use_vp,
@@ -1029,9 +1100,14 @@ class DeepSeek41TP3Policy:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
+            tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
+            tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
             memory = MemoryPlacementPolicy(
-                vision_host=False,
-                markov_embed_host=False,
+                **_trellismx_host_staging_kwargs(
+                    use_dspark_markov=use_dspark_markov,
+                    use_vp=use_vp,
+                    shard_host_embed=False,
+                ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
                 skip_draft_vocab_gather=use_vp and use_dspark_markov,
@@ -1049,6 +1125,8 @@ class DeepSeek41TP3Policy:
                 prefill_dma=False,
                 rs_only_dma=False,
                 chunked_live_rows_ar=True,
+                prefill_graphs=tmx_ladder,
+                prefill_skip_suffix=tmx_skip_suffix,
                 index_side_prefill=True,
                 wo_micro_chunk=True,
                 engram_lookup_mode="vec4",
@@ -1104,6 +1182,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                tiered_offload=True,
             )
 
         # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
@@ -1126,6 +1205,7 @@ class DeepSeek41TP3Policy:
             prefill=prefill,
             decode=decode,
             resident_budget_bytes=resident_budget_bytes,
+            tiered_offload=bool(tiered_offload),
         )
 
     def target_weight_fingerprint_fields(self) -> dict[str, Any]:

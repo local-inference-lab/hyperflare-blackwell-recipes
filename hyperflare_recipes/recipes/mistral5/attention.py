@@ -53,6 +53,7 @@ from .pool import PAGE_TOKENS, SparseMQACacheView
 from .weights import DSAIndexerWeights, SparseMQAWeights
 
 DCP_COMM_STREAM_PURPOSE = "mistral5-dcp-comm"
+MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
 
 
@@ -1305,10 +1306,29 @@ class PreparedSparseMQA:
             else None
         )
         self._functional_mode = False
+        self._kv_task: side_streams.Task | None = None
+        if (
+            mode == "prefill"
+            and self.indexer is not None
+            and self.context is None
+            and self.tokens >= 256
+            and self.device.type == "cuda"
+        ):
+            def _run_kv_and_query(inputs, outputs) -> None:
+                qkv_in, slots_in = inputs
+                _, query_out = outputs
+                self._write_kv(qkv_in, slots_in)
+                query_out.copy_(qkv_in[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim))
+
+            self._kv_task = side_streams.register(_run_kv_and_query, MQA_KV_STREAM_PURPOSE, self.device)
 
     def close(self) -> None:
-        """Release any registered DCP communication side-stream tasks."""
-        for t_in, t_out in self._dcp_pipeline_tasks:
+        """Deregister Sparse MQA prefill KV-write and DCP communication side-stream tasks."""
+        kv_task = getattr(self, "_kv_task", None)
+        if kv_task is not None:
+            kv_task.close()
+            self._kv_task = None
+        for t_in, t_out in getattr(self, "_dcp_pipeline_tasks", ()):
             t_in.close()
             t_out.close()
         self._dcp_pipeline_tasks = ()
@@ -1388,9 +1408,9 @@ class PreparedSparseMQA:
         meta = self.metadata if metadata is None else metadata
         qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         qkv = self.proj_qkv(source, **qkv_kwargs)
-        self._write_kv(qkv, meta.slots)
 
         if self._functional_mode:
+            self._write_kv(qkv, meta.slots)
             selected = (
                 selected_positions
                 if selected_positions is not None
@@ -1424,6 +1444,7 @@ class PreparedSparseMQA:
         q_strided = qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim)
 
         if self._dcp_pipelined and selected_positions is None:
+            self._write_kv(qkv, meta.slots)
             assert self.indexer is not None and self.indexer.scratch is not None and self.context is not None
             assert self.scratch.query_slice is not None
             assert self.scratch.gathered_query is not None
@@ -1542,14 +1563,26 @@ class PreparedSparseMQA:
         if selected_positions is None:
             if self.indexer is None:
                 raise ValueError("Sparse MQA layer without indexer requires selected_positions")
-            selected = self.indexer(source, metadata=meta)
+            if self._kv_task is not None:
+                kv_inputs = (qkv, meta.slots)
+                kv_outputs = (self.cache.key_cache, self.scratch.query)
+                self._kv_task.launch(qkv, kv_inputs, kv_outputs)
+                selected = self.indexer(source, metadata=meta)
+                self._kv_task.join(selected, kv_inputs, kv_outputs)
+            else:
+                self._write_kv(qkv, meta.slots)
+                selected = self.indexer(source, metadata=meta)
+                if self.context is None:
+                    self.scratch.query.copy_(q_strided)
         else:
+            self._write_kv(qkv, meta.slots)
             selected = selected_positions
             if selected is not self._decl_selected:
                 self._decl_selected.copy_(selected)
+            if self.context is None:
+                self.scratch.query.copy_(q_strided)
         self.last_selected_positions = selected
         if self.context is None:
-            self.scratch.query.copy_(q_strided)
             assert self.attention is not None
             self.attention()
         else:
@@ -1572,6 +1605,7 @@ class PreparedSparseMQA:
 __all__ = [
     "DCP_COMM_STREAM_PURPOSE",
     "DSAIndexerScratch",
+    "MQA_KV_STREAM_PURPOSE",
     "PreparedDSAIndexer",
     "PreparedSparseMQA",
     "SparseMQAMetadata",

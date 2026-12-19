@@ -852,8 +852,7 @@ def test_cuda_lcm12_canonical_csf_resident_repack_bit_exact_tp3_and_tp4(tmp_path
             kernel_cache=kcache,
         )
         try:
-            expected_scratch_words = min(chunk_experts, E) * (2 * I_local * (H // 8))
-            assert scratch.numel() == expected_scratch_words
+            assert scratch is None
 
             specs = packer.build_strided_initializers(repack_flag=buffers["w4a8_repack_needed"])
             assert not any("sfb" in (s.payload_name or "") for s in specs)

@@ -10,6 +10,7 @@ import sys
 import time
 
 import pytest
+import torch
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
@@ -144,6 +145,34 @@ def mailbox_storage():
     with CoreStorage(device=0) as storage:
         assert storage.HOST_BASE == storage._snapshot()["host_base"] == CoreStorage.HOST_BASE
         yield storage
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+                    reason="requires an explicitly assigned CUDA device")
+def test_declaration_scratch_mapping_restore_and_retirement(mailbox_storage):
+    from hyperflare_recipes.fixtures.resources import tensor_byte_span, vmm_span_is_backed
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _defer_declaration_scratch
+
+    device = torch.device("cuda", mailbox_storage.device)
+    pool = mailbox_storage.scratch_pool()
+    with pool:
+        scratch = torch.full((4 << 20,), 7, dtype=torch.uint8, device=device)
+    lo, hi, _, _ = tensor_byte_span(scratch)
+    assert vmm_span_is_backed(lo, hi)
+    with pytest.raises(RuntimeError, match="tuning interrupted"):
+        with _defer_declaration_scratch(device, (pool,), None):
+            assert pool.unbacked and not vmm_span_is_backed(lo, hi)
+            raise RuntimeError("tuning interrupted")
+    assert not pool.unbacked and scratch.data_ptr() == lo
+    assert vmm_span_is_backed(lo, hi)
+    assert scratch.count_nonzero().item() == 0
+
+    with _defer_declaration_scratch(device, (pool,), None):
+        assert pool.unbacked and not vmm_span_is_backed(lo, hi)
+        del scratch
+    assert pool.pool is None and not pool.unbacked
+    assert not vmm_span_is_backed(lo, hi)
+    assert mailbox_storage.error is None
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",

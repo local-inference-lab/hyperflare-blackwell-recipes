@@ -1254,7 +1254,11 @@ def _run_decoder_prologue_and_l0(
 
     host_rows_task = (
         getattr(decoder, "_host_rows_task", None)
-        if not getattr(decoder, "row_shard_dma", False)
+        if (
+            not getattr(decoder, "row_shard_dma", False)
+            and not getattr(decoder, "row_shard_roce", False)
+            and getattr(decoder, "_offload_runtime", None) is None
+        )
         else None
     )
     host_embed_pending = None

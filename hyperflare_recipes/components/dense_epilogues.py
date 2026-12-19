@@ -46,6 +46,27 @@ DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 # From M >= 29, dense MXFP8 execution quantizes activations and benefits from fused SwiGLU+quant.
 SWIGLU_QUANT_MIN_AUTO_ROWS = 29
 
+
+def uses_quantized_dense_activation(
+    rows: int,
+    *,
+    activation_mode: str,
+    session,
+    device: torch.device | str | None = None,
+) -> bool:
+    """Return True when SM120/SM121 dense MXFP8 execution quantizes activations for ``rows``."""
+    if activation_mode == "a16":
+        return False
+    if device is not None and sm103_projection.is_sm103(device):
+        return False
+    if activation_mode == "quantized":
+        return True
+    if activation_mode == "auto":
+        if bool(getattr(session, "native_dense_activations", False)):
+            return True
+        return int(rows) >= SWIGLU_QUANT_MIN_AUTO_ROWS
+    return False
+
 # In auto activation mode, M <= 80 admits SM120 NVFP4 A16 TC-GEMV candidates.
 # Beyond 80 rows, ungated relu2 NVFP4 wins across M >= 81 (1.06x-1.40x vs eager
 # relu2 + QuantizedProjection), while gated silu_and_mul / swigluoai NVFP4
@@ -482,8 +503,6 @@ def supports_fused_swiglu_down(
         down_weight, blockscaled.MXFP8LinearWeight
     ):
         return False
-    if sm103_projection.is_sm103(intermediate.device):
-        return False
     if (
         intermediate.ndim != 2
         or output.ndim != 2
@@ -507,13 +526,12 @@ def supports_fused_swiglu_down(
         return False
     if padded_k % 128 != 0 and not supports_k_alignment_64():
         return False
-    if activation_mode == "a16":
-        return False
-    native = activation_mode == "auto" and getattr(
-        session, "native_dense_activations", False
-    )
-    quantized_mode = activation_mode == "quantized" or native
-    if not quantized_mode and rows < SWIGLU_QUANT_MIN_AUTO_ROWS:
+    if not uses_quantized_dense_activation(
+        rows,
+        activation_mode=activation_mode,
+        session=session,
+        device=intermediate.device,
+    ):
         return False
     return blockscaled.supports_swiglu_down_policy(
         rows,
@@ -1310,8 +1328,6 @@ def supports_fused_act_mxfp8_down(
         or not isinstance(down_weight, blockscaled.MXFP8LinearWeight)
     ):
         return False
-    if sm103_projection.is_sm103(intermediate.device):
-        return False
     if intermediate.device.type == "cuda" and not mxfp8.is_supported(
         intermediate.device
     ):
@@ -1340,15 +1356,12 @@ def supports_fused_act_mxfp8_down(
         or out_features % 8 != 0
     ):
         return False
-    if activation_mode == "a16":
-        return False
-    native = activation_mode == "auto" and getattr(
-        session, "native_dense_activations", False
+    return uses_quantized_dense_activation(
+        rows,
+        activation_mode=activation_mode,
+        session=session,
+        device=intermediate.device,
     )
-    quantized_mode = activation_mode == "quantized" or native
-    if not quantized_mode and rows < SWIGLU_QUANT_MIN_AUTO_ROWS:
-        return False
-    return True
 
 
 class PreparedFusedActDown:
