@@ -135,10 +135,15 @@ ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
 FORWARD_NAMESPACE_KEYS = ("cute_megakernel", "steering")
 
 
+def _steering_weights(weights):
+    glp = getattr(weights, "glp", None)
+    return glp if glp is not None else getattr(weights, "steering", None)
+
+
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
-    steering = getattr(weights, "steering", None)
+    steering = _steering_weights(weights)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if policy is not None and policy.decode.use_cute_megakernel:
@@ -168,7 +173,7 @@ def forward_namespace_exclude_for(
             else getattr(getattr(weights, "config", None), "decoder_start", None)
         )
         if encoder_only and decoder_start is not None:
-            steering = getattr(weights, "steering", None)
+            steering = _steering_weights(weights)
             if steering is None or all(layer >= decoder_start for layer in steering.layers):
                 exclude.append("steering")
         return tuple(sorted(exclude))
@@ -558,6 +563,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def glp(self) -> str | None:
+        return self.parameters.glp
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -698,6 +707,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.glp is not None:
+                raise ValueError("reference SM103 preparation does not support --glp")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -2670,6 +2681,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     tiered_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
+                                    glp=config.glp,
                                     lcm_shards=lcm_shards,
                                     trellismx_source=tmx_source,
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
@@ -2783,7 +2795,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
-        has_steering = getattr(weights, "steering", None) is not None
+        has_steering = _steering_weights(weights) is not None
         admission_host_alloc = (
             core_storage.host_allocate
             if (shard.world_size > 1 and policy is not None and policy.memory.admission_histogram_host)
@@ -2899,7 +2911,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             expert_scale_compression=effective_scale_compression,
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
-            steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            steering_sidecar_sha256=(
+                None if _steering_weights(weights) is None else _steering_weights(weights).sha256.hex()
+            ),
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}

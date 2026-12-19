@@ -109,6 +109,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--glp PATH`: applies a GLP v3 `hc_fold_pre_engram` vector at each
+    materialized hyper-connection fold and its paired attention writer, including
+    the post-loop fold. Rank 1–3 bases, per-direction/layer strengths, staged
+    execution, and row-sharded paths share the existing projection operation;
+    `core_parameters.steering_scale=0` preserves the unsteered stream bit for bit.
+    GLP v1/v2, residual-site, v4, rank>3, and combined `--steering-sidecar` inputs
+    are rejected. Reference SM103 and encoder-only preparation are unsupported;
+    exported-core GPU qualification remains open in [docs/TODO.txt](../TODO.txt).
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit

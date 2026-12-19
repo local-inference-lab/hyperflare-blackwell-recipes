@@ -90,6 +90,7 @@ from .decoder import (
 )
 from .draft_feedback import concatenate_stream_means
 from .engram import _engram_order_after
+from .steering import steer_fold
 from .tp3_policy import DeepSeek41TP3Policy
 
 
@@ -1485,6 +1486,11 @@ def _assemble_decoder_tail_outputs(
 ):
     """Run final collapse + norm + LM head + auxiliary assembly (matches ``PreparedDecoder.__call__``)."""
     (residual,) = incoming
+    glp_post_loop = getattr(decoder, "glp_post_loop", None)
+    if glp_post_loop is not None:
+        if metadata.steering_scale is None:
+            raise ValueError("post-loop GLP projection requires per-token steering scales")
+        residual = steer_fold(residual, glp_post_loop, metadata.steering_scale)
     auxiliary = None
     if aux_buf is not None:
         num_aux = len(decoder.aux_layers)

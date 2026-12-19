@@ -673,3 +673,10 @@
     effort and local replacement inspection, are qualified). Close when SM121
     and SM103 pass numerical parity and serving checks and
     `docs/models/qwen38.md` records the result.
+
+[ ] Qualify `deepseek41 --glp` on SM121 with a GLP v3 fold-site vector: compare
+    full and staged decode/prefill against the canonical mean-and-broadcast
+    reference, verify attention-writer pairing, inactive rows, zero-scale bit
+    identity, allocation stability, and exported `flare run` serving. Close when
+    numerical parity and native serving checks pass and `docs/models/deepseek.md`
+    records the qualified configurations.

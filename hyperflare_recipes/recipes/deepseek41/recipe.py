@@ -41,7 +41,7 @@ from .tp3_policy import DeepSeek41TP3Policy
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
-    """Return full SHA-256 hex digest of ``steering_sidecar`` bytes (or missing marker)."""
+    """Return full SHA-256 hex digest of a steering sidecar (or missing marker)."""
     if path is None:
         return None
     resolved = Path(path).expanduser().resolve()
@@ -214,6 +214,16 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+    glp: str | None = param(
+        None,
+        flag="--glp",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a GLP v3 hc_fold_pre_engram vector applied at hyper-connection folds and companion attention writers, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"GLP v3 vector ({Path(v).name})" if v else None,
     )
     packed_prefill: bool = param(
         False,
@@ -458,12 +468,16 @@ class DeepSeek41Parameters(RecipeParameters):
                     raise UsageError(
                         f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
                     )
-        if self.steering_sidecar is not None:
-            sidecar_path = Path(self.steering_sidecar).expanduser()
+        if self.steering_sidecar is not None and self.glp is not None:
+            raise UsageError("--steering-sidecar and --glp cannot be combined")
+        for flag, value in (("--steering-sidecar", self.steering_sidecar), ("--glp", self.glp)):
+            if value is None:
+                continue
+            sidecar_path = Path(value).expanduser()
             if not sidecar_path.is_file():
-                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+                raise UsageError(f"{flag} file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+                raise UsageError(f"reference SM103 preparation does not support {flag}")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -733,6 +747,19 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if self.glp is not None:
+            from hashlib import file_digest
+
+            glp_path = Path(self.glp).expanduser()
+            if not glp_path.is_file():
+                raise UsageError(f"--glp file does not exist: {glp_path}")
+            try:
+                with glp_path.open("rb") as glp_file:
+                    digest = file_digest(glp_file, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --glp file {glp_path}: {exc}") from exc
+            steering_sha = digest
+            entries.append(("deepseek41.glp_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
