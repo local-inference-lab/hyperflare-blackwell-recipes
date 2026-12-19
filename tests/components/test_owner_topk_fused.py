@@ -1778,7 +1778,8 @@ def test_prepared_owned_row_allgather_single_process_preparation_smoke_cuda(tmp_
                 name="cuda.ag.direct",
                 buffers=SharedBuffers({}, device),
             )
-            assert ch._prepared_launcher is not None
+            assert ag_direct.plan.prepared is not None
+            assert ag_direct.plan.prepared.state.launcher() is not None
             assert ag_direct._gather_staging is not None
             assert tuple(ag_direct._gather_staging.shape) == (world, owner_rows, cols)
 
@@ -1805,7 +1806,8 @@ def test_prepared_owned_row_allgather_single_process_preparation_smoke_cuda(tmp_
             ).functional(session=rec)
             assert ag_rec._gather_staging is not None
             rec.tune()
-            assert ch._prepared_launcher is not None
+            assert ag_rec.plan.prepared is not None
+            assert ag_rec.plan.prepared.state.launcher() is not None
             assert ag_rec._gather_staging is None
             assert ag_rec.source is None and ag_rec.output is None
     finally:

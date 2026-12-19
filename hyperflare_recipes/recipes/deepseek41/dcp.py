@@ -44,7 +44,7 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
-from ignition.preparation.tuning import register_finalizer
+from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components.row_ownership import (
     _capture_accepts_stream,
@@ -941,15 +941,21 @@ def _dcp_kv_gather_op(
 ) -> None:
     del dependencies
     op = _KV_GATHER_OWNERS[handle]
-    actual_kv, _ = op.runtime.gather(
-        global_indices,
-        latent_cache,
-        page_table,
+    plan = op.plan_req if request_ids is not None else op.plan_no_req
+    gather_kwargs = dict(
         group_records=op.group_records,
         local_page_records=op.local_page_records,
         scratch_indices=scratch_indices,
         request_ids=request_ids,
         slot=op.slot,
+    )
+    if plan is not None:
+        gather_kwargs["plan"] = plan
+    actual_kv, _ = op.runtime.gather(
+        global_indices,
+        latent_cache,
+        page_table,
+        **gather_kwargs,
     )
     if actual_kv.data_ptr() != gathered_kv.data_ptr():
         raise RuntimeError(
@@ -983,6 +989,9 @@ class PreparedDCPKVGather:
         ratio: int,
         slot: int,
         session=None,
+        coordinator=None,
+        name: str | None = None,
+        examples=None,
     ) -> None:
         if runtime is None:
             raise RuntimeError(
@@ -1000,6 +1009,8 @@ class PreparedDCPKVGather:
         self.group_records = group_records_for_ratio(self.ratio)
         self.local_page_records = local_page_records_for_ratio(self.ratio)
         self.slot = int(slot)
+        self.plan_no_req = None
+        self.plan_req = None
         rt_device = torch.device(runtime.device)
         self.scratch_view = (
             runtime.scratch_view(self.rows, slot=self.slot)
@@ -1015,7 +1026,58 @@ class PreparedDCPKVGather:
         )
         self.handle = next(_KV_GATHER_HANDLES)
         _KV_GATHER_OWNERS[self.handle] = self
-        if rt_device.type == "cuda":
+        has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
+        if (
+            session is not None
+            and runtime.__class__.__name__ == "PCIeDCPKVGather"
+            and has_group
+        ):
+            from b12x.comm import pcie
+
+            buffers = _DeclarationBuffers(rt_device, examples=examples, prefix="dcp_kv_gather.")
+            g_idx = buffers.zeros((self.rows, self.topk), torch.int32)
+            g_idx.fill_(-1)
+            cache = buffers.zeros((1, self.local_page_records * self.record_bytes), torch.uint8)
+            pt = buffers.zeros((1, 1), torch.int32)
+            s_idx = buffers.zeros((self.rows, self.topk), torch.int32)
+            req_ids = buffers.zeros((self.rows,), torch.int32)
+            base_name = name or f"dcp_kv_gather.r{self.rows}.s{self.slot}"
+            common = dict(
+                global_indices=g_idx,
+                latent_cache=cache,
+                page_table=pt,
+                group_records=self.group_records,
+                local_page_records=self.local_page_records,
+                scratch_indices=s_idx,
+                slot=self.slot,
+                write_scratch_indices=True,
+            )
+            q_no_req = pcie.owner_query_from_runtime(
+                runtime, surface="DcpKvGather.gather", call=common
+            )
+            self.plan_no_req = pcie.owner_plan(q_no_req, runtime=runtime)
+            call_req = {**common, "request_ids": req_ids}
+            q_req = pcie.owner_query_from_runtime(
+                runtime, surface="DcpKvGather.gather", call=call_req
+            )
+            self.plan_req = pcie.owner_plan(q_req, runtime=runtime)
+            declare(
+                session,
+                (
+                    self.plan_no_req.request(
+                        name=f"{base_name}.no_req",
+                        prepare_call=lambda state, c=common: pcie.owner_prepared_call(state, **c),
+                        collective=pcie.owner_collective(runtime, key=f"{base_name}.no_req"),
+                    ),
+                    self.plan_req.request(
+                        name=f"{base_name}.req",
+                        prepare_call=lambda state, c=call_req: pcie.owner_prepared_call(state, **c),
+                        collective=pcie.owner_collective(runtime, key=f"{base_name}.req"),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+        elif rt_device.type == "cuda":
             prepare_kernel = getattr(runtime, "prepare_kernel", None)
             if callable(prepare_kernel):
                 _register_runtime_finalizer_once(
@@ -1350,6 +1412,14 @@ def _dcp_kv_reconstruct_dynamic_op(
     del dependencies
     op = _DYNAMIC_RECON_OWNERS[handle]
     capture = getattr(op.runtime, "capture", None)
+    recon_kwargs = dict(
+        max_superpages=op.max_superpages,
+        local_page_bytes=op.local_page_bytes,
+        group_bytes=op.group_bytes,
+        planar_index=bool(planar_index or op.planar_index),
+    )
+    if getattr(op, "plan", None) is not None:
+        recon_kwargs["plan"] = op.plan
     if (
         cache.is_cuda
         and torch.cuda.is_current_stream_capturing()
@@ -1367,10 +1437,7 @@ def _dcp_kv_reconstruct_dynamic_op(
                 dst,
                 start_sp,
                 end_sp,
-                max_superpages=op.max_superpages,
-                local_page_bytes=op.local_page_bytes,
-                group_bytes=op.group_bytes,
-                planar_index=bool(planar_index or op.planar_index),
+                **recon_kwargs,
             )
     else:
         op.runtime.reconstruct(
@@ -1379,10 +1446,7 @@ def _dcp_kv_reconstruct_dynamic_op(
             dst,
             start_sp,
             end_sp,
-            max_superpages=op.max_superpages,
-            local_page_bytes=op.local_page_bytes,
-            group_bytes=op.group_bytes,
-            planar_index=bool(planar_index or op.planar_index),
+            **recon_kwargs,
         )
 
 
@@ -1406,15 +1470,63 @@ class _DynamicReconOp:
         runtime,
         session,
         device,
+        dst_shape: tuple[int, int] | None = None,
+        coordinator=None,
+        name: str | None = None,
+        examples=None,
     ) -> None:
         self.max_superpages = int(max_superpages)
         self.local_page_bytes = int(local_page_bytes)
         self.group_bytes = int(group_bytes)
         self.planar_index = bool(planar_index)
         self.runtime = runtime
+        self.plan = None
         cap_fn = getattr(runtime, "capture", None)
         self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
-        if torch.device(device).type == "cuda":
+        dev = torch.device(device)
+        has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
+        if (
+            session is not None
+            and runtime.__class__.__name__ == "PCIeDCPKVReconstruct"
+            and has_group
+            and dst_shape is not None
+        ):
+            from b12x.comm import pcie
+
+            buffers = _DeclarationBuffers(dev, examples=examples, prefix="dcp_kv_recon.")
+            cache = buffers.zeros((1, self.local_page_bytes), torch.uint8)
+            pt = buffers.zeros((1, self.max_superpages), torch.int32)
+            dst = buffers.zeros(dst_shape, torch.uint8)
+            start_sp = buffers.zeros((1,), torch.int32)
+            end_sp = buffers.zeros((1,), torch.int32)
+            call = dict(
+                cache=cache,
+                page_table=pt,
+                dst=dst,
+                start_sp=start_sp,
+                end_sp=end_sp,
+                max_superpages=self.max_superpages,
+                local_page_bytes=self.local_page_bytes,
+                group_bytes=self.group_bytes,
+                planar_index=self.planar_index,
+            )
+            query = pcie.owner_query_from_runtime(
+                runtime, surface="DcpKvReconstruct.reconstruct", call=call
+            )
+            self.plan = pcie.owner_plan(query, runtime=runtime)
+            req_name = name or f"dcp_kv_reconstruct.planar_{int(self.planar_index)}"
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=req_name,
+                        prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
+                        collective=pcie.owner_collective(runtime, key=req_name),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+        elif dev.type == "cuda":
             prepare_kernel = getattr(runtime, "prepare_kernel", None)
             if callable(prepare_kernel):
                 _register_runtime_finalizer_once(
@@ -1465,7 +1577,6 @@ class PreparedDCPKVReconstruct:
         half_tokens: int = 0,
         examples=None,
     ) -> None:
-        del coordinator, name, examples
         self.max_superpages = int(max_superpages)
         self.ratio = int(ratio)
         self.record_bytes = int(record_bytes)
@@ -1515,8 +1626,13 @@ class PreparedDCPKVReconstruct:
             runtime=runtime,
             session=session,
             device=device,
+            dst_shape=self.dst_shape,
+            coordinator=coordinator,
+            name=name,
+            examples=examples,
         )
         self._dynamic_handle = self._dynamic_op.handle
+        self.plan = self._dynamic_op.plan
 
     def _validate_reconstruct_tensors(
         self, cache: torch.Tensor, page_table: torch.Tensor, dst: torch.Tensor

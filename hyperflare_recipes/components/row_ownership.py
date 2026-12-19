@@ -490,10 +490,9 @@ def _runtime_in_capture_context(runtime) -> bool:
     return False
 
 
-def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor) -> None:
+def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
     capture = getattr(runtime, "capture", None)
-    # Enter runtime.capture() when recording a CUDA graph outside an outer capture context
-    # (SmP2PAllGather.capture() is non-reentrant until a public plan/capture contract lands).
+    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
     if (
         source.is_cuda
         and torch.cuda.is_current_stream_capturing()
@@ -501,9 +500,9 @@ def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor
         and not _runtime_in_capture_context(runtime)
     ):
         with enter_runtime_capture(runtime, stream=torch.cuda.current_stream(source.device)):
-            runtime.all_gather_to_dst(source, out=out)
+            runtime.all_gather_to_dst(source, **call_kwargs)
     else:
-        runtime.all_gather_to_dst(source, out=out)
+        runtime.all_gather_to_dst(source, **call_kwargs)
 
 
 @torch.library.custom_op("flare::owned_row_allgather", mutates_args=("out",))
@@ -519,7 +518,8 @@ def _owned_row_allgather_op(
     if out.is_cuda and _is_concrete_tensor(out) and (int(out.data_ptr()) % 16) != 0:
         raise ValueError("owned-row allgather requires 16-byte aligned CUDA output pointer")
     operation = _AG_OWNERS[handle]
-    _run_owned_row_allgather(operation.runtime, source, out=out)
+    plan = operation.plan if getattr(operation, "_uses_owner_plan", False) else None
+    _run_owned_row_allgather(operation.runtime, source, out=out, plan=plan)
 
 
 @_owned_row_allgather_op.register_fake
@@ -744,6 +744,57 @@ class PreparedOwnedRowAllGather:
             self._gather_staging = staging_2d.view(*staging_shape)
         else:
             self._gather_staging = None
+        staging = self._gather_staging
+        has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
+        use_native_owner_plan = (
+            runtime.__class__.__name__ == "PCIeSmP2PAllGather"
+            and has_group
+            and callable(getattr(pcie, "owner_query_from_runtime", None))
+        )
+        self._uses_owner_plan = use_native_owner_plan
+        if use_native_owner_plan:
+            staged_example = (
+                staging
+                if staging is not None
+                else output.view(self.world, self.owner_rows, self.cols)
+            )
+            query = pcie.owner_query_from_runtime(
+                runtime,
+                surface="SmP2PAllGather.all_gather_to_dst",
+                call={"inp": source, "out": staged_example},
+            )
+            self.plan = pcie.owner_plan(query, runtime=runtime)
+
+            def prepare_native(state):
+                call = pcie.owner_prepared_call(state, inp=source, out=staged_example)
+                return PreparedCall(
+                    run=call.run,
+                    output=output,
+                    capture_safe=call.capture_safe,
+                    capture_context=call.capture_context,
+                    owners=(*call.owners, output),
+                )
+
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=prepare_native,
+                        collective=_owned_row_allgather_collective(
+                            runtime,
+                            key=name,
+                            device=source.device,
+                            require_group=coordinator is not None,
+                        ),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+            self.handle = next(_AG_HANDLES)
+            _AG_OWNERS[self.handle] = self
+            return
+
         prepare_gate = (
             _get_prepare_kernel_gate(session, runtime)
             if torch.device(source.device).type == "cuda"
@@ -759,7 +810,6 @@ class PreparedOwnedRowAllGather:
             device=source.device,
             prepare_kernel=prepare_gate,
         )
-        staging = self._gather_staging
 
         def prepare(state):
             staged = (
