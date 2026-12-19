@@ -28,7 +28,8 @@ def prepare(signatures, buffers, pool, *, vocabulary, frontend, image_slots=4, d
     cursor = dict(state=c.state_view("state_pool", pool.layout.row_bytes,
         offset=consumed.offset, nbytes=consumed.nbytes), lag_tokens=0) if dspark else None
     regions = [c.history_region(buffers, "cache." + name, tensor,
-        p.PAGED_LATENT if name.endswith(".index") else p.PAGED_KEY_VALUE)
+        p.PAGED_LATENT if name.endswith(".index") else p.PAGED_KEY_VALUE,
+        replicated=name.endswith(".index"))
         for name, tensor in pool.pages.items()]
     graphs = c.graph_contracts(signatures, inputs, continuation=continuation,
         pending=c.state_view("request_pending_token", 8), cursor=cursor)

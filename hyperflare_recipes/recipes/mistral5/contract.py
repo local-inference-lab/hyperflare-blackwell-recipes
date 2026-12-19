@@ -46,8 +46,12 @@ def prepare(
     draft_lag: int | None = None,
     include_vision: bool | None = None,
     page_tokens: int = PAGE_TOKENS,
+    replicated: bool | None = None,
 ):
     """Build the version-3 Helios ModelContract for a prepared Mistral 5 rank."""
+    if replicated is not None and type(replicated) is not bool:
+        raise ValueError("Mistral 5 history region replicated flag must be a bool or None")
+    allow_replicated = (page_tokens == PAGE_TOKENS) if replicated is None else replicated
     kinds = {sig.kind for sig in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
     has_vision_graphs = "vision" in kinds
@@ -80,8 +84,15 @@ def prepare(
         cursor=cursor,
     )
 
+    config = getattr(pool, "config", None)
     kv_regions = [
-        c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_KEY_VALUE)
+        c.history_region(
+            buffers,
+            f"cache.{name}",
+            tensor,
+            p.PAGED_KEY_VALUE,
+            replicated=(allow_replicated and (name.endswith(".index_k") or config is None or config.n_kv_heads == 1)),
+        )
         for name, tensor in pool.pages.items()
     ]
     regions = [

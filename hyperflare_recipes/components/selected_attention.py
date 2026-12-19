@@ -55,24 +55,65 @@ class Query:
     def direct(self):
         return self.rows > split_row_limit(self.operands[1][0][2])
 
+    @property
+    def supports_fp8_direct(self):
+        if not self.direct or self.return_lse:
+            return False
+        q_shape, _, q_dtype = self.operands[0]
+        k_shape, _, k_dtype = self.operands[1]
+        v_shape, _, v_dtype = self.operands[2]
+        sel_shape = self.operands[4][0]
+        if q_dtype != "bfloat16" or k_dtype != "float8_e4m3fn" or v_dtype != "float8_e4m3fn":
+            return False
+        if q_shape[-1] != 256 or k_shape[-1] != 256 or v_shape[-1] != 256:
+            return False
+        if k_shape[2] <= 0 or q_shape[1] % k_shape[2] != 0 or q_shape[1] // k_shape[2] > 16:
+            return False
+        if len(sel_shape) > 2 and sel_shape[1] != 1:
+            return False
+        if self.key_scales is None and self.value_scales is None:
+            return True
+        if self.key_scales is None or self.value_scales is None:
+            return False
+        ks_shape, _, ks_dtype = self.key_scales
+        vs_shape, _, vs_dtype = self.value_scales
+        return (
+            ks_dtype == "float32"
+            and vs_dtype == "float32"
+            and ks_shape == (*k_shape[:-1], 2)
+            and vs_shape == (*v_shape[:-1], 2)
+        )
+
 
 def _tactics(query):
-    return tuple((1, warps) for warps in (4, 2, 1)) if query.direct else tuple((n, 2) for n in (4, 8, 16, 32, 64))
+    if not query.direct:
+        return tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+    tactics = tuple((1, warps, False) for warps in (4, 2, 1))
+    return tactics + ((1, 2, True),) if query.supports_fp8_direct else tactics
 
 
 CONTRACT = native_contract(
-    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=3
+    component_id="flare.selected_gqa", query_type=Query, tactics=_tactics, semantic_version=4
 )
 
 
 @program_cache(scope="preparation")
-def compile_attention(operands, gate_facts, warps, ordinal, key_scales_facts=None, value_scales_facts=None,
-                      return_lse=False):
+def compile_attention(
+    operands,
+    gate_facts,
+    warps,
+    ordinal,
+    selected_forward_fp8=False,
+    key_scales_facts=None,
+    value_scales_facts=None,
+    return_lse=False,
+):
     q, k, v, requests, selected = map(metadata_tensor, operands)
     lse_kwargs = {"return_lse": True} if bool(return_lse) else {}
     with torch.cuda.device(ordinal), compile_only_launches():
         return compile_sparse_paged_gqa(query=q, key_cache=k, value_cache=v,
             request_ids=requests, selected_positions=selected, direct_kv_warps=warps,
+            selected_forward_fp8=selected_forward_fp8,
             output_gate=metadata_tensor(gate_facts) if gate_facts is not None else None,
             key_scales=metadata_tensor(key_scales_facts) if key_scales_facts is not None else None,
             value_scales=metadata_tensor(value_scales_facts) if value_scales_facts is not None else None,
@@ -89,7 +130,7 @@ class State:
 def _run(query, key, value, pages, requests, positions, selected, output, output_gate, descale, scratch, state,
          key_scales=None, value_scales=None, output_lse=None):
     rows, heads, dim = query.shape
-    splits, warps = state.tactic
+    splits, warps, selected_forward_fp8 = state.tactic
     partial = lse = None
     if not state.query.direct:
         size = rows * splits * heads * dim
@@ -102,8 +143,8 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
     launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
         request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
         partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
-        splits=splits, direct_kv_warps=warps, output_gate=output_gate,
-        k_descale=k_descale, v_descale=v_descale,
+        splits=splits, direct_kv_warps=warps, selected_forward_fp8=selected_forward_fp8,
+        output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
         key_scales=key_scales, value_scales=value_scales, _prepared=state.programs, **lse_kwargs)
 
 
@@ -168,7 +209,9 @@ class PreparedSelectedAttention:
         device, heads, dim = query.device, query.shape[1], query.shape[2]
 
         def materialize(tactic):
-            programs = compile_attention(q.operands, q.output_gate, tactic[1], device.index, *extra_args)
+            programs = compile_attention(
+                q.operands, q.output_gate, tactic[1], device.index, tactic[2], *extra_args
+            )
             load_programs(programs)
             return attach_programs(State(q, tactic, programs), *programs.values())
 
@@ -176,7 +219,7 @@ class PreparedSelectedAttention:
             scratch_bytes=lambda t: 0 if q.direct else q.rows * t[0] * heads * (dim + 1) * 4,
             materialize=materialize, compile_jobs=lambda t, d: (CompileJob.create(
                 "hyperflare_recipes.components.selected_attention:compile_attention",
-                q.operands, q.output_gate, t[1], d.ordinal, *extra_args),))
+                q.operands, q.output_gate, t[1], d.ordinal, t[2], *extra_args),))
 
         declaration, declaration_gate = self.arguments, self.output_gate
         declaration_scales = (self.key_scales, self.value_scales)

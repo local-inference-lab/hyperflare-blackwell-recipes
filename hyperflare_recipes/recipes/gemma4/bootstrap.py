@@ -1014,6 +1014,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             mtp=drafting,
             vision=vision_state is not None,
             image_slots=config.image_concurrency,
+            config=weights.config,
         ),
     )
     if drafting:

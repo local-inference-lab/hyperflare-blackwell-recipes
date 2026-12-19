@@ -50,7 +50,16 @@ def _vision_buffers(recipe):
     return values
 
 
-def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completion_capacity=None):
+def _recipe_metadata(
+    recipe,
+    *,
+    all_variants=True,
+    config_options=None,
+    completion_capacity=None,
+    pages=None,
+    pool_config=None,
+    prepare_kwargs=None,
+):
     from dataclasses import replace
     from ignition.parameters import MixedPrefillParameters, SpeculationParameters
 
@@ -91,10 +100,19 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
     admission = AdmissionBuffers.allocate("cpu", vocab_size=vocabulary, capacity=capacity)
     buffers.update({name: getattr(admission, name) for name in admission.__dataclass_fields__})
     buffers.update(StateCommands.allocate("cpu", capacity=capacity).buffers())
-    layout = StateLayout.from_specs((("consumed_tokens", (1,), torch.int64),))
+    page_map = dict(pages or {})
+    layout_specs = [
+        *((name, tuple(tensor.shape[1:]), tensor.dtype) for name, tensor in page_map.items()),
+        ("consumed_tokens", (1,), torch.int64),
+    ]
+    layout = StateLayout.from_specs(layout_specs)
     storage = StateStorage.allocate(layout, capacity * 8 + 1, "cpu")
-    pool = SimpleNamespace(layout=layout, pages={}, backing=storage.backing,
-        config=SimpleNamespace(text={"compress_ratios": []}))
+    pool = SimpleNamespace(
+        layout=layout,
+        pages=page_map,
+        backing=storage.backing,
+        config=SimpleNamespace(text={"compress_ratios": []}) if pool_config is None else pool_config,
+    )
     buffers.update(state_pool=storage.backing, memory_capacity=storage.memory_capacity,
         request_pending_token=torch.zeros(capacity, dtype=torch.int64),
         sampling_grammar_mask=torch.zeros((capacity, (vocabulary + 31) // 32), dtype=torch.int32),
@@ -114,7 +132,11 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
     signatures = {}
 
     def add(kind, batch, width, *, packed=0, drafts=None, confidence=0, prefill=0, enabled=None):
-        fields = list(c.text_inputs(kind)) if kind != "vision" else list(vision_buffers)
+        fields = (
+            [f for f in c.text_inputs(kind) if f not in ("language_indices", "audio_feature_slots")]
+            if kind != "vision"
+            else list(vision_buffers)
+        )
         if recipe == "deepseek41" and kind != "vision":
             row_fields = ["request_state_rows", "row_slot_ids", "row_generations", "live_rows"]
             if kind in ("init", "restore", "snapshot"):
@@ -196,6 +218,8 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
         kwargs["draft_lag"] = None
     if "frontend" in arguments:
         kwargs["frontend"] = importlib.import_module(f"hyperflare_recipes.recipes.{recipe}.frontend").FRONTEND
+    if prepare_kwargs:
+        kwargs.update(prepare_kwargs)
     if vision_buffers:
         add("vision", 1, 1)
     contract = module.prepare(signatures, buffers, pool, **kwargs)
@@ -358,3 +382,33 @@ def test_native_capacity_one_omits_survival_without_narrowing_state_row_storage(
     assert "completion_speculative_survival" not in fields
     assert all(graph["kind"] != "speculative" for graph in manifest["graphs"])
     _require_contract_validator()(manifest, json.dumps(contract))
+
+
+def test_native_contract_accepts_replicated_paged_history_regions():
+    validate = _require_contract_validator()
+
+    _, ds41_contract, ds41_manifest = _recipe_metadata(
+        "deepseek41",
+        pages={
+            "layer0.latent_page": torch.zeros((2, 64 * 288), dtype=torch.uint8),
+            "layer0.index_page": torch.zeros((2, 64 * 68), dtype=torch.uint8),
+        },
+        pool_config=SimpleNamespace(text={"compress_ratios": [2]}),
+    )
+    ds41_regions = {r["storage"]["buffer"]: r for r in ds41_contract["cache"]["regions"]}
+    assert ds41_regions["cache.layer0.latent_page"]["replicated"] is True
+    assert ds41_regions["cache.layer0.index_page"]["replicated"] is True
+    validate(ds41_manifest, json.dumps(ds41_contract))
+
+    _, g4_contract, g4_manifest = _recipe_metadata(
+        "gemma4",
+        pages={
+            "layer0.key": torch.zeros((2, 128 * 512), dtype=torch.uint8),
+            "layer1.key": torch.zeros((2, 128 * 512), dtype=torch.uint8),
+        },
+        prepare_kwargs={"config": SimpleNamespace(layer_kv_heads=lambda layer: 1 if layer == 0 else 2)},
+    )
+    g4_regions = {r["storage"]["buffer"]: r for r in g4_contract["cache"]["regions"]}
+    assert g4_regions["cache.layer0.key"]["replicated"] is True
+    assert g4_regions["cache.layer1.key"]["replicated"] is False
+    validate(g4_manifest, json.dumps(g4_contract))

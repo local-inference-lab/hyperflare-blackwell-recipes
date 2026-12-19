@@ -917,7 +917,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         sampling_defaults=sampling_defaults, assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
                                         vocabulary=vocabulary, page_tokens=config.page_tokens,
-                                        draft_lag=0 if drafting else None, vision=bool(patches)))
+                                        draft_lag=0 if drafting else None, vision=bool(patches),
+                                        replicated=context is None))
     free, total = torch.cuda.mem_get_info(device)
     offloaded_bytes = (
         0

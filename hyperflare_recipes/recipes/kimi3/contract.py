@@ -51,7 +51,10 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens=PAGE_TOKENS, draft_lag=None,
-            vision=True):
+            vision=True, replicated: bool | None = None):
+    if replicated is not None and type(replicated) is not bool:
+        raise ValueError("Kimi history region replicated flag must be a bool or None")
+    is_replicated = (page_tokens == PAGE_TOKENS) if replicated is None else replicated
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
@@ -60,10 +63,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens
     cursor = None if draft_lag is None else dict(state=c.state_view("state_pool", pool.layout.row_bytes,
         offset=consumed.offset, nbytes=consumed.nbytes), lag_tokens=draft_lag)
     pending = c.state_view("request_pending_token", 8)
-    consumed = pool.layout.region("consumed_tokens")
-    cursor = None if draft_lag is None else dict(state=c.state_view("state_pool", pool.layout.row_bytes,
-        offset=consumed.offset, nbytes=consumed.nbytes), lag_tokens=draft_lag)
-    regions = [c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_LATENT)
+    regions = [c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_LATENT, replicated=is_replicated)
                for name, tensor in pool.pages.items()]
     return c.model_contract(vocabulary=vocabulary, page_tokens=page_tokens,
         page_tables=[dict(buffer="page_tables", page_offset=0)],

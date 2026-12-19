@@ -2769,6 +2769,7 @@ def _prepare_rank_body(
         draft_lag=1 if config.mtp else None,
         include_vision=not config.language_model_only,
         page_tokens=config.page_tokens,
+        replicated=context is None,
     )
     server_config: dict[str, object] = {
         "identity": identity,

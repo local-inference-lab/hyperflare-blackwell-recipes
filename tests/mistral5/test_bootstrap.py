@@ -55,7 +55,7 @@ def _synthetic_catalog(
     include_mtp: bool = True,
     world_size: int = 1,
     max_concurrency: int = 4,
-    prefill_chunk: int = 2048,
+    prefill_chunk: int = 4096,
 ):
     model_cfg = Mistral5Config.load(snapshot)
     shard = TensorParallelShard(0, world_size)
@@ -943,14 +943,14 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
 
 
 def test_selected_attention_contract_semantic_version_cpu() -> None:
-    """PreparedSelectedAttention.CONTRACT uses semantic_version 3 with return_lse and matches b12x QSA."""
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 4 with direct FP8 tactic and return_lse."""
     import inspect
 
     from b12x.attention.qsa import compile_sparse_paged_gqa, launch_sparse_paged_gqa
 
     from hyperflare_recipes.components import selected_attention
 
-    assert selected_attention.CONTRACT.semantic_version == 3
+    assert selected_attention.CONTRACT.semantic_version == 4
     assert "return_lse" in selected_attention.CONTRACT.query_fields
     assert "return_lse" in inspect.signature(compile_sparse_paged_gqa).parameters
     assert "output_lse" in inspect.signature(launch_sparse_paged_gqa).parameters
@@ -1591,16 +1591,67 @@ def test_wide_residual_num_warps_32_parity_cuda() -> None:
 
 
 def test_selected_attention_direct_tactics_prefer_4_warps_cpu() -> None:
-    """Direct-route selected attention should default to 4 KV warps before 2 or 1."""
+    """Direct-route selected attention defaults to 4 KV warps and adds direct FP8-TC when eligible."""
     from hyperflare_recipes.components import selected_attention
 
     q_facts = ((4096, 16, 256), (4096, 256, 1), "bfloat16")
     kv_facts = ((64, 64, 1, 256), (16384, 256, 256, 1), "float8_e4m3fn")
+    scale_facts = ((64, 64, 1, 2), (128, 2, 2, 1), "float32")
     req_facts = ((4096,), (1,), "int32")
     sel_facts = ((4096, 2048), (2048, 1), "int32")
-    query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts))
-    assert query.direct is True
-    assert selected_attention._tactics(query) == ((1, 4), (1, 2), (1, 1))
+
+    per_tensor_query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts))
+    assert per_tensor_query.direct is True
+    assert per_tensor_query.supports_fp8_direct is True
+    assert selected_attention._tactics(per_tensor_query) == ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+
+    block128_query = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+    )
+    assert block128_query.supports_fp8_direct is True
+    assert selected_attention._tactics(block128_query) == ((1, 4, False), (1, 2, False), (1, 1, False), (1, 2, True))
+
+    lse_query = selected_attention.Query(
+        operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        return_lse=True,
+    )
+    assert lse_query.supports_fp8_direct is False
+    assert selected_attention._tactics(lse_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    # Ineligible geometries (BF16 KV, head_dim != 256, multi-group selection, >16 heads/KV head)
+    # must not include the direct FP8-TC tactic.
+    bf16_kv_facts = ((64, 64, 1, 256), (16384, 256, 256, 1), "bfloat16")
+    bf16_query = selected_attention.Query(operands=(q_facts, bf16_kv_facts, bf16_kv_facts, req_facts, sel_facts))
+    assert bf16_query.supports_fp8_direct is False
+    assert selected_attention._tactics(bf16_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q192_facts = ((4096, 8, 192), (1536, 192, 1), "bfloat16")
+    kv192_facts = ((16, 128, 1, 192), (24576, 192, 192, 1), "float8_e4m3fn")
+    head192_query = selected_attention.Query(operands=(q192_facts, kv192_facts, kv192_facts, req_facts, sel_facts))
+    assert head192_query.supports_fp8_direct is False
+    assert selected_attention._tactics(head192_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    sel2_facts = ((4096, 2, 2048), (4096, 2048, 1), "int32")
+    multi_group_query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel2_facts))
+    assert multi_group_query.supports_fp8_direct is False
+    assert selected_attention._tactics(multi_group_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q32_facts = ((4096, 32, 256), (8192, 256, 1), "bfloat16")
+    wide_gqa_query = selected_attention.Query(operands=(q32_facts, kv_facts, kv_facts, req_facts, sel_facts))
+    assert wide_gqa_query.supports_fp8_direct is False
+    assert selected_attention._tactics(wide_gqa_query) == ((1, 4, False), (1, 2, False), (1, 1, False))
+
+    q_split_facts = ((4, 16, 256), (4096, 256, 1), "bfloat16")
+    req_split_facts = ((4,), (1,), "int32")
+    sel_split_facts = ((4, 2048), (2048, 1), "int32")
+    split_query = selected_attention.Query(operands=(q_split_facts, kv_facts, kv_facts, req_split_facts, sel_split_facts))
+    assert split_query.direct is False
+    assert split_query.supports_fp8_direct is False
+    assert selected_attention._tactics(split_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])

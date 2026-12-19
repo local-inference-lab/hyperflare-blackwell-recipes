@@ -30,6 +30,29 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
+def mla_history_regions(buffers, layers, *, page_tokens: int, replicated: bool):
+    """Register GLM-5.3 paged latent and C4 index regions.
+
+    Without decode context parallelism, every tensor-parallel rank writes identical
+    records into each plane; under context parallelism, ranks own disjoint token
+    groups so planes must remain per-rank.
+    """
+    from .mla import MLAState
+
+    if type(replicated) is not bool:
+        raise ValueError("MLA history region replicated flag must be a bool")
+    cache_regions = []
+    for layer, value in enumerate(layers):
+        if isinstance(value, MLAState):
+            cache_regions.append(c.history_region(
+                buffers, f"cache.{layer}.latent", value.cache.view(-1, 4, 64, 528),
+                p.PAGED_LATENT, tokens_per_record=page_tokens // 256, replicated=replicated))
+            cache_regions.append(c.history_region(
+                buffers, f"cache.{layer}.index", value.index.cache,
+                p.PAGED_LATENT, tokens_per_record=page_tokens // 64, replicated=replicated))
+    return cache_regions
+
+
 def prepare(signatures, buffers, pool, *, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(),
             image_slots=4, steering: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
