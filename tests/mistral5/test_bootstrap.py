@@ -55,7 +55,7 @@ def _synthetic_catalog(
     include_mtp: bool = True,
     world_size: int = 1,
     max_concurrency: int = 4,
-    prefill_chunk: int = 2048,
+    prefill_chunk: int = 4096,
 ):
     model_cfg = Mistral5Config.load(snapshot)
     shard = TensorParallelShard(0, world_size)

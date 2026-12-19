@@ -80,8 +80,15 @@ def prepare(
         cursor=cursor,
     )
 
+    config = getattr(pool, "config", None)
     kv_regions = [
-        c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_KEY_VALUE, replicated=True)
+        c.history_region(
+            buffers,
+            f"cache.{name}",
+            tensor,
+            p.PAGED_KEY_VALUE,
+            replicated=(name.endswith(".index_k") or config is None or config.n_kv_heads == 1),
+        )
         for name, tensor in pool.pages.items()
     ]
     regions = [

@@ -171,6 +171,16 @@ def test_mistral5_mqa_and_dsa_planes_are_replicated():
     for name in ("cache.block0.key", "cache.block0.value", "cache.block0.index_k", "cache.mtp.key"):
         assert regions[name].replicated is True
 
+    gqa_pool = SimpleNamespace(
+        layout=layout,
+        pages=pool.pages,
+        config=SimpleNamespace(n_kv_heads=2),
+    )
+    gqa_regions = _roundtrip_regions(mistral5_contract.prepare({}, {}, gqa_pool, include_vision=False))
+    assert gqa_regions["cache.block0.index_k"].replicated is True
+    for name in ("cache.block0.key", "cache.block0.value", "cache.mtp.key"):
+        assert gqa_regions[name].replicated is False
+
 
 def test_gemma4_step5_and_minimax_m3_replicated_planes():
     g4_layout = StateLayout.from_specs([
