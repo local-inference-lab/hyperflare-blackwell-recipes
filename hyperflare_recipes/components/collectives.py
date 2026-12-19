@@ -12,11 +12,13 @@ one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import inspect
 import itertools
 from math import prod
+import sys
 import weakref
-from dataclasses import dataclass
 
 import torch
 import triton
@@ -193,6 +195,36 @@ def create_all_reduce_runtime(
     )
 
 
+def create_sm_all_gather_runtime(
+    group,
+    device,
+    *,
+    max_bytes,
+    ipc=None,
+    threads=None,
+    block_limit=None,
+    stream_affine=False,
+):
+    """Allocate a zero-DMA SM-P2P PCIe all-gather channel over symmetric peer staging."""
+    import torch.distributed as dist
+    from b12x.comm.pcie import SmP2PAllGather
+
+    world_size = dist.get_world_size(group)
+    if world_size < 2 or type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("SM-P2P all-gather requires world_size >= 2 and positive integer max_bytes")
+    kwargs = dict(
+        exchange_group=group,
+        device=device,
+        max_bytes=max_bytes,
+        ipc=ipc,
+        block_limit=block_limit,
+        stream_affine=stream_affine,
+    )
+    if threads is not None:
+        kwargs["threads"] = threads
+    return SmP2PAllGather.from_exchange_group(**kwargs)
+
+
 def create_all_gather_runtime(
     group, device, *, max_rows, columns, ipc=None, threads=None, block_limit=None
 ):
@@ -326,7 +358,16 @@ def _roce_reserve_sms(runtime) -> int:
 
 def _collective_reserve_sms(runtime) -> int:
     """Minimum SMs cooperative kernels must leave free alongside a concurrent collective."""
-    return _roce_reserve_sms(runtime) if _roce(runtime) else 2
+    if _roce(runtime):
+        return _roce_reserve_sms(runtime)
+    if _sm_p2p_all_gather(runtime):
+        blocks = getattr(runtime, "blocks", None)
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            raise ValueError(
+                f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
+            )
+        return blocks
+    return 2
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -864,6 +905,150 @@ def _dma(runtime):
     return isinstance(runtime, pcie.DmaAllReduce)
 
 
+_ACTIVE_CAPTURE_DEPTH: dict[int, int] = {}
+
+
+def _sm_p2p_all_gather(runtime) -> bool:
+    """True for a single-host zero-DMA SM-P2P PCIe all-gather channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "SmP2PAllGather", None) or getattr(pcie, "PCIeSmP2PAllGather", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_sm_allgather")
+        cls = None if mod is None else getattr(mod, "PCIeSmP2PAllGather", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _dcp_kv_gather(runtime) -> bool:
+    """True for a single-host SM-P2P DCP selected-KV gather channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "DcpKvGather", None) or getattr(pcie, "PCIeDCPKVGather", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_gather")
+        cls = None if mod is None else getattr(mod, "PCIeDCPKVGather", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _dcp_kv_reconstruct(runtime) -> bool:
+    """True for a single-host dynamic SM-P2P DCP KV/index reconstruct channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "DcpKvReconstruct", None) or getattr(pcie, "PCIeDCPKVReconstruct", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+        cls = None if mod is None else getattr(mod, "PCIeDCPKVReconstruct", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _capture_accepts_stream(cap_fn) -> bool:
+    try:
+        sig = inspect.signature(cap_fn)
+    except (TypeError, ValueError):
+        return False
+    return "stream" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+@contextmanager
+def enter_runtime_capture(
+    runtime,
+    stream=None,
+    *,
+    plan=None,
+    accepts_stream: bool | None = None,
+):
+    """Enter ``runtime.capture(...)`` when present, refcounting active capture depth."""
+    cap_fn = getattr(runtime, "capture", None)
+    if not callable(cap_fn):
+        yield runtime
+        return
+    use_stream = _capture_accepts_stream(cap_fn) if accepts_stream is None else bool(accepts_stream)
+    cap_kwargs = {}
+    if use_stream:
+        cap_kwargs["stream"] = stream
+    if plan is not None and _accepts_keyword(cap_fn, "plan"):
+        cap_kwargs["plan"] = plan
+    rt_id = id(runtime)
+    ctx = cap_fn(**cap_kwargs)
+    _ACTIVE_CAPTURE_DEPTH[rt_id] = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) + 1
+    try:
+        with ctx:
+            yield runtime
+    finally:
+        depth = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) - 1
+        if depth <= 0:
+            _ACTIVE_CAPTURE_DEPTH.pop(rt_id, None)
+        else:
+            _ACTIVE_CAPTURE_DEPTH[rt_id] = depth
+
+
+def _capture_tracked_runtime_classes() -> tuple[type, ...]:
+    from b12x.comm import pcie
+
+    classes: list[type] = []
+    for attr, mod_name, mod_attr in (
+        ("SmP2PAllGather", "b12x.comm.pcie.pcie_sm_allgather", "PCIeSmP2PAllGather"),
+        ("DcpKvReconstruct", "b12x.comm.pcie.pcie_dcp_kv_reconstruct", "PCIeDCPKVReconstruct"),
+        ("DcpKvGather", "b12x.comm.pcie.pcie_dcp_kv_gather", "PCIeDCPKVGather"),
+    ):
+        cls = getattr(pcie, attr, None) or getattr(pcie, mod_attr, None)
+        if cls is None:
+            mod = sys.modules.get(mod_name)
+            cls = None if mod is None else getattr(mod, mod_attr, None)
+        if isinstance(cls, type) and cls not in classes:
+            classes.append(cls)
+    ro_mod = sys.modules.get("hyperflare_recipes.components.row_ownership")
+    if ro_mod is not None:
+        for getter_name in ("_sm_p2p_allgather_cls", "_dcp_kv_reconstruct_cls"):
+            getter = getattr(ro_mod, getter_name, None)
+            cls = getter() if callable(getter) else None
+            if isinstance(cls, type) and cls not in classes:
+                classes.append(cls)
+    return tuple(classes)
+
+
+def _runtime_in_capture_context(runtime) -> bool:
+    """Return True when ``runtime`` is already inside an active channel capture context."""
+    if _ACTIVE_CAPTURE_DEPTH.get(id(runtime), 0) > 0:
+        return True
+    if hasattr(runtime, "_capture_context_depth"):
+        return int(runtime._capture_context_depth) > 0
+    for cls in _capture_tracked_runtime_classes():
+        if isinstance(runtime, cls):
+            raise RuntimeError(
+                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
+                "cannot safely decide whether to enter runtime.capture()"
+            )
+    return False
+
+
+def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
+    """Invoke an SM-P2P PCIe all-gather, entering refcounted capture() when recording outside one."""
+    capture = getattr(runtime, "capture", None)
+    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
+    if (
+        source.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(capture)
+        and not _runtime_in_capture_context(runtime)
+    ):
+        with enter_runtime_capture(
+            runtime,
+            stream=torch.cuda.current_stream(source.device),
+            plan=plan,
+        ):
+            runtime.all_gather_to_dst(source, **call_kwargs)
+    else:
+        runtime.all_gather_to_dst(source, **call_kwargs)
+
+
+def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor) -> None:
+    """Invoke a prepared SM-P2P PCIe all-gather, entering capture() when recording outside one."""
+    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan)
+
+
 def _island_row_shard(runtime):
     """True for a TP16 PCIe island runtime exposing row-shard surfaces."""
     from b12x.comm import pcie
@@ -880,6 +1065,8 @@ def _row_shard_capacity_bytes(runtime):
     """Maximum contiguous message payload supported by one row-shard collective call."""
     if _dma(runtime):
         return runtime.max_bytes
+    if _sm_p2p_all_gather(runtime):
+        return int(runtime.shard_capacity) * int(runtime.world_size)
     if _island_row_shard(runtime):
         return runtime.island_rs_max_bytes
     return runtime.pipe_bytes
@@ -1249,9 +1436,11 @@ def _fake_gather_shards_dep(source, output, dependencies, handle):
 
 
 def _dma_gather_shards_exec(owner, source, output):
-    owner.runtime.all_gather(
-        source, out=output.view(owner.runtime.world_size, *source.shape), plan=owner.plan
-    )
+    out_view = output.view(owner.runtime.world_size, *source.shape)
+    if owner.sm_p2p:
+        _exec_sm_p2p_all_gather(owner, source, out_view)
+    else:
+        owner.runtime.all_gather(source, out=out_view, plan=owner.plan)
 
 
 @torch.library.custom_op("flare::pcie_gather_shards", mutates_args=("output",))
@@ -1375,6 +1564,7 @@ class PreparedGatherShards:
 
         self.runtime, self.output = runtime, output
         self.dma = False
+        self.sm_p2p = False
         self.pcie = False
         self.roce = False
         self.concurrent_input = None
@@ -1391,8 +1581,9 @@ class PreparedGatherShards:
             raise ValueError("shard gathers require contiguous BF16 16-byte packs gathering into"
                              " the runtime's capacity")
         self.dma = _dma(runtime)
+        self.sm_p2p = _sm_p2p_all_gather(runtime)
         island = _island_row_shard(runtime)
-        self.pcie = self.dma or island
+        self.pcie = self.dma or self.sm_p2p or island
         self.roce = _roce(runtime)
         if self.dma:
             from b12x.comm import pcie
@@ -1407,6 +1598,25 @@ class PreparedGatherShards:
                 return PreparedCall(
                     run=lambda: state.run_all_gather(source, out=output.view(runtime.world_size, *source.shape)),
                     output=output, owners=(runtime,),
+                )
+        elif self.sm_p2p:
+            from b12x.comm import pcie
+
+            out_view = output.view(runtime.world_size, *source.shape)
+            self.plan = pcie.owner_plan(
+                pcie.owner_query_from_runtime(runtime, call={"inp": source, "out": out_view}),
+                runtime=runtime,
+            )
+            ranks = pcie.owner_collective(runtime, key=name).ranks
+
+            def prepare(state):
+                call = pcie.owner_prepared_call(state, inp=source, out=out_view)
+                return PreparedCall(
+                    run=call.run,
+                    output=output,
+                    capture_safe=call.capture_safe,
+                    capture_context=call.capture_context,
+                    owners=call.owners,
                 )
         elif island:
             from b12x.comm import pcie
@@ -1439,11 +1649,13 @@ class PreparedGatherShards:
     @staticmethod
     def fits(runtime, source, output):
         """True when this runtime gathers `source`'s shard rows into every rank's `output`."""
-        if runtime is None or not row_shard_surfaces(runtime) or source.ndim < 1:
+        sm_p2p = _sm_p2p_all_gather(runtime)
+        if runtime is None or (not sm_p2p and not row_shard_surfaces(runtime)) or source.ndim < 1:
             return False
         rows, world = source.shape[0], runtime.world_size
         row_bytes = source.numel() // max(rows, 1) * source.element_size()
-        accepts = (runtime.should_all_gather(source) if (_dma(runtime) or _island_row_shard(runtime))
+        accepts = (runtime.should_all_gather(source)
+                   if (_dma(runtime) or sm_p2p or _island_row_shard(runtime))
                    else runtime.should_gather_shards(source))
         return (tuple(output.shape) == (rows * world, *source.shape[1:])
                 and source.dtype is torch.bfloat16 and output.dtype is source.dtype
@@ -1515,7 +1727,8 @@ class PreparedChunkedGatherShards:
     @staticmethod
     def fits(runtime, source, output):
         """True when this runtime gathers `source`'s shards into `output` in whole shard-row chunks."""
-        if runtime is None or not row_shard_surfaces(runtime) or source.ndim < 1 or not source.shape[0]:
+        if (runtime is None or (not _sm_p2p_all_gather(runtime) and not row_shard_surfaces(runtime))
+                or source.ndim < 1 or not source.shape[0]):
             return False
         world = runtime.world_size
         # One shard row per rank is the smallest chunk, so its eligibility covers every larger chunk.
@@ -2222,6 +2435,9 @@ def _gather_columns(source, output, handle, gate=None):
     if owner.dma:
         runtime.all_gather(source, out=output, plan=owner.plan)
         return
+    if owner.sm_p2p:
+        _exec_sm_p2p_all_gather(owner, source, output)
+        return
     source, output = _gather_transport_view(source), _gather_transport_view(output)
     kwargs = {} if gate is None else {"gate": gate}
     if owner.roce:
@@ -2505,6 +2721,7 @@ class PreparedAllGather:
         self.gated = False
         self.roce = False
         self.dma = False
+        self.sm_p2p = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
@@ -2531,6 +2748,26 @@ class PreparedAllGather:
                     run=lambda: state.run_all_gather(source, out=output),
                     output=output, owners=(runtime,)),
                 collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
+            self.handle = next(_HANDLES)
+            _OWNERS[self.handle] = self
+            return
+        self.sm_p2p = _sm_p2p_all_gather(runtime)
+        if self.sm_p2p:
+            if has_gate:
+                raise ValueError("SM-P2P all-gather does not support gated gathers")
+            if (not runtime.should_all_gather(source)
+                    or tuple(output.shape) != (runtime.world_size, *source.shape)
+                    or output.dtype != source.dtype or output.device != source.device
+                    or not output.is_contiguous()):
+                raise ValueError("SM-P2P all-gather requires contiguous aligned input within shard capacity "
+                                 "and matching [world, *source] output")
+            self.plan = pcie.owner_plan(
+                pcie.owner_query_from_runtime(runtime, call={"inp": source, "out": output}),
+                runtime=runtime,
+            )
+            declare(session, (self.plan.request(name=name,
+                prepare_call=lambda state: pcie.owner_prepared_call(state, inp=source, out=output),
+                collective=pcie.owner_collective(runtime, key=name)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
             return
@@ -2775,7 +3012,11 @@ def _exec_ordered_gather(owner, source: torch.Tensor, output: torch.Tensor,
     elif g.pcie:
         if col_row_bytes:
             raise ValueError("2D col_row_bytes gather is only supported on RoCE runtimes")
-        g.runtime.all_gather(src, out=dst.view(g.runtime.world_size, *src.shape), plan=g.plan)
+        out_view = dst.view(g.runtime.world_size, *src.shape)
+        if getattr(g, "sm_p2p", False):
+            _exec_sm_p2p_all_gather(g, src, out_view)
+        else:
+            g.runtime.all_gather(src, out=out_view, plan=g.plan)
     elif col_row_bytes:
         g.runtime.gather_shards(src, out=dst, plan=g.plan, col_row_bytes=col_row_bytes)
     else:

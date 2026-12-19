@@ -359,9 +359,10 @@ class PreparedRouter:
             logits_row_stride=logits.stride(0), topk_row_stride=scratch.selected_logits.stride(0),
             ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0)))
         options = dict(self.options)
+        owners = (logits, scratch) if getattr(session, "prime", True) else ()
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
             run=lambda: state.run(logits, scratch.selected_logits, scratch.ids, scratch.weights, **options),
-            owners=(logits, scratch))),))
+            owners=owners)),))
 
     def functional(self, *, session):
         """Return route destinations allocated within the traced forward."""

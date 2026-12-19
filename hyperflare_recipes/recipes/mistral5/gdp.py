@@ -259,14 +259,12 @@ class GDPScratch:
     def rows(self, tokens: int) -> GDPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.projected_qkv_gate.shape[0]:
             raise ValueError("GDPScratch rows exceed allocated capacity")
-        if self.gated_mx is not None and tokens != self.projected_qkv_gate.shape[0]:
-            raise ValueError("GDPScratch.rows() cannot slice a scratch carrying packed MXFP8 gated_mx")
         sliced = {
             f.name: (None if getattr(self, f.name) is None else getattr(self, f.name)[:tokens])
             for f in fields(self)
             if f.name != "gated_mx"
         }
-        sliced["gated_mx"] = self.gated_mx
+        sliced["gated_mx"] = None if self.gated_mx is None else self.gated_mx.rows(tokens)
         return GDPScratch(**sliced)
 
 

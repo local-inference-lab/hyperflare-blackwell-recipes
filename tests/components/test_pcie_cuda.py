@@ -139,6 +139,57 @@ def test_rank_local_projection_between_collectives(world_size, tmp_path):
              nprocs=world_size, join=True)
 
 
+def _unbacked_reduce_rank(rank, rendezvous, rows):
+    import weakref
+
+    from hyperflare_recipes.components.collectives import PreparedAllReduce, create_all_reduce_runtime
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _defer_declaration_scratch
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=3,
+                            timeout=timedelta(minutes=2))
+    try:
+        with CoreStorage(rank=rank, world=3, device=rank) as storage:
+            group = dist.group.WORLD
+            coordinator = CollectivePreparation(group)
+            runtime = create_all_reduce_runtime(group, device, max_tokens=256, hidden_size=5120,
+                                                ipc=storage.peer_storage)
+            with RecordedPreparationSession(device=device, checkpoint="tp3-declarations",
+                    workload_schema="bf16-hidden-reduction", numerical_policy="default",
+                    coordinator=coordinator, benchmark_storage=storage) as session:
+                pool = storage.scratch_pool()
+                with pool:
+                    source = torch.empty((rows, 5120), dtype=torch.bfloat16, device=device)
+                    output = torch.empty_like(source)
+                references = weakref.ref(source), weakref.ref(output)
+                attention, mlp = (PreparedAllReduce(source, output, runtime=runtime, session=session,
+                    coordinator=coordinator, name=name, has_addend=addend).functional(session=session)
+                    for name, addend in (("attention", False), ("mlp", True)))
+                with _defer_declaration_scratch(device, (pool,), None):
+                    assert pool.unbacked
+                    session.tune(show_progress=False)
+                    del source, output
+                assert all(ref() is None for ref in references)
+                values = torch.full((rows, 5120), rank + 1, dtype=torch.bfloat16, device=device)
+                assert attention(values).eq(6).all().item()
+                assert mlp(values, addend=torch.ones_like(values)).eq(9).all().item()
+            runtime.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("rows", [1, 128])
+def test_tp3_all_reduce_drops_unbacked_declarations(tmp_path, rows):
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    if torch.cuda.device_count() < 3:
+        pytest.skip("requires three assigned GPUs")
+    mp.spawn(_unbacked_reduce_rank, args=((tmp_path / "rendezvous").as_uri(), rows), nprocs=3, join=True)
+
+
 def _chunked_rank(rank, world_size, rendezvous, rows, capacity):
     from b12x.comm.pcie import AllReduce
 

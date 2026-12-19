@@ -99,6 +99,7 @@ def prepare(
     mtp: bool = False,
     vision: bool = False,
     image_slots: int = 0,
+    config=None,
 ):
     inputs = {
         kind: c.text_inputs(kind)
@@ -123,7 +124,16 @@ def prepare(
     )
     pending = c.state_view("request_pending_token", 8)
     regions = [
-        c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_KEY_VALUE)
+        c.history_region(
+            buffers,
+            f"cache.{name}",
+            tensor,
+            p.PAGED_KEY_VALUE,
+            replicated=(
+                config is not None
+                and config.layer_kv_heads(int(name.split(".")[0].removeprefix("layer"))) == 1
+            ),
+        )
         for name, tensor in pool.pages.items()
     ]
     kv_dtype = resolve_kv_dtype(getattr(pool, "kv_dtype", torch.float8_e4m3fn))

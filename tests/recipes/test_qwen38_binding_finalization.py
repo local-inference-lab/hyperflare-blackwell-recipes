@@ -290,9 +290,10 @@ def test_vision_private_producer_preserves_padded_operand_strides():
         assert torch.equal(getattr(inputs, name), seed)
         assert torch.equal(getattr(inputs, "seed_" + name), seed)
         assert arguments[name].count_nonzero() == 0
-    assert inputs.nbytes == sum(
-        value.untyped_storage().nbytes() for value in vars(inputs).values()
-    )
+    assert inputs.out is None
+    # Each operand and its seed include row padding except after the last row.
+    span = ((8 * 16 - 1) * 80 + 72) * inputs.q.element_size()
+    assert inputs.nbytes == 6 * span + inputs.cu_seqlens_q.nbytes
 
 
 @pytest.mark.parametrize(

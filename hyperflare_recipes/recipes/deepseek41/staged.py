@@ -1270,7 +1270,11 @@ def _run_decoder_prologue_and_l0(
 
     host_rows_task = (
         getattr(decoder, "_host_rows_task", None)
-        if not getattr(decoder, "row_shard_dma", False)
+        if (
+            not getattr(decoder, "row_shard_dma", False)
+            and not getattr(decoder, "row_shard_roce", False)
+            and getattr(decoder, "_offload_runtime", None) is None
+        )
         else None
     )
     host_embed_pending = None
@@ -1482,6 +1486,11 @@ def _run_decoder_prologue_and_l0(
         eng_s1_by_cons,
         eng_proj_by_cons,
     )
+
+
+def _row_shard_monolithic_boundary(decoder):
+    decoder_start = int(decoder.weights.config.decoder_start)
+    return decoder.layers[decoder_start].boundary
 
 
 def _apply_glp_post_loop(decoder, residual, steering_scale):
@@ -5249,7 +5258,10 @@ class _RowShardStemStage:
             )
         decoder = self.decoder
         token_scale = getattr(metadata, "steering_scale", None)
-        if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
+        if (
+            getattr(decoder.weights, "steering", None) is not None
+            or getattr(decoder.weights, "glp", None) is not None
+        ) and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         dev = metadata.token_ids.device
 
@@ -6310,7 +6322,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
-                getattr(decoder.encoder_boundary, "glp_fold", None) is not None,
+                getattr(_row_shard_monolithic_boundary(decoder), "glp_fold", None) is not None,
             )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",

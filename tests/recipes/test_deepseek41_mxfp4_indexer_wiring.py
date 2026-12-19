@@ -950,3 +950,1140 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated(device) == before_alloc
             assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_stats["allocation.all.allocated"]
+
+
+def test_compressed_mla_indexed_override_functional_and_bound(monkeypatch):
+    """PreparedCompressedMLA supports optional indexed= override across attend, mxfp8, mxfp8_wo, and functional()."""
+    from types import SimpleNamespace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import compressed_mla
+
+    calls = []
+    monkeypatch.setattr(
+        compressed_mla,
+        "_attend",
+        lambda *args: calls.append(("attend", args[4], len(args))),
+    )
+    monkeypatch.setattr(
+        compressed_mla,
+        "_attend_mxfp8",
+        lambda *args: calls.append(("attend_mxfp8", args[4], len(args))),
+    )
+    monkeypatch.setattr(
+        compressed_mla,
+        "_attend_mxfp8_wo",
+        lambda *args: calls.append(("attend_mxfp8_wo", args[4], len(args))),
+    )
+    monkeypatch.setattr(compressed_mla, "register_finalizer", lambda session, fn: None)
+
+    default_idx = torch.zeros((2, 64), dtype=torch.uint8)
+    override_idx = torch.ones((2, 64), dtype=torch.uint8)
+    rebound_idx = torch.full((2, 64), 2, dtype=torch.uint8)
+    q = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
+    win = torch.zeros((2, 16), dtype=torch.uint8)
+    idx = torch.zeros((2, 4), dtype=torch.int32)
+    lens = torch.ones((2,), dtype=torch.int32)
+    out = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
+    scratch = torch.zeros((16,), dtype=torch.uint8)
+    wo_scratch = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
+    inv_rope = torch.zeros((2, 4), dtype=torch.float32)
+    positions = torch.zeros((2,), dtype=torch.int32)
+    cos_sin = torch.zeros((2, 8), dtype=torch.float32)
+    mxfp8_bases = (
+        torch.zeros((2, 4), dtype=torch.uint8),
+        torch.zeros((2, 2), dtype=torch.uint8),
+        torch.zeros((2, 2), dtype=torch.uint8),
+    )
+
+    # Bound mode forwards indexed= override across _attend, _attend_mxfp8, and _attend_mxfp8_wo.
+    mla = object.__new__(compressed_mla.PreparedCompressedMLA)
+    mla.inputs = {
+        "swa_indices": idx,
+        "swa_lengths": lens,
+        "indexed_indices": idx,
+        "indexed_lengths": lens,
+        "indexed_page_table": None,
+    }
+    mla.query = q
+    mla.window = win
+    mla.indexed = default_idx
+    mla.sink = None
+    mla.output = out
+    mla.scratch = scratch
+    mla.scale = 1.0
+    mla.plan = SimpleNamespace(handle=7)
+    mla.fused_mxfp8_wo = False
+    mla.swa_history_present = False
+    mla.positions = positions
+    mla.cos_sin_cache = cos_sin
+    mla.mxfp8_wo_bases = mxfp8_bases
+
+    mla()
+    mla(indexed=override_idx)
+    assert calls[-2][:2] == ("attend", default_idx)
+    assert calls[-1][:2] == ("attend", override_idx)
+
+    mla(wo_scratch=wo_scratch, wo_handle=13, inv_rope_angles=inv_rope)
+    mla(indexed=override_idx, wo_scratch=wo_scratch, wo_handle=13, inv_rope_angles=inv_rope)
+    assert calls[-2][:2] == ("attend_mxfp8", default_idx)
+    assert calls[-1][:2] == ("attend_mxfp8", override_idx)
+
+    mla.fused_mxfp8_wo = True
+    mla()
+    mla(indexed=override_idx)
+    assert calls[-2][:2] == ("attend_mxfp8_wo", default_idx)
+    assert calls[-1][:2] == ("attend_mxfp8_wo", override_idx)
+
+    # PreparedCompressedMLA.functional(..., indexed=...) updates self.indexed when provided and preserves when omitted.
+    mla.fused_mxfp8_wo = False
+    mla.functional(session=None)
+    assert mla.indexed is default_idx
+    mla.functional(session=None, indexed=rebound_idx)
+    assert mla.indexed is rebound_idx
+
+    # Functional mode with FakeTensorMode traces default and override indexed= across all three branches.
+    mla.inputs = None
+    mla.output_layout = ((2, 4, 8), (32, 8, 1), torch.bfloat16)
+    mla.mxfp8_bases_layout = tuple((tuple(t.shape), t.dtype) for t in mxfp8_bases)
+    mla.scratch_layout = (((16,), torch.uint8),)
+    with FakeTensorMode():
+        fq = torch.empty((2, 4, 8), dtype=torch.bfloat16)
+        fidx = torch.empty((2, 4), dtype=torch.int32)
+        flens = torch.empty((2,), dtype=torch.int32)
+        fwin = torch.empty((2, 16), dtype=torch.uint8)
+        fdef = torch.empty((2, 64), dtype=torch.uint8)
+        fovr = torch.empty((2, 64), dtype=torch.uint8)
+        fwo = torch.empty((2, 4, 8), dtype=torch.bfloat16)
+        frope = torch.empty((2, 4), dtype=torch.float32)
+        fpos = torch.empty((2,), dtype=torch.int32)
+        fcs = torch.empty((2, 8), dtype=torch.float32)
+        mla.indexed = fdef
+        mla(fq, fidx, flens, window=fwin)
+        mla(fq, fidx, flens, window=fwin, indexed=fovr)
+        assert calls[-2][:2] == ("attend", fdef)
+        assert calls[-1][:2] == ("attend", fovr)
+
+        mla(fq, fidx, flens, window=fwin, wo_scratch=fwo, wo_handle=13, inv_rope_angles=frope)
+        mla(fq, fidx, flens, window=fwin, indexed=fovr, wo_scratch=fwo, wo_handle=13, inv_rope_angles=frope)
+        assert calls[-2][:2] == ("attend_mxfp8", fdef)
+        assert calls[-1][:2] == ("attend_mxfp8", fovr)
+
+        mla.fused_mxfp8_wo = True
+        mla(fq, fidx, flens, window=fwin, positions=fpos, cos_sin_cache=fcs)
+        mla(fq, fidx, flens, window=fwin, indexed=fovr, positions=fpos, cos_sin_cache=fcs)
+        assert calls[-2][:2] == ("attend_mxfp8_wo", fdef)
+        assert calls[-1][:2] == ("attend_mxfp8_wo", fovr)
+
+
+def test_mxfp4_indexer_dcp_passthrough_guards_and_fake_tracing(monkeypatch):
+    """PreparedMXFP4Indexer plumbs optional DCP kwargs, guards select_cache/dynamic_force_newest/older FlashInfer."""
+    from types import SimpleNamespace
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import mxfp4_indexer
+
+    # 1. _bind_mxfp4_plan raises clear RuntimeError when installed dsa.bind lacks DCP kwargs.
+    def _legacy_bind(
+        plan, *, scratch, q_mxfp4, q_scales, query_weights, index_k_cache,
+        page_table, cache_lengths, active_width, output_indices,
+        candidate_indices, candidate_lengths, candidate_output, candidate_output_lengths,
+    ):
+        return SimpleNamespace(plan=plan)
+
+    monkeypatch.setattr(mxfp4_indexer.dsa, "bind", _legacy_bind)
+    t_u8 = torch.zeros((2, 32, 64), dtype=torch.uint8)
+    t_s = torch.zeros((2, 32, 4), dtype=torch.uint8)
+    t_w = torch.zeros((2, 32), dtype=torch.bfloat16)
+    t_c = torch.zeros((4, 68), dtype=torch.uint8)
+    t_pt = torch.zeros((2, 4), dtype=torch.int32)
+    t_l = torch.ones((2,), dtype=torch.int32)
+    t_a = torch.ones((1,), dtype=torch.int32)
+    t_o = torch.zeros((2, 512), dtype=torch.int32)
+
+    # Non-DCP bind succeeds unchanged on legacy bind.
+    bind_kw = dict(
+        scratch=t_u8,
+        q_mxfp4=t_u8,
+        q_scales=t_s,
+        query_weights=t_w,
+        index_k_cache=t_c,
+        page_table=t_pt,
+        cache_lengths=t_l,
+        active_width=t_a,
+        output_indices=t_o,
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+    )
+    assert mxfp4_indexer._bind_mxfp4_plan(object(), **bind_kw) is not None
+    # Passing DCP kwargs on legacy bind fails with crisp RuntimeError.
+    with pytest.raises(RuntimeError, match="force_newest_rows"):
+        mxfp4_indexer._bind_mxfp4_plan(
+            object(), **bind_kw, force_newest_rows=torch.ones((2,), dtype=torch.int32)
+        )
+    # Missing Caps field raises crisp RuntimeError specifically naming dsa.Caps.emit_block_outputs
+    # even when dsa.bind accepts the block kwargs.
+    def _bind_with_blocks(plan, *, scratch, output_block_indices=None, output_block_scores=None):
+        return None
+
+    class _LegacyCaps:
+        def __init__(self, *, device=None, num_q_heads=32, max_q_rows=2):
+            pass
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mxfp4_indexer.dsa, "bind", _bind_with_blocks)
+        mp.setattr(mxfp4_indexer.dsa, "Caps", _LegacyCaps)
+        with pytest.raises(RuntimeError, match=r"dsa\.Caps\.emit_block_outputs"):
+            mxfp4_indexer._require_dsa_dcp_extension(
+                "emit_block_outputs=True",
+                "emit_block_outputs",
+                ("output_block_indices", "output_block_scores"),
+            )
+
+    # 2. Functional mode enforces explicit cache= when distinct select_cache was prepared,
+    #    and enforces force_newest_rows when dynamic_force_newest=True.
+    select_calls = []
+    monkeypatch.setattr(mxfp4_indexer, "_quantize", lambda *args: None)
+    monkeypatch.setattr(mxfp4_indexer, "_select", lambda *args: select_calls.append(args))
+
+    base_cache = torch.zeros((4, 68), dtype=torch.uint8)
+    alt_cache = torch.ones((4, 68), dtype=torch.uint8)
+    idxr = object.__new__(mxfp4_indexer.PreparedMXFP4Indexer)
+    idxr.arguments = None
+    idxr.cache = base_cache
+    idxr.select_cache = None
+    idxr._requires_explicit_cache = True
+    idxr.uses_multiquery = False
+    idxr.has_request_mapping = False
+    idxr.has_output_scores = True
+    idxr.emit_block_outputs = True
+    idxr.dynamic_force_newest = True
+    idxr.merge_state = None
+    idxr.plan = SimpleNamespace(handle=11)
+    idxr.scratch_layout = (((32,), torch.uint8),)
+    idxr.layouts = {
+        "q_mxfp4": ((2, 32, 64), (2048, 64, 1), torch.uint8),
+        "q_scales": ((2, 32, 4), (128, 4, 1), torch.uint8),
+        "output_indices": ((2, 512), (512, 1), torch.int32),
+        "output_scores": ((2, 512), (512, 1), torch.float32),
+        "candidate_output": ((2, 16), (16, 1), torch.int32),
+        "candidate_output_lengths": ((2,), (1,), torch.int32),
+        "output_block_indices": ((2, 8), (8, 1), torch.int32),
+        "output_block_scores": ((2, 8), (8, 1), torch.float32),
+    }
+
+    with pytest.raises(ValueError, match="distinct select_cache requires explicit cache="):
+        idxr(
+            torch.zeros((2, 32, 128), dtype=torch.bfloat16), t_w, t_pt, t_l, t_a,
+            force_newest_rows=torch.ones((2,), dtype=torch.int32),
+        )
+
+    with pytest.raises(ValueError, match="dynamic_force_newest=True requires force_newest_rows"):
+        idxr(
+            torch.zeros((2, 32, 128), dtype=torch.bfloat16), t_w, t_pt, t_l, t_a,
+            cache=alt_cache,
+        )
+
+    # Valid functional call with FakeTensorMode traces cleanly and returns all 6 DCP outputs.
+    with FakeTensorMode():
+        fq = torch.empty((2, 32, 128), dtype=torch.bfloat16)
+        fw = torch.empty((2, 32), dtype=torch.bfloat16)
+        fpt = torch.empty((2, 4), dtype=torch.int32)
+        fl = torch.empty((2,), dtype=torch.int32)
+        fa = torch.empty((1,), dtype=torch.int32)
+        fcache = torch.empty((4, 68), dtype=torch.uint8)
+        ffnr = torch.empty((2,), dtype=torch.int32)
+        res = idxr(fq, fw, fpt, fl, fa, force_newest_rows=ffnr, cache=fcache)
+    assert len(res) == 6
+    assert len(select_calls) == 1
+    assert select_calls[0][3] is fcache
+    assert select_calls[0][-1] is ffnr
+
+    # 3. Eager mode returns the same 6-tuple contract when emit_block_outputs=True,
+    #    and legacy single tensor output when non-DCP.
+    idxr.query = torch.zeros((2, 32, 128), dtype=torch.bfloat16)
+    idxr.packed = t_u8
+    idxr.scales = t_s
+    idxr.output = t_o
+    idxr.scratch = torch.zeros((32,), dtype=torch.uint8)
+    idxr.select_cache = alt_cache
+    idxr._requires_explicit_cache = False
+    scores = torch.zeros((2, 512), dtype=torch.float32)
+    blk_i = torch.zeros((2, 8), dtype=torch.int32)
+    blk_s = torch.zeros((2, 8), dtype=torch.float32)
+    cand_o = torch.zeros((2, 16), dtype=torch.int32)
+    cnt_o = torch.zeros((2,), dtype=torch.int32)
+    idxr.arguments = {
+        "query_weights": t_w,
+        "page_table": t_pt,
+        "cache_lengths": t_l,
+        "active_width": t_a,
+        "candidate_indices": None,
+        "candidate_lengths": None,
+        "candidate_output": cand_o,
+        "candidate_output_lengths": cnt_o,
+        "output_scores": scores,
+        "output_block_indices": blk_i,
+        "output_block_scores": blk_s,
+        "force_newest_rows": torch.ones((2,), dtype=torch.int32),
+    }
+    eager_dcp = idxr()
+    assert eager_dcp == (t_o, scores, cand_o, cnt_o, blk_i, blk_s)
+
+    # Non-DCP eager invariance
+    idxr.emit_block_outputs = False
+    idxr.has_output_scores = False
+    idxr.dynamic_force_newest = False
+    for k in ("output_scores", "output_block_indices", "output_block_scores", "force_newest_rows"):
+        idxr.arguments.pop(k)
+    assert idxr() is t_o
+
+
+def test_mxfp4_indexer_real_init_select_cache_and_functional_finalizer(monkeypatch):
+    """Real PreparedMXFP4Indexer(..., select_cache=alt_cache) -> .functional(session=None) sets
+    _requires_explicit_cache=True, clears select_cache, and rejects functional calls omitting cache=."""
+    import hyperflare_recipes.components.mxfp4_indexer as mxfp4_indexer
+
+    captured_invocations = []
+    select_calls = []
+
+    fake_plan = SimpleNamespace(
+        handle=17,
+        request=lambda **kw: SimpleNamespace(**kw),
+    )
+    monkeypatch.setattr(mxfp4_indexer.dsa, "Caps", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "invocation_from_tensors",
+        lambda caps, **kw: captured_invocations.append(kw) or SimpleNamespace(args=kw),
+    )
+    monkeypatch.setattr(mxfp4_indexer.dsa, "plan", lambda caps, invocation=None: fake_plan)
+    monkeypatch.setattr(mxfp4_indexer, "declare", lambda session, requests: None)
+    monkeypatch.setattr(
+        mxfp4_indexer,
+        "_indexer_scratch_specs",
+        lambda plan, persistent_merge_state=False: (SimpleNamespace(shape=(32,), dtype=torch.uint8),),
+    )
+    monkeypatch.setattr(
+        mxfp4_indexer,
+        "planned_scratch",
+        lambda specs, workspace: torch.zeros((32,), dtype=torch.uint8),
+    )
+    monkeypatch.setattr(mxfp4_indexer, "_quantize", lambda *args: None)
+    monkeypatch.setattr(mxfp4_indexer, "_select", lambda *args: select_calls.append(args))
+
+    q = torch.zeros((2, 32, 128), dtype=torch.bfloat16)
+    w = torch.zeros((2, 32), dtype=torch.bfloat16)
+    base_cache = torch.zeros((4, 68), dtype=torch.uint8)
+    alt_cache = torch.ones((4, 68), dtype=torch.uint8)
+    pt = torch.zeros((2, 4), dtype=torch.int32)
+    lengths = torch.ones((2,), dtype=torch.int32)
+    active = torch.ones((1,), dtype=torch.int32)
+    out = torch.zeros((2, 512), dtype=torch.int32)
+
+    idxr = mxfp4_indexer.PreparedMXFP4Indexer(
+        q,
+        w,
+        base_cache,
+        pt,
+        lengths,
+        active,
+        out,
+        page_size=128,
+        session=None,
+        name="test_select_cache",
+        workspace=None,
+        select_cache=alt_cache,
+    )
+    assert idxr._requires_explicit_cache is True
+    assert idxr.cache is base_cache
+    assert idxr.select_cache is alt_cache
+    assert captured_invocations[-1]["index_k_cache"] is alt_cache
+
+    idxr.functional(session=None)
+    assert idxr._requires_explicit_cache is True
+    assert idxr.cache is base_cache
+    assert idxr.select_cache is None
+    assert idxr.arguments is None
+
+    with pytest.raises(ValueError, match="distinct select_cache requires explicit cache="):
+        idxr(q, w, pt, lengths, active)
+
+    res = idxr(q, w, pt, lengths, active, cache=alt_cache)
+    assert res.shape == (2, 512)
+    assert select_calls[-1][3] is alt_cache
+
+    # Same-cache preparation does not require explicit cache= in functional mode.
+    same_idxr = mxfp4_indexer.PreparedMXFP4Indexer(
+        q,
+        w,
+        base_cache,
+        pt,
+        lengths,
+        active,
+        out,
+        page_size=128,
+        session=None,
+        name="test_same_cache",
+        workspace=None,
+    ).functional(session=None)
+    assert same_idxr._requires_explicit_cache is False
+    assert same_idxr.select_cache is base_cache
+    same_idxr(q, w, pt, lengths, active)
+    assert select_calls[-1][3] is base_cache
+
+
+def test_mxfp4_indexer_bidirectional_dcp_validation_and_invocation_guards(monkeypatch):
+    """PreparedMXFP4Indexer enforces bidirectional DCP flag/operand validation and probes invocation_from_tensors."""
+    q = torch.zeros((2, 32, 128), dtype=torch.bfloat16)
+    w = torch.zeros((2, 32), dtype=torch.bfloat16)
+    cache = torch.zeros((4, 68), dtype=torch.uint8)
+    pt = torch.zeros((2, 4), dtype=torch.int32)
+    lengths = torch.ones((2,), dtype=torch.int32)
+    active = torch.ones((1,), dtype=torch.int32)
+    out = torch.zeros((2, 512), dtype=torch.int32)
+    blk_i = torch.zeros((2, 8), dtype=torch.int32)
+    blk_s = torch.zeros((2, 8), dtype=torch.float32)
+    fnr = torch.ones((2,), dtype=torch.int32)
+
+    base_kw = dict(page_size=128, session=None, name="dcp_val", workspace=None)
+
+    # Flag enabled without operand(s) -> ValueError.
+    with pytest.raises(ValueError, match="emit_block_outputs=True requires"):
+        mxfp4_indexer.PreparedMXFP4Indexer(q, w, cache, pt, lengths, active, out, emit_block_outputs=True, **base_kw)
+    with pytest.raises(ValueError, match="emit_block_outputs=True requires"):
+        mxfp4_indexer.PreparedMXFP4Indexer(
+            q, w, cache, pt, lengths, active, out, emit_block_outputs=True, output_block_indices=blk_i, **base_kw
+        )
+    with pytest.raises(ValueError, match="dynamic_force_newest=True requires"):
+        mxfp4_indexer.PreparedMXFP4Indexer(q, w, cache, pt, lengths, active, out, dynamic_force_newest=True, **base_kw)
+
+    # Operand(s) supplied with flag=False -> ValueError (bidirectional).
+    with pytest.raises(ValueError, match="require emit_block_outputs=True"):
+        mxfp4_indexer.PreparedMXFP4Indexer(q, w, cache, pt, lengths, active, out, output_block_indices=blk_i, **base_kw)
+    with pytest.raises(ValueError, match="require emit_block_outputs=True"):
+        mxfp4_indexer.PreparedMXFP4Indexer(q, w, cache, pt, lengths, active, out, output_block_scores=blk_s, **base_kw)
+    with pytest.raises(ValueError, match="require emit_block_outputs=True"):
+        mxfp4_indexer.PreparedMXFP4Indexer(
+            q, w, cache, pt, lengths, active, out, output_block_indices=blk_i, output_block_scores=blk_s, **base_kw
+        )
+    with pytest.raises(ValueError, match="requires dynamic_force_newest=True"):
+        mxfp4_indexer.PreparedMXFP4Indexer(q, w, cache, pt, lengths, active, out, force_newest_rows=fnr, **base_kw)
+
+    # __call__ also rejects unexpected DCP operands when flags are False (both functional and eager).
+    idxr = object.__new__(mxfp4_indexer.PreparedMXFP4Indexer)
+    idxr.arguments = None
+    idxr.emit_block_outputs = False
+    idxr.dynamic_force_newest = False
+    with pytest.raises(ValueError, match="require emit_block_outputs=True"):
+        idxr(q, w, pt, lengths, active, output_block_indices=blk_i)
+    with pytest.raises(ValueError, match="require emit_block_outputs=True"):
+        idxr(q, w, pt, lengths, active, output_block_scores=blk_s)
+    with pytest.raises(ValueError, match="requires dynamic_force_newest=True"):
+        idxr(q, w, pt, lengths, active, force_newest_rows=fnr)
+    idxr.arguments = {"page_table": pt}
+    with pytest.raises(ValueError, match="require emit_block_outputs=True"):
+        idxr(output_block_indices=blk_i)
+    with pytest.raises(ValueError, match="requires dynamic_force_newest=True"):
+        idxr(force_newest_rows=fnr)
+
+    # _bind_mxfp4_plan state.bind fallback rejects legacy **_ignored stubs and accepts explicit DCP params.
+    t_u8 = torch.zeros((2, 32, 64), dtype=torch.uint8)
+    t_s = torch.zeros((2, 32, 4), dtype=torch.uint8)
+    qsl = torch.tensor([0, 1, 2], dtype=torch.int32)
+    monkeypatch.setattr(mxfp4_indexer, "_dsa_bind_supports_request_mapping", lambda: False)
+    legacy_state = SimpleNamespace(
+        multiquery_dense=object(),
+        multiquery_hierarchical=None,
+        bind=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    monkeypatch.setattr(mxfp4_indexer, "require_prepared", lambda plan, name, dev: legacy_state)
+    base_bind_kw = dict(
+        scratch=t_u8,
+        q_mxfp4=t_u8,
+        q_scales=t_s,
+        query_weights=w,
+        index_k_cache=cache,
+        page_table=pt,
+        cache_lengths=lengths,
+        active_width=active,
+        output_indices=out,
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+        query_start_loc=qsl,
+        force_newest_rows=fnr,
+    )
+    with pytest.raises(RuntimeError, match="force_newest_rows"):
+        mxfp4_indexer._bind_mxfp4_plan(object(), **base_bind_kw)
+
+    def _dcp_state_bind(*, force_newest_rows=None, **kwargs):
+        return SimpleNamespace(force_newest_rows=force_newest_rows, **kwargs)
+
+    dcp_state = SimpleNamespace(multiquery_dense=object(), multiquery_hierarchical=None, bind=_dcp_state_bind)
+    monkeypatch.setattr(mxfp4_indexer, "require_prepared", lambda plan, name, dev: dcp_state)
+    bound = mxfp4_indexer._bind_mxfp4_plan(object(), **base_bind_kw)
+    assert bound.runtime.force_newest_rows is fnr
+
+    # _require_dsa_dcp_extension rejects **kwargs-only bind stubs (allow_var_keyword=False on bind)
+    # and probes dsa.invocation_from_tensors when check_invocation=True.
+    def _caps_with_dcp(*, emit_block_outputs=False, dynamic_force_newest=False, **kw):
+        return SimpleNamespace(emit_block_outputs=emit_block_outputs, dynamic_force_newest=dynamic_force_newest, **kw)
+
+    def _bind_var_kw_only(plan, **kwargs):
+        return SimpleNamespace(plan=plan)
+
+    def _bind_with_dcp(
+        plan,
+        *,
+        scratch,
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        index_k_cache,
+        page_table,
+        cache_lengths,
+        active_width,
+        output_indices,
+        output_block_indices=None,
+        output_block_scores=None,
+        force_newest_rows=None,
+        **_rest,
+    ):
+        return SimpleNamespace(plan=plan)
+
+    def _inv_without_dcp(caps, *, q_mxfp4, q_scales):
+        return {"operands": {}}
+
+    monkeypatch.setattr(mxfp4_indexer.dsa, "Caps", _caps_with_dcp)
+    monkeypatch.setattr(mxfp4_indexer.dsa, "bind", _bind_var_kw_only)
+    with pytest.raises(RuntimeError, match="force_newest_rows"):
+        mxfp4_indexer._require_dsa_dcp_extension("dynamic_force_newest=True", "dynamic_force_newest", ("force_newest_rows",))
+
+    monkeypatch.setattr(mxfp4_indexer.dsa, "bind", _bind_with_dcp)
+    monkeypatch.setattr(mxfp4_indexer.dsa, "invocation_from_tensors", _inv_without_dcp)
+    with pytest.raises(RuntimeError, match="invocation_from_tensors"):
+        mxfp4_indexer.PreparedMXFP4Indexer(
+            q,
+            w,
+            cache,
+            pt,
+            lengths,
+            active,
+            out,
+            dynamic_force_newest=True,
+            force_newest_rows=fnr,
+            **base_kw,
+        )
+
+    # Even if invocation_from_tensors takes **tensors (like real b12x), silently dropping DCP operands
+    # from invocation["operands"] fails closed with RuntimeError.
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "invocation_from_tensors",
+        lambda caps, **tensors: {"operands": {"q_mxfp4": {"shape": (2, 32, 64)}}},
+    )
+    monkeypatch.setattr(mxfp4_indexer.dsa, "plan", lambda caps, invocation=None: SimpleNamespace(handle=1, request=lambda **kw: kw))
+    monkeypatch.setattr(mxfp4_indexer, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(mxfp4_indexer, "register_finalizer", lambda *a, **kw: None)
+    with pytest.raises(RuntimeError, match="invocation_from_tensors support for force_newest_rows"):
+        mxfp4_indexer.PreparedMXFP4Indexer(
+            q,
+            w,
+            cache,
+            pt,
+            lengths,
+            active,
+            out,
+            dynamic_force_newest=True,
+            force_newest_rows=fnr,
+            **base_kw,
+        )
+
+    # Non-Mapping invocation lacking .operands or Mapping with missing/non-Mapping "operands"
+    # must fail closed with RuntimeError instead of silently skipping operand validation.
+    for bad_inv in (
+        object(),
+        SimpleNamespace(operands=None),
+        SimpleNamespace(operands=["force_newest_rows"]),
+        {},
+        {"operands": None},
+        {"operands": ("force_newest_rows",)},
+    ):
+        monkeypatch.setattr(mxfp4_indexer.dsa, "invocation_from_tensors", lambda caps, _ret=bad_inv, **tensors: _ret)
+        with pytest.raises(RuntimeError, match="operands mapping containing force_newest_rows"):
+            mxfp4_indexer.PreparedMXFP4Indexer(
+                q,
+                w,
+                cache,
+                pt,
+                lengths,
+                active,
+                out,
+                dynamic_force_newest=True,
+                force_newest_rows=fnr,
+                **base_kw,
+            )
+
+    # Non-Mapping invocation exposing a Mapping at .operands still validates dropped DCP operands.
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "invocation_from_tensors",
+        lambda caps, **tensors: SimpleNamespace(operands={"q_mxfp4": {"shape": (2, 32, 64)}}),
+    )
+    with pytest.raises(RuntimeError, match="invocation_from_tensors support for force_newest_rows"):
+        mxfp4_indexer.PreparedMXFP4Indexer(
+            q,
+            w,
+            cache,
+            pt,
+            lengths,
+            active,
+            out,
+            dynamic_force_newest=True,
+            force_newest_rows=fnr,
+            **base_kw,
+        )
+
+    # When invocation["operands"] preserves the DCP operand descriptors, __init__ succeeds.
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "invocation_from_tensors",
+        lambda caps, **tensors: {"operands": {k: {"shape": tuple(v.shape)} for k, v in tensors.items() if v is not None}},
+    )
+    ok_idxr = mxfp4_indexer.PreparedMXFP4Indexer(
+        q,
+        w,
+        cache,
+        pt,
+        lengths,
+        active,
+        out,
+        emit_block_outputs=True,
+        output_block_indices=blk_i,
+        output_block_scores=blk_s,
+        dynamic_force_newest=True,
+        force_newest_rows=fnr,
+        **base_kw,
+    )
+    assert ok_idxr.emit_block_outputs is True
+    assert ok_idxr.dynamic_force_newest is True
+
+
+def test_mxfp4_index_custom_op_fake_tensor_tracing_unmocked():
+    """Real 21-arg flare::mxfp4_index custom op and _select_fake trace cleanly under FakeTensorMode without mocks."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    idxr = object.__new__(mxfp4_indexer.PreparedMXFP4Indexer)
+    idxr.arguments = None
+    idxr.cache = None
+    idxr.select_cache = None
+    idxr._requires_explicit_cache = True
+    idxr.uses_multiquery = False
+    idxr.has_request_mapping = False
+    idxr.has_output_scores = True
+    idxr.emit_block_outputs = True
+    idxr.dynamic_force_newest = True
+    idxr.merge_state = None
+    idxr.plan = SimpleNamespace(handle=23)
+    idxr.scratch_layout = (((64,), torch.uint8),)
+    idxr.layouts = {
+        "q_mxfp4": ((2, 32, 64), (2048, 64, 1), torch.uint8),
+        "q_scales": ((2, 32, 4), (128, 4, 1), torch.uint8),
+        "output_indices": ((2, 512), (512, 1), torch.int32),
+        "output_scores": ((2, 512), (512, 1), torch.float32),
+        "candidate_output": ((2, 16), (16, 1), torch.int32),
+        "candidate_output_lengths": ((2,), (1,), torch.int32),
+        "output_block_indices": ((2, 8), (8, 1), torch.int32),
+        "output_block_scores": ((2, 8), (8, 1), torch.float32),
+    }
+
+    with FakeTensorMode():
+        fq = torch.empty((2, 32, 128), dtype=torch.bfloat16)
+        fw = torch.empty((2, 32), dtype=torch.float32)
+        fpt = torch.empty((2, 4), dtype=torch.int32)
+        fl = torch.empty((2,), dtype=torch.int32)
+        fa = torch.empty((1,), dtype=torch.int32)
+        fcache = torch.empty((4, 68), dtype=torch.uint8)
+        ffnr = torch.empty((2,), dtype=torch.int32)
+
+        # Full 21-arg functional call invoking real flare::index_quantize and flare::mxfp4_index custom ops.
+        out_i, out_s, cand_o, cnt_o, blk_i, blk_s = idxr(fq, fw, fpt, fl, fa, force_newest_rows=ffnr, cache=fcache)
+        assert tuple(out_i.shape) == (2, 512) and out_i.dtype == torch.int32
+        assert tuple(out_s.shape) == (2, 512) and out_s.dtype == torch.float32
+        assert tuple(cand_o.shape) == (2, 16) and cand_o.dtype == torch.int32
+        assert tuple(cnt_o.shape) == (2,) and cnt_o.dtype == torch.int32
+        assert tuple(blk_i.shape) == (2, 8) and blk_i.dtype == torch.int32
+        assert tuple(blk_s.shape) == (2, 8) and blk_s.dtype == torch.float32
+
+        # Direct 21-arg flare::mxfp4_index calls with both None and FakeTensor DCP trailing operands.
+        fpacked = torch.empty((2, 32, 64), dtype=torch.uint8)
+        fscales = torch.empty((2, 32, 4), dtype=torch.uint8)
+        fscratch = torch.empty((64,), dtype=torch.uint8)
+        mxfp4_indexer._select(
+            fpacked, fscales, fw, fcache, fpt, fl, fa, out_i, fscratch,
+            None, None, None, None, None, 23,
+            None, None, None, None, None, None,
+        )
+        mxfp4_indexer._select(
+            fpacked, fscales, fw, fcache, fpt, fl, fa, out_i, fscratch,
+            None, None, cand_o, cnt_o, None, 23,
+            None, None, out_s, blk_i, blk_s, ffnr,
+        )
+
+        # Functional call with output_scores only (21-arg dispatch with None block/force_newest trailing args).
+        idxr.emit_block_outputs = False
+        idxr.dynamic_force_newest = False
+        idxr.has_output_scores = True
+        res_scores = idxr(fq, fw, fpt, fl, fa, cache=fcache)
+        assert len(res_scores) == 4
+        assert tuple(res_scores[1].shape) == (2, 512) and res_scores[1].dtype == torch.float32
+
+        # Functional legacy call (15-arg dispatch without DCP extras).
+        idxr.has_output_scores = False
+        res_legacy = idxr(fq, fw, fpt, fl, fa, cache=fcache)
+        assert len(res_legacy) == 3
+        assert tuple(res_legacy[0].shape) == (2, 512) and res_legacy[0].dtype == torch.int32
+
+
+def test_mxfp4_indexer_fixture_seeds_force_newest_rows():
+    """fixtures/mxfp4_indexer.Inputs fills force_newest_rows with 1 when present."""
+    rows, blocks = 8, 4
+    fake_state = SimpleNamespace(
+        caps=SimpleNamespace(max_page_table_width=blocks, page_size=64),
+        quantize_query=lambda q, q_mxfp4, q_scales: None,
+        write_index_keys=lambda k, index_k_cache, slot_mapping: None,
+    )
+    original = dict(
+        q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((rows, 32), dtype=torch.float32),
+        index_k_cache=torch.empty((blocks, 64 * 68), dtype=torch.uint8),
+        page_table=torch.empty((rows, blocks), dtype=torch.int32),
+        cache_lengths=torch.empty((rows,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((rows, 512), dtype=torch.int32),
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+        force_newest_rows=torch.zeros((rows,), dtype=torch.int32),
+    )
+    inputs = mxfp4_fixture.Inputs(fake_state, original)
+    torch.testing.assert_close(
+        inputs.arguments["force_newest_rows"],
+        torch.ones((rows,), dtype=torch.int32),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_callable_accepts_kwargs_bounded_cache_and_unhashable_fallback():
+    """_callable_accepts_kwargs caches on unbound functions without retaining bound instances or failing on unhashable callables."""
+    import gc
+    import weakref
+
+    class _StateObj:
+        def bind(self, *, scratch, force_newest_rows=None):
+            return scratch
+
+    mxfp4_indexer._cached_callable_accepts_kwargs.cache_clear()
+    inst1 = _StateObj()
+    inst2 = _StateObj()
+    ref1 = weakref.ref(inst1)
+    assert mxfp4_indexer._callable_accepts_kwargs(inst1.bind, ("force_newest_rows",)) is True
+    assert mxfp4_indexer._callable_accepts_kwargs(inst2.bind, ("force_newest_rows",)) is True
+    info = mxfp4_indexer._cached_callable_accepts_kwargs.cache_info()
+    assert info.misses == 1 and info.hits >= 1
+    del inst1, inst2
+    gc.collect()
+    assert ref1() is None
+
+    # Unhashable callable instance falls back to uncached inspection cleanly.
+    class _UnhashableCallable:
+        __hash__ = None
+
+        def __call__(self, *, output_block_indices=None, output_block_scores=None):
+            return None
+
+    unhashable = _UnhashableCallable()
+    assert mxfp4_indexer._callable_accepts_kwargs(
+        unhashable, ("output_block_indices", "output_block_scores")
+    ) is True
+    assert mxfp4_indexer._callable_accepts_kwargs(unhashable, ("force_newest_rows",)) is False
+
+
+def test_live_dsa_dcp_extension_probe_matches_installed_b12x():
+    """Unmocked probe verifying live b12x dsa.Caps / dsa.bind / dsa.invocation_from_tensors DCP parameter alignment."""
+    has_emit_caps = mxfp4_indexer._dsa_caps_supports_field("emit_block_outputs")
+    has_dyn_caps = mxfp4_indexer._dsa_caps_supports_field("dynamic_force_newest")
+    bind_params = inspect.signature(mxfp4_indexer.dsa.bind).parameters
+    has_block_bind = "output_block_indices" in bind_params and "output_block_scores" in bind_params
+    has_dyn_bind = "force_newest_rows" in bind_params
+
+    assert has_emit_caps == has_block_bind
+    assert has_dyn_caps == has_dyn_bind
+    if has_emit_caps:
+        mxfp4_indexer._require_dsa_dcp_extension(
+            "emit_block_outputs=True",
+            "emit_block_outputs",
+            ("output_block_indices", "output_block_scores"),
+            check_invocation=True,
+        )
+    if has_dyn_caps:
+        mxfp4_indexer._require_dsa_dcp_extension(
+            "dynamic_force_newest=True",
+            "dynamic_force_newest",
+            ("force_newest_rows",),
+            check_invocation=True,
+        )
+
+
+def _b12x_supports_dcp_indexer_hooks() -> bool:
+    return (
+        mxfp4_indexer._dsa_caps_supports_field("emit_block_outputs")
+        and mxfp4_indexer._dsa_caps_supports_field("dynamic_force_newest")
+        and mxfp4_indexer._callable_accepts_kwargs(
+            mxfp4_indexer.dsa.bind,
+            ("output_block_indices", "output_block_scores", "force_newest_rows"),
+        )
+    )
+
+
+@pytest.mark.skipif(
+    not _RUN_CUDA_TESTS or not torch.cuda.is_available() or not _b12x_supports_dcp_indexer_hooks(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1, a CUDA device, and b12x MXFP4 DCP hooks (flashinfer#586)",
+)
+@torch.no_grad()
+def test_mxfp4_dcp_hooks_and_compressed_mla_indexed_override_cuda():
+    """End-to-end SM120 GPU verification of MXFP4 DCP hooks and PreparedCompressedMLA indexed= override against real b12x."""
+    from b12x.attention._shared.mla.compressed_reference import pack_deepseek_v41_cache_reference
+    from hyperflare_recipes.components import compressed_mla
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    gen = torch.Generator(device=device).manual_seed(20261217)
+
+    # 1. Real PreparedMXFP4Indexer with emit_block_outputs, dynamic_force_newest, output_scores,
+    #    and distinct select_cache through real RecordedPreparationSession.tune() (autotune_effort="default").
+    rows, heads, page_size, num_pages = 4, 32, 128, 132
+    total_k = num_pages * page_size
+    page_bytes = page_size * 68
+    query = (torch.randn((rows, heads, 128), dtype=torch.bfloat16, device=device, generator=gen) * 0.2).contiguous()
+    weights = (torch.rand((rows, heads), dtype=torch.bfloat16, device=device, generator=gen) + 0.1).contiguous()
+    write_cache = torch.zeros((num_pages, page_bytes), dtype=torch.uint8, device=device)
+    select_cache = torch.zeros((num_pages, page_bytes), dtype=torch.uint8, device=device)
+    override_cache = torch.zeros((num_pages, page_bytes), dtype=torch.uint8, device=device)
+    pages = torch.arange(num_pages, dtype=torch.int32, device=device)[None].expand(rows, -1).contiguous()
+    lengths = torch.tensor([total_k, 0, total_k - 37, 256], dtype=torch.int32, device=device)
+    active = torch.tensor([total_k], dtype=torch.int32, device=device)
+    output = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    output_scores = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    cand_out = torch.empty((rows, 16384), dtype=torch.int32, device=device)
+    counts_out = torch.empty((rows,), dtype=torch.int32, device=device)
+    blk_idx = torch.empty((rows, 2048), dtype=torch.int32, device=device)
+    blk_scores = torch.empty((rows, 2048), dtype=torch.float32, device=device)
+    force_newest_rows = torch.tensor([1, 0, 0, 1], dtype=torch.int32, device=device)
+
+    direct_out = torch.empty_like(output)
+    direct_scores = torch.empty_like(output_scores)
+    direct_cand = torch.empty_like(cand_out)
+    direct_cnt = torch.empty_like(counts_out)
+    direct_blk_idx = torch.empty_like(blk_idx)
+    direct_blk_scores = torch.empty_like(blk_scores)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="test-mxfp4-dcp-hooks",
+        workload_schema="mxfp4-dcp-hooks",
+        numerical_policy="mxfp4",
+        autotune_effort="default",
+        compile_workers=2,
+    ) as session:
+        arena = ScratchArena(device, overlap=False)
+        session.register_scratch(arena)
+        selector_func = mxfp4_indexer.PreparedMXFP4Indexer(
+            query,
+            weights,
+            write_cache,
+            pages,
+            lengths,
+            active,
+            output,
+            page_size=page_size,
+            session=session,
+            name="dcp_hier_func",
+            workspace=arena,
+            mode="decode",
+            candidates_out=cand_out,
+            counts_out=counts_out,
+            select_cache=select_cache,
+            output_scores=output_scores,
+            emit_block_outputs=True,
+            output_block_indices=blk_idx,
+            output_block_scores=blk_scores,
+            dynamic_force_newest=True,
+            force_newest_rows=force_newest_rows,
+        ).functional(session=session)
+        selector_direct = mxfp4_indexer.PreparedMXFP4Indexer(
+            query,
+            weights,
+            write_cache,
+            pages,
+            lengths,
+            active,
+            direct_out,
+            page_size=page_size,
+            session=session,
+            name="dcp_hier_direct",
+            workspace=arena,
+            mode="decode",
+            candidates_out=direct_cand,
+            counts_out=direct_cnt,
+            select_cache=select_cache,
+            output_scores=direct_scores,
+            emit_block_outputs=True,
+            output_block_indices=direct_blk_idx,
+            output_block_scores=direct_blk_scores,
+            dynamic_force_newest=True,
+            force_newest_rows=force_newest_rows,
+        )
+        session.tune(show_progress=False)
+
+        assert selector_func.cache is write_cache
+        assert selector_func.select_cache is None
+
+        # Populate two distinct MXFP4 key caches via write_keys (writing to write_cache).
+        slots = torch.arange(total_k, dtype=torch.int64, device=device)
+        keys_a = (torch.randn((total_k, 128), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
+        keys_b = (torch.randn((total_k, 128), dtype=torch.bfloat16, device=device, generator=gen) * 0.25).contiguous()
+        selector_func.write_keys(keys_a, slots)
+        select_cache.copy_(write_cache)
+        selector_func.write_keys(keys_b, slots)
+        override_cache.copy_(write_cache)
+
+        # Functional mode with distinct select_cache requires explicit cache= and force_newest_rows=.
+        with pytest.raises(ValueError, match="explicit cache="):
+            selector_func(query, weights, pages, lengths, active, force_newest_rows=force_newest_rows)
+
+        # Functional 21-arg dispatch against select_cache vs override_cache produces distinct valid outputs.
+        out_i_a, out_s_a, c_out_a, c_cnt_a, b_idx_a, b_sc_a = selector_func(
+            query,
+            weights,
+            pages,
+            lengths,
+            active,
+            force_newest_rows=force_newest_rows,
+            cache=select_cache,
+        )
+        out_i_b, out_s_b, _c_out_b, _c_cnt_b, b_idx_b, b_sc_b = selector_func(
+            query,
+            weights,
+            pages,
+            lengths,
+            active,
+            force_newest_rows=force_newest_rows,
+            cache=override_cache,
+        )
+        torch.cuda.synchronize(device)
+        assert tuple(out_i_a.shape) == (rows, 512) and out_i_a.dtype == torch.int32
+        assert tuple(out_s_a.shape) == (rows, 512) and out_s_a.dtype == torch.float32
+        assert tuple(c_out_a.shape) == (rows, 16384) and tuple(c_cnt_a.shape) == (rows,)
+        assert tuple(b_idx_a.shape) == (rows, 2048) and b_idx_a.dtype == torch.int32
+        assert tuple(b_sc_a.shape) == (rows, 2048) and b_sc_a.dtype == torch.float32
+        # Row 1 (length=0) emits all -1 / -inf; active rows emit strictly ascending nonnegative
+        # block IDs with +inf newest-block promotion ONLY on rows where force_newest_rows == 1.
+        assert bool((b_idx_a[1] == -1).all().item())
+        assert bool(torch.isneginf(b_sc_a[1]).all().item())
+        assert int(c_cnt_a[1].item()) == 0
+        for active_row, expect_newest_posinf in ((0, True), (2, False), (3, True)):
+            valid_mask = b_idx_a[active_row] >= 0
+            valid_ids = b_idx_a[active_row][valid_mask]
+            valid_scores = b_sc_a[active_row][valid_mask]
+            assert valid_ids.numel() > 0
+            assert bool((valid_ids[1:] > valid_ids[:-1]).all().item())
+            if expect_newest_posinf:
+                assert bool(torch.isposinf(valid_scores[-1]).item())
+                assert bool(torch.isfinite(valid_scores[:-1]).all().item())
+            else:
+                assert bool(torch.isfinite(valid_scores).all().item())
+        assert not torch.equal(b_sc_a[0], b_sc_b[0])
+
+        # Eager (direct) call matches functional call on select_cache across all written outputs.
+        _d_out_i, _d_out_s, dc, dcnt, d_blk_idx, d_blk_sc = selector_direct()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(dc, c_out_a, rtol=0, atol=0)
+        torch.testing.assert_close(dcnt, c_cnt_a, rtol=0, atol=0)
+        torch.testing.assert_close(d_blk_idx, b_idx_a, rtol=0, atol=0)
+        torch.testing.assert_close(d_blk_sc, b_sc_a, rtol=0, atol=0)
+
+        # Direct 21-arg flare::mxfp4_index steady-state call allocates ZERO GPU memory.
+        packed = torch.empty((rows, heads, 64), dtype=torch.uint8, device=device)
+        scales = torch.empty((rows, heads, 4), dtype=torch.uint8, device=device)
+        mxfp4_indexer._quantize(query, packed, scales, selector_func.plan.handle)
+        (scratch,) = (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in selector_func.scratch_layout)
+        mxfp4_indexer._select(
+            packed,
+            scales,
+            weights,
+            select_cache,
+            pages,
+            lengths,
+            active,
+            output,
+            scratch,
+            None,
+            None,
+            cand_out,
+            counts_out,
+            None,
+            selector_func.plan.handle,
+            None,
+            selector_func.merge_state,
+            output_scores,
+            blk_idx,
+            blk_scores,
+            force_newest_rows,
+        )
+        torch.cuda.synchronize(device)
+        before_alloc = torch.cuda.memory_allocated(device)
+        before_count = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        mxfp4_indexer._select(
+            packed,
+            scales,
+            weights,
+            select_cache,
+            pages,
+            lengths,
+            active,
+            output,
+            scratch,
+            None,
+            None,
+            cand_out,
+            counts_out,
+            None,
+            selector_func.plan.handle,
+            None,
+            selector_func.merge_state,
+            output_scores,
+            blk_idx,
+            blk_scores,
+            force_newest_rows,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == before_alloc
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_count
+        torch.testing.assert_close(blk_idx, b_idx_a, rtol=0, atol=0)
+        torch.testing.assert_close(blk_scores, b_sc_a, rtol=0, atol=0)
+
+    # 2. Real PreparedCompressedMLA indexed= override (both bound/direct and functional(indexed=None))
+    #    running through real b12x mla.run.
+    mla_tokens, mla_heads = 4, 24
+    win_ps, idx_ps, idx_width, mla_pages = 128, 128, 512, 5
+    mla_q = (torch.randn((mla_tokens, mla_heads, 512), dtype=torch.bfloat16, device=device, generator=gen) * 0.2).contiguous()
+    mla_sink = torch.zeros((mla_heads,), dtype=torch.float32, device=device)
+    win_vals = torch.randn((win_ps, 512), device=device, generator=gen).bfloat16()
+    mla_window = pack_deepseek_v41_cache_reference(win_vals, page_size=win_ps, cache_kind="swa").contiguous()
+    win_indices = torch.arange(win_ps, dtype=torch.int32, device=device)[None].expand(mla_tokens, -1).contiguous()
+    win_lengths = torch.full((mla_tokens,), win_ps, dtype=torch.int32, device=device)
+    idx_vals_a = torch.randn((mla_pages * idx_ps, 512), device=device, generator=gen).bfloat16()
+    idx_vals_b = torch.randn((mla_pages * idx_ps, 512), device=device, generator=gen).bfloat16()
+    indexed_a = pack_deepseek_v41_cache_reference(idx_vals_a, page_size=idx_ps, cache_kind="indexed").contiguous()
+    indexed_b = pack_deepseek_v41_cache_reference(idx_vals_b, page_size=idx_ps, cache_kind="indexed").contiguous()
+    idx_indices = torch.arange(idx_width, dtype=torch.int32, device=device)[None].expand(mla_tokens, -1).contiguous()
+    idx_lengths = torch.full((mla_tokens,), 256, dtype=torch.int32, device=device)
+    mla_pt = torch.tensor([[1, 2, 3, 4]] * mla_tokens, dtype=torch.int32, device=device)
+    mla_out_direct = torch.empty_like(mla_q)
+    mla_out_func = torch.empty_like(mla_q)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="test-mla-indexed-override",
+        workload_schema="mla-indexed-override",
+        numerical_policy="checkpoint",
+        autotune_effort="off",
+        compile_workers=1,
+    ) as mla_session:
+        mla_arena = ScratchArena(device, overlap=False)
+        mla_session.register_scratch(mla_arena)
+        mla_direct = compressed_mla.PreparedCompressedMLA(
+            mla_q,
+            mla_window,
+            win_indices,
+            win_lengths,
+            mla_sink,
+            mla_out_direct,
+            window_page_size=win_ps,
+            mode="decode",
+            decode_row_capacity=mla_tokens,
+            session=mla_session,
+            name="mla_indexed_direct",
+            workspace=mla_arena,
+            compute_mode="bf16",
+            swa_history_present=False,
+            indexed=indexed_a,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            page_table=mla_pt,
+            indexed_page_size=idx_ps,
+        )
+        mla_func = compressed_mla.PreparedCompressedMLA(
+            mla_q,
+            mla_window,
+            win_indices,
+            win_lengths,
+            mla_sink,
+            mla_out_func,
+            window_page_size=win_ps,
+            mode="decode",
+            decode_row_capacity=mla_tokens,
+            session=mla_session,
+            name="mla_indexed_func",
+            workspace=mla_arena,
+            compute_mode="bf16",
+            swa_history_present=False,
+            indexed=indexed_a,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            page_table=mla_pt,
+            indexed_page_size=idx_ps,
+        ).functional(session=mla_session, indexed=None)
+        mla_session.tune(show_progress=False)
+
+        assert mla_direct.indexed is indexed_a
+        assert mla_func.indexed is None
+
+        out_direct_a = mla_direct().clone()
+        out_direct_b = mla_direct(indexed=indexed_b).clone()
+        assert mla_direct.indexed is indexed_a
+        out_direct_a_again = mla_direct().clone()
+        out_func_a = mla_func(
+            mla_q,
+            win_indices,
+            win_lengths,
+            indexed=indexed_a,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            page_table=mla_pt,
+        )
+        out_func_b = mla_func(
+            mla_q,
+            win_indices,
+            win_lengths,
+            indexed=indexed_b,
+            indexed_indices=idx_indices,
+            indexed_lengths=idx_lengths,
+            page_table=mla_pt,
+        )
+        torch.cuda.synchronize(device)
+        assert not torch.equal(out_direct_a, out_direct_b)
+        torch.testing.assert_close(out_direct_a_again, out_direct_a, rtol=0, atol=0)
+        torch.testing.assert_close(out_func_a, out_direct_a, rtol=0, atol=0)
+        torch.testing.assert_close(out_func_b, out_direct_b, rtol=0, atol=0)
+
+
+

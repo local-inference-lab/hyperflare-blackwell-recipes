@@ -776,6 +776,20 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         wo_kw = {"pad": True}
         if isinstance(self, BlockFP8WeightLoader):
             wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
+            policy = getattr(self, "policy", None)
+            dec = None if policy is None else policy.decode
+            is_offload = bool(
+                getattr(policy, "tiered_offload", False)
+                or getattr(self, "tiered_packer", None) is not None
+            )
+            if (
+                shard.world_size == 2
+                and dec is not None
+                and dec.use_cute_megakernel
+                and not is_offload
+                and (dec.cute_megakernel_draft if draft else True)
+            ):
+                wo_kw["tiled"] = False
             if prepack_attn:
                 qb_kw["contiguous_pair"] = True
                 wo_kw["contiguous_pair"] = True

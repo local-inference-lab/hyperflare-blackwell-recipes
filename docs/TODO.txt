@@ -13,6 +13,9 @@
     export and live `flare run` serving on `ignition@86018cf1` and
     `flashinfer-python@0ac499ae`.
 
+[ ] Qualify standalone resident `deepseek-v4.1-flash` TP3 end to end with
+    at most 100 GiB per rank: export the core and serve it with `flare run`.
+
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently
@@ -680,3 +683,13 @@
     identity, allocation stability, and exported `flare run` serving. Close when
     numerical parity and native serving checks pass and `docs/models/deepseek.md`
     records the qualified configurations.
+[ ] Complete DeepSeek-V4.1 grouped-superpage DCP runtime integration and
+    exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`
+    and `#563`, with `#502` merged on `main`, companion
+    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586` merged on
+    `flashinfer@main`, and `local-inference-lab/flashinfer#622` unifying SM-P2P
+    owner preparation); retire the legacy `prepare_kernel()` fallback branches
+    in `hyperflare_recipes/components/row_ownership.py` and
+    `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
+    `flashinfer@main`, and close once wired DCP export and native serving pass
+    parity checks on supported SM120 topologies.

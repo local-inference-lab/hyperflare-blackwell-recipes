@@ -40,9 +40,13 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, mtp):
     consumed = pool.layout.region("consumed_tokens")
     cursor = {"state": c.state_view("state_pool", pool.layout.row_bytes, offset=consumed.offset,
                                     nbytes=consumed.nbytes), "lag_tokens": 0} if mtp else None
+    config = getattr(pool, "config", None)
     regions = [c.history_region(buffers, f"cache.{name}", tensor,
         p.PAGED_LATENT if name.endswith(".index") else p.PAGED_KEY_VALUE,
-        tokens_per_record=8 if name.endswith(".index") else 1) for name, tensor in pool.pages.items()]
+        tokens_per_record=8 if name.endswith(".index") else 1,
+        replicated=(name.endswith(".index")
+            or (config is not None and config.attention(int(name.split(".")[0].removeprefix("layer"))).kv_heads == 1)))
+        for name, tensor in pool.pages.items()]
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[{"buffer": "page_tables", "page_offset": 0}],
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),

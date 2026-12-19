@@ -520,9 +520,11 @@ class PreparedCompressedMLA:
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
 
-    def functional(self, *, session, window=...):
+    def functional(self, *, session, window=..., indexed=...):
         if window is not ...:
             self.window = window
+        if indexed is not ...:
+            self.indexed = indexed
         if self.fused_mxfp8_wo:
             self.output_layout = None
             self.mxfp8_bases_layout = tuple((tuple(t.shape), t.dtype) for t in self.mxfp8_wo_bases)
@@ -542,12 +544,13 @@ class PreparedCompressedMLA:
         self.mxfp8_wo_bases = self.positions = self.cos_sin_cache = None
 
     def __call__(self, query=None, indices=None, lengths=None, *, indexed_indices=None,
-                 indexed_lengths=None, page_table=None, request_ids=None, window=None, q_angles=None,
+                 indexed_lengths=None, page_table=None, request_ids=None, window=None, indexed=None, q_angles=None,
                  swa_history=None, swa_history_rows=None,
                  positions=None, cos_sin_cache=None,
                  wo_scratch=None, wo_handle=None, inv_rope_angles=None):
         if self.inputs is not None:
             return self._bound_call(
+                indexed=indexed,
                 swa_history=swa_history,
                 swa_history_rows=swa_history_rows,
                 q_angles=q_angles,
@@ -561,6 +564,7 @@ class PreparedCompressedMLA:
             required=False if (self.fused_mxfp8_wo or wo_scratch is not None) else self.swa_history_present,
         )
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
+        active_indexed = self.indexed if indexed is None else indexed
         if self.fused_mxfp8_wo:
             if positions is None or cos_sin_cache is None:
                 raise ValueError("functional fused MXFP8 WO compressed MLA requires positions and cos_sin_cache")
@@ -568,7 +572,7 @@ class PreparedCompressedMLA:
                 torch.empty(shape, dtype=dtype, device=query.device)
                 for shape, dtype in self.mxfp8_bases_layout
             )
-            _attend_mxfp8_wo(query, self.window if window is None else window, indices, lengths, self.indexed,
+            _attend_mxfp8_wo(query, self.window if window is None else window, indices, lengths, active_indexed,
                 indexed_indices, indexed_lengths, page_table, self.sink, positions, cos_sin_cache,
                 values, scale_rows, scale_mma, scratch, self.scale, self.plan.handle)
             return values, scale_rows, scale_mma
@@ -576,7 +580,7 @@ class PreparedCompressedMLA:
             if wo_handle is None or inv_rope_angles is None:
                 raise ValueError("fused MXFP8 MLA requires wo_scratch, wo_handle, and inv_rope_angles together")
             _attend_mxfp8(
-                query, self.window if window is None else window, indices, lengths, self.indexed,
+                query, self.window if window is None else window, indices, lengths, active_indexed,
                 indexed_indices, indexed_lengths, page_table, self.sink, wo_scratch, scratch,
                 inv_rope_angles, self.scale, self.plan.handle, wo_handle, q_angles, request_ids,
             )
@@ -584,16 +588,16 @@ class PreparedCompressedMLA:
         shape, stride, dtype = self.output_layout
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
         if q_angles is None and request_ids is None:
-            _attend(query, self.window if window is None else window, indices, lengths, self.indexed,
+            _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
                     indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
                     self.plan.handle, swa_history, swa_history_rows)
         else:
-            _attend(query, self.window if window is None else window, indices, lengths, self.indexed,
+            _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
                     indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
                     self.plan.handle, swa_history, swa_history_rows, q_angles, request_ids)
         return output
 
-    def _bound_call(self, *, swa_history=None, swa_history_rows=None,
+    def _bound_call(self, *, indexed=None, swa_history=None, swa_history_rows=None,
                     q_angles=None, wo_scratch=None, wo_handle=None, inv_rope_angles=None):
         _split_swa_run_kwargs(
             swa_history,
@@ -601,9 +605,10 @@ class PreparedCompressedMLA:
             required=False if (self.fused_mxfp8_wo or wo_scratch is not None) else self.swa_history_present,
         )
         args = self.inputs
+        active_indexed = self.indexed if indexed is None else indexed
         if self.fused_mxfp8_wo:
             values, scale_rows, scale_mma = self.mxfp8_wo_bases
-            _attend_mxfp8_wo(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
+            _attend_mxfp8_wo(self.query, self.window, args["swa_indices"], args["swa_lengths"], active_indexed,
                 args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                 self.sink, self.positions, self.cos_sin_cache,
                 values, scale_rows, scale_mma, self.scratch, self.scale, self.plan.handle)
@@ -612,7 +617,7 @@ class PreparedCompressedMLA:
             if wo_handle is None or inv_rope_angles is None:
                 raise ValueError("fused MXFP8 MLA requires wo_scratch, wo_handle, and inv_rope_angles together")
             _attend_mxfp8(
-                self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
+                self.query, self.window, args["swa_indices"], args["swa_lengths"], active_indexed,
                 args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                 self.sink, wo_scratch, self.scratch, inv_rope_angles, self.scale,
                 self.plan.handle, wo_handle, q_angles, args.get("indexed_request_ids"),
@@ -620,12 +625,12 @@ class PreparedCompressedMLA:
             return wo_scratch
         request_ids = args.get("indexed_request_ids")
         if q_angles is None and request_ids is None:
-            _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
+            _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], active_indexed,
                     args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                     self.sink, self.output, self.scratch, self.scale, self.plan.handle,
                     swa_history, swa_history_rows)
         else:
-            _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
+            _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], active_indexed,
                     args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                     self.sink, self.output, self.scratch, self.scale, self.plan.handle,
                     swa_history, swa_history_rows, q_angles, request_ids)

@@ -354,3 +354,66 @@ def test_packed_rows_reduction_permission(atomic):
                 assert before[counter] == after[counter]
             assert output.eq(fill * 1024).all()
         graph.reset()
+
+
+@torch.no_grad()
+def test_quantized_projection_sets_expected_m_on_encoded_and_packed_mxfp8_queries():
+    device = torch.device("cuda:0")
+    rows, width, features = 1024, 128, 128
+    values = torch.ones((features, width), dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.full((features, width // 32), 127, dtype=torch.uint8, device=device)
+    weight = blockscaled.pack_weight(values, scales, recipe="mxfp8")
+    source = torch.ones((rows, width), dtype=torch.bfloat16, device=device)
+    output_packed = torch.empty((rows, features), dtype=torch.bfloat16, device=device)
+    output_encoded = torch.empty((rows, features), dtype=torch.bfloat16, device=device)
+    shapes = mxfp8.dense_rows_storage_shapes(rows, width)
+    bases = (
+        torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device),
+        torch.empty(shapes[1], dtype=torch.uint8, device=device),
+        torch.empty(shapes[2], dtype=torch.uint8, device=device),
+    )
+    encoded = mxfp8.dense_rows_from_bases(*bases)
+    arena = ScratchArena(device, overlap=True)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="mxfp8-expected-m",
+        workload_schema="fixed-rows",
+        numerical_policy="default",
+        compile_workers=2,
+    ) as session:
+        session.register_scratch(arena)
+        packed_proj = QuantizedProjection(
+            source,
+            weight,
+            output_packed,
+            session=session,
+            name="packed",
+            workspace=arena,
+            activation_mode="auto",
+        )
+        encoded_proj = QuantizedProjection(
+            source,
+            weight,
+            output_encoded,
+            session=session,
+            name="encoded",
+            workspace=arena,
+            activation_mode="quantized",
+            encoded=encoded,
+        )
+        assert packed_proj.plan.query.expected_m == rows
+        assert encoded_proj.plan.query.expected_m == rows
+        qplan = mxfp8.plan(mxfp8.query_from_call(source, encoded.values, encoded.scale_rows, encoded.scale_mma))
+        declare(session, (qplan.request(
+            name="quantize",
+            prepare_call=lambda state: PreparedCall(
+                run=lambda: state.run(source, encoded.values, encoded.scale_rows, encoded.scale_mma)
+            ),
+        ),))
+        session.tune()
+        mxfp8.quantize_dense_rows(source, *bases, plan=qplan)
+        packed_proj(source)
+        encoded_proj(source, encoded_bases=bases, prequantized=True)
+        torch.cuda.synchronize()
+        assert output_packed.eq(width).all()
+        assert output_encoded.eq(width).all()

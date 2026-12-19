@@ -130,7 +130,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
-    atoms across offloaded and resident deployments.
+    atoms across offloaded and resident deployments, apply the same host-staging
+    placement (`embed_host`, `vision_host`, `vision_arena_host`,
+    `markov_embed_host`, `engram_staging_host`, `admission_histogram_host`)
+    across TP1/TP2/TP3 resident and offload profiles, thin redundant prefill and
+    terminal-prefill graph capacities, and omit unused `wo_a.values_tiled`
+    copies (`tiled=False`) on TP2 resident CuTe-megakernel layers.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

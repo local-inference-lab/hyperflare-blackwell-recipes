@@ -832,7 +832,7 @@ def test_capture_w4a8_resident_repack_matches_b12x_reference(
         assert tuner.status_buffer == "w4a8_repack_status"
         expected_binding = (TunedBinding(buffer="w4a8_repack_ready", tuning_graph="w4a8_resident_repack"),)
         assert tuned_bindings == {"decode1": expected_binding, "prefill512": expected_binding}
-        assert scratch.dtype == torch.int32
+        assert scratch is None
 
         # 1. debug-serve safety: replaying while w4a8_repack_needed == 0 must NOT corrupt live b12x weights!
         with torch.cuda.stream(stream):

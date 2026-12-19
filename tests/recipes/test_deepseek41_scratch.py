@@ -4,9 +4,14 @@
 
 """Declaration tensors preserve geometry without owning serving temporaries."""
 
+import inspect
+from functools import partial
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from hyperflare_recipes.recipes.deepseek41 import bootstrap
 from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
 from hyperflare_recipes.recipes.deepseek41.decoder import Scratch
 
@@ -179,6 +184,168 @@ def _flatten_scratch_tensors(value):
     elif is_dataclass(value):
         for field in fields(value):
             yield from _flatten_scratch_tensors(getattr(value, field.name))
+
+
+def test_ignition_scratch_pool_supports_unbacked_retirement(monkeypatch):
+    from ignition.preparation.core_storage import ScratchPool
+
+    # Only the CUDA allocator needs a device. Ignition initializes unbacked on the instance.
+    monkeypatch.setattr(torch.cuda, "MemPool", lambda allocator: SimpleNamespace(id=(0, 1)))
+    pool = ScratchPool(SimpleNamespace(_allocator=SimpleNamespace(allocator=lambda: None)))
+    assert not pool.unbacked
+    assert "discard_unbacked" in inspect.signature(ScratchPool.retire).parameters
+    inspect.signature(pool.retire).bind(discard_unbacked=True)
+
+
+class _ScratchPool:
+    def __init__(self):
+        self.unbacked = self.retired = False
+        self.storages = set()
+
+    def __enter__(self):
+        self.scope = pytest.MonkeyPatch()
+
+        def allocate(factory, *args, **kwargs):
+            tensor = factory(*args, **kwargs)
+            self.storages.add(tensor.untyped_storage()._cdata)
+            return tensor
+
+        self.scope.setattr(torch, "zeros", partial(allocate, torch.zeros))
+        self.scope.setattr(torch, "empty", partial(allocate, torch.empty))
+
+    def __exit__(self, *exc):
+        self.scope.undo()
+
+    def release_backing(self):
+        assert not self.unbacked
+        self.unbacked = True
+
+    def retire(self, *, discard_unbacked):
+        assert discard_unbacked and self.unbacked
+        self.unbacked = False
+        self.retired = True
+
+    def materialize(self):
+        assert not self.retired
+        self.unbacked = False
+
+
+def _tp3_pools(**changes):
+    options = dict(world_size=3, total_memory=96 << 30, spans_hosts=False, is_exl3=False,
+                   offload_params=bootstrap.TieredMoeOffloadParameters(), tmx_source=None, vision=True)
+    return bootstrap._declaration_scratch_pools(SimpleNamespace(scratch_pool=_ScratchPool), **(options | changes))
+
+
+@pytest.mark.parametrize("vision,shared_slab", [(False, False), (True, False), (True, True)])
+def test_tp3_declaration_backing_excludes_head_and_retires_after_tuning(vision, shared_slab):
+    decoder, image = _tp3_pools(vision=vision)
+    scratch = Scratch.allocate(8, 2, 3, "meta", deferred_pools=decoder,
+                               share_engram_residual=True, engram_chunk_rows=4)
+    attention, experts = decoder
+    assert not attention.unbacked and not experts.unbacked
+    assert scratch.engram_residual is scratch.ffn_hc.residual
+    assert scratch.engram.local.shape == (4, 2048)
+    assert scratch.attention.query.untyped_storage()._cdata in attention.storages
+    assert scratch.ffn_hc.normalized.untyped_storage()._cdata in attention.storages
+    assert scratch.router_logits.untyped_storage()._cdata in experts.storages
+    assert attention.storages.isdisjoint(experts.storages)
+    for value in (scratch.hidden, scratch.local_logits, scratch.logits):
+        assert all(value.untyped_storage()._cdata not in pool.storages for pool in decoder)
+    pools = list(decoder)
+    if vision:
+        maximum = bootstrap._allocate_vision_scratch("meta", image, shared_slab=shared_slab)
+        attended = maximum.attended.untyped_storage()._cdata
+        assert attended in image.storages
+        assert (attended == maximum.mlp.output.untyped_storage()._cdata) == shared_slab
+        assert maximum.rows(9).query.untyped_storage()._cdata in image.storages
+        pools.append(image)
+    else:
+        assert image is None
+    with bootstrap._defer_declaration_scratch(torch.device("meta"), decoder, image):
+        assert all(pool.unbacked and not pool.retired for pool in pools)
+    assert all(pool.retired for pool in pools)
+
+
+@pytest.mark.parametrize("options", [
+    dict(world_size=4), dict(total_memory=101 << 30), dict(spans_hosts=True), dict(is_exl3=True),
+    dict(tmx_source=object()), dict(offload_params=bootstrap.TieredMoeOffloadParameters(enabled=True)),
+    dict(offload_params=bootstrap.TieredMoeOffloadParameters(extents_dir="extents")),
+])
+def test_other_deployments_keep_declaration_backing(options):
+    assert _tp3_pools(**options) == ((), None)
+
+
+@pytest.mark.parametrize("failure", ["release", "tune", "retire"])
+def test_tp3_failure_restores_every_unbacked_pool(monkeypatch, failure):
+    decoder, image = _tp3_pools()
+
+    def fail(**kwargs):
+        raise RuntimeError(failure)
+
+    if failure == "release":
+        monkeypatch.setattr(image, "release_backing", fail)
+    elif failure == "retire":
+        monkeypatch.setattr(decoder[1], "retire", fail)
+    with pytest.raises(RuntimeError, match=failure):
+        with bootstrap._defer_declaration_scratch(torch.device("meta"), decoder, image):
+            if failure == "tune":
+                fail()
+    assert not any(pool.unbacked for pool in (*decoder, image))
+
+
+@pytest.mark.parametrize("failure", ["unbacked", "materialize"])
+def test_tp3_cleanup_continues_after_restore_failure(monkeypatch, failure):
+    decoder, image = _tp3_pools()
+
+    class FaultyPool(_ScratchPool):
+        pass
+
+    def fail(self):
+        raise RuntimeError("mapping failed")
+
+    decoder = (FaultyPool(), decoder[1])
+    with pytest.raises(ValueError, match="tuning failed") as caught:
+        with bootstrap._defer_declaration_scratch(torch.device("meta"), decoder, image):
+            monkeypatch.setattr(FaultyPool, failure, property(fail) if failure == "unbacked" else fail,
+                                raising=False)
+            raise ValueError("tuning failed")
+    assert "mapping failed" in caught.value.__notes__[0]
+    assert not decoder[1].unbacked and not image.unbacked
+
+
+def test_tp3_drains_cuda_before_releasing_and_retiring_pools(monkeypatch):
+    device = torch.device("cuda:2")
+    decoder, image = _tp3_pools()
+    drains = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda target: drains.append(
+        (target, tuple((p.unbacked, p.retired) for p in (*decoder, image)))))
+    with bootstrap._defer_declaration_scratch(device, decoder, image):
+        assert drains == [(device, ((False, False),) * 3)]
+    assert drains[1:] == [(device, ((True, False),) * 3)]
+    with bootstrap._defer_declaration_scratch(device, (), None):
+        pass
+    assert len(drains) == 2
+
+
+def test_tp3_tuning_budget_leaves_room_for_private_operands(monkeypatch):
+    from ignition.preparation import host_memory
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (2 << 30, 96 << 30))
+    baseline = host_memory.candidate_scratch_limit(0)
+    with bootstrap._tuning_growth_scope(0, is_exl3=False, world_size=3, tight_tp3_resident=True):
+        assert host_memory.candidate_scratch_limit(0) == baseline + (384 << 20)
+    assert host_memory.candidate_scratch_limit(0) == baseline
+    with bootstrap._tuning_growth_scope(0, is_exl3=False, world_size=3, tight_tp3_resident=True, tuning_growth_mib=320):
+        assert host_memory.candidate_scratch_limit(0) == (2 << 30) - (320 << 20)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (11 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 11 << 30)
+    with bootstrap._tuning_growth_scope(0, is_exl3=False, world_size=3, tight_tp3_resident=True):
+        assert host_memory.candidate_scratch_limit(0) == 3 << 30
+    with bootstrap._tuning_growth_scope(0, is_exl3=False, world_size=3, tight_tp3_resident=True, tuning_growth_mib=320):
+        assert host_memory.candidate_scratch_limit(0) == 3 << 30
 
 
 def test_deepseek41_vision_scratch_rows_share_max_capacity_storage():

@@ -345,7 +345,13 @@ def test_deepseek41_trellismx_planning_for_2p35bpw_and_3bpw_without_env_vars(tmp
             assert ws in off_only.filter_world_sizes((1, 2, 3, 4, 6), ctx_off)
             assert off_only.adjust_headroom_bytes(4 << 30, ctx_off) == 4 << 30
             est = RECIPE.weights_bytes(tmx_ckpt, ws, off_only)
-            expected = RECIPE.base_weights_bytes(tmx_ckpt, ws, off_only.speculation) - sidecar_bytes // ws
+            pol_off = off_only.resolve_policy(world_size=ws, trellismx=True)
+            assert pol_off.memory.host_offload_bytes > 0
+            expected = (
+                RECIPE.base_weights_bytes(tmx_ckpt, ws, off_only.speculation)
+                - sidecar_bytes // ws
+                - pol_off.memory.host_offload_bytes
+            )
             assert est == expected
 
     # A small non-TrellisMX Checkpoint (device_bytes < 288.8 GB, trellismx_sidecar_bytes=None) must NOT be treated as TrellisMX.

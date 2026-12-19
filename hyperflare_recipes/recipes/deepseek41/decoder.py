@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
 import inspect
@@ -955,6 +956,7 @@ class Scratch:
         share_engram_residual=False,
         engram_full_projection=False,
         split_pools=None,
+        deferred_pools=(),
     ):
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)
@@ -1068,30 +1070,35 @@ class Scratch:
                     router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
                 pool_7.release_backing()
         else:
-            residual = zeros(tokens, 4, 5120)
-            pre_mix = zeros(tokens, 4, dtype=torch.float32)
-            attn_mix = zeros(tokens, 4, dtype=torch.float32)
-            attention_hc = MHCScratch.allocate(tokens, 5120, device)
-            ffn_hc = MHCScratch.allocate(tokens, 5120, device)
-            engram_residual = ffn_hc.residual if share_engram_residual else zeros(tokens, 4, 5120)
-            attention = AttentionScratch.allocate(tokens, world, device, candidate_tokens=candidate_tokens)
-            attention_output, mlp_output = zeros(tokens, 5120), zeros(tokens, 5120)
+            # Decode declarations stay backed through catalog construction, unlike split prefill pools.
+            attention_pool, expert_pool = deferred_pools or (nullcontext(), nullcontext())
+            with attention_pool:
+                residual = zeros(tokens, 4, 5120)
+                pre_mix = zeros(tokens, 4, dtype=torch.float32)
+                attn_mix = zeros(tokens, 4, dtype=torch.float32)
+                attention_hc = MHCScratch.allocate(tokens, 5120, device)
+                ffn_hc = MHCScratch.allocate(tokens, 5120, device)
+                engram_residual = ffn_hc.residual if share_engram_residual else zeros(tokens, 4, 5120)
+                attention = AttentionScratch.allocate(tokens, world, device, candidate_tokens=candidate_tokens)
+                attention_output, mlp_output = zeros(tokens, 5120), zeros(tokens, 5120)
+            # Sampling and collectives still read the target head during tuning.
             _, vocabulary = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
             hidden = zeros(samples, 5120)
             local_logits = zeros(samples, vocabulary, dtype=cls.logits_dtype)
             logits = zeros(samples, 129280, dtype=cls.logits_dtype)
-            embedding = zeros(tokens, 5120)
-            engram = EngramScratch.allocate(
-                tokens,
-                device,
-                world=world,
-                chunk_rows=engram_chunk_rows,
-                full_projection=engram_full_projection,
-            )
-            shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
-            router_logits = zeros(tokens, experts, dtype=torch.float32)
-            router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
-            routed, partial = zeros(tokens, 5120), zeros(tokens, 5120)
+            with expert_pool:
+                embedding = zeros(tokens, 5120)
+                engram = EngramScratch.allocate(
+                    tokens,
+                    device,
+                    world=world,
+                    chunk_rows=engram_chunk_rows,
+                    full_projection=engram_full_projection,
+                )
+                shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
+                router_logits = zeros(tokens, experts, dtype=torch.float32)
+                router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
+                routed, partial = zeros(tokens, 5120), zeros(tokens, 5120)
         return cls(
             embedding,
             residual,

@@ -43,6 +43,7 @@ from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import (
     QuantizedProjection,
@@ -57,7 +58,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import DSAConfig, Mistral5Config, MTPConfig
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
 
 if TYPE_CHECKING:
@@ -1379,7 +1380,22 @@ class _MTPLane(_MTPCacheWriteLane):
         )
         self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
         self.routed_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.shared_scratch = UngatedMLPScratch.allocate(rows, dim, shared_inter, device)
+        self.shared_scratch = UngatedMLPScratch.allocate(
+            rows,
+            dim,
+            shared_inter,
+            device,
+            allocate_w2_mx=(
+                workspace is not None
+                and w2_weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+                and uses_quantized_dense_activation(
+                    rows,
+                    activation_mode=activation_mode,
+                    session=session,
+                    device=device,
+                )
+            ),
+        )
         self.reduced_shared_out = (
             torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
             if self._use_disjoint_reduce
@@ -1448,6 +1464,7 @@ class _MTPLane(_MTPCacheWriteLane):
             workspace=workspace,
             clamp_scale=config.squared_relu_tanh_clamp_scale,
             activation_mode=activation_mode,
+            w2_mx=self.shared_scratch.w2_mx,
         )
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
@@ -1692,8 +1709,21 @@ class _MTPLane(_MTPCacheWriteLane):
             self.routed_normed,
             self.routed_out,
             self.shared_scratch.projected,
-            self.shared_scratch.intermediate,
+            *(
+                (self.shared_mlp.intermediate,)
+                if getattr(self.shared_mlp, "intermediate", None) is not None
+                else ()
+            ),
             self.shared_scratch.output,
+            *(
+                (
+                    self.shared_mlp.w2_mx.values,
+                    self.shared_mlp.w2_mx.scale_rows,
+                    self.shared_mlp.w2_mx.scale_mma,
+                )
+                if getattr(self.shared_mlp, "w2_mx", None) is not None
+                else ()
+            ),
             self.reduced_shared_out,
             self.output_hidden,
             self.logits_rounded,

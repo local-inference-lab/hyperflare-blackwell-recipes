@@ -178,6 +178,7 @@ class GlpSidecar:
                 raise ValueError(f"GLP layer {layer} has an invalid strength shape")
             if not bool(torch.isfinite(strength).all()):
                 raise ValueError(f"GLP layer {layer} has a non-finite strength")
+            strength = strength.expand(rank).clone()
             if not bool((strength != 0.0).any()):
                 continue
             layers[layer] = GlpLayer(store(basis), store(strength))

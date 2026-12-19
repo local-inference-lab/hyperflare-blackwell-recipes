@@ -26,22 +26,13 @@ forwards share one binary across all TP ranks without rank guards.
 from __future__ import annotations
 
 import itertools
-import math
 import weakref
 
 import torch
 import triton
 import triton.language as tl
 from b12x.attention import qsa
-from b12x.attention.qsa import (
-    STABLE_TOPK_BLOCK as _STABLE_TOPK_BLOCK,
-    launch_prepare_index_query,
-    launch_score_representatives_tiled,
-    launch_stabilize_topk,
-    launch_stage_topk_carry,
-    launch_topk_groups,
-    run_sharded_attention as _run_attention,
-)
+from b12x.attention.qsa import run_sharded_attention as _run_attention
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.collectives import PreparedAllGather, _roce
@@ -103,11 +94,6 @@ def sharded_prefill_max_rows(*, prefill_chunk_size: int, world_size: int) -> int
     ):
         return prefill_chunk_size // world_size
     return 0
-
-
-def _scratch_view(storage: torch.Tensor, *, offset_bytes: int, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-    nbytes = math.prod(shape) * dtype.itemsize
-    return storage.narrow(0, int(offset_bytes), int(nbytes)).view(dtype).view(shape)
 
 
 def _launch(kernel, grid, args, **meta):
@@ -556,6 +542,7 @@ class PreparedShardedQSA:
             mrope_interleaved=True,
             rms_norm_eps=attention.module.config.rms_norm_eps,
             score_workspace_bytes=score_ws,
+            selected_forward_fp8=False,
         )
         # Preparation examples matching exact runtime shapes & strides of the selection inputs.
         if mode == "row":
@@ -689,6 +676,10 @@ class PreparedShardedQSA:
             main_table, comp_table, out_buf, sel_buf,
             index_query, request_ids, query_positions, rope_positions, sequence_lengths,
         ) = reads
+        if index_query.ndim != 3 or index_query.shape[0] != self.local_rows:
+            raise ValueError(
+                f"sharded QSA selection requires index_query.shape[0] == {self.local_rows}, got {tuple(index_query.shape)}"
+            )
         binding = qsa.bind(
             self.select_plan,
             scratch=workspace,
@@ -711,157 +702,19 @@ class PreparedShardedQSA:
             k_descale=k_descale,
             v_descale=v_descale,
         )
-        # b12x.attention.qsa exposes no public dcp_size=1 selection-only entry, so
-        # validate the active selection operand ABI and scratch bounds before launching only the
-        # four selection kernels (prepare_q, score, topk, stabilize) on select_plan.
-        state = binding.state
-        caps = state.caps
-        if state.programs is None:
-            raise RuntimeError("sharded QSA selection requires retained native b12x programs")
-        support = state.programs.support
-        abi_operands = state.abi["operands"]
-        for name, tensor in (
-            ("index_query", index_query),
-            ("request_ids", request_ids),
-            ("rope_positions", rope_positions),
-        ):
-            descriptor = abi_operands[name]
-            expected_strides = descriptor["strides"]
-            if (
-                tensor.device != caps.device
-                or tensor.dtype != getattr(torch, descriptor["dtype"])
-                or tensor.ndim != len(expected_strides)
-                or any(
-                    size != 1 and stride != planned
-                    for size, stride, planned in zip(tensor.shape, tensor.stride(), expected_strides, strict=True)
-                )
-            ):
-                raise ValueError(
-                    f"sharded QSA {name} ABI ({tensor.dtype}, {tensor.stride()}) differs from prepared {descriptor}"
-                )
-        if (
-            query_positions.device != caps.device
-            or query_positions.dtype != torch.int64
-            or query_positions.shape != (self.local_rows,)
-            or not query_positions.is_contiguous()
-        ):
-            raise ValueError("sharded QSA query_positions must be contiguous int64 [local_rows]")
-        if (
-            sequence_lengths.device != caps.device
-            or sequence_lengths.dtype != torch.int32
-            or sequence_lengths.shape != (self.batch,)
-            or not sequence_lengths.is_contiguous()
-        ):
-            raise ValueError("sharded QSA sequence_lengths must be contiguous int32 [batch]")
-        work_rows = int(state.workspace_q_rows)
-        if work_rows != self.local_rows:
-            raise ValueError(
-                f"sharded QSA selection requires workspace_q_rows ({work_rows}) to match local_rows ({self.local_rows})"
-            )
-        group_budget = int(caps.group_budget)
-        score_chunk_groups = int(state.score_chunk_groups)
-        num_score_chunks = int(state.num_score_chunks)
-        stable_blocks = math.ceil(int(state.score_workspace_width) / _STABLE_TOPK_BLOCK)
-        stable_offset = int(state._layout.topk_offset_bytes)
-        topk_end = stable_offset + int(state._layout.topk_nbytes)
-        count_nbytes = work_rows * stable_blocks * torch.int32.itemsize
-        stable_nbytes = (
-            2 * count_nbytes
-            + work_rows * group_budget * (torch.float32.itemsize + torch.int32.itemsize)
-            + work_rows * (torch.float32.itemsize + torch.int32.itemsize)
-        )
-        if stable_offset + stable_nbytes > topk_end or topk_end > workspace.numel():
-            raise ValueError("sharded QSA scratch workspace does not cover the prepared stable-topk layout")
-        tie_counts = _scratch_view(workspace, offset_bytes=stable_offset, shape=(work_rows, stable_blocks), dtype=torch.int32)
-        stable_offset += count_nbytes
-        greater_counts = _scratch_view(workspace, offset_bytes=stable_offset, shape=(work_rows, stable_blocks), dtype=torch.int32)
-        stable_offset += count_nbytes
-        stable_values = _scratch_view(workspace, offset_bytes=stable_offset, shape=(work_rows, group_budget), dtype=torch.float32)
-        stable_offset += work_rows * group_budget * torch.float32.itemsize
-        stable_ids = _scratch_view(workspace, offset_bytes=stable_offset, shape=(work_rows, group_budget), dtype=torch.int32)
-        stable_offset += work_rows * group_budget * torch.int32.itemsize
-        thresholds = _scratch_view(workspace, offset_bytes=stable_offset, shape=(work_rows,), dtype=torch.float32)
-        stable_offset += work_rows * torch.float32.itemsize
-        greater_totals = _scratch_view(workspace, offset_bytes=stable_offset, shape=(work_rows,), dtype=torch.int32)
-
-        launch_prepare_index_query(
+        selection = qsa.select_groups(
+            binding,
             index_query=index_query,
             request_ids=request_ids,
-            norm_weight=index_q_norm,
+            query_positions=query_positions,
             rope_positions=rope_positions,
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
-            prepared_query=binding.prepared_index_query,
-            caps=caps,
-            _prepared=support,
+            sequence_lengths=sequence_lengths,
         )
-        # Match b12x QSA multi-chunk support preparation: chunk > 0 uses empty-merge fast-skip,
-        # writing radix top-k candidates into the scratch *_b buffers and updating topk_values /
-        # topk_group_ids in place so rows with eligible <= group_offset keep their prior winners.
-        final_values, final_ids = binding.topk_values, binding.topk_group_ids
-        for score_chunk in range(num_score_chunks):
-            group_offset = score_chunk * score_chunk_groups
-            group_count = min(score_chunk_groups, int(caps.max_groups) - group_offset)
-            if group_offset:
-                launch_stage_topk_carry(
-                    prior_values=binding.topk_values,
-                    eligible_counts=binding.eligible_group_counts,
-                    scores=binding.scores,
-                    group_offset=group_offset,
-                    group_budget=group_budget,
-                    skip_empty_merge=True,
-                    _prepared=support,
-                )
-            launch_score_representatives_tiled(
-                prepared_query=binding.prepared_index_query,
-                query_positions=query_positions,
-                request_ids=request_ids,
-                sequence_lengths=sequence_lengths,
-                compressed_cache=comp_k,
-                compressed_block_table=comp_table,
-                scores=binding.scores,
-                eligible_counts=binding.eligible_group_counts,
-                merge_lengths=binding.merge_lengths,
-                group_offset=group_offset,
-                group_count=group_count,
-                caps=caps,
-                reuse_eligible=bool(group_offset),
-                skip_empty_merge=bool(group_offset),
-                _prepared=support,
-            )
-            launch_topk_groups(
-                scores=binding.scores,
-                eligible_counts=binding.merge_lengths,
-                topk_values=binding.topk_values_b,
-                topk_group_ids=binding.topk_group_ids_b,
-                group_budget=group_budget,
-                skip_negative_lengths=bool(group_offset),
-                _prepared=support,
-            )
-            launch_stabilize_topk(
-                scores=binding.scores,
-                merge_lengths=binding.merge_lengths,
-                prior_ids=binding.topk_group_ids,
-                eligible_counts=binding.eligible_group_counts,
-                topk_values=binding.topk_values,
-                topk_group_ids=binding.topk_group_ids,
-                radix_topk_values=binding.topk_values_b,
-                tie_counts=tie_counts,
-                greater_counts=greater_counts,
-                stable_values=stable_values,
-                stable_ids=stable_ids,
-                thresholds=thresholds,
-                greater_totals=greater_totals,
-                group_offset=group_offset,
-                group_budget=group_budget,
-                _prepared=support,
-            )
-
         if self.mode == "row":
-            send.view(torch.int32).copy_(final_ids[:self.local_rows])
+            send.view(torch.int32).copy_(selection.group_ids)
         else:
             _pack_group_candidates_kernel[(self.local_rows,)](
-                final_ids, final_values, send.view(torch.int32), self.rank_tensor,
+                selection.group_ids, selection.scores, send.view(torch.int32), self.rank_tensor,
                 PAGE_GROUPS=COMPRESSED_PAGE_SIZE, WORLD=self.world_size, TOPK=GROUP_BUDGET,
                 num_warps=8,
             )

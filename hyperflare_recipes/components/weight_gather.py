@@ -30,6 +30,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from ignition.preparation.aot import rebase_view
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -306,7 +307,7 @@ def _precompact_wob_last_rank(source: torch.Tensor, compact_spec: tuple) -> torc
         raise ValueError(f"expected 'wob' compact_spec, got {compact_spec[0]!r}")
     _, hidden_size, _, last_o_cols, wo_b_m_tiles, _, last_k_tiles = compact_spec
     last_bytes = hidden_size * last_o_cols + wo_b_m_tiles * last_k_tiles * 512
-    dst_u8 = torch.empty((last_bytes,), dtype=torch.uint8, device=source.device)
+    dst_u8 = persistent_empty((last_bytes,), torch.uint8, source.device, alignment=_PACK_ROW_BYTES)
     _compact_last_rank_source(source, dst_u8, compact_spec)
     return dst_u8
 
@@ -2841,7 +2842,9 @@ def _prepack_pair_u8(src_vals: torch.Tensor, src_sc: torch.Tensor) -> torch.Tens
             return torch.empty(0, dtype=torch.uint8, device=src_vals.device).set_(
                 src_vals.untyped_storage(), v_off, (v_bytes + s_bytes,), (1,)
             )
-    packed_u8 = torch.empty(v_bytes + s_bytes, dtype=torch.uint8, device=src_vals.device)
+    packed_u8 = persistent_empty(
+        (v_bytes + s_bytes,), torch.uint8, src_vals.device, alignment=_PACK_ROW_BYTES
+    )
     _pack_pair_into(src_vals, src_sc, packed_u8)
     return packed_u8
 

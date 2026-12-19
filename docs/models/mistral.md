@@ -8,7 +8,8 @@
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from the model card). Default preparation targets concurrency 8 (max
   16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
-  (rectangular shapes capped at 64 tokens).
+  (rectangular shapes capped at 64 tokens; opt-in up to 7 recurrent drafts via
+  `--mtp-draft-tokens`).
 - **Backbone architecture and precision:** 72 sublayers (`n_layers=72`,
   `dim=3072`) fused into 40 blocks combining 32 Gated DeltaProduct (GDP, 24
   heads, `qk_head_dim=128`, `v_head_dim=64`, kernel size 4, 3 Householder
@@ -34,11 +35,19 @@
   and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
   gated intermediates when fused MXFP8 activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
-  Shortcut MoE blocks launch routed experts on a dedicated side stream
-  concurrently with the paired mixer and shared-expert TP all-reduces, reserving
-  collective SMs and registering each concurrent collective/expert pair with
-  the shared MoE workspace. Pass `--no-stream-overlap` to serialize routed
-  experts on the main stream. On single-host tensor-parallel topologies, prefill
+  multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
+  dedicated side stream concurrently with the paired mixer and shared-expert TP
+  all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
+  SMs during decode/verify) and registering each concurrent collective/expert
+  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
+  speculative verify (`batch * width < 16`) serialize routed experts on the
+  main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
+  while decode and larger verify batches (`batch * width >= 16`) retain
+  side-stream overlap with `max(4, sm_count // 4)` SMs reserved for the paired
+  mixer. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
+  and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
+  indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
+  stream everywhere. On single-host tensor-parallel topologies, prefill
   all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
   while decode, speculative verification, validation, and smaller prefill chunks
   use the right-sized one-shot PCIe all-reduce channel.
@@ -50,9 +59,14 @@
   omit vision weights and graphs.
 - **Speculation (MTP):** 1-layer Megatron-norm depth-3 Shortcut Latent MoE
   drafter with BF16 Sparse MQA KV cache and FP8 DSA index cache (1-token
-  shifted draft page table). Prepared speculative graphs match each batch
-  capacity with a dedicated MTP decode lane and vocabulary all-gather, and
-  match each prefill chunk and speculative verification token count with a
+  shifted draft page table), supporting opt-in recurrent drafting up to
+  `max_draft_tokens=7` while keeping `draft_tokens=3` / `token_capacity=64` as
+  the default. Speculative verification shapes share one offset-zero
+  `DecoderScratch` allocation (`verify_scratch_for`), and post-verify GDP state
+  commit/rollback overlaps with MTP absorption on a low-priority
+  `"mistral5-spec-state"` side stream. Prepared speculative graphs match each
+  batch capacity with a dedicated MTP decode lane and vocabulary all-gather,
+  and match each prefill chunk and speculative verification token count with a
   cache-write absorption lane sharing offset-zero slices of the prefill
   cache-write scratch; TP all-reduces and vocabulary all-gathers write directly
   into disjoint destination buffers without post-collective copies. On
@@ -64,9 +78,8 @@
   `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate quantized
   A16 vocabulary projection for MTP draft proposals while keeping exact
   BF16-to-FP32 target verification logits. Continuation rows persist GDP
-  recurrent and convolution state, target
-  partial KV pages, and two trailing shifted MTP KV and index pages for prefix
-  snapshot and restore.
+  recurrent and convolution state, target partial KV pages, and two trailing
+  shifted MTP KV and index pages for prefix snapshot and restore.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.

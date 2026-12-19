@@ -144,6 +144,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.ffn_packed_views3 is True
     assert p.indexer_query_rows == 3072
     assert p.engram_prefill_chunk_rows == 6144
+    assert p.precompact_wob_mode == "off"
     assert p.engram_prefetch_blk0 == 3
     assert p.engram_cute_blocks4 is True
     assert p.fused_post_engram_halfa is True
@@ -322,7 +323,13 @@ def test_trellismx_resident_and_offload_policies_tp123():
         trellismx=True,
         tiered_offload=False,
     )
-    assert pol_tp3.memory.embed_host is False
+    assert pol_tp3.memory.embed_host is True
+    assert pol_tp3.memory.vision_host is True
+    assert pol_tp3.memory.vision_stage is True
+    assert pol_tp3.memory.vision_arena_host is True
+    assert pol_tp3.memory.markov_embed_host is True
+    assert pol_tp3.memory.engram_staging_host is True
+    assert pol_tp3.memory.admission_histogram_host is True
     assert pol_tp3.memory.zero_rep_attention is False
     assert pol_tp3.memory.share_engram_token_map is True
     assert pol_tp3.memory.trim_vocab_gather is True
@@ -555,7 +562,7 @@ def test_row_shard_splits_and_pinned_qproj_plans():
     assert mid32["qkv_a"]["split_k_slices"] == 5 and mid32["q_b"]["tile_m"] == 32
     assert mid96["qkv_a"]["split_k_slices"] == 4 and mid96["q_b"]["tile_m"] == 128
 
-    assert default_tp3_skip_suffix(7680) == (3072, 4608, 6144, 7680)
+    assert default_tp3_skip_suffix(7680) == (3072, 4608, 7680)
     assert default_tp3_skip_suffix(18432) == (18432,)
 
 

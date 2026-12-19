@@ -15,7 +15,10 @@ from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components import side_streams, sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
-from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
+from hyperflare_recipes.components.dense_epilogues import (
+    SWIGLU_QUANT_MIN_AUTO_ROWS,
+    uses_quantized_dense_activation,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
@@ -30,7 +33,7 @@ from .gdp import (
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
@@ -271,6 +274,8 @@ class DecoderScratch:
         world_size: int = 1,
         logit_rows: int | None = None,
         compute_logits: bool = True,
+        allocate_w2_mx: bool = False,
+        allocate_intermediate: bool | None = None,
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
@@ -304,6 +309,8 @@ class DecoderScratch:
             dim,
             config.hidden_dim // world_size,
             device,
+            allocate_w2_mx=allocate_w2_mx,
+            allocate_intermediate=allocate_intermediate,
         )
         reduced_dense_ffn = (
             dense_ffn.output
@@ -334,8 +341,131 @@ class DecoderScratch:
             sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
-            moe=LatentMoEScratch.allocate(tokens, dim, config.moe, device, world_size=world_size),
+            moe=LatentMoEScratch.allocate(
+                tokens,
+                dim,
+                config.moe,
+                device,
+                world_size=world_size,
+                allocate_w2_mx=allocate_w2_mx,
+                allocate_intermediate=allocate_intermediate,
+            ),
         )
+
+    def rows(self, tokens: int, *, logit_rows: int | None = None) -> DecoderScratch:
+        """Return an offset-zero prefix view of this scratch for a smaller token capacity."""
+        if type(tokens) is not int or not 0 < tokens <= self.embed_out.shape[0]:
+            raise ValueError("DecoderScratch rows exceed allocated capacity")
+        same_sel = self.selected_hidden is self.final_hidden
+        final_h = self.final_hidden[:tokens]
+        if logit_rows is None:
+            if same_sel:
+                sel_h = final_h
+                eff_logit_rows: int | None = tokens
+            else:
+                sel_h = self.selected_hidden
+                eff_logit_rows = None
+        else:
+            if type(logit_rows) is not int or not 0 < logit_rows <= self.selected_hidden.shape[0]:
+                raise ValueError("DecoderScratch logit_rows exceed allocated capacity")
+            sel_h = final_h[:logit_rows] if same_sel else self.selected_hidden[:logit_rows]
+            eff_logit_rows = logit_rows
+
+        if eff_logit_rows is None:
+            local_logits = self.local_logits
+            logits = self.logits
+        else:
+            local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]
+            if self.logits is None:
+                logits = None
+            elif self.logits is self.local_logits:
+                logits = local_logits
+            else:
+                logits = self.logits[:eff_logit_rows]
+
+        return DecoderScratch(
+            embed_out=self.embed_out[:tokens],
+            streams=self.streams[:tokens],
+            mixer_in=self.mixer_in[:tokens],
+            mixer_mx=self.mixer_mx.rows(tokens),
+            shortcut_in=self.shortcut_in[:tokens],
+            ffn_in=self.ffn_in[:tokens],
+            ffn_mx=self.ffn_mx.rows(tokens),
+            final_hidden=final_h,
+            selected_hidden=sel_h,
+            local_logits=local_logits,
+            logits=logits,
+            gdp=self.gdp.rows(tokens),
+            sparse_mqa=self.sparse_mqa.rows(tokens),
+            dense_ffn=self.dense_ffn.rows(tokens),
+            reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
+            moe=self.moe.rows(tokens),
+        )
+
+
+def decoder_weights_support_fused_w2_mxfp8(
+    weights: Mistral5Weights,
+    device: torch.device | str,
+) -> bool:
+    """Return True when every dense FFN and shared-expert w2 in ``weights`` supports fused MXFP8."""
+    if torch.device(device).type != "cuda":
+        return False
+    world_size = int(weights.shard.world_size)
+    dense_width = int(weights.config.hidden_dim) // world_size
+    shared_width = int(weights.config.moe.shared_intermediate_dim) // world_size
+    for block in weights.blocks:
+        ffn = block.ffn
+        if isinstance(ffn, UngatedMLPWeights):
+            if not w2_weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
+                return False
+        elif isinstance(ffn, LatentMoEWeights):
+            if not w2_weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
+                return False
+    return True
+
+
+def decoder_gdp_gated_scratch_flags(
+    weights: Mistral5Weights,
+    min_tokens: int,
+    max_tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None,
+) -> tuple[bool, bool]:
+    """Return ``(include_mxfp8_gdp_gated, include_bf16_gdp_gated)`` for a shared decoder scratch."""
+    gdp_blocks = [b for b in weights.blocks if b.spec.is_gdp]
+    if not gdp_blocks:
+        return False, True
+    any_mxfp8 = any(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+    all_mxfp8 = all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+    include_mxfp8 = any_mxfp8 and _should_emit_fused_mxfp8(
+        max_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    all_fused = all_mxfp8 and _should_emit_fused_mxfp8(
+        min_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    return include_mxfp8, not all_fused
+
+
+def _decoder_moe_reserve_sms(
+    *,
+    stream_overlap: bool,
+    mode: str,
+    device: torch.device,
+    collective_sms: int,
+) -> int:
+    """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
+    if stream_overlap and mode != "prefill" and device.type == "cuda":
+        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        return max(collective_sms, max(4, sm_count // 4))
+    return collective_sms
 
 
 @dataclass
@@ -427,10 +557,28 @@ class PreparedMistral5Decoder:
             raise ValueError(
                 f"Decoder runtime world_size={self.world_size} disagrees with weights shard TP={weights.shard.world_size}"
             )
-        moe_reserve_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
-        if moe_reserve_sms > 0 and isinstance(moe_workspace, ScratchArena):
-            moe_workspace.require_reserve_sms(moe_reserve_sms)
+        collective_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
+        if collective_sms > 0 and isinstance(moe_workspace, ScratchArena):
+            moe_workspace.require_reserve_sms(collective_sms)
+        # During decode/verify, persistent routed MoE is memory-bandwidth-bound while
+        # concurrent mixer kernels need SM headroom to avoid CTA starvation & L2 thrashing.
+        moe_reserve_sms = _decoder_moe_reserve_sms(
+            stream_overlap=self.stream_overlap,
+            mode=self.mode,
+            device=self.device,
+            collective_sms=collective_sms,
+        )
 
+        allocate_w2_mx = (
+            workspace is not None
+            and decoder_weights_support_fused_w2_mxfp8(weights, self.device)
+            and uses_quantized_dense_activation(
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
+        )
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         use_fused_mxfp8 = _should_emit_fused_mxfp8(
             self.tokens,
@@ -457,6 +605,7 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
+                allocate_w2_mx=allocate_w2_mx,
                 gather_logits=self.gather_logits,
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
@@ -480,7 +629,7 @@ class PreparedMistral5Decoder:
             HIDDEN_SIZE=config.dim,
             NUM_STREAMS=config.wide_residual.num_residuals,
             BLOCK_SIZE=expand_block,
-            num_warps=_num_warps_for_block(expand_block),
+            num_warps=_num_warps_for_block(expand_block, self.tokens),
         )
         self._expand_compiled = prepare_triton(
             _expand_embedding_kernel,
@@ -654,6 +803,7 @@ class PreparedMistral5Decoder:
                         clamp_scale=config.squared_relu_tanh_clamp_scale,
                         activation_mode=activation_mode,
                         encoded=ffn_mx_rows if ffn_emit_mxfp8 else None,
+                        w2_mx=self.scratch.dense_ffn.w2_mx,
                     )
                     if self.world_size > 1:
                         dense_ffn_all_reduce = PreparedAllReduce(
@@ -994,10 +1144,12 @@ class PreparedMistral5Decoder:
         return logits, final_hidden
 
     def close(self) -> None:
-        """Deregister side-stream closures so deleted decoders release pinned MoE weights."""
+        """Deregister side-stream closures so deleted decoders release pinned MoE and MQA tasks."""
         for block in self.blocks:
             if block.routed_task is not None:
                 block.routed_task.close()
+            if hasattr(block.mixer, "close"):
+                block.mixer.close()
 
     def __call__(
         self,

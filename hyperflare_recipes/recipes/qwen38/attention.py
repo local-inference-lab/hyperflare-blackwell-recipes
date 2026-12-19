@@ -459,7 +459,8 @@ class PreparedAttention:
                         q_heads=self.q_heads, kv_heads=self.kv_heads,
                         mrope_sections=(11, 11, 10), mrope_interleaved=True,
                         rms_norm_eps=module.config.rms_norm_eps,
-                        score_workspace_bytes=score_workspace)
+                        score_workspace_bytes=score_workspace,
+                        selected_forward_fp8=False)
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}

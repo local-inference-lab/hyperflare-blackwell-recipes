@@ -440,6 +440,52 @@ def test_glp_weight_loader_rejects_mixed_steering_modes() -> None:
         )
 
 
+def test_glp_loader_normalizes_scalar_strengths_for_template_sharing(tmp_path, monkeypatch) -> None:
+    parsed = _parsed_glp()
+    parsed["alphas"][1] = [2.0]
+    _install_reader(monkeypatch, parsed)
+    sidecar = GlpSidecar.load(tmp_path / "vector.gguf", torch.device("cpu"), hidden_size=3, layer_count=40)
+    assert {layer: value.strength.shape for layer, value in sidecar.layers.items()} == {
+        1: (2,),
+        39: (2,),
+    }
+    torch.testing.assert_close(sidecar.layers[1].strength, torch.tensor([2.0, 2.0]))
+
+
+def test_glp_monolithic_signature_uses_the_decoder_start_boundary() -> None:
+    from hyperflare_recipes.recipes.deepseek41.staged import _row_shard_monolithic_boundary
+
+    boundary = SimpleNamespace(glp_fold=object())
+    decoder = SimpleNamespace(
+        weights=SimpleNamespace(config=SimpleNamespace(decoder_start=20)),
+        layers=[None] * 20 + [SimpleNamespace(boundary=boundary)],
+        encoder_boundary=None,
+    )
+    assert _row_shard_monolithic_boundary(decoder) is boundary
+
+
+def test_glp_row_shard_stem_requires_scale_metadata() -> None:
+    from hyperflare_recipes.recipes.deepseek41.staged import _RowShardStemStage
+
+    metadata = SimpleNamespace(steering_scale=None)
+
+    class _Batch:
+        def validate(self):
+            return None, True
+
+        def begin(self, _validation, *, present):
+            assert present
+            return metadata
+
+    stage = object.__new__(_RowShardStemStage)
+    stage.batch = _Batch()
+    stage.validation = lambda value: value
+    stage._publish_grammar = False
+    stage.decoder = SimpleNamespace(weights=SimpleNamespace(steering=None, glp=object()))
+    with pytest.raises(ValueError, match="requires per-token scale metadata"):
+        stage()
+
+
 def test_glp_builder_materializes_the_next_layers_start_fold(monkeypatch) -> None:
     from hyperflare_recipes.components.paged_batch import Metadata
     from hyperflare_recipes.recipes.deepseek41 import decoder

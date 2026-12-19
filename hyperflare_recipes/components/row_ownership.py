@@ -2,8 +2,10 @@
 """Prepare exact candidate transport and byte-preserving row-owner broadcasts."""
 
 from dataclasses import dataclass
+import importlib
 import inspect
 import itertools
+import sys
 import weakref
 
 import torch
@@ -28,7 +30,13 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components.collectives import (
     PreparedAllReduce,
+    _ACTIVE_CAPTURE_DEPTH as _ACTIVE_CAPTURE_DEPTH,
+    _capture_accepts_stream as _capture_accepts_stream,
     _row_shard_capacity_bytes,
+    _run_sm_p2p_all_gather as _run_owned_row_allgather,
+    _runtime_in_capture_context as _runtime_in_capture_context,
+    _sm_p2p_all_gather,
+    enter_runtime_capture as enter_runtime_capture,
     row_shard_surfaces,
 )
 from ignition.preparation.tuning import declare, register_finalizer
@@ -74,8 +82,40 @@ def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
     )
 
 
+_SM_ALLGATHER_COMPILE_ENTRYPOINT = (
+    "b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather"
+)
+
+
 def _sm_p2p_allgather_cls():
     return getattr(pcie, "SmP2PAllGather", None) or getattr(pcie, "PCIeSmP2PAllGather", None)
+
+
+def _dcp_kv_reconstruct_cls():
+    cls = getattr(pcie, "DcpKvReconstruct", None) or getattr(pcie, "PCIeDCPKVReconstruct", None)
+    if cls is not None:
+        return cls
+    mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+    return None if mod is None else getattr(mod, "PCIeDCPKVReconstruct", None)
+
+
+def _sm_allgather_compile_entrypoint_available() -> bool:
+    """Return True when the CuTe-DSL SM-P2P AllGather compile entrypoint is importable."""
+    module_name, _, attr_name = _SM_ALLGATHER_COMPILE_ENTRYPOINT.partition(":")
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return False
+    fn = getattr(mod, attr_name, None)
+    if not callable(fn):
+        return False
+    try:
+        inspect.signature(fn).bind_partial(world_size=2, rank=0, threads=128, device_index=0)
+    except TypeError:
+        return False
+    except ValueError:
+        return True
+    return True
 
 
 def _is_sm_p2p_allgather_runtime(runtime) -> bool:
@@ -160,6 +200,26 @@ def _owned_row_allgather_runtime_error(
     if shard_bytes > shard_cap:
         return (
             f"owned-row allgather shard bytes ({shard_bytes}) exceeds runtime shard_capacity ({shard_cap})",
+            None,
+        )
+    for cls in (_sm_p2p_allgather_cls(), _dcp_kv_reconstruct_cls()):
+        if cls is not None and isinstance(runtime, cls) and not hasattr(runtime, "_capture_context_depth"):
+            return (
+                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
+                "cannot safely decide whether to enter runtime.capture()",
+                None,
+            )
+    sm_cls = _sm_p2p_allgather_cls()
+    rt_device = getattr(runtime, "device", None)
+    if (
+        sm_cls is not None
+        and isinstance(runtime, sm_cls)
+        and rt_device is not None
+        and torch.device(rt_device).type == "cuda"
+        and not _sm_allgather_compile_entrypoint_available()
+    ):
+        return (
+            f"owned-row allgather requires compile entrypoint {_SM_ALLGATHER_COMPILE_ENTRYPOINT}",
             None,
         )
     return (None, shard_cap)
@@ -250,6 +310,7 @@ def _owned_row_allgather_plan(
     dtype: torch.dtype,
     shard_capacity: int,
     device,
+    prepare_kernel=None,
 ):
     sm_cls = _sm_p2p_allgather_cls()
     is_cuda_sm = (
@@ -292,7 +353,7 @@ def _owned_row_allgather_plan(
             return ()
         return (
             CompileJob.create(
-                "b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather",
+                _SM_ALLGATHER_COMPILE_ENTRYPOINT,
                 world_size=int(runtime.world_size),
                 rank=int(runtime.rank),
                 threads=threads,
@@ -301,7 +362,10 @@ def _owned_row_allgather_plan(
         )
 
     def materialize(_selection, _detected):
-        runtime.prepare_kernel()
+        if prepare_kernel is not None:
+            prepare_kernel()
+        elif getattr(runtime, "_prepared_launcher", None) is None:
+            runtime.prepare_kernel()
         if use_cuda_sm_compile_job:
             launcher = getattr(runtime, "_prepared_launcher", None)
             if launcher is None:
@@ -325,62 +389,62 @@ def _owned_row_allgather_plan(
     )
 
 
-_ACTIVE_CAPTURE_RUNTIMES: set[int] = set()
 _SESSION_PREPARED_RUNTIMES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def _register_prepare_kernel_once(session, runtime) -> None:
-    """Register ``runtime.prepare_kernel`` at most once per ``(session, runtime)``."""
-    if session is None:
-        register_finalizer(None, runtime.prepare_kernel)
-        return
-    try:
-        seen = _SESSION_PREPARED_RUNTIMES.get(session)
-        if seen is None:
-            seen = weakref.WeakSet()
-            _SESSION_PREPARED_RUNTIMES[session] = seen
-        if runtime in seen:
+class _PrepareKernelGate:
+    """Invoke ``runtime.prepare_kernel()`` at most once across plan materialization and finalization."""
+
+    def __init__(self, runtime) -> None:
+        self.runtime = runtime
+        self.prepared = False
+        self.registered = False
+
+    def __call__(self) -> None:
+        if self.prepared:
             return
-        seen.add(runtime)
+        if getattr(self.runtime, "_prepared_launcher", None) is not None:
+            self.prepared = True
+            return
+        self.runtime.prepare_kernel()
+        self.prepared = True
+
+
+def _get_prepare_kernel_gate(session, runtime) -> _PrepareKernelGate:
+    """Return a shared ``_PrepareKernelGate`` per ``(session, runtime)`` when weakrefable."""
+    if session is None:
+        return _PrepareKernelGate(runtime)
+    try:
+        gates = _SESSION_PREPARED_RUNTIMES.get(session)
+        if gates is None:
+            gates = weakref.WeakKeyDictionary()
+            _SESSION_PREPARED_RUNTIMES[session] = gates
+        gate = gates.get(runtime)
+        if gate is None:
+            gate = _PrepareKernelGate(runtime)
+            gates[runtime] = gate
+        return gate
     except TypeError:
-        pass
-    register_finalizer(session, runtime.prepare_kernel)
+        return _PrepareKernelGate(runtime)
 
 
-def _runtime_in_capture_context(runtime) -> bool:
-    """Return True when ``runtime`` is already inside an active channel capture context."""
-    if id(runtime) in _ACTIVE_CAPTURE_RUNTIMES:
-        return True
-    if hasattr(runtime, "_capture_context_depth"):
-        return int(runtime._capture_context_depth) > 0
-    sm_cls = _sm_p2p_allgather_cls()
-    if sm_cls is not None and isinstance(runtime, sm_cls):
-        raise RuntimeError(
-            "SmP2PAllGather is missing capture-state attribute '_capture_context_depth'; "
-            "cannot safely decide whether to enter runtime.capture()"
-        )
-    return False
-
-
-def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor) -> None:
-    capture = getattr(runtime, "capture", None)
-    # Enter runtime.capture() when recording a CUDA graph outside an outer capture context
-    # (SmP2PAllGather.capture() is non-reentrant until a public plan/capture contract lands).
-    if (
-        source.is_cuda
-        and torch.cuda.is_current_stream_capturing()
-        and callable(capture)
-        and not _runtime_in_capture_context(runtime)
-    ):
-        rt_id = id(runtime)
-        _ACTIVE_CAPTURE_RUNTIMES.add(rt_id)
-        try:
-            with capture():
-                runtime.all_gather_to_dst(source, out=out)
-        finally:
-            _ACTIVE_CAPTURE_RUNTIMES.discard(rt_id)
-    else:
-        runtime.all_gather_to_dst(source, out=out)
+def _register_prepare_kernel_once(
+    session,
+    runtime,
+    *,
+    gate: _PrepareKernelGate | None = None,
+) -> _PrepareKernelGate:
+    """Register ``runtime.prepare_kernel`` at most once per ``(session, runtime)``."""
+    resolved = _get_prepare_kernel_gate(session, runtime) if gate is None else gate
+    if resolved.registered:
+        return resolved
+    resolved.registered = True
+    try:
+        register_finalizer(session, resolved)
+    except Exception:
+        resolved.registered = False
+        raise
+    return resolved
 
 
 @torch.library.custom_op("flare::owned_row_allgather", mutates_args=("out",))
@@ -396,7 +460,8 @@ def _owned_row_allgather_op(
     if out.is_cuda and _is_concrete_tensor(out) and (int(out.data_ptr()) % 16) != 0:
         raise ValueError("owned-row allgather requires 16-byte aligned CUDA output pointer")
     operation = _AG_OWNERS[handle]
-    _run_owned_row_allgather(operation.runtime, source, out=out)
+    plan = operation.plan if getattr(operation, "_uses_owner_plan", False) else None
+    _run_owned_row_allgather(operation.runtime, source, out=out, plan=plan)
 
 
 @_owned_row_allgather_op.register_fake
@@ -621,6 +686,62 @@ class PreparedOwnedRowAllGather:
             self._gather_staging = staging_2d.view(*staging_shape)
         else:
             self._gather_staging = None
+        staging = self._gather_staging
+        has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
+        use_native_owner_plan = (
+            _sm_p2p_all_gather(runtime)
+            and has_group
+            and callable(getattr(pcie, "owner_query_from_runtime", None))
+        )
+        self._uses_owner_plan = use_native_owner_plan
+        if use_native_owner_plan:
+            staged_example = (
+                staging
+                if staging is not None
+                else output.view(self.world, self.owner_rows, self.cols)
+            )
+            query = pcie.owner_query_from_runtime(
+                runtime,
+                surface="SmP2PAllGather.all_gather_to_dst",
+                call={"inp": source, "out": staged_example},
+            )
+            self.plan = pcie.owner_plan(query, runtime=runtime)
+
+            def prepare_native(state):
+                call = pcie.owner_prepared_call(state, inp=source, out=staged_example)
+                return PreparedCall(
+                    run=call.run,
+                    output=output,
+                    capture_safe=call.capture_safe,
+                    capture_context=call.capture_context,
+                    owners=(*call.owners, output),
+                )
+
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=prepare_native,
+                        collective=_owned_row_allgather_collective(
+                            runtime,
+                            key=name,
+                            device=source.device,
+                            require_group=coordinator is not None,
+                        ),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+            self.handle = next(_AG_HANDLES)
+            _AG_OWNERS[self.handle] = self
+            return
+
+        prepare_gate = (
+            _get_prepare_kernel_gate(session, runtime)
+            if torch.device(source.device).type == "cuda"
+            else None
+        )
         self.plan = _owned_row_allgather_plan(
             runtime,
             rows=self.rows,
@@ -629,8 +750,8 @@ class PreparedOwnedRowAllGather:
             dtype=output.dtype,
             shard_capacity=shard_cap,
             device=source.device,
+            prepare_kernel=prepare_gate,
         )
-        staging = self._gather_staging
 
         def prepare(state):
             staged = (
@@ -662,8 +783,8 @@ class PreparedOwnedRowAllGather:
             ),
             coordinator=coordinator,
         )
-        if torch.device(source.device).type == "cuda":
-            _register_prepare_kernel_once(session, runtime)
+        if prepare_gate is not None:
+            _register_prepare_kernel_once(session, runtime, gate=prepare_gate)
         self.handle = next(_AG_HANDLES)
         _AG_OWNERS[self.handle] = self
 
