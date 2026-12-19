@@ -48,7 +48,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
         ratio = (pool.geometry.layers[layer].ratio if hasattr(pool, "geometry")
                  else pool.config.text["compress_ratios"][layer])
         regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
-            tokens_per_record=ratio))
+            tokens_per_record=ratio, replicated=True))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})

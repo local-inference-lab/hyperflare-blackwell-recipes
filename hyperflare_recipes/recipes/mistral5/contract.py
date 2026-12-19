@@ -81,7 +81,7 @@ def prepare(
     )
 
     kv_regions = [
-        c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_KEY_VALUE)
+        c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_KEY_VALUE, replicated=True)
         for name, tensor in pool.pages.items()
     ]
     regions = [
