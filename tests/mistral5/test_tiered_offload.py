@@ -303,10 +303,87 @@ def test_tiered_scratch_identity_and_bind_weights_cpu() -> None:
     assert captured["router_weights"] == (gate,)
     assert captured["router_biases"] == (bias,)
 
+    # decoder_needs_tiered_prefill_acc reads runtime.config instead of hardcoding > 8.
+    from hyperflare_recipes.recipes.mistral5.decoder import decoder_needs_tiered_prefill_acc
+    from hyperflare_recipes.recipes.mistral5.weights import LatentMoEWeights
+
+    small_rt = SimpleNamespace(config=SimpleNamespace(s_active_decode=16, max_decode_tokens=4))
+    scales_small = OffloadedLayerScales(
+        a1_gscale=ones, w1_alphas=ones, a2_gscale=ones, w2_alphas=ones,
+        num_experts=16, hidden_size=128, intermediate_size=256, layer=0,
+    )
+    scales_small.bind_runtime(small_rt)
+    moe_w = object.__new__(LatentMoEWeights)
+    object.__setattr__(moe_w, "experts", scales_small)
+    tiered_weights = SimpleNamespace(
+        config=SimpleNamespace(moe=SimpleNamespace(num_experts_per_tok=4)),
+        blocks=(SimpleNamespace(spec=SimpleNamespace(is_moe=True), ffn=moe_w),),
+    )
+    assert decoder_needs_tiered_prefill_acc(tiered_weights, 4, mode="decode") is False
+    assert decoder_needs_tiered_prefill_acc(tiered_weights, 5, mode="decode") is True
+    assert decoder_needs_tiered_prefill_acc(tiered_weights, 1, mode="prefill") is True
+
+    # --offload-predictor-weights is uniformly rejected across TP1 and TP>=2.
+    from dataclasses import replace as dc_replace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    flash_ckpt = next(c for c in RECIPE.checkpoints if c.alias == "nemochonk-flash")
+    params_with_pw = dc_replace(
+        RECIPE.parameters,
+        tiered_moe_offload=dc_replace(
+            RECIPE.parameters.tiered_moe_offload,
+            enabled=True,
+            predictor_weights="/tmp/fake-predictor.safetensors",
+        ),
+    )
+    for ws in (1, 2):
+        with pytest.raises(UsageError, match="--offload-predictor-weights"):
+            params_with_pw.validate(ParameterContext(checkpoint=flash_ckpt, world_size=ws))
+
 
 # ---------------------------------------------------------------------------
 # SM120 CUDA parity, inactive-row, eviction, and 0-alloc CUDA-graph tests
 # ---------------------------------------------------------------------------
+
+
+@CUDA
+def test_logit_bias_router_excludes_nan_entries() -> None:
+    """NaN routing logits or biases must be excluded from top-k rather than winning selection and zeroing weights."""
+    from hyperflare_recipes.components.moe import RouterScratch
+    from hyperflare_recipes.recipes.mistral5.moe import _PreparedLogitBiasRouter
+
+    device = torch.device("cuda", 0)
+    tokens, num_experts, top_k = 3, 16, 4
+    logits = torch.arange(num_experts, device=device, dtype=torch.bfloat16).unsqueeze(0).repeat(tokens, 1) * 0.1
+    bias = torch.zeros(num_experts, device=device, dtype=torch.float32)
+    # Row 0: NaN logit at expert 2; Row 1: NaN bias at expert 5; Row 2: clean finite row.
+    logits[0, 2] = float("nan")
+    bias_row1 = bias.clone()
+    bias_row1[5] = float("nan")
+
+    routes = RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k)
+    router = _PreparedLogitBiasRouter(
+        logits,
+        routes,
+        routed_scaling_factor=1.0,
+        correction_bias=bias,
+    )
+    router(logits)
+    torch.cuda.synchronize()
+    assert 2 not in routes.ids[0].tolist(), f"NaN logit expert 2 selected: {routes.ids[0].tolist()}"
+    assert torch.isfinite(routes.weights[0]).all() and float(routes.weights[0].sum()) > 0.99
+
+    router_bias_nan = _PreparedLogitBiasRouter(
+        logits,
+        routes,
+        routed_scaling_factor=1.0,
+        correction_bias=bias_row1,
+    )
+    router_bias_nan(logits)
+    torch.cuda.synchronize()
+    assert 5 not in routes.ids[1].tolist(), f"NaN bias expert 5 selected: {routes.ids[1].tolist()}"
+    assert torch.isfinite(routes.weights[1]).all() and float(routes.weights[1].sum()) > 0.99
 
 
 def _build_synthetic_mxfp4_experts(

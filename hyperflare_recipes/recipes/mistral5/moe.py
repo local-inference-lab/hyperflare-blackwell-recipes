@@ -64,11 +64,12 @@ def _logit_bias_sigmoid_topk_kernel(
     logits = tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
     bias = tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
     keys = logits + bias
-    keys = tl.where(keys != keys, float("inf"), keys)
-    bits = keys.to(tl.int32, bitcast=True)
+    valid_key = col_mask & (keys == keys)
+    safe_keys = tl.where(valid_key, keys, float("-inf"))
+    bits = safe_keys.to(tl.int32, bitcast=True)
     ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
     packed = (ordered.to(tl.int64) << 32) | (BLOCK_E - 1 - cols).to(tl.int64)
-    packed = tl.where(col_mask, packed, _INT64_MIN)
+    packed = tl.where(valid_key, packed, _INT64_MIN)
 
     topk_ids = tl.zeros((BLOCK_K,), dtype=tl.int32)
     for k in tl.static_range(TOP_K):

@@ -143,10 +143,16 @@
   `--mtp-draft-tokens`, `--speculative-token-capacity`).
 - **Qualification:** `nemochonk-nano` is presently qualified on single-host
   SM120 at TP1 and TP2 (text, Pixtral vision, and depth-3 MTP core export and
-  live `flare run` serving). `nemochonk-flash` TP4 export and live `flare run`
-  serving passed on single-host SM120 (4x RTX PRO 6000 Blackwell) with both
+  live `flare run` serving), and TP1 tiered MoE offload (`--enable-offload
+  --offload-only --gdp-quantization mxfp8`) is qualified on single-host SM120.
+  `nemochonk-flash` resident TP4 export and live `flare run` serving passed on
+  single-host SM120 (4x RTX PRO 6000 Blackwell) with both
   `--autotune-effort off` and `--autotune-effort default` (text, Pixtral vision,
   parallel tool calling, depth-3 MTP, and 7,241-token prefix-cache restore;
-  `ulimit -Sn >= 1144` required during TP4 core assembly). Nano TP4, Flash TP8,
-  cross-node RoCE TP, and SM103/SM121 execution are declared but unqualified
+  `ulimit -Sn >= 1144` required during TP4 core assembly). `nemochonk-flash`
+  tiered MoE offload (`--enable-offload --offload-only --gdp-quantization mxfp8`)
+  is qualified on single-host SM120 at TP1 and TP2 (1x and 2x RTX PRO 5000
+  72GB Blackwell with Pixtral vision, resident MTP, and 1,052,672-token KV
+  cache). Nano TP4, Nano TP2 offload, Flash TP8, cross-node RoCE TP, and
+  SM103/SM121 resident and offload execution are declared but unqualified
   (tracked in [`docs/TODO.txt`](../TODO.txt)).

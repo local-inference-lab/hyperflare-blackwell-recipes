@@ -265,13 +265,14 @@ class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
     """Checkpoint-aware tiered MoE offload weight budgeting for Mistral 5 Nano and Flash."""
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        if not self.enabled:
-            return weights_bytes
-        if not self.offload_only and getattr(context, "command", None) == "export":
-            return weights_bytes
-        offloaded = _FLASH_OFFLOADED_EXPERT_BYTES if _is_flash_checkpoint(context.checkpoint) else _NANO_OFFLOADED_EXPERT_BYTES
-        world = getattr(context, "world_size", None)
-        return max(0, weights_bytes - offloaded // (1 if world is None else max(1, world)))
+        offloaded = (
+            _FLASH_OFFLOADED_EXPERT_BYTES
+            if _is_flash_checkpoint(context.checkpoint)
+            else _NANO_OFFLOADED_EXPERT_BYTES
+        )
+        return TieredMoeOffloadParameters.adjust_weights_bytes(
+            replace(self, offloaded_expert_bytes=offloaded), weights_bytes, context
+        )
 
 
 @dataclass(frozen=True)
@@ -289,7 +290,8 @@ class Mistral5Parameters(RecipeParameters):
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
     tiered_moe_offload: TieredMoeOffloadParameters = _Mistral5OffloadParameters(
-        offloaded_expert_bytes=_FLASH_OFFLOADED_EXPERT_BYTES,
+        # Resolved dynamically per checkpoint in _Mistral5OffloadParameters.adjust_weights_bytes.
+        offloaded_expert_bytes=0,
         default_multi_gpu_predictor="none",
         default_draft_tokens=3,
         default_speculative_token_capacity=8,
@@ -307,6 +309,11 @@ class Mistral5Parameters(RecipeParameters):
                     f"(hidden={hidden_size}, wqkv_gate_rows={qkv_rows}, wo_cols={o_cols} at TP{context.world_size})"
                 )
         if self.tiered_moe_offload.enabled:
+            if self.tiered_moe_offload.predictor_weights is not None:
+                raise UsageError(
+                    "--offload-predictor-weights is not supported for Mistral 5 "
+                    "(Shortcut MoE uses exact pre-mixer demand fetch)"
+                )
             resolved_mode = self.tiered_moe_offload.resolved_predictor_mode(world_size=context.world_size)
             if resolved_mode != "none":
                 raise UsageError(
@@ -366,9 +373,16 @@ def prepare(
         retain_graphs=retain_graphs,
     )
     if plan.parameters.tiered_moe_offload.enabled:
+        import json
+        from pathlib import Path
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
-        model_tag = "mistral5-flash" if _is_flash_checkpoint(plan.checkpoint) else RECIPE.name
+        is_flash = _is_flash_checkpoint(plan.checkpoint)
+        params_path = Path(snapshot) / "params.json"
+        if not is_flash and params_path.is_file():
+            raw_cfg = json.loads(params_path.read_text(encoding="utf-8"))
+            is_flash = int(raw_cfg.get("dim", 0)) >= _FLASH_HIDDEN_SIZE
+        model_tag = "mistral5-flash" if is_flash else RECIPE.name
         resolved_offload = TieredMoeAttachment.resolve_parameters(
             plan.parameters.tiered_moe_offload,
             model_tag=model_tag,

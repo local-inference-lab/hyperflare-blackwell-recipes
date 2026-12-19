@@ -1711,21 +1711,24 @@ class TieredMoeAttachment:
 
         No-op when offloading is disabled (never inspects ``weights``).
         """
+        def _iter_layer_children() -> Any:
+            layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+            for layer in layer_containers:
+                children = (
+                    layer.values() if isinstance(layer, Mapping)
+                    else (vars(layer).values() if hasattr(layer, "__dict__") else ())
+                )
+                yield from children
+
         if not self.enabled:
             if self.slab_packer is not None:
                 from b12x.moe import fused_moe
 
                 resident: list[fused_moe.PreparedExperts] = []
-                layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
-                for layer in layer_containers:
-                    children = (
-                        layer.values() if isinstance(layer, Mapping)
-                        else (vars(layer).values() if hasattr(layer, "__dict__") else ())
-                    )
-                    for child in children:
-                        experts = child if isinstance(child, fused_moe.PreparedExperts) else getattr(child, "experts", None)
-                        if isinstance(experts, fused_moe.PreparedExperts):
-                            resident.append(experts)
+                for child in _iter_layer_children():
+                    experts = child if isinstance(child, fused_moe.PreparedExperts) else getattr(child, "experts", None)
+                    if isinstance(experts, fused_moe.PreparedExperts):
+                        resident.append(experts)
                 assert self.config is not None
                 if len(resident) != self.config.num_layers:
                     raise ValueError(
@@ -1761,23 +1764,20 @@ class TieredMoeAttachment:
                 self.slab_packer.finalize()
             return None
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
-        layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
-        for layer in layer_containers:
-            children = vars(layer).values() if hasattr(layer, "__dict__") else ()
-            for child in children:
-                experts = getattr(child, "experts", None)
-                if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
-                    router = getattr(child, "router", None)
-                    if router is None:
-                        router = getattr(child, "gate", None)
-                    if router is None:
-                        raise ValueError(
-                            f"offloaded MoE layer {experts.layer} container lacks a 'router' or 'gate' tensor"
-                        )
-                    bias = getattr(child, "correction", None)
-                    if bias is None:
-                        bias = getattr(child, "router_biases", None)
-                    discovered.append((experts.layer, router, bias))
+        for child in _iter_layer_children():
+            experts = getattr(child, "experts", None)
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
+                router = getattr(child, "router", None)
+                if router is None:
+                    router = getattr(child, "gate", None)
+                if router is None:
+                    raise ValueError(
+                        f"offloaded MoE layer {experts.layer} container lacks a 'router' or 'gate' tensor"
+                    )
+                bias = getattr(child, "correction", None)
+                if bias is None:
+                    bias = getattr(child, "router_biases", None)
+                discovered.append((experts.layer, router, bias))
         discovered.sort(key=lambda item: item[0])
         assert self.config is not None
         if len(discovered) != self.config.num_layers:

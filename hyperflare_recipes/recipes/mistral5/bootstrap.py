@@ -91,6 +91,7 @@ from .decoder import (
     Mistral5Metadata,
     PreparedMistral5Decoder,
     decoder_gdp_gated_scratch_flags,
+    decoder_needs_tiered_prefill_acc,
     decoder_weights_have_mxfp8_inputs,
     decoder_weights_have_tiered_moe,
     decoder_weights_support_fused_w2_mxfp8,
@@ -1217,7 +1218,9 @@ class _SpeculativeContext:
             include_bf16_gdp_gated=verify_gdp_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=has_tiered_moe,
-            allocate_tiered_prefill_acc=has_tiered_moe and max_verify_tokens > 8,
+            allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
+                weights, max_verify_tokens, mode="verify"
+            ),
         )
 
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
@@ -2068,15 +2071,7 @@ def prepare_rank(
                     progress=progress,
                 ) as vision_loader:
                     vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec, shard=shard)
-        if tiered.enabled:
-            moe_ffns = tuple(block.ffn for block in weights.blocks if block.spec.is_moe)
-            tiered.bind_routers(
-                tuple(ffn.gate for ffn in moe_ffns),
-                router_biases=tuple(ffn.router_biases for ffn in moe_ffns),
-                device=device,
-                core_storage=core_storage,
-            )
-        elif tiered.shares_resident_slabs:
+        if tiered.enabled or tiered.shares_resident_slabs:
             tiered.bind_weights(weights, device=device, core_storage=core_storage)
         torch.cuda.empty_cache()
 

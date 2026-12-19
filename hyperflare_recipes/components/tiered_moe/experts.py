@@ -52,6 +52,16 @@ _P8_UNPACK_ARITY = 6
 _ENABLE_RAM_WRITEBACK_ARG_INDEX = 5
 
 
+def _sync_eager_cuda_stream(source: torch.Tensor) -> None:
+    """Drain device-side wait in eager mode before staged b12x calls cudaMemsetAsync.
+
+    Skipped under torch.compile and CUDA graph capture/replay where topological
+    node ordering already prevents Blackwell Copy-Engine head-of-line blocking.
+    """
+    if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+        torch.cuda.current_stream(source.device).synchronize()
+
+
 def _direct_pool_scratch_nbytes(specs: Any) -> int:
     """Validate that a direct-pool plan declares one byte workspace and return its size."""
     if len(specs) != 1 or specs[0].dtype != torch.uint8:
@@ -723,11 +733,7 @@ class PreparedTieredRoutedExperts:
             self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
             self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
         )
-        # In eager execution, drain the device-side wait before staged b12x calls
-        # barrier_{count,epoch}.zero_() (cudaMemsetAsync on the Copy Engine), which
-        # would otherwise head-of-line block concurrent H2D transfers on copy_stream.
-        if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
-            torch.cuda.current_stream(source.device).synchronize()
+        _sync_eager_cuda_stream(source)
         self._expand_staged_csf_scales(rt)
         if not self._is_functional:
             if (
@@ -955,8 +961,7 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
                     )
-                    if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
-                        torch.cuda.current_stream(source.device).synchronize()
+                    _sync_eager_cuda_stream(source)
                     self._expand_staged_csf_scales(rt)
                     if not self._is_functional:
                         if source is not self._bound_source:
@@ -1332,43 +1337,12 @@ class PreparedTieredRoutedExperts:
                     "bound tiled prefill PreparedTieredRoutedExperts requires a pre-allocated "
                     f"float32 prefill_acc buffer of shape {tuple(self._bound_output.shape)} on {source.device}"
                 )
-            acc = prefill_acc
-            for tile_start in range(0, E, self.s_active):
-                tile_end = min(E, tile_start + self.s_active)
-                _op_tile_prepare(
-                    rt.dir_meta, rt._state_reads, rt.device_pool,
-                    rt.active_count, rt._active_reads,
-                    rt.staging_tensors, self._layer_scales_list,
-                    ids, weights, num_valid_tokens,
-                    local_ids, local_weights,
-                    self._layer_handle, E, self.s_active, tile_start, tile_end,
-                    self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
-                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                    self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
-                )
-                if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
-                    torch.cuda.current_stream(source.device).synchronize()
-                if tile_end < E:
-                    _op_prefill_prefetch_tile(
-                        rt.dir_meta, rt._state_reads,
-                        rt.staging_tensors[0], local_ids,
-                        ids, num_valid_tokens,
-                        self._layer_handle, E, tile_end, min(E, tile_end + self.s_active),
-                        rt.cache_dir,
-                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                    )
-                self._expand_staged_csf_scales(rt)
-                part = self.staged()
-                if tile_start == 0:
-                    acc.copy_(part)
-                else:
-                    acc.add_(part)
-            self._bound_output.copy_(acc)
-            return (self._bound_output, None) if defer_join else self._bound_output
+            acc: torch.Tensor | None = prefill_acc
+        else:
+            local_ids = torch.empty_like(ids)
+            local_weights = torch.empty_like(weights)
+            acc = None
 
-        local_ids = torch.empty_like(ids)
-        local_weights = torch.empty_like(weights)
-        acc: torch.Tensor | None = None
         for tile_start in range(0, E, self.s_active):
             tile_end = min(E, tile_start + self.s_active)
             _op_tile_prepare(
@@ -1382,8 +1356,7 @@ class PreparedTieredRoutedExperts:
                 self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
             )
-            if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
-                torch.cuda.current_stream(source.device).synchronize()
+            _sync_eager_cuda_stream(source)
             if tile_end < E:
                 _op_prefill_prefetch_tile(
                     rt.dir_meta, rt._state_reads,
@@ -1394,17 +1367,29 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 )
             self._expand_staged_csf_scales(rt)
-            part = self.staged(
-                source,
-                local_ids,
-                local_weights,
-                prequant_a_values=prequant_a_values,
-                prequant_a_scales=prequant_a_scales,
-            )
-            if acc is None:
-                acc = part.float()
+            if not self._is_functional:
+                part = self.staged()
+                assert acc is not None
+                if tile_start == 0:
+                    acc.copy_(part)
+                else:
+                    acc.add_(part)
             else:
-                acc.add_(part.float())
+                part = self.staged(
+                    source,
+                    local_ids,
+                    local_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                )
+                if acc is None:
+                    acc = part.float()
+                else:
+                    acc.add_(part.float())
         assert acc is not None
+        if not self._is_functional:
+            assert self._bound_output is not None
+            self._bound_output.copy_(acc)
+            return (self._bound_output, None) if defer_join else self._bound_output
         out = acc.to(source.dtype)
         return (out, None) if defer_join else out

@@ -50,13 +50,8 @@ _FLASH_PATTERN = (
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
 )
 _FLASH_DSA_SHARING = ",".join("full" if sym == "*" else "off" for sym in _FLASH_PATTERN)
-_FLASH_INDEX_CANDIDATE = Path(
-    os.environ.get(
-        "FLARE_MISTRAL5_FLASH_INDEX",
-        "/home/luke/.gemini/antigravity-cli/brain/4b6a2b04-5143-4762-90c2-378067d595bb/scratch/"
-        "nemochonk_flash_consolidated.safetensors.index.json",
-    )
-)
+_FLASH_INDEX_ENV = os.environ.get("FLARE_MISTRAL5_FLASH_INDEX")
+_FLASH_INDEX_CANDIDATE: Path | None = Path(_FLASH_INDEX_ENV) if _FLASH_INDEX_ENV else None
 _DEFAULT_FLASH_SNAPSHOT = (
     Path.home()
     / ".cache/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview"
@@ -364,9 +359,10 @@ def test_flash_params_config_blocks_and_tp_shards_cpu() -> None:
 
 def test_flash_index_inventory_matches_100_percent() -> None:
     """Verify Flash expected_checkpoint_tensors matches all 77,432 keys of the real HF index when present."""
-    if not _FLASH_INDEX_CANDIDATE.is_file():
-        pytest.skip(f"Flash safetensors index not present at {_FLASH_INDEX_CANDIDATE}")
-    index = json.loads(_FLASH_INDEX_CANDIDATE.read_text(encoding="utf-8"))
+    index_path = _FLASH_INDEX_CANDIDATE or (_DEFAULT_FLASH_SNAPSHOT / "consolidated.safetensors.index.json")
+    if not index_path.is_file():
+        pytest.skip(f"Flash safetensors index not present at {index_path}")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
     cfg = Mistral5Config.from_dict(_flash_params_dict())
     expected = set(cfg.expected_checkpoint_tensors(include_mtp=True, include_vision=True))
     actual = set(index["weight_map"].keys())

@@ -519,6 +519,32 @@ def decoder_weights_have_tiered_moe(weights: Mistral5Weights) -> bool:
     )
 
 
+def decoder_needs_tiered_prefill_acc(
+    weights: Mistral5Weights,
+    tokens: int,
+    *,
+    mode: str = "decode",
+) -> bool:
+    """Return True when offloaded MoE blocks will enter bound tiled prefill for ``tokens``."""
+    if not decoder_weights_have_tiered_moe(weights):
+        return False
+    if mode == "prefill":
+        return True
+    for block in weights.blocks:
+        if (
+            block.spec.is_moe
+            and isinstance(block.ffn, LatentMoEWeights)
+            and bool(getattr(block.ffn.experts, "_is_offloaded_layer_scales", False))
+        ):
+            rt = getattr(block.ffn.experts, "runtime", None)
+            cfg = getattr(rt, "config", None)
+            if cfg is not None:
+                top_k = weights.config.moe.num_experts_per_tok
+                max_decode_tokens = getattr(cfg, "max_decode_tokens", 8)
+                return (tokens * top_k > cfg.s_active_decode) or (tokens > max_decode_tokens)
+    return tokens > 8
+
+
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
 
@@ -647,7 +673,7 @@ class PreparedMistral5Decoder:
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
                 allocate_mxfp8=any_mxfp8,
                 allocate_tiered_scratch=has_tiered_moe,
-                allocate_tiered_prefill_acc=has_tiered_moe and (mode == "prefill" or self.tokens > 8),
+                allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
             )
             if scratch is None
             else scratch
