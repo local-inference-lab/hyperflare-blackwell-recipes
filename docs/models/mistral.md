@@ -12,8 +12,8 @@
     237.4 GiB sharded text and draft device bytes plus 3.16 GiB TP1 / 1.64 GiB
     TP2 / 0.88 GiB TP4 / 0.50 GiB TP8 vision weights per rank (117.0 MiB
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
-    tower); 6.07 GiB draft weights; declared TP2 with tiered MoE offload, TP4,
-    or TP8).
+    tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload,
+    TP4, or TP8).
   Both variants share a 1,048,576-token context, 64-token logical pages, and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from their model cards. Default preparation targets concurrency 8
@@ -53,8 +53,9 @@
   while Sparse MQA transitions retain BF16 inputs for the DSA indexer. Passing
   `--gdp-quantization mxfp8` dynamically quantizes the GDP `wqkv_gate` and `wo`
   projections to packed MXFP8 at load time on topologies with 128-aligned
-  per-rank GDP dimensions (TP1/TP2/TP4 on Nano and TP4 on Flash; rejected at
-  TP8 where per-rank `wo` columns are not 128-aligned), keeping `w_decay_beta`,
+  per-rank GDP dimensions (TP1/TP2/TP4 on Nano and TP1/TP2/TP4 on Flash;
+  rejected at TP8 where per-rank `wo` columns are not 128-aligned), keeping
+  `w_decay_beta`,
   `conv1d`, `A_log`, `dt_bias`, and `o_norm` in native BF16/FP32, using the same
   29-token `auto` A16/quantized cutoff and fusing `PreparedGatedRMSNorm` into
   MXFP8 `wo` without storing BF16 gated intermediates when fused MXFP8
@@ -120,8 +121,9 @@
   `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Tiered MoE offload:** Passing `--enable-offload` (or `--enable-offload
-  --offload-only` on VRAM-constrained SM120/SM121 topologies such as 2x 72 GiB
-  Flash TP2) offloads the backbone's packed MXFP4 routed experts (36 layers /
+  --offload-only` on VRAM-constrained SM120/SM121 topologies such as 1x or 2x
+  72 GiB Flash TP1/TP2) offloads the backbone's packed MXFP4 routed experts (36
+  layers /
   200.8 GiB on Flash, 28 layers / 44.6 GiB on Nano) to 4 KiB-aligned external
   extent slabs backed by Helios `AsyncTransfer` while keeping attention, dense
   FFNs, shared experts, vision, and the MTP drafter 100% resident in VRAM.

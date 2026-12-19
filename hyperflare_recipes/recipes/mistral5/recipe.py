@@ -154,6 +154,7 @@ _NANO_PLAIN_RANKS = MappingProxyType(
 
 _FLASH_RANKS = MappingProxyType(
     {
+        1: _flash_rank_costs(1, 75_623_168, _FLASH_SPECULATIVE_PAGE_BYTES),
         2: _flash_rank_costs(2, 38_144_768, _FLASH_SPECULATIVE_PAGE_BYTES),
         4: _flash_rank_costs(4, 19_405_568, _FLASH_SPECULATIVE_PAGE_BYTES),
         8: _flash_rank_costs(8, 10_035_968, _FLASH_SPECULATIVE_PAGE_BYTES),
@@ -161,6 +162,7 @@ _FLASH_RANKS = MappingProxyType(
 )
 _FLASH_PLAIN_RANKS = MappingProxyType(
     {
+        1: _flash_rank_costs(1, 59_705_600, _FLASH_PLAIN_PAGE_BYTES),
         2: _flash_rank_costs(2, 30_112_000, _FLASH_PLAIN_PAGE_BYTES),
         4: _flash_rank_costs(4, 15_315_200, _FLASH_PLAIN_PAGE_BYTES),
         8: _flash_rank_costs(8, 7_921_920, _FLASH_PLAIN_PAGE_BYTES),

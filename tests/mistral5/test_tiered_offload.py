@@ -88,22 +88,64 @@ def test_flash_tp2_offload_planning_and_validation_cpu(tmp_path) -> None:
     flash_model = resolve_recipe("nemochonk-flash")
     nano_model = resolve_recipe("nemochonk-nano")
 
-    # Flash TP2 continuation layout matches declared _FLASH_RANKS[2] and _FLASH_PLAIN_RANKS[2].
+    # Flash TP1 and TP2 continuation layouts match declared _FLASH_RANKS and _FLASH_PLAIN_RANKS.
     cfg = Mistral5Config.from_dict(_flash_params_dict())
-    shard = TensorParallelShard(0, 2)
     assert flash_model.checkpoint.ranks is not None and flash_model.checkpoint.plain_ranks is not None
-    assert (
-        flash_model.checkpoint.ranks[2].state_row_bytes
-        == continuation_layout(cfg, shard, speculative_tokens=7, include_mtp=True, mtp_trailing_pages=True).row_bytes
-        == 38_144_768
+    for world_size, expected_spec_row, expected_plain_row in (
+        (1, 75_623_168, 59_705_600),
+        (2, 38_144_768, 30_112_000),
+    ):
+        shard = TensorParallelShard(0, world_size)
+        assert (
+            flash_model.checkpoint.ranks[world_size].state_row_bytes
+            == continuation_layout(cfg, shard, speculative_tokens=7, include_mtp=True, mtp_trailing_pages=True).row_bytes
+            == expected_spec_row
+        )
+        assert (
+            flash_model.checkpoint.plain_ranks[world_size].state_row_bytes
+            == continuation_layout(cfg, shard, speculative_tokens=0, include_mtp=False, mtp_trailing_pages=False).row_bytes
+            == expected_plain_row
+        )
+        assert flash_model.checkpoint.ranks[world_size].page_bytes == page_bytes(cfg, shard, include_mtp=True) == 580_864
+        assert flash_model.checkpoint.plain_ranks[world_size].page_bytes == page_bytes(cfg, shard, include_mtp=False) == 506_880
+
+    # 1x72 GiB SM120 TP=1 offload-only export fits with --gdp-quantization mxfp8 (including vision + MTP).
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        _FLASH_GDP_LAYERS,
+        _FLASH_GDP_OUT_COLS,
+        _FLASH_GDP_QKV_GATE_ROWS,
+        _FLASH_HIDDEN_SIZE,
+        _mxfp8_gdp_weight_savings,
     )
-    assert (
-        flash_model.checkpoint.plain_ranks[2].state_row_bytes
-        == continuation_layout(cfg, shard, speculative_tokens=0, include_mtp=False, mtp_trailing_pages=False).row_bytes
-        == 30_112_000
+
+    tp1_args = parse_args(
+        [
+            "export",
+            "nemochonk-flash",
+            "--enable-offload",
+            "--offload-only",
+            "--gdp-quantization",
+            "mxfp8",
+        ],
+        recipes=(RECIPE,),
     )
-    assert flash_model.checkpoint.ranks[2].page_bytes == page_bytes(cfg, shard, include_mtp=True) == 580_864
-    assert flash_model.checkpoint.plain_ranks[2].page_bytes == page_bytes(cfg, shard, include_mtp=False) == 506_880
+    tp1_params = preparation.resolve_parameters(flash_model, tp1_args, configuration)
+    assert tp1_params.tiered_moe_offload.resolved_predictor_mode(world_size=1) == "none"
+    tp1_host = preparation.Host((_gpu(0, 72, 71),), None)
+    tp1_plan = preparation.derive(configuration, flash_model, tp1_host, gpus="0", parameters=tp1_params)
+    assert tp1_plan.world_size == 1
+    expected_tp1_gdp_savings = _mxfp8_gdp_weight_savings(
+        1,
+        hidden_size=_FLASH_HIDDEN_SIZE,
+        gdp_layers=_FLASH_GDP_LAYERS,
+        qkv_gate_rows=_FLASH_GDP_QKV_GATE_ROWS,
+        out_cols=_FLASH_GDP_OUT_COLS,
+    )
+    assert tp1_plan.weights_bytes == (
+        flash_model.checkpoint.device_bytes - _FLASH_OFFLOADED_EXPERT_BYTES - expected_tp1_gdp_savings
+    )
+    assert tp1_plan.costs.vision_bytes == flash_model.checkpoint.ranks[1].vision_bytes
+    assert tp1_plan.pages > 0
 
     # 2x72 GiB SM120 offload-only export fits with exact Flash offloaded_expert_bytes subtraction.
     args = parse_args(
