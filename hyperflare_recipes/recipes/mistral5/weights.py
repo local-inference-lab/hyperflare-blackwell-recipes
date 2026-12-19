@@ -405,6 +405,7 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        target_head_quantization: str | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -413,6 +414,10 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if target_head_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"target_head_quantization must be None or 'mxfp8', got {target_head_quantization!r}"
+            )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -426,7 +431,8 @@ class Mistral5Weights:
         ) as loader:
             embedding = loader.load_embeddings()
             readout_logit, norm = loader.load_readout()
-            lm_head = loader.load_lm_head()
+            # The BF16 head stays temporary when it is quantized after the draft head is derived from it.
+            lm_head = loader.load_lm_head(temporary=target_head_quantization is not None)
             blocks = tuple(
                 loader.load_block(
                     block.block_idx,
@@ -444,6 +450,8 @@ class Mistral5Weights:
                 if load_mtp
                 else None
             )
+            if target_head_quantization == "mxfp8":
+                lm_head = quantize_bf16_linear_as_mxfp8(lm_head, allocate=persistent_empty, rows_per_chunk=1024)
         return cls(
             config=manifest.config,
             shard=shard,

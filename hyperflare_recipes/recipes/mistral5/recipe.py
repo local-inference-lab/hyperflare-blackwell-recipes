@@ -109,6 +109,12 @@ def _mxfp8_gdp_weight_savings(world_size: int) -> int:
     return _GDP_LAYERS * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
 
 
+def _mxfp8_target_head_savings(world_size: int) -> int:
+    """Per-rank device bytes saved when storing the row-sharded target vocabulary head as MXFP8."""
+    rows = _VOCAB_SIZE // world_size
+    return rows * _HIDDEN_SIZE * 2 - mxfp8_packed_bytes(rows, _HIDDEN_SIZE)
+
+
 @dataclass(frozen=True)
 class GDPQuantizationParameters(ParameterGroup):
     """Optional MXFP8 quantization for Mistral 5 Gated DeltaProduct linear projections."""
@@ -128,6 +134,24 @@ class GDPQuantizationParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class TargetHeadQuantizationParameters(ParameterGroup):
+    """Optional MXFP8 storage for the Mistral 5 target vocabulary head."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    target_head_quantization: str | None = param(
+        None,
+        flag="--target-head-quantization",
+        choices=("mxfp8",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="store the target vocabulary head as MXFP8 while loading instead of BF16;"
+        " saves ~0.70 GiB / world_size; with MTP speculation requires --draft-head-quantization",
+        status_label=lambda v: f"target head {v}" if v else None,
+    )
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5 (NemoChonk Nano)."""
 
@@ -141,6 +165,7 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    target_head_quantization: TargetHeadQuantizationParameters = TargetHeadQuantizationParameters()
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -154,6 +179,8 @@ class Mistral5Parameters(RecipeParameters):
             weights_bytes += _draft_head_bytes(fmt, context.world_size)
         if self.gdp_quantization.gdp_quantization == "mxfp8" and context.world_size is not None:
             weights_bytes -= _mxfp8_gdp_weight_savings(context.world_size)
+        if self.target_head_quantization.target_head_quantization == "mxfp8" and context.world_size is not None:
+            weights_bytes -= _mxfp8_target_head_savings(context.world_size)
         return weights_bytes
 
 

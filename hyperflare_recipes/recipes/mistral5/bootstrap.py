@@ -345,6 +345,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def target_head_quantization(self) -> str | None:
+        return self.parameters.target_head_quantization.target_head_quantization
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -406,6 +410,12 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
             )
+        if self.target_head_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"target_head_quantization must be None or 'mxfp8', got {self.target_head_quantization!r}"
+            )
+        if self.target_head_quantization is not None and self.mtp and self.draft_head_quantization is None:
+            raise ValueError("--target-head-quantization with MTP speculation requires --draft-head-quantization")
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -1937,6 +1947,9 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.target_head_quantization is not None:
+        tuning_payload["target_head_quantization"] = config.target_head_quantization
+        forward_namespace["target_head_quantization"] = config.target_head_quantization
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -1987,6 +2000,7 @@ def prepare_rank(
             prepare_b12x_moe=True,
             draft_head_quantization=config.draft_head_quantization,
             gdp_quantization=config.gdp_quantization,
+            target_head_quantization=config.target_head_quantization,
             progress=progress,
         )
         if config.language_model_only:

@@ -3139,3 +3139,104 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
     assert ns_mx == {"gdp_quantization": "mxfp8"}
     assert t_bf != t_mx
     assert id_bf != id_mx
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_target_head_quantization_parameters_and_planning_cpu(tmp_path, world_size: int) -> None:
+    """--target-head-quantization mxfp8 parses, validates, reproduces, and adjusts planned weight bytes per TP rank."""
+    from hyperflare_recipes.recipes import ResolvedModel
+    from ignition import planning
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.parameters import ParameterContext, SpeculationParameters
+
+    from hyperflare_recipes.parameters import DraftQuantizationParameters
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig, _preparation_identities
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        Mistral5Parameters,
+        RECIPE,
+        TargetHeadQuantizationParameters,
+        _draft_head_bytes,
+        _mxfp8_target_head_savings,
+    )
+
+    # 262144 x 3072 BF16 rows per rank minus packed MXFP8 values and two UE8M0 scale copies.
+    expected_savings = {1: 754_974_720, 2: 377_487_360, 4: 188_743_680}
+    assert _mxfp8_target_head_savings(world_size) == expected_savings[world_size]
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    configuration = Configuration.load(cfg_path)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+
+    args_default = parse_args(["export", "nemochonk-nano", "--no-mtp"], recipes=(RECIPE,))
+    params_default = preparation.resolve_parameters(model, args_default, configuration)
+    assert params_default.target_head_quantization.target_head_quantization is None
+
+    args_mx = parse_args(
+        ["export", "nemochonk-nano", "--no-mtp", "--target-head-quantization", "mxfp8"], recipes=(RECIPE,)
+    )
+    params_mx = preparation.resolve_parameters(model, args_mx, configuration)
+    assert params_mx.target_head_quantization.target_head_quantization == "mxfp8"
+    assert PreparationConfig(parameters=params_mx).target_head_quantization == "mxfp8"
+
+    with pytest.raises(ValueError, match="target_head_quantization"):
+        PreparationConfig(
+            parameters=Mistral5Parameters(
+                target_head_quantization=TargetHeadQuantizationParameters(target_head_quantization="nvfp4")
+            )
+        )
+    # With MTP the draft head must not silently read the quantized target head.
+    args_mtp = parse_args(
+        ["export", "nemochonk-nano", "--mtp-draft-tokens", "3", "--target-head-quantization", "mxfp8"],
+        recipes=(RECIPE,),
+    )
+    with pytest.raises(ValueError, match="requires --draft-head-quantization"):
+        PreparationConfig(parameters=preparation.resolve_parameters(model, args_mtp, configuration))
+    args_mtp_head = parse_args(
+        [
+            "export", "nemochonk-nano", "--mtp-draft-tokens", "3", "--draft-head-quantization", "mxfp8",
+            "--target-head-quantization", "mxfp8",
+        ],
+        recipes=(RECIPE,),
+    )
+    params_mtp_head = preparation.resolve_parameters(model, args_mtp_head, configuration)
+    assert PreparationConfig(parameters=params_mtp_head).target_head_quantization == "mxfp8"
+
+    devices = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 5000 Blackwell", f"GPU-{i:04d}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(world_size)
+    )
+    host = preparation.Host(devices, None)
+    gpu_sel = ",".join(str(i) for i in range(world_size))
+    base_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params_default)
+    mx_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params_mx)
+    assert base_plan.weights_bytes - mx_plan.weights_bytes == expected_savings[world_size]
+
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=world_size, root=params_mx)
+    assert "--target-head-quantization" not in params_default.reproduction_args(ctx)
+    assert "--target-head-quantization" in params_mx.reproduction_args(ctx)
+
+    combined = Mistral5Parameters(
+        speculation=SpeculationParameters(draft_tokens=3),
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="mxfp8",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+        target_head_quantization=TargetHeadQuantizationParameters(target_head_quantization="mxfp8"),
+    )
+    base_bytes = 60_000_000_000
+    assert (
+        combined.adjust_weights_bytes(base_bytes, ctx)
+        == base_bytes + _draft_head_bytes("mxfp8", world_size) - expected_savings[world_size]
+    )
+
+    t_bf, ns_bf, id_bf = _preparation_identities(
+        {"dim": 3072}, ["h0"], PreparationConfig(parameters=params_default), world_size
+    )
+    t_mx, ns_mx, id_mx = _preparation_identities(
+        {"dim": 3072}, ["h0"], PreparationConfig(parameters=params_mx), world_size
+    )
+    assert ns_mx == {**ns_bf, "target_head_quantization": "mxfp8"}
+    assert t_bf != t_mx
+    assert id_bf != id_mx
