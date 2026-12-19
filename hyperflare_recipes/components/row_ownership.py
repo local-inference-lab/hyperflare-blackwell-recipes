@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare exact candidate transport and byte-preserving row-owner broadcasts."""
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 import importlib
 import inspect
@@ -31,7 +30,13 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components.collectives import (
     PreparedAllReduce,
+    _ACTIVE_CAPTURE_DEPTH as _ACTIVE_CAPTURE_DEPTH,
+    _capture_accepts_stream as _capture_accepts_stream,
     _row_shard_capacity_bytes,
+    _run_sm_p2p_all_gather as _run_owned_row_allgather,
+    _runtime_in_capture_context as _runtime_in_capture_context,
+    _sm_p2p_all_gather,
+    enter_runtime_capture as enter_runtime_capture,
     row_shard_surfaces,
 )
 from ignition.preparation.tuning import declare, register_finalizer
@@ -87,7 +92,7 @@ def _sm_p2p_allgather_cls():
 
 
 def _dcp_kv_reconstruct_cls():
-    cls = getattr(pcie, "PCIeDCPKVReconstruct", None)
+    cls = getattr(pcie, "DcpKvReconstruct", None) or getattr(pcie, "PCIeDCPKVReconstruct", None)
     if cls is not None:
         return cls
     mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
@@ -384,7 +389,6 @@ def _owned_row_allgather_plan(
     )
 
 
-_ACTIVE_CAPTURE_DEPTH: dict[int, int] = {}
 _SESSION_PREPARED_RUNTIMES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -441,68 +445,6 @@ def _register_prepare_kernel_once(
         resolved.registered = False
         raise
     return resolved
-
-
-def _capture_accepts_stream(cap_fn) -> bool:
-    try:
-        sig = inspect.signature(cap_fn)
-    except (TypeError, ValueError):
-        return False
-    return "stream" in sig.parameters or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-
-
-@contextmanager
-def enter_runtime_capture(runtime, stream=None, *, accepts_stream: bool | None = None):
-    """Enter ``runtime.capture(...)`` when present, refcounting active capture depth."""
-    cap_fn = getattr(runtime, "capture", None)
-    if not callable(cap_fn):
-        yield runtime
-        return
-    use_stream = _capture_accepts_stream(cap_fn) if accepts_stream is None else bool(accepts_stream)
-    rt_id = id(runtime)
-    ctx = cap_fn(stream=stream) if use_stream else cap_fn()
-    _ACTIVE_CAPTURE_DEPTH[rt_id] = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) + 1
-    try:
-        with ctx:
-            yield runtime
-    finally:
-        depth = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) - 1
-        if depth <= 0:
-            _ACTIVE_CAPTURE_DEPTH.pop(rt_id, None)
-        else:
-            _ACTIVE_CAPTURE_DEPTH[rt_id] = depth
-
-
-def _runtime_in_capture_context(runtime) -> bool:
-    """Return True when ``runtime`` is already inside an active channel capture context."""
-    if _ACTIVE_CAPTURE_DEPTH.get(id(runtime), 0) > 0:
-        return True
-    if hasattr(runtime, "_capture_context_depth"):
-        return int(runtime._capture_context_depth) > 0
-    for cls in (_sm_p2p_allgather_cls(), _dcp_kv_reconstruct_cls()):
-        if cls is not None and isinstance(runtime, cls):
-            raise RuntimeError(
-                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
-                "cannot safely decide whether to enter runtime.capture()"
-            )
-    return False
-
-
-def _run_owned_row_allgather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
-    capture = getattr(runtime, "capture", None)
-    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
-    if (
-        source.is_cuda
-        and torch.cuda.is_current_stream_capturing()
-        and callable(capture)
-        and not _runtime_in_capture_context(runtime)
-    ):
-        with enter_runtime_capture(runtime, stream=torch.cuda.current_stream(source.device)):
-            runtime.all_gather_to_dst(source, **call_kwargs)
-    else:
-        runtime.all_gather_to_dst(source, **call_kwargs)
 
 
 @torch.library.custom_op("flare::owned_row_allgather", mutates_args=("out",))
@@ -747,7 +689,7 @@ class PreparedOwnedRowAllGather:
         staging = self._gather_staging
         has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
         use_native_owner_plan = (
-            runtime.__class__.__name__ == "PCIeSmP2PAllGather"
+            _sm_p2p_all_gather(runtime)
             and has_group
             and callable(getattr(pcie, "owner_query_from_runtime", None))
         )

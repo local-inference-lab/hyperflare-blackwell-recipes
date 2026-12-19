@@ -46,8 +46,10 @@ import triton.language as tl
 
 from ignition.preparation.tuning import declare, register_finalizer
 
-from hyperflare_recipes.components.row_ownership import (
+from hyperflare_recipes.components.collectives import (
     _capture_accepts_stream,
+    _dcp_kv_gather,
+    _dcp_kv_reconstruct,
     _runtime_in_capture_context,
     enter_runtime_capture,
 )
@@ -1027,11 +1029,7 @@ class PreparedDCPKVGather:
         self.handle = next(_KV_GATHER_HANDLES)
         _KV_GATHER_OWNERS[self.handle] = self
         has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
-        if (
-            session is not None
-            and runtime.__class__.__name__ == "PCIeDCPKVGather"
-            and has_group
-        ):
+        if session is not None and _dcp_kv_gather(runtime) and has_group:
             from b12x.comm import pcie
 
             buffers = _DeclarationBuffers(rt_device, examples=examples, prefix="dcp_kv_gather.")
@@ -1487,7 +1485,7 @@ class _DynamicReconOp:
         has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
         if (
             session is not None
-            and runtime.__class__.__name__ == "PCIeDCPKVReconstruct"
+            and _dcp_kv_reconstruct(runtime)
             and has_group
             and dst_shape is not None
         ):

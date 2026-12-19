@@ -101,7 +101,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedRowToColAllToAll": 1,
         "PreparedAllReduceRMSNorm": 1,
         "PreparedAllReduceAdd": 1,
-        "PreparedAllGather": 3,  # row-gather, varlen-gather, and shard-gather declarations
+        "PreparedAllGather": 4,  # DMA, SM-P2P, RoCE, and column-gather declarations
         "PreparedVarlenGather": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
@@ -143,7 +143,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
     "components.row_ownership": {
         "PreparedCandidateOwnerStage": 1,
-        "PreparedOwnedRowAllGather": 1,
+        "PreparedOwnedRowAllGather": 2,
     },
     "components.row_topk": {"PreparedRowTopK": 1},
     "components.sm103_mhc_overlap": {
@@ -161,6 +161,11 @@ _REVIEWED: dict[str, dict[str, int]] = {
     },
     "components.window_staging": {"PreparedWindowStaging": 1},
     "recipes.deepseek41.attention": {"PreparedCompressor": 1},
+    "recipes.deepseek41.dcp": {
+        "PreparedDCPKVGather:self.plan_no_req": 1,
+        "PreparedDCPKVGather:self.plan_req": 1,
+        "_DynamicReconOp": 1,
+    },
     "recipes.deepseek41.decoder": {
         "PreparedLayer:self.attn_quantizer_plan": 1,
         "PreparedLayer:self.ffn_quantizer_plan": 2,  # routed and shared FFN quantizer plans

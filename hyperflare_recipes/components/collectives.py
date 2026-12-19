@@ -12,11 +12,13 @@ one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import inspect
 import itertools
 from math import prod
+import sys
 import weakref
-from dataclasses import dataclass
 
 import torch
 import triton
@@ -359,7 +361,12 @@ def _collective_reserve_sms(runtime) -> int:
     if _roce(runtime):
         return _roce_reserve_sms(runtime)
     if _sm_p2p_all_gather(runtime):
-        return int(runtime.blocks)
+        blocks = getattr(runtime, "blocks", None)
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            raise ValueError(
+                f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
+            )
+        return blocks
     return 2
 
 
@@ -898,26 +905,148 @@ def _dma(runtime):
     return isinstance(runtime, pcie.DmaAllReduce)
 
 
-def _sm_p2p_all_gather(runtime):
+_ACTIVE_CAPTURE_DEPTH: dict[int, int] = {}
+
+
+def _sm_p2p_all_gather(runtime) -> bool:
     """True for a single-host zero-DMA SM-P2P PCIe all-gather channel."""
     from b12x.comm import pcie
 
-    cls = getattr(pcie, "SmP2PAllGather", None)
+    cls = getattr(pcie, "SmP2PAllGather", None) or getattr(pcie, "PCIeSmP2PAllGather", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_sm_allgather")
+        cls = None if mod is None else getattr(mod, "PCIeSmP2PAllGather", None)
     return cls is not None and isinstance(runtime, cls)
+
+
+def _dcp_kv_gather(runtime) -> bool:
+    """True for a single-host SM-P2P DCP selected-KV gather channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "DcpKvGather", None) or getattr(pcie, "PCIeDCPKVGather", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_gather")
+        cls = None if mod is None else getattr(mod, "PCIeDCPKVGather", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _dcp_kv_reconstruct(runtime) -> bool:
+    """True for a single-host dynamic SM-P2P DCP KV/index reconstruct channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "DcpKvReconstruct", None) or getattr(pcie, "PCIeDCPKVReconstruct", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+        cls = None if mod is None else getattr(mod, "PCIeDCPKVReconstruct", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _capture_accepts_stream(cap_fn) -> bool:
+    try:
+        sig = inspect.signature(cap_fn)
+    except (TypeError, ValueError):
+        return False
+    return "stream" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+@contextmanager
+def enter_runtime_capture(
+    runtime,
+    stream=None,
+    *,
+    plan=None,
+    accepts_stream: bool | None = None,
+):
+    """Enter ``runtime.capture(...)`` when present, refcounting active capture depth."""
+    cap_fn = getattr(runtime, "capture", None)
+    if not callable(cap_fn):
+        yield runtime
+        return
+    use_stream = _capture_accepts_stream(cap_fn) if accepts_stream is None else bool(accepts_stream)
+    cap_kwargs = {}
+    if use_stream:
+        cap_kwargs["stream"] = stream
+    if plan is not None and _accepts_keyword(cap_fn, "plan"):
+        cap_kwargs["plan"] = plan
+    rt_id = id(runtime)
+    ctx = cap_fn(**cap_kwargs)
+    _ACTIVE_CAPTURE_DEPTH[rt_id] = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) + 1
+    try:
+        with ctx:
+            yield runtime
+    finally:
+        depth = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) - 1
+        if depth <= 0:
+            _ACTIVE_CAPTURE_DEPTH.pop(rt_id, None)
+        else:
+            _ACTIVE_CAPTURE_DEPTH[rt_id] = depth
+
+
+def _capture_tracked_runtime_classes() -> tuple[type, ...]:
+    from b12x.comm import pcie
+
+    classes: list[type] = []
+    for attr, mod_name, mod_attr in (
+        ("SmP2PAllGather", "b12x.comm.pcie.pcie_sm_allgather", "PCIeSmP2PAllGather"),
+        ("DcpKvReconstruct", "b12x.comm.pcie.pcie_dcp_kv_reconstruct", "PCIeDCPKVReconstruct"),
+        ("DcpKvGather", "b12x.comm.pcie.pcie_dcp_kv_gather", "PCIeDCPKVGather"),
+    ):
+        cls = getattr(pcie, attr, None) or getattr(pcie, mod_attr, None)
+        if cls is None:
+            mod = sys.modules.get(mod_name)
+            cls = None if mod is None else getattr(mod, mod_attr, None)
+        if isinstance(cls, type) and cls not in classes:
+            classes.append(cls)
+    ro_mod = sys.modules.get("hyperflare_recipes.components.row_ownership")
+    if ro_mod is not None:
+        for getter_name in ("_sm_p2p_allgather_cls", "_dcp_kv_reconstruct_cls"):
+            getter = getattr(ro_mod, getter_name, None)
+            cls = getter() if callable(getter) else None
+            if isinstance(cls, type) and cls not in classes:
+                classes.append(cls)
+    return tuple(classes)
+
+
+def _runtime_in_capture_context(runtime) -> bool:
+    """Return True when ``runtime`` is already inside an active channel capture context."""
+    if _ACTIVE_CAPTURE_DEPTH.get(id(runtime), 0) > 0:
+        return True
+    if hasattr(runtime, "_capture_context_depth"):
+        return int(runtime._capture_context_depth) > 0
+    for cls in _capture_tracked_runtime_classes():
+        if isinstance(runtime, cls):
+            raise RuntimeError(
+                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
+                "cannot safely decide whether to enter runtime.capture()"
+            )
+    return False
+
+
+def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
+    """Invoke an SM-P2P PCIe all-gather, entering refcounted capture() when recording outside one."""
+    capture = getattr(runtime, "capture", None)
+    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
+    if (
+        source.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(capture)
+        and not _runtime_in_capture_context(runtime)
+    ):
+        with enter_runtime_capture(
+            runtime,
+            stream=torch.cuda.current_stream(source.device),
+            plan=plan,
+        ):
+            runtime.all_gather_to_dst(source, **call_kwargs)
+    else:
+        runtime.all_gather_to_dst(source, **call_kwargs)
 
 
 def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor) -> None:
     """Invoke a prepared SM-P2P PCIe all-gather, entering capture() when recording outside one."""
-    runtime = owner.runtime
-    if (
-        source.is_cuda
-        and torch.cuda.is_current_stream_capturing()
-        and not int(getattr(runtime, "_capture_context_depth", 0))
-    ):
-        with runtime.capture(stream=torch.cuda.current_stream(source.device), plan=owner.plan):
-            runtime.all_gather_to_dst(source, out=output, plan=owner.plan)
-    else:
-        runtime.all_gather_to_dst(source, out=output, plan=owner.plan)
+    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan)
 
 
 def _island_row_shard(runtime):
