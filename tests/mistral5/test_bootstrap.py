@@ -1393,7 +1393,7 @@ def test_wide_residual_num_warps_32_parity_cuda() -> None:
     assert mx1_32 is not None and mx1_16 is not None
 
     def _dequant(mx, n_rows: int) -> torch.Tensor:
-        scales = torch.pow(2.0, mx.scale_rows[:n_rows].to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
+        scales = torch.pow(2.0, mx.scale_rows[0, :n_rows].to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
         return mx.values[:n_rows].to(torch.float32) * scales
 
     dq32 = _dequant(mx1_32, 512)
