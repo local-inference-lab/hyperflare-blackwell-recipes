@@ -1071,9 +1071,9 @@ def test_preparation_config_and_recipe_dcp_planning_cpu() -> None:
     assert cfg_tp2_off.page_tokens == 64
 
     with pytest.raises(ValueError, match="128-aligned"):
-        PreparationConfig(devices=(0, 1), parameters=replace(RECIPE.parameters, context=192))
+        PreparationConfig(devices=(0, 1), context=192)
     with pytest.raises(ValueError, match="256-aligned"):
-        PreparationConfig(devices=(0, 1, 2, 3), parameters=replace(RECIPE.parameters, context=384))
+        PreparationConfig(devices=(0, 1, 2, 3), context=384)
 
     for world_size, expected_dcp_pt in ((2, 128), (4, 256)):
         gpus = tuple(
