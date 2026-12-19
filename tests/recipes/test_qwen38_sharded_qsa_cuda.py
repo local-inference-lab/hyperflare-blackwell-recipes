@@ -556,6 +556,9 @@ def test_sharded_qsa_multichunk_prepared_selection_matches_qsa_reference(monkeyp
             pass
 
     monkeypatch.setattr(qsa_sharded, "PreparedAllGather", _InertGather)
+    # With 2048-row score chunking in b12x QSA, 262,144-token context (65,536 groups)
+    # fits in the default 520 MiB workspace (512 MiB); cap to 256 MiB to force 2 score chunks.
+    monkeypatch.setattr(qsa_sharded, "SM120_PREFILL_SCORE_WORKSPACE_BYTES", 256 * 1024 * 1024)
 
     session = RecordedPreparationSession(
         device=device,

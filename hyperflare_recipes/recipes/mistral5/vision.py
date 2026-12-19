@@ -28,6 +28,7 @@ from ignition.preparation.persistent import (
     persistent_empty,
 )
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 VISION_WEIGHT_PREFIXES: tuple[str, ...] = (
     "vision_encoder.",
@@ -309,7 +310,9 @@ def build_pixtral_rotary_cache(
     cos_sin = torch.cat((freqs_real[..., 0], freqs_real[..., 1]), dim=-1).reshape(
         max_side * max_side, spec.head_dim
     )
-    return persistent_copy(cos_sin.contiguous())
+    out = persistent_copy(cos_sin.contiguous())
+    record_numeric_tensor(out)
+    return out
 
 
 @dataclass(frozen=True)
@@ -480,6 +483,7 @@ class PixtralVisionWeights:
         def copy_persistent(tensor: torch.Tensor) -> torch.Tensor:
             dest = persistent_empty(tuple(tensor.shape), tensor.dtype, target_device)
             dest.copy_(tensor)
+            record_numeric_tensor(dest)
             return dest
 
         def cat_persistent(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -490,6 +494,7 @@ class PixtralVisionWeights:
             for t in tensors:
                 dest.narrow(0, offset, t.shape[0]).copy_(t)
                 offset += t.shape[0]
+            record_numeric_tensor(dest)
             return dest
 
         h = cfg.hidden_size

@@ -1414,6 +1414,19 @@ def test_wide_residual_num_warps_32_parity_cuda() -> None:
             assert int(mma[off].item()) == 127
 
 
+def test_selected_attention_direct_tactics_prefer_4_warps_cpu() -> None:
+    """Direct-route selected attention should default to 4 KV warps before 2 or 1."""
+    from hyperflare_recipes.components import selected_attention
+
+    q_facts = ((4096, 16, 256), (4096, 256, 1), "bfloat16")
+    kv_facts = ((64, 64, 1, 256), (16384, 256, 256, 1), "float8_e4m3fn")
+    req_facts = ((4096,), (1,), "int32")
+    sel_facts = ((4096, 2048), (2048, 1), "int32")
+    query = selected_attention.Query(operands=(q_facts, kv_facts, kv_facts, req_facts, sel_facts))
+    assert query.direct is True
+    assert selected_attention._tactics(query) == ((1, 4), (1, 2), (1, 1))
+
+
 @pytest.mark.parametrize("world_size", [1, 2, 4])
 @pytest.mark.parametrize("include_mtp", [False, True])
 def test_sharded_vocab_sampling_collectives_and_sizing_cpu(
