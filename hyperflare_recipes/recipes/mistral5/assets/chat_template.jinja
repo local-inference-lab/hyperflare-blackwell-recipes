@@ -266,7 +266,7 @@ SPDX-License-Identifier: Apache-2.0 #}
     {{- emit('[/INST]', true) -}}
     {%- mark ns.segments | length -%}
 {%- endif -%}
-{%- if suppress_thinking and (add_generation_prompt is not defined or add_generation_prompt) -%}
+{%- if suppress_thinking and (add_generation_prompt is defined and add_generation_prompt) and (not ns.saw_non_system or messages[-1].role in ['user', 'tool']) -%}
     {{- emit('[THINK]', true) -}}
     {{- emit('[/THINK]', true) -}}
 {%- endif -%}

@@ -53,6 +53,43 @@ def test_think_off_skips_prefill_when_add_generation_prompt_is_false():
     assert segments[-1] == {"text": "[/INST]", "allow_special": True}
 
 
+def test_think_off_skips_prefill_when_add_generation_prompt_is_omitted():
+    msgs = [{"role": "user", "content": "Reply with PONG."}]
+    segments = _render(messages=msgs, enable_thinking=False)
+    assert _settings(segments)["reasoning_effort"] == "low"
+    assert segments[-1] == {"text": "[/INST]", "allow_special": True}
+
+
+def test_think_off_skips_prefill_after_closed_assistant_or_trailing_system_turn():
+    closed_assistant = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello."},
+    ]
+    seg_asst = _render(messages=closed_assistant, enable_thinking=False, add_generation_prompt=True)
+    assert seg_asst[-1] == {"text": "</s>", "allow_special": True}
+
+    trailing_system = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello."},
+        {"role": "system", "content": "Stay brief."},
+    ]
+    seg_sys = _render(messages=trailing_system, enable_thinking=False, add_generation_prompt=True)
+    assert seg_sys[-1] == {"text": "[/SYSTEM_PROMPT]", "allow_special": True}
+
+
+def test_think_off_prefills_after_tool_result_turn():
+    msgs = [
+        {"role": "user", "content": "Weather?"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "get_weather", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "22C"},
+    ]
+    segments = _render(messages=msgs, enable_thinking=False, add_generation_prompt=True)
+    assert segments[-2:] == [
+        {"text": "[THINK]", "allow_special": True},
+        {"text": "[/THINK]", "allow_special": True},
+    ]
+
+
 @pytest.mark.parametrize(
     ("requested", "expected"),
     [
