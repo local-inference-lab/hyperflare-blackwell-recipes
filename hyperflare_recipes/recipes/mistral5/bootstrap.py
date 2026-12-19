@@ -1253,6 +1253,7 @@ class _PreparedSpeculativeRound:
             batch,
             blocks,
             device,
+            use_local_positions=ctx.context is not None,
             logit_rows=batch * width,
         )
         self.verify_decoder = PreparedMistral5Decoder(
@@ -2325,6 +2326,7 @@ def _prepare_rank_body(
                 blocks,
                 device,
                 shared_page_table=True,
+                use_local_positions=context is not None,
                 logit_rows=1,
             )
             decoder = PreparedMistral5Decoder(
@@ -2389,7 +2391,14 @@ def _prepare_rank_body(
             if not enabled:
                 for b_cap in config.batch_capacities:
                     name = f"decode{b_cap}"
-                    meta = Mistral5Metadata.allocate(b_cap, b_cap, blocks, device, logit_rows=b_cap)
+                    meta = Mistral5Metadata.allocate(
+                        b_cap,
+                        b_cap,
+                        blocks,
+                        device,
+                        use_local_positions=context is not None,
+                        logit_rows=b_cap,
+                    )
                     decoder = PreparedMistral5Decoder(
                         weights,
                         pool,

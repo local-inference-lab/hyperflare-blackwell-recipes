@@ -495,7 +495,7 @@ def _worker_tp2_dcp2_sparse_mqa_parity(rank: int, port: int, result_path: str):
         # Sequence length 2500 > topk=2048 AND crosses 64/128/256 page boundaries!
         prefill_len = 2500
         decode_steps = 8
-        chunk_rows = 300  # > SLICE_ROWS=256 to exercise multi-slice prefill!
+        chunk_rows = 600  # > 2 * SLICE_ROWS=512 to exercise 3-slice double-buffered pipeline wrap-around!
         max_pages = 64
 
         gen = torch.Generator(device="cpu").manual_seed(999)
@@ -521,7 +521,14 @@ def _worker_tp2_dcp2_sparse_mqa_parity(rank: int, port: int, result_path: str):
             ws = ScratchArena(device)
             with PreparationSession(device=device, autotune_effort="off", checkpoint="test-dcp", workload_schema="test", numerical_policy="default", coordinator=coord) as session:
                 session.register_scratch(ws)
-                meta_p = SparseMQAMetadata.allocate(chunk_rows, 1, max_pages, device, shared_page_table=True)
+                meta_p = SparseMQAMetadata.allocate(
+                    chunk_rows,
+                    1,
+                    max_pages,
+                    device,
+                    shared_page_table=True,
+                    use_local_positions=context is not None,
+                )
                 scr_p = SparseMQAScratch.allocate(
                     chunk_rows, config, device, world_size=2, context_parallel=context is not None
                 )
@@ -532,7 +539,14 @@ def _worker_tp2_dcp2_sparse_mqa_parity(rank: int, port: int, result_path: str):
                     runtime=ar_rt, coordinator=coord, context=context,
                 )
 
-                meta_d = SparseMQAMetadata.allocate(1, 1, max_pages, device, shared_page_table=False)
+                meta_d = SparseMQAMetadata.allocate(
+                    1,
+                    1,
+                    max_pages,
+                    device,
+                    shared_page_table=False,
+                    use_local_positions=context is not None,
+                )
                 scr_d = SparseMQAScratch.allocate(
                     1, config, device, world_size=2, context_parallel=context is not None
                 )
@@ -542,56 +556,60 @@ def _worker_tp2_dcp2_sparse_mqa_parity(rank: int, port: int, result_path: str):
                     mode="decode", session=session, name="d", workspace=ws,
                     runtime=ar_rt, coordinator=coord, context=context,
                 )
-                session.tune()
+                try:
+                    session.tune()
 
-                pt_pages = torch.arange(max_pages, dtype=torch.int32, device=device)
-                prefill_outs = []
-                # Prefill in chunks, starting with a 1-token chunk (pos=0 -> local_len==0 on rank 1!)
-                # followed by boundary chunks hitting 64, 127, 128, 129, 300, ..., 2500.
-                boundaries = [1, 63, 64, 1, 1, 300, 300, 300, 300, 300, 300, 300, 270]
-                assert sum(boundaries) == prefill_len
-                pos0 = 0
-                for cnt in boundaries:
-                    meta_p.clear()
-                    meta_p.page_table[0].copy_(pt_pages)
-                    src_p.zero_()
-                    src_p[:cnt].copy_(all_x[pos0 : pos0 + cnt])
-                    pos = torch.arange(pos0, pos0 + cnt, dtype=torch.int64, device=device)
-                    meta_p.positions[:cnt].copy_(pos)
-                    if context is None:
-                        meta_p.slots[:cnt].copy_(pos)
-                        meta_p.cache_lengths[:cnt].copy_((pos + 1).to(torch.int32))
-                        meta_p.local_positions[:cnt].copy_(pos)
-                    else:
-                        meta_p.slots[:cnt].copy_(context.shards.token_slots(pos, meta_p.page_table[:1]))
-                        ll = context.shards.local_tokens(pos + 1).to(torch.int32)
-                        meta_p.cache_lengths[:cnt].copy_(ll)
-                        meta_p.local_positions[:cnt].copy_(ll.to(torch.int64) - 1)
-                    out = mqa_p(src_p)
-                    prefill_outs.append(out[:cnt].clone())
-                    pos0 += cnt
+                    pt_pages = torch.arange(max_pages, dtype=torch.int32, device=device)
+                    prefill_outs = []
+                    # Prefill in chunks, starting with a 1-token chunk (pos=0 -> local_len==0 on rank 1!)
+                    # followed by boundary chunks hitting 64, 127, 128, 129, and 3-slice 600-row chunks up to 2500.
+                    boundaries = [1, 63, 64, 1, 1, 600, 600, 600, 570]
+                    assert sum(boundaries) == prefill_len
+                    pos0 = 0
+                    for cnt in boundaries:
+                        meta_p.clear()
+                        meta_p.page_table[0].copy_(pt_pages)
+                        src_p.zero_()
+                        src_p[:cnt].copy_(all_x[pos0 : pos0 + cnt])
+                        pos = torch.arange(pos0, pos0 + cnt, dtype=torch.int64, device=device)
+                        meta_p.positions[:cnt].copy_(pos)
+                        if context is None:
+                            meta_p.slots[:cnt].copy_(pos)
+                            meta_p.cache_lengths[:cnt].copy_((pos + 1).to(torch.int32))
+                        else:
+                            assert meta_p.local_positions is not None
+                            meta_p.slots[:cnt].copy_(context.shards.token_slots(pos, meta_p.page_table[:1]))
+                            ll = context.shards.local_tokens(pos + 1).to(torch.int32)
+                            meta_p.cache_lengths[:cnt].copy_(ll)
+                            meta_p.local_positions[:cnt].copy_(ll.to(torch.int64) - 1)
+                        out = mqa_p(src_p)
+                        prefill_outs.append(out[:cnt].clone())
+                        pos0 += cnt
 
-                decode_outs = []
-                for step in range(decode_steps):
-                    p = prefill_len + step
-                    meta_d.clear()
-                    meta_d.page_table[0].copy_(pt_pages)
-                    meta_d.token_page_table[0].copy_(pt_pages)
-                    src_d[0].copy_(all_x[p])
-                    pos = torch.tensor([p], dtype=torch.int64, device=device)
-                    meta_d.positions.copy_(pos)
-                    if context is None:
-                        meta_d.slots.copy_(pos)
-                        meta_d.cache_lengths.copy_((pos + 1).to(torch.int32))
-                        meta_d.local_positions.copy_(pos)
-                    else:
-                        meta_d.slots.copy_(context.shards.token_slots(pos, meta_d.page_table[:1]))
-                        ll = context.shards.local_tokens(pos + 1).to(torch.int32)
-                        meta_d.cache_lengths.copy_(ll)
-                        meta_d.local_positions.copy_(ll.to(torch.int64) - 1)
-                    out = mqa_d(src_d)
-                    decode_outs.append(out[0].clone())
-                return torch.cat(prefill_outs, dim=0), torch.stack(decode_outs, dim=0)
+                    decode_outs = []
+                    for step in range(decode_steps):
+                        p = prefill_len + step
+                        meta_d.clear()
+                        meta_d.page_table[0].copy_(pt_pages)
+                        meta_d.token_page_table[0].copy_(pt_pages)
+                        src_d[0].copy_(all_x[p])
+                        pos = torch.tensor([p], dtype=torch.int64, device=device)
+                        meta_d.positions.copy_(pos)
+                        if context is None:
+                            meta_d.slots.copy_(pos)
+                            meta_d.cache_lengths.copy_((pos + 1).to(torch.int32))
+                        else:
+                            assert meta_d.local_positions is not None
+                            meta_d.slots.copy_(context.shards.token_slots(pos, meta_d.page_table[:1]))
+                            ll = context.shards.local_tokens(pos + 1).to(torch.int32)
+                            meta_d.cache_lengths.copy_(ll)
+                            meta_d.local_positions.copy_(ll.to(torch.int64) - 1)
+                        out = mqa_d(src_d)
+                        decode_outs.append(out[0].clone())
+                    return torch.cat(prefill_outs, dim=0), torch.stack(decode_outs, dim=0)
+                finally:
+                    mqa_p.close()
+                    mqa_d.close()
 
         p_rep, d_rep = run_mode(pool_rep, None)
         p_dcp, d_dcp = run_mode(pool_dcp, ctx)

@@ -1045,6 +1045,20 @@ def test_dcp_scratch_single_vs_multi_slice_buffers_cpu() -> None:
     assert mqa_multi.query_slice is not None and mqa_multi.query_slice.shape[0] == 2
     assert mqa_multi.partial_attn_out is not None and mqa_multi.partial_attn_out.shape[0] == 2
 
+    from hyperflare_recipes.recipes.mistral5.attention import SparseMQAMetadata
+    from hyperflare_recipes.recipes.mistral5.decoder import Mistral5Metadata
+
+    meta_plain = SparseMQAMetadata.allocate(16, 1, 4, "cpu", shared_page_table=True)
+    meta_dcp = SparseMQAMetadata.allocate(16, 1, 4, "cpu", shared_page_table=True, use_local_positions=True)
+    assert meta_plain.local_positions is None
+    assert meta_dcp.local_positions is not None and meta_dcp.local_positions.shape == (16,)
+    assert torch.all(meta_dcp.local_positions == -1)
+
+    dec_plain = Mistral5Metadata.allocate(16, 1, 4, "cpu", shared_page_table=True)
+    dec_dcp = Mistral5Metadata.allocate(16, 1, 4, "cpu", shared_page_table=True, use_local_positions=True)
+    assert dec_plain.sparse_mqa.local_positions is None
+    assert dec_dcp.sparse_mqa.local_positions is not None and dec_dcp.sparse_mqa.local_positions.shape == (16,)
+
 
 def test_preparation_config_and_recipe_dcp_planning_cpu() -> None:
     """PreparationConfig page_tokens, alignment, and RECIPE planning reflect TP1/TP2/TP4 DCP."""

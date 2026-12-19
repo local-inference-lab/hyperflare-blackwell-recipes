@@ -130,6 +130,7 @@ class Mistral5Metadata:
         shared_page_table: bool = False,
         checkpoint_export: bool = False,
         use_active_width: bool = False,
+        use_local_positions: bool = False,
         logit_rows: int | None = None,
     ) -> Mistral5Metadata:
         if type(tokens) is not int or tokens <= 0:
@@ -146,6 +147,7 @@ class Mistral5Metadata:
                 device,
                 shared_page_table=shared_page_table,
                 use_active_width=use_active_width,
+                use_local_positions=use_local_positions,
             ),
             logit_row_indices=(
                 torch.zeros((logit_rows,), dtype=torch.int64, device=device) if logit_rows is not None else None

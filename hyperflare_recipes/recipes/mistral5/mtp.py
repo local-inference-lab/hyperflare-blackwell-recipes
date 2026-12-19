@@ -2062,8 +2062,18 @@ class _MTPLane(_MTPCacheWriteLane):
             for start, end, q_g, slice_splits, qsa_progs, combine in self._dcp_attn_slices:
                 count = end - start
                 q_g(self.q_contig[start:end].view(count, -1))
-                p_out = None if slice_splits <= 1 else self.partial_output[:count, :slice_splits]
-                p_lse = None if slice_splits <= 1 else self.partial_lse[:count, :slice_splits]
+                if slice_splits <= 1:
+                    p_out = None
+                    p_lse = None
+                else:
+                    assert self.partial_output is not None and self.partial_lse is not None
+                    total_q_heads = int(self.q_gathered.shape[1])
+                    p_out = self.partial_output.reshape(-1)[
+                        : count * slice_splits * total_q_heads * self.head_dim
+                    ].view(count, slice_splits, total_q_heads, self.head_dim)
+                    p_lse = self.partial_lse.reshape(-1)[
+                        : count * slice_splits * total_q_heads
+                    ].view(count, slice_splits, total_q_heads)
                 qsa.launch_sparse_paged_gqa(
                     query=self.q_gathered[:count],
                     key_cache=self.pool.key_cache,

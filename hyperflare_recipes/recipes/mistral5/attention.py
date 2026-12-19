@@ -314,6 +314,7 @@ class SparseMQAMetadata:
         *,
         shared_page_table: bool = False,
         use_active_width: bool = False,
+        use_local_positions: bool = False,
     ) -> SparseMQAMetadata:
         """Allocate fixed-address metadata buffers for ``tokens`` query rows."""
         if any(type(v) is not int or v <= 0 for v in (tokens, max_seqs, max_pages_per_seq)):
@@ -335,7 +336,9 @@ class SparseMQAMetadata:
             active_width=(
                 torch.zeros((1,), dtype=torch.int32, device=device) if use_active_width else None
             ),
-            local_positions=torch.full((tokens,), -1, dtype=torch.int64, device=device),
+            local_positions=(
+                torch.full((tokens,), -1, dtype=torch.int64, device=device) if use_local_positions else None
+            ),
         )
 
     @property
@@ -1421,7 +1424,6 @@ class PreparedSparseMQA:
         q_strided = qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim)
 
         if self._dcp_pipelined and selected_positions is None:
-            self._write_kv(qkv, meta.slots)
             assert self.indexer is not None and self.indexer.scratch is not None and self.context is not None
             assert self.scratch.query_slice is not None
             assert self.scratch.gathered_query is not None
