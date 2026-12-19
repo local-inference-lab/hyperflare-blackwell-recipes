@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, PreparedCall
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
@@ -55,10 +56,16 @@ _ENABLE_RAM_WRITEBACK_ARG_INDEX = 5
 def _sync_eager_cuda_stream(source: torch.Tensor) -> None:
     """Drain device-side wait in eager mode before staged b12x calls cudaMemsetAsync.
 
-    Skipped under torch.compile and CUDA graph capture/replay where topological
-    node ordering already prevents Blackwell Copy-Engine head-of-line blocking.
+    Skipped under torch.compile, fake-proxy tracing (``make_fx``), and CUDA graph
+    capture/replay where topological node ordering prevents Blackwell Copy-Engine
+    head-of-line blocking.
     """
-    if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+    if (
+        source.is_cuda
+        and not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
         torch.cuda.current_stream(source.device).synchronize()
 
 

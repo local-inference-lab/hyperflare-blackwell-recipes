@@ -341,6 +341,21 @@ def test_tiered_scratch_identity_and_bind_weights_cpu() -> None:
         with pytest.raises(UsageError, match="--offload-predictor-weights"):
             params_with_pw.validate(ParameterContext(checkpoint=flash_ckpt, world_size=ws))
 
+    # _sync_eager_cuda_stream must remain a no-op under make_fx(..., tracing_mode="fake").
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from hyperflare_recipes.components.tiered_moe.experts import _sync_eager_cuda_stream
+
+    def _trace_fn(x: torch.Tensor) -> torch.Tensor:
+        _sync_eager_cuda_stream(x)
+        return x + 1
+
+    gm = make_fx(_trace_fn, tracing_mode="fake")(torch.empty((2, 4), dtype=torch.bfloat16, device="meta"))
+    assert gm is not None
+    with torch._subclasses.fake_tensor.FakeTensorMode() as fake_mode:
+        fake_cuda = torch.empty((2, 4), dtype=torch.bfloat16, device="cuda")
+        gm_cuda = make_fx(_trace_fn, tracing_mode="fake")(fake_cuda)
+        assert gm_cuda is not None
+
 
 # ---------------------------------------------------------------------------
 # SM120 CUDA parity, inactive-row, eviction, and 0-alloc CUDA-graph tests
@@ -349,16 +364,26 @@ def test_tiered_scratch_identity_and_bind_weights_cpu() -> None:
 
 @CUDA
 def test_logit_bias_router_excludes_nan_entries() -> None:
-    """NaN routing logits or biases must be excluded from top-k rather than winning selection and zeroing weights."""
+    """NaN routing logits/biases are excluded; < TOP_K finite entries emit -1 without OOB or duplicate IDs."""
     from hyperflare_recipes.components.moe import RouterScratch
     from hyperflare_recipes.recipes.mistral5.moe import _PreparedLogitBiasRouter
 
     device = torch.device("cuda", 0)
-    tokens, num_experts, top_k = 3, 16, 4
+    # Non-power-of-two expert count (12, BLOCK_E=16) exercises OOB guard when < TOP_K entries are finite.
+    tokens, num_experts, top_k = 5, 12, 4
     logits = torch.arange(num_experts, device=device, dtype=torch.bfloat16).unsqueeze(0).repeat(tokens, 1) * 0.1
     bias = torch.zeros(num_experts, device=device, dtype=torch.float32)
-    # Row 0: NaN logit at expert 2; Row 1: NaN bias at expert 5; Row 2: clean finite row.
+    # Row 0: single NaN logit at expert 2
     logits[0, 2] = float("nan")
+    # Row 1: clean logits (tested with NaN bias below)
+    # Row 2: only 2 finite experts (< TOP_K=4): experts 1 and 7
+    logits[2, :] = float("nan")
+    logits[2, 1] = 0.5
+    logits[2, 7] = 1.0
+    # Row 3: all-NaN row (0 finite experts)
+    logits[3, :] = float("nan")
+    # Row 4: clean finite row
+
     bias_row1 = bias.clone()
     bias_row1[5] = float("nan")
 
@@ -373,6 +398,17 @@ def test_logit_bias_router_excludes_nan_entries() -> None:
     torch.cuda.synchronize()
     assert 2 not in routes.ids[0].tolist(), f"NaN logit expert 2 selected: {routes.ids[0].tolist()}"
     assert torch.isfinite(routes.weights[0]).all() and float(routes.weights[0].sum()) > 0.99
+
+    # Row 2: exactly {7, 1} in slots 0..1, -1 in slots 2..3, finite normalized weights on valid slots and 0 on -1 slots.
+    row2_ids = routes.ids[2].tolist()
+    assert row2_ids == [7, 1, -1, -1], f"unexpected partial-valid topk_ids: {row2_ids}"
+    assert torch.isfinite(routes.weights[2]).all()
+    assert float(routes.weights[2, :2].sum()) == pytest.approx(1.0, abs=1e-4)
+    assert routes.weights[2, 2:].tolist() == [0.0, 0.0]
+
+    # Row 3: all -1 IDs and zero weights (no OOB expert >= 12, no NaN weights).
+    assert routes.ids[3].tolist() == [-1, -1, -1, -1], f"all-NaN row ids: {routes.ids[3].tolist()}"
+    assert routes.weights[3].tolist() == [0.0, 0.0, 0.0, 0.0]
 
     router_bias_nan = _PreparedLogitBiasRouter(
         logits,

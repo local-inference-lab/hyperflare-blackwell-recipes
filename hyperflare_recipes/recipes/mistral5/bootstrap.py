@@ -2025,10 +2025,12 @@ def prepare_rank(
 
     cleanup = _RankCleanup(device)
     try:
+        from .recipe import tiered_model_tag
+
         num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe)
         tiered = TieredMoeAttachment.configure(
             config.tiered_moe_offload,
-            model_tag="mistral5-flash" if model_cfg.dim >= 5632 else "mistral5",
+            model_tag=tiered_model_tag(dim=model_cfg.dim),
             num_layers=num_moe_layers,
             num_experts=model_cfg.moe.num_experts,
             hidden_size=model_cfg.moe.expert_latent_dim,

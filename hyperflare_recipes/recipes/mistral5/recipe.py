@@ -84,6 +84,12 @@ def _is_flash_checkpoint(checkpoint: Checkpoint | None) -> bool:
     return checkpoint is not None and checkpoint.repository == _FLASH_REPO
 
 
+def tiered_model_tag(*, dim: int | None = None, checkpoint: Checkpoint | None = None) -> str:
+    """Return the canonical tiered-MoE extent/predictor model tag for Nano vs Flash."""
+    is_flash = (dim >= _FLASH_HIDDEN_SIZE) if dim is not None else _is_flash_checkpoint(checkpoint)
+    return "mistral5-flash" if is_flash else "mistral5"
+
+
 def _nvfp4_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
     """Per-rank persistent NVFP4 draft head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
     local_rows = _VOCAB_SIZE // world_size
@@ -377,12 +383,13 @@ def prepare(
         from pathlib import Path
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
-        is_flash = _is_flash_checkpoint(plan.checkpoint)
+        dim: int | None = None
         params_path = Path(snapshot) / "params.json"
-        if not is_flash and params_path.is_file():
+        if params_path.is_file():
             raw_cfg = json.loads(params_path.read_text(encoding="utf-8"))
-            is_flash = int(raw_cfg.get("dim", 0)) >= _FLASH_HIDDEN_SIZE
-        model_tag = "mistral5-flash" if is_flash else RECIPE.name
+            if "dim" in raw_cfg:
+                dim = int(raw_cfg["dim"])
+        model_tag = tiered_model_tag(dim=dim, checkpoint=plan.checkpoint)
         resolved_offload = TieredMoeAttachment.resolve_parameters(
             plan.parameters.tiered_moe_offload,
             model_tag=model_tag,

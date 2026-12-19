@@ -203,6 +203,17 @@ def _create_dedicated_stream(device: torch.device) -> tuple[int, Any]:
     return int(handle), handle
 
 
+def _iter_layer_children(weights: Any) -> Any:
+    """Yield child modules/tensors inside ``weights.layers`` or ``weights.blocks``."""
+    layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+    for layer in layer_containers:
+        children = (
+            layer.values() if isinstance(layer, Mapping)
+            else (vars(layer).values() if hasattr(layer, "__dict__") else ())
+        )
+        yield from children
+
+
 class TieredMoeRuntime:
     """Owns Helios AsyncTransfer pools, 3-tier GPU directory, predictors, and optional staging."""
 
@@ -961,16 +972,12 @@ class TieredMoeRuntime:
         for layer in layer_containers:
             if isinstance(layer, offloaded_types) and layer.runtime is not None:
                 return layer.runtime
-            children = (
-                layer.values() if isinstance(layer, Mapping)
-                else (vars(layer).values() if hasattr(layer, "__dict__") else ())
-            )
-            for child in children:
-                if isinstance(child, offloaded_types) and child.runtime is not None:
-                    return child.runtime
-                experts = getattr(child, "experts", None)
-                if isinstance(experts, offloaded_types) and experts.runtime is not None:
-                    return experts.runtime
+        for child in _iter_layer_children(weights):
+            if isinstance(child, offloaded_types) and child.runtime is not None:
+                return child.runtime
+            experts = getattr(child, "experts", None)
+            if isinstance(experts, offloaded_types) and experts.runtime is not None:
+                return experts.runtime
         return None
 
     @property
@@ -1711,21 +1718,12 @@ class TieredMoeAttachment:
 
         No-op when offloading is disabled (never inspects ``weights``).
         """
-        def _iter_layer_children() -> Any:
-            layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
-            for layer in layer_containers:
-                children = (
-                    layer.values() if isinstance(layer, Mapping)
-                    else (vars(layer).values() if hasattr(layer, "__dict__") else ())
-                )
-                yield from children
-
         if not self.enabled:
             if self.slab_packer is not None:
                 from b12x.moe import fused_moe
 
                 resident: list[fused_moe.PreparedExperts] = []
-                for child in _iter_layer_children():
+                for child in _iter_layer_children(weights):
                     experts = child if isinstance(child, fused_moe.PreparedExperts) else getattr(child, "experts", None)
                     if isinstance(experts, fused_moe.PreparedExperts):
                         resident.append(experts)
@@ -1764,7 +1762,7 @@ class TieredMoeAttachment:
                 self.slab_packer.finalize()
             return None
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
-        for child in _iter_layer_children():
+        for child in _iter_layer_children(weights):
             experts = getattr(child, "experts", None)
             if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
                 router = getattr(child, "router", None)

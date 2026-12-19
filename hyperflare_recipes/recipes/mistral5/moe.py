@@ -71,17 +71,20 @@ def _logit_bias_sigmoid_topk_kernel(
     packed = (ordered.to(tl.int64) << 32) | (BLOCK_E - 1 - cols).to(tl.int64)
     packed = tl.where(valid_key, packed, _INT64_MIN)
 
-    topk_ids = tl.zeros((BLOCK_K,), dtype=tl.int32)
+    topk_ids = tl.full((BLOCK_K,), -1, dtype=tl.int32)
     for k in tl.static_range(TOP_K):
         best = tl.max(packed, axis=0)
-        packed = tl.where(packed == best, _INT64_MIN, packed)
-        best_id = (BLOCK_E - 1 - (best & 0x7FFFFFFF)).to(tl.int32)
+        best_valid = best != _INT64_MIN
+        packed = tl.where(best_valid & (packed == best), _INT64_MIN, packed)
+        best_id = tl.where(best_valid, (BLOCK_E - 1 - (best & 0x7FFFFFFF)).to(tl.int32), -1)
         topk_ids = tl.where(k_cols == k, best_id, topk_ids)
 
-    sel_logits = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0).to(tl.float32)
-    raw_weights = tl.where(k_mask, tl.sigmoid(sel_logits), 0.0)
+    valid_sel = k_mask & (topk_ids >= 0) & (topk_ids < NUM_EXPERTS)
+    safe_ids = tl.where(valid_sel, topk_ids, 0)
+    sel_logits = tl.load(row_ptr + safe_ids, mask=valid_sel, other=0.0).to(tl.float32)
+    raw_weights = tl.where(valid_sel, tl.sigmoid(sel_logits), 0.0)
     weight_sum = tl.sum(raw_weights, axis=0)
-    weights = tl.where(weight_sum > 0.0, raw_weights / weight_sum * ROUTED_SCALE, 0.0)
+    weights = tl.where(valid_sel & (weight_sum > 0.0), raw_weights / weight_sum * ROUTED_SCALE, 0.0)
 
     tl.store(selected_logits_ptr + row * SELECTED_LOGITS_STRIDE + k_cols, sel_logits, mask=k_mask)
     tl.store(topk_ids_ptr + row * TOPK_IDS_STRIDE + k_cols, topk_ids, mask=k_mask)
@@ -150,7 +153,7 @@ class _PreparedLogitBiasRouter:
         self._valid_tokens_dtype = None if num_valid_tokens is None else num_valid_tokens.dtype
         self._bound_valid_tokens = num_valid_tokens
         self._dummy_valid_tokens = (
-            correction_bias.view(torch.int32)
+            correction_bias.view(torch.int32)[:1]
             if correction_bias.dtype == torch.float32
             else torch.zeros((1,), dtype=torch.int32, device=logits.device)
         )
