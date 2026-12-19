@@ -724,7 +724,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
         When ``quantize_mxfp8=True``, dynamically quantizes ``wqkv_gate`` and ``wo`` to
         packed MXFP8 while keeping ``w_decay_beta``, ``conv1d``, ``A_log``, ``dt_bias``,
-        and ``o_norm`` in native BF16/FP32.
+        and ``o_norm`` in native BF16/FP32. Requires 128-aligned rank-local dimensions.
         """
         gdp = self.config.gdp
         attn = f"{prefix}.attention"
@@ -736,6 +736,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
         v_range = self.shard.partition(gdp.v_dim, alignment=gdp.num_householder * gdp.v_head_dim)
         o_range = self.shard.partition(gdp.output_dim, alignment=gdp.v_head_dim)
         beta_range = self.shard.partition(gdp.beta_dim, alignment=gdp.num_householder)
+
+        local_qkv_rows = (
+            (q_range[1] - q_range[0])
+            + (k_range[1] - k_range[0])
+            + (v_range[1] - v_range[0])
+            + (o_range[1] - o_range[0])
+        )
+        local_o_cols = o_range[1] - o_range[0]
+        if quantize_mxfp8 and (self.config.dim % 128 != 0 or local_qkv_rows % 128 != 0 or local_o_cols % 128 != 0):
+            raise ValueError(
+                "GDP MXFP8 quantization requires 128-aligned per-rank dimensions "
+                f"(dim={self.config.dim}, wqkv_gate_rows={local_qkv_rows}, wo_cols={local_o_cols} "
+                f"at TP{self.shard.world_size})"
+            )
 
         if quantize_mxfp8:
             alloc = None if temporary else persistent_empty
@@ -830,7 +844,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         dsa: DSAConfig,
         temporary: bool = False,
     ) -> SparseMQAWeights:
-        """Load Sparse MQA weights (Q/O sharded by ``16/tp``, single KV head and DSA replicated)."""
+        """Load Sparse MQA weights (Q/O sharded by ``n_heads / tp``, single KV head and DSA replicated)."""
         attn = f"{prefix}.attention"
         head_dim = self.config.head_dim
         q_range = self.shard.partition(self.config.n_heads * head_dim, alignment=head_dim)
@@ -861,7 +875,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         intermediate_size: int | None = None,
         temporary: bool = False,
     ) -> UngatedMLPWeights:
-        """Load rank-local MXFP8 weights for a dense FFN or shared expert."""
+        """Load rank-local MXFP8 or BF16 weights for a dense FFN or shared expert."""
         inter = self.config.hidden_dim if intermediate_size is None else intermediate_size
         inter_range = self.shard.partition(inter, alignment=32)
         base = f"{prefix}.{subpath}"

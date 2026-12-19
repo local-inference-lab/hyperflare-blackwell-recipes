@@ -229,7 +229,7 @@ class PreparedUngatedMLP:
     Supports MXFP8 (``MXFP8LinearWeight``) and BF16 weights, optional pre-encoded
     MXFP8 activations on ``w1`` (which require ``workspace`` to be a
     ``ScratchArena``, matching ``QuantizedProjection``), and rank-local
-    intermediate partitioning for TP1/TP2/TP4 (returning rank-local partial sums
+    intermediate partitioning for TP1/TP2/TP4/TP8 (returning rank-local partial sums
     before the caller's collective all-reduce).
     """
 

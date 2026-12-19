@@ -387,7 +387,7 @@ class DSAIndexerScratch:
 
 
 class PreparedDSAIndexer:
-    """Prepared Mistral 5 NoPE FP8 DSA lightning indexer (``n_heads=4, head_dim=128, topk=2048``)."""
+    """Prepared Mistral 5 NoPE FP8 DSA lightning indexer (``head_dim=128, topk=2048``)."""
 
     def __init__(
         self,
@@ -470,7 +470,7 @@ class PreparedDSAIndexer:
             DIM=self.hidden,
             EPS=self.norm_eps,
             BLOCK=self._ln_block,
-            num_warps=4,
+            num_warps=4 if self._ln_block <= 4096 else 8,
         )
         self._ln_compiled = prepare_triton(
             _layer_norm_kernel,

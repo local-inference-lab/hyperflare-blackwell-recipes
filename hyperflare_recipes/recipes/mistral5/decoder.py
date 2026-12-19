@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared 40-block Mistral 5 backbone decoder with Shortcut MoE side-stream overlap."""
+"""Prepared Mistral 5 backbone decoder with Shortcut MoE side-stream overlap."""
 
 from __future__ import annotations
 
@@ -245,15 +245,15 @@ class Mistral5Metadata:
 
 @dataclass(frozen=True)
 class DecoderScratch:
-    """Shared fixed-address activation scratch across all 40 Mistral 5 decoder blocks."""
+    """Shared fixed-address activation scratch across all Mistral 5 decoder blocks."""
 
     embed_out: torch.Tensor
     streams: torch.Tensor
     mixer_in: torch.Tensor
-    mixer_mx: MXFP8Activation
+    mixer_mx: MXFP8Activation | None
     shortcut_in: torch.Tensor
     ffn_in: torch.Tensor
-    ffn_mx: MXFP8Activation
+    ffn_mx: MXFP8Activation | None
     final_hidden: torch.Tensor
     selected_hidden: torch.Tensor
     local_logits: torch.Tensor | None
@@ -279,6 +279,7 @@ class DecoderScratch:
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
+        allocate_mxfp8: bool = True,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -321,10 +322,10 @@ class DecoderScratch:
             embed_out=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
             streams=torch.zeros((tokens, num_streams, dim), dtype=torch.bfloat16, device=device),
             mixer_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
-            mixer_mx=allocate_mxfp8_activation(tokens, dim, device),
+            mixer_mx=allocate_mxfp8_activation(tokens, dim, device) if allocate_mxfp8 else None,
             shortcut_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
             ffn_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
-            ffn_mx=allocate_mxfp8_activation(tokens, dim, device),
+            ffn_mx=allocate_mxfp8_activation(tokens, dim, device) if allocate_mxfp8 else None,
             final_hidden=final_hidden,
             selected_hidden=selected_hidden,
             local_logits=local_logits,
@@ -387,10 +388,10 @@ class DecoderScratch:
             embed_out=self.embed_out[:tokens],
             streams=self.streams[:tokens],
             mixer_in=self.mixer_in[:tokens],
-            mixer_mx=self.mixer_mx.rows(tokens),
+            mixer_mx=None if self.mixer_mx is None else self.mixer_mx.rows(tokens),
             shortcut_in=self.shortcut_in[:tokens],
             ffn_in=self.ffn_in[:tokens],
-            ffn_mx=self.ffn_mx.rows(tokens),
+            ffn_mx=None if self.ffn_mx is None else self.ffn_mx.rows(tokens),
             final_hidden=final_h,
             selected_hidden=sel_h,
             local_logits=local_logits,
@@ -485,24 +486,43 @@ class _PreparedBlock:
     next_has_shortcut: bool
 
 
+def decoder_weights_have_mxfp8_inputs(weights: Mistral5Weights) -> bool:
+    """Return True when any decoder mixer or FFN block consumes MXFP8 input projections."""
+    for block in weights.blocks:
+        if block.spec.is_sparse_mqa:
+            if _is_mxfp8_weight(block.mixer.qkv_proj):
+                return True
+        elif _is_mxfp8_weight(block.mixer.wqkv_gate):
+            return True
+        if block.spec.is_dense_ffn and block.ffn is not None and _is_mxfp8_weight(block.ffn.w1):
+            return True
+        if (
+            block.spec.is_moe
+            and isinstance(block.ffn, LatentMoEWeights)
+            and _is_mxfp8_weight(block.ffn.shared_experts.w1)
+        ):
+            return True
+    return False
+
+
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
 
 
 class PreparedMistral5Decoder:
-    """Prepared 40-block Mistral 5 backbone decoder with Shortcut MoE side-stream overlap.
+    """Prepared Mistral 5 backbone decoder with Shortcut MoE side-stream overlap.
 
     Executes:
-      ``tok_embeddings`` -> ``expand_embedding`` -> 40 fused wide-residual blocks
-      (32 GDP + 8 Sparse MQA/DSA; 4 dense FFNs, 8 mixer-only, 28 Shortcut Latent MoEs)
-      -> ``readout_norm`` -> FP32 ``lm_head``.
+      ``tok_embeddings`` -> ``expand_embedding`` -> fused wide-residual blocks
+      (GDP and Sparse MQA/DSA mixers paired with dense FFNs, mixer-only layers,
+      or Shortcut Latent MoEs) -> ``readout_norm`` -> FP32 ``lm_head``.
 
     When ``stream_overlap=True``, Shortcut MoE blocks launch their routed MoE
     branch on a dedicated non-blocking CUDA side stream (``mistral5-shortcut-moe``)
     backed by an isolated ``moe_workspace`` while the main stream concurrently runs
     the mixer, mixer-to-FFN wide-residual transition, and post-mixer shared expert.
     In TP > 1, the side stream executes the collective-free rank-local routed path
-    and joins before the 768-wide routed all-reduce on the main stream.
+    and joins before the latent-width routed all-reduce on the main stream.
     """
 
     def __init__(
@@ -579,6 +599,7 @@ class PreparedMistral5Decoder:
                 device=self.device,
             )
         )
+        any_mxfp8 = decoder_weights_have_mxfp8_inputs(weights)
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         use_fused_mxfp8 = _should_emit_fused_mxfp8(
             self.tokens,
@@ -609,10 +630,13 @@ class PreparedMistral5Decoder:
                 gather_logits=self.gather_logits,
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
+                allocate_mxfp8=any_mxfp8,
             )
             if scratch is None
             else scratch
         )
+        if any_mxfp8 and (self.scratch.mixer_mx is None or self.scratch.ffn_mx is None):
+            raise ValueError("PreparedMistral5Decoder with MXFP8 weights requires mixer_mx and ffn_mx scratch")
 
         # Embedding lookup and pre-warmed 3-stream expansion.
         self.embedding = PreparedEmbedding(
@@ -706,8 +730,16 @@ class PreparedMistral5Decoder:
         )
 
         mqa_mode = "prefill" if mode == "prefill" else "decode"
-        mixer_mx_rows = self.scratch.mixer_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
-        ffn_mx_rows = self.scratch.ffn_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
+        mixer_mx_rows = (
+            None
+            if (not use_fused_mxfp8 or self.scratch.mixer_mx is None)
+            else self.scratch.mixer_mx.as_mxfp8_rows()
+        )
+        ffn_mx_rows = (
+            None
+            if (not use_fused_mxfp8 or self.scratch.ffn_mx is None)
+            else self.scratch.ffn_mx.as_mxfp8_rows()
+        )
 
         prepared_blocks: list[_PreparedBlock] = []
         gdp_block_indices: list[int] = []
@@ -1006,7 +1038,7 @@ class PreparedMistral5Decoder:
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Run the 40-block backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
+        """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
         meta = self.metadata
@@ -1158,7 +1190,7 @@ class PreparedMistral5Decoder:
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Run embedding lookup followed by the 40-block backbone and optional FP32 ``lm_head``."""
+        """Run embedding lookup followed by the decoder backbone and optional FP32 ``lm_head``."""
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
         meta = self.metadata

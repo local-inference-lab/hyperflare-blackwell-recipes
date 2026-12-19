@@ -1,29 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared 1-layer depth-3 MTP drafter for Mistral 5 (NemoChonk Nano).
+"""Prepared 1-layer depth-3 MTP drafter for Mistral 5.
 
 Implements Mistral 5's native Multi-Token Prediction (MTP) drafter:
 
 1. Target-hidden handoff from the backbone's post-``wide_residual_readout``,
    post-``norm`` BF16 hidden state (``target_activation_layers="-1"``).
 2. Megatron fusion (``rms_norm(embed, mtp_norm_e)`` concatenated with
-   ``rms_norm(hidden, mtp_norm_h)``) projected through MXFP8 ``mtp_linear``.
-3. Single-stream shortcut transformer layer:
-   - Sparse MQA (``16 // tp`` Q heads, 1 replicated BF16 KV head, ``head_dim=256``,
+   ``rms_norm(hidden, mtp_norm_h)``) projected through ``mtp_linear`` (MXFP8 or BF16).
+3. Single-stream transformer layer supporting both shortcut (``shortcut_moe=True``)
+   and sequential (``shortcut_moe=False``) Latent MoE:
+   - Sparse MQA (``n_heads // tp`` Q heads, 1 replicated BF16 KV head, ``head_dim=256``,
      NoPE) backed by ``b12x.attention.qsa`` with ``selection_width=2048`` and
-     the FP8 DSA lightning indexer (``n_heads=4, head_dim=128, topk=2048``,
+     the FP8 DSA lightning indexer (``n_heads``, ``head_dim=128``, ``topk=2048``,
      ``amax_floor=1e-10``).
-   - Shortcut Latent MoE (512 MXFP4 routed experts via ``b12x.moe.fused_moe``
-     with ``clamped_relu2`` clamp scale 16.0, ``top_k=10``,
-     ``NORMALIZED_SIGMOID`` with load-balancing bias, ``routed_scale=3.16``,
-     ``d_lat=768``, ``I=4096 // tp``) plus MXFP8 shared expert
-     (``PreparedUngatedMLP``).
+   - Latent MoE (512 MXFP4 routed experts via ``b12x.moe.fused_moe`` with
+     ``clamped_relu2`` clamp scale 16.0, ``top_k=10``, ``NORMALIZED_SIGMOID``
+     with score-space or logit-space load-balancing bias, ``routed_scale=3.16``,
+     latent width ``expert_latent_dim``, intermediate ``expert_hidden_dim // tp``)
+     plus MXFP8 or BF16 shared expert (``PreparedUngatedMLP``).
 4. Post-layer ``mtp_norm`` readout and shared FP32 ``output.weight`` logits.
 
 Supports bulk prompt prefill, fast cache-only absorption, batched accepted-token
 alignment, single-token decode stepping, CUDA-graph-capturable depth-3
-autoregressive rollout with zero dynamic allocations, and TP1/TP2/TP4 sharding.
+autoregressive rollout with zero dynamic allocations, and TP1/TP2/TP4/TP8 sharding.
 """
 
 from __future__ import annotations
@@ -1336,7 +1337,11 @@ class _MTPLane(_MTPCacheWriteLane):
         self.splits = _select_qsa_splits(rows, kv_heads=1, selection_width=topk)
         self.direct_kv_warps = 2
 
-        self.shortcut_in = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+        self.shortcut_in = (
+            torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+            if mtp_cfg.shortcut_moe
+            else self.normed
+        )
         self.q_contig = torch.zeros((rows, local_q_heads, head_dim), dtype=torch.bfloat16, device=device)
         self.attn_heads_out = torch.zeros((rows, local_q_heads, head_dim), dtype=torch.bfloat16, device=device)
         self.attn_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
@@ -1747,21 +1752,22 @@ class _MTPLane(_MTPCacheWriteLane):
         assert self.weights.attention.indexer is not None
         assert isinstance(self.weights.ffn, LatentMoEWeights)
 
-        # Compute shortcut_in BEFORE attention updates self.residual.
-        assert self.weights.ffn.shortcut_norm is not None
-        launch_triton(
-            _rms_norm_kernel,
-            self._rms_dim_prog,
-            (
-                self.residual,
-                self.weights.ffn.shortcut_norm,
-                self.shortcut_in,
-                self.residual.stride(0),
-                self.shortcut_in.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._rms_dim_opts,
-        )
+        if self.mtp_cfg.shortcut_moe:
+            # Compute shortcut_in BEFORE attention updates self.residual.
+            assert self.weights.ffn.shortcut_norm is not None
+            launch_triton(
+                _rms_norm_kernel,
+                self._rms_dim_prog,
+                (
+                    self.residual,
+                    self.weights.ffn.shortcut_norm,
+                    self.shortcut_in,
+                    self.residual.stride(0),
+                    self.shortcut_in.stride(0),
+                ),
+                (self.rows, 1, 1),
+                **self._rms_dim_opts,
+            )
 
         # DSA query preparation and FP8 top-2048 selection.
         launch_triton(
@@ -1951,8 +1957,12 @@ class PreparedMistral5MTP:
         mtp_cfg = config.mtp
         if mtp_cfg.n_layers != 1:
             raise ValueError(f"PreparedMistral5MTP requires n_layers=1, got {mtp_cfg.n_layers}")
-        if not mtp_cfg.is_moe or not mtp_cfg.shortcut_moe:
-            raise ValueError("PreparedMistral5MTP requires shortcut Latent MoE (is_moe=True, shortcut_moe=True)")
+        if not mtp_cfg.is_moe:
+            raise ValueError("PreparedMistral5MTP requires Latent MoE (is_moe=True)")
+        if mtp_cfg.shortcut_moe and (
+            not isinstance(weights.ffn, LatentMoEWeights) or weights.ffn.shortcut_norm is None
+        ):
+            raise ValueError("PreparedMistral5MTP with shortcut_moe=True requires shortcut_norm weights")
         dsa_cfg = mtp_cfg.dsa if mtp_cfg.dsa is not None else config.dsa
         if dsa_cfg.fp8_kv_cache:
             raise ValueError("PreparedMistral5MTP requires fp8_kv_cache=False (BF16 KV cache)")

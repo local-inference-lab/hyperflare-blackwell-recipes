@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared Shortcut Latent MoE layers for Mistral 5 (routed W4A8 + shared MXFP8)."""
+"""Prepared Shortcut Latent MoE layers for Mistral 5 (routed W4A8 + shared MXFP8 or BF16)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -16,10 +18,243 @@ from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRou
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import MoEConfig
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .weights import LatentMoEWeights
+
+_INT64_MIN = tl.constexpr(-(2**63))
+
+
+@triton.jit
+def _logit_bias_sigmoid_topk_kernel(
+    logits_ptr,
+    bias_ptr,
+    valid_tokens_ptr,
+    selected_logits_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    LOGITS_STRIDE: tl.constexpr,
+    SELECTED_LOGITS_STRIDE: tl.constexpr,
+    TOPK_IDS_STRIDE: tl.constexpr,
+    TOPK_WEIGHTS_STRIDE: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    ROUTED_SCALE: tl.constexpr,
+    HAS_VALID_TOKENS: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Normalized sigmoid routing with logit-space load-balancing bias and smallest-ID tie breaking."""
+    row = tl.program_id(0).to(tl.int64)
+    k_cols = tl.arange(0, BLOCK_K)
+    k_mask = k_cols < TOP_K
+    if HAS_VALID_TOKENS:
+        valid_tokens = tl.load(valid_tokens_ptr).to(tl.int64)
+        if row >= valid_tokens:
+            tl.store(selected_logits_ptr + row * SELECTED_LOGITS_STRIDE + k_cols, 0.0, mask=k_mask)
+            tl.store(topk_ids_ptr + row * TOPK_IDS_STRIDE + k_cols, -1, mask=k_mask)
+            tl.store(topk_weights_ptr + row * TOPK_WEIGHTS_STRIDE + k_cols, 0.0, mask=k_mask)
+            return
+
+    row_ptr = logits_ptr + row * LOGITS_STRIDE
+    cols = tl.arange(0, BLOCK_E)
+    col_mask = cols < NUM_EXPERTS
+    logits = tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    bias = tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    keys = logits + bias
+    keys = tl.where(keys != keys, float("inf"), keys)
+    bits = keys.to(tl.int32, bitcast=True)
+    ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    packed = (ordered.to(tl.int64) << 32) | (BLOCK_E - 1 - cols).to(tl.int64)
+    packed = tl.where(col_mask, packed, _INT64_MIN)
+
+    topk_ids = tl.zeros((BLOCK_K,), dtype=tl.int32)
+    for k in tl.static_range(TOP_K):
+        best = tl.max(packed, axis=0)
+        packed = tl.where(packed == best, _INT64_MIN, packed)
+        best_id = (BLOCK_E - 1 - (best & 0x7FFFFFFF)).to(tl.int32)
+        topk_ids = tl.where(k_cols == k, best_id, topk_ids)
+
+    sel_logits = tl.load(row_ptr + topk_ids, mask=k_mask, other=0.0).to(tl.float32)
+    raw_weights = tl.where(k_mask, tl.sigmoid(sel_logits), 0.0)
+    weight_sum = tl.sum(raw_weights, axis=0)
+    weights = tl.where(weight_sum > 0.0, raw_weights / weight_sum * ROUTED_SCALE, 0.0)
+
+    tl.store(selected_logits_ptr + row * SELECTED_LOGITS_STRIDE + k_cols, sel_logits, mask=k_mask)
+    tl.store(topk_ids_ptr + row * TOPK_IDS_STRIDE + k_cols, topk_ids, mask=k_mask)
+    tl.store(topk_weights_ptr + row * TOPK_WEIGHTS_STRIDE + k_cols, weights, mask=k_mask)
+
+
+class _PreparedLogitBiasRouter:
+    """Prepared normalized-sigmoid top-k router selecting by ``logits + correction_bias``.
+
+    Weights are normalized unbiased ``sigmoid(logits) * routed_scaling_factor``;
+    padded rows at or beyond ``num_valid_tokens`` receive expert ID ``-1`` and
+    zero weights.
+    """
+
+    def __init__(
+        self,
+        logits: torch.Tensor,
+        scratch: RouterScratch,
+        *,
+        routed_scaling_factor: float,
+        correction_bias: torch.Tensor,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> None:
+        if logits.ndim != 2 or logits.dtype not in (torch.bfloat16, torch.float32) or logits.stride(1) != 1:
+            raise ValueError("router logits must be BF16 or FP32 [tokens, experts] with contiguous expert columns")
+        tokens, experts = (int(d) for d in logits.shape)
+        shape = scratch.ids.shape
+        if len(shape) != 2 or shape[0] != tokens or not 0 < shape[1] <= experts <= 1024:
+            raise ValueError("router output geometry must match tokens and top_k <= experts <= 1024")
+        top_k = int(shape[1])
+        for tensor, dtype in (
+            (scratch.selected_logits, torch.float32),
+            (scratch.ids, torch.int32),
+            (scratch.weights, torch.float32),
+        ):
+            if (
+                tensor.shape != shape
+                or tensor.dtype != dtype
+                or tensor.device != logits.device
+                or tensor.stride(1) != 1
+            ):
+                raise ValueError("router outputs require matched shapes, native dtypes/device, and contiguous columns")
+        if (
+            correction_bias.ndim != 1
+            or int(correction_bias.shape[0]) != experts
+            or correction_bias.dtype not in (torch.bfloat16, torch.float32)
+            or not correction_bias.is_contiguous()
+            or correction_bias.device != logits.device
+        ):
+            raise ValueError("logit-space router correction_bias must be contiguous 1D BF16/FP32 [experts] on device")
+        if num_valid_tokens is not None and (
+            num_valid_tokens.numel() != 1
+            or num_valid_tokens.dtype not in (torch.int32, torch.int64)
+            or num_valid_tokens.device != logits.device
+        ):
+            raise ValueError("router num_valid_tokens must be a 1-element int32/int64 tensor on the logits device")
+
+        self.logits: torch.Tensor | None = logits
+        self.scratch: RouterScratch | None = scratch
+        self.device = logits.device
+        self.dtype = logits.dtype
+        self.shape = tuple(logits.shape)
+        self.stride = tuple(logits.stride())
+        self.correction_bias = correction_bias
+        self._has_valid_tokens = num_valid_tokens is not None
+        self._valid_tokens_dtype = None if num_valid_tokens is None else num_valid_tokens.dtype
+        self._bound_valid_tokens = num_valid_tokens
+        self._dummy_valid_tokens = (
+            correction_bias.view(torch.int32)
+            if correction_bias.dtype == torch.float32
+            else torch.zeros((1,), dtype=torch.int32, device=logits.device)
+        )
+        self._output_layouts: tuple[tuple[tuple[int, ...], tuple[int, ...], torch.dtype], ...] | None = None
+
+        self._grid = (tokens, 1, 1)
+        self._options = dict(
+            LOGITS_STRIDE=int(logits.stride(0)),
+            SELECTED_LOGITS_STRIDE=int(scratch.selected_logits.stride(0)),
+            TOPK_IDS_STRIDE=int(scratch.ids.stride(0)),
+            TOPK_WEIGHTS_STRIDE=int(scratch.weights.stride(0)),
+            NUM_EXPERTS=experts,
+            TOP_K=top_k,
+            ROUTED_SCALE=float(routed_scaling_factor),
+            HAS_VALID_TOKENS=self._has_valid_tokens,
+            BLOCK_E=triton.next_power_of_2(experts),
+            BLOCK_K=max(triton.next_power_of_2(top_k), 2),
+            num_warps=4,
+        )
+        valid_arg = self._dummy_valid_tokens if num_valid_tokens is None else num_valid_tokens
+        self._compiled = prepare_triton(
+            _logit_bias_sigmoid_topk_kernel,
+            (
+                logits,
+                correction_bias,
+                valid_arg,
+                scratch.selected_logits,
+                scratch.ids,
+                scratch.weights,
+            ),
+            self._grid,
+            **self._options,
+        ).compiled
+
+    def functional(self, *, session: PreparationSession) -> _PreparedLogitBiasRouter:
+        """Return route destinations allocated within the traced forward."""
+        del session
+        if self.scratch is not None:
+            self._output_layouts = tuple(
+                (tuple(t.shape), tuple(t.stride()), t.dtype)
+                for t in (self.scratch.selected_logits, self.scratch.ids, self.scratch.weights)
+            )
+            self._bound_valid_tokens = None
+            self.logits = None
+            self.scratch = None
+        return self
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> RouterScratch | None:
+        if (
+            logits.dtype != self.dtype
+            or tuple(logits.shape) != self.shape
+            or tuple(logits.stride()) != self.stride
+            or logits.device != self.device
+        ):
+            raise ValueError("router logits must preserve the prepared dtype, shape, strides, and device")
+        scratch = self.scratch
+        if scratch is None:
+            assert self._output_layouts is not None
+            scratch = RouterScratch(
+                *(
+                    torch.empty_strided(shape, stride, dtype=dtype, device=self.device)
+                    for shape, stride, dtype in self._output_layouts
+                )
+            )
+            if self._has_valid_tokens:
+                if num_valid_tokens is None:
+                    raise ValueError("functional router requires num_valid_tokens")
+                if (
+                    num_valid_tokens.numel() != 1
+                    or num_valid_tokens.dtype != self._valid_tokens_dtype
+                    or num_valid_tokens.device != self.device
+                ):
+                    raise ValueError("functional router num_valid_tokens must preserve prepared dtype and device")
+                valid_arg = num_valid_tokens
+            else:
+                if num_valid_tokens is not None:
+                    raise ValueError("router was prepared without num_valid_tokens")
+                valid_arg = self._dummy_valid_tokens
+        else:
+            if num_valid_tokens is not None and num_valid_tokens is not self._bound_valid_tokens:
+                raise ValueError("Runtime num_valid_tokens override requires functional router")
+            valid_arg = self._dummy_valid_tokens if self._bound_valid_tokens is None else self._bound_valid_tokens
+
+        launch_triton(
+            _logit_bias_sigmoid_topk_kernel,
+            self._compiled,
+            (
+                logits,
+                self.correction_bias,
+                valid_arg,
+                scratch.selected_logits,
+                scratch.ids,
+                scratch.weights,
+            ),
+            self._grid,
+            **self._options,
+        )
+        if self.scratch is None:
+            return scratch
+        return None
 
 
 @dataclass(frozen=True)
@@ -123,15 +358,15 @@ class PreparedLatentMoE:
     side stream, while the shared expert consumes the post-mixer FFN read.
 
     Routed path:
-      ``gate [512, 3072]`` (FP32 logits) -> normalized sigmoid + score-space
-      ``router_biases`` (``top_k=10, routed_scale=3.16``);
-      ``routed_expert_down_proj [768, 3072]`` -> ``b12x.moe.fused_moe`` W4A8
-      ``clamped_relu2`` (scale 16.0) -> TP all-reduce (768-wide when TP > 1)
-      -> ``routed_expert_norm`` RMSNorm(768) -> ``routed_expert_up_proj [3072, 768]``.
+      ``gate [num_experts, dim]`` (FP32 logits) -> normalized sigmoid with
+      score-space or logit-space ``router_biases`` (``top_k``, ``routed_scale``);
+      ``routed_expert_down_proj [d_lat, dim]`` -> ``b12x.moe.fused_moe`` W4A8
+      ``clamped_relu2`` -> TP all-reduce (``d_lat``-wide when TP > 1)
+      -> ``routed_expert_norm`` RMSNorm(``d_lat``) -> ``routed_expert_up_proj [dim, d_lat]``.
 
     Shared path:
-      ``PreparedUngatedMLP`` (``I=4096//tp``, MXFP8, ``clamped_relu2`` 16.0)
-      -> TP all-reduce (when TP > 1).
+      ``PreparedUngatedMLP`` (``shared_intermediate_dim // tp``, MXFP8 or BF16,
+      ``clamped_relu2``) -> TP all-reduce (when TP > 1).
     """
 
     def __init__(
@@ -157,8 +392,10 @@ class PreparedLatentMoE:
     ) -> None:
         if moe.renorm_strategy != "NORMALIZED_SIGMOID":
             raise ValueError(f"Unsupported MoE renorm_strategy: {moe.renorm_strategy!r}")
-        if moe.router_bias_space != "score":
-            raise ValueError(f"PreparedLatentMoE requires score-space router bias, got {moe.router_bias_space!r}")
+        if moe.router_bias_space not in ("score", "logit"):
+            raise ValueError(
+                f"PreparedLatentMoE requires 'score' or 'logit' router bias space, got {moe.router_bias_space!r}"
+            )
         if shortcut_source.ndim != 2 or ffn_source.ndim != 2:
             raise ValueError("PreparedLatentMoE sources must be 2D [tokens, dim] tensors")
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
@@ -190,17 +427,26 @@ class PreparedLatentMoE:
             session=session,
             name=f"{name}.gate",
         )
-        self.router = PreparedRouter(
-            scratch.router_logits,
-            scratch.routes,
-            session=session,
-            name=f"{name}.router",
-            score_func="sigmoid",
-            renormalize=True,
-            routed_scaling_factor=float(moe.routed_scale),
-            correction_bias=weights.router_biases,
-            num_valid_tokens=num_valid_tokens,
-        )
+        if moe.router_bias_space == "logit" and weights.router_biases is not None:
+            self.router: PreparedRouter | _PreparedLogitBiasRouter = _PreparedLogitBiasRouter(
+                scratch.router_logits,
+                scratch.routes,
+                routed_scaling_factor=float(moe.routed_scale),
+                correction_bias=weights.router_biases,
+                num_valid_tokens=num_valid_tokens,
+            )
+        else:
+            self.router = PreparedRouter(
+                scratch.router_logits,
+                scratch.routes,
+                session=session,
+                name=f"{name}.router",
+                score_func="sigmoid",
+                renormalize=True,
+                routed_scaling_factor=float(moe.routed_scale),
+                correction_bias=weights.router_biases,
+                num_valid_tokens=num_valid_tokens,
+            )
         self.proj_down = UnquantizedProjection(
             shortcut_source,
             weights.routed_expert_down_proj,
