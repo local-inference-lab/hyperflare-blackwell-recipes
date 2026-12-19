@@ -128,8 +128,33 @@ class GlpSidecar:
         if parsed["spec_version"] != 3 or parsed["hook_point"] != "hc_fold_pre_engram":
             raise ValueError("DeepSeek V4.1 requires a GLP v3 hc_fold_pre_engram vector")
         rank = int(parsed["rank"])
+        if rank < 1:
+            raise ValueError("GLP rank must be positive")
         if rank > MAX_SUBSPACE_RANK:
             raise ValueError(f"GLP rank {rank} exceeds the prepared projection limit {MAX_SUBSPACE_RANK}")
+        fold_sites = dict(parsed["fold_sites"])
+        if set(fold_sites) != set(parsed["directions"]):
+            raise ValueError("GLP fold sites must cover every direction exactly once")
+        occupied_sites = set()
+        has_post_loop = False
+        for direction, site in fold_sites.items():
+            if (
+                isinstance(direction, bool)
+                or not isinstance(direction, int)
+                or direction <= 0
+                or direction >= layer_count
+            ):
+                raise ValueError(f"GLP fold direction {direction!r} is invalid for {layer_count} layers")
+            if site is None:
+                if has_post_loop:
+                    raise ValueError("GLP declares multiple post-loop fold sites")
+                has_post_loop = True
+                continue
+            if isinstance(site, bool) or not isinstance(site, int) or not 2 <= site < layer_count:
+                raise ValueError(f"GLP start-fold site {site!r} is invalid for {layer_count} layers")
+            if site in occupied_sites:
+                raise ValueError(f"GLP declares duplicate start-fold site {site}")
+            occupied_sites.add(site)
 
         def store(value: torch.Tensor) -> torch.Tensor:
             tensor = persistent_copy(value.to(device=device, non_blocking=False).contiguous())
@@ -144,13 +169,21 @@ class GlpSidecar:
             ])
             if basis.shape != (rank, hidden_size):
                 raise ValueError(f"GLP layer {layer} has an invalid direction shape")
+            if not bool(torch.isfinite(basis).all()):
+                raise ValueError(f"GLP layer {layer} has a non-finite direction")
+            if layer not in parsed["alphas"]:
+                raise ValueError(f"GLP layer {layer} is missing its effective alphas")
             strength = torch.tensor(parsed["alphas"][layer], dtype=torch.float32)
+            if strength.ndim != 1 or strength.shape[0] not in (1, rank):
+                raise ValueError(f"GLP layer {layer} has an invalid strength shape")
+            if not bool(torch.isfinite(strength).all()):
+                raise ValueError(f"GLP layer {layer} has a non-finite strength")
             if not bool((strength != 0.0).any()):
                 continue
             layers[layer] = GlpLayer(store(basis), store(strength))
         return cls(
             MappingProxyType(layers),
-            MappingProxyType(dict(parsed["fold_sites"])),
+            MappingProxyType(fold_sites),
             bytes.fromhex(parsed["sha256"]),
         )
 

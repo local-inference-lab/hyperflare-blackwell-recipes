@@ -208,6 +208,8 @@ class ModelWeights:
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, glp=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None):
+        if steering_sidecar is not None and glp is not None:
+            raise ValueError("steering_sidecar and glp are mutually exclusive")
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()

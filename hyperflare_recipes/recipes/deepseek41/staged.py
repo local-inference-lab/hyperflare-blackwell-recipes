@@ -837,12 +837,23 @@ def _stage_namespace_exclude(
     allow_cute_megakernel: bool = True,
     allow_moe_offload: bool = True,
     allow_steering: bool = True,
+    glp_post_loop=None,
 ) -> tuple[str, ...]:
     """Compute per-stage ``namespace_exclude`` from the layers executed in this stage."""
     excluded = set(base_exclude)
     if not allow_cute_megakernel or not any(getattr(layer, "cute_megakernel", None) is not None for layer in layers):
         excluded.add("cute_megakernel")
-    if not allow_steering or not any(getattr(layer, "steering", None) is not None for layer in layers):
+    uses_steering = allow_steering and (
+        glp_post_loop is not None
+        or any(
+            getattr(layer, "steering", None) is not None
+            or getattr(layer, "glp_fold", None) is not None
+            for layer in layers
+        )
+    )
+    if uses_steering:
+        excluded.discard("steering")
+    else:
         excluded.add("steering")
     if not allow_moe_offload or not any(_layer_has_parked_experts(layer) for layer in layers):
         excluded.add("tiered_moe_offload")
@@ -1043,6 +1054,7 @@ def _layer_structural_signature(
         getattr(layer, "prev_ffn_hc", None) is not None,
         _cute_megakernel_sig(layer),
         getattr(layer, "steering", None) is not None,
+        getattr(layer, "glp_fold", None) is not None,
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
         engram_side_sig,
@@ -1233,7 +1245,10 @@ def _run_decoder_prologue_and_l0(
 ):
     """Execute ``PreparedDecoder`` prologue + Layer 0 for non-row-shard forwards."""
     token_scale = getattr(metadata, "steering_scale", None)
-    if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
+    if (
+        getattr(decoder.weights, "steering", None) is not None
+        or getattr(decoder.weights, "glp", None) is not None
+    ) and token_scale is None:
         raise ValueError("steering-enabled decoder requires per-token scale metadata")
     dev = metadata.token_ids.device
 
@@ -3649,6 +3664,7 @@ def _build_verify_or_packed_stages(
         geom_layout.has_image_mask,
         len(mma_pad_specs),
         bool(getattr(decoder, "defer_l15_engram_publish", False)),
+        getattr(decoder, "glp_post_loop", None) is not None,
         getattr(decoder, "_host_rows_task", None) is not None,
         bool(getattr(decoder, "concatenated_feedback", False)),
         bool(getattr(decoder, "fused_feedback", False)),
@@ -3661,7 +3677,11 @@ def _build_verify_or_packed_stages(
             is_deferred_aux=l39_is_deferred_aux,
         ),
     )
-    tail_ns_exclude = _stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=base_exclude)
+    tail_ns_exclude = _stage_namespace_exclude(
+        (decoder.layers[last_idx],),
+        base_exclude=base_exclude,
+        glp_post_loop=getattr(decoder, "glp_post_loop", None),
+    )
     stages.append(
         CompiledStage(
             key=f"ds41_verify_tail_b{target.batch}_w{target.width}_p{tokens}_{_short_sig_tag(tail_sig)}",
@@ -4268,6 +4288,7 @@ def _suffix128_boundary_writes_and_stages(
         bool(l39_is_deferred_aux),
         suffix_meta_layout.has_steering_scale,
         suffix_geom_layout.has_image_mask,
+        getattr(decoder, "glp_post_loop", None) is not None,
         _layer_structural_signature(
             decoder.layers[last_idx],
             in_mode=last_in_mode,
@@ -4277,7 +4298,11 @@ def _suffix128_boundary_writes_and_stages(
             has_suffix_live=l39_is_aux,
         ),
     )
-    tail_ns_exclude = _stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=suffix_base_exclude)
+    tail_ns_exclude = _stage_namespace_exclude(
+        (decoder.layers[last_idx],),
+        base_exclude=suffix_base_exclude,
+        glp_post_loop=getattr(decoder, "glp_post_loop", None),
+    )
     tail_stage = CompiledStage(
         key=f"ds41_suffix{s_tok}_tail_{_short_sig_tag(tail_sig)}",
         forward=_GenerationTailStage(
@@ -4522,6 +4547,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                getattr(decoder.layers[decoder_start].boundary, "glp_fold", None) is not None,
             )
             stages.append(
                 CompiledStage(
@@ -4543,7 +4569,9 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     ),
                     example_args=tuple(bndry_specs),
                     variant="shared",
-                    namespace_exclude=_ALL_NS_EXCLUDE,
+                    namespace_exclude=_stage_namespace_exclude(
+                        (decoder.layers[decoder_start].boundary,), base_exclude=_ALL_NS_EXCLUDE
+                    ),
                     reads=tuple(bndry_reads),
                     writes=suffix_writes,
                     drop_slots=tuple(bndry_drop),
@@ -4727,6 +4755,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._meta_layout.has_steering_scale,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
+            getattr(decoder, "glp_post_loop", None) is not None,
             _layer_structural_signature(
                 decoder.layers[last_idx],
                 in_mode=last_in_mode,
@@ -4757,7 +4786,11 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 ),
                 example_args=tuple(tail_specs),
                 variant=variant,
-                namespace_exclude=_stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=base_exclude),
+                namespace_exclude=_stage_namespace_exclude(
+                    (decoder.layers[last_idx],),
+                    base_exclude=base_exclude,
+                    glp_post_loop=getattr(decoder, "glp_post_loop", None),
+                ),
                 reads=tuple(tail_reads),
                 writes=None,
                 drop_slots=tail_drop,
@@ -6277,6 +6310,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                getattr(decoder.encoder_boundary, "glp_fold", None) is not None,
             )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",
@@ -6705,6 +6739,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 raw_hist_spec is not None,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                getattr(decoder.encoder_boundary, "glp_fold", None) is not None,
             )
             stages.append(
                 CompiledStage(
@@ -6723,7 +6758,9 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     ),
                     example_args=tuple(tail_specs),
                     variant=enc_variant,
-                    namespace_exclude=_ALL_NS_EXCLUDE,
+                    namespace_exclude=_stage_namespace_exclude(
+                        (decoder.encoder_boundary,), base_exclude=_ALL_NS_EXCLUDE
+                    ),
                     reads=tuple(tail_reads),
                     writes=None,
                     drop_slots=tuple(drop_all_enc),
@@ -6767,6 +6804,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             self._geom_layout.has_image_mask,
             self._suffix_meta_layout.has_steering_scale,
             self._suffix_geom_layout.has_image_mask,
+            getattr(decoder.layers[decoder.weights.config.decoder_start].boundary, "glp_fold", None) is not None,
         )
         stages.append(
             CompiledStage(
@@ -6792,7 +6830,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 ),
                 example_args=tuple(tail_specs),
                 variant=enc_variant,
-                namespace_exclude=_ALL_NS_EXCLUDE,
+                namespace_exclude=_stage_namespace_exclude(
+                    (decoder.layers[decoder.weights.config.decoder_start].boundary,),
+                    base_exclude=_ALL_NS_EXCLUDE,
+                ),
                 reads=tuple(tail_reads),
                 writes=suffix_writes,
                 drop_slots=tuple(drop_all_enc),

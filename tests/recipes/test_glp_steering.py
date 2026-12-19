@@ -344,3 +344,192 @@ def test_glp_cli_validation_and_weight_identity(tmp_path) -> None:
     assert "deepseek41.glp_sha256" in first
     vector.write_bytes(b"second")
     assert target_weights() != first
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("rank_zero", "rank must be positive"),
+        ("missing_alpha", "missing its effective alphas"),
+        ("strength_shape", "invalid strength shape"),
+        ("nonfinite_basis", "non-finite direction"),
+        ("nonfinite_strength", "non-finite strength"),
+        ("duplicate_start", "duplicate start-fold"),
+        ("duplicate_post", "multiple post-loop"),
+        ("direction_zero", "fold direction 0"),
+        ("missing_site", "cover every direction"),
+    ],
+)
+def test_glp_loader_rejects_invalid_binding_payloads(tmp_path, monkeypatch, case, match) -> None:
+    parsed = _parsed_glp()
+    if case == "rank_zero":
+        parsed["rank"] = 0
+    elif case == "missing_alpha":
+        del parsed["alphas"][1]
+    elif case == "strength_shape":
+        parsed["alphas"][1] = [[2.0, 0.5]]
+    elif case == "nonfinite_basis":
+        parsed["directions"][1][0] = array("f", [float("nan"), 0.0, 0.0]).tobytes()
+    elif case == "nonfinite_strength":
+        parsed["alphas"][1] = [float("inf")]
+    elif case == "duplicate_start":
+        parsed["fold_sites"] = {1: 2, 39: 2}
+    elif case == "duplicate_post":
+        parsed["fold_sites"] = {1: None, 39: None}
+    elif case == "direction_zero":
+        parsed["directions"][0] = parsed["directions"].pop(1)
+        parsed["alphas"][0] = parsed["alphas"].pop(1)
+        parsed["fold_sites"][0] = parsed["fold_sites"].pop(1)
+    elif case == "missing_site":
+        del parsed["fold_sites"][1]
+    _install_reader(monkeypatch, parsed)
+    with pytest.raises(ValueError, match=match):
+        GlpSidecar.load(tmp_path / "vector.gguf", torch.device("cpu"), hidden_size=3, layer_count=40)
+
+
+def test_glp_stage_signatures_and_namespaces_include_executed_hooks() -> None:
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _layer_structural_signature,
+        _stage_namespace_exclude,
+    )
+
+    plain = SimpleNamespace(steering=None, glp_fold=None)
+    folded = SimpleNamespace(steering=None, glp_fold=object())
+    plain_sig = _layer_structural_signature(plain, in_mode="single", out_mode="single")
+    folded_sig = _layer_structural_signature(folded, in_mode="single", out_mode="single")
+    assert folded_sig != plain_sig
+    assert "steering" in _stage_namespace_exclude((plain,), base_exclude=("steering",))
+    assert "steering" not in _stage_namespace_exclude((folded,), base_exclude=("steering",))
+    assert "steering" not in _stage_namespace_exclude(
+        (plain,), base_exclude=("steering",), glp_post_loop=object()
+    )
+
+
+def test_glp_encoder_namespace_retains_boundary_and_companion_writer() -> None:
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import forward_namespace_exclude_for
+
+    layer = GlpLayer(basis=torch.ones((1, 3)), strength=torch.ones(1))
+    weights = SimpleNamespace(
+        config=SimpleNamespace(decoder_start=20),
+        steering=None,
+        glp=GlpSidecar({20: layer}, {20: 20}, b"digest"),
+    )
+    assert "steering" not in forward_namespace_exclude_for(
+        "prefill", encoder_only=True, weights=weights
+    )
+    weights.glp = GlpSidecar({21: layer}, {21: 21}, b"digest")
+    assert "steering" in forward_namespace_exclude_for(
+        "prefill", encoder_only=True, weights=weights
+    )
+    weights.glp = GlpSidecar({21: layer}, {21: 20}, b"digest")
+    assert "steering" not in forward_namespace_exclude_for(
+        "prefill", encoder_only=True, weights=weights
+    )
+
+
+def test_glp_weight_loader_rejects_mixed_steering_modes() -> None:
+    from hyperflare_recipes.recipes.deepseek41.weights import ModelWeights
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ModelWeights.load(
+            None,
+            torch.device("cpu"),
+            shard=None,
+            steering_sidecar="previous.safetensors",
+            glp="vector.gguf",
+        )
+
+
+def test_glp_builder_materializes_the_next_layers_start_fold(monkeypatch) -> None:
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    built = {}
+
+    class FakeLayer:
+        def __init__(self, index, *args, **kwargs):
+            self.index = index
+            self.has_image_mask = False
+            self.pipelined_ffn = False
+            self.pipelined_attn = None
+            self.boundary = None
+            self.engram = None
+            built[index] = kwargs
+
+    class FakeBoundary:
+        def __init__(self, index, *args, **kwargs):
+            self.index = index
+            self.packing = None
+            self.carry = kwargs["carry"]
+            self.glp_fold = kwargs["glp_fold"]
+
+    class FakeEmbedding:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeIndices:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self):
+            return self
+
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder, "PreparedEmbedding", FakeEmbedding)
+    monkeypatch.setattr(decoder, "Rotary", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder, "AttentionIndices", FakeIndices)
+    monkeypatch.setattr(decoder, "PreparedLayer", FakeLayer)
+    monkeypatch.setattr(decoder, "PreparedDecoderBoundary", FakeBoundary)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        decoder.PreparedDecoder,
+        "_prepare_head",
+        lambda *args, **kwargs: pytest.fail("encoder-only decoder must not build an LM head"),
+    )
+
+    direction = GlpLayer(basis=torch.ones((1, 3)), strength=torch.ones(1))
+    glp = GlpSidecar({1: direction}, {1: 5}, b"digest")
+    weights = SimpleNamespace(
+        config=SimpleNamespace(
+            decoder_start=20,
+            sources=(SimpleNamespace(layer=2), SimpleNamespace(layer=20)),
+            text={"compress_ratios": [0, 0, *([2] * 18), *([1] * 20)]},
+            draft=SimpleNamespace(target_layers=(35,)),
+        ),
+        draft=object(),
+        layers=tuple(SimpleNamespace(engram=None, attention={}) for _ in range(40)),
+        shard=SimpleNamespace(world_size=4),
+        embedding=torch.zeros((16, 5120)),
+        steering=None,
+        glp=glp,
+    )
+    scratch = SimpleNamespace(
+        embedding=torch.zeros((256, 5120)),
+        attention=SimpleNamespace(output=torch.zeros((256, 5120))),
+        hidden=torch.zeros((1, 5120)),
+        local_logits=torch.zeros((1, 1), dtype=torch.float32),
+        logits=torch.zeros((1, 1), dtype=torch.float32),
+    )
+    decoder.PreparedDecoder(
+        weights,
+        None,
+        scratch,
+        Metadata.allocate(256, 1, 2, "cpu"),
+        None,
+        mode="prefill",
+        runtime=None,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=None,
+        name="prefill256",
+        workspace=None,
+        encoder_only=True,
+    )
+
+    assert built[4]["defer_post"] is False
+    assert built[4]["defer_mlp_b"] is False
+    assert built[4]["pace_mlp_b"] is False
+    assert built[0]["defer_post"] is True

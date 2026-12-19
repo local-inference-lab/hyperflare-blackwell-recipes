@@ -185,7 +185,18 @@ def forward_namespace_exclude_for(
         )
         if encoder_only and decoder_start is not None:
             steering = _steering_weights(weights)
-            if steering is None or all(layer >= decoder_start for layer in steering.layers):
+            if steering is None:
+                exclude.append("steering")
+            elif hasattr(steering, "fold_sites"):
+                encoder_uses_glp = any(
+                    direction <= decoder_start
+                    or (site is not None and site <= decoder_start)
+                    for direction, site in steering.fold_sites.items()
+                    if direction in steering.layers
+                )
+                if not encoder_uses_glp:
+                    exclude.append("steering")
+            elif all(layer >= decoder_start for layer in steering.layers):
                 exclude.append("steering")
         return tuple(sorted(exclude))
     return ()
@@ -652,6 +663,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek41Parameters):
             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
+        if self.parameters.steering_sidecar is not None and self.parameters.glp is not None:
+            raise ValueError("--steering-sidecar and --glp are mutually exclusive")
         if self.speculative_method not in (None, "dspark", "dfly2"):
             raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', or 'dfly2'")
         if self.mtp_only and (not self.dspark

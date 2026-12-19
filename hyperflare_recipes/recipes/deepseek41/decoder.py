@@ -2900,9 +2900,11 @@ class PreparedDecoderBoundary:
                 rows_a, rows_b = self.glp_fold_rows[:2]
                 incoming = _steer_dma_fold(incoming, glp_fold, token_scale, rows_a, rows_b)
             else:
+                if len(incoming) != 1:
+                    raise ValueError("GLP boundary folds require a materialized residual stream")
                 if self.glp_fold_rows is not None:
                     token_scale = torch.index_select(token_scale, 0, self.glp_fold_rows[0])
-                incoming = (steer_fold(incoming[0], glp_fold, token_scale), *incoming[1:])
+                incoming = (steer_fold(incoming[0], glp_fold, token_scale),)
         suffix = None if self.packing is None else self.packing.begin(metadata)
         active_indexer = getattr(self, "indexer", None) if indexer is None else indexer
         angles_map = getattr(indices, "angles", None)
@@ -6159,8 +6161,10 @@ class PreparedLayer:
         if glp_fold is not None:
             if token_scale is None:
                 raise ValueError("GLP row-shard fold projection requires per-token steering scales")
+            if len(incoming) != 1:
+                raise ValueError("GLP row-shard RoCE folds require a materialized residual stream")
             scale_sh = torch.index_select(token_scale, 0, self.shard_rows)
-            incoming = (steer_fold(incoming[0], glp_fold, scale_sh), *incoming[1:])
+            incoming = (steer_fold(incoming[0], glp_fold, scale_sh),)
         if self.engram is not None:
             if engram_gathered is not None:
                 incoming = (self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered), metadata),)
@@ -9678,7 +9682,9 @@ class PreparedLayer:
                 token_scale = getattr(metadata, "steering_scale", None)
             if token_scale is None:
                 raise ValueError("GLP fold projection requires per-token steering scales")
-            incoming = (steer_fold(incoming[0], glp_fold, token_scale), *incoming[1:])
+            if len(incoming) != 1:
+                raise ValueError("GLP folds require a materialized residual stream")
+            incoming = (steer_fold(incoming[0], glp_fold, token_scale),)
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
                 incoming,
@@ -11316,10 +11322,23 @@ class PreparedDecoder:
                             if key not in ("compressor", "index_k", "index_norm")
                         },
                     )
+            glp = getattr(weights, "glp", None)
+            layer_steering = (
+                glp.for_attention_writer(index)
+                if glp is not None
+                else (
+                    None
+                    if getattr(weights, "steering", None) is None
+                    else weights.steering.layers.get(index)
+                )
+            )
+            glp_fold = None if glp is None else glp.for_start_fold(index)
+            materialize_glp_fold = glp is not None and glp.for_start_fold(index + 1) is not None
             defer = (
                 index + 1 < len(weights.layers)
                 and weights.layers[index + 1].engram is None
                 and (defer_aux_mhc or index + 1 not in self.aux_layers)
+                and not materialize_glp_fold
             )
             pipelined_ffn = layer_pipelined[index] and boundary is None
             layer_row_shard_dma = self.row_shard_dma and index < decoder_start and pipelined_ffn
@@ -11376,8 +11395,14 @@ class PreparedDecoder:
                 elif max_eng_rows >= 1:
                     needed_chunks = max(min_eng_chunks, (encoder_tokens + max_eng_rows - 1) // max_eng_rows)
                     next_engram_defer = needed_chunks <= 2 * target_count
+            if materialize_glp_fold:
+                next_engram_defer = False
             boundary_defer_mlp_b = bool(
-                layer_row_shard_dma and defer and next_has_boundary and (self.packing is not None or self.encoder_only)
+                layer_row_shard_dma
+                and defer
+                and next_has_boundary
+                and (self.packing is not None or self.encoder_only)
+                and not materialize_glp_fold
             )
             defer_mlp_b = (
                 (
@@ -11389,6 +11414,8 @@ class PreparedDecoder:
                 )
                 or boundary_defer_mlp_b
             )
+            if materialize_glp_fold:
+                defer_mlp_b = False
             layer_tokens = _layer_tokens(index)
             overlap_engram = (
                 can_overlap
@@ -11478,19 +11505,6 @@ class PreparedDecoder:
                 and self.shard_tokens % 2 == 0
                 and (self.shard_tokens // 2) >= 256
             )
-            glp = getattr(weights, "glp", None)
-            layer_steering = (
-                glp.for_attention_writer(index)
-                if glp is not None
-                else (
-                    None
-                    if getattr(weights, "steering", None) is None
-                    else weights.steering.layers.get(index)
-                )
-            )
-            glp_fold = None if glp is None else glp.for_start_fold(index)
-            materialize_glp_fold = glp is not None and index in glp.layers
-
             prepared_layer = PreparedLayer(
                 index,
                 layer,
@@ -12210,7 +12224,10 @@ class PreparedDecoder:
     ):
         source_metadata = metadata
         token_scale = getattr(metadata, "steering_scale", None)
-        if getattr(self.weights, "steering", None) is not None and token_scale is None:
+        if (
+            getattr(self.weights, "steering", None) is not None
+            or getattr(self.weights, "glp", None) is not None
+        ) and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         dev = metadata.token_ids.device
         offload_runtime = getattr(self, "_offload_runtime", None)
