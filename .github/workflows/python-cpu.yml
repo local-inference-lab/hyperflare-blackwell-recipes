@@ -212,15 +212,16 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Three parametrizations require canonical template bytes that are not available offline:
+          # Four parametrizations require canonical template bytes that are not available offline:
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
-          # - Qwen3.5 dense's patch is absent from the pinned fixture generator.
+          # - Qwen3.5 dense and Qwen3.5-0.8B patches are absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35_08b.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -266,7 +267,8 @@ jobs:
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py \
-            tests/recipes/test_qwen38_dense_variants.py
+            tests/recipes/test_qwen38_dense_variants.py \
+            tests/recipes/test_qwen38_dense_weights.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"
 

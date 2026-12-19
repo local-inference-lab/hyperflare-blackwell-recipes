@@ -43,6 +43,7 @@ from .wide_residual import (
     _expand_embedding_kernel,
     _num_warps_for_block,
     allocate_mxfp8_activation,
+    should_emit_fused_mxfp8 as _should_emit_fused_mxfp8,
 )
 
 
@@ -276,6 +277,8 @@ class DecoderScratch:
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
         gather_logits: bool = True,
+        include_mxfp8_gdp_gated: bool = False,
+        include_bf16_gdp_gated: bool = True,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -326,7 +329,15 @@ class DecoderScratch:
             selected_hidden=selected_hidden,
             local_logits=local_logits,
             logits=logits,
-            gdp=GDPScratch.allocate(tokens, dim, config.gdp, device, world_size=world_size),
+            gdp=GDPScratch.allocate(
+                tokens,
+                dim,
+                config.gdp,
+                device,
+                world_size=world_size,
+                include_mxfp8_gated=include_mxfp8_gdp_gated,
+                include_bf16_gated=include_bf16_gdp_gated,
+            ),
             sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
@@ -413,6 +424,36 @@ def decoder_weights_support_fused_w2_mxfp8(
     return True
 
 
+def decoder_gdp_gated_scratch_flags(
+    weights: Mistral5Weights,
+    min_tokens: int,
+    max_tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None,
+) -> tuple[bool, bool]:
+    """Return ``(include_mxfp8_gdp_gated, include_bf16_gdp_gated)`` for a shared decoder scratch."""
+    gdp_blocks = [b for b in weights.blocks if b.spec.is_gdp]
+    if not gdp_blocks:
+        return False, True
+    any_mxfp8 = any(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+    all_mxfp8 = all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+    include_mxfp8 = any_mxfp8 and _should_emit_fused_mxfp8(
+        max_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    all_fused = all_mxfp8 and _should_emit_fused_mxfp8(
+        min_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    return include_mxfp8, not all_fused
+
+
 def _decoder_moe_reserve_sms(
     *,
     stream_overlap: bool,
@@ -446,35 +487,6 @@ class _PreparedBlock:
 
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
-
-
-def _should_emit_fused_mxfp8(
-    tokens: int,
-    *,
-    activation_mode: str,
-    session: PreparationSession | None,
-    device: torch.device | str | None = None,
-) -> bool:
-    """Return whether wide-residual transitions should fuse MXFP8 activation quantization.
-
-    In ``auto`` mode on SM120/SM121, ``b12x`` selects single-launch BF16-activation
-    A16 kernels below ``SWIGLU_QUANT_MIN_AUTO_ROWS`` (29) without quantizing activations.
-    Gating fused MXFP8 emission to ``tokens >= SWIGLU_QUANT_MIN_AUTO_ROWS`` (or explicit
-    quantized activations via ``activation_mode="quantized"`` or
-    ``session.native_dense_activations``) preserves the A16 path at small batch sizes
-    and avoids padded 128-row scale stores.
-    """
-    if activation_mode == "a16":
-        return False
-    if device is not None and sm103_projection.is_sm103(device):
-        return False
-    if activation_mode == "quantized":
-        return True
-    if activation_mode == "auto":
-        if bool(getattr(session, "native_dense_activations", False)):
-            return True
-        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
-    raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
 
 
 class PreparedMistral5Decoder:
@@ -568,6 +580,23 @@ class PreparedMistral5Decoder:
             )
         )
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
+        use_fused_mxfp8 = _should_emit_fused_mxfp8(
+            self.tokens,
+            activation_mode=activation_mode,
+            session=session,
+            device=self.device,
+        )
+        gdp_blocks = [b for b in weights.blocks if b.spec.is_gdp]
+        use_mxfp8_gdp_wo = (
+            use_fused_mxfp8
+            and workspace is not None
+            and any(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+        )
+        all_gdp_wo_mxfp8 = (
+            use_mxfp8_gdp_wo
+            and bool(gdp_blocks)
+            and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+        )
         self.scratch = (
             DecoderScratch.allocate(
                 self.tokens,
@@ -578,6 +607,8 @@ class PreparedMistral5Decoder:
                 compute_logits=compute_logits,
                 allocate_w2_mx=allocate_w2_mx,
                 gather_logits=self.gather_logits,
+                include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
+                include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
             )
             if scratch is None
             else scratch
@@ -636,15 +667,12 @@ class PreparedMistral5Decoder:
                 **self._gather_options,
             ).compiled
 
-        use_fused_mxfp8 = _should_emit_fused_mxfp8(
-            self.tokens,
-            activation_mode=activation_mode,
-            session=session,
-            device=self.device,
-        )
-
         def _block_mixer_emit_mxfp8(block_w: BlockWeights) -> bool:
-            return use_fused_mxfp8 and block_w.spec.is_sparse_mqa and _is_mxfp8_weight(block_w.mixer.qkv_proj)
+            if not use_fused_mxfp8:
+                return False
+            if block_w.spec.is_sparse_mqa:
+                return _is_mxfp8_weight(block_w.mixer.qkv_proj)
+            return _is_mxfp8_weight(block_w.mixer.wqkv_gate)
 
         def _block_shortcut_read(block_w: BlockWeights) -> tuple[torch.Tensor | None, torch.Tensor | None]:
             if block_w.spec.is_moe and block_w.spec.has_shortcut_moe:
@@ -711,6 +739,8 @@ class PreparedMistral5Decoder:
                     checkpoint_export=checkpoint_export,
                     records=layer_rec,
                     workspace=workspace,
+                    encoded=mixer_mx_rows if mixer_emit_mxfp8 else None,
+                    activation_mode=activation_mode,
                     runtime=runtime,
                     coordinator=coordinator,
                 )
@@ -1026,7 +1056,10 @@ class PreparedMistral5Decoder:
 
             if spec.is_gdp:
                 assert isinstance(block.mixer, PreparedGDP)
-                mixer_out = block.mixer(mixer_in)
+                mixer_out = block.mixer(
+                    mixer_in,
+                    encoded_bases=None if mixer_mx is None else mixer_mx.bases,
+                )
             else:
                 assert isinstance(block.mixer, PreparedSparseMQA)
                 mixer_out = block.mixer(

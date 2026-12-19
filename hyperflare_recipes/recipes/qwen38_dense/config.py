@@ -215,6 +215,11 @@ class ModelConfig:
         for name, expected in required.items():
             if text.get(name) != expected:
                 raise ValueError(f"unsupported Qwen dense {name}: {text.get(name)!r}")
+        tied = text.get("tie_word_embeddings", raw.get("tie_word_embeddings", False))
+        if type(tied) is not bool:
+            raise ValueError(f"unsupported Qwen dense tie_word_embeddings: {tied!r}")
+        if "tie_word_embeddings" not in text and tied:
+            text = {**text, "tie_word_embeddings": True}
         for name in ("hidden_size", "intermediate_size", "vocab_size", "num_hidden_layers",
                      "num_attention_heads", "num_key_value_heads", "linear_num_key_heads",
                      "linear_num_value_heads", "max_position_embeddings"):
@@ -227,6 +232,8 @@ class ModelConfig:
         if (text["num_attention_heads"] % text["num_key_value_heads"]
                 or text["linear_num_value_heads"] % text["linear_num_key_heads"]):
             raise ValueError("Qwen query and value head counts must divide their key head counts")
+        if text["linear_num_value_heads"] // text["linear_num_key_heads"] not in (1, 2, 3):
+            raise ValueError("unsupported Qwen dense linear_num_value_heads/linear_num_key_heads ratio")
         rope = text.get("rope_parameters", {})
         if rope.get("rope_type") != "default" or rope.get("partial_rotary_factor") != .25:
             raise ValueError("Qwen dense preparation requires default partial rotary embeddings")
@@ -259,6 +266,14 @@ class ModelConfig:
     @property
     def gdn_value_heads(self):
         return int(self.text.get("linear_num_value_heads", 48))
+
+    @property
+    def linear_key_heads(self):
+        return self.gdn_key_heads
+
+    @property
+    def linear_value_heads(self):
+        return self.gdn_value_heads
 
     @property
     def gdn_conv_dim(self):

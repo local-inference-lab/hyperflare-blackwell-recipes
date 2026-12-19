@@ -407,8 +407,12 @@ def test_memory_planning_tp1_tp2_tp4(world_size: int) -> None:
         selected=tuple(range(world_size)),
         parameters=params,
     )
+    from ignition.components.capacity import request_capacity
+
     assert plan.world_size == world_size
     assert plan.costs.page_bytes == 411_904
+    assert plan.live_rows == 1 + request_capacity(params.max_concurrency)
+    assert plan.costs.state_row_bytes == RECIPE.ranks[world_size].state_row_bytes
 
 
 def test_frontend_contract_template_and_codec_encoding_cpu() -> None:
@@ -883,9 +887,9 @@ def test_fp8_block128_kv_write_compile_job_declares_program_cpu(monkeypatch) -> 
     assert live_calls[1][6].tolist() == [-1]
 
 
-@pytest.mark.parametrize("max_draft_tokens", [1, 2, 3])
+@pytest.mark.parametrize("max_draft_tokens", [1, 2, 3, 7])
 def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draft_tokens: int) -> None:
-    """_SpeculativeContext.conv_state_for_batch binds _tail_prog for all supported draft depths (1, 2, 3)."""
+    """_SpeculativeContext.conv_state_for_batch binds _tail_prog for supported draft depths up to 7."""
     from hyperflare_recipes.recipes.mistral5 import speculative_state as m5_spec
     from hyperflare_recipes.recipes.mistral5.bootstrap import _SpeculativeContext
     from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
@@ -2266,12 +2270,14 @@ def test_mtp_collectives_routes_prefill_rows_over_prefill_runtime_cpu(monkeypatc
     vocab_rt = SimpleNamespace(kind="vocab", world_size=2)
 
     m5_bootstrap._MTPCollectives(
-        row_counts=(8, 32, 4096),
-        vocab_rows=8,
+        dim_row_counts=(8, 32, 4096),
+        latent_row_counts=(8, 32, 4096),
+        vocab_row_counts=(8,),
         dim=3072,
         latent_dim=768,
         vocab_size=256,
         local_vocab=128,
+        logits_dtype=torch.float32,
         device=torch.device("cpu"),
         runtime=oneshot_rt,
         prefill_runtime=dma_rt,
@@ -2292,12 +2298,14 @@ def test_mtp_collectives_routes_prefill_rows_over_prefill_runtime_cpu(monkeypatc
     # Without a separate prefill runtime, all rows fall back to runtime.
     recorded_ar.clear()
     m5_bootstrap._MTPCollectives(
-        row_counts=(8, 32, 512),
-        vocab_rows=8,
+        dim_row_counts=(8, 32, 512),
+        latent_row_counts=(8, 32, 512),
+        vocab_row_counts=(8,),
         dim=3072,
         latent_dim=768,
         vocab_size=256,
         local_vocab=128,
+        logits_dtype=torch.float32,
         device=torch.device("cpu"),
         runtime=oneshot_rt,
         prefill_runtime=None,
@@ -2817,3 +2825,262 @@ def test_mxfp8_auto_gating_and_mtp_default_mode(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: True)
     assert _should_emit_fused_mxfp8(4096, activation_mode="auto", session=native_session, device="cuda:0") is False
     assert _should_emit_fused_mxfp8(4096, activation_mode="quantized", session=auto_session, device="cuda:0") is False
+
+def test_draft_tokens_up_to_7_config_and_planning_cpu() -> None:
+    """Mistral 5 accepts draft depths up to 7 (width 8), rejects width > 8, and plans with verification_rows=0."""
+    from ignition.components.capacity import request_capacity
+    from ignition.parameters import SpeculationParameters
+
+    assert RECIPE.verification_rows == 0
+    assert RECIPE.parameters.speculation is not None
+    assert RECIPE.parameters.speculation.draft_tokens == 3
+    assert RECIPE.parameters.speculation.max_draft_tokens == 7
+
+    params_7 = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        speculation=replace(RECIPE.parameters.speculation, draft_tokens=7),
+    )
+    cfg_7 = PreparationConfig(parameters=params_7, devices=(0,))
+    assert cfg_7.mtp is True
+    assert cfg_7.max_draft_tokens == 7
+    assert cfg_7.speculative_widths == (1, 2, 4, 8)
+    assert (8, 8) in cfg_7.speculative_shapes
+    assert cfg_7.completion_token_capacity == 8
+
+    # At max_concurrency=16, token_capacity=64 keeps (8, 8) and (16, 4) without exceeding 64 tokens.
+    params_7_c16 = replace(params_7, max_concurrency=16)
+    cfg_7_c16 = PreparationConfig(parameters=params_7_c16, devices=(0,))
+    assert (8, 8) in cfg_7_c16.speculative_shapes
+    assert (16, 4) in cfg_7_c16.speculative_shapes
+    assert (16, 8) not in cfg_7_c16.speculative_shapes
+
+    # Bypass SpeculationParameters.max_draft_tokens to verify PreparationConfig's own width <= 8 guard.
+    params_8 = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(draft_tokens=8, max_draft_tokens=8, token_capacity=64),
+    )
+    with pytest.raises(ValueError, match="at most seven draft tokens"):
+        PreparationConfig(parameters=params_8, devices=(0,))
+
+    resolved = recipes.resolve("nemochonk-nano")
+    for world_size in (1, 2, 4):
+        gpus = tuple(
+            planning.Gpu(
+                index=i,
+                name="NVIDIA DGX Spark",
+                capability=(12, 1),
+                total_bytes=120 << 30,
+                free_bytes=118 << 30,
+                uuid=f"GPU-00000000-0000-0000-0000-00000000000{i}",
+            )
+            for i in range(world_size)
+        )
+        plan = planning.plan(
+            resolved.recipe,
+            resolved.checkpoint,
+            gpus,
+            selected=tuple(range(world_size)),
+            parameters=params_7,
+        )
+        assert plan.world_size == world_size
+        assert plan.live_rows == 1 + request_capacity(params_7.max_concurrency)
+        assert plan.costs.state_row_bytes == RECIPE.ranks[world_size].state_row_bytes
+
+    # Unconditional offline CI check against full NemoChonk-Nano geometry.
+    full_cfg = Mistral5Config.from_dict(
+        {
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "nope": "nope",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": False, "write_init_scale": 0.01, "retention": {"init": 0.999, "max_forget": 0.1}}},
+            "gdp": {
+                "n_qk_heads": 24,
+                "n_v_heads": 24,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": None},
+                "num_householder": 3,
+            },
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "match_nope": True,
+                "norm_eps": 1e-6,
+                "fp8_indexer": True,
+                "fp8_kv_cache": True,
+            },
+            "moe": {
+                "route_every_n": 1,
+                "first_k_dense_replace": 0,
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "num_expert_groups": 1,
+                "num_expert_groups_per_tok": 1,
+                "expert_hidden_dim": 4096,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 768,
+                "expert_latent_rms_norm": True,
+                "routed_scale": 3.16,
+                "shortcut_moe_pos1": True,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": True,
+                "router_bias_space": "score",
+            },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "is_moe": True,
+                "nope": "nope",
+                "shortcut_moe": True,
+                "norm_strategy": "megatron",
+                "dsa": {
+                    "topk": 2048,
+                    "n_heads": 4,
+                    "head_dim": 128,
+                    "rope_head_dim": 0,
+                    "match_nope": True,
+                    "norm_eps": 1e-6,
+                    "fp8_indexer": True,
+                    "fp8_kv_cache": False,
+                },
+            },
+            "quantization": {
+                "qscheme_act": "BLOCK",
+                "qformat_weight": "fp8_e4m3",
+                "qdynamic_act": True,
+                "qscheme_weight": "BLOCK",
+                "use_ue8m0_for_qscales": True,
+                "block_size_out": 1,
+                "block_size_in": 32,
+                "qformat_act": "fp8_e4m3",
+                "quantize_attn_projections": True,
+                "quantize_indexer_q_projection": True,
+            },
+            "converted": {"PackMxfp4RoutedExperts": True},
+        }
+    )
+    for world_size in (1, 2, 4):
+        layout_7 = continuation_layout(
+            full_cfg,
+            TensorParallelShard(0, world_size),
+            speculative_tokens=7,
+            include_mtp=True,
+            mtp_trailing_pages=True,
+        )
+        assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
+
+
+def test_ranks_state_row_bytes_match_pinned_snapshot_speculative_tokens_7_cpu() -> None:
+    """Verify RECIPE.ranks state_row_bytes against the pinned NemoChonk-Nano snapshot (skipped if uncached)."""
+    snap = _require_snapshot()
+    model_cfg = Mistral5Config.load(snap)
+    for world_size in (1, 2, 4):
+        layout_7 = continuation_layout(
+            model_cfg,
+            TensorParallelShard(0, world_size),
+            speculative_tokens=7,
+            include_mtp=True,
+            mtp_trailing_pages=True,
+        )
+        assert RECIPE.ranks[world_size].state_row_bytes == layout_7.row_bytes
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int) -> None:
+    """--gdp-quantization mxfp8 parses, validates, reproduces, and adjusts planned weight bytes per TP rank."""
+    from hyperflare_recipes.recipes import ResolvedModel
+    from ignition import planning
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.parameters import ParameterContext, SpeculationParameters
+
+    from hyperflare_recipes.parameters import DraftQuantizationParameters
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        GDPQuantizationParameters,
+        Mistral5Parameters,
+        RECIPE,
+        _draft_head_bytes,
+        _mxfp8_gdp_weight_savings,
+    )
+
+    expected_savings = {1: 1_840_250_880, 2: 920_125_440, 4: 460_062_720}
+    assert _mxfp8_gdp_weight_savings(world_size) == expected_savings[world_size]
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    configuration = Configuration.load(cfg_path)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+
+    args_default = parse_args(["export", "nemochonk-nano"], recipes=(RECIPE,))
+    params_default = preparation.resolve_parameters(model, args_default, configuration)
+    assert params_default.gdp_quantization.gdp_quantization is None
+
+    args_mx = parse_args(["export", "nemochonk-nano", "--gdp-quantization", "mxfp8"], recipes=(RECIPE,))
+    params_mx = preparation.resolve_parameters(model, args_mx, configuration)
+    assert params_mx.gdp_quantization.gdp_quantization == "mxfp8"
+
+    assert PreparationConfig(parameters=params_default).gdp_quantization is None
+    assert PreparationConfig(parameters=params_mx).gdp_quantization == "mxfp8"
+
+    with pytest.raises(ValueError, match="gdp_quantization"):
+        PreparationConfig(
+            parameters=Mistral5Parameters(
+                gdp_quantization=GDPQuantizationParameters(gdp_quantization="nvfp4")
+            )
+        )
+
+    devices = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 5000 Blackwell", f"GPU-{i:04d}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(world_size)
+    )
+    host = preparation.Host(devices, None)
+    gpu_sel = ",".join(str(i) for i in range(world_size))
+    base_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params_default)
+    mx_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params_mx)
+    assert base_plan.weights_bytes - mx_plan.weights_bytes == expected_savings[world_size]
+
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=world_size, root=params_mx)
+    assert "--gdp-quantization" not in params_default.reproduction_args(ctx)
+    assert "--gdp-quantization" in params_mx.reproduction_args(ctx)
+    assert "mxfp8" in params_mx.reproduction_args(ctx)
+
+    combined = Mistral5Parameters(
+        speculation=SpeculationParameters(draft_tokens=3),
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="mxfp8",
+            draft_head_choices=("nvfp4", "mxfp8"),
+        ),
+        gdp_quantization=GDPQuantizationParameters(gdp_quantization="mxfp8"),
+    )
+    base_bytes = 60_000_000_000
+    assert (
+        combined.adjust_weights_bytes(base_bytes, ctx)
+        == base_bytes + _draft_head_bytes("mxfp8", world_size) - expected_savings[world_size]
+    )
+
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _preparation_identities
+
+    t_bf, ns_bf, id_bf = _preparation_identities({"dim": 3072}, ["h0"], PreparationConfig(parameters=params_default), world_size)
+    t_mx, ns_mx, id_mx = _preparation_identities({"dim": 3072}, ["h0"], PreparationConfig(parameters=params_mx), world_size)
+    assert ns_bf == {}
+    assert ns_mx == {"gdp_quantization": "mxfp8"}
+    assert t_bf != t_mx
+    assert id_bf != id_mx

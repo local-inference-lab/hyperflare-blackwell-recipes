@@ -104,8 +104,27 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     )
 
     raw = json.loads((metadata / "config.json").read_text())
-    if not isinstance(raw.get("text_config"), dict):
+    text = raw.get("text_config")
+    if not isinstance(text, dict):
         return None  # Minimal discovery fixtures defer full geometry validation to preparation.
+    max_pos = text.get("max_position_embeddings")
+    if max_pos is not None and (type(max_pos) is not int or max_pos < PAGE_TOKENS):
+        raise UsageError(
+            f"Qwen dense checkpoint max_position_embeddings ({max_pos!r}) must be an integer >= {PAGE_TOKENS}"
+        )
+    raw_layers = text.get("layer_types")
+    if isinstance(raw_layers, (list, tuple)) and any(
+        kind not in ("linear_attention", "full_attention") for kind in raw_layers
+    ):
+        raise UsageError(f"unsupported Qwen dense layer_types in {metadata / 'config.json'}")
+    if _text_config_geometry(text) == CANONICAL_27B_GEOMETRY and replacement in RECIPE.checkpoints:
+        effective_context = (
+            (min(max_pos, RECIPE.context) // PAGE_TOKENS) * PAGE_TOKENS
+            if max_pos is not None
+            else RECIPE.context
+        )
+        context = None if effective_context == RECIPE.context else effective_context
+        return None if context == replacement.context else replace(replacement, context=context)
     config = ModelConfig.from_dict(raw)
     vision = supports_vision_config(raw, config.text)
     tower_bytes = vision_tower_bytes(raw["vision_config"]) if vision else 0
@@ -117,8 +136,9 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     page = kv_page_bytes(config)
     plain_row = state_row_bytes(config, mtp=False, rotary_offset=False)
     plain_img_row = state_row_bytes(config, mtp=False, rotary_offset=True) if vision else None
+    graph_bytes = (1 << 30) if replacement.stored_bytes <= (4 << 30) else _GRAPH_BYTES
     plain_cost = RankCosts(
-        plain_row, page, _GRAPH_BYTES, image_state_row_bytes=plain_img_row, **vision_kwargs,
+        plain_row, page, graph_bytes, image_state_row_bytes=plain_img_row, **vision_kwargs,
     )
     if _dflash2_compatible(config):
         draft_bytes = _DRAFT_BYTES_27B
@@ -166,6 +186,12 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     )
     return None if updated == replacement else updated
 
+# Qwen3.5-0.8B BF16 image feature slot: 16,384 BF16 vectors at width 1,024.
+VISION_SLOT_BYTES_08B = 16_384 * 1_024 * 2  # 33,554,432
+# BF16 vision tower weights under `model.visual.*` in Qwen/Qwen3.5-0.8B.
+VISION_TOWER_BYTES_08B = 201_185_792
+VISION_BYTES_08B = VISION_TOWER_BYTES_08B + VISION_INPUT_BYTES
+
 
 @dataclass(frozen=True)
 class Qwen38DenseParameters(RecipeParameters):
@@ -179,12 +205,15 @@ class Qwen38DenseParameters(RecipeParameters):
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
 
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
-        if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
-            return replace(
-                self,
-                vision=replace(self.vision, language_model_only=True, image_concurrency=None),
+        current = self
+        if current.speculation is not None and not _speculation_supported(context):
+            current = replace(current, speculation=None)
+        if current.vision is not None and not current.vision.language_model_only and not _vision_supported(context):
+            current = replace(
+                current,
+                vision=replace(current.vision, language_model_only=True, image_concurrency=None),
             )
-        return self
+        return current
 
     def resolve(self, args: Any, configuration: Any, alias: str,
                 context: ParameterContext) -> Qwen38DenseParameters:
@@ -193,10 +222,14 @@ class Qwen38DenseParameters(RecipeParameters):
         if resolved.speculation is not None and not _speculation_supported(context):
             ctx = replace(context, root=self, defaults=self, explicit_flags=explicit)
             given = self.explicit_speculation_flags(args, ctx)
-            if given:
+            if (
+                given
+                or resolved.speculation != self.speculation
+                or resolved.draft_quantization.draft_head_quantization is not None
+            ):
                 raise UsageError(
                     f"{alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint; "
-                    f"omit {', '.join(given)}"
+                    f"omit {', '.join(given) if given else 'speculation flags'} or pass --no-mtp"
                 )
             resolved = resolved.without_speculation()
         if resolved.vision is not None and not _vision_supported(context):
@@ -213,9 +246,12 @@ class Qwen38DenseParameters(RecipeParameters):
         return resolved
 
     def validate(self, context: ParameterContext) -> None:
-        super().validate(context)
         if self.speculation is not None and not _speculation_supported(context):
-            raise UsageError(f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint")
+            raise UsageError(
+                f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint;"
+                " pass --no-mtp"
+            )
+        super().validate(context)
         if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
             if self.vision.image_concurrency is not None or "--image-concurrency" in context.explicit_flags:
                 raise UsageError(
@@ -269,6 +305,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Qwen dense preparation supports one local GPU")
     speculation = plan.speculation
+    if speculation is not None and plan.checkpoint.draft_bytes == 0:
+        raise UsageError(
+            f"{plan.checkpoint.alias}: DFlash2 speculation is only supported on Qwen3.8-27B checkpoints;"
+            " pass --no-mtp"
+        )
     draft_snapshot = None
     if speculation is not None:
         if plan.checkpoint.draft_bytes == 0:
@@ -297,13 +338,109 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         **kwargs,
         benchmark_selection=selection,
         draft_snapshot=draft_snapshot,
-        sampling_defaults=plan.recipe.sampling_defaults,
+        sampling_defaults=(
+            QWEN35_08B_RECIPE.sampling_defaults
+            if plan.recipe is RECIPE and _checkpoint_geometry(snapshot) == CANONICAL_08B_GEOMETRY
+            else plan.recipe.sampling_defaults
+        ),
     )
     return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
 
 
 def usage(prepared):
     return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
+
+
+CANONICAL_27B_GEOMETRY = (5120, 64, 4, 256, 16, 48)
+CANONICAL_08B_GEOMETRY = (1024, 24, 2, 256, 16, 16)
+
+
+def _text_config_geometry(text: dict[str, Any]) -> tuple[int, int, int, int, int, int] | None:
+    hidden = text.get("hidden_size")
+    layers = text.get("layer_types")
+    kv_heads = text.get("num_key_value_heads")
+    head_dim = text.get("head_dim")
+    k_heads = text.get("linear_num_key_heads")
+    v_heads = text.get("linear_num_value_heads")
+    if (
+        not isinstance(layers, (list, tuple))
+        or any(type(v) is not int or v <= 0 for v in (hidden, kv_heads, head_dim, k_heads, v_heads))
+    ):
+        return None
+    return (hidden, len(layers), kv_heads, head_dim, k_heads, v_heads)
+
+
+def _checkpoint_geometry(metadata: Path) -> tuple[int, int, int, int, int, int] | None:
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    text = raw.get("text_config")
+    if not isinstance(text, dict):
+        return None
+    return _text_config_geometry(text)
+
+
+def _sampling_defaults_for_plan(snapshot: Path, plan) -> dict[str, Any]:
+    if plan.recipe is RECIPE and _checkpoint_geometry(snapshot) == CANONICAL_08B_GEOMETRY:
+        return QWEN35_08B_RECIPE.sampling_defaults.as_dict()
+    return plan.recipe.sampling_defaults.as_dict()
+
+
+def _align256(n: int) -> int:
+    return (n + 255) & ~255
+
+
+def _plain_row_and_page_bytes(
+    linear_layers: int,
+    full_layers: int,
+    hidden: int,
+    kv_heads: int,
+    head_dim: int,
+    k_heads: int,
+    v_heads: int,
+) -> tuple[int, int, int]:
+    """Match StateLayout 256-byte region alignment without importing torch at registry time."""
+    conv_channels = (2 * k_heads + v_heads) * 128
+    conv_bytes = _align256(conv_channels * 3 * 2)
+    rec_bytes = _align256(v_heads * 128 * 128 * 4)
+    page_field_bytes = _align256(128 * kv_heads * head_dim)
+    plain_row = (
+        linear_layers * (conv_bytes + rec_bytes)
+        + full_layers * 2 * page_field_bytes
+        + _align256(hidden * 2)
+        + _align256(8)
+    )
+    return plain_row, plain_row + _align256(8), full_layers * 2 * 128 * kv_heads * head_dim
+
+
+def _estimate_vision_tower_bytes(vision_config: dict | None, text_hidden: int) -> int:
+    """Estimate BF16 vision tower weight bytes from vision_config without loading tensors."""
+    if not isinstance(vision_config, dict):
+        return 0
+    vh = vision_config.get("hidden_size")
+    vi = vision_config.get("intermediate_size")
+    depth = vision_config.get("depth")
+    out_h = vision_config.get("out_hidden_size", text_hidden)
+    pos = vision_config.get("num_position_embeddings", 2304)
+    in_ch = vision_config.get("in_channels", 3)
+    temp_p = vision_config.get("temporal_patch_size", 2)
+    patch_sz = vision_config.get("patch_size", 16)
+    merge_sz = vision_config.get("spatial_merge_size", 2)
+    if any(
+        type(v) is not int or v <= 0
+        for v in (vh, vi, depth, out_h, pos, in_ch, temp_p, patch_sz, merge_sz)
+    ):
+        return 0
+    patch_in = in_ch * temp_p * patch_sz ** 2
+    merge_dim = (merge_sz ** 2) * vh
+    params = (
+        vh * patch_in + vh  # patch_embed
+        + pos * vh  # pos_embed
+        + depth * (4 * vh * vh + 4 * vh + 2 * vh * vi + vi + vh + 4 * vh)  # blocks
+        + merge_dim * merge_dim + merge_dim + merge_dim * out_h + out_h + 2 * vh  # merger
+    )
+    return params * 2
 
 
 RECIPE = Recipe(
@@ -432,4 +569,51 @@ QWEN35_DENSE_RECIPE = Recipe(
     image_bytes=32 << 20,
     ranks=_9B_RANKS,
     plain_ranks=_9B_RANKS,
+)
+
+_QWEN35_08B_RANKS = MappingProxyType({1: RankCosts(
+    20_326_656, 786_432, 1 << 30,
+    vision_bytes=VISION_BYTES_08B, vision_slot_bytes=VISION_SLOT_BYTES_08B,
+    image_state_row_bytes=20_326_912,
+)})
+
+QWEN35_08B_RECIPE = Recipe(
+    name="qwen35_08b",
+    served_model_name="Qwen3.5-0.8B",
+    prepare=prepare,
+    usage=usage,
+    inspect_replacement=_inspect_replacement,
+    # Non-thinking text defaults; bounds span thinking/non-thinking/VL presets:
+    # https://huggingface.co/Qwen/Qwen3.5-0.8B.
+    sampling_defaults=SamplingDefaults(
+        temperature=1., top_p=1., top_k=20, min_p=0.,
+        presence_penalty=0., repetition_penalty=1., frequency_penalty=0.,
+        ranges={"temperature": SamplingRange(.6, 1.), "top_p": SamplingRange(.8, 1.),
+                "presence_penalty": SamplingRange(0., 2.)},
+    ),
+    checkpoints=(
+        Checkpoint(
+            alias="qwen3.5-0.8b", repository="Qwen/Qwen3.5-0.8B",
+            revision="2fc06364715b967f1860aea9cf38778875588b17",
+            architecture="Qwen3_5ForConditionalGeneration",
+            stored_bytes=1_746_942_600, device_bytes=1_504_791_232,
+        ),
+    ),
+    context=262144,
+    page_tokens=128,
+    parameters=Qwen38DenseParameters(
+        max_concurrency=32,
+        max_concurrency_limit=64,
+        prefill_chunk=4096,
+        speculation=None,
+        vision=VisionParameters(separable_encoder=True),
+        prompt_logprobs=PromptLogprobsParameters(),
+        mixed_prefill=MixedPrefillParameters(),
+    ),
+    verification_rows=0,
+    speculation_study=False,
+    max_images=4,
+    image_bytes=32 << 20,
+    ranks=_QWEN35_08B_RANKS,
+    plain_ranks=_QWEN35_08B_RANKS,
 )

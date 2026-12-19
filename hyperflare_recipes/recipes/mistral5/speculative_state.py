@@ -5,7 +5,7 @@
 
 ``ConvSpeculativeState`` snapshots 32-layer causal short-conv history
 (``[32, max_seqs, 3, conv_dim]`` BF16) before speculative verification and
-executes single-launch rollback/commit for every ``accepted_len in (0, 1, 2, 3, 4)``
+executes single-launch rollback/commit for every ``accepted_len in [0, max_width]``
 with zero host syncs and zero dynamic allocations. Supports both standard
 3-column conv caches (``[slots, 3, C]`` or ``[slots, C, 3]`` via recorded
 pre-conv verify inputs) and ``b12x.sequence.short_conv`` speculative-tail caches
@@ -236,11 +236,11 @@ def _commit_conv_history_32l_kernel(
     NULL_SLOT: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Commit or roll back 32-layer causal short-conv history for accepted_len in [0, 4].
+    """Commit or roll back 32-layer causal short-conv history for accepted_len in [0, MAX_WIDTH].
 
     Given pre-verify snapshot ``[h0, h1, h2]`` and verify raw inputs
-    ``[x0, x1, x2, x3]``, writes the 3-element window starting at index
-    ``k = clamp(accepted_len, 0, MAX_WIDTH)`` of ``[h0, h1, h2, x0, x1, x2, x3]``
+    ``[x0, ..., x_{MAX_WIDTH-1}]``, writes the 3-element window starting at index
+    ``k = clamp(accepted_len, 0, MAX_WIDTH)`` of ``[h0, h1, h2, x0, ..., x_{MAX_WIDTH-1}]``
     into ``conv_state[final_slot]`` across all 32 GDP layers in a single launch.
     """
     lr = tl.program_id(0).to(tl.int64)
@@ -304,9 +304,9 @@ def _rollback_conv_tail_32l_kernel(
     """Commit/rollback 32 layers of b12x short_conv [slots, C, 3 + max_spec] caches in one launch.
 
     After ``b12x.sequence.short_conv`` speculative verification writes
-    ``[h1, h2, x0, x1, x2, x3]`` into columns ``0..5``, restores ``[h0, h1, h2]``
+    ``[h1, h2, x0, ..., x_{MAX_WIDTH-1}]`` into columns ``0..(2 + max_spec)``, restores ``[h0, h1, h2]``
     from ``snapshot`` when ``accepted_len == 0`` or shifts columns
-    ``(k - 1) .. (k + 1)`` into ``0..2`` when ``accepted_len == k in 1..4``.
+    ``(k - 1) .. (k + 1)`` into ``0..2`` when ``accepted_len == k in 1..MAX_WIDTH``.
     """
     lr = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1).to(tl.int64)

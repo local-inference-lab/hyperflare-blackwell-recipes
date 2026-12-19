@@ -80,6 +80,8 @@ def test_serving_modes_select_before_graph_construction(enabled, mtp_only, expec
 def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypatch, tmp_path, recipe, mtp_only):
     import huggingface_hub
 
+    if recipe.speculation is None:
+        pytest.skip(f"{recipe.name} does not declare learned speculation")
     name = {
         "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38",
     }.get(recipe.name, recipe.name)
@@ -123,7 +125,7 @@ def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypat
         for flags in (("--include-no-mtp",), ("--no-mtp",), ("--mtp-draft-tokens", "1")):
             with pytest.raises(UsageError, match="is not supported"):
                 parse_args(["export", alias, *flags], recipes=recipes())
-        name = {"qwen35_dense": "qwen38_dense"}.get(recipe.name, recipe.name)
+        name = {"qwen35_dense": "qwen38_dense", "qwen35_08b": "qwen38_dense"}.get(recipe.name, recipe.name)
         bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
         world = default_world_sizes(recipe)[0]
         devices = tuple(replace(gpu(i, 4096), total_bytes=4096 << 30) for i in range(world))
@@ -138,9 +140,10 @@ def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypat
             captured.append(original(**kwargs))
             raise ConfigurationCaptured
 
-        monkeypatch.setattr(bootstrap, "PreparationConfig", intercept)
-        with pytest.raises(ConfigurationCaptured):
-            recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)
+        with monkeypatch.context() as mp:
+            mp.setattr(bootstrap, "PreparationConfig", intercept)
+            with pytest.raises(ConfigurationCaptured):
+                recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)
         config, = captured
         assert config.mtp_only is False
         assert config.speculative_widths == (1,)
