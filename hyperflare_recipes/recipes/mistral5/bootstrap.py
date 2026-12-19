@@ -50,7 +50,9 @@ from hyperflare_recipes.components.vocabulary_sampling import (
     sampling_policy_uses_filters,
     verification_summary_words,
 )
+from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
+from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from ignition.components.capacity import (
     batch_capacities,
     image_capacity,
@@ -90,6 +92,7 @@ from .decoder import (
     PreparedMistral5Decoder,
     decoder_gdp_gated_scratch_flags,
     decoder_weights_have_mxfp8_inputs,
+    decoder_weights_have_tiered_moe,
     decoder_weights_support_fused_w2_mxfp8,
 )
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
@@ -303,6 +306,7 @@ def _collective_runtimes(
             max_tokens=dma_tokens,
             hidden_size=model_cfg.dim,
             ipc=ipc,
+            async_transfer_enabled=config.tiered_moe_offload.enabled,
         )
         if dma_tokens > 0
         else None
@@ -310,12 +314,13 @@ def _collective_runtimes(
     if cleanup is not None and dma_collective is not None:
         cleanup.collectives.append(dma_collective)
     prefill_collective = dma_collective if uses_prefill_dma else None
-    vision_collective = dma_collective if vision_tokens > 0 else None
     one_shot_tokens = _one_shot_all_reduce_tokens(
         config,
         slots,
         uses_prefill_dma=prefill_collective is not None,
     )
+    if vision_tokens > 0 and dma_collective is None:
+        one_shot_tokens = max(one_shot_tokens, vision_tokens)
     collective = create_all_reduce_runtime(
         group,
         device,
@@ -325,6 +330,11 @@ def _collective_runtimes(
     )
     if cleanup is not None:
         cleanup.collectives.append(collective)
+    vision_collective = (
+        (dma_collective if dma_collective is not None else collective)
+        if vision_tokens > 0
+        else None
+    )
     # PreparedAllGather transports FP32 logits as two BF16 lanes per float32.
     vocabulary_collective = create_all_gather_runtime(
         group,
@@ -363,6 +373,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def gdp_quantization(self) -> str | None:
         return self.parameters.gdp_quantization.gdp_quantization
+
+    @property
+    def tiered_moe_offload(self) -> TieredMoeOffloadParameters:
+        return self.parameters.tiered_moe_offload
 
     @property
     def mtp(self) -> bool:
@@ -1188,6 +1202,7 @@ class _SpeculativeContext:
             session=session,
             device=device,
         )
+        has_tiered_moe = decoder_weights_have_tiered_moe(weights)
         self.shared_verify_scratch = DecoderScratch.allocate(
             max_verify_tokens,
             weights.config,
@@ -1201,6 +1216,8 @@ class _SpeculativeContext:
             include_mxfp8_gdp_gated=verify_gdp_mx,
             include_bf16_gdp_gated=verify_gdp_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
+            allocate_tiered_scratch=has_tiered_moe,
+            allocate_tiered_prefill_acc=has_tiered_moe and max_verify_tokens > 8,
         )
 
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
@@ -1942,6 +1959,8 @@ def _preparation_identities(
     headers: list[str],
     config: PreparationConfig,
     world_size: int,
+    *,
+    tiered_identity: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
     tuning_payload: dict[str, object] = {
@@ -1958,6 +1977,8 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if tiered_identity:
+        forward_namespace.update(tiered_identity)
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -1999,32 +2020,66 @@ def prepare_rank(
             include_vision=not config.language_model_only,
         )
 
-    with phase(progress, "Load model weights"), transient_storage_context(core_storage):
-        weights = Mistral5Weights.load(
-            manifest,
-            device,
-            shard=shard,
-            include_mtp=config.mtp,
-            prepare_b12x_moe=True,
-            draft_head_quantization=config.draft_head_quantization,
-            gdp_quantization=config.gdp_quantization,
-            progress=progress,
-        )
-        if config.language_model_only:
-            vision_weights = None
-        else:
-            vision_spec = PixtralVisionSpec.from_config(model_cfg)
-            with DirectWeightLoader(
-                manifest,
-                device,
-                prefixes=VISION_WEIGHT_PREFIXES,
-                progress=progress,
-            ) as vision_loader:
-                vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec, shard=shard)
-    torch.cuda.empty_cache()
-
     cleanup = _RankCleanup(device)
     try:
+        num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe)
+        tiered = TieredMoeAttachment.configure(
+            config.tiered_moe_offload,
+            model_tag="mistral5-flash" if model_cfg.dim >= 5632 else "mistral5",
+            num_layers=num_moe_layers,
+            num_experts=model_cfg.moe.num_experts,
+            hidden_size=model_cfg.moe.expert_latent_dim,
+            intermediate_size=model_cfg.moe.expert_hidden_dim // shard.world_size,
+            top_k=model_cfg.moe.num_experts_per_tok,
+            kernel_cache=config.kernel_cache,
+            manifest=manifest,
+            group=group,
+            s_active_decode=80,
+            s_active_prefill=80,
+            max_decode_tokens=8,
+            is_sigmoid_router=True,
+            router_score_mode="sigmoid",
+            rank=shard.rank,
+            world_size=shard.world_size,
+            lcm_shards=None,
+        )
+        cleanup.tiered = tiered
+
+        with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+            weights = Mistral5Weights.load(
+                manifest,
+                device,
+                shard=shard,
+                include_mtp=config.mtp,
+                prepare_b12x_moe=True,
+                draft_head_quantization=config.draft_head_quantization,
+                gdp_quantization=config.gdp_quantization,
+                tiered_packer=tiered.packer,
+                progress=progress,
+            )
+            if config.language_model_only:
+                vision_weights = None
+            else:
+                vision_spec = PixtralVisionSpec.from_config(model_cfg)
+                with DirectWeightLoader(
+                    manifest,
+                    device,
+                    prefixes=VISION_WEIGHT_PREFIXES,
+                    progress=progress,
+                ) as vision_loader:
+                    vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec, shard=shard)
+        if tiered.enabled:
+            moe_ffns = tuple(block.ffn for block in weights.blocks if block.spec.is_moe)
+            tiered.bind_routers(
+                tuple(ffn.gate for ffn in moe_ffns),
+                router_biases=tuple(ffn.router_biases for ffn in moe_ffns),
+                device=device,
+                core_storage=core_storage,
+            )
+        elif tiered.shares_resident_slabs:
+            tiered.bind_weights(weights, device=device, core_storage=core_storage)
+        torch.cuda.empty_cache()
+
         return _prepare_rank_body(
             snapshot,
             config,
@@ -2039,6 +2094,7 @@ def prepare_rank(
             model_cfg=model_cfg,
             weights=weights,
             vision_weights=vision_weights,
+            tiered=tiered,
             cleanup=cleanup,
         )
     except BaseException:
@@ -2056,6 +2112,7 @@ class _RankCleanup:
         self.session: RecordedPreparationSession | None = None
         self.grammar_delivery: object | None = None
         self.collectives: list[object] = []
+        self.tiered: TieredMoeAttachment | None = None
 
     def close(self) -> None:
         if torch.cuda.is_available() and self.device.type == "cuda":
@@ -2074,6 +2131,8 @@ class _RankCleanup:
         for resource in dict.fromkeys(self.collectives):
             if resource is not None:
                 resource.close()
+        if self.tiered is not None:
+            self.tiered.close()
 
 
 def _prepare_rank_body(
@@ -2091,6 +2150,7 @@ def _prepare_rank_body(
     model_cfg: Mistral5Config,
     weights: Mistral5Weights,
     vision_weights,
+    tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
@@ -2170,6 +2230,7 @@ def _prepare_rank_body(
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
+            tiered_identity=tiered.identity_fields(),
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -2205,6 +2266,7 @@ def _prepare_rank_body(
             submission_sequence=sequence,
             **completion.buffers(),
         )
+        tiered.register_buffers(buffers)
 
         vision_state = vision_inputs = vision_prefill = vision_storage = vision_rotary = None
         vision_owners: list[object] = []
@@ -2365,6 +2427,8 @@ def _prepare_rank_body(
             include_mxfp8_gdp_gated=prefill_gdp_mx,
             include_bf16_gdp_gated=prefill_gdp_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
+            allocate_tiered_scratch=tiered.enabled,
+            allocate_tiered_prefill_acc=tiered.enabled,
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         for cap in reversed(config.prefill_capacities):
@@ -2605,6 +2669,12 @@ def _prepare_rank_body(
         compile_kinds=_COMPILED_KINDS,
     )
     cleanup.graphs = graphs
+    tiered_export = tiered.export_kwargs(
+        stream=stream,
+        graph_pool=graph_pool,
+        core_storage=core_storage,
+        serving_graph_names=tuple(graphs.keys()),
+    )
 
     session.freeze()
     pool.clear_for_preparation()
@@ -2680,6 +2750,10 @@ def _prepare_rank_body(
         "tuning": tuning,
         "compiled_decoder": config.compile_decoder,
     }
+    if tiered.runtime is not None and tiered.config is not None and tiered.packer is not None and tiered.packer.layout is not None:
+        memory["offloaded_bytes"] = (
+            tiered.config.num_layers * tiered.config.num_experts * tiered.packer.layout.slab_bytes
+        )
 
     weight_roots: dict[str, object] = {"weights": weights}
     weight_components: dict[str, str] = {
@@ -2722,6 +2796,7 @@ def _prepare_rank_body(
     close_resources = _collect_close_resources(
         decoders,
         speculative_rounds,
+        *tiered.close_resources(),
         prefill_collective,
         vision_collective,
         sampling_collective,
@@ -2741,7 +2816,8 @@ def _prepare_rank_body(
         server_config=server_config,
         memory_report=memory,
         close_resources=close_resources,
-        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges()),
+        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges(), *tiered.zero_ranges()),
+        **tiered_export,
         resources=(
             weights,
             vision_weights,
@@ -2772,6 +2848,7 @@ def _prepare_rank_body(
             prefill_decoders,
             decode_decoders,
             speculative_rounds,
+            *tiered.resources(),
         ),
     )
 

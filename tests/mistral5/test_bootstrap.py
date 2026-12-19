@@ -2191,7 +2191,14 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
     uses_prefill_dma = prefill_chunk >= DMA_PREFILL_TOKENS
     expected_dma_tokens = max(max(prefill_chunk, sample_rows) if uses_prefill_dma else 0, vision_tokens)
     if expected_dma_tokens > 0:
-        assert dma_calls == [{"max_tokens": expected_dma_tokens, "hidden_size": 3072, "ipc": ipc}]
+        assert dma_calls == [
+            {
+                "max_tokens": expected_dma_tokens,
+                "hidden_size": 3072,
+                "ipc": ipc,
+                "async_transfer_enabled": False,
+            }
+        ]
         assert cleanup.collectives == [dma_rt, oneshot_rt, gather_rt]
     else:
         assert dma_calls == []
@@ -2215,6 +2222,76 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
         ]
         for cap in cfg.prefill_capacities:
             assert m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective) is oneshot_rt
+
+
+def test_collective_runtimes_disables_prefill_dma_under_tiered_offload_cpu(monkeypatch) -> None:
+    """When tiered MoE offload is enabled, peer DMA prefill is suppressed and one-shot sizes for full prefill."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+
+    base_params = RECIPE.parameters
+    offload_params = replace(
+        base_params,
+        max_concurrency=4,
+        prefill_chunk=4096,
+        tiered_moe_offload=replace(base_params.tiered_moe_offload, enabled=True, offload_only=True),
+    )
+    cfg = m5_bootstrap.PreparationConfig(parameters=offload_params, devices=(0, 1))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    model_cfg = SimpleNamespace(dim=5632, unemb_logits_in_fp32=True)
+    ipc = object()
+    group = object()
+    oneshot_rt = SimpleNamespace(close=lambda: None)
+    gather_rt = SimpleNamespace(close=lambda: None)
+    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    oneshot_calls: list[dict[str, object]] = []
+    dma_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_reduce_runtime",
+        lambda _group, _device, **kw: oneshot_calls.append(kw) or oneshot_rt,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_prefill_dma_all_reduce_runtime",
+        lambda _group, _device, **kw: dma_calls.append(kw) or None,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _group, _device, **kw: gather_rt,
+    )
+
+    collective, prefill_collective, vocabulary_collective, vision_collective = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=group,
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=ipc),
+        cleanup=cleanup,
+    )
+
+    vision_tokens = m5_bootstrap._vision_all_reduce_tokens(cfg, model_cfg)
+    expected_tokens = max(4096, sample_rows, vision_tokens)
+    assert collective is oneshot_rt
+    assert prefill_collective is None
+    assert vocabulary_collective is gather_rt
+    assert vision_collective is oneshot_rt
+    assert dma_calls == [
+        {
+            "max_tokens": expected_tokens,
+            "hidden_size": 5632,
+            "ipc": ipc,
+            "async_transfer_enabled": True,
+        }
+    ]
+    assert oneshot_calls == [{"max_tokens": expected_tokens, "hidden_size": 5632, "ipc": ipc}]
+    assert cleanup.collectives == [oneshot_rt, gather_rt]
 
 
 def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatch) -> None:

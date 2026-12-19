@@ -1419,7 +1419,7 @@ class _RetainedProgramHandle:
         return {"_retained": None}
 
 
-_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
+_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2", "clamped_relu2"})
 _GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
 
 

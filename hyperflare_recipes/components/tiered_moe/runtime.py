@@ -957,7 +957,8 @@ class TieredMoeRuntime:
     def from_weights(cls, weights: Any) -> TieredMoeRuntime | None:
         """Recover the bound runtime from any offloaded layer container held inside ``weights``."""
         offloaded_types = (OffloadedLayerScales, OffloadedTrellisLayer)
-        for layer in getattr(weights, "layers", ()):
+        layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+        for layer in layer_containers:
             if isinstance(layer, offloaded_types) and layer.runtime is not None:
                 return layer.runtime
             children = (
@@ -1715,7 +1716,8 @@ class TieredMoeAttachment:
                 from b12x.moe import fused_moe
 
                 resident: list[fused_moe.PreparedExperts] = []
-                for layer in getattr(weights, "layers", ()):
+                layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+                for layer in layer_containers:
                     children = (
                         layer.values() if isinstance(layer, Mapping)
                         else (vars(layer).values() if hasattr(layer, "__dict__") else ())
@@ -1759,17 +1761,22 @@ class TieredMoeAttachment:
                 self.slab_packer.finalize()
             return None
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
-        for layer in getattr(weights, "layers", ()):
+        layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+        for layer in layer_containers:
             children = vars(layer).values() if hasattr(layer, "__dict__") else ()
             for child in children:
                 experts = getattr(child, "experts", None)
                 if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
                     router = getattr(child, "router", None)
                     if router is None:
+                        router = getattr(child, "gate", None)
+                    if router is None:
                         raise ValueError(
-                            f"offloaded MoE layer {experts.layer} container lacks a 'router' tensor"
+                            f"offloaded MoE layer {experts.layer} container lacks a 'router' or 'gate' tensor"
                         )
                     bias = getattr(child, "correction", None)
+                    if bias is None:
+                        bias = getattr(child, "router_biases", None)
                     discovered.append((experts.layer, router, bias))
         discovered.sort(key=lambda item: item[0])
         assert self.config is not None

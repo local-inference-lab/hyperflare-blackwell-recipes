@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import ClassVar
 
@@ -27,6 +27,7 @@ from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
+    TieredMoeOffloadParameters,
     mxfp8_packed_bytes,
 )
 
@@ -53,6 +54,8 @@ _NANO_STORED_BYTES = 63_283_851_710
 # Sharded text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _NANO_DEVICE_BYTES = 59_944_620_478
 _NANO_DRAFT_BYTES = 1_878_470_656
+# 28 backbone MoE layers x 512 MXFP4 experts (d_lat=768, d_ff=4096); MTP stays resident.
+_NANO_OFFLOADED_EXPERT_BYTES = 47_915_728_896
 
 # NemoChonk Flash (422B-A24B): 40 GDP + 12 Sparse MQA/DSA blocks, dim=5632.
 # Replicated Pixtral vision front-end, norms, patch merger, and 5,632-dim adapter bytes per rank.
@@ -73,6 +76,8 @@ _FLASH_STORED_BYTES = 258_257_436_246
 # Text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _FLASH_DEVICE_BYTES = 254_863_154_774
 _FLASH_DRAFT_BYTES = 6_521_661_952
+# 36 backbone MoE layers x 512 MXFP4 experts (d_lat=1536, d_ff=7168); MTP stays resident.
+_FLASH_OFFLOADED_EXPERT_BYTES = 215_620_780_032
 
 
 def _is_flash_checkpoint(checkpoint: Checkpoint | None) -> bool:
@@ -149,12 +154,14 @@ _NANO_PLAIN_RANKS = MappingProxyType(
 
 _FLASH_RANKS = MappingProxyType(
     {
+        2: _flash_rank_costs(2, 38_144_768, _FLASH_SPECULATIVE_PAGE_BYTES),
         4: _flash_rank_costs(4, 19_405_568, _FLASH_SPECULATIVE_PAGE_BYTES),
         8: _flash_rank_costs(8, 10_035_968, _FLASH_SPECULATIVE_PAGE_BYTES),
     }
 )
 _FLASH_PLAIN_RANKS = MappingProxyType(
     {
+        2: _flash_rank_costs(2, 30_112_000, _FLASH_PLAIN_PAGE_BYTES),
         4: _flash_rank_costs(4, 15_315_200, _FLASH_PLAIN_PAGE_BYTES),
         8: _flash_rank_costs(8, 7_921_920, _FLASH_PLAIN_PAGE_BYTES),
     }
@@ -252,6 +259,20 @@ class GDPQuantizationParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
+    """Checkpoint-aware tiered MoE offload weight budgeting for Mistral 5 Nano and Flash."""
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if not self.enabled:
+            return weights_bytes
+        if not self.offload_only and getattr(context, "command", None) == "export":
+            return weights_bytes
+        offloaded = _FLASH_OFFLOADED_EXPERT_BYTES if _is_flash_checkpoint(context.checkpoint) else _NANO_OFFLOADED_EXPERT_BYTES
+        world = getattr(context, "world_size", None)
+        return max(0, weights_bytes - offloaded // (1 if world is None else max(1, world)))
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
@@ -265,6 +286,12 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    tiered_moe_offload: TieredMoeOffloadParameters = _Mistral5OffloadParameters(
+        offloaded_expert_bytes=_FLASH_OFFLOADED_EXPERT_BYTES,
+        default_multi_gpu_predictor="none",
+        default_draft_tokens=3,
+        default_speculative_token_capacity=8,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -276,6 +303,13 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError(
                     "--gdp-quantization mxfp8 requires 128-aligned per-rank GDP dimensions "
                     f"(hidden={hidden_size}, wqkv_gate_rows={qkv_rows}, wo_cols={o_cols} at TP{context.world_size})"
+                )
+        if self.tiered_moe_offload.enabled:
+            resolved_mode = self.tiered_moe_offload.resolved_predictor_mode(world_size=context.world_size)
+            if resolved_mode != "none":
+                raise UsageError(
+                    f"--offload-predictor {resolved_mode!r} is not supported for Mistral 5; "
+                    "use 'auto' or 'none' (Shortcut MoE uses exact pre-mixer demand fetch)"
                 )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -323,13 +357,25 @@ def prepare(
         raise ValueError("Mistral 5 preparation requires one, two, four, or eight GPUs")
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Mistral 5 preparation does not use a multi-host rendezvous")
+    prep_kwargs = common_preparation_kwargs(
+        plan,
+        compile_forwards=compile_forwards,
+        kernel_cache=kernel_cache,
+        retain_graphs=retain_graphs,
+    )
+    if plan.parameters.tiered_moe_offload.enabled:
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+        model_tag = "mistral5-flash" if _is_flash_checkpoint(plan.checkpoint) else RECIPE.name
+        resolved_offload = TieredMoeAttachment.resolve_parameters(
+            plan.parameters.tiered_moe_offload,
+            model_tag=model_tag,
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
+        )
+        prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan,
-            compile_forwards=compile_forwards,
-            kernel_cache=kernel_cache,
-            retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
     )

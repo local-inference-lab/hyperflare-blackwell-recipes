@@ -12,7 +12,8 @@
     237.4 GiB sharded text and draft device bytes plus 3.16 GiB TP1 / 1.64 GiB
     TP2 / 0.88 GiB TP4 / 0.50 GiB TP8 vision weights per rank (117.0 MiB
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
-    tower); 6.07 GiB draft weights; declared TP4 or TP8).
+    tower); 6.07 GiB draft weights; declared TP2 with tiered MoE offload, TP4,
+    or TP8).
   Both variants share a 1,048,576-token context, 64-token logical pages, and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from their model cards. Default preparation targets concurrency 8
@@ -118,9 +119,23 @@
   `DELIMITED_ARGS_JSON` tool parsing (`[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`),
   `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
+- **Tiered MoE offload:** Passing `--enable-offload` (or `--enable-offload
+  --offload-only` on VRAM-constrained SM120/SM121 topologies such as 2x 72 GiB
+  Flash TP2) offloads the backbone's packed MXFP4 routed experts (36 layers /
+  200.8 GiB on Flash, 28 layers / 44.6 GiB on Nano) to 4 KiB-aligned external
+  extent slabs backed by Helios `AsyncTransfer` while keeping attention, dense
+  FFNs, shared experts, vision, and the MTP drafter 100% resident in VRAM.
+  Mistral 5 uses exact pre-mixer demand fetching (`--offload-predictor none` /
+  `auto`): Shortcut MoE computes exact `topk_ids` from the pre-mixer wide
+  residual on the `"mistral5-shortcut-moe"` side stream and launches H2D demand
+  transfers before `routed_expert_down_proj`, overlapping PCIe transfers with
+  latent projection, the concurrent mixer, and the shared expert. Copy-engine
+  peer DMA prefill all-reduce is disabled whenever `AsyncTransfer` is active,
+  routing prefill reductions through the SM `AllReduce` channel.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--no-stream-overlap`, `--draft-head-quantization {nvfp4,mxfp8}`,
-  `--gdp-quantization {mxfp8}`, plus
+  `--gdp-quantization {mxfp8}`, `--enable-offload`, `--offload-only`,
+  `--offload-extents-dir`, `--offload-max-concurrency`, plus
   standard vision and speculation flags
   (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).

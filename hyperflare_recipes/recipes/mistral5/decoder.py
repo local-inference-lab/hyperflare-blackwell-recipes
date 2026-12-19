@@ -280,6 +280,8 @@ class DecoderScratch:
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
         allocate_mxfp8: bool = True,
+        allocate_tiered_scratch: bool = False,
+        allocate_tiered_prefill_acc: bool = False,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -350,6 +352,8 @@ class DecoderScratch:
                 world_size=world_size,
                 allocate_w2_mx=allocate_w2_mx,
                 allocate_intermediate=allocate_intermediate,
+                allocate_tiered_scratch=allocate_tiered_scratch,
+                allocate_tiered_prefill_acc=allocate_tiered_prefill_acc,
             ),
         )
 
@@ -505,6 +509,16 @@ def decoder_weights_have_mxfp8_inputs(weights: Mistral5Weights) -> bool:
     return False
 
 
+def decoder_weights_have_tiered_moe(weights: Mistral5Weights) -> bool:
+    """Return True when any decoder MoE block uses offloaded tiered MoE scales."""
+    return any(
+        block.spec.is_moe
+        and isinstance(block.ffn, LatentMoEWeights)
+        and bool(getattr(block.ffn.experts, "_is_offloaded_layer_scales", False))
+        for block in weights.blocks
+    )
+
+
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
 
@@ -600,6 +614,7 @@ class PreparedMistral5Decoder:
             )
         )
         any_mxfp8 = decoder_weights_have_mxfp8_inputs(weights)
+        has_tiered_moe = decoder_weights_have_tiered_moe(weights)
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         use_fused_mxfp8 = _should_emit_fused_mxfp8(
             self.tokens,
@@ -631,6 +646,8 @@ class PreparedMistral5Decoder:
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
                 allocate_mxfp8=any_mxfp8,
+                allocate_tiered_scratch=has_tiered_moe,
+                allocate_tiered_prefill_acc=has_tiered_moe and (mode == "prefill" or self.tokens > 8),
             )
             if scratch is None
             else scratch

@@ -270,6 +270,9 @@ class LatentMoEScratch:
     routed_output: torch.Tensor
     shared: UngatedMLPScratch
     reduced_shared_output: torch.Tensor
+    tiered_local_ids: torch.Tensor | None = None
+    tiered_local_weights: torch.Tensor | None = None
+    tiered_prefill_acc: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -284,6 +287,8 @@ class LatentMoEScratch:
         shared_buffers=None,
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
+        allocate_tiered_scratch: bool = False,
+        allocate_tiered_prefill_acc: bool = False,
     ) -> LatentMoEScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("LatentMoEScratch token capacity must be a positive integer")
@@ -332,6 +337,15 @@ class LatentMoEScratch:
             routed_output=make_routed((tokens, hidden), torch.bfloat16),
             shared=shared,
             reduced_shared_output=reduced_shared_output,
+            tiered_local_ids=(
+                make_routed((tokens, moe.num_experts_per_tok), torch.int32) if allocate_tiered_scratch else None
+            ),
+            tiered_local_weights=(
+                make_routed((tokens, moe.num_experts_per_tok), torch.float32) if allocate_tiered_scratch else None
+            ),
+            tiered_prefill_acc=(
+                make_routed((tokens, moe.expert_latent_dim), torch.float32) if allocate_tiered_prefill_acc else None
+            ),
         )
 
     def rows(self, tokens: int) -> LatentMoEScratch:
@@ -347,6 +361,9 @@ class LatentMoEScratch:
             routed_output=self.routed_output[:tokens],
             shared=self.shared.rows(tokens),
             reduced_shared_output=self.reduced_shared_output[:tokens],
+            tiered_local_ids=None if self.tiered_local_ids is None else self.tiered_local_ids[:tokens],
+            tiered_local_weights=None if self.tiered_local_weights is None else self.tiered_local_weights[:tokens],
+            tiered_prefill_acc=None if self.tiered_prefill_acc is None else self.tiered_prefill_acc[:tokens],
         )
 
 
@@ -400,9 +417,10 @@ class PreparedLatentMoE:
             raise ValueError("PreparedLatentMoE sources must be 2D [tokens, dim] tensors")
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
             raise ValueError("PreparedLatentMoE requires matching BF16 shortcut and FFN sources")
-        if not hasattr(weights.experts, "plan"):
+        is_offloaded = bool(getattr(weights.experts, "_is_offloaded_layer_scales", False))
+        if not is_offloaded and not hasattr(weights.experts, "plan"):
             raise TypeError(
-                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True)"
+                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True) or OffloadedLayerScales"
             )
 
         self.weights = weights
@@ -454,6 +472,14 @@ class PreparedLatentMoE:
             session=session,
             name=f"{name}.routed_down",
         )
+        tiered_kwargs = (
+            {
+                "local_ids": scratch.tiered_local_ids,
+                "local_weights": scratch.tiered_local_weights,
+            }
+            if is_offloaded
+            else {}
+        )
         self.experts = PreparedRoutedExperts(
             scratch.latent,
             weights.experts,
@@ -464,7 +490,9 @@ class PreparedLatentMoE:
             name=f"{name}.experts",
             workspace=routed_workspace,
             reserve_sms=reserve_sms,
+            **tiered_kwargs,
         )
+        self._is_tiered_experts = bool(getattr(self.experts, "_is_tiered_routed_experts", False))
         self.routed_all_reduce = (
             PreparedAllReduce(
                 scratch.expert_out,
@@ -572,6 +600,20 @@ class PreparedLatentMoE:
             logits = self.proj_gate(shortcut_source)
             valid = self.num_valid_tokens if num_valid_tokens is None else num_valid_tokens
             routes = self.router(logits, num_valid_tokens=valid)
+            if self._is_tiered_experts:
+                if self.experts.can_split_demand:
+                    local_ids, local_weights = self.experts.launch_demand(
+                        routes.ids, routes.weights, num_valid_tokens=valid
+                    )
+                    latent = self.proj_down(shortcut_source)
+                    local = self.experts.finish_staged(latent, local_ids, local_weights)
+                else:
+                    latent = self.proj_down(shortcut_source)
+                    local = self.experts(latent, routes.ids, routes.weights, num_valid_tokens=valid)
+                if output is not None and output is not local:
+                    output.copy_(local)
+                    return output
+                return local
             latent = self.proj_down(shortcut_source)
             return self.experts(latent, routes.ids, routes.weights, output=output)
 
@@ -579,8 +621,31 @@ class PreparedLatentMoE:
             raise ValueError("Runtime num_valid_tokens override requires functional routed MoE")
         logits = self.proj_gate(shortcut_source)
         self.router(logits)
-        self.proj_down(shortcut_source)
-        local = self.experts()
+        if self._is_tiered_experts:
+            assert self.scratch is not None
+            valid = self.num_valid_tokens
+            if self.experts.can_split_demand:
+                # Exact pre-mixer demand fetch launched before proj_down overlaps PCIe H2D DMA
+                # with latent down-projection as well as the concurrent main-stream mixer.
+                local_ids, local_weights = self.experts.launch_demand(
+                    self.scratch.routes.ids,
+                    self.scratch.routes.weights,
+                    num_valid_tokens=valid,
+                )
+                latent = self.proj_down(shortcut_source)
+                local = self.experts.finish_staged(latent, local_ids, local_weights)
+            else:
+                latent = self.proj_down(shortcut_source)
+                local = self.experts(
+                    latent,
+                    self.scratch.routes.ids,
+                    self.scratch.routes.weights,
+                    num_valid_tokens=valid,
+                    prefill_acc=self.scratch.tiered_prefill_acc,
+                )
+        else:
+            self.proj_down(shortcut_source)
+            local = self.experts()
         if output is not None and output is not local:
             output.copy_(local)
             return output

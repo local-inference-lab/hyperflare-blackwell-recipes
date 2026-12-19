@@ -42,6 +42,10 @@ from .mlp import UngatedMLPWeights
 if TYPE_CHECKING:
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from b12x.moe.fused_moe import PreparedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        OffloadedLayerScales,
+        TieredExpertExtentPacker,
+    )
 
 _VISION_PREFIXES = (
     "vision_encoder.",
@@ -322,7 +326,7 @@ class LatentMoEWeights:
     routed_expert_down_proj: torch.Tensor
     routed_expert_norm: torch.Tensor
     routed_expert_up_proj: torch.Tensor
-    experts: PreparedExperts | RoutedMXFP4Weights
+    experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
 
 
@@ -405,6 +409,7 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        tiered_packer: TieredExpertExtentPacker | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -427,14 +432,21 @@ class Mistral5Weights:
             embedding = loader.load_embeddings()
             readout_logit, norm = loader.load_readout()
             lm_head = loader.load_lm_head()
-            blocks = tuple(
-                loader.load_block(
-                    block.block_idx,
-                    prepare_b12x=prepare_b12x_moe,
-                    gdp_quantization=gdp_quantization,
+            loaded_blocks: list[BlockWeights] = []
+            moe_layer_idx = 0
+            for block in manifest.config.blocks:
+                loaded_blocks.append(
+                    loader.load_block(
+                        block.block_idx,
+                        prepare_b12x=prepare_b12x_moe,
+                        gdp_quantization=gdp_quantization,
+                        tiered_packer=tiered_packer if block.is_moe else None,
+                        moe_layer_idx=moe_layer_idx if block.is_moe else None,
+                    )
                 )
-                for block in manifest.config.blocks
-            )
+                if block.is_moe:
+                    moe_layer_idx += 1
+            blocks = tuple(loaded_blocks)
             mtp = (
                 loader.load_mtp(
                     0,
@@ -979,6 +991,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
         with_shortcut: bool,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        tiered_packer: TieredExpertExtentPacker | None = None,
+        moe_layer_idx: int | None = None,
         temporary: bool = False,
     ) -> LatentMoEWeights:
         """Load one shortcut latent MoE layer (router, latent projs, MXFP4 experts, shared expert)."""
@@ -1007,12 +1021,28 @@ class Mistral5WeightLoader(DirectWeightLoader):
             intermediate_size=self.config.moe.shared_intermediate_dim,
             temporary=temporary,
         )
-        experts = self.load_routed_experts(
-            prefix,
-            expert_ids=expert_ids,
-            prepare_b12x=prepare_b12x,
-            temporary=temporary,
-        )
+        if tiered_packer is not None:
+            if moe_layer_idx is None:
+                raise ValueError("tiered_packer requires moe_layer_idx")
+            if not prepare_b12x:
+                raise ValueError("tiered_packer requires prepare_b12x=True")
+            experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales = tiered_packer.load_or_ingest(
+                moe_layer_idx,
+                lambda: self.load_routed_experts(
+                    prefix,
+                    expert_ids=expert_ids,
+                    prepare_b12x=True,
+                    temporary=True,
+                ),
+                device=self.device,
+            )
+        else:
+            experts = self.load_routed_experts(
+                prefix,
+                expert_ids=expert_ids,
+                prepare_b12x=prepare_b12x,
+                temporary=temporary,
+            )
         return LatentMoEWeights(
             shortcut_read_logit=shortcut_read_logit,
             shortcut_norm=shortcut_norm,
@@ -1032,6 +1062,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
         gdp_quantization: str | None = None,
+        tiered_packer: TieredExpertExtentPacker | None = None,
+        moe_layer_idx: int | None = None,
         temporary: bool = False,
     ) -> BlockWeights:
         """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""
@@ -1069,6 +1101,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
                     with_shortcut=spec.has_shortcut_moe,
                     expert_ids=expert_ids,
                     prepare_b12x=prepare_b12x,
+                    tiered_packer=tiered_packer,
+                    moe_layer_idx=moe_layer_idx,
                     temporary=temporary,
                 )
         return BlockWeights(

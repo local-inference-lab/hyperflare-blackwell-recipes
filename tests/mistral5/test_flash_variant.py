@@ -346,7 +346,7 @@ def test_flash_params_config_blocks_and_tp_shards_cpu() -> None:
         assert shapes["dense_ffn.w1"] == (22528 // world_size, 5632)
 
     resolved = resolve_recipe("nemochonk-flash")
-    for world_size in (4, 8):
+    for world_size in (2, 4, 8):
         shard = TensorParallelShard(0, world_size)
         spec_layout = continuation_layout(cfg, shard, speculative_tokens=7, include_mtp=True, mtp_trailing_pages=True)
         plain_layout = continuation_layout(
@@ -389,7 +389,7 @@ def test_flash_recipe_resolution_aliases_cpu(alias: str) -> None:
     assert resolved.checkpoint.stored_bytes == _FLASH_STORED_BYTES
     assert resolved.checkpoint.device_bytes == _FLASH_BACKBONE_BYTES + _FLASH_MTP_BYTES
     assert resolved.checkpoint.draft_bytes == _FLASH_MTP_BYTES
-    assert resolved.recipe.checkpoint_tensor_parallel(resolved.checkpoint) == (4, 8)
+    assert resolved.recipe.checkpoint_tensor_parallel(resolved.checkpoint) == (2, 4, 8)
 
     nano = resolve_recipe("nemochonk-nano")
     assert nano.recipe is RECIPE

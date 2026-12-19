@@ -64,6 +64,7 @@ class PreparedTieredRoutedExperts:
 
     _is_tiered_routed_experts: ClassVar[bool] = True
     accepts_draft_ctx: ClassVar[bool] = True
+    _is_functional: bool = True
 
     @classmethod
     def from_offloaded_scales(
@@ -90,6 +91,8 @@ class PreparedTieredRoutedExperts:
         spec_width: int | None = None,
         prequant_mxfp8: bool = False,
         weight_pack: str | None = None,
+        local_ids: torch.Tensor | None = None,
+        local_weights: torch.Tensor | None = None,
     ) -> PreparedTieredRoutedExperts:
         """Construct from ``OffloadedLayerScales`` via ``PreparedRoutedExperts.__new__``."""
         runtime = experts.runtime
@@ -124,6 +127,8 @@ class PreparedTieredRoutedExperts:
             spec_width=effective_width,
             prequant_mxfp8=prequant_mxfp8,
             weight_pack=weight_pack,
+            local_ids=local_ids,
+            local_weights=local_weights,
         )
 
     def __init__(
@@ -146,6 +151,8 @@ class PreparedTieredRoutedExperts:
         spec_width: int = 1,
         prequant_mxfp8: bool = False,
         weight_pack: str | None = None,
+        local_ids: torch.Tensor | None = None,
+        local_weights: torch.Tensor | None = None,
     ) -> None:
         from hyperflare_recipes.components.moe import (
             resolve_moe_reserve_sms,
@@ -159,6 +166,11 @@ class PreparedTieredRoutedExperts:
         self.preparation_arena = workspace
         self.scratch: torch.Tensor | None = None
         self.workspace_nbytes: int | None = None
+        self._is_functional = False
+        self._bound_source: torch.Tensor | None = source
+        self._bound_ids: torch.Tensor | None = ids
+        self._bound_weights: torch.Tensor | None = weights
+        self._bound_output: torch.Tensor | None = output
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
@@ -566,10 +578,28 @@ class PreparedTieredRoutedExperts:
 
             register_finalizer(session, finalize_prefill, workspace=workspace)
         else:
-            self._example_local_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=source.device)
-            self._example_local_weights = torch.full(
-                (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device,
-            )
+            if local_ids is not None:
+                if (
+                    tuple(local_ids.shape) != (self.tokens, self.top_k)
+                    or local_ids.dtype != torch.int32
+                    or local_ids.device != source.device
+                ):
+                    raise ValueError("PreparedTieredRoutedExperts local_ids must be int32 [tokens, top_k] on device")
+                self._example_local_ids = local_ids
+            else:
+                self._example_local_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=source.device)
+            if local_weights is not None:
+                if (
+                    tuple(local_weights.shape) != (self.tokens, self.top_k)
+                    or local_weights.dtype != torch.float32
+                    or local_weights.device != source.device
+                ):
+                    raise ValueError("PreparedTieredRoutedExperts local_weights must be float32 [tokens, top_k] on device")
+                self._example_local_weights = local_weights
+            else:
+                self._example_local_weights = torch.full(
+                    (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device,
+                )
             if self._is_trellis_p8:
                 staged_weights = runtime.trellis_layer_experts[layer]
             else:
@@ -616,6 +646,11 @@ class PreparedTieredRoutedExperts:
         return bool(getattr(self.staged, "accepts_prequant_mxfp8", False))
 
     def functional(self, *, session: PreparationSession):
+        self._is_functional = True
+        self._bound_source = None
+        self._bound_ids = None
+        self._bound_weights = None
+        self._bound_output = None
         if self.staged is not None:
             self.staged.functional(session=session)
         elif self._use_direct_pool_decode or self._use_direct_pool_prefill:
@@ -625,6 +660,92 @@ class PreparedTieredRoutedExperts:
         self._example_local_ids = None
         self._example_local_weights = None
         return self
+
+    @property
+    def can_split_demand(self) -> bool:
+        """True when single-pass demand-fetch can launch before input projection (``predictor_mode='none'``)."""
+        return (
+            self.staged is not None
+            and not self._is_trellis_p8
+            and not self._use_direct_pool_decode
+            and not self._use_direct_pool_prefill
+            and not self.is_tiled_prefill
+            and self.runtime.config.predictor_mode == "none"
+        )
+
+    def launch_demand(
+        self,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Push exact demand transfers and remap route IDs ahead of latent projection."""
+        if not self.can_split_demand:
+            raise RuntimeError("split demand launch requires single-pass staged tiered MoE with predictor_mode='none'")
+        rt = self.runtime
+        E = rt.config.num_experts
+        if not self._is_functional:
+            assert self._example_local_ids is not None and self._example_local_weights is not None
+            local_ids = self._example_local_ids
+            local_weights = self._example_local_weights
+        else:
+            local_ids = torch.empty_like(ids)
+            local_weights = torch.empty_like(weights)
+        _op_demand_and_remap(
+            rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+            ids, weights, num_valid_tokens,
+            local_ids, local_weights,
+            self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
+            self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+        )
+        return local_ids, local_weights
+
+    def finish_staged(
+        self,
+        source: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        *,
+        prequant_a_values: torch.Tensor | None = None,
+        prequant_a_scales: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Wait on pending demand transfers, gather into staging, and execute staged b12x experts."""
+        if not self.can_split_demand or self.staged is None:
+            raise RuntimeError("finish_staged requires single-pass staged tiered MoE with predictor_mode='none'")
+        rt = self.runtime
+        E = rt.config.num_experts
+        _op_wait_and_gather(
+            rt.dir_meta, rt._state_reads, rt.device_pool, rt.active_count, rt._active_reads,
+            rt.staging_tensors, self._layer_scales_list,
+            local_ids, rt.feat_scratch,
+            self._layer_handle, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+            self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+            self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
+        )
+        # In eager execution, drain the device-side wait before staged b12x calls
+        # barrier_{count,epoch}.zero_() (cudaMemsetAsync on the Copy Engine), which
+        # would otherwise head-of-line block concurrent H2D transfers on copy_stream.
+        if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.current_stream(source.device).synchronize()
+        self._expand_staged_csf_scales(rt)
+        if not self._is_functional:
+            if (
+                source is not self._bound_source
+                or local_ids is not self._example_local_ids
+                or local_weights is not self._example_local_weights
+            ):
+                raise ValueError("bound PreparedTieredRoutedExperts requires its bound source and local route buffers")
+            if prequant_a_values is not None or prequant_a_scales is not None:
+                raise ValueError("bound PreparedTieredRoutedExperts does not accept prequantized activation inputs")
+            return self.staged()
+        return self.staged(
+            source,
+            local_ids,
+            local_weights,
+            prequant_a_values=prequant_a_values,
+            prequant_a_scales=prequant_a_scales,
+        )
 
     def _finalize_direct_pool_functional(self) -> None:
         self.workspace_nbytes = _direct_pool_scratch_nbytes(self.plan.scratch_specs())
@@ -669,9 +790,9 @@ class PreparedTieredRoutedExperts:
 
     def __call__(
         self,
-        source: torch.Tensor,
-        ids: torch.Tensor,
-        weights: torch.Tensor,
+        source: torch.Tensor | None = None,
+        ids: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
         *,
         router_logits: torch.Tensor | None = None,
         selected_logits: torch.Tensor | None = None,
@@ -683,10 +804,17 @@ class PreparedTieredRoutedExperts:
         predictor_hidden: torch.Tensor | None = None,
         defer_join: bool = False,
         has_draft_ctx: bool = False,
+        prefill_acc: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[Any, ...] | None]:
         del router_logits, selected_logits, image_mask
         if a_scales is not None:
             raise ValueError("tiered MoE offloading does not support prequantized a_scales inputs")
+        if not self._is_functional:
+            source = self._bound_source if source is None else source
+            ids = self._bound_ids if ids is None else ids
+            weights = self._bound_weights if weights is None else weights
+        if source is None or ids is None or weights is None:
+            raise ValueError("functional PreparedTieredRoutedExperts requires source, ids, and weights")
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
@@ -717,8 +845,13 @@ class PreparedTieredRoutedExperts:
             p8_unpack_args = ()
 
         if not self.is_tiled_prefill:
-            local_ids = torch.empty_like(ids)
-            local_weights = torch.empty_like(weights)
+            if not self._is_functional and self.staged is not None and not self._is_trellis_p8:
+                assert self._example_local_ids is not None and self._example_local_weights is not None
+                local_ids = self._example_local_ids
+                local_weights = self._example_local_weights
+            else:
+                local_ids = torch.empty_like(ids)
+                local_weights = torch.empty_like(weights)
             use_direct_pool = (
                 self._use_direct_pool_decode
                 and prequant_a_values is None
@@ -822,14 +955,23 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
                     )
+                    if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+                        torch.cuda.current_stream(source.device).synchronize()
                     self._expand_staged_csf_scales(rt)
-                    out = self.staged(
-                        source,
-                        local_ids,
-                        local_weights,
-                        prequant_a_values=prequant_a_values,
-                        prequant_a_scales=prequant_a_scales,
-                    )
+                    if not self._is_functional:
+                        if source is not self._bound_source:
+                            raise ValueError("bound PreparedTieredRoutedExperts requires its bound source tensor")
+                        if prequant_a_values is not None or prequant_a_scales is not None:
+                            raise ValueError("bound PreparedTieredRoutedExperts does not accept prequantized inputs")
+                        out = self.staged()
+                    else:
+                        out = self.staged(
+                            source,
+                            local_ids,
+                            local_weights,
+                            prequant_a_values=prequant_a_values,
+                            prequant_a_scales=prequant_a_scales,
+                        )
                 return (out, None) if defer_join else out
 
             # 1. Push DEMAND transfers for any Layer l misses immediately.
@@ -1171,6 +1313,59 @@ class PreparedTieredRoutedExperts:
 
         # Staged prefill chunk-tiled path (non-direct-pool formats such as MXFP4 or a4_prefill).
         assert self.staged is not None
+        if not self._is_functional:
+            if source is not self._bound_source:
+                raise ValueError("bound PreparedTieredRoutedExperts requires its bound source tensor")
+            if prequant_a_values is not None or prequant_a_scales is not None:
+                raise ValueError("bound PreparedTieredRoutedExperts does not accept prequantized inputs")
+            assert self._example_local_ids is not None and self._example_local_weights is not None
+            assert self._bound_output is not None
+            local_ids = self._example_local_ids
+            local_weights = self._example_local_weights
+            if (
+                prefill_acc is None
+                or tuple(prefill_acc.shape) != tuple(self._bound_output.shape)
+                or prefill_acc.dtype != torch.float32
+                or prefill_acc.device != source.device
+            ):
+                raise ValueError(
+                    "bound tiled prefill PreparedTieredRoutedExperts requires a pre-allocated "
+                    f"float32 prefill_acc buffer of shape {tuple(self._bound_output.shape)} on {source.device}"
+                )
+            acc = prefill_acc
+            for tile_start in range(0, E, self.s_active):
+                tile_end = min(E, tile_start + self.s_active)
+                _op_tile_prepare(
+                    rt.dir_meta, rt._state_reads, rt.device_pool,
+                    rt.active_count, rt._active_reads,
+                    rt.staging_tensors, self._layer_scales_list,
+                    ids, weights, num_valid_tokens,
+                    local_ids, local_weights,
+                    self._layer_handle, E, self.s_active, tile_start, tile_end,
+                    self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
+                )
+                if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+                    torch.cuda.current_stream(source.device).synchronize()
+                if tile_end < E:
+                    _op_prefill_prefetch_tile(
+                        rt.dir_meta, rt._state_reads,
+                        rt.staging_tensors[0], local_ids,
+                        ids, num_valid_tokens,
+                        self._layer_handle, E, tile_end, min(E, tile_end + self.s_active),
+                        rt.cache_dir,
+                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    )
+                self._expand_staged_csf_scales(rt)
+                part = self.staged()
+                if tile_start == 0:
+                    acc.copy_(part)
+                else:
+                    acc.add_(part)
+            self._bound_output.copy_(acc)
+            return (self._bound_output, None) if defer_join else self._bound_output
+
         local_ids = torch.empty_like(ids)
         local_weights = torch.empty_like(weights)
         acc: torch.Tensor | None = None
@@ -1187,6 +1382,8 @@ class PreparedTieredRoutedExperts:
                 self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
             )
+            if source.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+                torch.cuda.current_stream(source.device).synchronize()
             if tile_end < E:
                 _op_prefill_prefetch_tile(
                     rt.dir_meta, rt._state_reads,
