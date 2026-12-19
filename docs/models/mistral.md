@@ -28,7 +28,12 @@
   all batch sizes when `--native-dense-activations` is passed); wide-residual
   FFN transitions omit redundant BF16 normalized writes whenever fused MXFP8
   activations are emitted, while Sparse MQA transitions retain BF16 inputs for
-  the DSA indexer.
+  the DSA indexer. Passing `--gdp-quantization mxfp8` dynamically quantizes
+  the 32 GDP `wqkv_gate` and `wo` projections to packed MXFP8 at load time
+  (keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and `o_norm` in
+  native BF16/FP32), using the same 29-token `auto` A16/quantized cutoff
+  and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
+  gated intermediates when fused MXFP8 activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   Shortcut MoE blocks launch routed experts on a dedicated side stream
   concurrently with the paired mixer and shared-expert TP all-reduces, reserving
@@ -82,8 +87,9 @@
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--no-stream-overlap`, `--no-context-parallel`,
-  `--draft-head-quantization {nvfp4,mxfp8}`, plus standard vision and
-  speculation flags (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
+  `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`, plus
+  standard vision and speculation flags
+  (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).
 - **Qualification:** Presently qualified on single-host SM120 at TP1 and TP2
   (text, Pixtral vision, and depth-3 MTP core export and live `flare run`

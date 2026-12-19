@@ -44,16 +44,59 @@ def allocate_mxfp8_activation(
     tokens: int,
     hidden: int,
     device: torch.device | str,
+    *,
+    allocator=None,
 ) -> MXFP8Activation:
-    """Allocate contiguous MXFP8 activation buffers compatible with ``QuantizedProjection``."""
+    """Allocate contiguous MXFP8 activation buffers compatible with ``QuantizedProjection``.
+
+    Zero-initializes ``scale_mma`` when ``tokens`` is not 128-aligned so padded M-tail
+    rows cannot contain reclaimed UE8M0 NaN (0xFF) bytes.
+    """
     from b12x.quantization import mxfp8
 
-    values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(int(tokens), int(hidden))
+    n_tokens = int(tokens)
+    values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(n_tokens, int(hidden))
+    make = (lambda shape, dtype: torch.empty(shape, dtype=dtype, device=device)) if allocator is None else allocator
+    scale_mma = make(mma_shape, torch.uint8)
+    if n_tokens % 128 != 0:
+        scale_mma.zero_()
     return MXFP8Activation(
-        values=torch.empty(values_shape, dtype=torch.float8_e4m3fn, device=device),
-        scale_rows=torch.empty(row_shape, dtype=torch.uint8, device=device),
-        scale_mma=torch.empty(mma_shape, dtype=torch.uint8, device=device),
+        values=make(values_shape, torch.float8_e4m3fn),
+        scale_rows=make(row_shape, torch.uint8),
+        scale_mma=scale_mma,
     )
+
+
+def should_emit_fused_mxfp8(
+    tokens: int,
+    *,
+    activation_mode: str,
+    session=None,
+    device: torch.device | str | None = None,
+) -> bool:
+    """Return whether dense MXFP8 producers should fuse MXFP8 activation quantization.
+
+    In ``auto`` mode on SM120/SM121, ``b12x`` selects single-launch BF16-activation
+    A16 kernels below ``SWIGLU_QUANT_MIN_AUTO_ROWS`` (29) without quantizing activations.
+    Gating fused MXFP8 emission to ``tokens >= SWIGLU_QUANT_MIN_AUTO_ROWS`` (or explicit
+    quantized activations via ``activation_mode="quantized"`` or
+    ``session.native_dense_activations``) preserves the A16 path at small batch sizes
+    and avoids padded 128-row scale stores.
+    """
+    from hyperflare_recipes.components import sm103_projection
+    from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
+
+    if activation_mode == "a16":
+        return False
+    if device is not None and sm103_projection.is_sm103(device):
+        return False
+    if activation_mode == "quantized":
+        return True
+    if activation_mode == "auto":
+        if bool(getattr(session, "native_dense_activations", False)):
+            return True
+        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
+    raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
 
 
 @triton.jit

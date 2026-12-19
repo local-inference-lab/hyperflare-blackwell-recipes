@@ -883,11 +883,22 @@ def record_final_fp4_expert_provenance_all():
     provenance.flush_finalizers()
 
 
-def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
-    """Convert a BF16 projection to b12x MXFP8 storage during loading."""
+def quantize_bf16_linear_as_mxfp8(
+    weight,
+    *,
+    retain_scale_rows: bool = True,
+    allocate=persistent_empty,
+    rows_per_chunk: int | None = None,
+):
+    """Convert a BF16 projection to b12x MXFP8 storage during loading.
+
+    When ``rows_per_chunk`` is provided, quantizes in row chunks to bound
+    temporary GPU memory for large projections and packs into ``allocate``.
+    """
     import torch
-    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, pack_weight
     from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
 
     if (weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda
             or min(weight.shape) <= 0 or weight.shape[1] % 32):
@@ -896,8 +907,41 @@ def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
         raise ValueError("MXFP8 conversion requires finite BF16 weights")
     rows, columns = weight.shape
     padded = (columns + 127) // 128 * 128
-    source = weight if columns == padded else torch.nn.functional.pad(weight, (0, padded - columns))
-    return MXFP8LinearWeight(quantize_mxfp8_rows_torch(source, retain_scale_rows=retain_scale_rows, allocate=persistent_empty), columns, padded, rows)
+    if rows_per_chunk is None:
+        source = weight if columns == padded else torch.nn.functional.pad(weight, (0, padded - columns))
+        packed = MXFP8LinearWeight(
+            quantize_mxfp8_rows_torch(source, retain_scale_rows=retain_scale_rows, allocate=allocate),
+            columns,
+            padded,
+            rows,
+        )
+    else:
+        if rows_per_chunk < 1:
+            raise ValueError("rows_per_chunk must be positive")
+        if rows % 64 != 0 or columns % 128 != 0:
+            raise ValueError(
+                f"Chunked MXFP8 conversion requires 64-aligned rows and 128-aligned cols, got {(rows, columns)}"
+            )
+        alloc = torch.empty if allocate is None else allocate
+        scale_alloc = alloc if retain_scale_rows else torch.empty
+        values = alloc((rows, columns), dtype=torch.float8_e4m3fn, device=weight.device)
+        scales = scale_alloc((rows, columns // 32), dtype=torch.uint8, device=weight.device)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            block = quantize_mxfp8_rows_torch(weight[start:end])
+            values[start:end].copy_(block.values)
+            scales[start:end].copy_(block.scale_rows.view(torch.uint8).reshape(-1, columns // 32))
+        packed = pack_weight(
+            values,
+            scales,
+            recipe="mxfp8",
+            allocate=allocate,
+            retain_scale_rows=retain_scale_rows,
+        )
+    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
+        if plane is not None:
+            record_numeric_tensor(plane)
+    return packed
 
 
 def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):

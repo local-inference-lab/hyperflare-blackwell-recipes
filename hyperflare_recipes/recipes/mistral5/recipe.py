@@ -8,13 +8,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import ClassVar
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.parameters import (
     ParameterContext,
+    ParameterGroup,
+    ParameterScope,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -91,6 +95,40 @@ def _checkpoint(alias: str) -> Checkpoint:
     )
 
 
+_GDP_LAYERS = 32
+_GDP_QKV_GATE_ROWS = 18_432
+_GDP_OUT_COLS = 1_536
+
+
+def _mxfp8_gdp_weight_savings(world_size: int) -> int:
+    """Per-rank device bytes saved when quantizing all 32 GDP wqkv_gate and wo projections to MXFP8."""
+    qkv_rows = _GDP_QKV_GATE_ROWS // world_size
+    o_cols = _GDP_OUT_COLS // world_size
+    qkv_bf16 = qkv_rows * _HIDDEN_SIZE * 2
+    qkv_mx = mxfp8_packed_bytes(qkv_rows, _HIDDEN_SIZE)
+    wo_bf16 = _HIDDEN_SIZE * o_cols * 2
+    wo_mx = mxfp8_packed_bytes(_HIDDEN_SIZE, o_cols)
+    return _GDP_LAYERS * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
+
+
+@dataclass(frozen=True)
+class GDPQuantizationParameters(ParameterGroup):
+    """Optional MXFP8 quantization for Mistral 5 Gated DeltaProduct linear projections."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    gdp_quantization: str | None = param(
+        None,
+        flag="--gdp-quantization",
+        choices=("mxfp8",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="quantize GDP wqkv_gate and wo projections to MXFP8 while keeping w_decay_beta in BF16;"
+        " saves ~1.71 GiB / world_size and accelerates decode and prefill",
+        status_label=lambda v: f"GDP {v}" if v else None,
+    )
+
+
 @dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5 (NemoChonk Nano)."""
@@ -105,6 +143,7 @@ class Mistral5Parameters(RecipeParameters):
             "(~216 MiB or ~408 MiB/rank at TP2)"
         ),
     )
+    gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -116,6 +155,8 @@ class Mistral5Parameters(RecipeParameters):
             and context.world_size is not None
         ):
             weights_bytes += _draft_head_bytes(fmt, context.world_size)
+        if self.gdp_quantization.gdp_quantization == "mxfp8" and context.world_size is not None:
+            weights_bytes -= _mxfp8_gdp_weight_savings(context.world_size)
         return weights_bytes
 
 
