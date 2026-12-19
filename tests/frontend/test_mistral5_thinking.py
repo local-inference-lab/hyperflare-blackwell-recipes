@@ -16,6 +16,7 @@ TEMPLATE = Path(__file__).resolve().parents[2] / "hyperflare_recipes/recipes/mis
 
 def _render(**kwargs) -> list[dict]:
     template = _compile_jinja_template(TEMPLATE.read_text().replace("{%- mark ns.segments | length -%}", ""))
+    template.environment.filters.setdefault("fromjson", json.loads)
     return json.loads(template.render(**kwargs))
 
 
