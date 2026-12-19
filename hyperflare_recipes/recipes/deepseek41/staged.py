@@ -1469,6 +1469,15 @@ def _run_decoder_prologue_and_l0(
     )
 
 
+def _apply_glp_post_loop(decoder, residual, steering_scale):
+    glp_post_loop = getattr(decoder, "glp_post_loop", None)
+    if glp_post_loop is None:
+        return residual
+    if steering_scale is None:
+        raise ValueError("post-loop GLP projection requires per-token steering scales")
+    return steer_fold(residual, glp_post_loop, steering_scale)
+
+
 def _assemble_decoder_tail_outputs(
     decoder,
     source_metadata: Metadata,
@@ -1486,11 +1495,7 @@ def _assemble_decoder_tail_outputs(
 ):
     """Run final collapse + norm + LM head + auxiliary assembly (matches ``PreparedDecoder.__call__``)."""
     (residual,) = incoming
-    glp_post_loop = getattr(decoder, "glp_post_loop", None)
-    if glp_post_loop is not None:
-        if metadata.steering_scale is None:
-            raise ValueError("post-loop GLP projection requires per-token steering scales")
-        residual = steer_fold(residual, glp_post_loop, metadata.steering_scale)
+    residual = _apply_glp_post_loop(decoder, residual, metadata.steering_scale)
     auxiliary = None
     if aux_buf is not None:
         num_aux = len(decoder.aux_layers)
@@ -3900,6 +3905,7 @@ class _GenerationTailStage:
     ):
         decoder = gen.decoder
         self.last_layer = decoder.layers[-1]
+        self.glp_post_loop = getattr(decoder, "glp_post_loop", None)
         self.norm_weight = decoder.weights.norm
         self.rms_norm_eps = decoder.weights.config.text["rms_norm_eps"]
         self.head = decoder.head
@@ -4009,6 +4015,7 @@ class _GenerationTailStage:
             aux_buf[col].copy_(fb)
 
         (residual,) = incoming
+        residual = _apply_glp_post_loop(self, residual, metadata.steering_scale)
         auxiliary = None
         if aux_buf is not None:
             num_aux = len(self.aux_layers)

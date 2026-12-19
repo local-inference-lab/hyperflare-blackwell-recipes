@@ -145,6 +145,8 @@ class GlpSidecar:
             if basis.shape != (rank, hidden_size):
                 raise ValueError(f"GLP layer {layer} has an invalid direction shape")
             strength = torch.tensor(parsed["alphas"][layer], dtype=torch.float32)
+            if not bool((strength != 0.0).any()):
+                continue
             layers[layer] = GlpLayer(store(basis), store(strength))
         return cls(
             MappingProxyType(layers),
@@ -157,13 +159,21 @@ class GlpSidecar:
 
     def for_start_fold(self, layer: int) -> GlpLayer | None:
         return next(
-            (self.layers[direction] for direction, site in self.fold_sites.items() if site == layer),
+            (
+                self.layers[direction]
+                for direction, site in self.fold_sites.items()
+                if site == layer and direction in self.layers
+            ),
             None,
         )
 
     def for_post_loop(self) -> GlpLayer | None:
         return next(
-            (self.layers[direction] for direction, site in self.fold_sites.items() if site is None),
+            (
+                self.layers[direction]
+                for direction, site in self.fold_sites.items()
+                if site is None and direction in self.layers
+            ),
             None,
         )
 

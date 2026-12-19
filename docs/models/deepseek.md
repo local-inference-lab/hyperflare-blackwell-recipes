@@ -115,8 +115,8 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     execution, and row-sharded paths share the existing projection operation;
     `core_parameters.steering_scale=0` preserves the unsteered stream bit for bit.
     GLP v1/v2, residual-site, v4, rank>3, and combined `--steering-sidecar` inputs
-    are rejected. Reference SM103 and encoder-only preparation are unsupported;
-    exported-core GPU qualification remains open in [docs/TODO.txt](../TODO.txt).
+    are rejected. Reference SM103 preparation is unsupported; exported-core GPU
+    qualification remains open in [docs/TODO.txt](../TODO.txt).
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit

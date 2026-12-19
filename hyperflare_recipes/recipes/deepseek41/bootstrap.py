@@ -140,6 +140,17 @@ def _steering_weights(weights):
     return glp if glp is not None else getattr(weights, "steering", None)
 
 
+def _weight_components(weights) -> tuple[str, ...]:
+    components = ("embedding", "norm", "head", "vision", "draft")
+    if getattr(weights, "steering", None) is not None:
+        components += ("steering",)
+    if getattr(weights, "glp", None) is not None:
+        components += ("glp",)
+    if weights.replicated_attention is not None:
+        components += ("replicated_attention",)
+    return components
+
+
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
@@ -3621,12 +3632,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    weight_components = ("embedding", "norm", "head", "vision", "draft")
-    if getattr(weights, "steering", None) is not None:
-        weight_components += ("steering",)
-    if weights.replicated_attention is not None:
-        weight_components += ("replicated_attention",)
-    model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
+    model = PreparedModel(rebuild_weights=declare_weights(weights, components=_weight_components(weights)), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),

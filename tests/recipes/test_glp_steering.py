@@ -18,9 +18,15 @@ import torch
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterScope
 
-from hyperflare_recipes.recipes.deepseek41.decoder import _collapse_and_normalize
+from hyperflare_recipes.recipes.deepseek41.bootstrap import _weight_components
+from hyperflare_recipes.recipes.deepseek41.decoder import (
+    PreparedDecoderBoundary,
+    _collapse_and_normalize,
+    _glp_carry_flags,
+    _steer_dma_fold,
+)
 from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
-from hyperflare_recipes.recipes.deepseek41.staged import _assemble_decoder_tail_outputs
+from hyperflare_recipes.recipes.deepseek41.staged import _apply_glp_post_loop, _assemble_decoder_tail_outputs
 from hyperflare_recipes.recipes.deepseek41.steering import (
     GlpLayer,
     GlpSidecar,
@@ -197,6 +203,101 @@ def test_glp_staged_tail_applies_post_loop_before_normalization() -> None:
     expected = _collapse_and_normalize(residual, pre_mix, norm, 1e-6, samples=metadata.sample_indices)
     torch.testing.assert_close(hidden, expected)
     torch.testing.assert_close(logits, expected)
+
+
+def test_glp_carry_materialization_disables_incompatible_deferrals() -> None:
+    for defer in (False, True):
+        for defer_mlp_b in (False, True):
+            assert _glp_carry_flags(defer, defer_mlp_b, False) == (defer, defer_mlp_b)
+            assert _glp_carry_flags(defer, defer_mlp_b, True) == (False, False)
+
+
+def test_glp_dma_fold_uses_each_shards_request_scales() -> None:
+    layer = GlpLayer(basis=torch.tensor([[1.0, 0.0, 0.0]]), strength=torch.tensor([2.0]))
+    scales = torch.tensor([[10.0], [20.0], [30.0], [40.0]])
+    rows_a = torch.tensor([2, 0])
+    rows_b = torch.tensor([3, 1])
+    stream_a = torch.ones((2, 4, 3), dtype=torch.bfloat16)
+    stream_b = torch.full((2, 4, 3), 2.0, dtype=torch.bfloat16)
+
+    out_a, out_b = _steer_dma_fold((stream_a, stream_b), layer, scales, rows_a, rows_b)
+    torch.testing.assert_close(out_a, steer_fold(stream_a, layer, scales[rows_a]))
+    torch.testing.assert_close(out_b, steer_fold(stream_b, layer, scales[rows_b])
+    )
+    with pytest.raises(ValueError, match="materialized A/B streams"):
+        _steer_dma_fold((stream_a,), layer, scales, rows_a, rows_b)
+
+
+def test_glp_boundary_projects_before_mhc_consumes_stream() -> None:
+    layer = GlpLayer(basis=torch.tensor([[1.0, 0.0, 0.0]]), strength=torch.tensor([2.0]))
+    stream = torch.ones((1, 4, 3), dtype=torch.bfloat16)
+    original = stream.clone()
+    seen = {}
+
+    def mhc(*incoming, pre_mix, pre_out):
+        seen["stream"] = incoming[0]
+        return incoming[0], incoming[0], incoming[0], incoming[0]
+
+    class _KV:
+        ratio = 1
+
+        def __call__(self, *args, **kwargs):
+            return None
+
+    boundary = SimpleNamespace(
+        packing=None,
+        glp_fold=layer,
+        glp_fold_rows=None,
+        row_shard_dma=False,
+        row_shard_roce=False,
+        mhc=mhc,
+        global_kv=_KV(),
+    )
+    metadata = SimpleNamespace(steering_scale=torch.ones((1, 1)))
+    indices = SimpleNamespace(angles=None, compressed=lambda ratio: None)
+    result = PreparedDecoderBoundary.__call__(
+        boundary,
+        (stream,),
+        torch.ones((1, 4)),
+        metadata,
+        indices,
+    )
+    assert result == (None, None, None)
+    torch.testing.assert_close(seen["stream"], steer_fold(original, layer, metadata.steering_scale))
+
+
+def test_glp_staged_post_loop_helper_covers_generation_tail() -> None:
+    layer = GlpLayer(basis=torch.tensor([[1.0, 0.0, 0.0]]), strength=torch.tensor([2.0]))
+    stream = torch.ones((1, 4, 3), dtype=torch.bfloat16)
+    decoder = SimpleNamespace(glp_post_loop=layer)
+    torch.testing.assert_close(
+        _apply_glp_post_loop(decoder, stream, torch.ones((1, 1))),
+        steer_fold(stream, layer, torch.ones((1, 1))),
+    )
+    decoder.glp_post_loop = None
+    assert _apply_glp_post_loop(decoder, stream, torch.ones((1, 1))) is stream
+
+
+def test_glp_rebuild_components_include_direction_weights() -> None:
+    weights = SimpleNamespace(steering=None, glp=SimpleNamespace(), replicated_attention=None)
+    assert "glp" in _weight_components(weights)
+    weights.glp = None
+    assert "glp" not in _weight_components(weights)
+
+
+def test_glp_zero_strength_layers_do_not_arm_projection(tmp_path, monkeypatch) -> None:
+    parsed = _parsed_glp()
+    parsed["alphas"][1] = [0.0, 0.0]
+    _install_reader(monkeypatch, parsed)
+    sidecar = GlpSidecar.load(tmp_path / "vector.gguf", torch.device("cpu"), hidden_size=3, layer_count=40)
+    assert 1 not in sidecar.layers
+    assert sidecar.for_start_fold(2) is None
+    assert sidecar.for_post_loop() is sidecar.layers[39]
+
+    parsed["alphas"][39] = [0.0, 0.0]
+    sidecar = GlpSidecar.load(tmp_path / "vector.gguf", torch.device("cpu"), hidden_size=3, layer_count=40)
+    assert not sidecar.layers
+    assert sidecar.for_post_loop() is None
 
 
 def test_glp_cli_help_exposes_flag_without_heavy_imports() -> None:
