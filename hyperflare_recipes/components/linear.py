@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
+import math
 
 import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
@@ -548,8 +549,10 @@ class QuantizedProjection:
             raw_weight = packed.values.view(weight.out_features, columns, 1), packed.scale_mma
             raw_output = output.view(rows, weight.out_features, 1)
             query_extra = {"strided_a": True} if use_strided else {}
+            # QuantizedProjection binds or validates a fixed row count on every execution.
             query = blockscaled.query_from_call(raw_source, raw_weight, out=raw_output,
                 ab_dtype="float8_e4m3fn", sf_dtype="float8_e8m0fnu", sf_vec_size=32,
+                expected_m=rows or None,
                 rhs_prefetch_ready=rhs_prefetch_ready,
                 allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
                 **query_extra)
@@ -623,8 +626,10 @@ class QuantizedProjection:
             self.plan = sm103_projection.plan(query,
                 weight=parts(weight)[:2])
         else:
+            expected_rows = math.prod(source.shape[:-1]) if source.ndim >= 2 else 0
             query = blockscaled.query_from_call(source, weight, out=output, activation_mode=activation_mode,
                                                source_activation=source_activation,
+                                               expected_m=expected_rows or None,
                                                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
                                                workspace=None if isinstance(workspace, ScratchArena) else workspace,
                                                **({} if self.activation_scale is None else {"activation_global_scale": self.activation_scale}))

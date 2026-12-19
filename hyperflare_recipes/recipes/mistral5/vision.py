@@ -15,8 +15,10 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
+from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.rotary import apply_cached_rotary, prepare_cached_rotary
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
@@ -341,6 +343,28 @@ class VisionMetadata:
         )
 
 
+def _resolve_vision_shard(
+    spec: PixtralVisionSpec,
+    shard: TensorParallelShard | None,
+) -> TensorParallelShard:
+    """Validate that ``spec`` attention heads and MLP width divide evenly across ``shard.world_size``."""
+    active = TensorParallelShard(0, 1) if shard is None else shard
+    if not isinstance(active, TensorParallelShard):
+        raise TypeError(f"Pixtral vision shard must be a TensorParallelShard, got {type(active).__name__}")
+    world_size = active.world_size
+    if spec.num_attention_heads % world_size != 0:
+        raise ValueError(
+            f"Pixtral vision num_attention_heads ({spec.num_attention_heads}) "
+            f"must be divisible by world_size ({world_size})"
+        )
+    if spec.intermediate_size % world_size != 0:
+        raise ValueError(
+            f"Pixtral vision intermediate_size ({spec.intermediate_size}) "
+            f"must be divisible by world_size ({world_size})"
+        )
+    return active
+
+
 @dataclass(frozen=True)
 class VisionScratch:
     patches: torch.Tensor
@@ -356,6 +380,8 @@ class VisionScratch:
     num_heads: int = VISION_NUM_HEADS
     head_dim: int = VISION_HEAD_DIM
     patches_per_feature: int = VISION_PATCHES_PER_FEATURE
+    reduced: torch.Tensor | None = None
+    world_size: int = 1
 
     @classmethod
     def allocate(
@@ -364,8 +390,15 @@ class VisionScratch:
         device: torch.device | str,
         *,
         spec: PixtralVisionSpec | None = None,
+        shard: TensorParallelShard | None = None,
     ) -> VisionScratch:
         cfg = PixtralVisionSpec() if spec is None else spec
+        active_shard = _resolve_vision_shard(cfg, shard)
+        ws = active_shard.world_size
+        local_heads = cfg.num_attention_heads // ws
+        local_hidden = local_heads * cfg.head_dim
+        local_inter = cfg.intermediate_size // ws
+
         m2 = cfg.patches_per_feature
         if patches <= 0 or patches % m2 != 0:
             raise ValueError(f"Pixtral vision patch capacity must be positive and divisible by {m2}")
@@ -378,16 +411,18 @@ class VisionScratch:
             patches=zeros(patches, cfg.patch_features),
             hidden=zeros(patches, cfg.hidden_size),
             normalized=zeros(patches, cfg.hidden_size),
-            qkv=zeros(patches, 3 * cfg.hidden_size),
-            attention=zeros(patches, cfg.hidden_size),
+            qkv=zeros(patches, 3 * local_hidden),
+            attention=zeros(patches, local_hidden),
             projected=zeros(patches, cfg.hidden_size),
-            mlp=MLPScratch.allocate(patches, cfg.hidden_size, cfg.intermediate_size, device),
+            mlp=MLPScratch.allocate(patches, cfg.hidden_size, local_inter, device),
             merged=zeros(merged_tokens, cfg.hidden_size),
             adapter_hidden=zeros(merged_tokens, cfg.text_hidden_size),
             output=zeros(merged_tokens, cfg.text_hidden_size),
-            num_heads=cfg.num_attention_heads,
+            num_heads=local_heads,
             head_dim=cfg.head_dim,
             patches_per_feature=m2,
+            reduced=zeros(patches, cfg.hidden_size) if ws > 1 else None,
+            world_size=ws,
         )
 
     @property
@@ -421,6 +456,8 @@ class VisionScratch:
             num_heads=self.num_heads,
             head_dim=self.head_dim,
             patches_per_feature=m2,
+            reduced=None if self.reduced is None else self.reduced[:patches],
+            world_size=self.world_size,
         )
 
 
@@ -458,27 +495,22 @@ class PixtralVisionWeights:
     adapter_w_in: torch.Tensor
     adapter_w_out: torch.Tensor
     allocated_bytes: int
+    shard: TensorParallelShard = TensorParallelShard(0, 1)
 
     @classmethod
-    def from_reader(
+    def _assemble(
         cls,
-        read_tensor: Callable[[str], torch.Tensor],
+        read_slice: Callable[
+            [str, tuple[int, ...], tuple[slice, ...] | None, tuple[int, ...]],
+            torch.Tensor,
+        ],
         device: torch.device | str,
         *,
-        spec: PixtralVisionSpec | None = None,
+        cfg: PixtralVisionSpec,
+        active_shard: TensorParallelShard,
     ) -> PixtralVisionWeights:
-        """Assemble persistent fused BF16 weights from a name -> tensor reader."""
-        cfg = PixtralVisionSpec() if spec is None else spec
         target_device = torch.device(device)
         before = allocated_tensor_bytes(target_device) if target_device.type == "cuda" else 0
-
-        def expect_bf16(name: str, expected_shape: tuple[int, ...]) -> torch.Tensor:
-            tensor = read_tensor(name)
-            if tensor.dtype != torch.bfloat16:
-                raise ValueError(f"{name}: expected torch.bfloat16, got {tensor.dtype}")
-            if tuple(tensor.shape) != expected_shape:
-                raise ValueError(f"{name}: expected shape {expected_shape}, got {tuple(tensor.shape)}")
-            return tensor
 
         def copy_persistent(tensor: torch.Tensor) -> torch.Tensor:
             dest = persistent_empty(tuple(tensor.shape), tensor.dtype, target_device)
@@ -500,28 +532,35 @@ class PixtralVisionWeights:
         h = cfg.hidden_size
         inter = cfg.intermediate_size
         m2 = cfg.patches_per_feature
+        ws = active_shard.world_size
+        h0, h1 = active_shard.partition(h, alignment=cfg.head_dim)
+        m0, m1 = active_shard.partition(inter)
+        local_h = h1 - h0
+        local_m = m1 - m0
+        row_h = (slice(h0, h1), slice(None)) if ws > 1 else None
+        col_h = (slice(None), slice(h0, h1)) if ws > 1 else None
+        row_m = (slice(m0, m1), slice(None)) if ws > 1 else None
+        col_m = (slice(None), slice(m0, m1)) if ws > 1 else None
 
-        patch_conv_4d = expect_bf16(
-            "vision_encoder.patch_conv.weight",
-            (h, cfg.num_channels, cfg.patch_size, cfg.patch_size),
-        )
+        patch_shape = (h, cfg.num_channels, cfg.patch_size, cfg.patch_size)
+        patch_conv_4d = read_slice("vision_encoder.patch_conv.weight", patch_shape, None, patch_shape)
         patch_conv = copy_persistent(patch_conv_4d.reshape(h, cfg.patch_features))
-        ln_pre = copy_persistent(expect_bf16("vision_encoder.ln_pre.weight", (h,)))
+        ln_pre = copy_persistent(read_slice("vision_encoder.ln_pre.weight", (h,), None, (h,)))
 
         layers: list[PixtralLayerWeights] = []
         for idx in range(cfg.num_hidden_layers):
             prefix = f"vision_encoder.transformer.layers.{idx}"
-            attention_norm = copy_persistent(expect_bf16(f"{prefix}.attention_norm.weight", (h,)))
-            wq = expect_bf16(f"{prefix}.attention.wq.weight", (h, h))
-            wk = expect_bf16(f"{prefix}.attention.wk.weight", (h, h))
-            wv = expect_bf16(f"{prefix}.attention.wv.weight", (h, h))
+            attention_norm = copy_persistent(read_slice(f"{prefix}.attention_norm.weight", (h,), None, (h,)))
+            wq = read_slice(f"{prefix}.attention.wq.weight", (h, h), row_h, (local_h, h))
+            wk = read_slice(f"{prefix}.attention.wk.weight", (h, h), row_h, (local_h, h))
+            wv = read_slice(f"{prefix}.attention.wv.weight", (h, h), row_h, (local_h, h))
             qkv = cat_persistent((wq, wk, wv))
-            wo = copy_persistent(expect_bf16(f"{prefix}.attention.wo.weight", (h, h)))
-            ffn_norm = copy_persistent(expect_bf16(f"{prefix}.ffn_norm.weight", (h,)))
-            w1 = expect_bf16(f"{prefix}.feed_forward.w1.weight", (inter, h))
-            w3 = expect_bf16(f"{prefix}.feed_forward.w3.weight", (inter, h))
+            wo = copy_persistent(read_slice(f"{prefix}.attention.wo.weight", (h, h), col_h, (h, local_h)))
+            ffn_norm = copy_persistent(read_slice(f"{prefix}.ffn_norm.weight", (h,), None, (h,)))
+            w1 = read_slice(f"{prefix}.feed_forward.w1.weight", (inter, h), row_m, (local_m, h))
+            w3 = read_slice(f"{prefix}.feed_forward.w3.weight", (inter, h), row_m, (local_m, h))
             gate_up = cat_persistent((w1, w3))
-            down = copy_persistent(expect_bf16(f"{prefix}.feed_forward.w2.weight", (h, inter)))
+            down = copy_persistent(read_slice(f"{prefix}.feed_forward.w2.weight", (h, inter), col_m, (h, local_m)))
             layers.append(
                 PixtralLayerWeights(
                     attention_norm=attention_norm,
@@ -532,20 +571,30 @@ class PixtralVisionWeights:
                 )
             )
 
-        pre_mm_projector_norm = copy_persistent(expect_bf16("pre_mm_projector_norm.weight", (h,)))
+        pre_mm_projector_norm = copy_persistent(read_slice("pre_mm_projector_norm.weight", (h,), None, (h,)))
 
         # Checkpoint stores patch_merger columns in F.unfold channel-major order [hidden, dh, dw].
         # Helios delivers patches in 2x2 spatial merge-block order [dh, dw, hidden]; permute once
         # at load time so patch merging runs as a single contiguous GEMM with no runtime transpose.
-        raw_merger = expect_bf16("patch_merger.merging_layer.weight", (h, h * m2))
+        raw_merger = read_slice("patch_merger.merging_layer.weight", (h, h * m2), None, (h, h * m2))
         permuted_merger = raw_merger.view(h, h, m2).permute(0, 2, 1).reshape(h, h * m2).contiguous()
         patch_merger = copy_persistent(permuted_merger)
 
         adapter_w_in = copy_persistent(
-            expect_bf16("vision_language_adapter.w_in.weight", (cfg.text_hidden_size, h))
+            read_slice(
+                "vision_language_adapter.w_in.weight",
+                (cfg.text_hidden_size, h),
+                None,
+                (cfg.text_hidden_size, h),
+            )
         )
         adapter_w_out = copy_persistent(
-            expect_bf16("vision_language_adapter.w_out.weight", (cfg.text_hidden_size, cfg.text_hidden_size))
+            read_slice(
+                "vision_language_adapter.w_out.weight",
+                (cfg.text_hidden_size, cfg.text_hidden_size),
+                None,
+                (cfg.text_hidden_size, cfg.text_hidden_size),
+            )
         )
 
         if target_device.type == "cuda":
@@ -584,7 +633,39 @@ class PixtralVisionWeights:
             adapter_w_in=adapter_w_in,
             adapter_w_out=adapter_w_out,
             allocated_bytes=allocated,
+            shard=active_shard,
         )
+
+    @classmethod
+    def from_reader(
+        cls,
+        read_tensor: Callable[[str], torch.Tensor],
+        device: torch.device | str,
+        *,
+        spec: PixtralVisionSpec | None = None,
+        shard: TensorParallelShard | None = None,
+    ) -> PixtralVisionWeights:
+        """Assemble persistent fused BF16 weights from a name -> tensor reader."""
+        cfg = PixtralVisionSpec() if spec is None else spec
+        active_shard = _resolve_vision_shard(cfg, shard)
+
+        def read_slice(
+            name: str,
+            full_shape: tuple[int, ...],
+            extent: tuple[slice, ...] | None,
+            local_shape: tuple[int, ...],
+        ) -> torch.Tensor:
+            tensor = read_tensor(name)
+            if tensor.dtype != torch.bfloat16:
+                raise ValueError(f"{name}: expected torch.bfloat16, got {tensor.dtype}")
+            if tuple(tensor.shape) != full_shape:
+                raise ValueError(f"{name}: expected shape {full_shape}, got {tuple(tensor.shape)}")
+            sliced = tensor if extent is None else tensor[extent]
+            if tuple(sliced.shape) != local_shape:
+                raise ValueError(f"{name}: expected local shape {local_shape}, got {tuple(sliced.shape)}")
+            return sliced
+
+        return cls._assemble(read_slice, device, cfg=cfg, active_shard=active_shard)
 
     @classmethod
     def load(
@@ -592,14 +673,34 @@ class PixtralVisionWeights:
         loader: Any,
         *,
         spec: object | None = None,
+        shard: TensorParallelShard | None = None,
     ) -> PixtralVisionWeights:
         """Load persistent vision weights through a DirectWeightLoader instance."""
         cfg = PixtralVisionSpec.from_config(spec)
-        return cls.from_reader(
-            lambda name: loader.load_tensor(name, temporary=True),
-            loader.device,
-            spec=cfg,
-        )
+        active_shard = _resolve_vision_shard(cfg, shard)
+        sources = getattr(loader, "_sources", None)
+
+        def read_slice(
+            name: str,
+            full_shape: tuple[int, ...],
+            extent: tuple[slice, ...] | None,
+            local_shape: tuple[int, ...],
+        ) -> torch.Tensor:
+            if isinstance(sources, Mapping) and name in sources:
+                source_shape = tuple(sources[name].shape)
+                if source_shape != full_shape:
+                    raise ValueError(f"{name}: expected shape {full_shape}, got {source_shape}")
+            if extent is None:
+                tensor = loader.load_tensor(name, temporary=True)
+            else:
+                tensor = loader.load_tensor(name, extent=extent, temporary=True)
+            if tensor.dtype != torch.bfloat16:
+                raise ValueError(f"{name}: expected torch.bfloat16, got {tensor.dtype}")
+            if tuple(tensor.shape) != local_shape:
+                raise ValueError(f"{name}: expected local shape {local_shape}, got {tuple(tensor.shape)}")
+            return tensor
+
+        return cls._assemble(read_slice, loader.device, cfg=cfg, active_shard=active_shard)
 
 
 def _resolve_vision_shard_map(checkpoint_dir: Path) -> dict[str, Path]:
@@ -664,6 +765,7 @@ def load_vision_weights(
     device: torch.device | str,
     *,
     spec: object | None = None,
+    shard: TensorParallelShard | None = None,
 ) -> PixtralVisionWeights:
     """Load real Pixtral BF16 weights directly from ``consolidated-*.safetensors``."""
     from contextlib import ExitStack
@@ -674,6 +776,7 @@ def load_vision_weights(
         cfg = PixtralVisionSpec.from_config(root / "params.json")
     else:
         cfg = PixtralVisionSpec.from_config(spec)
+    active_shard = _resolve_vision_shard(cfg, shard)
 
     shard_map = _resolve_vision_shard_map(root)
     expected = _expected_vision_tensor_names(cfg)
@@ -691,6 +794,7 @@ def load_vision_weights(
             lambda name: handles[shard_map[name]].get_tensor(name),
             device,
             spec=cfg,
+            shard=active_shard,
         )
 
 
@@ -706,8 +810,12 @@ class _PreparedPixtralBlock:
         name: str,
         shared_attention: PreparedVarlenAttention | None,
         attention_workspace: Any,
+        reduce: Any = None,
     ) -> None:
         self.spec = spec
+        self.local_num_heads = scratch.num_heads
+        self.local_hidden_size = scratch.num_heads * spec.head_dim
+        self.reduce = reduce
         self.attention_norm: Any = PreparedRMSNorm(
             scratch.hidden,
             layer_weights.attention_norm,
@@ -786,19 +894,23 @@ class _PreparedPixtralBlock:
     ) -> torch.Tensor:
         capacity = hidden.shape[0]
         normed = self.attention_norm(hidden)
-        qkv = self.qkv(normed).view(capacity, 3, self.spec.num_attention_heads, self.spec.head_dim)
+        qkv = self.qkv(normed).view(capacity, 3, self.local_num_heads, self.spec.head_dim)
         query, key, value = qkv.unbind(1)
         apply_cached_rotary(query, key, rotary_cache, flat_positions, query, key, True)
         if scratch is not None:
             scratch.attention.zero_()
         attended = self.attention(query, key, value, cu_seqlens)
-        attn_out = self.wo(attended.view(capacity, self.spec.hidden_size))
+        attn_out = self.wo(attended.view(capacity, self.local_hidden_size))
+        if self.reduce is not None:
+            attn_out = self.reduce(attn_out)
         if scratch is not None:
             hidden.add_(attn_out)
         else:
             hidden = hidden + attn_out
         ffn_normed = self.ffn_norm(hidden)
         mlp_out = self.mlp(ffn_normed)
+        if self.reduce is not None:
+            mlp_out = self.reduce(mlp_out)
         if scratch is not None:
             hidden.add_(mlp_out)
         else:
@@ -825,8 +937,15 @@ class PreparedPixtralVisionEncoder:
         name: str = "vision",
         attention_workspace: Any = None,
         rotary_cache: torch.Tensor | None = None,
+        runtime: Any = None,
+        coordinator: Any = None,
     ) -> None:
         cfg = weights.spec
+        active_shard = _resolve_vision_shard(cfg, weights.shard)
+        world_size = active_shard.world_size
+        local_heads = cfg.num_attention_heads // world_size
+        local_hidden = local_heads * cfg.head_dim
+        local_inter = cfg.intermediate_size // world_size
         capacity = scratch.patches.shape[0]
         device = scratch.patches.device
         if metadata.position_ids.shape != (capacity, 2):
@@ -837,11 +956,46 @@ class PreparedPixtralVisionEncoder:
             raise ValueError("Pixtral vision scratch patch width does not match spec")
         if scratch.output.shape != (capacity // cfg.patches_per_feature, cfg.text_hidden_size):
             raise ValueError("Pixtral vision scratch output shape does not match spec")
+        if scratch.world_size != world_size or scratch.num_heads != local_heads:
+            raise ValueError(
+                f"Pixtral vision scratch partition (world_size={scratch.world_size}, num_heads={scratch.num_heads}) "
+                f"does not match weights partition (world_size={world_size}, local_heads={local_heads})"
+            )
+        if scratch.qkv.shape != (capacity, 3 * local_hidden) or scratch.attention.shape != (capacity, local_hidden):
+            raise ValueError("Pixtral vision scratch attention tensors do not match rank-local head geometry")
+        if scratch.mlp.intermediate.shape != (capacity, local_inter):
+            raise ValueError("Pixtral vision scratch MLP width does not match rank-local intermediate width")
+        if world_size == 1:
+            if runtime is not None and int(getattr(runtime, "world_size", 1)) > 1:
+                raise ValueError("single-rank Pixtral vision weights cannot use a multi-rank collective runtime")
+            reduce_op: PreparedAllReduce | None = None
+        else:
+            if scratch.reduced is None or scratch.reduced.shape != (capacity, cfg.hidden_size):
+                raise ValueError("TP-sharded Pixtral vision scratch requires a reduced buffer matching hidden_size")
+            if runtime is None:
+                raise ValueError(f"TP-sharded Pixtral vision (world_size={world_size}) requires a collective runtime")
+            rt_world = getattr(runtime, "world_size", None)
+            if rt_world is not None and int(rt_world) != world_size:
+                raise ValueError(
+                    f"Pixtral vision collective runtime world_size ({rt_world}) "
+                    f"does not match shard world_size ({world_size})"
+                )
+            reduce_op = PreparedAllReduce(
+                scratch.projected,
+                scratch.reduced,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.reduce",
+            )
 
         self.config = cfg
+        self.shard = active_shard
+        self.world_size = world_size
         self.capacity = capacity
         self.scratch: VisionScratch | None = scratch
         self.metadata: VisionMetadata | None = metadata
+        self.reduce: Any = reduce_op
 
         expected_cache_shape = (cfg.max_patches, cfg.head_dim)
         if rotary_cache is None:
@@ -888,6 +1042,7 @@ class PreparedPixtralVisionEncoder:
                 name=f"{name}.layers.{idx}",
                 shared_attention=shared_attention,
                 attention_workspace=attention_workspace,
+                reduce=self.reduce,
             )
             if shared_attention is None:
                 shared_attention = block.attention
@@ -929,6 +1084,8 @@ class PreparedPixtralVisionEncoder:
         """Convert all prepared operators to invocation-local storage for compilation and capture."""
         self.patch_embed.functional(session=session)
         self.ln_pre = self.ln_pre.functional()
+        if self.reduce is not None:
+            self.reduce.functional(session=session)
         for layer in self.layers:
             layer.functional(session=session)
         self.pre_mm_projector_norm = self.pre_mm_projector_norm.functional()

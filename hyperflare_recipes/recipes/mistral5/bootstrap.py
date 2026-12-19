@@ -103,6 +103,7 @@ from .recipe import RECIPE, Mistral5Parameters
 from .speculative_state import ConvSpeculativeState
 from .tokenizer import convert_with_config
 from .vision import (
+    VISION_HIDDEN_SIZE,
     VISION_WEIGHT_PREFIXES,
     PixtralVisionSpec,
     PixtralVisionWeights,
@@ -243,6 +244,18 @@ def _prefill_collective_runtime(tokens: int, collective, prefill_collective):
     return collective
 
 
+def _vision_all_reduce_tokens(
+    config: PreparationConfig,
+    model_cfg: Mistral5Config,
+) -> int:
+    """Return the hidden-width row bound covering Pixtral vision reductions, or 0 when disabled."""
+    if config.language_model_only:
+        return 0
+    vision_cfg = getattr(model_cfg, "vision", None)
+    vision_hidden = VISION_HIDDEN_SIZE if vision_cfg is None else int(vision_cfg.hidden_size)
+    return -(-(max(PATCH_CAPACITIES) * vision_hidden) // model_cfg.dim)
+
+
 def _collective_runtimes(
     config: PreparationConfig,
     model_cfg: Mistral5Config,
@@ -254,14 +267,15 @@ def _collective_runtimes(
     coordinator,
     core_storage,
     cleanup: _RankCleanup | None = None,
-) -> tuple[object | None, object | None, object | None]:
-    """Allocate hidden, prefill, and vocabulary collectives for one Mistral 5 rank."""
+) -> tuple[object | None, object | None, object | None, object | None]:
+    """Allocate hidden, prefill, vocabulary, and vision collectives for one Mistral 5 rank."""
     if group is None:
-        return None, None, None
+        return None, None, None, None
     ipc = None if core_storage is None else core_storage.peer_storage
     sample_rows = _sample_rows(config, slots)
     vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
     max_tokens = max(config.prefill_chunk_size, sample_rows)
+    vision_tokens = _vision_all_reduce_tokens(config, model_cfg)
     if coordinator is not None and coordinator.spans_hosts:
         one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
         gather_bytes = max(
@@ -281,7 +295,7 @@ def _collective_runtimes(
             group,
             device,
             max_tokens=one_shot_tokens,
-            pipe_tokens=max_tokens,
+            pipe_tokens=max(max_tokens, vision_tokens),
             hidden_size=model_cfg.dim,
             gather_bytes=gather_bytes,
             ring=config.roce_ring,
@@ -290,20 +304,25 @@ def _collective_runtimes(
         )
         if cleanup is not None:
             cleanup.collectives.append(runtime)
-        return runtime, runtime, runtime
-    prefill_collective = (
+        vision_collective = None if config.language_model_only else runtime
+        return runtime, runtime, runtime, vision_collective
+    uses_prefill_dma = _uses_prefill_dma(config)
+    dma_tokens = max(max_tokens if uses_prefill_dma else 0, vision_tokens)
+    dma_collective = (
         create_prefill_dma_all_reduce_runtime(
             group,
             device,
-            max_tokens=max_tokens,
+            max_tokens=dma_tokens,
             hidden_size=model_cfg.dim,
             ipc=ipc,
         )
-        if _uses_prefill_dma(config)
+        if dma_tokens > 0
         else None
     )
-    if cleanup is not None and prefill_collective is not None:
-        cleanup.collectives.append(prefill_collective)
+    if cleanup is not None and dma_collective is not None:
+        cleanup.collectives.append(dma_collective)
+    prefill_collective = dma_collective if uses_prefill_dma else None
+    vision_collective = dma_collective if vision_tokens > 0 else None
     one_shot_tokens = _one_shot_all_reduce_tokens(
         config,
         slots,
@@ -328,7 +347,7 @@ def _collective_runtimes(
     )
     if cleanup is not None:
         cleanup.collectives.append(vocabulary_collective)
-    return collective, prefill_collective, vocabulary_collective
+    return collective, prefill_collective, vocabulary_collective, vision_collective
 
 
 @dataclass(frozen=True)
@@ -2089,7 +2108,7 @@ def prepare_rank(
                 prefixes=VISION_WEIGHT_PREFIXES,
                 progress=progress,
             ) as vision_loader:
-                vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
+                vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec, shard=shard)
     torch.cuda.empty_cache()
 
     cleanup = _RankCleanup(device)
@@ -2214,7 +2233,7 @@ def _prepare_rank_body(
         sample_rows = _sample_rows(config, slots)
         max_tokens = max(config.prefill_chunk_size, sample_rows)
         exchange_rows = min(SLICE_ROWS, max_tokens)
-        collective, prefill_collective, vocabulary_collective = _collective_runtimes(
+        collective, prefill_collective, vocabulary_collective, vision_collective = _collective_runtimes(
             config,
             model_cfg,
             slots=slots,
@@ -2345,7 +2364,7 @@ def _prepare_rank_body(
                 hidden=HIDDEN,
                 image_slots=config.image_concurrency,
             )
-            vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device, spec=vision_weights.spec)
+            vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device, spec=vision_weights.spec, shard=shard)
             vision_rotary = build_pixtral_rotary_cache(vision_weights.spec, device)
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
@@ -2446,6 +2465,8 @@ def _prepare_rank_body(
                     name=name,
                     attention_workspace=workspaces.main,
                     rotary_cache=vision_rotary,
+                    runtime=vision_collective,
+                    coordinator=coordinator,
                 ).functional(session=session)
                 v_fwd = PreparedVisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence)
                 add(name, v_fwd, "vision", 1, cap, (*vision_inputs.buffers(), "vision_feature_slot"))
@@ -2865,6 +2886,7 @@ def _prepare_rank_body(
         speculative_rounds,
         *dcp_collectives,
         prefill_collective,
+        vision_collective,
         sampling_collective,
         logprob_collective,
         vocabulary_collective,
@@ -2900,6 +2922,7 @@ def _prepare_rank_body(
             coordinator,
             collective,
             prefill_collective,
+            vision_collective,
             vocabulary_collective,
             context,
             sampling_collective,

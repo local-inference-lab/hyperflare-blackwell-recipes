@@ -30,8 +30,10 @@ from hyperflare_recipes.parameters import (
     mxfp8_packed_bytes,
 )
 
-# Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
-_VISION_BYTES = 3_339_231_232
+# Replicated Pixtral vision front-end, norms, patch merger, and adapter bytes per rank.
+_VISION_REPLICATED_BYTES = 67_674_112
+# Tensor-parallel-sharded 30-layer Pixtral vision tower bytes across all ranks.
+_VISION_SHARDED_BYTES = 3_271_557_120
 # Per-request vision feature arena slot: 16,384 merged features * 3,072 hidden * BF16.
 _VISION_SLOT_BYTES = 16_384 * 3_072 * 2
 # Rough fixed overhead beyond resident weights, continuation rows, and KV pages (scratch, graphs, CUDA context).
@@ -45,7 +47,7 @@ _HIDDEN_SIZE = 3_072
 _CHECKPOINT_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 _CHECKPOINT_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
 _STORED_BYTES = 63_283_851_710
-# Sharded text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
+# Sharded text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _DEVICE_BYTES = 59_944_620_478
 _DRAFT_BYTES = 1_878_470_656
 
@@ -72,14 +74,19 @@ def _draft_head_bytes(fmt: str, world_size: int) -> int:
     raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
 
 
-def _rank_costs(state_row_bytes: int, page_bytes: int, *, ranks: int = 1) -> RankCosts:
+def _vision_bytes(world_size: int) -> int:
+    """Per-rank persistent Pixtral vision weights: replicated front-end/adapter plus TP-sharded 30-layer tower."""
+    return _VISION_REPLICATED_BYTES + _VISION_SHARDED_BYTES // world_size
+
+
+def _rank_costs(world_size: int, state_row_bytes: int, page_bytes: int) -> RankCosts:
     return RankCosts(
         state_row_bytes=state_row_bytes,
         page_bytes=page_bytes,
         graph_bytes=_GRAPH_BYTES,
-        vision_bytes=_VISION_BYTES,
+        vision_bytes=_vision_bytes(world_size),
         vision_slot_bytes=_VISION_SLOT_BYTES,
-        page_tokens=64 * ranks if ranks > 1 else None,
+        page_tokens=64 * world_size if world_size > 1 else None,
     )
 
 
@@ -236,16 +243,16 @@ RECIPE = Recipe(
     # Reserve continuation memory for the supported eight-token verification capacity (max_draft_tokens=7).
     ranks=MappingProxyType(
         {
-            1: _rank_costs(36_471_552, _SPECULATIVE_PAGE_BYTES, ranks=1),
-            2: _rank_costs(18_481_920, _SPECULATIVE_PAGE_BYTES, ranks=2),
-            4: _rank_costs(9_487_104, _SPECULATIVE_PAGE_BYTES, ranks=4),
+            1: _rank_costs(1, 36_471_552, _SPECULATIVE_PAGE_BYTES),
+            2: _rank_costs(2, 18_481_920, _SPECULATIVE_PAGE_BYTES),
+            4: _rank_costs(4, 9_487_104, _SPECULATIVE_PAGE_BYTES),
         }
     ),
     plain_ranks=MappingProxyType(
         {
-            1: _rank_costs(28_754_176, _PLAIN_PAGE_BYTES, ranks=1),
-            2: _rank_costs(14_549_248, _PLAIN_PAGE_BYTES, ranks=2),
-            4: _rank_costs(7_446_784, _PLAIN_PAGE_BYTES, ranks=4),
+            1: _rank_costs(1, 28_754_176, _PLAIN_PAGE_BYTES),
+            2: _rank_costs(2, 14_549_248, _PLAIN_PAGE_BYTES),
+            4: _rank_costs(4, 7_446_784, _PLAIN_PAGE_BYTES),
         }
     ),
     parameters=Mistral5Parameters(

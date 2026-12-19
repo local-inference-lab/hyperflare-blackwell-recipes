@@ -2,10 +2,11 @@
 
 - **Checkpoint and topology:** `nemochonk-nano` / `mistral5` ->
   `mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3` (58.9 GiB stored /
-  55.8 GiB sharded text and draft device bytes plus 3.11 GiB replicated vision
-  weights per rank; 1.75 GiB draft weights; declared TP1, TP2, or TP4;
-  1,048,576-token context; 64-token logical pages on TP1 (`128` on TP2 / `256`
-  on TP4 with DCP);
+  55.8 GiB sharded text and draft device bytes plus 3.11 GiB TP1 / 1.59 GiB
+  TP2 / 0.82 GiB TP4 vision weights per rank (64.5 MiB replicated
+  front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer tower);
+  1.75 GiB draft weights; declared TP1, TP2, or TP4; 1,048,576-token context;
+  64-token logical pages on TP1 (`128` on TP2 / `256` on TP4 with DCP);
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from the model card). Default preparation targets concurrency 8 (max
   64), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
@@ -49,10 +50,15 @@
   and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
   indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
   stream everywhere. On single-host tensor-parallel topologies, prefill
-  all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
-  while decode, speculative verification, validation, and smaller prefill chunks
-  use the right-sized one-shot PCIe all-reduce channel.
-- **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
+  all-reduces at or above 1,024 tokens and TP-sharded Pixtral vision all-reduces
+  (sized to 8,067 hidden-width rows / 47.27 MiB max payload whenever vision is
+  enabled, including `prefill_chunk < 1024`) share the copy-engine PCIe DMA ring,
+  while decode, speculative verification, validation, and smaller text prefill
+  chunks use the right-sized one-shot PCIe all-reduce channel; on multi-host
+  RoCE topologies (declared, unqualified), the shared RoCE runtime likewise
+  widens `pipe_tokens` to cover vision rows (`bootstrap.py`) when vision is
+  enabled.
+- **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
   vision-language adapter projecting into 3,072-dim text hidden states (up to

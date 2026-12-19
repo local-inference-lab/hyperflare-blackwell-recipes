@@ -247,3 +247,82 @@ def test_mxfp8_scale_mma_storage_inverts_mma_permute():
     assert recovered.is_contiguous()
     assert recovered.data_ptr() == physical.data_ptr()
     assert torch.equal(recovered, physical)
+
+
+@pytest.mark.parametrize("shape,expected_m", [
+    ((64, 6), 64),
+    ((2, 8, 6), 16),
+], ids=["2d", "3d"])
+def test_quantized_projection_passes_fixed_row_count_as_expected_m(monkeypatch, shape, expected_m):
+    session, weight, *_ = projection_fixture(monkeypatch)
+    seen_expected_m = []
+
+    def query(*args, expected_m=None, **kwargs):
+        seen_expected_m.append(expected_m)
+        return Query()
+
+    monkeypatch.setattr(linear.blockscaled, "query_from_call", query)
+    source = torch.zeros(shape, dtype=torch.bfloat16)
+    output = torch.empty((*shape[:-1], 5), dtype=torch.bfloat16)
+    linear.QuantizedProjection(source, weight, output, session=session, name="projection")
+    assert seen_expected_m == [expected_m]
+
+
+def test_preencoded_mxfp8_projection_passes_fixed_row_count_as_expected_m(monkeypatch):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+
+    rows, cols, out_features = 1024, 128, 128
+    seen_expected_m = []
+
+    def fake_query(*args, expected_m=None, **kwargs):
+        seen_expected_m.append(expected_m)
+        return Query()
+
+    class FakePlan:
+        def request(self, **kwargs):
+            return SimpleNamespace(**kwargs)
+
+        def memory_requirements(self):
+            return SimpleNamespace(scratch_nbytes=0)
+
+    def make_cpu_rows(m, k):
+        v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(m, k)
+        return mxfp8.MXFP8Rows(
+            values=torch.zeros(v_shape, dtype=torch.float8_e4m3fn),
+            scale_rows=torch.zeros(r_shape, dtype=torch.float8_e8m0fnu),
+            scale_mma=torch.zeros(m_shape, dtype=torch.uint8).view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0),
+        )
+
+    monkeypatch.setattr(linear.sm103_projection, "is_sm103", lambda _device: False)
+    monkeypatch.setattr(linear.blockscaled, "validate_bias", lambda *args, **kwargs: None)
+    monkeypatch.setattr(linear.blockscaled, "query_from_call", fake_query)
+    monkeypatch.setattr(linear.blockscaled, "plan", lambda _query: FakePlan())
+    monkeypatch.setattr(mxfp8, "dense_rows_from_bases", lambda v, sr, sm: mxfp8.MXFP8Rows(
+        values=v,
+        scale_rows=sr.view(torch.float8_e8m0fnu),
+        scale_mma=sm.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0),
+    ))
+    monkeypatch.setattr(mxfp8, "dense_scale_storage", lambda sm: linear.mxfp8_scale_mma_storage(sm))
+
+    encoded = make_cpu_rows(rows, cols)
+    packed_weight = make_cpu_rows(out_features, cols)
+    weight = object.__new__(MXFP8LinearWeight)
+    object.__setattr__(weight, "weight", packed_weight)
+    object.__setattr__(weight, "in_features", cols)
+    object.__setattr__(weight, "padded_in_features", cols)
+    object.__setattr__(weight, "out_features", out_features)
+
+    source = torch.zeros((rows, cols), dtype=torch.bfloat16)
+    output = torch.zeros((rows, out_features), dtype=torch.bfloat16)
+    session = SimpleNamespace(prepare=lambda _batch: None)
+    linear.QuantizedProjection(
+        source,
+        weight,
+        output,
+        session=session,
+        name="projection",
+        workspace=ScratchArena("cpu"),
+        encoded=encoded,
+    )
+    assert seen_expected_m == [rows]
