@@ -109,6 +109,18 @@ from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
+from hyperflare_recipes.components.global_kv_index import GlobalKVIndexState
+from hyperflare_recipes.components.tree_broadcast import (
+    DEFAULT_BRIDGE_CHAIN_WIDTHS,
+    resolve_hybrid_tree_widths,
+)
+from hyperflare_recipes.components.triton_pdl import (
+    SM120_DECODE_TRITON_PDL_MAX_TOKENS as _SM120_DECODE_TRITON_PDL_MAX_TOKENS,
+    capture_catalog_forwards as _capture_catalog_forwards,
+    partition_sm120_pdl_capture_names as _partition_sm120_pdl_capture_names,
+    signature_uses_sm120_decode_triton_pdl as _signature_uses_sm120_decode_triton_pdl,
+    supports_sm120_decode_triton_pdl as _supports_sm120_decode_triton_pdl,
+)
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
 from hyperflare_recipes.components.grammar_delivery import (
@@ -472,31 +484,56 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
 
 
 def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
-                   logit_slice=None, backbone=None, **kwargs):
+                   logit_slice=None, backbone=None, use_global_kv_tap=None,
+                   result_runtime=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
+    if use_global_kv_tap is None:
+        weights = args[0] if len(args) >= 1 else kwargs.get("weights")
+        metadata = args[2] if len(args) >= 3 else kwargs.get("metadata")
+        batch = int(metadata.starts.numel()) if metadata is not None else 0
+        tap_weights = getattr(getattr(weights, "draft", None), "global_kv_tap", None)
+        max_batch = int(getattr(tap_weights, "max_batch", 15)) if tap_weights is not None else 15
+        use_global_kv_tap = batch <= max_batch
+        if use_global_kv_tap and tap_weights is not None and batch > 0:
+            shard = getattr(weights, "shard", None)
+            world = int(getattr(shard, "world_size", 1)) if shard is not None else 1
+            if world > 1 and result_runtime is not None:
+                from hyperflare_recipes.components.global_kv_index import PreparedGlobalKVIndexBroadcast
+
+                gkv_state = kwargs.get("global_kv_index_state")
+                topk = int(gkv_state.indices.shape[1]) if gkv_state is not None else 512
+                if not PreparedGlobalKVIndexBroadcast.fits(batch, topk, result_runtime):
+                    use_global_kv_tap = False
     return PreparedDraft(*args, vocabulary_runtime=runtime,
-                         logit_slice=logit_slice, backbone=backbone, **kwargs)
+                         logit_slice=logit_slice, backbone=backbone,
+                         use_global_kv_tap=use_global_kv_tap, **kwargs)
 
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
                        policy: DeepSeek41TP3Policy | None = None,
-                       push_v2_peer_ptrs=None):
+                       push_v2_peer_ptrs=None,
+                       global_kv_index_state=None,
+                       result_runtime=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
                 mla_compute_mode=mla_compute_mode, examples=examples, policy=policy,
-                push_v2_peer_ptrs=push_v2_peer_ptrs)
+                push_v2_peer_ptrs=push_v2_peer_ptrs,
+                global_kv_index_state=global_kv_index_state,
+                result_runtime=result_runtime)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, engram_gather_runtime=engram_gather_runtime,
                     examples=examples, row_shard_prefill=row_shard_prefill,
                     row_shard_attention=row_shard_attention, policy=policy,
-                    push_v2_peer_ptrs=push_v2_peer_ptrs),
+                    push_v2_peer_ptrs=push_v2_peer_ptrs,
+                    global_kv_index_state=global_kv_index_state,
+                    result_runtime=result_runtime),
             draft_factory)
 
 
@@ -538,7 +575,10 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def draft_head_quantization(self) -> str | None:
-        return self.parameters.draft_quantization.draft_head_quantization
+        raw = self.parameters.draft_quantization.draft_head_quantization
+        if raw == "bf16":
+            return None
+        return raw
 
     @property
     def markov_head_quantization(self) -> str | None:
@@ -555,6 +595,22 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
+
+    @property
+    def solodspark_checkpoint(self) -> str | None:
+        return self.parameters.solodspark_checkpoint
+
+    @property
+    def is_solodspark(self) -> bool:
+        return self.dspark and self.speculative_method == "solodspark"
+
+    @property
+    def decode_triton_pdl(self) -> bool:
+        return bool(self.parameters.decode_triton_pdl)
+
+    @property
+    def tree_bridge_rungs(self) -> bool:
+        return bool(self.parameters.tree_bridge_rungs)
 
     @property
     def expert_scale_compression(self) -> str | None:
@@ -631,12 +687,17 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek41Parameters):
             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
-        if self.speculative_method not in (None, "dspark", "dfly2"):
-            raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', or 'dfly2'")
+        if self.speculative_method not in (None, "dspark", "dfly2", "solodspark"):
+            raise ValueError(
+                "DeepSeek V4.1 speculative method must be None, 'dspark', 'dfly2', or 'solodspark'"
+            )
+        if self.is_solodspark and not self.solodspark_checkpoint:
+            raise ValueError("DeepSeek V4.1 SoloDSpark requires --solodspark-checkpoint")
         if self.mtp_only and (not self.dspark
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
-        if (self.draft_head_quantization is not None or self.markov_head_quantization is not None
+        if (self.parameters.draft_quantization.draft_head_quantization is not None
+                or self.markov_head_quantization is not None
                 or self.draft_body_quantization is not None) and (not self.dspark or self.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
         if self.is_dfly2:
@@ -858,10 +919,15 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def decode_tokens(self):
-        return max(
+        from .solodspark import SOLODSPARK_MAX_TREE_BATCH, SOLODSPARK_TREE_WIDTHS
+
+        base = max(
             self.request_capacity,
             max((tokens for _, tokens in self.packed_speculative_shapes), default=0),
         )
+        if self.is_solodspark:
+            return max(base, min(self.max_active, SOLODSPARK_MAX_TREE_BATCH) * max(SOLODSPARK_TREE_WIDTHS))
+        return base
 
     @property
     def is_dfly2(self):
@@ -870,6 +936,41 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def draft_tokens(self):
         return max(self.speculative_widths) - 1 if self.dspark else 0
+
+    @property
+    def solodspark_block_len(self) -> int | None:
+        if self.solodspark_checkpoint is None:
+            return None
+        path = Path(self.solodspark_checkpoint).expanduser()
+        if not path.is_dir():
+            return None
+        from .solodspark_weights import inspect_solodspark_checkpoint
+
+        try:
+            info = inspect_solodspark_checkpoint(path, verify_sha256=False, require_litetree=False)
+        except (OSError, ValueError):
+            return None
+        block_len = info.get("block_len")
+        return int(block_len) if block_len is not None and int(block_len) > 0 else None
+
+    @property
+    def solodspark_global_kv_tap_max_batch(self) -> int:
+        if self.solodspark_checkpoint is None:
+            return 15
+        path = Path(self.solodspark_checkpoint).expanduser()
+        if not path.is_dir():
+            return 15
+        from .solodspark_weights import inspect_solodspark_checkpoint
+
+        try:
+            info = inspect_solodspark_checkpoint(path, verify_sha256=False, require_litetree=False)
+        except (OSError, ValueError):
+            return 15
+        merge_manifest = info.get("merge_manifest")
+        gkv_meta = merge_manifest.get("global_kv_tap") if isinstance(merge_manifest, Mapping) else None
+        if isinstance(gkv_meta, Mapping) and gkv_meta.get("enabled") is False:
+            return 0
+        return int(info.get("global_kv_tap_max_batch", 15))
 
     @property
     def draft_block_size(self):
@@ -900,7 +1001,61 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self):
-        return max(self.speculative_widths) if self.dspark else 1
+        if not self.dspark:
+            return 1
+        base = max(self.speculative_widths)
+        if self.is_solodspark:
+            from .solodspark import SOLODSPARK_TREE_WIDTHS
+
+            return max(base, max(SOLODSPARK_TREE_WIDTHS))
+        return base
+
+
+def _solodspark_hybrid_widths(
+    config,
+    *,
+    batch: int | None = None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return ``(tree_widths, narrow_widths)`` for low-concurrency SoloDSpark rounds."""
+    from .solodspark import (
+        SOLODSPARK_MAX_TREE_BATCH,
+        SOLODSPARK_NARROW_CHAIN_WIDTHS,
+        SOLODSPARK_TREE_WIDTHS,
+    )
+
+    max_allowed = min(max(config.speculative_widths), config.draft_tokens + 1)
+    bridge_widths = DEFAULT_BRIDGE_CHAIN_WIDTHS if getattr(config, "tree_bridge_rungs", True) else ()
+    return resolve_hybrid_tree_widths(
+        1 if batch is None else int(batch),
+        max_width=max_allowed,
+        tree_widths=SOLODSPARK_TREE_WIDTHS,
+        narrow_chain_widths=SOLODSPARK_NARROW_CHAIN_WIDTHS,
+        bridge_chain_widths=bridge_widths,
+        max_tree_batch=SOLODSPARK_MAX_TREE_BATCH,
+    )
+
+
+def _speculative_packed_graph_count(config, *, has_litetree: bool = True) -> int:
+    """Return the exact number of packed and tree speculative graphs registered in the catalog."""
+    from .solodspark import use_tree_speculation_for_batch
+
+    spec_method = getattr(config, "speculative_method", None)
+    is_solodspark = bool(getattr(config, "is_solodspark", False))
+    seen_tree_batches: set[int] = set()
+    total = 0
+    for batch, _ in config.packed_speculative_shapes:
+        if use_tree_speculation_for_batch(spec_method, batch, has_litetree=has_litetree):
+            if batch in seen_tree_batches:
+                continue
+            seen_tree_batches.add(batch)
+            if is_solodspark:
+                tree_widths, narrow_widths = _solodspark_hybrid_widths(config, batch=batch)
+                total += len(tree_widths) + len(narrow_widths)
+            else:
+                total += 1
+        else:
+            total += 1
+    return total
 
 
 def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
@@ -935,9 +1090,14 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
     if speculation is None:
         return None
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+    from .solodspark import (
+        PreparedSoloDSparkHeliosRound,
+        use_tree_speculation_for_batch,
+    )
 
     policy = getattr(config, "policy", None)
     glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
+    fuse_decode_prologue = bool(policy is not None and policy.decode.fuse_decode_prologue)
 
     def glue(round_):
         if glue_pass2 and hasattr(round_, "validator"):
@@ -945,6 +1105,10 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         return round_
 
     confidence = None
+    spec_method = getattr(config, "speculative_method", None)
+    is_solodspark = bool(getattr(config, "is_solodspark", False))
+    solodspark_art = getattr(getattr(speculation, "weights", None), "solodspark", None)
+    has_litetree = True if (not is_solodspark or solodspark_art is None) else (solodspark_art.litetree is not None)
     if config.draft_tokens:
         from ignition.components.capacity import proposal_shapes
         from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
@@ -958,7 +1122,16 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             *(field for field in forward_inputs if field != "query_lengths"),
             "speculative_prefix_limits",
         )
-        packed_batches = {batch for batch, _ in config.packed_speculative_shapes}
+        tree_batches = {
+            batch
+            for batch, _ in config.packed_speculative_shapes
+            if use_tree_speculation_for_batch(spec_method, batch, has_litetree=has_litetree)
+        }
+        packed_batches = {
+            batch
+            for batch, _ in config.packed_speculative_shapes
+            if batch not in tree_batches
+        }
         proposals = {}
         if config.is_dfly2:
             for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
@@ -992,9 +1165,88 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                         proposal_only=True, draft_backbone=backbone))
                     narrower.prepare()
                     proposals[(batch, eff_drafts)] = narrower
+            if is_solodspark and has_litetree and tree_batches:
+                for batch in sorted(tree_batches, reverse=True):
+                    _, narrow_widths = _solodspark_hybrid_widths(config, batch=batch)
+                    narrow_depths = sorted({w - 1 for w in narrow_widths}, reverse=True)
+                    if not narrow_depths:
+                        continue
+                    widest = narrow_depths[0]
+                    widest_name = f"proposal{batch}x{widest + 1}"
+                    source = glue(PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
+                        proposal_only=True))
+                    source.prepare()
+                    proposals[(batch, widest)] = source
+                    backbone = getattr(source, "draft", None)
+                    for eff_drafts in narrow_depths[1:]:
+                        name = f"proposal{batch}x{eff_drafts + 1}"
+                        narrower = glue(PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
+                            proposal_only=True, draft_backbone=backbone))
+                        narrower.prepare()
+                        proposals[(batch, eff_drafts)] = narrower
     packed = []
+    registered_tree_batches: set[int] = set()
     for batch, packed_tokens in sorted(config.packed_speculative_shapes,
             key=lambda shape: (shape[1], shape[0]), reverse=True):
+        if use_tree_speculation_for_batch(spec_method, batch, has_litetree=has_litetree):
+            if batch in registered_tree_batches:
+                continue
+            registered_tree_batches.add(batch)
+            if is_solodspark:
+                tree_widths, narrow_widths = _solodspark_hybrid_widths(config, batch=batch)
+                sd_block_size = getattr(config, "solodspark_block_len", None)
+                shared_draft = shared_lt = shared_mk_root = shared_mk_mix = shared_vp_gather = None
+                for tree_width in tree_widths:
+                    name = f"solodspark-tree{batch}x{tree_width}-tokens{batch * tree_width}"
+                    forward = PreparedSoloDSparkHeliosRound(
+                        speculation,
+                        batch,
+                        tree_width,
+                        name,
+                        draft_block_size=sd_block_size,
+                        use_cost_optimal_sizing=False,
+                        prefix_limits=buffers.get("speculative_prefix_limits"),
+                        confidence_output=buffers.get("proposal_confidence"),
+                        shared_draft_backbone=shared_draft,
+                        shared_litetree=shared_lt,
+                        shared_markov_root=shared_mk_root,
+                        shared_markov_mix=shared_mk_mix,
+                        shared_vp_shortlist_gather=shared_vp_gather,
+                    )
+                    forward.prepare()
+                    if shared_draft is None:
+                        shared_draft = forward.draft_op
+                        shared_lt = forward.litetree_scorer
+                        shared_mk_root = forward.markov_root
+                        shared_mk_mix = forward.markov_mix
+                        shared_vp_gather = forward.vp_shortlist_gather
+                    packed.append((name, forward, batch, tree_width, batch * tree_width, tree_width - 1))
+                logical_width = max(config.speculative_widths)
+                for narrow_w in narrow_widths:
+                    eff_drafts = narrow_w - 1
+                    narrow_tokens = batch * narrow_w
+                    target_name = f"verification{batch}x{narrow_w}-tokens{narrow_tokens}"
+                    target = glue(PreparedParallelDraftRound(
+                        speculation,
+                        batch,
+                        narrow_w,
+                        target_name,
+                        generate_proposals=False,
+                        target_token_capacity=narrow_tokens,
+                        reported_verification_width=logical_width,
+                    ))
+                    target.prepare()
+                    name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{narrow_tokens}"
+                    forward = PreparedPackedSpeculativeRound(
+                        proposals[(batch, eff_drafts)],
+                        target,
+                        prefix_limits,
+                        confidence.device_view,
+                        name=name,
+                        fuse_decode_prologue=fuse_decode_prologue,
+                    )
+                    packed.append((name, forward, batch, logical_width, narrow_tokens, eff_drafts))
+                continue
         logical_width = max(config.speculative_widths)
         eff_drafts = (
             config.draft_tokens
@@ -1010,7 +1262,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits,
             confidence.device_view, name=name,
-            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue))
+            fuse_decode_prologue=fuse_decode_prologue)
         packed.append((name, forward, batch, logical_width, packed_tokens, eff_drafts))
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
@@ -1073,6 +1325,20 @@ def _prefill_dma_tokens(config) -> int:
     return needed or _full_tokens(max(dma_caps))
 
 
+def _global_kv_index_broadcast_batch(config) -> int:
+    """Return the maximum batch capacity requiring rank-0 GlobalKVIndex broadcast."""
+    if not getattr(config, "is_solodspark", False):
+        return 0
+    tap_max_batch = getattr(config, "solodspark_global_kv_tap_max_batch", None)
+    if tap_max_batch is None:
+        tap_max_batch = 15
+    capacities = tuple(int(b) for b in getattr(config, "batch_capacities", ()))
+    active = max((b for b in capacities if 0 < b <= int(tap_max_batch)), default=0)
+    if active <= 0:
+        return 0
+    return max(2, active)
+
+
 def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int:
     """Compute exact 2 MiB-aligned PeerSlab capacity packing small collectives + Push-v2 inbox.
 
@@ -1127,7 +1393,9 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
     if vocab_rows == 1:
         total += _dcp_bytes(1, local_vocab * world * 2)
     if config.dspark:
-        total += _align256(320 << 10)  # result_collective
+        gkv_bcast_batch = _global_kv_index_broadcast_batch(config)
+        result_rows = max(8, gkv_bcast_batch * 4)
+        total += max(_align256(320 << 10), _dcp_bytes(result_rows, 256 * world))  # result_collective
         part = main_projection_partition(5120, TensorParallelShard(0, world))
         if part is not None:
             total += _dcp_bytes(
@@ -1179,6 +1447,9 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         layouts = (SpeculativeAcceptance.broadcast_layout(batch, max(config.speculative_widths)),)
         if config.draft_tokens:
             layouts += (PreparedDraftBlockBroadcast.broadcast_layout(batch, config.draft_tokens),)
+        gkv_bcast_batch = _global_kv_index_broadcast_batch(config)
+        if gkv_bcast_batch > 0:
+            layouts += ({"global_kv_index": ((gkv_bcast_batch, 512), torch.int32)},)
     if coordinator.spans_hosts:
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
         from .weights import main_projection_partition
@@ -1371,16 +1642,17 @@ def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) ->
 _CUBLAS_AUX_SIDE_STREAM_PURPOSES: tuple[str, ...] = ("ds41-index", "dspark-context")
 
 
-def _register_cublas_auxiliary_streams(session, device, *, policy) -> None:
+def _register_cublas_auxiliary_streams(session, device, *, policy, is_solodspark: bool = False) -> None:
     """Register only cuBLAS-using DS41 side streams and skip unused arena aux cuBLAS seeding."""
     from hyperflare_recipes.components import side_streams as _side_streams
 
     session.add_auxiliary_streams(
         _side_streams.streams_on(device, _CUBLAS_AUX_SIDE_STREAM_PURPOSES)
     )
-    if policy is not None and policy.decode.index_side_stream:
-        # When `index_side_stream` is active, `ConcurrentAttentionAux` omits `index_weight`
-        # from `arena._auxiliary_stream`, leaving no cuBLAS callers on the arena aux stream.
+    if policy is not None and policy.decode.index_side_stream and not is_solodspark:
+        # When `index_side_stream` is active without SoloDSpark LiteTree, `ConcurrentAttentionAux`
+        # omits `index_weight` from `arena._auxiliary_stream`, leaving no cuBLAS callers on it.
+        # SoloDSpark's `PreparedPipelinedShortlistLiteTree` runs cuBLAS `torch.mm` on `arena._auxiliary_stream`.
         if hasattr(session, "set_skip_arena_aux_cublas_seed"):
             session.set_skip_arena_aux_cublas_seed(True)
         else:
@@ -2279,6 +2551,8 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    speculative_method: str | None = None,
+    solodspark_checkpoint_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2296,6 +2570,9 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if solodspark_checkpoint_sha256 is not None:
+        payload["speculative_method"] = speculative_method or "solodspark"
+        payload["solodspark_checkpoint_sha256"] = solodspark_checkpoint_sha256
     return payload
 
 
@@ -2731,7 +3008,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     trellismx_source=tmx_source,
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
                                     policy=policy,
-                                    peers=peers)
+                                    peers=peers,
+                                    solodspark_checkpoint=config.solodspark_checkpoint)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -2867,9 +3145,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             readiness_interval=len(tables.geometry.layer_ids) if grammar_readiness else None,
             shard=shard,
         )
-        verification_samples = (
-            slots * max(config.speculative_widths)
-            if config.packed_verification else config.decode_tokens
+        verification_samples = max(
+            config.decode_tokens,
+            slots * max(config.speculative_widths) if config.packed_verification else config.decode_tokens,
         )
         if (
             policy is not None
@@ -2953,6 +3231,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            speculative_method=config.speculative_method,
+            solodspark_checkpoint_sha256=(
+                None if getattr(weights, "solodspark", None) is None else weights.solodspark.checkpoint_sha256
+            ),
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
@@ -3084,6 +3366,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        tap_weights = getattr(weights.draft, "global_kv_tap", None) if weights.draft is not None else None
+        global_kv_index_state = (
+            GlobalKVIndexState.allocate(
+                state_rows + 1,
+                device,
+                widen_width=int(getattr(tap_weights, "index_widen_width", 1)),
+            )
+            if tap_weights is not None
+            else None
+        )
+        if global_kv_index_state is not None:
+            session.register_benchmark_resource(
+                "global_kv_indices", global_kv_index_state, restore=global_kv_index_state.reset
+            )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -3094,7 +3390,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
             policy=policy,
-            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs)
+            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs,
+            global_kv_index_state=global_kv_index_state,
+            result_runtime=result_collective)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -3150,7 +3448,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     None if config.is_dfly2 else PreparedMarkov,
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                min_draft_tokens=(
+                    2 * config.solodspark_block_len
+                    if (config.is_solodspark and config.solodspark_block_len is not None)
+                    else 0
+                ))
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -3174,11 +3477,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             )
     else:
         terminal_capacities = frozenset()
+    solodspark_art = getattr(weights, "solodspark", None)
+    has_litetree = True if (not config.is_solodspark or solodspark_art is None) else (solodspark_art.litetree is not None)
+    packed_spec_count = _speculative_packed_graph_count(config, has_litetree=has_litetree)
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
                            + len(terminal_capacities)
                            + len(packed_shapes)
                            + 4 * len(config.batch_capacities))
-             + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
+             + len(config.speculative_shapes) + packed_spec_count
              + (len(config.batch_capacities) if False in modes else 0))
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
     catalog_bytes = {}
@@ -3194,9 +3500,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
             inner_forward = getattr(forward, "forward", forward)
+            inner_decoder = getattr(inner_forward, "decoder", None)
+            if inner_decoder is None and hasattr(inner_forward, "round"):
+                inner_decoder = getattr(inner_forward.round, "decoder", None)
             uses_cute = any(
                 getattr(layer, "cute_megakernel", None) is not None
-                for layer in getattr(getattr(inner_forward, "decoder", None), "layers", ())
+                for layer in getattr(inner_decoder, "layers", ())
             )
             exclude = forward_namespace_exclude_for(
                 kind, encoder_only=encoder_only, weights=weights, uses_cute_megakernel=uses_cute,
@@ -3443,6 +3752,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if _sp is not None and _sp.pool is not None:
                 _sp.materialize()
         pool.clear_for_preparation()
+        if global_kv_index_state is not None:
+            global_kv_index_state.reset()
+        if speculation is not None and getattr(speculation, "prediction_carry", None) is not None:
+            speculation.prediction_carry.reset()
 
     try:
         if feature_pool is not None:
@@ -3521,7 +3834,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         torch.cuda.empty_cache()
         if core_storage is not None and hasattr(core_storage, "seal_low_window"):
             core_storage.seal_low_window()
-        _register_cublas_auxiliary_streams(session, device, policy=policy)
+        _register_cublas_auxiliary_streams(session, device, policy=policy, is_solodspark=config.is_solodspark)
         _before_run = None
         if tight_tp3_resident:
             def _before_run(_name):
@@ -3529,13 +3842,37 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
                     _gc.collect()
                     torch.cuda.empty_cache()
+
+        def pdl_materialize():
+            pool.clear_for_preparation()
+            if global_kv_index_state is not None:
+                global_kv_index_state.reset()
+            if speculation is not None and getattr(speculation, "prediction_carry", None) is not None:
+                speculation.prediction_carry.reset()
+
         capture_collectives = _capture_collective_target(collective, prefill_collective)
         with compile_scope:
-            graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-                pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
-                progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
-                materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
-                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+            graphs, compiled = _capture_catalog_forwards(
+                forwards,
+                signatures,
+                capture_fn=capture_forwards,
+                device=device,
+                compile_decoder=config.compile_decoder,
+                pdl_enabled=config.decode_triton_pdl,
+                materialize=materialize,
+                pdl_materialize=pdl_materialize,
+                session=session,
+                stream=stream,
+                pool=graph_pool,
+                collective=capture_collectives,
+                coordinator=coordinator,
+                progress=progress,
+                cache_root=config.kernel_cache,
+                retain_graphs=config.retain_graphs,
+                warmup_storage=core_storage,
+                before_run=_before_run,
+                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+            )
         if core_storage is not None and config.stream_overlap and config.retain_graphs:
             for g_name, graph in graphs.items():
                 if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
@@ -3590,6 +3927,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
     session.freeze()
     pool.clear_for_preparation()
+    if global_kv_index_state is not None:
+        global_kv_index_state.reset()
+    if speculation is not None and getattr(speculation, "prediction_carry", None) is not None:
+        speculation.prediction_carry.reset()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
@@ -3649,14 +3990,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         memory.update(scoring.memory_report())
     memory["draft_prefix_selection"] = config.draft_prefix_selection
     if config.dspark:
-        server_config.update(speculative_widths=config.speculative_widths,
+        spec_widths = tuple(sorted({
+            *config.speculative_widths,
+            *(sig.token_capacity for sig in signatures.values() if sig.kind == "speculative"),
+        }))
+        server_config.update(speculative_widths=spec_widths,
             speculative_token_capacity=speculative_token_capacity(
-                config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+                config.max_active, max(spec_widths), config.speculative_token_capacity),
             speculative_fixed_width=config.speculative_fixed_width)
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
-            packed_speculative_graphs=len(config.packed_speculative_shapes))
+            packed_speculative_graphs=packed_spec_count)
     from hyperflare_recipes.components.mxfp4_indexer import dsa_merge_state_zero_ranges
 
     disposable = [tables.buffers()]
@@ -3674,6 +4019,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    if getattr(weights, "solodspark", None) is not None:
+        weight_components += ("solodspark",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -3689,6 +4036,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
+            global_kv_index_state,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))

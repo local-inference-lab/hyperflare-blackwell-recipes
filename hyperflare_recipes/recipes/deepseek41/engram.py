@@ -48,6 +48,7 @@ from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import FileSource
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 from ignition.progress import phase
 
@@ -760,28 +761,507 @@ def _engram_table_requests_2l_fake(
     pass
 
 
+@triton.jit
+def _build_tree_engram_history_kernel(
+    TokenIds,
+    RawHistory,
+    Requests,
+    Starts,
+    QueryStartLoc,
+    TreeParents,
+    TokenMap,
+    OutHistory,
+    VOCAB_SIZE: tl.constexpr,
+):
+    """Build exact 3-token compressed Engram predecessor history per tree verification row."""
+    tok = tl.program_id(0).to(tl.int64)
+    req = tl.load(Requests + tok).to(tl.int64)
+    q_beg = tl.load(QueryStartLoc + req).to(tl.int64)
+    start = tl.load(Starts + req).to(tl.int64)
+
+    h0_raw = tl.load(RawHistory + req * 3 + 0).to(tl.int64)
+    h1_raw = tl.load(RawHistory + req * 3 + 1).to(tl.int64)
+    h2_raw = tl.load(RawHistory + req * 3 + 2).to(tl.int64)
+    h0 = tl.where(0 >= 3 - start, h0_raw, 2)
+    h1 = tl.where(1 >= 3 - start, h1_raw, 2)
+    h2 = tl.where(2 >= 3 - start, h2_raw, 2)
+
+    p1 = tl.load(TreeParents + tok).to(tl.int64)
+    has_p1 = p1 >= 0
+    t1 = tl.load(TokenIds + q_beg + tl.maximum(p1, 0), mask=has_p1, other=2).to(tl.int64)
+    p2 = tl.load(TreeParents + q_beg + tl.maximum(p1, 0), mask=has_p1, other=-1).to(tl.int64)
+    has_p2 = has_p1 & (p2 >= 0)
+    t2 = tl.load(TokenIds + q_beg + tl.maximum(p2, 0), mask=has_p2, other=2).to(tl.int64)
+    p3 = tl.load(TreeParents + q_beg + tl.maximum(p2, 0), mask=has_p2, other=-1).to(tl.int64)
+    has_p3 = has_p2 & (p3 >= 0)
+    t3 = tl.load(TokenIds + q_beg + tl.maximum(p3, 0), mask=has_p3, other=2).to(tl.int64)
+
+    r2 = tl.where(has_p1, t1, h2)
+    r1 = tl.where(has_p2, t2, tl.where(has_p1, h2, h1))
+    r0 = tl.where(has_p3, t3, tl.where(has_p2, h2, tl.where(has_p1, h1, h0)))
+
+    in_vocab0 = (r0 >= 0) & (r0 < VOCAB_SIZE)
+    safe0 = tl.minimum(tl.maximum(r0, 0), VOCAB_SIZE - 1)
+    mapped0 = tl.load(TokenMap + safe0, mask=in_vocab0, other=-1).to(tl.int64)
+    tl.store(OutHistory + tok * 3 + 0, tl.where(in_vocab0, mapped0, -1))
+
+    in_vocab1 = (r1 >= 0) & (r1 < VOCAB_SIZE)
+    safe1 = tl.minimum(tl.maximum(r1, 0), VOCAB_SIZE - 1)
+    mapped1 = tl.load(TokenMap + safe1, mask=in_vocab1, other=-1).to(tl.int64)
+    tl.store(OutHistory + tok * 3 + 1, tl.where(in_vocab1, mapped1, -1))
+
+    in_vocab2 = (r2 >= 0) & (r2 < VOCAB_SIZE)
+    safe2 = tl.minimum(tl.maximum(r2, 0), VOCAB_SIZE - 1)
+    mapped2 = tl.load(TokenMap + safe2, mask=in_vocab2, other=-1).to(tl.int64)
+    tl.store(OutHistory + tok * 3 + 2, tl.where(in_vocab2, mapped2, -1))
+
+
+@triton.jit
+def _fused_tree_engram_hash_copy_kernel(
+    TokenIds,
+    EngramHistory,
+    StateRows,
+    RawHistory,
+    Requests,
+    Starts,
+    QueryStartLoc,
+    TreeParents,
+    LiveCounts,
+    TokenMap,
+    Multipliers,
+    Primes,
+    Offsets,
+    HeadOrders,
+    RowMapStart,
+    RowMapEnd,
+    RowMapDst,
+    OutHashes,
+    Mailbox,
+    EH_STRIDE: tl.constexpr,
+    ROWS: tl.constexpr,
+    TOKENS: tl.constexpr,
+    VOCAB_SIZE: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    STAGED_HEADS: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    HAS_ROW_MAP: tl.constexpr,
+    READ_POOL_HISTORY: tl.constexpr,
+):
+    """Build tree n-gram history, hash all rank-local heads in parallel, and populate the delivery mailbox."""
+    pid = tl.program_id(0).to(tl.int64)
+    if READ_POOL_HISTORY and pid < ROWS:
+        srow_p = tl.load(StateRows + pid).to(tl.int64)
+        eh_p0 = tl.load(EngramHistory + srow_p * EH_STRIDE + 0).to(tl.int64)
+        eh_p1 = tl.load(EngramHistory + srow_p * EH_STRIDE + 1).to(tl.int64)
+        eh_p2 = tl.load(EngramHistory + srow_p * EH_STRIDE + 2).to(tl.int64)
+        tl.store(RawHistory + pid * 3 + 0, eh_p0)
+        tl.store(RawHistory + pid * 3 + 1, eh_p1)
+        tl.store(RawHistory + pid * 3 + 2, eh_p2)
+    if pid >= TOKENS:
+        return
+
+    tok = pid
+    num_tokens = tl.load(LiveCounts).to(tl.int64)
+    live = tok < num_tokens
+
+    h = tl.arange(0, HEAD_BLOCK).to(tl.int64)
+    h_mask = h < STAGED_HEADS
+    out_off = tok * STAGED_HEADS + h
+
+    if not live:
+        tl.store(OutHashes + out_off, -1, mask=h_mask)
+        tl.store(Mailbox + out_off, -1, mask=h_mask)
+        return
+
+    req = tl.load(Requests + tok).to(tl.int64)
+    q_beg = tl.load(QueryStartLoc + req).to(tl.int64)
+    start = tl.load(Starts + req).to(tl.int64)
+
+    if READ_POOL_HISTORY:
+        srow = tl.load(StateRows + req).to(tl.int64)
+        h0_raw = tl.load(EngramHistory + srow * EH_STRIDE + 0).to(tl.int64)
+        h1_raw = tl.load(EngramHistory + srow * EH_STRIDE + 1).to(tl.int64)
+        h2_raw = tl.load(EngramHistory + srow * EH_STRIDE + 2).to(tl.int64)
+    else:
+        h0_raw = tl.load(RawHistory + req * 3 + 0).to(tl.int64)
+        h1_raw = tl.load(RawHistory + req * 3 + 1).to(tl.int64)
+        h2_raw = tl.load(RawHistory + req * 3 + 2).to(tl.int64)
+    h0 = tl.where(0 >= 3 - start, h0_raw, 2)
+    h1 = tl.where(1 >= 3 - start, h1_raw, 2)
+    h2 = tl.where(2 >= 3 - start, h2_raw, 2)
+
+    r3 = tl.load(TokenIds + tok).to(tl.int64)
+    p1 = tl.load(TreeParents + tok).to(tl.int64)
+    has_p1 = p1 >= 0
+    t1 = tl.load(TokenIds + q_beg + tl.maximum(p1, 0), mask=has_p1, other=2).to(tl.int64)
+    p2 = tl.load(TreeParents + q_beg + tl.maximum(p1, 0), mask=has_p1, other=-1).to(tl.int64)
+    has_p2 = has_p1 & (p2 >= 0)
+    t2 = tl.load(TokenIds + q_beg + tl.maximum(p2, 0), mask=has_p2, other=2).to(tl.int64)
+    p3 = tl.load(TreeParents + q_beg + tl.maximum(p2, 0), mask=has_p2, other=-1).to(tl.int64)
+    has_p3 = has_p2 & (p3 >= 0)
+    t3 = tl.load(TokenIds + q_beg + tl.maximum(p3, 0), mask=has_p3, other=2).to(tl.int64)
+
+    r2 = tl.where(has_p1, t1, h2)
+    r1 = tl.where(has_p2, t2, tl.where(has_p1, h2, h1))
+    r0 = tl.where(has_p3, t3, tl.where(has_p2, h2, tl.where(has_p1, h1, h0)))
+
+    in0 = (r3 >= 0) & (r3 < VOCAB_SIZE)
+    s0 = tl.where(
+        in0,
+        tl.load(TokenMap + tl.minimum(tl.maximum(r3, 0), VOCAB_SIZE - 1), mask=in0, other=-1).to(tl.int64),
+        -1,
+    )
+    in1 = (r2 >= 0) & (r2 < VOCAB_SIZE)
+    s1 = tl.where(
+        in1,
+        tl.load(TokenMap + tl.minimum(tl.maximum(r2, 0), VOCAB_SIZE - 1), mask=in1, other=-1).to(tl.int64),
+        -1,
+    )
+    in2 = (r1 >= 0) & (r1 < VOCAB_SIZE)
+    s2 = tl.where(
+        in2,
+        tl.load(TokenMap + tl.minimum(tl.maximum(r1, 0), VOCAB_SIZE - 1), mask=in2, other=-1).to(tl.int64),
+        -1,
+    )
+    in3 = (r0 >= 0) & (r0 < VOCAB_SIZE)
+    s3 = tl.where(
+        in3,
+        tl.load(TokenMap + tl.minimum(tl.maximum(r0, 0), VOCAB_SIZE - 1), mask=in3, other=-1).to(tl.int64),
+        -1,
+    )
+
+    blocked = s0 == -1
+    v0 = tl.where(blocked, PAD_ID, s0)
+    blocked = blocked | (s1 == -1)
+    v1 = tl.where(blocked, PAD_ID, s1)
+    blocked = blocked | (s2 == -1)
+    v2 = tl.where(blocked, PAD_ID, s2)
+    blocked = blocked | (s3 == -1)
+    v3 = tl.where(blocked, PAD_ID, s3)
+
+    m0 = tl.load(Multipliers + 0).to(tl.int64)
+    m1 = tl.load(Multipliers + 1).to(tl.int64)
+    m2 = tl.load(Multipliers + 2).to(tl.int64)
+    m3 = tl.load(Multipliers + 3).to(tl.int64)
+
+    mixed2 = (v0 * m0) ^ (v1 * m1)
+    mixed3 = mixed2 ^ (v2 * m2)
+    mixed4 = mixed3 ^ (v3 * m3)
+
+    order = tl.load(HeadOrders + h, mask=h_mask, other=0)
+    mixed = tl.where(order == 0, mixed2, tl.where(order == 1, mixed3, mixed4))
+    prime = tl.load(Primes + h, mask=h_mask, other=1).to(tl.int64)
+    offset = tl.load(Offsets + h, mask=h_mask, other=0).to(tl.int64)
+    rem = mixed % prime
+    rem = tl.where(rem < 0, rem + prime, rem)
+    raw_hash = rem + offset
+
+    if HAS_ROW_MAP:
+        r_start = tl.load(RowMapStart + h, mask=h_mask, other=0).to(tl.int64)
+        r_end = tl.load(RowMapEnd + h, mask=h_mask, other=0).to(tl.int64)
+        r_dst = tl.load(RowMapDst + h, mask=h_mask, other=-1).to(tl.int64)
+        valid_row = (r_dst >= 0) & (raw_hash >= r_start) & (raw_hash < r_end)
+        mapped = tl.where(valid_row, raw_hash - r_start + r_dst, -1)
+    else:
+        mapped = raw_hash
+
+    tl.store(OutHashes + out_off, mapped, mask=h_mask)
+    tl.store(Mailbox + out_off, mapped, mask=h_mask)
+
+
+def _launch_fused_tree_engram_tables(
+    token_ids: torch.Tensor,
+    engram_history: torch.Tensor,
+    state_rows: torch.Tensor,
+    raw_history: torch.Tensor,
+    requests: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    tree_parents: torch.Tensor,
+    live_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    mults: list[torch.Tensor],
+    primes: list[torch.Tensor],
+    offsets: list[torch.Tensor],
+    orders: list[torch.Tensor],
+    rm_starts: list[torch.Tensor],
+    rm_ends: list[torch.Tensor],
+    rm_dsts: list[torch.Tensor],
+    has_row_maps: list[int],
+    hashes_list: list[torch.Tensor],
+    mailboxes: list[torch.Tensor],
+    sequences: list[torch.Tensor],
+    vocab_size: int,
+    pad_id: int,
+    staged_heads: int,
+    gather_raw_history: bool,
+) -> None:
+    tokens = int(token_ids.numel())
+    rows = int(starts.numel())
+    eh_stride = int(engram_history.stride(0))
+    head_block = triton.next_power_of_2(staged_heads)
+    for idx in range(len(hashes_list)):
+        read_pool = gather_raw_history and idx == 0
+        grid_n = max(tokens, rows) if read_pool else tokens
+        _fused_tree_engram_hash_copy_kernel[(grid_n,)](
+            token_ids,
+            engram_history,
+            state_rows,
+            raw_history,
+            requests,
+            starts,
+            query_start_loc,
+            tree_parents,
+            live_counts,
+            token_map,
+            mults[idx],
+            primes[idx],
+            offsets[idx],
+            orders[idx],
+            rm_starts[idx],
+            rm_ends[idx],
+            rm_dsts[idx],
+            hashes_list[idx],
+            mailboxes[idx],
+            EH_STRIDE=eh_stride,
+            ROWS=rows,
+            TOKENS=tokens,
+            VOCAB_SIZE=vocab_size,
+            PAD_ID=pad_id,
+            STAGED_HEADS=staged_heads,
+            HEAD_BLOCK=head_block,
+            HAS_ROW_MAP=bool(has_row_maps[idx]),
+            READ_POOL_HISTORY=read_pool,
+            num_warps=1,
+        )
+        flag = mailboxes[idx].numel() - 1
+        _publish_mailboxes_kernel[(1,)](
+            mailboxes[idx],
+            mailboxes[idx],
+            sequences[idx],
+            FLAG0=flag,
+            FLAG1=flag,
+            TWO_LAYERS=False,
+            num_warps=1,
+        )
+
+
+@torch.library.custom_op(
+    "flare::publish_tree_engram_fused",
+    mutates_args=("raw_history", "hashes_list", "mailboxes"),
+)
+def _publish_tree_engram_fused(
+    token_ids: torch.Tensor,
+    engram_history: torch.Tensor,
+    state_rows: torch.Tensor,
+    raw_history: torch.Tensor,
+    requests: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    tree_parents: torch.Tensor,
+    live_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    mults: list[torch.Tensor],
+    primes: list[torch.Tensor],
+    offsets: list[torch.Tensor],
+    orders: list[torch.Tensor],
+    rm_starts: list[torch.Tensor],
+    rm_ends: list[torch.Tensor],
+    rm_dsts: list[torch.Tensor],
+    has_row_maps: list[int],
+    hashes_list: list[torch.Tensor],
+    mailboxes: list[torch.Tensor],
+    sequences: list[torch.Tensor],
+    vocab_size: int,
+    pad_id: int,
+    staged_heads: int,
+    gather_raw_history: bool,
+) -> None:
+    _launch_fused_tree_engram_tables(
+        token_ids, engram_history, state_rows, raw_history, requests, starts, query_start_loc,
+        tree_parents, live_counts, token_map, mults, primes, offsets, orders,
+        rm_starts, rm_ends, rm_dsts, has_row_maps, hashes_list, mailboxes, sequences,
+        vocab_size, pad_id, staged_heads, gather_raw_history,
+    )
+
+
+@_publish_tree_engram_fused.register_fake
+def _fake_publish_tree_engram_fused(
+    token_ids, engram_history, state_rows, raw_history, requests, starts, query_start_loc,
+    tree_parents, live_counts, token_map, mults, primes, offsets, orders,
+    rm_starts, rm_ends, rm_dsts, has_row_maps, hashes_list, mailboxes, sequences,
+    vocab_size, pad_id, staged_heads, gather_raw_history,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_publish_tree_engram",
+    mutates_args=("raw_history", "hashes_list", "mailboxes"),
+)
+def _start_publish_tree_engram(
+    token_ids: torch.Tensor,
+    engram_history: torch.Tensor,
+    state_rows: torch.Tensor,
+    raw_history: torch.Tensor,
+    requests: torch.Tensor,
+    starts: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    tree_parents: torch.Tensor,
+    live_counts: torch.Tensor,
+    token_map: torch.Tensor,
+    mults: list[torch.Tensor],
+    primes: list[torch.Tensor],
+    offsets: list[torch.Tensor],
+    orders: list[torch.Tensor],
+    rm_starts: list[torch.Tensor],
+    rm_ends: list[torch.Tensor],
+    rm_dsts: list[torch.Tensor],
+    has_row_maps: list[int],
+    hashes_list: list[torch.Tensor],
+    mailboxes: list[torch.Tensor],
+    sequences: list[torch.Tensor],
+    vocab_size: int,
+    pad_id: int,
+    staged_heads: int,
+    gather_raw_history: bool,
+    stream: int,
+) -> None:
+    auxiliary = torch.cuda.ExternalStream(stream, device=token_ids.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(token_ids.device))
+    with torch.cuda.stream(auxiliary):
+        _launch_fused_tree_engram_tables(
+            token_ids, engram_history, state_rows, raw_history, requests, starts, query_start_loc,
+            tree_parents, live_counts, token_map, mults, primes, offsets, orders,
+            rm_starts, rm_ends, rm_dsts, has_row_maps, hashes_list, mailboxes, sequences,
+            vocab_size, pad_id, staged_heads, gather_raw_history,
+        )
+
+
+@_start_publish_tree_engram.register_fake
+def _fake_start_publish_tree_engram(
+    token_ids, engram_history, state_rows, raw_history, requests, starts, query_start_loc,
+    tree_parents, live_counts, token_map, mults, primes, offsets, orders,
+    rm_starts, rm_ends, rm_dsts, has_row_maps, hashes_list, mailboxes, sequences,
+    vocab_size, pad_id, staged_heads, gather_raw_history,
+    stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_publish_tree_engram",
+    mutates_args=("raw_history", "hashes_list", "mailboxes"),
+)
+def _join_publish_tree_engram(
+    raw_history: torch.Tensor,
+    dependency: torch.Tensor,
+    read_bufs: list[torch.Tensor],
+    hashes_list: list[torch.Tensor],
+    mailboxes: list[torch.Tensor],
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(raw_history.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=raw_history.device)
+    )
+
+
+@_join_publish_tree_engram.register_fake
+def _fake_join_publish_tree_engram(
+    raw_history, dependency, read_bufs, hashes_list, mailboxes, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::sync_engram_publish_stream",
+    mutates_args=("hashes",),
+)
+def _sync_engram_publish_stream(
+    source: torch.Tensor,
+    hashes: torch.Tensor,
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(source.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=source.device)
+    )
+
+
+@_sync_engram_publish_stream.register_fake
+def _fake_sync_engram_publish_stream(source, hashes, stream):
+    pass
+
+
+@dataclass(frozen=True)
+class _PendingTreeEngramPublish:
+    """In-flight auxiliary-stream tree Engram publish handle returned by ``start_publish_tree_engram``."""
+
+    raw_history: torch.Tensor
+    read_bufs: list[torch.Tensor]
+    hashes_list: list[torch.Tensor]
+    mailboxes: list[torch.Tensor]
+    stream_handle: int
+    has_stream: bool = False
+
+
 class PreparedTableRequests:
-    def __init__(self, tables, metadata, pool, *, session, name, lookahead_inputs=None, split_publish: bool = True):
+    def __init__(self, tables, metadata, pool, *, session, name, lookahead_inputs=None,
+                 split_publish: bool = True, tree_verify: bool = False):
         self.pool = pool
+        self.tree_verify = bool(tree_verify)
         self.token_map = tables.device_token_map
         self.sequence = tables.sequence
         self.pad_id = int(tables.token_map[2])
         self.lookahead_inputs = lookahead_inputs
         tokens = metadata.token_ids.numel()
+        rows = metadata.starts.numel()
         self.tokens = tokens
+        self.rows = rows
         self.staged_heads = tables.staged_heads
         device = metadata.token_ids.device
         self.layer_ids = tuple(tables.inputs.keys())
         self.operations = ()
         self.lookahead_ops = ()
+        self.prefetch_mailboxes = ()
         self.layer_pairs = ()
         self.layer_specs = ()
         self.head_indices = None
         self.supports_split_publish = False
+        self.tree_qsl = None
+        self._default_tree_requests = None
+        self._default_tree_qsl = None
+        self._default_tree_live_counts = None
+        self._tree_pad_id = int(tables.token_map[2])
+        self._tree_vocab_size = int(len(tables.token_map))
+        self._tree_fused_ready = False
+        self._tree_mults: list[torch.Tensor] = []
+        self._tree_primes: list[torch.Tensor] = []
+        self._tree_offsets: list[torch.Tensor] = []
+        self._tree_orders: list[torch.Tensor] = []
+        self._tree_rm_starts: list[torch.Tensor] = []
+        self._tree_rm_ends: list[torch.Tensor] = []
+        self._tree_rm_dsts: list[torch.Tensor] = []
+        self._tree_has_row_maps: list[int] = []
+        self._tree_hashes_list: list[torch.Tensor] = []
+        self._tree_mailboxes: list[torch.Tensor] = []
+        self._tree_sequences: list[torch.Tensor] = []
 
-        def _build_prepared_ops(op_prefix):
-            history = torch.zeros((metadata.starts.numel(), 3), dtype=torch.int64, device=device)
-            shared_token_map = tables.device_token_map if getattr(tables, "share_token_map", False) else None
+        def _build_prepared_ops(op_prefix, *, for_tree: bool = False):
+            hist_rows = tokens if for_tree else rows
+            history = torch.zeros((hist_rows, 3), dtype=torch.int64, device=device)
+            if for_tree:
+                req_starts = persistent_copy(torch.arange(tokens + 1, dtype=torch.int32, device=device))
+                record_numeric_tensor(req_starts)
+                self.tree_qsl = req_starts
+                req_counts = torch.tensor([tokens, tokens], dtype=torch.int32, device=device)
+            else:
+                req_starts = metadata.query_start_loc
+                req_counts = metadata.live_counts
+            shared_token_map = (
+                tables.device_token_map
+                if (getattr(tables, "share_token_map", False) or (for_tree and device.type == "cuda"))
+                else None
+            )
             ops = []
             mbs = []
             req_params = inspect.signature(PreparedEngramRequests.__init__).parameters
@@ -794,36 +1274,108 @@ class PreparedTableRequests:
                 if shared_token_map is not None and "shared_token_map" in req_params:
                     extra["shared_token_map"] = shared_token_map
                 row_mapping = None if not tables.row_mapping else tables.row_mapping.get(layer)
-                ops.append(
-                    PreparedEngramRequests(
-                        inputs,
-                        metadata.token_ids,
-                        metadata.query_start_loc,
-                        history,
-                        metadata.live_counts,
-                        tables.mailboxes[layer].device_view,
-                        tables.sequence,
-                        layer=layer,
-                        token_map=tables.token_map,
-                        geometry=tables.geometry,
-                        session=session,
-                        name=f"{op_prefix}.{layer}",
-                        row_mapping=row_mapping,
-                        **extra,
-                    ).functional()
+                op = PreparedEngramRequests(
+                    inputs,
+                    metadata.token_ids,
+                    req_starts,
+                    history,
+                    req_counts,
+                    tables.mailboxes[layer].device_view,
+                    tables.sequence,
+                    layer=layer,
+                    token_map=tables.token_map,
+                    geometry=tables.geometry,
+                    session=session,
+                    name=f"{op_prefix}.{layer}",
+                    row_mapping=row_mapping,
+                    **extra,
                 )
+                if getattr(op, "head_indices", None) is not None:
+                    record_numeric_tensor(op.head_indices)
+                if getattr(op, "row_mapping", None) is not None:
+                    record_numeric_tensor(op.row_mapping)
+                ops.append(op.functional())
                 mailbox = tables.prefetch_mailboxes.get(layer)
                 mbs.append(None if mailbox is None else mailbox.device_view)
             return tuple(ops), tuple(mbs)
 
+        if self.tree_verify:
+            if rows > 0 and tokens % rows == 0:
+                width = tokens // rows
+                self._default_tree_requests = persistent_copy(
+                    torch.arange(rows, dtype=torch.int32, device=device)[:, None]
+                    .expand(rows, width)
+                    .reshape(-1)
+                    .contiguous()
+                )
+                self._default_tree_qsl = persistent_copy(
+                    torch.arange(0, tokens + 1, width, dtype=torch.int32, device=device)
+                )
+                self._default_tree_live_counts = persistent_copy(
+                    torch.tensor([tokens, rows], dtype=torch.int32, device=device)
+                )
+                record_numeric_tensor(self._default_tree_requests)
+                record_numeric_tensor(self._default_tree_qsl)
+                record_numeric_tensor(self._default_tree_live_counts)
+            ops, mbs = _build_prepared_ops(name, for_tree=True)
+            self.operations = ops
+            self.prefetch_mailboxes = mbs
+            self.lookahead_ops = tuple((op, mb) for op, mb in zip(ops, mbs, strict=True) if mb is not None)
+            if self.operations:
+                geom = tables.geometry
+                for ordinal, op in enumerate(self.operations):
+                    head_ids = (
+                        list(range(24))
+                        if getattr(op, "head_indices", None) is None
+                        else [int(h) for h in op.head_indices.detach().cpu().tolist()]
+                    )
+                    mult_t = persistent_copy(torch.tensor(geom.multipliers[ordinal], dtype=torch.int64, device=device))
+                    prime_t = persistent_copy(
+                        torch.tensor([geom.primes[ordinal][h] for h in head_ids], dtype=torch.int64, device=device)
+                    )
+                    off_t = persistent_copy(
+                        torch.tensor([geom.offsets[ordinal][h] for h in head_ids], dtype=torch.int64, device=device)
+                    )
+                    ord_t = persistent_copy(
+                        torch.tensor([0 if h < 8 else (1 if h < 16 else 2) for h in head_ids], dtype=torch.int32, device=device)
+                    )
+                    for tensor in (mult_t, prime_t, off_t, ord_t):
+                        record_numeric_tensor(tensor)
+                    rm = getattr(op, "row_mapping", None)
+                    if rm is not None:
+                        rm_s = persistent_copy(rm[:, 0].contiguous())
+                        rm_e = persistent_copy(rm[:, 1].contiguous())
+                        rm_d = persistent_copy(rm[:, 2].contiguous())
+                        for tensor in (rm_s, rm_e, rm_d):
+                            record_numeric_tensor(tensor)
+                        has_rm = 1
+                    else:
+                        rm_s = rm_e = rm_d = prime_t
+                        has_rm = 0
+                    self._tree_mults.append(mult_t)
+                    self._tree_primes.append(prime_t)
+                    self._tree_offsets.append(off_t)
+                    self._tree_orders.append(ord_t)
+                    self._tree_rm_starts.append(rm_s)
+                    self._tree_rm_ends.append(rm_e)
+                    self._tree_rm_dsts.append(rm_d)
+                    self._tree_has_row_maps.append(has_rm)
+                    self._tree_hashes_list.append(op.hashes)
+                    self._tree_mailboxes.append(op.mailbox)
+                    self._tree_sequences.append(op.sequence)
+                self._tree_fused_ready = True
+            return
+
         if device.type != "cuda":
             ops, mbs = _build_prepared_ops(name)
             self.operations = ops
+            self.prefetch_mailboxes = mbs
             self.lookahead_ops = tuple((op, mb) for op, mb in zip(ops, mbs, strict=True) if mb is not None)
             self.supports_split_publish = len(ops) >= 2
             return
         if lookahead_inputs is not None and any(tables.prefetch_mailboxes.get(layer) is not None for layer in tables.inputs):
             ops, mbs = _build_prepared_ops(f"{name}.lookahead")
+            self.prefetch_mailboxes = mbs
             self.lookahead_ops = tuple((op, mb) for op, mb in zip(ops, mbs, strict=True) if mb is not None)
         multipliers, primes, offsets = tables.device_hash_geometry
         layer_specs = []
@@ -945,8 +1497,479 @@ class PreparedTableRequests:
         text = (raw >= 0) & (raw < self.token_map.numel())
         return torch.where(text, self.token_map[raw.clamp(0, self.token_map.numel() - 1)], -1)
 
-    def __call__(self, metadata):
+    def _build_tree_history(
+        self,
+        *,
+        token_ids: torch.Tensor,
+        raw_history: torch.Tensor,
+        requests: torch.Tensor,
+        starts: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        tree_parents: torch.Tensor,
+    ) -> torch.Tensor:
+        tokens = int(token_ids.numel())
+        tree_history = torch.empty((tokens, 3), dtype=torch.int64, device=starts.device)
+        if token_ids.is_cuda and tree_parents.is_cuda:
+            torch.library.wrap_triton(_build_tree_engram_history_kernel)[(tokens,)](
+                token_ids.contiguous(),
+                raw_history.contiguous(),
+                requests.contiguous(),
+                starts.contiguous(),
+                query_start_loc.contiguous(),
+                tree_parents.contiguous(),
+                self.token_map,
+                tree_history,
+                VOCAB_SIZE=int(self.token_map.numel()),
+                num_warps=1,
+            )
+            return tree_history
+        vocab = int(self.token_map.numel())
+        tmap = self.token_map.detach().cpu().tolist()
+        tok_l = token_ids.detach().cpu().tolist()
+        req_l = requests.detach().cpu().tolist()
+        qsl_l = query_start_loc.detach().cpu().tolist()
+        st_l = starts.detach().cpu().tolist()
+        rh_l = raw_history.detach().cpu().tolist()
+        par_l = tree_parents.detach().cpu().tolist()
+        out_l = []
+        for tok in range(tokens):
+            req = int(req_l[tok])
+            q_beg = int(qsl_l[req])
+            start = int(st_l[req])
+            h = [int(rh_l[req][c]) if c >= 3 - start else 2 for c in range(3)]
+            p1 = int(par_l[tok])
+            p2 = int(par_l[q_beg + p1]) if p1 >= 0 else -1
+            p3 = int(par_l[q_beg + p2]) if p2 >= 0 else -1
+            if p3 >= 0:
+                r = [int(tok_l[q_beg + p3]), int(tok_l[q_beg + p2]), int(tok_l[q_beg + p1])]
+            elif p2 >= 0:
+                r = [h[2], int(tok_l[q_beg + p2]), int(tok_l[q_beg + p1])]
+            elif p1 >= 0:
+                r = [h[1], h[2], int(tok_l[q_beg + p1])]
+            else:
+                r = h
+            out_l.append([tmap[v] if 0 <= v < vocab else -1 for v in r])
+        tree_history.copy_(torch.tensor(out_l, dtype=torch.int64, device=starts.device))
+        return tree_history
+
+    def publish_tree_lookahead(
+        self,
+        *,
+        lookahead_token_ids: torch.Tensor,
+        lookahead_query_lengths: torch.Tensor,
+        starts: torch.Tensor,
+        state_rows: torch.Tensor,
+        raw_history: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
+        active_lengths: torch.Tensor | None = None,
+    ) -> None:
+        """Publish advisory lookahead Engram rows in tree verification mode before real request release."""
+        if not any(mb is not None for mb in self.prefetch_mailboxes):
+            return
+        device = starts.device
+        rows = int(starts.numel())
+        la_flat = lookahead_token_ids.reshape(-1)
+        if int(la_flat.numel()) >= self.tokens:
+            la_tokens = la_flat[:self.tokens].contiguous()
+        else:
+            la_tokens = torch.zeros((self.tokens,), dtype=torch.int64, device=device)
+            la_tokens[:int(la_flat.numel())].copy_(la_flat)
+        active_mask = (active_lengths > 0) if active_lengths is not None else (state_rows > 0)
+        la_lengths = torch.where(
+            active_mask,
+            lookahead_query_lengths[:rows].to(torch.int32),
+            0,
+        ).clamp(0, self.tokens)
+        la_ends = la_lengths.cumsum(0).clamp(max=self.tokens).to(torch.int32)
+        la_qsl = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), la_ends))
+        la_live_rows = la_ends[-1:].to(torch.int64) * self.staged_heads
+
+        if lookahead_tree_parents is not None:
+            if raw_history is None:
+                raw_history = torch.empty((rows, 3), dtype=torch.int64, device=device)
+                gather_rows(self.pool.region("engram_history"), state_rows, raw_history)
+            la_par = lookahead_tree_parents.reshape(-1)
+            if int(la_par.numel()) < self.tokens:
+                padded_par = torch.full((self.tokens,), -1, dtype=torch.int32, device=device)
+                padded_par[:int(la_par.numel())].copy_(la_par)
+                la_par = padded_par
+            else:
+                la_par = la_par[:self.tokens]
+            la_reqs = self._default_tree_requests
+            if la_reqs is None:
+                width = max(1, self.tokens // max(rows, 1))
+                la_reqs = (
+                    torch.arange(rows, dtype=torch.int32, device=device)[:, None]
+                    .expand(rows, width)
+                    .reshape(-1)[:self.tokens]
+                    .contiguous()
+                )
+            la_hist = self._build_tree_history(
+                token_ids=la_tokens,
+                raw_history=raw_history,
+                requests=la_reqs,
+                starts=starts,
+                query_start_loc=la_qsl,
+                tree_parents=la_par,
+            )
+            la_starts = self.tree_qsl
+            la_live_counts = torch.cat((la_ends[-1:], la_ends[-1:]))
+        elif lookahead_history is not None:
+            la_hist = lookahead_history
+            if int(la_hist.shape[0]) == self.tokens and self.tree_qsl is not None:
+                la_starts = self.tree_qsl
+                la_live_counts = torch.cat((la_ends[-1:], la_ends[-1:]))
+            else:
+                la_starts = la_qsl
+                la_live_seqs = torch.where(la_ends[-1:] > 0, rows, 0).to(torch.int32)
+                la_live_counts = torch.cat((la_ends[-1:], la_live_seqs))
+        else:
+            if raw_history is None:
+                raw_history = torch.empty((rows, 3), dtype=torch.int64, device=device)
+                gather_rows(self.pool.region("engram_history"), state_rows, raw_history)
+            columns = torch.arange(3, device=device)
+            raw = torch.where(columns >= 3 - starts[:, None], raw_history, 2)
+            text = (raw >= 0) & (raw < self.token_map.numel())
+            la_hist = torch.where(text, self.token_map[raw.clamp(0, self.token_map.numel() - 1)], -1)
+            la_starts = la_qsl
+            la_live_seqs = torch.where(la_ends[-1:] > 0, rows, 0).to(torch.int32)
+            la_live_counts = torch.cat((la_ends[-1:], la_live_seqs))
+
+        for operation, mailbox in zip(self.operations, self.prefetch_mailboxes, strict=True):
+            if mailbox is not None:
+                operation.publish_lookahead(
+                    la_tokens, la_starts, la_hist, la_live_counts, la_live_rows, mailbox
+                )
+
+    def _resolve_tree_publish_inputs(
+        self,
+        *,
+        token_ids: torch.Tensor,
+        tree_parents: torch.Tensor,
+        starts: torch.Tensor,
+        requests: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        live_counts: torch.Tensor | None,
+    ):
+        device = starts.device
+        rows = int(starts.numel())
+        tok_flat = token_ids.reshape(-1).contiguous()
+        par_flat = tree_parents.reshape(-1).contiguous()
+        tokens = int(tok_flat.numel())
+        if requests is None:
+            if self._default_tree_requests is not None and int(self._default_tree_requests.numel()) == tokens:
+                requests = self._default_tree_requests
+            else:
+                width = tokens // rows
+                requests = (
+                    torch.arange(rows, dtype=torch.int32, device=device)[:, None]
+                    .expand(rows, width)
+                    .reshape(-1)
+                    .contiguous()
+                )
+        else:
+            requests = requests.contiguous()
+        if query_start_loc is None:
+            if self._default_tree_qsl is not None and int(self._default_tree_qsl.numel()) == rows + 1:
+                query_start_loc = self._default_tree_qsl
+            else:
+                width = tokens // rows
+                query_start_loc = torch.arange(0, tokens + 1, width, dtype=torch.int32, device=device)
+        else:
+            query_start_loc = query_start_loc.contiguous()
+        if live_counts is None:
+            if self._default_tree_live_counts is not None:
+                live_counts = self._default_tree_live_counts
+            else:
+                live_counts = torch.tensor([tokens, rows], dtype=torch.int32, device=device)
+        else:
+            live_counts = live_counts.contiguous()
+        return tok_flat, par_flat, requests, query_start_loc, live_counts
+
+    def publish_tree_early(
+        self,
+        *,
+        token_ids: torch.Tensor,
+        tree_parents: torch.Tensor,
+        starts: torch.Tensor,
+        state_rows: torch.Tensor,
+        requests: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        live_counts: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
+        lookahead_token_ids: torch.Tensor | None = None,
+        lookahead_query_lengths: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Hash and publish tree Engram requests directly from packed tree tensors before metadata packing."""
+        if not self.tree_verify:
+            raise RuntimeError("tree Engram hashing requires PreparedTableRequests(..., tree_verify=True)")
+        device = starts.device
+        rows = int(starts.numel())
+        tok_flat, par_flat, requests, query_start_loc, live_counts = self._resolve_tree_publish_inputs(
+            token_ids=token_ids,
+            tree_parents=tree_parents,
+            starts=starts,
+            requests=requests,
+            query_start_loc=query_start_loc,
+            live_counts=live_counts,
+        )
+        raw_history = torch.empty((rows, 3), dtype=torch.int64, device=device)
+        la_tok = lookahead_token_ids
+        la_len = lookahead_query_lengths
+        if la_tok is None and la_len is None and self.lookahead_inputs is not None:
+            la_tok = self.lookahead_inputs.lookahead_token_ids
+            la_len = self.lookahead_inputs.lookahead_query_lengths
+        has_lookahead = (
+            la_tok is not None
+            and la_len is not None
+            and any(mb is not None for mb in self.prefetch_mailboxes)
+        )
+        engram_history = self.pool.region("engram_history")
+        if has_lookahead or not (self._tree_fused_ready and tok_flat.is_cuda and engram_history.stride(-1) == 1):
+            gather_rows(engram_history, state_rows, raw_history)
+            gathered_raw = True
+        else:
+            gathered_raw = False
+        if has_lookahead:
+            self.publish_tree_lookahead(
+                lookahead_token_ids=la_tok,
+                lookahead_query_lengths=la_len,
+                starts=starts,
+                state_rows=state_rows,
+                raw_history=raw_history,
+                lookahead_history=lookahead_history,
+                lookahead_tree_parents=lookahead_tree_parents,
+                active_lengths=lengths,
+            )
+
+        if self._tree_fused_ready and tok_flat.is_cuda and engram_history.stride(-1) == 1:
+            _publish_tree_engram_fused(
+                tok_flat,
+                engram_history,
+                state_rows.contiguous(),
+                raw_history,
+                requests,
+                starts.contiguous(),
+                query_start_loc,
+                par_flat,
+                live_counts,
+                self.token_map,
+                self._tree_mults,
+                self._tree_primes,
+                self._tree_offsets,
+                self._tree_orders,
+                self._tree_rm_starts,
+                self._tree_rm_ends,
+                self._tree_rm_dsts,
+                self._tree_has_row_maps,
+                self._tree_hashes_list,
+                self._tree_mailboxes,
+                self._tree_sequences,
+                self._tree_vocab_size,
+                self._tree_pad_id,
+                int(self.staged_heads),
+                not gathered_raw,
+            )
+            return raw_history
+
+        tree_history = self._build_tree_history(
+            token_ids=tok_flat,
+            raw_history=raw_history,
+            requests=requests,
+            starts=starts,
+            query_start_loc=query_start_loc,
+            tree_parents=par_flat,
+        )
+        tree_counts = torch.cat((live_counts[:1], live_counts[:1]))
+        for operation in self.operations:
+            operation(tok_flat, self.tree_qsl, tree_history, tree_counts)
+        return raw_history
+
+    def start_publish_tree_engram(
+        self,
+        *,
+        token_ids: torch.Tensor,
+        tree_parents: torch.Tensor,
+        starts: torch.Tensor,
+        state_rows: torch.Tensor,
+        auxiliary_stream_handle: int,
+        requests: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        live_counts: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
+        lookahead_token_ids: torch.Tensor | None = None,
+        lookahead_query_lengths: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
+        anchors: tuple[torch.Tensor, ...] = (),
+        has_auxiliary_stream: bool | None = None,
+    ) -> _PendingTreeEngramPublish:
+        """Launch fused tree Engram hashing and mailbox publication on an auxiliary CUDA stream."""
+        if not self.tree_verify:
+            raise RuntimeError("tree Engram hashing requires PreparedTableRequests(..., tree_verify=True)")
+        engram_history = self.pool.region("engram_history")
+        use_async_stream = (
+            bool(has_auxiliary_stream)
+            if has_auxiliary_stream is not None
+            else (auxiliary_stream_handle is not None and auxiliary_stream_handle != 0)
+        )
+        if (
+            not use_async_stream
+            or not self._tree_fused_ready
+            or not token_ids.is_cuda
+            or engram_history.stride(-1) != 1
+        ):
+            raw_history = self.publish_tree_early(
+                token_ids=token_ids,
+                tree_parents=tree_parents,
+                starts=starts,
+                state_rows=state_rows,
+                requests=requests,
+                query_start_loc=query_start_loc,
+                live_counts=live_counts,
+                lengths=lengths,
+                lookahead_token_ids=lookahead_token_ids,
+                lookahead_query_lengths=lookahead_query_lengths,
+                lookahead_history=lookahead_history,
+                lookahead_tree_parents=lookahead_tree_parents,
+            )
+            return _PendingTreeEngramPublish(
+                raw_history=raw_history,
+                read_bufs=[],
+                hashes_list=[],
+                mailboxes=[],
+                stream_handle=0,
+                has_stream=False,
+            )
+
+        device = starts.device
+        rows = int(starts.numel())
+        tok_flat, par_flat, requests, query_start_loc, live_counts = self._resolve_tree_publish_inputs(
+            token_ids=token_ids,
+            tree_parents=tree_parents,
+            starts=starts,
+            requests=requests,
+            query_start_loc=query_start_loc,
+            live_counts=live_counts,
+        )
+        starts_c = starts.contiguous()
+        state_rows_c = state_rows.contiguous()
+        raw_history = torch.empty((rows, 3), dtype=torch.int64, device=device)
+
+        la_tok = lookahead_token_ids
+        la_len = lookahead_query_lengths
+        if la_tok is None and la_len is None and self.lookahead_inputs is not None:
+            la_tok = self.lookahead_inputs.lookahead_token_ids
+            la_len = self.lookahead_inputs.lookahead_query_lengths
+        has_lookahead = (
+            la_tok is not None
+            and la_len is not None
+            and any(mb is not None for mb in self.prefetch_mailboxes)
+        )
+        if has_lookahead:
+            gather_rows(engram_history, state_rows_c, raw_history)
+            self.publish_tree_lookahead(
+                lookahead_token_ids=la_tok,
+                lookahead_query_lengths=la_len,
+                starts=starts_c,
+                state_rows=state_rows_c,
+                raw_history=raw_history,
+                lookahead_history=lookahead_history,
+                lookahead_tree_parents=lookahead_tree_parents,
+                active_lengths=lengths,
+            )
+
+        _start_publish_tree_engram(
+            tok_flat,
+            engram_history,
+            state_rows_c,
+            raw_history,
+            requests,
+            starts_c,
+            query_start_loc,
+            par_flat,
+            live_counts,
+            self.token_map,
+            self._tree_mults,
+            self._tree_primes,
+            self._tree_offsets,
+            self._tree_orders,
+            self._tree_rm_starts,
+            self._tree_rm_ends,
+            self._tree_rm_dsts,
+            self._tree_has_row_maps,
+            self._tree_hashes_list,
+            self._tree_mailboxes,
+            self._tree_sequences,
+            self._tree_vocab_size,
+            self._tree_pad_id,
+            int(self.staged_heads),
+            not has_lookahead,
+            auxiliary_stream_handle,
+        )
+        order_barrier(tok_flat, [raw_history])
+        order_barrier(starts_c, [raw_history])
+        for anchor in anchors:
+            order_barrier(anchor, [raw_history])
+        read_bufs = [tok_flat, state_rows_c, requests, starts_c, query_start_loc, par_flat, live_counts]
+        return _PendingTreeEngramPublish(
+            raw_history=raw_history,
+            read_bufs=read_bufs,
+            hashes_list=self._tree_hashes_list,
+            mailboxes=self._tree_mailboxes,
+            stream_handle=auxiliary_stream_handle,
+            has_stream=True,
+        )
+
+    def join_publish_tree_engram(
+        self,
+        pending: _PendingTreeEngramPublish,
+        dependency: torch.Tensor,
+    ) -> torch.Tensor:
+        """Synchronize the current stream with an in-flight ``start_publish_tree_engram``."""
+        if pending.has_stream:
+            _join_publish_tree_engram(
+                pending.raw_history,
+                dependency,
+                pending.read_bufs,
+                pending.hashes_list,
+                pending.mailboxes,
+                pending.stream_handle,
+            )
+        return pending.raw_history
+
+    start_publish_tree_early = start_publish_tree_engram
+    join_publish_tree_early = join_publish_tree_engram
+
+    def __call__(
+        self,
+        metadata,
+        *,
+        tree_parents=None,
+        lookahead_token_ids: torch.Tensor | None = None,
+        lookahead_query_lengths: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
+    ):
         m = metadata
+        if tree_parents is not None:
+            return self.publish_tree_early(
+                token_ids=m.token_ids,
+                tree_parents=tree_parents,
+                starts=m.starts,
+                state_rows=m.state_rows,
+                requests=m.requests,
+                query_start_loc=m.query_start_loc,
+                live_counts=m.live_counts,
+                lengths=m.lengths,
+                lookahead_token_ids=lookahead_token_ids,
+                lookahead_query_lengths=lookahead_query_lengths,
+                lookahead_history=lookahead_history,
+                lookahead_tree_parents=lookahead_tree_parents,
+            )
         raw_history = torch.empty((m.starts.numel(), 3), dtype=torch.int64, device=m.starts.device)
         gather_rows(self.pool.region("engram_history"), m.state_rows, raw_history)
         self._publish_lookahead(m, raw_history)
@@ -1043,11 +2066,15 @@ class PreparedTableRequests:
             return getattr(self.operations[-1], "hashes", None)
         return None
 
-    def commit(self, counts, raw_history, metadata):
+    def commit(self, counts, raw_history, metadata, *, accepted_path=None):
         m = metadata
         columns = torch.arange(3, device=m.starts.device)
         relative = counts[:, None].long() + columns - 3
-        indices = (m.query_start_loc[:-1, None] + relative).clamp(0, m.token_ids.numel() - 1)
+        if accepted_path is not None:
+            path_idx = accepted_path.gather(1, relative.clamp(0, accepted_path.shape[1] - 1)).long()
+            indices = (m.query_start_loc[:-1, None] + path_idx).clamp(0, m.token_ids.numel() - 1)
+        else:
+            indices = (m.query_start_loc[:-1, None] + relative).clamp(0, m.token_ids.numel() - 1)
         history = torch.where(relative >= 0, m.token_ids[indices], raw_history.gather(1, (relative + 3).clamp(0, 2)))
         save_hidden(history, self.pool.region("engram_history"), m.state_rows, counts > 0)
 
@@ -3580,6 +4607,14 @@ class PreparedEngram:
                 except Exception:
                     self.supports_fused_post_mix_half = False
 
+        self._has_publish_sync_stream = False
+        self._publish_sync_stream_handle = 0
+
+    def enable_async_publish_sync(self, stream_handle: int) -> None:
+        """Synchronize the main stream with ``stream_handle`` immediately before ``lookup_local``."""
+        self._publish_sync_stream_handle = int(stream_handle)
+        self._has_publish_sync_stream = self._publish_sync_stream_handle != 0
+
     def enable_side(self, *, split: bool = False, stage1_only: bool = False, low_priority: bool = True):
         from hyperflare_recipes.components.side_streams import register
 
@@ -3606,6 +4641,10 @@ class PreparedEngram:
         return self
 
     def _run_lookup_only(self, anchor, count, gathered, barrier_input, barrier_output, local):
+        if self._has_publish_sync_stream and anchor.is_cuda:
+            torch.cuda.current_stream(anchor.device).wait_stream(
+                torch.cuda.ExternalStream(self._publish_sync_stream_handle, device=anchor.device)
+            )
         lookup, wait = self.lookup, self.lookup.wait
         if self.compact_lookup:
             from ignition.components.engram import _lookup_compact
@@ -3721,6 +4760,8 @@ class PreparedEngram:
         return self.reduce(partial.view(-1, 5120)).view(partial.shape[0], 25600)
 
     def lookup_local(self, source, metadata):
+        if getattr(self, "_has_publish_sync_stream", False):
+            _sync_engram_publish_stream(source, self.lookup.hashes, self._publish_sync_stream_handle)
         gathered = self.lookup(source, metadata.live_counts[:1])
         if self.direct_local:
             return gathered
@@ -4395,8 +5436,10 @@ class PreparedEngram:
         local = self.lookup_local(source, metadata)
         return self.projection(local)
 
-    def mix(self, source, projected, metadata):
+    def mix(self, source, projected, metadata, *, draft_row_mask=None):
         mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
+        if draft_row_mask is not None:
+            mask = mask & (~draft_row_mask)
         if self.row_shard_indices is not None:
             mask = torch.index_select(mask, 0, self.row_shard_indices)
         if isinstance(projected, tuple):
@@ -4478,11 +5521,11 @@ class PreparedEngram:
         out_half = fallback_post(mlp_out, prev_res, prev_post, prev_comb)
         return self.mix_half(out_half, projected, metadata, half_idx)
 
-    def __call__(self, source, metadata, *, projected=None, prefetched_blk0=None):
+    def __call__(self, source, metadata, *, projected=None, prefetched_blk0=None, draft_row_mask=None):
         if projected is not None:
             if len(self.bounds) != 1:
                 raise ValueError("a precomputed Engram projection needs a single-chunk Engram layer")
-            return self.mix(source, projected, metadata)
+            return self.mix(source, projected, metadata, draft_row_mask=draft_row_mask)
         if self.use_all_gather:
             local = self.lookup_local(source, metadata)
             chunks = [
@@ -4490,7 +5533,7 @@ class PreparedEngram:
                 for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True)
             ]
             projected = self.project_gathered(chunks, prefetched_blk0=prefetched_blk0)
-            return self.mix(source, projected, metadata)
+            return self.mix(source, projected, metadata, draft_row_mask=draft_row_mask)
         if self.chunked:
             local_full = self.lookup_local(source, metadata)
             parts = []
@@ -4500,6 +5543,8 @@ class PreparedEngram:
                 if self.sharded:
                     p = self.reduce(p.view(-1, 5120)).view(end - begin, 25600)
                 mask = (metadata.positions[begin:end] >= 0) & (metadata.token_ids[begin:end] < 129280)
+                if draft_row_mask is not None:
+                    mask = mask & (~draft_row_mask[begin:end])
                 out_c = torch.empty_like(source[begin:end])
                 hyperconnection.run_engram_mix(
                     source[begin:end].view(end - begin, -1), p, self.norm_weight,
@@ -4510,4 +5555,4 @@ class PreparedEngram:
         projected = self.project(source, metadata)
         if self.sharded:
             projected = self.reduce(projected.view(-1, 5120)).view(source.shape[0], 25600)
-        return self.mix(source, projected, metadata)
+        return self.mix(source, projected, metadata, draft_row_mask=draft_row_mask)

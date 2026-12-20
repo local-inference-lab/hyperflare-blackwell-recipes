@@ -160,7 +160,7 @@ class DeepSeek41Parameters(RecipeParameters):
         default_predictor_model="deepseek41",
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
-        draft_head_choices=("nvfp4", "mxfp8"),
+        draft_head_choices=("bf16", "nvfp4", "mxfp8"),
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
     )
@@ -214,6 +214,38 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+    solodspark_checkpoint: str | None = param(
+        None,
+        flag="--solodspark-checkpoint",
+        metavar="PATH",
+        value_type=str,
+        group="speculation",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        help="path to a SoloDSpark checkpoint directory containing litetree/{config.json,head.safetensors} and optional mtp_merged.safetensors",
+        status_label=lambda v: f"SoloDSpark ({Path(v).name})" if v else None,
+    )
+    decode_triton_pdl: bool = param(
+        True,
+        flag="--decode-triton-pdl",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="on (SM120 M <= 128)",
+        help="enable same-stream Triton programmatic dependent launch (PDL) on SM120 M <= 128 decode and speculative captures",
+        status_label=lambda v: None if v else "decode Triton PDL off",
+    )
+    tree_bridge_rungs: bool = param(
+        True,
+        flag="--tree-bridge-rungs",
+        boolean_optional=True,
+        group="speculation",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="on (B=1 P=4,5)",
+        help="include B=1 P=4 and P=5 chain bridge rungs between narrow chains and wide trees in SoloDSpark hybrid catalogs",
+        status_label=lambda v: None if v else "tree bridge rungs off",
     )
     packed_prefill: bool = param(
         False,
@@ -307,6 +339,26 @@ class DeepSeek41Parameters(RecipeParameters):
     def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
         """Return whether ``gpus`` is Ignition auto-selection probing one device (replicated or TP=1)."""
         return bool(gpus) and len({gpu.index for gpu in gpus}) == 1
+
+    def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
+        root = super().adjust_resolved(root, context)
+        spec = getattr(root, "speculation", None)
+        dq = getattr(root, "draft_quantization", None)
+        if spec is not None and dq is not None:
+            if dq.draft_head_quantization == "bf16":
+                # Explicit --draft-head-quantization bf16 shares the target's resident BF16 head.weight.
+                root = replace(root, draft_quantization=replace(dq, draft_head_quantization=None))
+            elif (
+                (
+                    spec.method == "solodspark"
+                    or (spec.method == "dspark" and getattr(root, "solodspark_checkpoint", None) is not None)
+                )
+                and "--draft-head-quantization" not in context.explicit_flags
+                and dq.draft_head_quantization is not None
+            ):
+                # SoloDSpark defaults to shared native BF16 head.weight unless explicitly overridden.
+                root = replace(root, draft_quantization=replace(dq, draft_head_quantization=None))
+        return root
 
     def resolve_policy(
         self,
@@ -446,6 +498,31 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("DeepSeek V4.1 DFly2 has no Markov transition head")
         elif self.draft_quantization.draft_body_quantization is not None:
             raise UsageError("DeepSeek V4.1 draft body quantization requires --speculative-method dfly2")
+        method = None if self.speculation is None else self.speculation.method
+        if method == "solodspark":
+            if self.solodspark_checkpoint is None:
+                raise UsageError("--speculative-method solodspark requires --solodspark-checkpoint")
+            from .solodspark_weights import inspect_solodspark_checkpoint
+
+            try:
+                inspect_solodspark_checkpoint(self.solodspark_checkpoint, verify_sha256=True, require_litetree=False)
+            except (OSError, ValueError) as exc:
+                raise UsageError(f"invalid --solodspark-checkpoint: {exc}") from exc
+        elif method == "dspark" and self.solodspark_checkpoint is not None:
+            from .solodspark_weights import inspect_solodspark_checkpoint
+
+            try:
+                info = inspect_solodspark_checkpoint(
+                    self.solodspark_checkpoint, verify_sha256=True, require_litetree=False
+                )
+            except (OSError, ValueError) as exc:
+                raise UsageError(f"invalid --solodspark-checkpoint: {exc}") from exc
+            if not info["has_mtp_merged"]:
+                raise UsageError(
+                    "--solodspark-checkpoint with --speculative-method dspark requires mtp_merged.safetensors"
+                )
+        elif self.solodspark_checkpoint is not None:
+            raise UsageError("--solodspark-checkpoint requires --speculative-method solodspark or dspark")
         if self.vocabulary_parallel_sampling:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
@@ -626,7 +703,7 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         if (
             self.speculation is not None
-            and self.speculation.method == "dspark"
+            and self.speculation.method in ("dspark", "solodspark")
             and context.checkpoint is not None
             and context.checkpoint.ranks is not None
             and context.world_size in context.checkpoint.ranks
@@ -684,7 +761,9 @@ class DeepSeek41Parameters(RecipeParameters):
                     vocabulary_parallel_sampling=self.vocabulary_parallel_sampling and context.world_size > 1,
                     include_engram_full=include_engram_full,
                     draft_head_quantization=(
-                        None if not include_dspark else self.draft_quantization.draft_head_quantization
+                        None
+                        if not include_dspark or self.draft_quantization.draft_head_quantization == "bf16"
+                        else self.draft_quantization.draft_head_quantization
                     ),
                     markov_head_quantization=(
                         None if not include_dspark else self.draft_quantization.markov_head_quantization
@@ -733,6 +812,16 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if self.solodspark_checkpoint is not None:
+            from .solodspark_weights import inspect_solodspark_checkpoint
+
+            try:
+                info = inspect_solodspark_checkpoint(
+                    self.solodspark_checkpoint, verify_sha256=True, require_litetree=False
+                )
+            except (OSError, ValueError) as exc:
+                raise UsageError(f"invalid --solodspark-checkpoint: {exc}") from exc
+            entries.append(("deepseek41.solodspark_checkpoint_sha256", ParameterScope.DRAFT_WEIGHT, info["checkpoint_sha256"]))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
@@ -918,6 +1007,9 @@ RECIPE = Recipe(
         "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=None),
         "dfly2": SpeculativeMethod(
             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
+        ),
+        "solodspark": SpeculativeMethod(
+            _rank_costs_table(3_043_840), draft_bytes=None, label="SoloDSpark",
         ),
     }),
     # Recommended sampling, including top-p 1.0:

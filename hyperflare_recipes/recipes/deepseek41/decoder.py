@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
@@ -74,6 +75,8 @@ from hyperflare_recipes.components.moe import (
     record_routed_expert_tensors,
     release_unused_csf_scale_templates,
 )
+from typing import Any
+from hyperflare_recipes.components.tree_kv_commit import commit_tree_global_kv_batched6
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -2369,15 +2372,19 @@ def _commit_hidden_and_engram_history_kernel(
     EngramHistory,
     Hidden,
     LastHidden,
+    AcceptedPath,
     RAW_STRIDE: tl.constexpr,
     EH_STRIDE: tl.constexpr,
     HIDDEN_STRIDE: tl.constexpr,
     LAST_HIDDEN_STRIDE: tl.constexpr,
+    PATH_STRIDE: tl.constexpr,
+    MAX_PATH: tl.constexpr,
     TOKENS: tl.constexpr,
     HIDDEN_ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
     H: tl.constexpr,
     COMPACT: tl.constexpr,
+    HAS_PATH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -2388,7 +2395,12 @@ def _commit_hidden_and_engram_history_kernel(
     qsl = tl.load(QueryStartLoc + row).to(tl.int64)
     for c in tl.static_range(3):
         rel = cnt + c - 3
-        tok_idx = tl.minimum(tl.maximum(qsl + rel, 0), TOKENS - 1)
+        if HAS_PATH:
+            path_col = tl.minimum(tl.maximum(rel, 0), MAX_PATH - 1)
+            step_off = tl.load(AcceptedPath + row * PATH_STRIDE + path_col).to(tl.int64)
+        else:
+            step_off = rel
+        tok_idx = tl.minimum(tl.maximum(qsl + step_off, 0), TOKENS - 1)
         h_col = tl.minimum(tl.maximum(rel + 3, 0), 2)
         val = tl.where(
             rel >= 0,
@@ -2396,10 +2408,16 @@ def _commit_hidden_and_engram_history_kernel(
             tl.load(RawHistory + row * RAW_STRIDE + h_col),
         )
         tl.store(EngramHistory + slot * EH_STRIDE + c, val)
-    if COMPACT:
-        src_row = tl.minimum(tl.maximum(qsl + tl.maximum(cnt - 1, 0), 0), HIDDEN_ROWS - 1)
+    last_pos = tl.maximum(cnt - 1, 0)
+    if HAS_PATH:
+        last_col = tl.minimum(last_pos, MAX_PATH - 1)
+        node_off = tl.load(AcceptedPath + row * PATH_STRIDE + last_col).to(tl.int64)
     else:
-        src_row = row * WIDTH + tl.maximum(cnt - 1, 0)
+        node_off = last_pos
+    if COMPACT:
+        src_row = tl.minimum(tl.maximum(qsl + node_off, 0), HIDDEN_ROWS - 1)
+    else:
+        src_row = row * WIDTH + node_off
     h_base = Hidden + src_row * HIDDEN_STRIDE
     o_base = LastHidden + slot * LAST_HIDDEN_STRIDE
     for off in tl.static_range(0, H, BLOCK):
@@ -2450,6 +2468,167 @@ def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
             * 0.25
         ).bfloat16()
     return residual.float().mean(1).bfloat16()
+
+
+@triton.jit
+def _aux_mean_cat_kernel(
+    In0, In1, In2, In3, In4, In5, In6, In7,
+    Out,
+    LiveMask,
+    S0_0: tl.constexpr, S0_1: tl.constexpr,
+    S1_0: tl.constexpr, S1_1: tl.constexpr,
+    S2_0: tl.constexpr, S2_1: tl.constexpr,
+    S3_0: tl.constexpr, S3_1: tl.constexpr,
+    S4_0: tl.constexpr, S4_1: tl.constexpr,
+    S5_0: tl.constexpr, S5_1: tl.constexpr,
+    S6_0: tl.constexpr, S6_1: tl.constexpr,
+    S7_0: tl.constexpr, S7_1: tl.constexpr,
+    OUT_S0: tl.constexpr,
+    OUT_COL_OFFSET: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    HAS_LIVE_MASK: tl.constexpr,
+):
+    """Fused 4-stream BF16 mean and horizontal concatenation matching ``_mean_four_streams_bf16``."""
+    tok = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    k = tl.program_id(2)
+    cols = tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = cols < HIDDEN
+    out_ptr = Out + tok * OUT_S0 + (OUT_COL_OFFSET + k.to(tl.int64) * HIDDEN) + cols
+    if HAS_LIVE_MASK:
+        if tl.load(LiveMask + tok) == 0:
+            tl.store(out_ptr, tl.zeros((BLOCK_C,), dtype=tl.bfloat16), mask=mask)
+            return
+
+    if k == 0:
+        r0 = tl.load(In0 + tok * S0_0 + 0 * S0_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In0 + tok * S0_0 + 1 * S0_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In0 + tok * S0_0 + 2 * S0_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In0 + tok * S0_0 + 3 * S0_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    elif k == 1:
+        r0 = tl.load(In1 + tok * S1_0 + 0 * S1_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In1 + tok * S1_0 + 1 * S1_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In1 + tok * S1_0 + 2 * S1_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In1 + tok * S1_0 + 3 * S1_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    elif k == 2:
+        r0 = tl.load(In2 + tok * S2_0 + 0 * S2_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In2 + tok * S2_0 + 1 * S2_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In2 + tok * S2_0 + 2 * S2_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In2 + tok * S2_0 + 3 * S2_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    elif k == 3:
+        r0 = tl.load(In3 + tok * S3_0 + 0 * S3_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In3 + tok * S3_0 + 1 * S3_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In3 + tok * S3_0 + 2 * S3_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In3 + tok * S3_0 + 3 * S3_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    elif k == 4:
+        r0 = tl.load(In4 + tok * S4_0 + 0 * S4_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In4 + tok * S4_0 + 1 * S4_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In4 + tok * S4_0 + 2 * S4_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In4 + tok * S4_0 + 3 * S4_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    elif k == 5:
+        r0 = tl.load(In5 + tok * S5_0 + 0 * S5_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In5 + tok * S5_0 + 1 * S5_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In5 + tok * S5_0 + 2 * S5_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In5 + tok * S5_0 + 3 * S5_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    elif k == 6:
+        r0 = tl.load(In6 + tok * S6_0 + 0 * S6_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In6 + tok * S6_0 + 1 * S6_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In6 + tok * S6_0 + 2 * S6_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In6 + tok * S6_0 + 3 * S6_1 + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        r0 = tl.load(In7 + tok * S7_0 + 0 * S7_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(In7 + tok * S7_0 + 1 * S7_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(In7 + tok * S7_0 + 2 * S7_1 + cols, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(In7 + tok * S7_0 + 3 * S7_1 + cols, mask=mask, other=0.0).to(tl.float32)
+
+    mean = ((((0.0 + r0) + r1) + r2) + r3) * 0.25
+    tl.store(out_ptr, mean.to(tl.bfloat16), mask=mask)
+
+
+def _launch_aux_mean_cat_cuda(
+    inputs: list[torch.Tensor],
+    out: torch.Tensor,
+    live_mask: torch.Tensor | None,
+    *,
+    wrap: bool,
+) -> None:
+    """Launch fused 4-stream mean + horizontal cat across ``inputs`` into ``out`` on the current stream."""
+    tokens = int(out.shape[0])
+    hidden = int(inputs[0].shape[2])
+    block_c = 256
+    tiles = triton.cdiv(hidden, block_c)
+    has_live = live_mask is not None
+    live_arg = live_mask.contiguous() if has_live else out
+    kernel = torch.library.wrap_triton(_aux_mean_cat_kernel) if wrap else _aux_mean_cat_kernel
+    for chunk_start in range(0, len(inputs), 8):
+        chunk = inputs[chunk_start : chunk_start + 8]
+        n_in = len(chunk)
+        padded = [t if t.stride(2) == 1 else t.contiguous() for t in chunk]
+        while len(padded) < 8:
+            padded.append(padded[-1])
+        kernel[(tokens, tiles, n_in)](
+            padded[0], padded[1], padded[2], padded[3],
+            padded[4], padded[5], padded[6], padded[7],
+            out,
+            live_arg,
+            S0_0=padded[0].stride(0), S0_1=padded[0].stride(1),
+            S1_0=padded[1].stride(0), S1_1=padded[1].stride(1),
+            S2_0=padded[2].stride(0), S2_1=padded[2].stride(1),
+            S3_0=padded[3].stride(0), S3_1=padded[3].stride(1),
+            S4_0=padded[4].stride(0), S4_1=padded[4].stride(1),
+            S5_0=padded[5].stride(0), S5_1=padded[5].stride(1),
+            S6_0=padded[6].stride(0), S6_1=padded[6].stride(1),
+            S7_0=padded[7].stride(0), S7_1=padded[7].stride(1),
+            OUT_S0=out.stride(0),
+            OUT_COL_OFFSET=chunk_start * hidden,
+            HIDDEN=hidden,
+            BLOCK_C=block_c,
+            HAS_LIVE_MASK=has_live,
+            num_warps=4,
+        )
+
+
+@torch.library.custom_op("flare::start_aux_mean_cat", mutates_args=("out",))
+def _start_aux_mean_cat(
+    inputs: list[torch.Tensor],
+    out: torch.Tensor,
+    live_mask: torch.Tensor | None,
+    stream: int,
+) -> None:
+    aux = torch.cuda.ExternalStream(stream, device=out.device)
+    aux.wait_stream(torch.cuda.current_stream(out.device))
+    with torch.cuda.stream(aux):
+        _launch_aux_mean_cat_cuda(inputs, out, live_mask, wrap=False)
+
+
+@_start_aux_mean_cat.register_fake
+def _fake_start_aux_mean_cat(inputs, out, live_mask, stream):
+    pass
+
+
+@torch.library.custom_op("flare::join_aux_mean_cat", mutates_args=("out",))
+def _join_aux_mean_cat(
+    dependency: torch.Tensor,
+    inputs: list[torch.Tensor],
+    live_mask: torch.Tensor | None,
+    out: torch.Tensor,
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(out.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=out.device)
+    )
+
+
+@_join_aux_mean_cat.register_fake
+def _fake_join_aux_mean_cat(dependency, inputs, live_mask, out, stream):
+    pass
+
+
+
+
+
+
 
 
 class _PacedPendingMlpB:
@@ -3259,6 +3438,8 @@ class PreparedLayer:
     _engram_wg_disjoint_from_prev_mlp = False
     _prev_mlp_rs_handle = -1
     _prev_mlp_1b_rs_handle = -1
+    tree_verify = False
+    fused_router = None
 
     def __init__(
         self,
@@ -3312,11 +3493,18 @@ class PreparedLayer:
         encoder_only=False,
         push_v2_peer_ptrs=None,
         prev_full_layer_mega=False,
+        prev_ffn_mega: bool | None = None,
         next_is_engram=False,
         ffn_overlaps_roce: bool | None = None,
+        tree_verify: bool = False,
+        preserve_logical_selection: bool = False,
+        capture_output_scores: bool = False,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
+        self.tree_verify = bool(tree_verify)
+        self.capture_output_scores = bool(capture_output_scores)
+        self.fused_router = None
         self.policy = _default_policy(
             policy,
             world_size=shard.world_size,
@@ -3742,7 +3930,7 @@ class PreparedLayer:
                     runtime=runtime,
                     session=session,
                     norm_eps=text["rms_norm_eps"],
-                    has_addend=(not _mega_fits_ffn),
+                    has_addend=(not (_mega_fits_ffn if prev_ffn_mega is None else bool(prev_ffn_mega))),
                     release_dependents=True,
                 )
         else:
@@ -3878,6 +4066,9 @@ class PreparedLayer:
             pin_mid_qkv_norm=bool(decode_pol.pin_mid_qkv_norm and mode != "prefill"),
             a16_qkv=bool(decode_pol.a16_qkv),
             external_tail=bool(_mega_fits_full_layer or _mega_fits_trellis_layer),
+            tree_verify=self.tree_verify,
+            preserve_logical_selection=preserve_logical_selection,
+            capture_output_scores=self.capture_output_scores,
         )
         if self.split_mhc and hasattr(self.attention, "projections") and "qkv_a" in self.attention.projections:
             if self.attention_hc is not None:
@@ -4277,7 +4468,7 @@ class PreparedLayer:
                 score_func=text["scoring_func"],
                 renormalize=text["norm_topk_prob"],
                 routed_scaling_factor=text["routed_scaling_factor"],
-                correction_bias=weights.experts.correction,
+                correction_bias=getattr(weights.experts, "correction", None),
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=None if self.image_mask is None else self.image_mask[:st],
                 num_valid_tokens=metadata.live_counts[:1],
@@ -4936,7 +5127,7 @@ class PreparedLayer:
                 score_func=text["scoring_func"],
                 renormalize=text["norm_topk_prob"],
                 routed_scaling_factor=text["routed_scaling_factor"],
-                correction_bias=weights.experts.correction,
+                correction_bias=getattr(weights.experts, "correction", None),
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=None if self.image_mask is None else self.image_mask[:st],
                 num_valid_tokens=metadata.live_counts[:1],
@@ -5167,7 +5358,7 @@ class PreparedLayer:
                 score_func=text["scoring_func"],
                 renormalize=text["norm_topk_prob"],
                 routed_scaling_factor=text["routed_scaling_factor"],
-                correction_bias=weights.experts.correction,
+                correction_bias=getattr(weights.experts, "correction", None),
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=None if self.image_mask is None else self.image_mask[:h],
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
@@ -5436,6 +5627,9 @@ class PreparedLayer:
                         use_pdl=True,
                     )
                 else:
+                    router_image_bias = weights.experts.vision_correction if self.image_mask is not None else None
+                    router_valid_tokens = metadata.live_counts[:1] if self.has_valid_tokens else None
+                    self.fused_router = None
                     self.router_projection = UnquantizedProjection(
                         s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
                     )
@@ -5447,11 +5641,12 @@ class PreparedLayer:
                         score_func=text["scoring_func"],
                         renormalize=text["norm_topk_prob"],
                         routed_scaling_factor=text["routed_scaling_factor"],
-                        correction_bias=weights.experts.correction,
-                        image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                        correction_bias=getattr(weights.experts, "correction", None),
+                        image_correction_bias=router_image_bias,
                         image_mask=self.image_mask,
-                        num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                        num_valid_tokens=router_valid_tokens,
                     )
+                    router_plan = self.router.plan
                     self.experts = PreparedRoutedExperts(
                         s.ffn_hc.normalized,
                         weights.experts.experts,
@@ -5461,7 +5656,7 @@ class PreparedLayer:
                         session=session,
                         name=name + ".experts",
                         workspace=workspace,
-                        router_plan=self.router.plan,
+                        router_plan=router_plan,
                         reserve_sms=0 if reserve_sms is None else reserve_sms,
                         prequant_mxfp8=self.split_mhc,
                     )
@@ -5485,7 +5680,6 @@ class PreparedLayer:
                             norm_eps=text["rms_norm_eps"],
                             has_addend=False,
                             release_dependents=True,
-                            early_release_dependents=(self.cute_megakernel is not None),
                             experts=None if self.cute_megakernel is not None else self.experts,
                         )
                         _link_fused_mhc_sublayer(self.attention_hc, self.ffn_fused_mhc)
@@ -5528,9 +5722,14 @@ class PreparedLayer:
                         and workspace.overlap
                     ):
                         rows = s.ffn_hc.normalized.shape[0]
+                        shared_parallel_plans = (
+                            (self.experts.plan,)
+                            if self.fused_router is not None
+                            else (self.router.plan, self.experts.plan)
+                        )
                         self.concurrent_shared = ConcurrentSharedExpert(
                             self.shared,
-                            parallel_plans=(self.router.plan, self.experts.plan),
+                            parallel_plans=shared_parallel_plans,
                             session=session,
                             workspace=workspace,
                             defer_launch=(rows <= 4) or (rows > 64),
@@ -5672,6 +5871,8 @@ class PreparedLayer:
             self.router_projection.functional(session=session)
         if self.router is not None:
             self.router.functional(session=session)
+        if self.fused_router is not None:
+            self.fused_router.functional(session=session)
         if self.experts is not None:
             self.experts.functional(session=session)
         if self.concurrent_shared is None:
@@ -5777,6 +5978,10 @@ class PreparedLayer:
         mega_out=None,
         mega_post_norm_out=None,
         packed_engram_blk0_prefetch=None,
+        committed_selected_out=None,
+        committed_selected_capture: list[torch.Tensor] | None = None,
+        committed_scores_out=None,
+        committed_scores_capture: list[torch.Tensor] | None = None,
     ):
         run_fn = getattr(self, "_run", None)
         incoming, next_mix, records, selection, _ = (
@@ -5826,6 +6031,10 @@ class PreparedLayer:
             mega_out=mega_out,
             mega_post_norm_out=mega_post_norm_out,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
+            committed_selected_out=committed_selected_out,
+            committed_selected_capture=committed_selected_capture,
+            committed_scores_out=committed_scores_out,
+            committed_scores_capture=committed_scores_capture,
         )
         return incoming, next_mix, records, selection
 
@@ -6121,6 +6330,8 @@ class PreparedLayer:
         engram_gathered=None,
         ffn_engram_overlaps=None,
         shard_inputs=None,
+        committed_scores_out=None,
+        committed_scores_capture=None,
     ):
         s_tok = self.shard_tokens
         steering = getattr(self, "steering", None)
@@ -6136,15 +6347,20 @@ class PreparedLayer:
                 incoming = (self.engram(incoming[0], metadata),)
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+        score_kw = {}
+        if committed_scores_out is not None:
+            score_kw["committed_scores_out"] = committed_scores_out
+        if committed_scores_capture is not None:
+            score_kw["committed_scores_capture"] = committed_scores_capture
         if self.row_shard_attn:
             attn_kw = {} if shard_inputs is None else {"shard_inputs": shard_inputs}
             attention_output, records, selection = self.attention(
-                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw
+                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw, **score_kw
             )
         else:
             norm_full = self.attn_gather(norm_sh)
             attended, records, selection = self.attention(
-                norm_full, metadata, selection, indices=indices, window_cache=window_cache
+                norm_full, metadata, selection, indices=indices, window_cache=window_cache, **score_kw
             )
             attention_output = self.attention_reduce(attended)
         if steering is not None:
@@ -6262,6 +6478,8 @@ class PreparedLayer:
         out_mlp_b_src=None,
         out_mlp_b_dst=None,
         deferred_src_b=None,
+        committed_scores_out=None,
+        committed_scores_capture=None,
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
@@ -8889,7 +9107,14 @@ class PreparedLayer:
                         else engram_state["partial"][begin:end]
                     )
                     pending_engram = _start_concurrent(cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
-                prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
+                prefix_score_kw = {}
+                if committed_scores_out is not None:
+                    prefix_score_kw["committed_scores_out"] = committed_scores_out
+                if committed_scores_capture is not None:
+                    prefix_score_kw["committed_scores_capture"] = committed_scores_capture
+                prefix_state = self.attention.run_prefix(
+                    normalized, metadata, selection, indices=indices, window_cache=window_cache, **prefix_score_kw
+                )
                 _, wc, kv_records, selection, _, _ = prefix_state
                 out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0)
                 att0_deps = ()
@@ -9628,6 +9853,10 @@ class PreparedLayer:
         mega_out=None,
         mega_post_norm_out=None,
         packed_engram_blk0_prefetch=None,
+        committed_selected_out=None,
+        committed_selected_capture: list[torch.Tensor] | None = None,
+        committed_scores_out=None,
+        committed_scores_capture: list[torch.Tensor] | None = None,
     ):
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
@@ -9662,7 +9891,13 @@ class PreparedLayer:
                 out_mlp_b_src=out_mlp_b_src,
                 out_mlp_b_dst=out_mlp_b_dst,
                 deferred_src_b=deferred_src_b,
+                committed_scores_out=committed_scores_out,
+                committed_scores_capture=committed_scores_capture,
             )
+            if committed_selected_capture is not None and isinstance(selection_d[0], torch.Tensor):
+                committed_selected_capture.append(selection_d[0])
+            if committed_selected_out is not None and isinstance(selection_d[0], torch.Tensor):
+                committed_selected_out.copy_(selection_d[0])
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
             incoming_r, next_mix_r, records_r, selection_r = self._run_row_shard_roce(
@@ -9677,7 +9912,13 @@ class PreparedLayer:
                 engram_gathered=engram_gathered,
                 ffn_engram_overlaps=ffn_engram_overlaps,
                 shard_inputs=shard_inputs,
+                committed_scores_out=committed_scores_out,
+                committed_scores_capture=committed_scores_capture,
             )
+            if committed_selected_capture is not None and isinstance(selection_r[0], torch.Tensor):
+                committed_selected_capture.append(selection_r[0])
+            if committed_selected_out is not None and isinstance(selection_r[0], torch.Tensor):
+                committed_selected_out.copy_(selection_r[0])
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
             getattr(self, "engram_side", None) is not None
@@ -9725,7 +9966,11 @@ class PreparedLayer:
             blk0_kw = {"prefetched_blk0": engram_prefetched_blk0} if engram_prefetched_blk0 is not None else {}
             if engram_gathered is not None:
                 incoming = (
-                    self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered, **blk0_kw), metadata),
+                    self.engram.mix(
+                        incoming[0],
+                        self.engram.project_gathered(engram_gathered, **blk0_kw),
+                        metadata,
+                    ),
                 )
             elif engram_projected is not None:
                 incoming = (self.engram.mix(incoming[0], engram_projected, metadata),)
@@ -9840,8 +10085,21 @@ class PreparedLayer:
                 pending_engram = _start_concurrent(
                     cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
                 )
-            prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
+            prefix_score_kw = {}
+            if committed_scores_out is not None:
+                prefix_score_kw["committed_scores_out"] = committed_scores_out
+            if committed_scores_capture is not None:
+                prefix_score_kw["committed_scores_capture"] = committed_scores_capture
+            prefix_state = self.attention.run_prefix(
+                normalized, metadata, selection, indices=indices, window_cache=window_cache, **prefix_score_kw
+            )
             _, wc, kv_records, selection, _, _ = prefix_state
+            if (committed_selected_capture is not None or committed_selected_out is not None) and isinstance(selection, tuple) and selection:
+                sel0 = selection[0]
+                if committed_selected_capture is not None and isinstance(sel0, torch.Tensor):
+                    committed_selected_capture.append(sel0)
+                if committed_selected_out is not None and isinstance(sel0, torch.Tensor):
+                    committed_selected_out.copy_(sel0)
             out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0, pad_rows=wo_pad)
             att0_deps = ()
             if pending_engram is not None:
@@ -9996,28 +10254,53 @@ class PreparedLayer:
                     full_wo_pad = _full_pad
             if hasattr(self.attention, "_run"):
                 after_q_b = _launch_engram_side if defer_engram_side else None
+                attn_extra_kw = {}
+                if mma_pads is not None:
+                    attn_extra_kw["mma_pads"] = mma_pads
+                if full_wo_pad is not None:
+                    attn_extra_kw["pad_rows"] = full_wo_pad
+                if prequant_qkv_bases is not None:
+                    attn_extra_kw["qkv_encoded_bases"] = prequant_qkv_bases
+                if after_q_b is not None:
+                    attn_extra_kw["after_q_b"] = after_q_b
+                if committed_selected_capture is not None:
+                    attn_extra_kw["committed_selected_capture"] = committed_selected_capture
+                if committed_selected_out is not None:
+                    attn_extra_kw["committed_selected_out"] = committed_selected_out
+                if committed_scores_capture is not None:
+                    attn_extra_kw["committed_scores_capture"] = committed_scores_capture
+                if committed_scores_out is not None:
+                    attn_extra_kw["committed_scores_out"] = committed_scores_out
                 attended, records, selection, observations = self.attention._run(
                     normalized,
                     metadata,
                     selection,
                     indices=indices,
                     window_cache=window_cache,
-                    **({} if mma_pads is None else {"mma_pads": mma_pads}),
-                    **({} if full_wo_pad is None else {"pad_rows": full_wo_pad}),
-                    **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
-                    **({} if after_q_b is None else {"after_q_b": after_q_b}),
+                    **attn_extra_kw,
                 )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
             else:
+                attn_call_kw = {} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}
+                if committed_scores_capture is not None:
+                    attn_call_kw["committed_scores_capture"] = committed_scores_capture
+                if committed_scores_out is not None:
+                    attn_call_kw["committed_scores_out"] = committed_scores_out
                 attended, records, selection = self.attention(
                     normalized,
                     metadata,
                     selection,
                     indices=indices,
                     window_cache=window_cache,
-                    **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
+                    **attn_call_kw,
                 )
+                if (committed_selected_capture is not None or committed_selected_out is not None) and isinstance(selection, tuple) and selection:
+                    sel0 = selection[0]
+                    if committed_selected_capture is not None and isinstance(sel0, torch.Tensor):
+                        committed_selected_capture.append(sel0)
+                    if committed_selected_out is not None and isinstance(sel0, torch.Tensor):
+                        committed_selected_out.copy_(sel0)
                 observations = {}
             att_reduce_deps = ()
             if pending_engram is not None:
@@ -10367,17 +10650,26 @@ class PreparedLayer:
                 dependencies=(normalized,),
                 dma_only=bool(getattr(p_eng_b0, "has_stream_dual_k6144_seg", False)),
             )
-        router_logits = self.router_projection(normalized)
-        pending = (
-            None
-            if self.concurrent_shared is None
-            else self.concurrent_shared.start(normalized, anchors=(router_logits,))
-        )
+        fused_router = getattr(self, "fused_router", None)
         router_kwargs = {"image_mask": image_mask}
         if getattr(self, "has_valid_tokens", False):
             router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
-        route = self.router(router_logits, **router_kwargs)
-        ids = route.ids
+        if fused_router is not None:
+            router_logits, route = fused_router(normalized, **router_kwargs)
+            pending = (
+                None
+                if self.concurrent_shared is None
+                else self.concurrent_shared.start(normalized, anchors=(route.ids,))
+            )
+        else:
+            router_logits = self.router_projection(normalized)
+            pending = (
+                None
+                if self.concurrent_shared is None
+                else self.concurrent_shared.start(normalized, anchors=(router_logits,))
+            )
+            route = self.router(router_logits, **router_kwargs)
+        ids, route_weights = route.ids, route.weights
         if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
             mapped = torch.index_select(self.hot_map, 0, safe.reshape(-1)).view(ids.shape)
@@ -10388,7 +10680,7 @@ class PreparedLayer:
         routed = self.experts(
             normalized,
             ids,
-            route.weights,
+            route_weights,
             router_logits=router_logits,
             selected_logits=route.selected_logits,
             image_mask=image_mask,
@@ -10610,6 +10902,11 @@ class PreparedDecoder:
     returns_context_angles = True
     _compact_logits_requested = False
     compact_logits = False
+    tree_verify = False
+    global_kv_index_state = None
+    global_kv_index_layer = None
+    global_kv_index_widen_width = 1
+    global_kv_index_broadcast = None
 
     def __init__(
         self,
@@ -10641,9 +10938,28 @@ class PreparedDecoder:
         engram_gather_runtime=None,
         push_v2_peer_ptrs=None,
         policy: DeepSeek41TP3Policy | None = None,
+        tree_verify: bool = False,
+        global_kv_index_state=None,
+        result_runtime=None,
     ):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
+        self.global_kv_index_state = global_kv_index_state
+        tap_weights = getattr(getattr(weights, "draft", None), "global_kv_tap", None)
+        self.global_kv_index_layer = (
+            int(tap_weights.index_source_layer)
+            if (global_kv_index_state is not None and tap_weights is not None and not encoder_only)
+            else None
+        )
+        self.global_kv_index_widen_width = (
+            int(getattr(tap_weights, "index_widen_width", getattr(global_kv_index_state, "widen_width", 1)))
+            if self.global_kv_index_layer is not None
+            else 1
+        )
+        self.global_kv_index_broadcast = None
+        self.tree_verify = bool(tree_verify)
+        if self.tree_verify and mode != "verify":
+            raise ValueError("tree verification mode is only supported for verify decoders")
         attn_scratch = getattr(scratch, "attention", None)
         encoder_tokens = (
             attn_scratch.output.shape[0]
@@ -10683,10 +10999,12 @@ class PreparedDecoder:
             pool,
             session=session,
             name=name + ".table_requests",
-            lookahead_inputs=lookahead_inputs if mode == "prefill" else None,
+            lookahead_inputs=lookahead_inputs if (mode == "prefill" or self.tree_verify) else None,
+            tree_verify=self.tree_verify,
         )
         self._defer_l15_l0 = bool(
             getattr(self.table_requests, "supports_split_publish", False)
+            and not self.tree_verify
             and (
                 (prefill_pol.overlap_l1_engram_w4a8 and mode == "prefill")
                 or (
@@ -10735,6 +11053,32 @@ class PreparedDecoder:
                 raise ValueError("decoder suffix replay requires Engram and compressed KV sources before its boundary")
             self.packing = PreparedDecoderSuffix(metadata)
         self.output_metadata = metadata if self.packing is None else self.packing.metadata
+        if (
+            self.global_kv_index_state is not None
+            and self.global_kv_index_layer is not None
+            and not self.encoder_only
+            and not self.tree_verify
+            and result_runtime is not None
+            and world > 1
+        ):
+            from hyperflare_recipes.components.global_kv_index import PreparedGlobalKVIndexBroadcast
+
+            bcast_rows = int(self.output_metadata.starts.numel())
+            topk = int(self.global_kv_index_state.indices.shape[1])
+            max_bcast_batch = int(getattr(tap_weights, "max_batch", 15))
+            if (
+                1 <= bcast_rows <= max_bcast_batch
+                and PreparedGlobalKVIndexBroadcast.fits(bcast_rows, topk, result_runtime)
+            ):
+                self.global_kv_index_broadcast = PreparedGlobalKVIndexBroadcast(
+                    batch=bcast_rows,
+                    topk=topk,
+                    device=self.output_metadata.starts.device,
+                    runtime=result_runtime,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{name}.global_kv_index_bcast",
+                )
         self.output_scratch = scratch
         if self.packing is not None:
             key = ("decoder.suffix_scratch", scratch.hidden.shape[0], weights.shard.world_size, scratch.embedding.device)
@@ -10838,14 +11182,16 @@ class PreparedDecoder:
             )
         ratios = weights.config.text["compress_ratios"][: len(weights.layers)]
         prefix_ratios = ratios if (self.packing is None and not self.encoder_only) else ratios[: decoder_start + 1]
+        window_page_size = 128 if mode == "decode" else 128 + metadata.max_query_tokens
+        window_width = 128
         self.window_metadata = AttentionIndices(
             metadata,
             mode=mode,
             tokens=metadata.positions.numel(),
-            page_size=128 if mode == "decode" else 128 + metadata.max_query_tokens,
-            width=128,
+            page_size=window_page_size,
+            width=window_width,
             ratios=set(prefix_ratios) - {0},
-            fuse_decode_prologue=decode_pol.fuse_decode_prologue,
+            fuse_decode_prologue=decode_pol.fuse_decode_prologue and not self.tree_verify,
         )
         self.suffix_window_metadata = None
         if self.packing is not None:
@@ -11481,6 +11827,15 @@ class PreparedDecoder:
                 ),
                 next_is_engram=next_is_engram,
                 ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
+                tree_verify=self.tree_verify,
+                preserve_logical_selection=bool(
+                    self.global_kv_index_layer is not None and index >= self.global_kv_index_layer
+                ),
+                capture_output_scores=bool(
+                    self.global_kv_index_layer is not None
+                    and index == self.global_kv_index_layer
+                    and self.global_kv_index_widen_width > 1
+                ),
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
@@ -11951,6 +12306,7 @@ class PreparedDecoder:
         defer_l15_after_first = bool(
             mode in ("decode", "verify")
             and not self.encoder_only
+            and not self.tree_verify
             and lookahead_inputs is None
             and len(getattr(self.table_requests, "operations", ())) > 1
             and self._first_engram_layer is not None
@@ -12122,6 +12478,62 @@ class PreparedDecoder:
         pre_mix = initial_mix(embedding.shape[0], dev, functional=self.glue_pass2)
         return (residual,), pre_mix, embedding
 
+    def publish_tree_engram(
+        self,
+        *,
+        token_ids: torch.Tensor,
+        tree_parents: torch.Tensor,
+        starts: torch.Tensor,
+        state_rows: torch.Tensor,
+        requests: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        live_counts: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
+        lookahead_token_ids: torch.Tensor | None = None,
+        lookahead_query_lengths: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Publish tree Engram requests before verify metadata packing and return ``raw_history``."""
+        return self.table_requests.publish_tree_early(
+            token_ids=token_ids,
+            tree_parents=tree_parents,
+            starts=starts,
+            state_rows=state_rows,
+            requests=requests,
+            query_start_loc=query_start_loc,
+            live_counts=live_counts,
+            lengths=lengths,
+            lookahead_token_ids=lookahead_token_ids,
+            lookahead_query_lengths=lookahead_query_lengths,
+            lookahead_history=lookahead_history,
+            lookahead_tree_parents=lookahead_tree_parents,
+        )
+
+    def publish_tree_engram_lookahead(
+        self,
+        *,
+        lookahead_token_ids: torch.Tensor,
+        lookahead_query_lengths: torch.Tensor,
+        starts: torch.Tensor,
+        state_rows: torch.Tensor,
+        raw_history: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
+        active_lengths: torch.Tensor | None = None,
+    ) -> None:
+        """Publish advisory lookahead Engram prefetch rows in tree verification mode."""
+        self.table_requests.publish_tree_lookahead(
+            lookahead_token_ids=lookahead_token_ids,
+            lookahead_query_lengths=lookahead_query_lengths,
+            starts=starts,
+            state_rows=state_rows,
+            raw_history=raw_history,
+            lookahead_history=lookahead_history,
+            lookahead_tree_parents=lookahead_tree_parents,
+            active_lengths=active_lengths,
+        )
+
     def __call__(
         self,
         metadata,
@@ -12130,6 +12542,13 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        tree_parents: torch.Tensor | None = None,
+        scratch_page_id: int = -1,
+        precomputed_raw_history: torch.Tensor | None = None,
+        lookahead_token_ids: torch.Tensor | None = None,
+        lookahead_query_lengths: torch.Tensor | None = None,
+        lookahead_history: torch.Tensor | None = None,
+        lookahead_tree_parents: torch.Tensor | None = None,
     ):
         source_metadata = metadata
         token_scale = getattr(metadata, "steering_scale", None)
@@ -12138,9 +12557,24 @@ class PreparedDecoder:
         dev = metadata.token_ids.device
         offload_runtime = getattr(self, "_offload_runtime", None)
         has_draft_ctx = draft_ctx is not None
-        defer_l15_publish = bool(getattr(self, "defer_l15_engram_publish", False))
-        if prepublished_raw_history is not None:
+        defer_l15_publish = bool(
+            getattr(self, "defer_l15_engram_publish", False)
+            and precomputed_raw_history is None
+            and tree_parents is None
+        )
+        if precomputed_raw_history is not None:
+            raw_history = precomputed_raw_history
+        elif prepublished_raw_history is not None:
             raw_history = prepublished_raw_history
+        elif tree_parents is not None:
+            raw_history = self.table_requests(
+                metadata,
+                tree_parents=tree_parents,
+                lookahead_token_ids=lookahead_token_ids,
+                lookahead_query_lengths=lookahead_query_lengths,
+                lookahead_history=lookahead_history,
+                lookahead_tree_parents=lookahead_tree_parents,
+            )
         elif defer_l15_publish:
             raw_history = self.table_requests.publish_first_layer(metadata)
         else:
@@ -12230,8 +12664,15 @@ class PreparedDecoder:
             dev.type == "cuda"
             and self.mode in ("decode", "verify")
             and isinstance(self.window_metadata, AttentionIndices)
+            and tree_parents is None
         )
-        if emit_fused_aux:
+        if tree_parents is not None:
+            indices = self.window_metadata(
+                metadata,
+                tree_parents=tree_parents,
+                scratch_page_id=scratch_page_id,
+            )
+        elif emit_fused_aux:
             emit_pre_mix = bool(host_embed_pending is not None and host_embed_pending[2].shape[0] == metadata.positions.numel())
             indices = self.window_metadata(metadata, emit_image_mask=has_image_mask, emit_pre_mix=emit_pre_mix)
         else:
@@ -12400,6 +12841,11 @@ class PreparedDecoder:
         packed_engram_blk0_by_consumer = {}
         mma_pads = self._mma_pads if self._mma_pads is not None else allocate_mma_pads(self.mma_pad_layouts, dev)
         decoder_start = self.weights.config.decoder_start
+        global_kv_index_layer = getattr(self, "global_kv_index_layer", None)
+        global_kv_index_state = getattr(self, "global_kv_index_state", None)
+        global_kv_index_widen_width = int(getattr(self, "global_kv_index_widen_width", 1))
+        committed_selected_buf = None
+        committed_scores_buf = None
         for index, layer in enumerate(self.layers):
             boundary = None
             if layer.boundary is not None:
@@ -12526,6 +12972,14 @@ class PreparedDecoder:
                 hoisted_l0_engram = None
             if has_draft_ctx:
                 layer_kw["has_draft_ctx"] = True
+            committed_selected_slot = None
+            committed_scores_slot = None
+            if global_kv_index_layer is not None and index == global_kv_index_layer:
+                committed_selected_slot = []
+                layer_kw["committed_selected_capture"] = committed_selected_slot
+                if global_kv_index_widen_width > 1:
+                    committed_scores_slot = []
+                    layer_kw["committed_scores_capture"] = committed_scores_slot
             weight_handoff = None
             if weight_gather is not None and decoder_start is not None and index < decoder_start:
                 next_layer_index = index + 1 if index + 1 < decoder_start else None
@@ -12562,6 +13016,15 @@ class PreparedDecoder:
                 **layer_kw,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
+            if committed_selected_slot is not None:
+                if committed_selected_slot:
+                    committed_selected_buf = committed_selected_slot[0]
+                else:
+                    committed_selected_buf = torch.full(
+                        (metadata.positions.numel(), 512), -1, dtype=torch.int32, device=dev
+                    )
+            if committed_scores_slot is not None and committed_scores_slot:
+                committed_scores_buf = committed_scores_slot[0]
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
@@ -12635,40 +13098,103 @@ class PreparedDecoder:
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
+            if committed_selected_buf is not None and global_kv_index_state is not None:
+                global_kv_index_state.commit(
+                    committed_selected_buf,
+                    metadata.lengths,
+                    metadata,
+                    scores=committed_scores_buf,
+                    broadcast_indices_fn=getattr(self, "global_kv_index_broadcast", None),
+                )
         context_angles = (
             indices.angles.get((False, 0))
             if self.mode == "verify" and self.packing is None and indices is not None and indices.angles
             else None
         )
+        if committed_selected_buf is not None:
+            if committed_scores_buf is not None:
+                return (
+                    hidden,
+                    logits,
+                    auxiliary,
+                    (staging, tuple(records), raw_history, context_angles, committed_selected_buf, committed_scores_buf),
+                )
+            return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles, committed_selected_buf)
         return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles)
 
-    def commit(self, counts, records, metadata, *, hidden=None, last_hidden=None, width=None):
+    def commit(
+        self,
+        counts,
+        records,
+        metadata,
+        *,
+        hidden=None,
+        last_hidden=None,
+        width=None,
+        accepted_path=None,
+        broadcast_indices_fn=None,
+    ):
         if self.window_commit is None:
             raise ValueError("accepted decoder commits require verification staging")
         staging, layers, raw_history = records[:3]
-        self.window_commit(counts, staging=staging, rows=metadata.state_rows, starts=metadata.starts)
-        pending_r2 = [
-            (layer.attention.global_kv.compressor, record[1])
-            for layer, record in zip(self.layers, layers, strict=True)
-            if (
-                getattr(layer.attention, "mode", None) == "verify"
-                and getattr(layer.attention, "global_kv", None) is not None
-                and layer.attention.global_kv.compressor.ratio == 2
-            )
-        ]
-        if len(pending_r2) == 3 and counts.is_cuda:
-            commit_compressor_pending_3l(
-                tuple(item[0] for item in pending_r2),
-                tuple(item[1] for item in pending_r2),
-                counts,
-                metadata,
-            )
-        else:
+        committed_selected_buf = records[4] if len(records) >= 5 else None
+        committed_scores_buf = records[5] if len(records) >= 6 else None
+        path_kw = {} if accepted_path is None else {"accepted_path": accepted_path}
+        self.window_commit(
+            counts,
+            staging=staging,
+            rows=metadata.state_rows,
+            starts=metadata.starts,
+            **path_kw,
+        )
+        batched_tree_committed = False
+        if accepted_path is not None and counts.is_cuda:
+            tree_r2 = []
+            tree_r1 = []
             for layer, record in zip(self.layers, layers, strict=True):
-                layer.attention.commit_pending(counts, record, metadata)
+                attn = layer.attention
+                if getattr(attn, "mode", None) == "verify" and getattr(attn, "global_kv", None) is not None:
+                    primary_selector = attn.selectors[0] if getattr(attn, "selectors", None) else None
+                    entry = (attn.global_kv, record[1], primary_selector)
+                    if attn.global_kv.ratio == 2:
+                        tree_r2.append(entry)
+                    elif attn.global_kv.ratio == 1:
+                        tree_r1.append(entry)
+            if len(tree_r2) == 3 and len(tree_r1) == 3:
+                batched_tree_committed = commit_tree_global_kv_batched6(
+                    tree_r2, tree_r1, counts, metadata, accepted_path
+                )
+        if not batched_tree_committed:
+            pending_r2 = [
+                (layer.attention.global_kv.compressor, record[1])
+                for layer, record in zip(self.layers, layers, strict=True)
+                if (
+                    getattr(layer.attention, "mode", None) == "verify"
+                    and getattr(layer.attention, "global_kv", None) is not None
+                    and layer.attention.global_kv.compressor.ratio == 2
+                )
+            ]
+            if accepted_path is None and len(pending_r2) == 3 and counts.is_cuda:
+                commit_compressor_pending_3l(
+                    tuple(item[0] for item in pending_r2),
+                    tuple(item[1] for item in pending_r2),
+                    counts,
+                    metadata,
+                )
+            else:
+                for layer, record in zip(self.layers, layers, strict=True):
+                    layer.attention.commit_pending(counts, record, metadata, **path_kw)
         if hidden is not None and last_hidden is not None:
-            if hidden.is_cuda and last_hidden.is_cuda and hidden.stride(1) == 1 and last_hidden.stride(1) == 1:
+            has_path = accepted_path is not None and accepted_path.ndim == 2
+            if (
+                (accepted_path is None or has_path)
+                and hidden.is_cuda
+                and last_hidden.is_cuda
+                and hidden.stride(1) == 1
+                and last_hidden.stride(1) == 1
+            ):
                 engram_history = self.pool.region("engram_history")
+                path_arg = accepted_path.contiguous() if has_path else counts
                 torch.library.wrap_triton(_commit_hidden_and_engram_history_kernel)[(counts.numel(),)](
                     metadata.token_ids,
                     metadata.query_start_loc,
@@ -12678,30 +13204,55 @@ class PreparedDecoder:
                     engram_history,
                     hidden,
                     last_hidden,
+                    path_arg,
                     RAW_STRIDE=raw_history.stride(0),
                     EH_STRIDE=engram_history.stride(0),
                     HIDDEN_STRIDE=hidden.stride(0),
                     LAST_HIDDEN_STRIDE=last_hidden.stride(0),
+                    PATH_STRIDE=path_arg.stride(0) if has_path else 1,
+                    MAX_PATH=int(path_arg.shape[1]) if has_path else 1,
                     TOKENS=metadata.token_ids.numel(),
                     HIDDEN_ROWS=hidden.shape[0],
                     WIDTH=1 if width is None else width,
                     H=hidden.shape[1],
                     COMPACT=bool(self.compact_head),
+                    HAS_PATH=has_path,
                     BLOCK=1024,
                     num_warps=4,
                 )
             else:
                 from ignition.components.state import save_hidden
 
-                self.table_requests.commit(counts, raw_history, metadata)
+                self.table_requests.commit(counts, raw_history, metadata, **path_kw)
                 b = counts.numel()
+                pos_in_path = (counts - 1).long().clamp_min(0)
+                if accepted_path is not None and accepted_path.ndim == 2:
+                    rows = torch.arange(b, device=hidden.device)
+                    node_idx = accepted_path[rows, pos_in_path.clamp(0, accepted_path.shape[1] - 1)].long()
+                else:
+                    node_idx = pos_in_path
                 if self.compact_head:
-                    idx = (metadata.query_start_loc[:-1] + (counts - 1).clamp_min(0)).long().clamp(0, hidden.shape[0] - 1)
+                    idx = (metadata.query_start_loc[:-1].long() + node_idx).clamp(0, hidden.shape[0] - 1)
                     selected = hidden[idx]
                 else:
                     w = 1 if width is None else width
                     rows = torch.arange(b, device=hidden.device)
-                    selected = hidden.view(b, w, hidden.shape[-1])[rows, (counts - 1).long().clamp_min(0)]
+                    selected = hidden.view(b, w, hidden.shape[-1])[rows, node_idx.clamp(0, w - 1)]
                 save_hidden(selected, last_hidden, metadata.state_rows, counts > 0)
         else:
-            self.table_requests.commit(counts, raw_history, metadata)
+            self.table_requests.commit(counts, raw_history, metadata, **path_kw)
+        global_kv_index_state = getattr(self, "global_kv_index_state", None)
+        if committed_selected_buf is not None and global_kv_index_state is not None:
+            bcast = (
+                broadcast_indices_fn
+                if broadcast_indices_fn is not None
+                else getattr(self, "global_kv_index_broadcast", None)
+            )
+            global_kv_index_state.commit(
+                committed_selected_buf,
+                counts,
+                metadata,
+                scores=committed_scores_buf,
+                accepted_path=accepted_path,
+                broadcast_indices_fn=bcast,
+            )

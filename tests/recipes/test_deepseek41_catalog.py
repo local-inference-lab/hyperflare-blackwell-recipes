@@ -230,3 +230,157 @@ def test_gpu_prefix_selection_requires_positive_draft_depth():
 
     with pytest.raises(ValueError, match="GPU draft prefix selection requires"):
         SpeculationParameters(draft_tokens=0, packed_verification=True, draft_prefix_selection="gpu")
+
+
+def test_solodspark_cli_flags_and_defaults():
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    defaults = DeepSeek41Parameters()
+    assert defaults.decode_triton_pdl is True
+    assert defaults.tree_bridge_rungs is True
+    assert defaults.solodspark_checkpoint is None
+    assert "bf16" in defaults.draft_quantization.draft_head_choices
+
+    toggled = replace(defaults, decode_triton_pdl=False, tree_bridge_rungs=False)
+    assert toggled.decode_triton_pdl is False
+    assert toggled.tree_bridge_rungs is False
+
+
+def test_solodspark_b1_bridge_rungs_and_graph_budget(monkeypatch, register_catalog):
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.components.prompt_logprobs import prefill_graph_count
+    from hyperflare_recipes.recipes.deepseek41 import solodspark as solodspark_mod
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        _solodspark_hybrid_widths,
+        _speculative_packed_graph_count,
+    )
+
+    class _FakeTreeRound:
+        def __init__(self, owner, batch, max_tree_budget, name, **kw):
+            self.batch = batch
+            self.max_tree_budget = max_tree_budget
+            self.name = name
+            self.kw = kw
+            self.draft_op = object()
+            self.litetree_scorer = object()
+            self.markov_root = None
+            self.markov_mix = None
+            self.vp_shortlist_gather = object()
+
+        def prepare(self):
+            pass
+
+    monkeypatch.setattr(solodspark_mod, "PreparedSoloDSparkHeliosRound", _FakeTreeRound)
+
+    base = PreparationConfig()
+    spec = SpeculationParameters(
+        draft_tokens=7,
+        max_draft_tokens=7,
+        adaptive=True,
+        packed_verification=True,
+        draft_prefix_selection="gpu",
+        token_capacity=256,
+        graph_budget=80,
+        mtp_only=True,
+        method="solodspark",
+    )
+    cfg = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=replace(
+            base.parameters,
+            max_concurrency=64,
+            speculation=spec,
+            solodspark_checkpoint="/tmp/fake",
+            tree_bridge_rungs=True,
+        ),
+    )
+    cfg_no_bridge = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=replace(cfg.parameters, tree_bridge_rungs=False),
+    )
+    assert _solodspark_hybrid_widths(cfg, batch=1) == ((8, 6), (5, 4, 3, 2))
+    assert _solodspark_hybrid_widths(cfg, batch=2) == ((8, 6), (3, 2))
+    assert _solodspark_hybrid_widths(cfg_no_bridge, batch=1) == ((8, 6), (3, 2))
+    assert _speculative_packed_graph_count(cfg, has_litetree=True) == 73
+    prefill_n = prefill_graph_count(cfg.prefill_capacities, None)
+    total_graphs = prefill_n + 4 * len(cfg.batch_capacities) + len(cfg.speculative_shapes) + 73
+    assert total_graphs == 119 <= 144
+
+    records, _, _, constructed, _ = register_catalog(cfg)
+    b1_names = [name for name, _, sig in records if sig.batch_capacity == 1]
+    assert "speculative1x1" in b1_names
+    assert "packed-speculative1x8-drafts1-tokens2" in b1_names
+    assert "packed-speculative1x8-drafts2-tokens3" in b1_names
+    assert "packed-speculative1x8-drafts3-tokens4" in b1_names
+    assert "packed-speculative1x8-drafts4-tokens5" in b1_names
+    assert "solodspark-tree1x6-tokens6" in b1_names
+    assert "solodspark-tree1x8-tokens8" in b1_names
+    b2_names = [name for name, _, sig in records if sig.batch_capacity == 2]
+    assert "packed-speculative2x8-drafts3-tokens8" not in b2_names
+    assert "packed-speculative2x8-drafts4-tokens10" not in b2_names
+
+    b1_proposals = [r for r in constructed if r.batch == 1 and r.options.get("proposal_only")]
+    assert [r.width for r in b1_proposals] == [5, 4, 3, 2]
+    assert "draft_backbone" not in b1_proposals[0].options
+    assert all(r.options.get("draft_backbone") is b1_proposals[0].draft for r in b1_proposals[1:])
+
+    assert _speculative_packed_graph_count(cfg_no_bridge, has_litetree=True) == 71
+    records_off, _, _, _, _ = register_catalog(cfg_no_bridge)
+    b1_names_off = [name for name, _, sig in records_off if sig.batch_capacity == 1]
+    assert "packed-speculative1x8-drafts3-tokens4" not in b1_names_off
+    assert "packed-speculative1x8-drafts4-tokens5" not in b1_names_off
+
+
+def test_register_cublas_auxiliary_streams_keeps_arena_aux_seed_for_solodspark(monkeypatch):
+    from hyperflare_recipes.components import side_streams as side_streams_mod
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _register_cublas_auxiliary_streams
+
+    monkeypatch.setattr(side_streams_mod, "streams_on", lambda device, purposes: ())
+    policy = SimpleNamespace(decode=SimpleNamespace(index_side_stream=True))
+
+    class _FakeSession:
+        def __init__(self):
+            self.added = []
+            self.skip_seed = None
+
+        def add_auxiliary_streams(self, streams):
+            self.added.append(tuple(streams))
+
+        def set_skip_arena_aux_cublas_seed(self, skip: bool):
+            self.skip_seed = bool(skip)
+
+    native_session = _FakeSession()
+    _register_cublas_auxiliary_streams(native_session, torch.device("cpu"), policy=policy, is_solodspark=False)
+    assert native_session.skip_seed is True
+
+    solodspark_session = _FakeSession()
+    _register_cublas_auxiliary_streams(solodspark_session, torch.device("cpu"), policy=policy, is_solodspark=True)
+    assert solodspark_session.skip_seed is None
+
+
+def test_preparation_config_normalizes_bf16_draft_head_quantization_to_none(tmp_path):
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+    from ignition.parameters import SpeculationParameters
+
+    params = replace(
+        RECIPE.parameters,
+        speculation=SpeculationParameters(
+            method="solodspark",
+            draft_tokens=7,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+        ),
+        solodspark_checkpoint=str(tmp_path),
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="bf16"),
+    )
+    cfg = PreparationConfig(parameters=params)
+    assert cfg.draft_head_quantization is None
+
+    params_nvfp4 = replace(
+        params,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4"),
+    )
+    assert PreparationConfig(parameters=params_nvfp4).draft_head_quantization == "nvfp4"

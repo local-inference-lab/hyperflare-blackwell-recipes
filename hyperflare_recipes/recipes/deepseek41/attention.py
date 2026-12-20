@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib
 import inspect
+import itertools
 import os
+import weakref
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
@@ -26,7 +29,7 @@ from hyperflare_recipes.components.attention_output import (
     PreparedGroupedOutputProjection,
     supports_wo_prequantized_out,
 )
-from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards
+from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards, order_barrier
 from hyperflare_recipes.components.compressed_mla import (
     PreparedCompressedCacheWriter,
     PreparedCompressedMLA,
@@ -55,6 +58,7 @@ from hyperflare_recipes.components.mxfp4_indexer import (
     PreparedMXFP4Indexer,
     _quantize as _index_quantize,
     _quantize_with_rope as _index_quantize_rope,
+    _write as _index_cache_write,
     quantize_q_mxfp4_with_rope,
     supports_mxfp4_request_ids,
     supports_wide_mxfp4_indexer,
@@ -62,12 +66,35 @@ from hyperflare_recipes.components.mxfp4_indexer import (
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.projection_overlap import (
     ConcurrentAttentionAux,
+    _run_encoded_with_rope,
+    _run_mxfp8_with_rope,
     register_tc_gemv_rope,
     run_mxfp8_projection_rope,
 )
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.rotary import CompressedRotary as Rotary, PreparedRotaryAngles  # noqa: F401
-from hyperflare_recipes.components.window_indices import PreparedWindowIndices, WindowIndices
+from typing import Any
+from hyperflare_recipes.components.dual_bf16_gemv import (
+    PreparedDualBf16Projection,
+    dual_bf16_gemv_supported,
+)
+from hyperflare_recipes.components.tree_ancestor_selection import (
+    TreeGlobalKVGeometry,
+    _build_tree_global_kv_geometry,
+    _gather_tree_ratio2_pairs_kernel,
+    _merge_tree_ancestors_into_selected,
+    _pin_tree_candidates,
+    _run_selector_with_scores,
+)
+from hyperflare_recipes.components.tree_kv_commit import (
+    _TreeStageRecord,
+    _commit_tree_global_kv_kernel,
+    commit_tree_global_kv_batched6,
+)
+from hyperflare_recipes.components.window_indices import (
+    PreparedWindowIndices,
+    WindowIndices,
+)
 from ignition.components.state import gather_rows, gather_rows_three, save_hidden
 from ignition.preparation.aot import rebase_view
 from ignition.preparation.examples import declaration_tensor
@@ -342,6 +369,48 @@ class CompressionGeometry:
     position: torch.Tensor
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 @dataclass(frozen=True)
 class AttentionGeometry(WindowIndices):
     position: torch.Tensor
@@ -351,9 +420,16 @@ class AttentionGeometry(WindowIndices):
     image_mask: torch.Tensor | None = None
     pre_mix: torch.Tensor | None = None
     raw_positions: torch.Tensor | None = None
+    tree_parents: torch.Tensor | None = None
+    tree_plans: dict | None = None
 
     def compressed(self, ratio):
         return self.ratios[ratio]
+
+    def tree_plan(self, ratio):
+        if self.tree_plans is None:
+            return None
+        return self.tree_plans[ratio]
 
 
 @triton.jit
@@ -668,7 +744,8 @@ class AttentionIndices(PreparedWindowIndices):
 
     def __call__(self, metadata, visible=None, replay_start=None, *,
                  emit_image_mask: bool = False, emit_pre_mix: bool = False,
-                 emit_raw_positions: bool = False):
+                 emit_raw_positions: bool = False,
+                 tree_parents=None, scratch_page_id: int = -1):
         m = metadata
         n = int(m.positions.numel())
         keys = set(self.angles)
@@ -690,6 +767,7 @@ class AttentionIndices(PreparedWindowIndices):
             and self.mode in ("decode", "verify", "draft")
             and visible is None
             and replay_start is None
+            and tree_parents is None
             and 0 < n <= 512
             and self.width <= 512
             and m.positions.is_cuda
@@ -783,42 +861,79 @@ class AttentionIndices(PreparedWindowIndices):
                 image_mask=img_mask, pre_mix=pre_mix, raw_positions=raw_pos,
             )
 
-        window = super().__call__(metadata, visible=visible, replay_start=replay_start)
+        window = super().__call__(
+            metadata,
+            visible=visible,
+            replay_start=replay_start,
+            tree_parents=tree_parents,
+        )
         live, position = m.positions >= 0, m.positions.clamp_min(0)
         ratios = {}
-        if self.ratio_ids:
-            pages = m.page_table[m.requests, (position // PAGE_TOKENS).clamp(max=m.page_table.shape[1] - 1)]
+        tree_plans = None
         snapshot = getattr(torch.ops.flare, "snapshot", None)
         snap = snapshot if snapshot is not None else (lambda t: t)
-        for ratio in self.ratio_ids:
-            lengths = torch.where(live, (position + 1) // ratio, 0).to(torch.int32)
-            ratios[ratio] = CompressionGeometry(
-                lengths=snap(lengths),
-                index_lengths=snap(lengths.clamp(max=512)),
-                active_width=snap(lengths.amax().view(1)),
-                slots=snap(torch.where(live, pages.long() * (PAGE_TOKENS // ratio) + (position % PAGE_TOKENS) // ratio, -1)),
-                position=snap((position + 1) // ratio * ratio - ratio),
-            )
-        slots, lengths, position = snap(window.window_slots), snap(window.window_lengths), snap(position)
-        if can_fuse_angles and position.is_cuda:
-            o_u = torch.empty((n, 64), dtype=torch.float32, device=position.device)
-            o_c0 = torch.empty((n, 64), dtype=torch.float32, device=position.device)
-            o_c2 = torch.empty((n, 64), dtype=torch.float32, device=position.device)
-            torch.library.wrap_triton(_angles_3_split_kernel)[(n,)](
-                position, self.angles[(False, 0)].frequencies, self.angles[(True, 0)].frequencies,
-                o_u, o_c0, o_c2, ZERO_STACK=self.angles3_zero_stack, num_warps=1)
-            angles = {(False, 0): o_u, (True, 0): o_c0, (True, 2): o_c2}
-            if (True, 1) in keys:
-                angles[(True, 1)] = o_c0
-            angles_realized = True
-        else:
-            angles = {key: operation(position if key[1] == 0 else ratios[key[1]].position)
-                      for key, operation in self.angles.items()}
+        if tree_parents is not None and self.ratio_ids:
+            tree_plans = {
+                ratio: _build_tree_global_kv_geometry(
+                    m,
+                    ratio=ratio,
+                    tree_parents=tree_parents,
+                    scratch_page_id=scratch_page_id,
+                )
+                for ratio in self.ratio_ids
+            }
+            for ratio, plan in tree_plans.items():
+                ratios[ratio] = CompressionGeometry(
+                    lengths=plan.committed_lengths,
+                    index_lengths=plan.merged_index_lengths,
+                    active_width=plan.active_width,
+                    slots=plan.physical_slots,
+                    position=plan.comp_pos,
+                )
+            slots, lengths, position = window.window_slots, window.window_lengths, position
+            angles = {
+                key: operation(position if key[1] == 0 else tree_plans[key[1]].comp_pos)
+                for key, operation in self.angles.items()
+            }
+            tree_plans = {
+                ratio: replace(plan, comp_angles=angles.get((True, ratio)))
+                for ratio, plan in tree_plans.items()
+            }
             angles_realized = False
+        else:
+            if self.ratio_ids:
+                pages = m.page_table[m.requests, (position // PAGE_TOKENS).clamp(max=m.page_table.shape[1] - 1)]
+            for ratio in self.ratio_ids:
+                lengths = torch.where(live, (position + 1) // ratio, 0).to(torch.int32)
+                ratios[ratio] = CompressionGeometry(
+                    lengths=snap(lengths),
+                    index_lengths=snap(lengths.clamp(max=512)),
+                    active_width=snap(lengths.amax().view(1)),
+                    slots=snap(torch.where(live, pages.long() * (PAGE_TOKENS // ratio) + (position % PAGE_TOKENS) // ratio, -1)),
+                    position=snap((position + 1) // ratio * ratio - ratio),
+                )
+            slots, lengths, position = snap(window.window_slots), snap(window.window_lengths), snap(position)
+            if can_fuse_angles and position.is_cuda:
+                o_u = torch.empty((n, 64), dtype=torch.float32, device=position.device)
+                o_c0 = torch.empty((n, 64), dtype=torch.float32, device=position.device)
+                o_c2 = torch.empty((n, 64), dtype=torch.float32, device=position.device)
+                torch.library.wrap_triton(_angles_3_split_kernel)[(n,)](
+                    position, self.angles[(False, 0)].frequencies, self.angles[(True, 0)].frequencies,
+                    o_u, o_c0, o_c2, ZERO_STACK=self.angles3_zero_stack, num_warps=1)
+                angles = {(False, 0): o_u, (True, 0): o_c0, (True, 2): o_c2}
+                if (True, 1) in keys:
+                    angles[(True, 1)] = o_c0
+                angles_realized = True
+            else:
+                angles = {key: operation(position if key[1] == 0 else ratios[key[1]].position)
+                          for key, operation in self.angles.items()}
+                angles_realized = False
         return AttentionGeometry(
             slots, window.window_indices, lengths,
             window.window_page_size, position, ratios, angles,
             angles_realized=angles_realized,
+            tree_parents=tree_parents,
+            tree_plans=tree_plans,
         )
 
 
@@ -1873,10 +1988,11 @@ class PreparedCompressor:
     def __init__(self, layer, weights, source, metadata, pool, slots, *, session, name,
                  deferred=False, examples=None, proj_tokens=None, compress_tokens=None,
                  row_shard=False, runtime=None, coordinator=None, workspace=None,
-                 gate_plan_override=None, skip_deferred_commit=True):
+                 gate_plan_override=None, skip_deferred_commit=True, tree_verify=False):
         self.pool, self.layer = pool, layer
         self.weight = weights["norm"]
         self.deferred = deferred
+        self.tree_verify = bool(tree_verify)
         ratio = pool.config.text["compress_ratios"][layer]
         self.ratio = ratio
         if ratio == 2:
@@ -1929,61 +2045,29 @@ class PreparedCompressor:
         )
         self._dual_proj = None
         self._dual_program = None
-        use_dual_proj = False
-        if (
+        use_dual_proj = (
             ratio == 2
             and not row_shard
             and gate_plan_override is None
-            and 1 <= p_tokens <= 32
-            and source.shape[1] % 64 == 0
-            and device.type == "cuda"
-            and not sm103_projection.is_sm103(device)
-            and source.dtype == torch.bfloat16
-            and isinstance(weights["values"], torch.Tensor)
-            and isinstance(weights["gates"], torch.Tensor)
-            and weights["values"].dtype == torch.bfloat16
-            and weights["gates"].dtype == torch.bfloat16
-            and weights["values"].is_contiguous()
-            and weights["gates"].is_contiguous()
-            and weights["values"].data_ptr() % 16 == 0
-            and weights["gates"].data_ptr() % 16 == 0
-        ):
-            bf16_gemv_mod = importlib.import_module("b12x.gemm.bf16_gemv")
-            use_dual_proj = bool(
-                getattr(bf16_gemv_mod, "DUAL_TC_SUPPORTS_FP32_OUT_A", False)
-                and hasattr(bf16_gemv_mod, "bf16_dual_gemv_out")
-            )
-        if use_dual_proj:
-            from b12x.gemm.bf16_gemv import (
-                compile_dual_tc_projection,
-                dual_tc_flags_numel,
-                dual_tc_scratch_numel,
-                dual_tc_split_k,
-            )
-
-            w_values = weights["values"]
-            w_gates = weights["gates"]
-            record_numeric_tensor(w_values)
-            record_numeric_tensor(w_gates)
-            n_a, hidden = int(w_values.shape[0]), int(w_values.shape[1])
-            n_b = int(w_gates.shape[0])
-            sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-            split_k = dual_tc_split_k(n_a, n_b, hidden, p_tokens, sm_count=sm_count)
-            flags = persistent_zeros((dual_tc_flags_numel(n_a, n_b),), torch.uint32, device)
-            # Precompile on the active CUDA context so native export captures the cubin.
-            self._dual_program = compile_dual_tc_projection(
-                int(device.index or 0), p_tokens, split_k, n_a, n_b, hidden, out_a_fp32=True
-            )
-            self._dual_proj = (
-                w_values,
-                w_gates,
-                flags,
-                n_a,
-                n_b,
+            and dual_bf16_gemv_supported(
+                device,
                 p_tokens,
-                split_k,
-                dual_tc_scratch_numel(n_a, n_b, p_tokens, split_k),
+                int(source.shape[1]),
+                weights["values"],
+                weights["gates"],
+                source_dtype=source.dtype,
+                out_a_fp32=True,
             )
+        )
+        if use_dual_proj:
+            dual_proj = PreparedDualBf16Projection(
+                weights["values"],
+                weights["gates"],
+                max_rows=p_tokens,
+                out_a_fp32=True,
+            )
+            self._dual_program = dual_proj.program
+            self._dual_proj = dual_proj.as_tuple()
             self.project_values = None
         else:
             self.project_values = UnquantizedProjection(
@@ -1997,6 +2081,10 @@ class PreparedCompressor:
             self.slots.fill_(-1)
         self.state_ids = persistent_copy(torch.arange(rows, dtype=torch.int64, device=device))
         record_numeric_tensor(self.state_ids)
+        self.num_requests_i32 = persistent_copy(torch.tensor([rows], dtype=torch.int32, device=device))
+        record_numeric_tensor(self.num_requests_i32)
+        self.token_iota = persistent_copy(torch.arange(c_tokens, dtype=torch.int32, device=device))
+        record_numeric_tensor(self.token_iota)
         self.arguments = dict(
             values=self.values, weight=weights["norm"], query_start_loc=metadata.query_start_loc,
             positions=metadata.starts, state_ids=self.state_ids, destination_slots=slots[:c_tokens],
@@ -2004,6 +2092,11 @@ class PreparedCompressor:
         )
         self.gates_gather = None
         self.cr_gates_gather = None
+        self.tree_stage_plan = None
+        self.tree_stage_skip_commit = False
+        self.tree_pair_qsl = None
+        self.tree_pair_state_ids = None
+        self.tree_pair_live = None
         if ratio == 2:
             self.gates = alloc(self.values.shape, self.values.dtype, "gates")
             self.local_gates = (
@@ -2062,6 +2155,61 @@ class PreparedCompressor:
             return PreparedCall(run=lambda: state.run(binding))
 
         declare(session, (self.plan.request(name=name, prepare_call=prepare),))
+        if self.tree_verify and ratio == 2:
+            self.tree_stage_skip_commit = bool(_ratio2_supports_skip_commit())
+            pair_tokens = 2 * c_tokens
+            self.tree_pair_qsl = persistent_copy(
+                torch.arange(0, pair_tokens + 1, 2, dtype=torch.int32, device=device)
+            )
+            self.tree_pair_state_ids = persistent_copy(
+                torch.arange(c_tokens, dtype=torch.int64, device=device)
+            )
+            self.tree_pair_live = persistent_copy(
+                torch.tensor([pair_tokens, c_tokens], dtype=torch.int32, device=device)
+            )
+            record_numeric_tensor(self.tree_pair_qsl)
+            record_numeric_tensor(self.tree_pair_state_ids)
+            record_numeric_tensor(self.tree_pair_live)
+            self.tree_stage_plan = mla_compress.plan(
+                mla_compress.Caps(
+                    device=device,
+                    max_tokens=pair_tokens,
+                    max_requests=c_tokens,
+                    max_states=c_tokens,
+                    ratio=2,
+                )
+            )
+
+            def prepare_tree_stage(state):
+                p_vals = torch.zeros((pair_tokens, 512), dtype=torch.float32, device=device)
+                p_gates = torch.zeros((pair_tokens, 512), dtype=torch.float32, device=device)
+                p_pos = torch.zeros((c_tokens,), dtype=torch.int64, device=device)
+                p_slots = torch.full((pair_tokens,), -1, dtype=torch.int64, device=device)
+                p_pv = torch.zeros((c_tokens, 512), dtype=torch.float32, device=device)
+                p_pg = torch.zeros((c_tokens, 512), dtype=torch.float32, device=device)
+                p_pp = torch.full((c_tokens,), -1, dtype=torch.int64, device=device)
+                p_out = torch.zeros((pair_tokens, 512), dtype=torch.bfloat16, device=device)
+                p_emit = torch.zeros((pair_tokens,), dtype=torch.bool, device=device)
+                p_eslots = torch.full((pair_tokens,), -1, dtype=torch.int64, device=device)
+                binding = state.bind(
+                    values=p_vals,
+                    gates=p_gates,
+                    weight=self.weight,
+                    query_start_loc=self.tree_pair_qsl,
+                    positions=p_pos,
+                    state_ids=self.tree_pair_state_ids,
+                    destination_slots=p_slots,
+                    live_counts=self.tree_pair_live,
+                    pending_values=p_pv,
+                    pending_gates=p_pg,
+                    pending_position=p_pp,
+                    out=p_out,
+                    emitted=p_emit,
+                    emitted_slots=p_eslots,
+                )
+                return PreparedCall(run=lambda: state.run(binding))
+
+            declare(session, (self.tree_stage_plan.request(name=f"{name}.tree_stage", prepare_call=prepare_tree_stage),))
 
     def functional(self, *, session):
         register_finalizer(session, self.release_examples)
@@ -2271,6 +2419,599 @@ class PreparedCompressor:
         tags = torch.where(position % 2 == 0, position, -1).view(-1, 1)
         save_hidden(tags, dst_position, m.state_rows, counts > 0)
 
+    def stage_tree(self, source, metadata, tree_plan: TreeGlobalKVGeometry):
+        """Project source rows and stage collision-free tree compressed latents without mutating committed state."""
+        from b12x.attention.mla_compress import run_ratio1 as _run_ratio1, run_ratio2 as _run_ratio2
+
+        m = metadata
+        total = source.shape[0]
+        device = source.device
+        if self.ratio == 2:
+            if self.tree_stage_plan is None:
+                raise RuntimeError("tree global KV staging requires PreparedCompressor(..., tree_verify=True)")
+            if getattr(self, "_dual_proj", None) is not None:
+                values, gates = self._run_dual_proj(source)
+            else:
+                gates = self.project_gates(source)
+                values = self.project_values(source)
+            pool_pv, pool_pg, _ = self._resolve_pending_views()
+            pair_values = torch.empty((2 * total, 512), dtype=torch.float32, device=device)
+            pair_gates = torch.empty((2 * total, 512), dtype=torch.float32, device=device)
+            pair_slots = torch.empty((2 * total,), dtype=torch.int64, device=device)
+            pair_starts = torch.empty((total,), dtype=torch.int64, device=device)
+            torch.library.wrap_triton(_gather_tree_ratio2_pairs_kernel)[(total,)](
+                values,
+                gates,
+                pool_pv,
+                pool_pg,
+                m.requests.contiguous(),
+                m.state_rows.contiguous(),
+                tree_plan.physical_slots.contiguous(),
+                tree_plan.pair_even_tok.contiguous(),
+                tree_plan.pair_use_pending.contiguous(),
+                tree_plan.comp_pos.contiguous(),
+                pair_values,
+                pair_gates,
+                pair_slots,
+                pair_starts,
+                VAL_STRIDE=values.stride(0),
+                GATE_STRIDE=gates.stride(0),
+                PV_STRIDE=pool_pv.stride(0),
+                PG_STRIDE=pool_pg.stride(0),
+                OUT_V_STRIDE=pair_values.stride(0),
+                OUT_G_STRIDE=pair_gates.stride(0),
+                DIM=512,
+                num_warps=4,
+            )
+            dummy_pv = torch.empty((total, 512), dtype=torch.float32, device=device)
+            dummy_pg = torch.empty((total, 512), dtype=torch.float32, device=device)
+            dummy_pp = torch.empty((total,), dtype=torch.int64, device=device)
+            out_pairs = torch.empty((2 * total, 512), dtype=torch.bfloat16, device=device)
+            emitted_pairs = torch.empty((2 * total,), dtype=torch.bool, device=device)
+            emitted_slots_pairs = torch.empty((2 * total,), dtype=torch.int64, device=device)
+            r2_kwargs = {"skip_commit": True} if getattr(self, "tree_stage_skip_commit", False) else {}
+            _run_ratio2(
+                self.tree_stage_plan.handle,
+                pair_values,
+                pair_gates,
+                self.weight,
+                self.tree_pair_qsl,
+                pair_starts,
+                self.tree_pair_state_ids,
+                pair_slots,
+                self.tree_pair_live,
+                dummy_pv,
+                dummy_pg,
+                dummy_pp,
+                out_pairs,
+                emitted_pairs,
+                emitted_slots_pairs,
+                **r2_kwargs,
+            )
+            latent = out_pairs[1::2].contiguous()
+            return latent, tree_plan.physical_slots, tree_plan.comp_pos, (values, gates)
+
+        values = self.project_values(source)
+        output = torch.empty((total, 512), dtype=torch.bfloat16, device=device)
+        emitted = torch.empty((total,), dtype=torch.bool, device=device)
+        emitted_slots = torch.empty((total,), dtype=torch.int64, device=device)
+        _run_ratio1(
+            self.plan.handle,
+            values,
+            self.weight,
+            m.query_start_loc,
+            m.starts,
+            self.state_ids,
+            tree_plan.physical_slots,
+            m.live_counts,
+            output,
+            emitted,
+            emitted_slots,
+        )
+        return output, emitted_slots, tree_plan.comp_pos, (values, None)
+
+    def commit_tree_pending(self, counts, values, gates, metadata, accepted_path):
+        """Commit ratio=2 terminal even-node pending state for an accepted tree path."""
+        if self.ratio != 2:
+            return
+        m = metadata
+        dest_values, dest_gates, dest_position = self._resolve_pending_views()
+        last_step = (counts.long() - 1).clamp(0, accepted_path.shape[1] - 1)
+        last_node = accepted_path.gather(1, last_step[:, None]).squeeze(1).long()
+        last = (m.query_start_loc[:-1].long() + last_node).clamp(0, values.shape[0] - 1)
+        position = m.starts.long() + counts.long() - 1
+        active = (counts > 0) & (m.state_rows > 0)
+        pending = active & ((position & 1) == 0)
+        for source, destination in ((values, dest_values), (gates, dest_gates)):
+            save_hidden(source[last], destination, m.state_rows, pending)
+        tags = torch.where((position & 1) == 0, position, -1).view(-1, 1)
+        save_hidden(tags, dest_position, m.state_rows, active)
+
+
+_TREE_STAGE_STREAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_tree_stage_stream(workspace: ScratchArena, session) -> torch.cuda.ExternalStream:
+    """Return a shared high-priority non-blocking side stream for tree global-KV staging."""
+    stream = _TREE_STAGE_STREAMS.get(workspace)
+    if stream is None:
+        from cuda.bindings import driver as cuda
+
+        with torch.cuda.device(workspace.device):
+            pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
+            if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
+                status, handle = cuda.cuStreamCreateWithPriority(
+                    cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
+                )
+            else:
+                status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"cannot create tree-stage overlap stream: {status}")
+            stream = torch.cuda.ExternalStream(int(handle), device=workspace.device)
+        weakref.finalize(stream, cuda.cuStreamDestroy, handle).atexit = False
+        _TREE_STAGE_STREAMS[workspace] = stream
+    add_streams = getattr(session, "add_auxiliary_streams", None)
+    if callable(add_streams):
+        add_streams(stream)
+    return stream
+
+
+def _supports_bf16_gemv_side_stream(proj) -> bool:
+    return (
+        isinstance(proj, UnquantizedProjection)
+        and proj.plan is not None
+        and not getattr(proj, "dense", False)
+        and not getattr(proj, "fused", False)
+        and proj.bias is None
+        and getattr(proj, "alpha", 1.0) == 1.0
+    )
+
+
+def _run_bf16_gemv_on_current_stream(source, weight, out, flags, plan_handle):
+    from b12x.preparation.types import plan_from_handle, require_prepared
+
+    require_prepared(plan_from_handle(plan_handle), "gemm.bf16_gemv", source.device).run(
+        source, weight, out=out, bias=None, flags=flags
+    )
+
+
+@torch.library.custom_op(
+    "flare::start_tree_stage_r2",
+    mutates_args=(
+        "values",
+        "gates",
+        "pair_values",
+        "pair_gates",
+        "pair_slots",
+        "pair_starts",
+        "dummy_pv",
+        "dummy_pg",
+        "dummy_pp",
+        "out_pairs",
+        "emitted_pairs",
+        "emitted_slots_pairs",
+        "latent",
+        "keys_raw",
+        "keys",
+        "gate_flags",
+        "val_flags",
+        "ik_flags",
+        "index_cache",
+        "latent_cache",
+    ),
+)
+def _start_tree_stage_r2(
+    source: torch.Tensor,
+    pool_pv: torch.Tensor,
+    pool_pg: torch.Tensor,
+    requests: torch.Tensor,
+    state_rows: torch.Tensor,
+    physical_slots: torch.Tensor,
+    pair_even_tok: torch.Tensor,
+    pair_use_pending: torch.Tensor,
+    comp_pos: torch.Tensor,
+    comp_angles: torch.Tensor,
+    tree_pair_qsl: torch.Tensor,
+    tree_pair_state_ids: torch.Tensor,
+    tree_pair_live: torch.Tensor,
+    gate_w: torch.Tensor,
+    val_w: torch.Tensor,
+    comp_norm_w: torch.Tensor,
+    ik_w: torch.Tensor,
+    index_norm_w: torch.Tensor,
+    gate_flags: torch.Tensor | None,
+    val_flags: torch.Tensor | None,
+    ik_flags: torch.Tensor | None,
+    values: torch.Tensor,
+    gates: torch.Tensor,
+    pair_values: torch.Tensor,
+    pair_gates: torch.Tensor,
+    pair_slots: torch.Tensor,
+    pair_starts: torch.Tensor,
+    dummy_pv: torch.Tensor,
+    dummy_pg: torch.Tensor,
+    dummy_pp: torch.Tensor,
+    out_pairs: torch.Tensor,
+    emitted_pairs: torch.Tensor,
+    emitted_slots_pairs: torch.Tensor,
+    latent: torch.Tensor,
+    keys_raw: torch.Tensor,
+    keys: torch.Tensor,
+    index_cache: torch.Tensor,
+    latent_cache: torch.Tensor,
+    gate_plan: int,
+    val_plan: int,
+    compress_plan: int,
+    ik_plan: int,
+    indexer_plan: int,
+    writer_plan: int,
+    eps: float,
+    write_index_cache: bool,
+    skip_commit: bool,
+    stream: int,
+) -> None:
+    from b12x.attention import compressed_sparse_mla as mla
+    from b12x.attention import dsa_indexer as dsa
+    from b12x.preparation.types import plan_from_handle
+
+    stage = torch.cuda.ExternalStream(stream, device=source.device)
+    stage.wait_stream(torch.cuda.current_stream(source.device))
+    with torch.cuda.stream(stage):
+        _run_bf16_gemv_on_current_stream(source, gate_w, gates, gate_flags, gate_plan)
+        _run_bf16_gemv_on_current_stream(source, val_w, values, val_flags, val_plan)
+        total = source.shape[0]
+        _gather_tree_ratio2_pairs_kernel[(total,)](
+            values,
+            gates,
+            pool_pv,
+            pool_pg,
+            requests,
+            state_rows,
+            physical_slots,
+            pair_even_tok,
+            pair_use_pending,
+            comp_pos,
+            pair_values,
+            pair_gates,
+            pair_slots,
+            pair_starts,
+            VAL_STRIDE=values.stride(0),
+            GATE_STRIDE=gates.stride(0),
+            PV_STRIDE=pool_pv.stride(0),
+            PG_STRIDE=pool_pg.stride(0),
+            OUT_V_STRIDE=pair_values.stride(0),
+            OUT_G_STRIDE=pair_gates.stride(0),
+            DIM=512,
+            num_warps=4,
+        )
+        binding = mla_compress.bind(
+            plan_from_handle(compress_plan),
+            values=pair_values,
+            gates=pair_gates,
+            weight=comp_norm_w,
+            query_start_loc=tree_pair_qsl,
+            positions=pair_starts,
+            state_ids=tree_pair_state_ids,
+            destination_slots=pair_slots,
+            live_counts=tree_pair_live,
+            pending_values=dummy_pv,
+            pending_gates=dummy_pg,
+            pending_position=dummy_pp,
+            out=out_pairs,
+            emitted=emitted_pairs,
+            emitted_slots=emitted_slots_pairs,
+        )
+        if skip_commit:
+            binding._state.run(binding, skip_commit=True)
+        else:
+            binding._state.run(binding)
+        latent.copy_(out_pairs[1::2])
+        _run_bf16_gemv_on_current_stream(latent, ik_w, keys_raw, ik_flags, ik_plan)
+        _index_norm_and_rotate_kernel[(total, 2)](
+            keys_raw, index_norm_w, comp_angles, keys, latent, eps, num_warps=4
+        )
+        if write_index_cache:
+            dsa.quantize_write_index_k_mxfp4(
+                plan_from_handle(indexer_plan),
+                keys,
+                index_k_cache=index_cache,
+                slot_mapping=physical_slots,
+            )
+        mla.write_cache(latent, latent_cache, physical_slots, plan=plan_from_handle(writer_plan))
+
+
+@_start_tree_stage_r2.register_fake
+def _fake_start_tree_stage_r2(
+    source, pool_pv, pool_pg, requests, state_rows, physical_slots, pair_even_tok, pair_use_pending,
+    comp_pos, comp_angles, tree_pair_qsl, tree_pair_state_ids, tree_pair_live,
+    gate_w, val_w, comp_norm_w, ik_w, index_norm_w, gate_flags, val_flags, ik_flags,
+    values, gates, pair_values, pair_gates, pair_slots, pair_starts,
+    dummy_pv, dummy_pg, dummy_pp, out_pairs, emitted_pairs, emitted_slots_pairs,
+    latent, keys_raw, keys, index_cache, latent_cache,
+    gate_plan, val_plan, compress_plan, ik_plan, indexer_plan, writer_plan, eps,
+    write_index_cache, skip_commit, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_tree_stage_r2_dual",
+    mutates_args=(
+        "values",
+        "gates",
+        "dual_scratch",
+        "dual_flags",
+        "pair_values",
+        "pair_gates",
+        "pair_slots",
+        "pair_starts",
+        "dummy_pv",
+        "dummy_pg",
+        "dummy_pp",
+        "out_pairs",
+        "emitted_pairs",
+        "emitted_slots_pairs",
+        "latent",
+        "keys_raw",
+        "keys",
+        "ik_flags",
+        "index_cache",
+        "latent_cache",
+    ),
+)
+def _start_tree_stage_r2_dual(
+    source: torch.Tensor,
+    pool_pv: torch.Tensor,
+    pool_pg: torch.Tensor,
+    requests: torch.Tensor,
+    state_rows: torch.Tensor,
+    physical_slots: torch.Tensor,
+    pair_even_tok: torch.Tensor,
+    pair_use_pending: torch.Tensor,
+    comp_pos: torch.Tensor,
+    comp_angles: torch.Tensor,
+    tree_pair_qsl: torch.Tensor,
+    tree_pair_state_ids: torch.Tensor,
+    tree_pair_live: torch.Tensor,
+    val_w: torch.Tensor,
+    gate_w: torch.Tensor,
+    comp_norm_w: torch.Tensor,
+    ik_w: torch.Tensor,
+    index_norm_w: torch.Tensor,
+    dual_scratch: torch.Tensor,
+    dual_flags: torch.Tensor,
+    ik_flags: torch.Tensor | None,
+    values: torch.Tensor,
+    gates: torch.Tensor,
+    pair_values: torch.Tensor,
+    pair_gates: torch.Tensor,
+    pair_slots: torch.Tensor,
+    pair_starts: torch.Tensor,
+    dummy_pv: torch.Tensor,
+    dummy_pg: torch.Tensor,
+    dummy_pp: torch.Tensor,
+    out_pairs: torch.Tensor,
+    emitted_pairs: torch.Tensor,
+    emitted_slots_pairs: torch.Tensor,
+    latent: torch.Tensor,
+    keys_raw: torch.Tensor,
+    keys: torch.Tensor,
+    index_cache: torch.Tensor,
+    latent_cache: torch.Tensor,
+    dual_max_rows: int,
+    dual_split_k: int,
+    compress_plan: int,
+    ik_plan: int,
+    indexer_plan: int,
+    writer_plan: int,
+    eps: float,
+    write_index_cache: bool,
+    skip_commit: bool,
+    stream: int,
+) -> None:
+    from b12x.attention import compressed_sparse_mla as mla
+    from b12x.attention import dsa_indexer as dsa
+    from b12x.gemm.bf16_gemv import bf16_dual_gemv_out
+    from b12x.preparation.types import plan_from_handle
+
+    stage = torch.cuda.ExternalStream(stream, device=source.device)
+    stage.wait_stream(torch.cuda.current_stream(source.device))
+    with torch.cuda.stream(stage):
+        bf16_dual_gemv_out(
+            source, val_w, gate_w, values, gates, dual_scratch, dual_flags, dual_max_rows, dual_split_k
+        )
+        total = source.shape[0]
+        _gather_tree_ratio2_pairs_kernel[(total,)](
+            values,
+            gates,
+            pool_pv,
+            pool_pg,
+            requests,
+            state_rows,
+            physical_slots,
+            pair_even_tok,
+            pair_use_pending,
+            comp_pos,
+            pair_values,
+            pair_gates,
+            pair_slots,
+            pair_starts,
+            VAL_STRIDE=values.stride(0),
+            GATE_STRIDE=gates.stride(0),
+            PV_STRIDE=pool_pv.stride(0),
+            PG_STRIDE=pool_pg.stride(0),
+            OUT_V_STRIDE=pair_values.stride(0),
+            OUT_G_STRIDE=pair_gates.stride(0),
+            DIM=512,
+            num_warps=4,
+        )
+        binding = mla_compress.bind(
+            plan_from_handle(compress_plan),
+            values=pair_values,
+            gates=pair_gates,
+            weight=comp_norm_w,
+            query_start_loc=tree_pair_qsl,
+            positions=pair_starts,
+            state_ids=tree_pair_state_ids,
+            destination_slots=pair_slots,
+            live_counts=tree_pair_live,
+            pending_values=dummy_pv,
+            pending_gates=dummy_pg,
+            pending_position=dummy_pp,
+            out=out_pairs,
+            emitted=emitted_pairs,
+            emitted_slots=emitted_slots_pairs,
+        )
+        if skip_commit:
+            binding._state.run(binding, skip_commit=True)
+        else:
+            binding._state.run(binding)
+        latent.copy_(out_pairs[1::2])
+        _run_bf16_gemv_on_current_stream(latent, ik_w, keys_raw, ik_flags, ik_plan)
+        _index_norm_and_rotate_kernel[(total, 2)](
+            keys_raw, index_norm_w, comp_angles, keys, latent, eps, num_warps=4
+        )
+        if write_index_cache:
+            dsa.quantize_write_index_k_mxfp4(
+                plan_from_handle(indexer_plan),
+                keys,
+                index_k_cache=index_cache,
+                slot_mapping=physical_slots,
+            )
+        mla.write_cache(latent, latent_cache, physical_slots, plan=plan_from_handle(writer_plan))
+
+
+@_start_tree_stage_r2_dual.register_fake
+def _fake_start_tree_stage_r2_dual(
+    source, pool_pv, pool_pg, requests, state_rows, physical_slots, pair_even_tok, pair_use_pending,
+    comp_pos, comp_angles, tree_pair_qsl, tree_pair_state_ids, tree_pair_live,
+    val_w, gate_w, comp_norm_w, ik_w, index_norm_w, dual_scratch, dual_flags, ik_flags,
+    values, gates, pair_values, pair_gates, pair_slots, pair_starts,
+    dummy_pv, dummy_pg, dummy_pp, out_pairs, emitted_pairs, emitted_slots_pairs,
+    latent, keys_raw, keys, index_cache, latent_cache,
+    dual_max_rows, dual_split_k, compress_plan, ik_plan, indexer_plan, writer_plan, eps,
+    write_index_cache, skip_commit, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_tree_stage_r1",
+    mutates_args=(
+        "values",
+        "latent",
+        "emitted",
+        "emitted_slots",
+        "keys_raw",
+        "keys",
+        "val_flags",
+        "ik_flags",
+        "index_cache",
+        "latent_cache",
+    ),
+)
+def _start_tree_stage_r1(
+    source: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    starts: torch.Tensor,
+    state_ids: torch.Tensor,
+    physical_slots: torch.Tensor,
+    live_counts: torch.Tensor,
+    comp_angles: torch.Tensor,
+    val_w: torch.Tensor,
+    comp_norm_w: torch.Tensor,
+    ik_w: torch.Tensor,
+    index_norm_w: torch.Tensor,
+    val_flags: torch.Tensor | None,
+    ik_flags: torch.Tensor | None,
+    values: torch.Tensor,
+    latent: torch.Tensor,
+    emitted: torch.Tensor,
+    emitted_slots: torch.Tensor,
+    keys_raw: torch.Tensor,
+    keys: torch.Tensor,
+    index_cache: torch.Tensor,
+    latent_cache: torch.Tensor,
+    val_plan: int,
+    compress_plan: int,
+    ik_plan: int,
+    indexer_plan: int,
+    writer_plan: int,
+    eps: float,
+    write_index_cache: bool,
+    stream: int,
+) -> None:
+    from b12x.attention import compressed_sparse_mla as mla
+    from b12x.attention import dsa_indexer as dsa
+    from b12x.preparation.types import plan_from_handle
+
+    stage = torch.cuda.ExternalStream(stream, device=source.device)
+    stage.wait_stream(torch.cuda.current_stream(source.device))
+    with torch.cuda.stream(stage):
+        _run_bf16_gemv_on_current_stream(source, val_w, values, val_flags, val_plan)
+        binding = mla_compress.bind(
+            plan_from_handle(compress_plan),
+            values=values,
+            weight=comp_norm_w,
+            query_start_loc=query_start_loc,
+            positions=starts,
+            state_ids=state_ids,
+            destination_slots=physical_slots,
+            live_counts=live_counts,
+            out=latent,
+            emitted=emitted,
+            emitted_slots=emitted_slots,
+        )
+        binding._state.run(binding)
+        _run_bf16_gemv_on_current_stream(latent, ik_w, keys_raw, ik_flags, ik_plan)
+        _index_norm_and_rotate_kernel[(source.shape[0], 2)](
+            keys_raw, index_norm_w, comp_angles, keys, latent, eps, num_warps=4
+        )
+        if write_index_cache:
+            dsa.quantize_write_index_k_mxfp4(
+                plan_from_handle(indexer_plan),
+                keys,
+                index_k_cache=index_cache,
+                slot_mapping=emitted_slots,
+            )
+        mla.write_cache(latent, latent_cache, emitted_slots, plan=plan_from_handle(writer_plan))
+
+
+@_start_tree_stage_r1.register_fake
+def _fake_start_tree_stage_r1(
+    source, query_start_loc, starts, state_ids, physical_slots, live_counts, comp_angles,
+    val_w, comp_norm_w, ik_w, index_norm_w, val_flags, ik_flags,
+    values, latent, emitted, emitted_slots, keys_raw, keys, index_cache, latent_cache,
+    val_plan, compress_plan, ik_plan, indexer_plan, writer_plan, eps,
+    write_index_cache, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_tree_stage",
+    mutates_args=("live_bufs", "index_cache", "latent_cache"),
+)
+def _join_tree_stage(
+    source: torch.Tensor,
+    dependency: torch.Tensor,
+    live_bufs: list[torch.Tensor],
+    read_bufs: list[torch.Tensor],
+    index_cache: torch.Tensor,
+    latent_cache: torch.Tensor,
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(source.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=source.device)
+    )
+
+
+@_join_tree_stage.register_fake
+def _fake_join_tree_stage(
+    source, dependency, live_bufs, read_bufs, index_cache, latent_cache, stream
+):
+    pass
+
 
 class PreparedGlobalKV:
     """Project and store every source row before decoder queries are packed."""
@@ -2280,7 +3021,8 @@ class PreparedGlobalKV:
                  proj_tokens=None, compress_tokens=None,
                  row_shard=False, runtime=None, coordinator=None, workspace=None,
                  gate_plan_override=None,
-                 fuse_index_k_quant: bool = True, fuse_index_latent_cache: bool = True):
+                 fuse_index_k_quant: bool = True, fuse_index_latent_cache: bool = True,
+                 tree_verify=False):
         self.rotary = rotary
         self.ratio = pool.config.text["compress_ratios"][layer]
         self.fuse_index_k_quant = bool(fuse_index_k_quant)
@@ -2296,7 +3038,7 @@ class PreparedGlobalKV:
             session=session, name=f"{name}.compress", deferred=deferred,
             examples=examples, proj_tokens=proj_tokens, compress_tokens=compress_tokens,
             row_shard=row_shard, runtime=runtime, coordinator=coordinator, workspace=workspace,
-            gate_plan_override=gate_plan_override,
+            gate_plan_override=gate_plan_override, tree_verify=tree_verify,
         )
         self.index_key = UnquantizedProjection(
             self.compressor.output, weights["index_k"],
@@ -2320,11 +3062,393 @@ class PreparedGlobalKV:
         result = [self.compressor.plan, self.index_key.plan, self.writer.plan]
         if getattr(self.compressor, "project_values", None) is not None:
             result.insert(0, self.compressor.project_values.plan)
+        if getattr(self.compressor, "tree_stage_plan", None) is not None:
+            result.append(self.compressor.tree_stage_plan)
         if self.index_norm is not None:
             result.append(self.index_norm.plan)
         if getattr(self.compressor, "project_gates", None) is not None:
             result.append(self.compressor.project_gates.plan)
         return tuple(p for p in result if p is not None)
+
+    def supports_side_stream_tree_stage(self) -> bool:
+        """Return True when ``stage_tree`` can execute asynchronously via ``start_stage_tree``."""
+        comp = self.compressor
+        if not comp.tree_verify or self.angles is None or not self.angles.split or self.index_norm is not None:
+            return False
+        if not _supports_bf16_gemv_side_stream(self.index_key):
+            return False
+        if self.ratio == 2:
+            if comp.tree_stage_plan is None:
+                return False
+            if getattr(comp, "_dual_proj", None) is not None:
+                return True
+            return _supports_bf16_gemv_side_stream(comp.project_values) and _supports_bf16_gemv_side_stream(comp.project_gates)
+        return comp.plan is not None and _supports_bf16_gemv_side_stream(comp.project_values)
+
+    def _rotate_and_write(self, latent, slots, comp_pos, indexer, *, comp_angles=None):
+        keys_raw = self.index_key(latent)
+        if self.angles is not None and self.angles.split:
+            if comp_angles is None:
+                comp_angles = self.angles(comp_pos)
+            keys = _index_norm_and_rotate(keys_raw, self.index_norm_weight, latent, comp_angles, self.eps)
+            if indexer is not None:
+                indexer.write_keys(keys, slots)
+        elif self.angles is not None:
+            if comp_angles is None:
+                comp_angles = self.angles(comp_pos)
+            keys = self.index_norm(keys_raw)
+            self.angles.apply(keys, comp_angles)
+            if indexer is not None:
+                indexer.write_keys(keys, slots)
+            self.angles.apply(latent, comp_angles)
+        else:
+            keys = torch.empty_like(keys_raw) if self.index_norm is None else self.index_norm(keys_raw)
+            if self.index_norm is None:
+                normalize(keys_raw, self.index_norm_weight, keys, self.eps)
+            self.rotary.apply(keys, comp_pos, compressed=True)
+            if indexer is not None:
+                indexer.write_keys(keys, slots)
+            self.rotary.apply(latent, comp_pos, compressed=True)
+        self.writer(latent, slots)
+
+    def stage_tree(self, source, indexer, metadata, tree_plan: TreeGlobalKVGeometry) -> _TreeStageRecord:
+        """Stage read-only tree global KV into free staging slots without mutating committed pages."""
+        latent, slots, comp_pos, (values, gates) = self.compressor.stage_tree(source, metadata, tree_plan)
+        self._rotate_and_write(latent, slots, comp_pos, indexer, comp_angles=tree_plan.comp_angles)
+        return _TreeStageRecord(values=values, gates=gates, stage_physical_slots=slots)
+
+    def start_stage_tree(
+        self,
+        source: torch.Tensor,
+        indexer: PreparedMXFP4Indexer,
+        metadata,
+        tree_plan: TreeGlobalKVGeometry,
+        *,
+        stream_handle: int,
+        anchors: tuple[torch.Tensor, ...] = (),
+    ):
+        """Launch read-only tree global-KV staging on an auxiliary stream to overlap with primary selection."""
+        comp = self.compressor
+        m = metadata
+        total = source.shape[0]
+        device = source.device
+        comp_angles = tree_plan.comp_angles if tree_plan.comp_angles is not None else self.angles(tree_plan.comp_pos)
+        phys_slots = tree_plan.physical_slots.contiguous()
+        keys_raw = self.index_key.allocate(device)
+        keys = torch.empty((total, 128), dtype=torch.bfloat16, device=device)
+        val_flags = getattr(comp.project_values, "persistent_flags", None)
+        ik_flags = getattr(self.index_key, "persistent_flags", None)
+        write_index_cache = bool(tree_plan.uses_scratch_page)
+
+        if self.ratio == 2:
+            pool_pv, pool_pg, _ = comp._resolve_pending_views()
+            pair_values = torch.empty((2 * total, 512), dtype=torch.float32, device=device)
+            pair_gates = torch.empty((2 * total, 512), dtype=torch.float32, device=device)
+            pair_slots = torch.empty((2 * total,), dtype=torch.int64, device=device)
+            pair_starts = torch.empty((total,), dtype=torch.int64, device=device)
+            dummy_pv = torch.empty((total, 512), dtype=torch.float32, device=device)
+            dummy_pg = torch.empty((total, 512), dtype=torch.float32, device=device)
+            dummy_pp = torch.empty((total,), dtype=torch.int64, device=device)
+            out_pairs = torch.empty((2 * total, 512), dtype=torch.bfloat16, device=device)
+            emitted_pairs = torch.empty((2 * total,), dtype=torch.bool, device=device)
+            emitted_slots_pairs = torch.empty((2 * total,), dtype=torch.int64, device=device)
+            latent = torch.empty((total, 512), dtype=torch.bfloat16, device=device)
+            req_c = m.requests.contiguous()
+            srow_c = m.state_rows.contiguous()
+            pe_c = tree_plan.pair_even_tok.contiguous()
+            pup_c = tree_plan.pair_use_pending.contiguous()
+            cp_c = tree_plan.comp_pos.contiguous()
+            skip_commit = bool(getattr(comp, "tree_stage_skip_commit", False))
+            dual_proj = getattr(comp, "_dual_proj", None)
+            if dual_proj is not None:
+                w_values, w_gates, dual_flags, n_a, n_b, dual_max_rows, dual_split_k, dual_scratch_numel = dual_proj
+                if total > dual_max_rows:
+                    raise ValueError(
+                        f"dual tree compressor projection received {total} rows, exceeding prepared max_rows={dual_max_rows}"
+                    )
+                values = torch.empty((total, n_a), dtype=torch.float32, device=device)
+                gates = torch.empty((total, n_b), dtype=torch.float32, device=device)
+                dual_scratch = torch.empty((dual_scratch_numel,), dtype=torch.float32, device=device)
+                _start_tree_stage_r2_dual(
+                    source,
+                    pool_pv,
+                    pool_pg,
+                    req_c,
+                    srow_c,
+                    phys_slots,
+                    pe_c,
+                    pup_c,
+                    cp_c,
+                    comp_angles,
+                    comp.tree_pair_qsl,
+                    comp.tree_pair_state_ids,
+                    comp.tree_pair_live,
+                    w_values,
+                    w_gates,
+                    comp.weight,
+                    self.index_key.weight,
+                    self.index_norm_weight,
+                    dual_scratch,
+                    dual_flags,
+                    ik_flags,
+                    values,
+                    gates,
+                    pair_values,
+                    pair_gates,
+                    pair_slots,
+                    pair_starts,
+                    dummy_pv,
+                    dummy_pg,
+                    dummy_pp,
+                    out_pairs,
+                    emitted_pairs,
+                    emitted_slots_pairs,
+                    latent,
+                    keys_raw,
+                    keys,
+                    indexer.cache,
+                    self.writer.cache,
+                    dual_max_rows,
+                    dual_split_k,
+                    comp.tree_stage_plan.handle,
+                    self.index_key.plan.handle,
+                    indexer.plan.handle,
+                    self.writer.plan.handle,
+                    float(self.eps),
+                    write_index_cache,
+                    skip_commit,
+                    stream_handle,
+                )
+                live_bufs = [
+                    values, gates, dual_scratch, pair_values, pair_gates, pair_slots, pair_starts,
+                    dummy_pv, dummy_pg, dummy_pp, out_pairs, emitted_pairs, emitted_slots_pairs,
+                    latent, keys_raw, keys,
+                ]
+            else:
+                gates = comp.project_gates.allocate(device)
+                values = comp.project_values.allocate(device)
+                gate_flags = getattr(comp.project_gates, "persistent_flags", None)
+                _start_tree_stage_r2(
+                    source,
+                    pool_pv,
+                    pool_pg,
+                    req_c,
+                    srow_c,
+                    phys_slots,
+                    pe_c,
+                    pup_c,
+                    cp_c,
+                    comp_angles,
+                    comp.tree_pair_qsl,
+                    comp.tree_pair_state_ids,
+                    comp.tree_pair_live,
+                    comp.project_gates.weight,
+                    comp.project_values.weight,
+                    comp.weight,
+                    self.index_key.weight,
+                    self.index_norm_weight,
+                    gate_flags,
+                    val_flags,
+                    ik_flags,
+                    values,
+                    gates,
+                    pair_values,
+                    pair_gates,
+                    pair_slots,
+                    pair_starts,
+                    dummy_pv,
+                    dummy_pg,
+                    dummy_pp,
+                    out_pairs,
+                    emitted_pairs,
+                    emitted_slots_pairs,
+                    latent,
+                    keys_raw,
+                    keys,
+                    indexer.cache,
+                    self.writer.cache,
+                    comp.project_gates.plan.handle,
+                    comp.project_values.plan.handle,
+                    comp.tree_stage_plan.handle,
+                    self.index_key.plan.handle,
+                    indexer.plan.handle,
+                    self.writer.plan.handle,
+                    float(self.eps),
+                    write_index_cache,
+                    skip_commit,
+                    stream_handle,
+                )
+                live_bufs = [
+                    values, gates, pair_values, pair_gates, pair_slots, pair_starts,
+                    dummy_pv, dummy_pg, dummy_pp, out_pairs, emitted_pairs, emitted_slots_pairs,
+                    latent, keys_raw, keys,
+                ]
+            stage_slots = phys_slots
+            read_bufs = [phys_slots, req_c, srow_c, pe_c, pup_c, cp_c, comp_angles]
+        else:
+            values = comp.project_values.allocate(device)
+            gates = None
+            latent = torch.empty((total, 512), dtype=torch.bfloat16, device=device)
+            emitted = torch.empty((total,), dtype=torch.bool, device=device)
+            emitted_slots = torch.empty((total,), dtype=torch.int64, device=device)
+            qsl_c = m.query_start_loc.contiguous()
+            starts_c = m.starts.contiguous()
+            live_c = m.live_counts.contiguous()
+            _start_tree_stage_r1(
+                source,
+                qsl_c,
+                starts_c,
+                comp.state_ids,
+                phys_slots,
+                live_c,
+                comp_angles,
+                comp.project_values.weight,
+                comp.weight,
+                self.index_key.weight,
+                self.index_norm_weight,
+                val_flags,
+                ik_flags,
+                values,
+                latent,
+                emitted,
+                emitted_slots,
+                keys_raw,
+                keys,
+                indexer.cache,
+                self.writer.cache,
+                comp.project_values.plan.handle,
+                comp.plan.handle,
+                self.index_key.plan.handle,
+                indexer.plan.handle,
+                self.writer.plan.handle,
+                float(self.eps),
+                write_index_cache,
+                stream_handle,
+            )
+            stage_slots = emitted_slots
+            live_bufs = [values, latent, emitted, emitted_slots, keys_raw, keys]
+            read_bufs = [phys_slots, qsl_c, starts_c, live_c, comp_angles]
+        order_barrier(source, [values])
+        for anchor in anchors:
+            order_barrier(anchor, [values])
+        return (
+            source, values, gates, stage_slots, live_bufs, read_bufs,
+            indexer.cache, self.writer.cache, stream_handle,
+            write_index_cache, keys, indexer.plan.handle,
+        )
+
+    def finish_stage_tree(self, pending, dependency: torch.Tensor) -> _TreeStageRecord:
+        """Join auxiliary tree global-KV staging back to the main stream before ancestor merge."""
+        (
+            source, values, gates, stage_slots, live_bufs, read_bufs,
+            index_cache, latent_cache, stream_handle,
+            write_index_cache, keys, indexer_plan_handle,
+        ) = pending
+        _join_tree_stage(source, dependency, live_bufs, read_bufs, index_cache, latent_cache, stream_handle)
+        if not write_index_cache:
+            _index_cache_write(keys, index_cache, stage_slots, indexer_plan_handle)
+        return _TreeStageRecord(values=values, gates=gates, stage_physical_slots=stage_slots)
+
+    def commit_tree_path(self, counts, records, indexer, metadata, accepted_path):
+        """Commit accepted tree-path records directly from staged pages and update ratio=2 carry."""
+        m = metadata
+        if not isinstance(records, _TreeStageRecord):
+            raise TypeError("commit_tree_path requires a staged record produced by stage_tree")
+        values = records.values
+        gates = records.gates
+        stage_slots = records.stage_physical_slots
+        latent_cache = self.writer.cache
+        has_indexer = indexer is not None
+        index_cache = indexer.cache if has_indexer else latent_cache
+        comp = self.compressor
+        rows = int(m.starts.numel())
+        max_path = int(accepted_path.shape[1])
+
+        if latent_cache.is_cuda:
+            if latent_cache.stride(-1) != 1 or latent_cache.stride(0) % 4 != 0:
+                raise ValueError("latent_page cache must be 4-byte aligned along page stride")
+            if has_indexer and (index_cache.stride(-1) != 1 or index_cache.stride(0) % 4 != 0):
+                raise ValueError("index_page cache must be 4-byte aligned along page stride")
+            lat_i32 = latent_cache.view(torch.int32)
+            idx_i32 = index_cache.view(torch.int32) if has_indexer else lat_i32
+            path_c = accepted_path.contiguous()
+            pt = m.page_table.contiguous()
+            has_pending = self.ratio == 2 and gates is not None
+            if has_pending:
+                dpv, dpg, dpp = comp._resolve_pending_views()
+                g_tensor = gates
+            else:
+                dpv = dpg = g_tensor = values
+                dpp = m.starts
+            torch.library.wrap_triton(_commit_tree_global_kv_kernel)[(rows,)](
+                lat_i32,
+                idx_i32,
+                stage_slots.contiguous(),
+                m.query_start_loc.contiguous(),
+                m.starts.contiguous(),
+                m.state_rows.contiguous(),
+                counts.contiguous(),
+                path_c,
+                pt,
+                values,
+                g_tensor,
+                dpv,
+                dpg,
+                dpp,
+                LAT_STRIDE_I32=lat_i32.stride(0),
+                IDX_STRIDE_I32=idx_i32.stride(0),
+                PATH_STRIDE=path_c.stride(0),
+                PT_STRIDE=pt.stride(0),
+                VAL_STRIDE=values.stride(0),
+                GATE_STRIDE=g_tensor.stride(0),
+                DPV_STRIDE=dpv.stride(0),
+                DPG_STRIDE=dpg.stride(0),
+                DPP_STRIDE=dpp.stride(0),
+                MAX_PATH=max_path,
+                MAX_BLOCKS=int(pt.shape[1]),
+                MAX_TOK=int(values.shape[0]) - 1,
+                RATIO=int(self.ratio),
+                HAS_INDEXER=has_indexer,
+                HAS_PENDING=has_pending,
+                num_warps=4,
+            )
+            return
+
+        rec_per_page = PAGE_TOKENS // int(self.ratio)
+        max_blocks = int(m.page_table.shape[1])
+        counts_l = counts.detach().cpu().tolist()
+        srows_l = m.state_rows.detach().cpu().tolist()
+        qsl_l = m.query_start_loc.detach().cpu().tolist()
+        starts_l = m.starts.detach().cpu().tolist()
+        path_l = accepted_path.detach().cpu().tolist()
+        pt_l = m.page_table.detach().cpu().tolist()
+        sslots_l = stage_slots.detach().cpu().tolist()
+        for req in range(rows):
+            cnt = int(counts_l[req])
+            srow = int(srows_l[req])
+            if cnt <= 0 or srow <= 0:
+                continue
+            q_beg = int(qsl_l[req])
+            start = int(starts_l[req])
+            for step in range(cnt):
+                pos = start + step
+                if self.ratio == 2 and (pos & 1) == 0:
+                    continue
+                src_tok = q_beg + int(path_l[req][step])
+                src_slot = int(sslots_l[src_tok])
+                dst_page = int(pt_l[req][min(pos // PAGE_TOKENS, max_blocks - 1)])
+                dst_slot = dst_page * rec_per_page + (pos % PAGE_TOKENS) // int(self.ratio) if dst_page >= 0 else -1
+                if src_slot >= 0 and dst_slot >= 0 and src_slot != dst_slot:
+                    sp, so = divmod(src_slot, rec_per_page)
+                    dp, do = divmod(dst_slot, rec_per_page)
+                    latent_cache[dp, do * 288 : (do + 1) * 288].copy_(latent_cache[sp, so * 288 : (so + 1) * 288])
+                    if has_indexer:
+                        index_cache[dp, do * 64 : (do + 1) * 64].copy_(index_cache[sp, so * 64 : (so + 1) * 64])
+                        s_base = rec_per_page * 64
+                        index_cache[dp, s_base + do * 4 : s_base + (do + 1) * 4].copy_(
+                            index_cache[sp, s_base + so * 4 : s_base + (so + 1) * 4]
+                        )
+        comp.commit_tree_pending(counts, values, gates, m, accepted_path)
 
     def run_half(self, values_half, gates_half, indexer, metadata, geometry, *,
                  half_idx, pending=None, angles=None):
@@ -2419,10 +3543,18 @@ class IndexSideChain:
 
     PURPOSE = "ds41-index"
 
-    def __init__(self, attention, device, *, run_selector_on_side: bool = True):
+    def __init__(
+        self,
+        attention,
+        device,
+        *,
+        run_selector_on_side: bool = True,
+        capture_scores: bool = False,
+    ):
         from hyperflare_recipes.components.side_streams import register
 
         self.attention = attention
+        self.capture_scores = bool(capture_scores)
         compressor = None if attention.global_kv is None else attention.global_kv.compressor
         self.compressor = (
             compressor
@@ -2541,9 +3673,15 @@ class IndexSideChain:
             candidates, candidate_counts, req_pages, query_start_loc, *shared_bases
         ) = inputs
         n_sel = len(attention.selectors)
-        index_query, workspace, index_weights, q_mxfp4_all, q_scales_all, selected = outputs[:6]
-        selector_scratches = outputs[6 : 6 + n_sel]
-        bases = outputs[6 + n_sel :]
+        if self.capture_scores:
+            index_query, workspace, index_weights, q_mxfp4_all, q_scales_all, selected, output_scores = outputs[:7]
+            selector_scratches = outputs[7 : 7 + n_sel]
+            bases = outputs[7 + n_sel :]
+        else:
+            index_query, workspace, index_weights, q_mxfp4_all, q_scales_all, selected = outputs[:6]
+            output_scores = None
+            selector_scratches = outputs[6 : 6 + n_sel]
+            bases = outputs[6 + n_sel :]
         iq_rows = self._run_query_core(
             query_low, source, angles, shared_bases,
             index_query, workspace, index_weights, q_mxfp4_all, q_scales_all, bases,
@@ -2568,6 +3706,7 @@ class IndexSideChain:
                 cache_lengths=lengths[first:last],
                 active_width=active_width,
                 output_indices=selected[first:last],
+                output_scores=None if output_scores is None else output_scores[first:last],
                 candidate_indices=candidates[first:last],
                 candidate_lengths=candidate_counts[first:last],
                 candidate_output=None,
@@ -2595,6 +3734,11 @@ class IndexSideChain:
         if self.selector_query_task is not None and selector_inputs is not None:
             pages, lengths, active_width, candidates, candidate_counts, req_pages, query_start_loc = selector_inputs
             selected = torch.empty((index_query.shape[0], 512), dtype=torch.int32, device=device)
+            score_outputs = (
+                [torch.empty((index_query.shape[0], 512), dtype=torch.float32, device=device)]
+                if self.capture_scores
+                else []
+            )
             selector_scratches = [
                 torch.empty(shape, dtype=dtype, device=device)
                 for sel in self.attention.selectors
@@ -2609,7 +3753,7 @@ class IndexSideChain:
             ]
             outputs = [
                 index_query, workspace, index_weights, *quant_outputs,
-                selected, *selector_scratches, *(bases or ()),
+                selected, *score_outputs, *selector_scratches, *(bases or ()),
             ]
             self.selector_query_task.launch(query_low, inputs, outputs)
             return source, gates, inputs, outputs
@@ -2632,6 +3776,8 @@ class IndexSideChain:
     def finish_selected(self, pending, dependency):
         _, _, inputs, outputs = pending
         self.selector_query_task.join(dependency, inputs, outputs)
+        if self.capture_scores:
+            return outputs[5], outputs[6]
         return outputs[5]
 
     def finish(self, pending, dependency):
@@ -2671,6 +3817,269 @@ def _commit_window(Staged, Window, State, Starts, Lengths, STRIDE: tl.constexpr,
         other=0,
     )
     tl.store(Window + row.to(tl.int64) * STRIDE + ((start + token) % 128) * 528 + offset, value, valid)
+
+
+@triton.jit
+def _commit_window_path(Staged, Window, State, Starts, Lengths, AcceptedPath,
+                        STRIDE: tl.constexpr, STAGED_STRIDE: tl.constexpr,
+                        PATH_STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    """Commit accepted non-contiguous tree staging slots into one layer's SWA ring."""
+    item = tl.program_id(0)
+    request = tl.program_id(1)
+    length = tl.load(Lengths + request).to(tl.int64)
+    start = tl.load(Starts + request).to(tl.int64)
+    row = tl.load(State + request).to(tl.int64)
+    step = tl.maximum(0, length - 128) + item
+    valid_step = (step < length) & (row > 0)
+    src_local = tl.load(AcceptedPath + request * PATH_STRIDE + step, mask=valid_step, other=0).to(tl.int64)
+    offset = tl.arange(0, BLOCK)
+    valid = valid_step & (offset < 528)
+    value = tl.load(Staged + request * STAGED_STRIDE + (128 + src_local) * 528 + offset, valid, other=0)
+    tl.store(Window + row * STRIDE + ((start + step) % 128) * 528 + offset, value, valid)
+
+
+
+
+
+
+
+
+_ATTN_AUX_INDEX_OWNERS: weakref.WeakValueDictionary[int, "_ConcurrentAttentionAuxIndexed"] = (
+    weakref.WeakValueDictionary()
+)
+_ATTN_AUX_INDEX_HANDLES = itertools.count(1)
+_ATTN_AUX_INDEX_EVENTS: dict[int, object] = {}
+
+
+@torch.library.custom_op(
+    "flare::start_attention_aux_indexed_fast",
+    mutates_args=("q_out", "iq_out", "iw_out", "packed_list", "scales_list", "iw_flags", "workspace"),
+)
+def _start_attn_aux_indexed_fast(
+    query_low: torch.Tensor, source: torch.Tensor,
+    layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
+    q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
+    q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
+    q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
+    iq_w: torch.Tensor, iq_s: torch.Tensor, iq_gain: torch.Tensor | None,
+    iq_act_scale: torch.Tensor | None, iq_scale_kind: int, iq_plan: int,
+    iw_w: torch.Tensor, iw_flags: torch.Tensor | None, iw_plan: int, iw_dense: bool, iw_alpha: float,
+    q_out: torch.Tensor, iq_out: torch.Tensor, iw_out: torch.Tensor,
+    packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
+    selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
+    workspace: torch.Tensor, q_head_dim: int, iq_head_dim: int, rope_dim: int,
+    iw_scale: float, stream: int, handle: int,
+) -> None:
+    from b12x.attention import dsa_indexer as dsa
+    from b12x.preparation.types import plan_from_handle, require_prepared
+    from hyperflare_recipes.components.sm103_projection import bf16_out
+
+    _ATTN_AUX_INDEX_EVENTS.pop(handle, None)
+    auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
+    with torch.cuda.stream(auxiliary):
+        _run_mxfp8_with_rope(
+            query_low, iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind,
+            iq_out, workspace, iq_plan, index_angles, iq_head_dim, rope_dim, auxiliary,
+        )
+        if iw_dense:
+            bf16_out(source, iw_w, iw_out, iw_plan)
+            iw_out.mul_(iw_scale)
+        else:
+            iw_ws = workspace if workspace.numel() > 0 else None
+            require_prepared(plan_from_handle(iw_plan), "gemm.bf16_gemv", source.device).run(
+                source, iw_w, out=iw_out, bias=None, alpha=iw_alpha, workspace=iw_ws, flags=iw_flags,
+            )
+            if iw_alpha != iw_scale:
+                iw_out.mul_(iw_scale / iw_alpha)
+        iq_view = iq_out.view(query_low.shape[0], 32, iq_head_dim)
+        for sel_handle, first, last, packed, scales in zip(
+            selector_handles, selector_starts, selector_ends, packed_list, scales_list, strict=True
+        ):
+            dsa.quantize_q_mxfp4(
+                plan_from_handle(sel_handle), iq_view[first:last], q_mxfp4=packed, q_scales=scales,
+            )
+        owner = _ATTN_AUX_INDEX_OWNERS.get(handle)
+        event = None if owner is None else owner.index_ready_event
+        if event is None and query_low.device.type == "cuda":
+            with torch.cuda.device(query_low.device):
+                event = torch.cuda.Event()
+        if event is not None:
+            event.record(auxiliary)
+            _ATTN_AUX_INDEX_EVENTS[handle] = event
+        try:
+            if q_values_base is not None:
+                _run_encoded_with_rope(
+                    q_values_base, q_mma_base, q_w, q_s, q_out, workspace,
+                    q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary,
+                )
+            else:
+                _run_mxfp8_with_rope(
+                    query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
+                    q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary,
+                )
+        except Exception:
+            _ATTN_AUX_INDEX_EVENTS.pop(handle, None)
+            raise
+
+
+@_start_attn_aux_indexed_fast.register_fake
+def _fake_start_attn_aux_indexed_fast(
+    query_low, source, layer_angles, index_angles,
+    q_w, q_s, q_gain, q_act_scale, q_scale_kind, q_plan, q_values_base, q_mma_base,
+    iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan,
+    iw_w, iw_flags, iw_plan, iw_dense, iw_alpha,
+    q_out, iq_out, iw_out, packed_list, scales_list,
+    selector_handles, selector_starts, selector_ends, workspace,
+    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_attention_aux_indexer_fast",
+    mutates_args=("iq_out", "iw_out", "packed_list", "scales_list"),
+)
+def _join_attn_aux_indexer_fast(
+    query_low: torch.Tensor, source: torch.Tensor, index_angles: torch.Tensor,
+    dep_window: torch.Tensor, dep_global: torch.Tensor,
+    iq_out: torch.Tensor, iw_out: torch.Tensor,
+    packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
+    stream: int, handle: int,
+) -> None:
+    current = torch.cuda.current_stream(query_low.device)
+    event = _ATTN_AUX_INDEX_EVENTS.pop(handle, None)
+    if event is not None:
+        current.wait_event(event)
+    else:
+        current.wait_stream(torch.cuda.ExternalStream(stream, device=query_low.device))
+
+
+@_join_attn_aux_indexer_fast.register_fake
+def _fake_join_attn_aux_indexer_fast(
+    query_low, source, index_angles, dep_window, dep_global,
+    iq_out, iw_out, packed_list, scales_list, stream, handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_attention_aux_indexed_fast",
+    mutates_args=("q_out", "workspace"),
+)
+def _join_attn_aux_indexed_fast(
+    query_low: torch.Tensor, layer_angles: torch.Tensor | None,
+    dependency: torch.Tensor,
+    q_values_base: torch.Tensor | None, q_row_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
+    q_out: torch.Tensor, workspace: torch.Tensor, stream: int, handle: int,
+) -> None:
+    _ATTN_AUX_INDEX_EVENTS.pop(handle, None)
+    torch.cuda.current_stream(query_low.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=query_low.device)
+    )
+
+
+@_join_attn_aux_indexed_fast.register_fake
+def _fake_join_attn_aux_indexed_fast(
+    query_low, layer_angles, dependency,
+    q_values_base, q_row_base, q_mma_base, q_out, workspace, stream, handle,
+):
+    pass
+
+
+class _ConcurrentAttentionAuxIndexed(ConcurrentAttentionAux):
+    """Auxiliary-stream attention overlap passing persistent flags and fused alpha to ``index_weight``."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fast_handle = next(_ATTN_AUX_INDEX_HANDLES)
+        _ATTN_AUX_INDEX_OWNERS[self._fast_handle] = self
+        weakref.finalize(self, _ATTN_AUX_INDEX_EVENTS.pop, self._fast_handle, None)
+        self.iw_flags: torch.Tensor | None = None
+        self.iw_dense: bool = False
+        self.iw_alpha: float = 1.0
+
+    def _finalize_functional(self):
+        super()._finalize_functional()
+        if self.has_indexer:
+            self.iw_owner._finalize_persistent_flags()
+            self.iw_flags = getattr(self.iw_owner, "persistent_flags", None)
+            self.iw_dense = bool(getattr(self.iw_owner, "dense", False))
+            self.iw_alpha = float(getattr(self.iw_owner, "alpha", 1.0))
+            if not self.iw_dense and self.iw_owner._device.type == "cuda":
+                from b12x.preparation.types import require_prepared
+
+                iw_state = require_prepared(self.iw_owner.plan, "gemm.bf16_gemv", self.iw_owner._device)
+                self.workspace_nbytes = max(
+                    self.workspace_nbytes, int(getattr(iw_state, "required_workspace", 0))
+                )
+
+    def start(self, query_low, source, layer_angles, *, index_angles=None, encoded_bases=None, anchors=()):
+        if not self.has_indexer:
+            return super().start(
+                query_low, source, layer_angles,
+                index_angles=index_angles, encoded_bases=encoded_bases, anchors=anchors,
+            )
+        device = query_low.device
+        q_out = torch.empty_strided(self.q_layout[0], self.q_layout[1], dtype=self.q_layout[2], device=device)
+        workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=device)
+        iq_out = torch.empty_strided(self.iq_layout[0], self.iq_layout[1], dtype=self.iq_layout[2], device=device)
+        iw_out = torch.empty_strided(self.iw_layout[0], self.iw_layout[1], dtype=self.iw_layout[2], device=device)
+        packed_list = [torch.empty_strided(pl[0], pl[1], dtype=pl[2], device=device) for pl, _ in self.quant_layouts]
+        scales_list = [torch.empty_strided(sl[0], sl[1], dtype=sl[2], device=device) for _, sl in self.quant_layouts]
+        q_vb = None if encoded_bases is None else encoded_bases[0]
+        q_mb = None if encoded_bases is None else encoded_bases[2]
+        _start_attn_aux_indexed_fast(
+            query_low, source, layer_angles, index_angles,
+            self.q_weights[0], self.q_weights[1], self.q_gain, self.q_act_scale,
+            self.q_scale_kind, self.q_handle, q_vb, q_mb,
+            self.iq_weights[0], self.iq_weights[1], self.iq_gain, self.iq_act_scale,
+            self.iq_scale_kind, self.iq_handle,
+            self.iw_weight, self.iw_flags, self.iw_handle, self.iw_dense, self.iw_alpha,
+            q_out, iq_out, iw_out, packed_list, scales_list,
+            self.selector_handles, self.selector_starts, self.selector_ends,
+            workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
+            float(128 ** -.5 * 32 ** -.5), self.stream_handle, self._fast_handle,
+        )
+        order_barrier(query_low, [q_out])
+        if source is not None:
+            order_barrier(source, [q_out])
+        for anchor in anchors:
+            order_barrier(anchor, [q_out])
+        return (
+            query_low, source, layer_angles, index_angles, encoded_bases,
+            q_out, iq_out, iw_out, packed_list, scales_list, workspace,
+        )
+
+    def finish_indexer(self, pending, dependency, *, global_dependency=None):
+        if not self.has_indexer:
+            raise RuntimeError("finish_indexer requires an overlapped indexer branch")
+        (
+            query_low, source, _layer_angles, index_angles, _encoded_bases,
+            _q_out, iq_out, iw_out, packed_list, scales_list, _workspace,
+        ) = pending
+        _join_attn_aux_indexer_fast(
+            query_low, source, index_angles,
+            dependency, dependency if global_dependency is None else global_dependency,
+            iq_out, iw_out, packed_list, scales_list, self.stream_handle, self._fast_handle,
+        )
+        return iq_out, iw_out, tuple(zip(packed_list, scales_list, strict=True))
+
+    def finish(self, pending, dependency, *, global_dependency=None):
+        if not self.has_indexer:
+            return super().finish(pending, dependency, global_dependency=global_dependency)
+        (
+            query_low, _source, layer_angles, _index_angles, encoded_bases,
+            q_out, _iq_out, _iw_out, _packed_list, _scales_list, workspace,
+        ) = pending
+        q_vb = None if encoded_bases is None else encoded_bases[0]
+        q_rb = None if encoded_bases is None else encoded_bases[1]
+        q_mb = None if encoded_bases is None else encoded_bases[2]
+        _join_attn_aux_indexed_fast(
+            query_low, layer_angles, dependency,
+            q_vb, q_rb, q_mb, q_out, workspace, self.stream_handle, self._fast_handle,
+        )
+        return q_out
 
 
 class PreparedBF16GroupedOutputProjection:
@@ -2843,6 +4252,8 @@ class PreparedAttention:
     cr_window_gather = None
     window_gather = None
     shard_rows = None
+    tree_verify = False
+    capture_output_scores = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -2852,7 +4263,10 @@ class PreparedAttention:
                  rank_row_splits=None, runtime_weights=False, policy: DeepSeek41TP3Policy | None = None,
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
-                 external_tail=False, staged_rebase_window=None):
+                 external_tail=False, staged_rebase_window=None,
+                 tree_verify=False,
+                 preserve_logical_selection: bool = False,
+                 capture_output_scores: bool = False):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -2860,6 +4274,10 @@ class PreparedAttention:
         self.runtime_weights = bool(runtime_weights)
         self.external_tail = bool(external_tail)
         self.policy = policy
+        self.tree_verify = bool(tree_verify)
+        self.capture_output_scores = bool(capture_output_scores)
+        if self.tree_verify and mode != "verify":
+            raise ValueError("tree verification attention requires mode='verify'")
 
         dec = None if policy is None else policy.decode
         pf = None if policy is None else policy.prefill
@@ -2973,7 +4391,7 @@ class PreparedAttention:
             else (0 if scratch is None or getattr(scratch, "query", None) is None else int(scratch.query.shape[1]))
         )
         self.window_page_size = 128 if mode == "decode" else 128 + metadata.max_query_tokens
-        self.split_swa_h24 = resolve_split_swa_h24(
+        self.split_swa_h24 = False if self.tree_verify else resolve_split_swa_h24(
             num_q_heads=query_heads,
             tokens=tokens,
             mode=mode,
@@ -3315,6 +4733,7 @@ class PreparedAttention:
                 proj_tokens=self.shard_tokens if self.row_shard_attention else None,
                 compress_tokens=self.half_tokens if self.row_shard_attention else None,
                 row_shard=sharded, runtime=runtime, coordinator=coordinator, workspace=workspace,
+                tree_verify=self.tree_verify,
             )
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
         self.candidate_source = config.text["candidate_source_layer_id"]
@@ -3459,6 +4878,7 @@ class PreparedAttention:
         self._indexed_num_pages = int(indexed_pages_tensor.shape[0]) if indexed_pages_tensor is not None else 0
         self.dedup_map_indexed = bool(
             _b12x_has_map_indexed_pages()
+            and not preserve_logical_selection
             and mode == "prefill"
             and self.ratio
             and not self.dfly_indexed
@@ -3476,7 +4896,7 @@ class PreparedAttention:
                 and not (self.projections["q_b"].encoded is not None
                          and self.projections["q_b"].quantizer_plan is not None)):
             overlap_indexer = (
-                not index_side_stream
+                (not index_side_stream or self.tree_verify)
                 and self.global_kv is not None and bool(self.selectors)
                 and self.index_angles is not None and self.index_angles.split
                 and self.index_query.encoded is None
@@ -3489,7 +4909,8 @@ class PreparedAttention:
             if self.selectors and not overlap_indexer:
                 parallel_plans.extend((self.index_query.plan, self.index_weight.plan))
                 parallel_plans.extend(selector.plan for selector in self.selectors)
-            self.concurrent_query = ConcurrentAttentionAux(
+            aux_cls = _ConcurrentAttentionAuxIndexed if overlap_indexer else ConcurrentAttentionAux
+            self.concurrent_query = aux_cls(
                 self.projections["q_b"], parallel_plans=parallel_plans, session=session,
                 workspace=workspace,
                 index_query=self.index_query if overlap_indexer else None,
@@ -3504,11 +4925,32 @@ class PreparedAttention:
         )
         index_side_modes = ("decode", "verify", "prefill") if index_side_prefill else ("decode", "verify")
         self.index_side = (
-            IndexSideChain(self, device)
-            if index_side_stream and self.selectors and mode in index_side_modes
+            IndexSideChain(self, device, capture_scores=self.capture_output_scores)
+            if index_side_stream and not self.tree_verify and self.selectors and mode in index_side_modes
             and not overlap_indexer and not sharded and index_side_row_shard_ok
             else None
         )
+        self.overlap_tree_stage = False
+        self._tree_stage_stream = None
+        self._tree_stage_stream_handle = 0
+        if (self.tree_verify and self.global_kv is not None and bool(self.selectors)
+                and isinstance(workspace, ScratchArena) and workspace.overlap
+                and device.type == "cuda"
+                and self.global_kv.supports_side_stream_tree_stage()):
+            self._tree_stage_stream = _get_tree_stage_stream(workspace, session)
+            self._tree_stage_stream_handle = int(self._tree_stage_stream.cuda_stream)
+            self.overlap_tree_stage = True
+            stage_plans = self.global_kv.plans()
+            main_concurrent = [self.window_writer.plan]
+            main_concurrent.extend(selector.plan for selector in self.selectors)
+            if self.concurrent_query is None:
+                main_concurrent.extend((self.index_query.plan, self.index_weight.plan))
+                if getattr(self.index_query, "quantizer_plan", None) is not None:
+                    main_concurrent.append(self.index_query.quantizer_plan)
+            for sp in stage_plans:
+                for mp in main_concurrent:
+                    if mp is not None and sp is not mp:
+                        workspace.register_parallel(mp, sp)
         self.query_shape = (prefix_tokens, query_buf.shape[1], query_buf.shape[2])
         self.q_b_fused_rope = False
         self.q_b_dense_rope = False
@@ -3568,6 +5010,7 @@ class PreparedAttention:
             return
         want_fuse_swa = (
             self.mode in ("decode", "verify", "draft")
+            and not self.tree_verify
             and self.window_writer.history is None
             and self._want_fuse_window_writer
         )
@@ -3606,7 +5049,8 @@ class PreparedAttention:
         )
         q_b = self.projections["q_b"]
         if (not self.row_shard_attention and self.shard_rows is None and not self.mla_fused_q_rope
-                and self.concurrent_query is None and self.angles is not None and self.angles.split
+                and self.concurrent_query is None
+                and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)
                 and q_b.encoded is None and q_b.encoded_layout is None):
             self.q_b_fused_rope = register_tc_gemv_rope(q_b.plan, head_dim=512, rope_dim=64)
@@ -3652,9 +5096,10 @@ class PreparedAttention:
                 return run_mxfp8_projection_rope(q_b, query_low, layer_angles, head_dim=512, **w_kw).view(self.query_shape)
         if _is_quantized_projection(q_b):
             qb_bases = None if getattr(q_b, "encoded_layout", None) is None else encoded_bases
-            query = q_b(query_low, encoded_bases=qb_bases, **w_kw).view(self.query_shape)
+            query_flat = q_b(query_low, encoded_bases=qb_bases, **w_kw)
         else:
-            query = q_b(query_low, **w_kw).view(self.query_shape)
+            query_flat = q_b(query_low, **w_kw)
+        query = query_flat.view(self.query_shape)
         if not self.mla_fused_q_rope:
             self.angles.apply(query, layer_angles)
         return query
@@ -4424,7 +5869,17 @@ class PreparedAttention:
             **({} if pad_rows is None else {"pad_rows": pad_rows}),
         )
 
-    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
+    def run_prefix(
+        self,
+        source,
+        metadata,
+        selection,
+        *,
+        indices,
+        window_cache=None,
+        committed_scores_out=None,
+        committed_scores_capture=None,
+    ):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
         m = metadata
         if window_cache is None:
@@ -4506,6 +5961,19 @@ class PreparedAttention:
                         for i in range(len(self.selectors))
                     )
                 selected = torch.empty((index_query.shape[0], 512), dtype=torch.int32, device=source.device)
+                need_scores = bool(
+                    (
+                        self.capture_output_scores
+                        or committed_scores_capture is not None
+                        or committed_scores_out is not None
+                    )
+                    and source.is_cuda
+                )
+                output_scores = (
+                    torch.empty((index_query.shape[0], 512), dtype=torch.float32, device=source.device)
+                    if need_scores
+                    else None
+                )
                 use_request_pt = getattr(self, "use_request_page_table", False)
                 is_producer = (
                     self.is_candidate_producer
@@ -4523,18 +5991,35 @@ class PreparedAttention:
                     use_req = use_request_pt and getattr(selector, "uses_multiquery", False)
                     selector_pages = m.page_table if use_req else pages[first:last]
                     request_mapping = {"query_start_loc": m.query_start_loc} if use_req else {}
+                    score_kw = (
+                        {"output_scores": output_scores[first:last]}
+                        if output_scores is not None
+                        else {}
+                    )
                     result = selector(
                         index_query[first:last], index_weights[first:last],
                         selector_pages, lengths[first:last], geometry.active_width,
                         candidates=candidates[first:last] if uses_cands else None,
                         counts=candidate_counts[first:last] if uses_cands else None,
                         quantized=None if quantized_list is None else quantized_list[ordinal],
-                        output=selected[first:last], **request_mapping,
+                        output=selected[first:last], **score_kw, **request_mapping,
                     )
-                    if is_producer:
+                    if output_scores is not None:
+                        if is_producer:
+                            result, _scores, next_candidates, next_counts = result
+                            candidate_outputs.append(next_candidates)
+                            count_outputs.append(next_counts)
+                        else:
+                            result, _scores = result
+                    elif is_producer:
                         result, next_candidates, next_counts = result
                         candidate_outputs.append(next_candidates)
                         count_outputs.append(next_counts)
+                if output_scores is not None:
+                    if committed_scores_capture is not None:
+                        committed_scores_capture.append(output_scores)
+                    if committed_scores_out is not None:
+                        committed_scores_out.copy_(output_scores)
                 if is_producer:
                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
                     candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
@@ -4599,18 +6084,26 @@ class PreparedAttention:
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                 prequant_qkv_bases=None, shard_inputs=None):
+                 prequant_qkv_bases=None, shard_inputs=None, committed_selected_out=None,
+                 committed_selected_capture=None, committed_scores_out=None,
+                 committed_scores_capture=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
+            committed_selected_out=committed_selected_out,
+            committed_selected_capture=committed_selected_capture,
+            committed_scores_out=committed_scores_out,
+            committed_scores_capture=committed_scores_capture,
         )
         return output, records, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
              mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-             prequant_qkv_bases=None, shard_inputs=None):
+             prequant_qkv_bases=None, shard_inputs=None, committed_selected_out=None,
+             committed_selected_capture=None, committed_scores_out=None,
+             committed_scores_capture=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata
@@ -4801,6 +6294,28 @@ class PreparedAttention:
             window_gather = getattr(self, "window_gather", None)
             window_values_full = window_values if window_gather is None else window_gather(window_values)
 
+        tree_plan = (
+            indices.tree_plan(self.ratio)
+            if (self.ratio and getattr(indices, "tree_parents", None) is not None)
+            else None
+        )
+        pending_tree_stage = None
+        if (
+            self.ratio
+            and tree_plan is not None
+            and self.global_kv is not None
+            and getattr(self, "overlap_tree_stage", False)
+            and bool(self.selectors)
+        ):
+            pending_tree_stage = self.global_kv.start_stage_tree(
+                source,
+                self.selectors[0],
+                m,
+                tree_plan,
+                stream_handle=self._tree_stage_stream_handle,
+                anchors=(window_cache if swa_written else window_values_full,),
+            )
+
         defer_window_write = (
             not swa_written
             and not side_runs_selector
@@ -4828,31 +6343,42 @@ class PreparedAttention:
         index_lengths = None
         if self.ratio:
             geometry = indices.compressed(self.ratio)
-            if (shard_inputs is not None
-                    and isinstance(shard_inputs.compressed_lengths, dict)
-                    and self.ratio in shard_inputs.compressed_lengths):
-                lengths = shard_inputs.compressed_lengths[self.ratio]
-            elif shard_inputs is not None and isinstance(shard_inputs.compressed_lengths, torch.Tensor):
-                lengths = shard_inputs.compressed_lengths
+            if tree_plan is not None:
+                lengths = rank_rows(tree_plan.committed_lengths)
+                index_lengths = rank_rows(tree_plan.merged_index_lengths)
+                active_width = tree_plan.active_width
             else:
-                lengths = rank_rows(geometry.lengths)
-            if (shard_inputs is not None
-                    and isinstance(shard_inputs.index_lengths, dict)
-                    and self.ratio in shard_inputs.index_lengths):
-                index_lengths = shard_inputs.index_lengths[self.ratio]
-            elif shard_inputs is not None and isinstance(shard_inputs.index_lengths, torch.Tensor):
-                index_lengths = shard_inputs.index_lengths
-            else:
-                index_lengths = rank_rows(geometry.index_lengths)
+                if (shard_inputs is not None
+                        and isinstance(shard_inputs.compressed_lengths, dict)
+                        and self.ratio in shard_inputs.compressed_lengths):
+                    lengths = shard_inputs.compressed_lengths[self.ratio]
+                elif shard_inputs is not None and isinstance(shard_inputs.compressed_lengths, torch.Tensor):
+                    lengths = shard_inputs.compressed_lengths
+                else:
+                    lengths = rank_rows(geometry.lengths)
+                if (shard_inputs is not None
+                        and isinstance(shard_inputs.index_lengths, dict)
+                        and self.ratio in shard_inputs.index_lengths):
+                    index_lengths = shard_inputs.index_lengths[self.ratio]
+                elif shard_inputs is not None and isinstance(shard_inputs.index_lengths, torch.Tensor):
+                    index_lengths = shard_inputs.index_lengths
+                else:
+                    index_lengths = rank_rows(geometry.index_lengths)
+                active_width = geometry.active_width
             global_dep = None
-            if self.global_kv is not None:
-                kv_gates = None if side is None else self.index_side.gates(side)
-                records = self.global_kv(
-                    source, self.selectors[0], m, geometry,
-                    **({} if kv_gates is None else {"gates": kv_gates}),
-                    angles=indices.angles[(True, self.ratio)],
-                )
-                global_dep = self.selectors[0].cache
+            if self.global_kv is not None and pending_tree_stage is None:
+                primary_selector = self.selectors[0] if self.selectors else None
+                if tree_plan is not None:
+                    records = self.global_kv.stage_tree(source, primary_selector, m, tree_plan)
+                else:
+                    kv_gates = None if side is None else self.index_side.gates(side)
+                    records = self.global_kv(
+                        source, primary_selector, m, geometry,
+                        **({} if kv_gates is None else {"gates": kv_gates}),
+                        angles=indices.angles[(True, self.ratio)],
+                    )
+                    if primary_selector is not None:
+                        global_dep = primary_selector.cache
             if self.selectors:
                 if side_runs_selector:
                     if (
@@ -4863,7 +6389,20 @@ class PreparedAttention:
                     ):
                         after_q_b(query_low)
                         after_q_b = None
-                    selected = self.index_side.finish_selected(side, dependency)
+                    if getattr(self.index_side, "capture_scores", False):
+                        selected, committed_scores = self.index_side.finish_selected(side, dependency)
+                    else:
+                        selected = self.index_side.finish_selected(side, dependency)
+                        committed_scores = None
+                    if committed_selected_capture is not None:
+                        committed_selected_capture.append(selected)
+                    if committed_selected_out is not None:
+                        committed_selected_out.copy_(selected)
+                    if committed_scores is not None:
+                        if committed_scores_capture is not None:
+                            committed_scores_capture.append(committed_scores)
+                        if committed_scores_out is not None:
+                            committed_scores_out.copy_(committed_scores)
                     dependency = selected
                 else:
                     quantized_list = None
@@ -4939,26 +6478,181 @@ class PreparedAttention:
                         else (self.layer > self.candidate_source)
                     )
                     outputs, candidate_outputs, count_outputs = [], [], []
+                    need_scores = bool(
+                        (
+                            tree_plan is not None
+                            or self.capture_output_scores
+                            or committed_scores_capture is not None
+                            or committed_scores_out is not None
+                        )
+                        and source.is_cuda
+                    )
+                    score_outputs = [] if need_scores else None
+                    scratch_outputs = [] if (tree_plan is not None and source.is_cuda) else None
+                    used_quantized = [] if tree_plan is not None else None
                     for ordinal, selector in enumerate(self.selectors):
                         first = ordinal * step
                         last = min(index_query.shape[0], first + step)
                         use_req = use_req_table and getattr(selector, "uses_multiquery", False)
+                        sel_quant = None if quantized_list is None else quantized_list[ordinal]
+                        if tree_plan is not None and source.is_cuda:
+                            (
+                                res_sel, res_scores, res_scratch, res_quant, res_cands, res_counts
+                            ) = _run_selector_with_scores(
+                                selector,
+                                index_query[first:last],
+                                index_weights[first:last],
+                                m.page_table if use_req else pages_sel[first:last],
+                                lengths_sel[first:last],
+                                active_width,
+                                candidates=candidates[first:last] if uses_cands else None,
+                                counts=candidate_counts[first:last] if uses_cands else None,
+                                quantized=sel_quant,
+                                request_ids=None if not use_req else selector_req_ids[first:last],
+                                token_pages=pages_sel[first:last] if use_req else None,
+                            )
+                            outputs.append(res_sel)
+                            score_outputs.append(res_scores)
+                            scratch_outputs.append(res_scratch)
+                            used_quantized.append(res_quant)
+                            if is_producer:
+                                candidate_outputs.append(res_cands)
+                                count_outputs.append(res_counts)
+                            continue
+                        if tree_plan is not None and sel_quant is None and source.is_cuda and selector.arguments is None:
+                            q_layout = selector.layouts["q_mxfp4"]
+                            s_layout = selector.layouts["q_scales"]
+                            q_packed = torch.empty_strided(q_layout[0], q_layout[1], dtype=q_layout[2], device=source.device)
+                            q_scales = torch.empty_strided(s_layout[0], s_layout[1], dtype=s_layout[2], device=source.device)
+                            _index_quantize(index_query[first:last], q_packed, q_scales, selector.plan.handle)
+                            sel_quant = (q_packed, q_scales)
+                        score_kw = (
+                            {"output_scores": torch.empty((last - first, 512), dtype=torch.float32, device=source.device)}
+                            if need_scores
+                            else {}
+                        )
                         result = selector(
                             index_query[first:last], index_weights[first:last],
                             m.page_table if use_req else pages_sel[first:last],
-                            lengths_sel[first:last], geometry.active_width,
+                            lengths_sel[first:last], active_width,
                             candidates=candidates[first:last] if uses_cands else None,
                             counts=candidate_counts[first:last] if uses_cands else None,
-                            quantized=None if quantized_list is None else quantized_list[ordinal],
+                            quantized=sel_quant,
                             request_ids=None if not use_req else selector_req_ids[first:last],
+                            **score_kw,
                         )
-                        if is_producer:
+                        if used_quantized is not None:
+                            if sel_quant is not None:
+                                used_quantized.append(sel_quant)
+                            elif selector.arguments is not None:
+                                used_quantized.append((selector.packed, selector.scales))
+                        if need_scores:
+                            if is_producer:
+                                result, res_scores, next_candidates, next_counts = result
+                                candidate_outputs.append(next_candidates)
+                                count_outputs.append(next_counts)
+                            else:
+                                result, res_scores = result
+                            score_outputs.append(res_scores)
+                        elif is_producer:
                             result, next_candidates, next_counts = result
                             candidate_outputs.append(next_candidates)
                             count_outputs.append(next_counts)
                         outputs.append(result)
                     selected = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+                    committed_scores = (
+                        (score_outputs[0] if len(score_outputs) == 1 else torch.cat(score_outputs, dim=0))
+                        if score_outputs
+                        else None
+                    )
+                    if pending_tree_stage is not None:
+                        records = self.global_kv.finish_stage_tree(pending_tree_stage, selected)
+                        pending_tree_stage = None
+                    if committed_selected_capture is not None:
+                        is_functional = all(sel.arguments is None for sel in self.selectors)
+                        committed_selected_capture.append(selected if is_functional else selected.clone())
+                    if committed_selected_out is not None:
+                        committed_selected_out.copy_(selected)
+                    if committed_scores is not None:
+                        if committed_scores_capture is not None:
+                            is_functional = all(sel.arguments is None for sel in self.selectors)
+                            committed_scores_capture.append(
+                                committed_scores if is_functional else committed_scores.clone()
+                            )
+                        if committed_scores_out is not None:
+                            committed_scores_out.copy_(committed_scores)
+                    anc_scores_ord = None
+                    if tree_plan is not None:
+                        merge_kw = {}
+                        if used_quantized and len(used_quantized) == len(self.selectors):
+                            q_mxfp4_all = (
+                                used_quantized[0][0]
+                                if len(used_quantized) == 1
+                                else torch.cat([q for q, _ in used_quantized], dim=0)
+                            )
+                            q_scales_all = (
+                                used_quantized[0][1]
+                                if len(used_quantized) == 1
+                                else torch.cat([s for _, s in used_quantized], dim=0)
+                            )
+                            if is_producer and committed_scores is not None:
+                                anc_scores_ord = torch.empty(
+                                    (source.shape[0], int(tree_plan.max_anc)),
+                                    dtype=torch.uint16,
+                                    device=source.device,
+                                )
+                            merge_kw = dict(
+                                q_mxfp4=q_mxfp4_all,
+                                q_scales=q_scales_all,
+                                index_weights=index_weights,
+                                index_k_cache=self.selectors[0].cache,
+                                committed_scores=committed_scores,
+                                anc_scores_ord_out=anc_scores_ord,
+                            )
+                        selected = _merge_tree_ancestors_into_selected(
+                            selected,
+                            m,
+                            tree_parents=indices.tree_parents,
+                            tree_plan=tree_plan,
+                            **merge_kw,
+                        )
                     if is_producer:
+                        if (
+                            tree_plan is not None
+                            and source.is_cuda
+                            and anc_scores_ord is not None
+                            and scratch_outputs
+                            and len(scratch_outputs) == len(self.selectors)
+                        ):
+                            pos_rows = rank_rows(m.positions).contiguous()
+                            req_rows = rank_rows(m.requests).contiguous()
+                            anc_cnt_rows = rank_rows(tree_plan.anc_counts).contiguous()
+                            clen_rows = lengths.contiguous()
+                            pt_c = m.page_table.contiguous()
+                            iw_c = index_weights.contiguous()
+                            page_size = PAGE_TOKENS // self.ratio
+                            max_anc = int(tree_plan.max_anc)
+                            for ordinal, selector in enumerate(self.selectors):
+                                first = ordinal * step
+                                last = min(source.shape[0], first + step)
+                                _pin_tree_candidates(
+                                    candidate_outputs[ordinal],
+                                    count_outputs[ordinal],
+                                    scratch_outputs[ordinal],
+                                    anc_scores_ord[first:last],
+                                    pos_rows[first:last],
+                                    req_rows[first:last],
+                                    pt_c,
+                                    clen_rows[first:last],
+                                    anc_cnt_rows[first:last],
+                                    used_quantized[ordinal][0],
+                                    used_quantized[ordinal][1],
+                                    iw_c[first:last],
+                                    selector.cache,
+                                    page_size,
+                                    max_anc,
+                                    selector.plan.handle,
+                                )
                         candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
                         candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
                     dependency = selected
@@ -4976,6 +6670,9 @@ class PreparedAttention:
                     )
                     selected = self._map_indexed_once(selected, index_lengths, map_pt_r, map_req_r)
                     dependency = selected
+            elif pending_tree_stage is not None:
+                records = self.global_kv.finish_stage_tree(pending_tree_stage, window_cache)
+                pending_tree_stage = None
 
         if self.concurrent_query is not None and not joined_query:
             query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
@@ -5071,14 +6768,26 @@ class PreparedAttention:
         )
         return output, record, (selected, candidates, candidate_counts), observations
 
-    def commit(self, counts, records, metadata):
+    def commit(self, counts, records, metadata, *, accepted_path=None):
         window_cache, _ = records
-        torch.library.wrap_triton(_commit_window)[(128, metadata.starts.numel())](
-            window_cache, self.window, metadata.state_rows, metadata.starts, counts,
-            self.window.stride(0), window_cache.stride(0), 1024,
-        )
-        self.commit_pending(counts, records, metadata)
+        if accepted_path is not None:
+            path_c = accepted_path.contiguous()
+            grid = (min(int(path_c.shape[1]), 128), metadata.starts.numel())
+            torch.library.wrap_triton(_commit_window_path)[grid](
+                window_cache, self.window, metadata.state_rows, metadata.starts, counts, path_c,
+                self.window.stride(0), window_cache.stride(0), path_c.stride(0), 1024,
+            )
+        else:
+            torch.library.wrap_triton(_commit_window)[(128, metadata.starts.numel())](
+                window_cache, self.window, metadata.state_rows, metadata.starts, counts,
+                self.window.stride(0), window_cache.stride(0), 1024,
+            )
+        self.commit_pending(counts, records, metadata, accepted_path=accepted_path)
 
-    def commit_pending(self, counts, records, metadata):
+    def commit_pending(self, counts, records, metadata, *, accepted_path=None):
         if self.mode == "verify" and self.global_kv is not None:
-            self.global_kv.compressor.commit(counts, records[1], metadata)
+            if accepted_path is not None:
+                primary_selector = self.selectors[0] if self.selectors else None
+                self.global_kv.commit_tree_path(counts, records[1], primary_selector, metadata, accepted_path)
+            else:
+                self.global_kv.compressor.commit(counts, records[1], metadata)

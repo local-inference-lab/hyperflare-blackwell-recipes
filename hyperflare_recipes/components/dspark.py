@@ -76,6 +76,7 @@ class SpeculativePreparation:
         logprob_single_exchange=False,
         markov_tile_rows=None,
         policy=None,
+        min_draft_tokens=0,
     ):
         self.forwards = forwards
         self.policy = policy
@@ -107,7 +108,7 @@ class SpeculativePreparation:
         draft = weights.config.draft
         self.logit_offset = logit_offset
         self.block_size = max(1, draft_tokens) if block_size is None else block_size
-        tokens = requests.capacity * self.block_size
+        tokens = max(requests.capacity * self.block_size, int(min_draft_tokens))
         self.draft_scratch = forwards.scratch.allocate(
             tokens,
             tokens,
@@ -556,6 +557,71 @@ def _fake_join_dspark_context_tail(
     pass
 
 
+@triton.jit
+def _mark_accepted_tree_context_slots_kernel(
+    QueryStartLoc,
+    Starts,
+    StateRows,
+    Counts,
+    AcceptedPath,
+    OutSlots,
+    PATH_STRIDE: tl.constexpr,
+    MAX_TOKENS: tl.constexpr,
+):
+    """Map accepted tree path steps to circular draft context window slots."""
+    step = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+    count = tl.load(Counts + req).to(tl.int64)
+    row = tl.load(StateRows + req).to(tl.int64)
+    min_step = tl.maximum(count - 128, 0)
+    if (step < min_step) | (step >= count) | (row <= 0):
+        return
+    q_beg = tl.load(QueryStartLoc + req).to(tl.int64)
+    local_node = tl.load(AcceptedPath + req * PATH_STRIDE + step).to(tl.int64)
+    src = q_beg + local_node
+    if (src < 0) | (src >= MAX_TOKENS):
+        return
+    pos = tl.load(Starts + req).to(tl.int64) + step
+    tl.store(OutSlots + src, row * 128 + (pos & 127))
+
+
+def _build_tree_context_slots(metadata, counts: torch.Tensor, accepted_path: torch.Tensor) -> torch.Tensor:
+    m = metadata
+    tokens = int(m.positions.numel())
+    rows = int(m.starts.numel())
+    slots = torch.full((tokens,), -1, dtype=torch.int64, device=m.positions.device)
+    path_c = accepted_path.contiguous()
+    if slots.is_cuda and path_c.is_cuda:
+        max_path = int(path_c.shape[1])
+        torch.library.wrap_triton(_mark_accepted_tree_context_slots_kernel)[(max_path, rows)](
+            m.query_start_loc.contiguous(),
+            m.starts.contiguous(),
+            m.state_rows.contiguous(),
+            counts.contiguous(),
+            path_c,
+            slots,
+            PATH_STRIDE=path_c.stride(0),
+            MAX_TOKENS=tokens,
+            num_warps=1,
+        )
+        return slots
+    qsl = m.query_start_loc.detach().cpu().tolist()
+    starts = m.starts.detach().cpu().tolist()
+    srows = m.state_rows.detach().cpu().tolist()
+    cnts = counts.detach().cpu().tolist()
+    paths = path_c.detach().cpu().tolist()
+    for req in range(rows):
+        cnt = int(cnts[req])
+        srow = int(srows[req])
+        if cnt <= 0 or srow <= 0:
+            continue
+        for step in range(max(cnt - 128, 0), cnt):
+            src = int(qsl[req]) + int(paths[req][step])
+            if 0 <= src < tokens:
+                slots[src] = srow * 128 + ((int(starts[req]) + step) & 127)
+    return slots
+
+
 class PreparedContext:
     """Project accepted target feedback into persistent draft context rings."""
 
@@ -865,7 +931,7 @@ class PreparedContext:
         )
         return (auxiliary, local_projected, main_workspace, gathered, main_out, kv_out, kv_workspace, kv_bases_list)
 
-    def finish_context_tail(self, tail_state, counts, metadata, *, dependencies=(), angles=None):
+    def finish_context_tail(self, tail_state, counts, metadata, *, dependencies=(), angles=None, accepted_path=None):
         """Join the auxiliary context tail stream after ``decoder.commit``, then write draft KV caches."""
         if not self._tail_overlap_supported:
             raise RuntimeError("overlapped DSpark context tail is not enabled for this configuration")
@@ -877,15 +943,19 @@ class PreparedContext:
             gathered, main_out, kv_out, kv_workspace, kv_bases_list, self.stream_handle,
         )
         m = metadata
-        compute_slot = self.fused_commit and not self.compact
         positions = m.positions
-        if compute_slot:
-            slots = positions
+        if accepted_path is not None:
+            compute_slot = False
+            slots = _build_tree_context_slots(m, counts, accepted_path)
         else:
-            offset = positions - m.starts[m.requests]
-            count = counts[m.requests]
-            live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
-            slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+            compute_slot = self.fused_commit and not self.compact
+            if compute_slot:
+                slots = positions
+            else:
+                offset = positions - m.starts[m.requests]
+                count = counts[m.requests]
+                live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
+                slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
         if self.fused_commit:
             self._commit_kv_fused(kv_out, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
         else:
@@ -969,7 +1039,16 @@ class PreparedContext:
                 self.rotary.apply(normalized, positions.clamp_min(0), compressed=False)
                 writer(normalized, slots)
 
-    def commit_prepared_main(self, state, counts, metadata, *, dependencies=(), angles=None):
+    def commit_prepared_main(
+        self,
+        state,
+        counts,
+        metadata,
+        *,
+        dependencies=(),
+        angles=None,
+        accepted_path: torch.Tensor | None = None,
+    ):
         """Join the auxiliary ``main_proj`` stream, then run gather, context KV, and cache writes on the main stream."""
         if not self._main_overlap_supported:
             raise RuntimeError("overlapped DSpark main projection is not enabled for this configuration")
@@ -978,15 +1057,19 @@ class PreparedContext:
             counts, list(dependencies), auxiliary, local_projected, workspace_buf, self.stream_handle
         )
         m = metadata
-        compute_slot = self.fused_commit and not self.compact
         positions = m.positions
-        if compute_slot:
-            slots = positions
+        if accepted_path is not None:
+            compute_slot = False
+            slots = _build_tree_context_slots(m, counts, accepted_path)
         else:
-            offset = positions - m.starts[m.requests]
-            count = counts[m.requests]
-            live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
-            slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+            compute_slot = self.fused_commit and not self.compact
+            if compute_slot:
+                slots = positions
+            else:
+                offset = positions - m.starts[m.requests]
+                count = counts[m.requests]
+                live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
+                slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
         projected = self.gather(local_projected)
         if getattr(self.project, "hidden", None) is not None:
             projected = projected[:, :self.project.hidden]
@@ -996,7 +1079,14 @@ class PreparedContext:
         else:
             self._commit_kv(kv, positions, slots)
 
-    def commit_prepared(self, state, counts, metadata):
+    def commit_prepared(
+        self,
+        state,
+        counts,
+        metadata,
+        *,
+        accepted_path: torch.Tensor | None = None,
+    ):
         """Join the auxiliary context preparation stream and commit accepted KV rows."""
         if not self._overlap_supported:
             raise RuntimeError("overlapped DSpark context preparation is not enabled for this configuration")
@@ -1005,11 +1095,14 @@ class PreparedContext:
             counts, auxiliary, positions, buffers, workspace_buf, normalized_all, self.stream_handle
         )
         m = metadata
-        positions = m.positions
-        offset = positions - m.starts[m.requests]
-        count = counts[m.requests]
-        live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
-        slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+        if accepted_path is not None:
+            slots = _build_tree_context_slots(m, counts, accepted_path)
+        else:
+            positions = m.positions
+            offset = positions - m.starts[m.requests]
+            count = counts[m.requests]
+            live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
+            slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
         if self.fused_commit:
             w0, w1, w2 = self.draft_windows
             torch.library.wrap_triton(_draft_kv_write_3l_kernel)[(normalized_all.shape[1], 3)](
@@ -1049,8 +1142,22 @@ class PreparedContext:
         self.side_task.launch(auxiliary, [auxiliary], outputs)
         return [auxiliary], outputs
 
-    def __call__(self, auxiliary, counts, metadata, *, pending=None, angles=None):
+    def __call__(self, auxiliary, counts, metadata, *, pending=None, angles=None, accepted_path=None):
         m = metadata
+        if accepted_path is not None:
+            positions = m.positions
+            slots = _build_tree_context_slots(m, counts, accepted_path)
+            if pending is None:
+                kv = self.context_projection(self.norm(self.project(auxiliary)))
+            else:
+                inputs, outputs = pending
+                self.side_task.join(counts, inputs, outputs)
+                kv = outputs[3]
+            if self.fused_commit:
+                self._commit_kv_fused(kv, m, counts, positions, slots, compute_slot=False, angles=angles)
+            else:
+                self._commit_kv(kv, positions, slots)
+            return
         compute_slot = self.fused_commit and not self.compact
         if self.compact:
             offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)

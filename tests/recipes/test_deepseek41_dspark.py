@@ -1458,3 +1458,366 @@ def test_index_side_chain_skips_gates_task_when_dual_proj_replaces_project_gates
     assert chain.gates_task is None
     assert chain.query_task == "task:_run_query"
     assert registered == [("_run_query", IndexSideChain.PURPOSE)]
+
+
+def test_tree_ratio2_global_kv_dual_proj_side_stream_and_plans():
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.linear import UnquantizedProjection
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedGlobalKV
+
+    ik = object.__new__(UnquantizedProjection)
+    ik.plan = SimpleNamespace(handle=11)
+    ik.dense = False
+    ik.fused = False
+    ik.bias = None
+    ik.alpha = 1.0
+
+    gkv = object.__new__(PreparedGlobalKV)
+    gkv.ratio = 2
+    gkv.angles = SimpleNamespace(split=True)
+    gkv.index_norm = None
+    gkv.index_key = ik
+    gkv.writer = SimpleNamespace(plan="wr_plan")
+    gkv.compressor = SimpleNamespace(
+        tree_verify=True,
+        plan="comp_plan",
+        tree_stage_plan="tree_stage_plan",
+        project_values=None,
+        project_gates=None,
+        _dual_proj=SimpleNamespace(),
+    )
+
+    assert gkv.plans() == ("comp_plan", ik.plan, "wr_plan", "tree_stage_plan")
+    assert gkv.supports_side_stream_tree_stage() is True
+
+    gkv.compressor.tree_stage_plan = None
+    assert gkv.supports_side_stream_tree_stage() is False
+
+
+def test_solodspark_vp_verifier_and_tree_broadcast_fused_contracts():
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.litetree import DraftTreeBatch
+    from hyperflare_recipes.components.tree_broadcast import PreparedTreeBroadcast
+    from hyperflare_recipes.components.vp_tree_verifier import PreparedVPTreeVerifier
+    from hyperflare_recipes.recipes.deepseek41.solodspark import (
+        _publish_tree_confidence,
+        pack_tree_verify_metadata,
+    )
+
+    v_small = PreparedVPTreeVerifier(
+        batch=2, nodes=8, local_vocab=32320, vocab_size=129280, start=0, world_size=1, device="cpu", apply_filters=False
+    )
+    assert v_small.score_block == 1024
+    assert v_small.fuse_summary is True
+    assert v_small.arrival_counts is not None
+    assert tuple(v_small.arrival_counts.shape) == (16,)
+    assert int(v_small.arrival_counts.sum().item()) == 0
+
+    v_large = PreparedVPTreeVerifier(
+        batch=16, nodes=8, local_vocab=32320, vocab_size=129280, start=0, world_size=1, device="cpu", apply_filters=False
+    )
+    assert v_large.score_block == 2048
+    assert v_large.score_blocks == 16
+    assert v_large.fuse_summary is True
+
+    v_filtered = PreparedVPTreeVerifier(
+        batch=2,
+        nodes=8,
+        local_vocab=32320,
+        vocab_size=129280,
+        start=0,
+        world_size=1,
+        device="cpu",
+        requests=SimpleNamespace(capacity=4, vocab_size=129280),
+        apply_filters=True,
+    )
+    assert v_filtered.score_block == 256
+    assert v_filtered.fuse_summary is False
+    assert v_filtered.arrival_counts is None
+
+    def _mock_gather(pkt: torch.Tensor) -> torch.Tensor:
+        junk = torch.full_like(pkt, -999.0)
+        return torch.cat((pkt, junk, junk, junk), dim=1)
+
+    b, w, cw = 2, 8, 8
+    bc = PreparedTreeBroadcast(
+        batch=b, width=w, confidence_width=cw, world_size=4, device="cpu", gather_fn=_mock_gather, packet_row_words=32
+    )
+    assert bc._gather_rows > 1
+    tree = DraftTreeBatch(
+        tokens=torch.arange(b * w, dtype=torch.int64).view(b, w) + 10,
+        parents=torch.tensor([[-1, 0, 1, 2, 0, 4, 5, 6], [-1, 0, 1, 0, -1, -1, -1, -1]], dtype=torch.int32),
+        depths=torch.tensor([[0, 1, 2, 3, 1, 2, 3, 4], [0, 1, 2, 1, -1, -1, -1, -1]], dtype=torch.int32),
+        positions=torch.tensor([[100, 101, 102, 103, 101, 102, 103, 104], [50, 51, 52, 51, -1, -1, -1, -1]], dtype=torch.int64),
+        lengths=torch.tensor([8, 4], dtype=torch.int32),
+        reach_probs=torch.tensor(
+            [[1.0, 0.7, 0.5, 0.3, 0.2, 0.1, 0.05, 0.02], [1.0, 0.6, 0.4, 0.3, 0.0, 0.0, 0.0, 0.0]],
+            dtype=torch.float32,
+        ),
+        selected_budget=torch.tensor([8, 4], dtype=torch.int32),
+        confidence_reach_probs=torch.tensor(
+            [[1.0, 0.7, 0.5, 0.3, 0.2, 0.1, 0.05, 0.02], [1.0, 0.6, 0.4, 0.3, 0.0, 0.0, 0.0, 0.0]],
+            dtype=torch.float32,
+        ),
+        confidence_depths=torch.tensor([[0, 1, 2, 3, 1, 2, 3, 4], [0, 1, 2, 1, -1, -1, -1, -1]], dtype=torch.int32),
+    )
+    active = torch.tensor([True, False], dtype=torch.bool)
+    starts = torch.tensor([100, 50], dtype=torch.int64)
+    state_rows = torch.tensor([1, 0], dtype=torch.int64)
+    page_table = torch.zeros((b, 16), dtype=torch.int32)
+    qsl = torch.arange(0, b * w + 1, w, dtype=torch.int32)
+    live = torch.tensor([b * w, b], dtype=torch.int32)
+    sidx = torch.arange(b * w, dtype=torch.int64)
+    reqs = torch.arange(b, dtype=torch.int32)[:, None].expand(b, w).reshape(-1).contiguous()
+    conf_ref = torch.full((2, 8, 7), 9.0, dtype=torch.float32)
+    conf_got = torch.full((2, 8, 7), 9.0, dtype=torch.float32)
+    frame = torch.tensor([1], dtype=torch.int64)
+
+    t_ref = bc(tree, starts=starts)
+    _publish_tree_confidence(conf_ref, frame, t_ref, active, batch=b, max_tree_budget=w)
+    meta_ref, par_ref = pack_tree_verify_metadata(
+        t_ref, active=active, starts=starts, state_rows=state_rows, page_table=page_table,
+        qsl=qsl, live_counts=live, sample_indices=sidx,
+    )
+    t_got, meta_got, par_got = bc.broadcast_and_prepare_verify(
+        tree,
+        active=active,
+        starts=starts,
+        state_rows=state_rows,
+        page_table=page_table,
+        qsl=qsl,
+        live_counts=live,
+        sample_indices=sidx,
+        requests=reqs,
+        confidence_output=conf_got,
+        confidence_frame=frame,
+    )
+    assert torch.equal(t_got.tokens, t_ref.tokens)
+    assert torch.equal(t_got.parents, t_ref.parents)
+    assert torch.equal(t_got.depths, t_ref.depths)
+    assert torch.equal(t_got.positions, t_ref.positions)
+    assert torch.equal(t_got.lengths, t_ref.lengths)
+    assert torch.equal(meta_got.token_ids, meta_ref.token_ids)
+    assert torch.equal(meta_got.positions, meta_ref.positions)
+    assert torch.equal(meta_got.lengths, meta_ref.lengths)
+    assert torch.equal(par_got, par_ref)
+    assert torch.equal(conf_got, conf_ref)
+
+
+def test_solodspark_global_kv_tap_manifest_and_broadcast_sizing(tmp_path, monkeypatch):
+    """Manifest parsing, disabled short-circuit, null coercion, and TP broadcast fit gating."""
+    import json
+    from types import SimpleNamespace
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.global_kv_index import PreparedGlobalKVIndexBroadcast
+    from hyperflare_recipes.components.global_kv_tap_weights import GlobalKVTapWeights
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as bs_mod
+    from hyperflare_recipes.recipes.deepseek41.solodspark_weights import (
+        SoloDSparkArtifacts,
+        inspect_solodspark_checkpoint,
+    )
+
+    for label, gkv_meta, prefix, expected in (
+        ("omitted_defaults", {"enabled": True}, "mtp.2.global_kv_tap.", ("post_mtp2", 1, 15)),
+        (
+            "pre_mtp2_ffn",
+            {"enabled": True, "placement": "pre_mtp2_ffn", "index_widen_width": 8, "max_batch": 15},
+            "model.layers.mtp.2.global_kv_tap.",
+            ("pre_mtp2_ffn", 8, 15),
+        ),
+        (
+            "pre_mtp1_ffn",
+            {"enabled": True, "placement": "pre_mtp1_ffn", "index_widen_width": 8, "max_batch": 8},
+            "mtp.1.global_kv_tap.",
+            ("pre_mtp1_ffn", 8, 8),
+        ),
+    ):
+        sub = tmp_path / label
+        sub.mkdir()
+        raw = {
+            f"{prefix}in_norm.weight": torch.ones((128,), dtype=torch.bfloat16),
+            f"{prefix}q_down.weight": torch.zeros((32, 128), dtype=torch.bfloat16),
+            f"{prefix}q_norm.weight": torch.ones((32,), dtype=torch.bfloat16),
+            f"{prefix}q_up.weight": torch.zeros((128, 32), dtype=torch.bfloat16),
+            f"{prefix}attn_sink": torch.zeros((2,), dtype=torch.float32),
+            f"{prefix}o_down.weight": torch.zeros((32, 128), dtype=torch.bfloat16),
+            f"{prefix}o_up.weight": torch.zeros((128, 32), dtype=torch.bfloat16),
+        }
+        save_file(raw, str(sub / "mtp_merged.safetensors"))
+        (sub / "merge_manifest.json").write_text(json.dumps({"global_kv_tap": gkv_meta}), encoding="utf-8")
+        info = inspect_solodspark_checkpoint(sub, verify_sha256=False)
+        assert info["has_global_kv_tap"] is True
+        assert (
+            info["global_kv_tap_placement"],
+            info["global_kv_tap_index_widen_width"],
+            info["global_kv_tap_max_batch"],
+        ) == expected
+        art = SoloDSparkArtifacts.load(sub, "cpu", verify_sha256=False)
+        assert art.has_global_kv_tap is True
+        assert (
+            art.global_kv_tap_placement,
+            art.global_kv_tap_index_widen_width,
+            art.global_kv_tap_max_batch,
+        ) == expected
+        built = GlobalKVTapWeights.from_tensors(
+            raw,
+            "cpu",
+            head_dim=64,
+            placement=art.global_kv_tap_placement,
+            index_widen_width=art.global_kv_tap_index_widen_width,
+            max_batch=art.global_kv_tap_max_batch,
+        )
+        assert (built.placement, built.index_widen_width, built.max_batch) == expected
+
+    # Disabled entry short-circuits validation even with invalid sibling fields.
+    sub_dis = tmp_path / "disabled"
+    sub_dis.mkdir()
+    save_file({"mtp.2.norm.weight": torch.ones((4,), dtype=torch.bfloat16)}, str(sub_dis / "mtp_merged.safetensors"))
+    (sub_dis / "merge_manifest.json").write_text(
+        json.dumps({"global_kv_tap": {"enabled": False, "placement": "bad", "index_widen_width": 0, "max_batch": -1}}),
+        encoding="utf-8",
+    )
+    info_dis = inspect_solodspark_checkpoint(sub_dis, verify_sha256=False)
+    assert info_dis["has_global_kv_tap"] is False
+    assert (
+        info_dis["global_kv_tap_placement"],
+        info_dis["global_kv_tap_index_widen_width"],
+        info_dis["global_kv_tap_max_batch"],
+    ) == ("post_mtp2", 1, 15)
+
+    # Explicit JSON nulls coerce to defaults.
+    sub_null = tmp_path / "nulls"
+    sub_null.mkdir()
+    save_file({"mtp.2.norm.weight": torch.ones((4,), dtype=torch.bfloat16)}, str(sub_null / "mtp_merged.safetensors"))
+    (sub_null / "merge_manifest.json").write_text(
+        json.dumps({"global_kv_tap": {"enabled": True, "placement": None, "index_widen_width": None, "max_batch": None}}),
+        encoding="utf-8",
+    )
+    info_null = inspect_solodspark_checkpoint(sub_null, verify_sha256=False)
+    assert info_null["has_global_kv_tap"] is True
+    assert (
+        info_null["global_kv_tap_placement"],
+        info_null["global_kv_tap_index_widen_width"],
+        info_null["global_kv_tap_max_batch"],
+    ) == ("post_mtp2", 1, 15)
+
+    # Broadcast batch sizing and defense-in-depth _prepare_draft multi-rank fit gating.
+    monkeypatch.setattr(collectives, "_roce", lambda _rt: False)
+    monkeypatch.setattr(collectives, "_sm_p2p_all_gather", lambda _rt: False)
+    monkeypatch.setattr(collectives, "_dma", lambda _rt: False)
+    rt_16k = SimpleNamespace(world_size=4, rank=0, heads_per_rank=1, query_head_dim=256, max_batch_size=32)
+    assert PreparedGlobalKVIndexBroadcast.fits(8, 512, rt_16k) is True
+    assert PreparedGlobalKVIndexBroadcast.fits(9, 512, rt_16k) is False
+
+    assert bs_mod._global_kv_index_broadcast_batch(
+        SimpleNamespace(is_solodspark=True, batch_capacities=(1, 2, 4, 8, 16), solodspark_global_kv_tap_max_batch=15)
+    ) == 8
+    assert bs_mod._global_kv_index_broadcast_batch(
+        SimpleNamespace(is_solodspark=True, batch_capacities=(1, 2, 4, 8, 16), solodspark_global_kv_tap_max_batch=16)
+    ) == 16
+    assert bs_mod._global_kv_index_broadcast_batch(
+        SimpleNamespace(is_solodspark=True, batch_capacities=(1, 2, 4, 8, 16), solodspark_global_kv_tap_max_batch=4)
+    ) == 4
+    assert bs_mod._global_kv_index_broadcast_batch(
+        SimpleNamespace(is_solodspark=True, batch_capacities=(1, 2, 4, 8, 16), solodspark_global_kv_tap_max_batch=0)
+    ) == 0
+
+    captured: list[bool] = []
+    monkeypatch.setattr(bs_mod, "PreparedDraft", lambda *_a, use_global_kv_tap=None, **_kw: captured.append(bool(use_global_kv_tap)))
+    fake_w = SimpleNamespace(
+        shard=SimpleNamespace(world_size=4),
+        draft=SimpleNamespace(global_kv_tap=SimpleNamespace(max_batch=16)),
+    )
+    bs_mod._prepare_draft(
+        fake_w, None, SimpleNamespace(starts=torch.zeros((16,), dtype=torch.int64)), None,
+        draft_vocabulary_runtime=None, result_runtime=rt_16k,
+    )
+    bs_mod._prepare_draft(
+        fake_w, None, SimpleNamespace(starts=torch.zeros((8,), dtype=torch.int64)), None,
+        draft_vocabulary_runtime=None, result_runtime=rt_16k,
+    )
+    assert captured == [False, True]
+
+    def _slab_cfg(max_b: int):
+        return SimpleNamespace(
+            request_capacity=max_b,
+            draft_block_size=8,
+            batch_capacities=tuple(b for b in (1, 2, 4, 8) if b <= max_b),
+            dspark=True,
+            is_dfly2=False,
+            is_solodspark=True,
+            decode_tokens=128,
+            packed_prefill_max_tokens=128,
+            vocabulary_parallel_sampling=False,
+            policy=None,
+            row_shard_attention=False,
+            prefill_chunk_size=128,
+        )
+
+    assert bs_mod._small_peer_slab_bytes(_slab_cfg(8), 64, 4) >= bs_mod._small_peer_slab_bytes(_slab_cfg(2), 16, 4)
+
+
+def test_staged_decoder_gkv_scores_slot_and_cache_keys():
+    """Staged generation preserves keys at widen=1 and separates L36/tail/suffix keys when widen > 1."""
+    from hyperflare_recipes.components.global_kv_index import GlobalKVIndexState
+    from hyperflare_recipes.recipes.deepseek41.staged import StagedNonDmaGenerationForward
+    from tests.recipes.test_deepseek41_staged import (
+        _FakeBatch,
+        _FakePreparedGeneration,
+        _build_ds41_40layer_standard_decoder,
+    )
+
+    def _build(widen_width: int, *, with_gkv: bool = True, with_bcast: bool = False, tokens: int = 128, packing_window=None):
+        dec = _build_ds41_40layer_standard_decoder(
+            mode="prefill", tokens=tokens, rows=1, packing_window=packing_window, hidden=64
+        )
+        if with_gkv:
+            dec.global_kv_index_state = GlobalKVIndexState.allocate(slots=16, device="cpu", topk=512, widen_width=widen_width)
+            dec.global_kv_index_layer = 36
+            dec.global_kv_index_widen_width = widen_width
+            dec.global_kv_index_broadcast = (lambda x: x) if with_bcast else None
+        else:
+            dec.global_kv_index_state = None
+            dec.global_kv_index_layer = None
+            dec.global_kv_index_widen_width = 1
+            dec.global_kv_index_broadcast = None
+        fwd = StagedNonDmaGenerationForward(_FakePreparedGeneration(dec, _FakeBatch(tokens, 1)), name=f"p{tokens}_w{widen_width}")
+        stages = fwd.compiled_stages()
+        assert stages is not None
+        return stages
+
+    stages_none = _build(1, with_gkv=False)
+    stages_w1 = _build(1, with_gkv=True)
+    stages_w3 = _build(3, with_gkv=True)
+    stages_w8 = _build(8, with_gkv=True)
+    stages_w8_b = _build(8, with_gkv=True, with_bcast=True)
+
+    # Backward compatibility: widen_width=1 produces identical keys and zero gkv_scores slot.
+    assert [s.key for s in stages_w1] == [s.key for s in stages_none]
+    assert all("gkv_scores" not in (s.reads or ()) for s in stages_w1)
+    assert all(slot != "gkv_scores" for s in stages_w1 for slot, _ in (s.writes or ()))
+
+    # L35 and L37 keep identical template keys while L36 and tail separate widen_width and broadcast.
+    assert stages_w1[35].key == stages_w8[35].key
+    assert stages_w1[37].key == stages_w8[37].key
+    assert len({stages_w1[36].key, stages_w3[36].key, stages_w8[36].key}) == 3
+    assert len({stages_w1[-1].key, stages_w3[-1].key, stages_w8[-1].key, stages_w8_b[-1].key}) == 4
+    assert any(slot == "gkv_scores" for slot, _ in stages_w8[0].writes)
+    assert "gkv_scores" in stages_w8[36].reads and stages_w8[36].writes == () and stages_w8[36].isolate_outputs is False
+    assert "gkv_scores" in stages_w8[-1].reads
+
+    # Shared suffix128 boundary path (tokens=256, packing_window=128 -> 41 stages, boundary at 20, L36 at 37).
+    suf_w1 = _build(1, with_gkv=True, tokens=256, packing_window=128)
+    suf_w8 = _build(8, with_gkv=True, tokens=256, packing_window=128)
+    assert len(suf_w1) == 41 and len(suf_w8) == 41
+    assert any(slot == "s_gkv_scores" for slot, _ in suf_w8[20].writes)
+    assert "s_gkv_scores" in suf_w8[37].reads and suf_w8[37].writes == () and suf_w8[37].isolate_outputs is False
+    assert "s_gkv_scores" in suf_w8[-1].reads
+    assert suf_w1[20].key != suf_w8[20].key
+    assert suf_w1[37].key != suf_w8[37].key
+    assert suf_w1[-1].key != suf_w8[-1].key
+    assert suf_w1[36].key == suf_w8[36].key

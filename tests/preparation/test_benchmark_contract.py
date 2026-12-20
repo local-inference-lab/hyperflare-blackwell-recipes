@@ -160,7 +160,10 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedTieredRoutedExperts:dp_plan": 2,  # combine and dispatch DP collectives
     },
     "components.window_staging": {"PreparedWindowStaging": 1},
-    "recipes.deepseek41.attention": {"PreparedCompressor": 1},
+    "recipes.deepseek41.attention": {
+        "PreparedCompressor": 1,
+        "PreparedCompressor:self.tree_stage_plan": 1,  # fixed single-candidate mla_compress plan
+    },
     "recipes.deepseek41.dcp": {
         "PreparedDCPKVGather:self.plan_no_req": 1,
         "PreparedDCPKVGather:self.plan_req": 1,

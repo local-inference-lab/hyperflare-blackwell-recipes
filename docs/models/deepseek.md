@@ -62,14 +62,40 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   scratch, ~3% conservative weight reduction estimate; pass `native` to keep
   uncompressed scales). `--mla-compute-mode` defaults to `bf16` (`auto` lets
   b12x select arithmetic while preserving packed KV).
-- **Speculation (`dspark` / `dfly2`):** Defaults to DSpark (7 drafts, 128-row
-  packed target cap, 64-graph budget; `--speculative-method dfly2` selects
-  DFLY2, max 5 drafts, required for `--draft-body-quantization`). Independent
-  draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (retains target
-  BF16 head; extra quantized copy not in initial weight estimate) and
+- **Speculation (`dspark` / `dfly2` / `solodspark`):** Defaults to DSpark
+  (7 drafts, 128-row packed target cap, 64-graph budget; `--speculative-method
+  dfly2` selects DFLY2, max 5 drafts, required for `--draft-body-quantization`;
+  `--speculative-method solodspark` selects SoloDSpark adaptive tree
+  speculation combining checkpoint-merged `mtp_merged.safetensors` draft
+  weights, a 1-layer read-only `GlobalKVTap` cross-attention bridge reading a
+  single frozen target global KV layer (`kv_source_layer=20` by default, using
+  sparse top-K indices from `index_source_layer=36` by default) with zero extra
+  KV VRAM, and a `LiteTree` tree-width selector coupled with a hybrid
+  chain/tree graph catalog). Independent draft head overrides:
+  `--draft-head-quantization bf16|nvfp4|mxfp8` (`bf16` shares the target
+  model's resident BF16 `head.weight` with zero duplicate copy and zero extra
+  VRAM, and is the default on `solodspark`; `nvfp4`/`mxfp8` retain the target
+  BF16 head with an extra quantized draft head copy not in the initial weight
+  estimate) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--solodspark-checkpoint PATH`: checkpoint directory containing merged
+    SoloDSpark MTP draft (`mtp_merged.safetensors`), `GlobalKVTap`, and
+    `LiteTree` weights (`manifest.json` SHA-256 verified). Required when
+    `--speculative-method solodspark` is selected and accepted optionally on
+    `--speculative-method dspark`; rejected on `dfly2` or when speculation is
+    disabled.
+  - `--decode-triton-pdl` / `--no-decode-triton-pdl`: controls same-stream
+    SM120 decode Triton programmatic dependent launch (`triton.enable_pdl`) on
+    `decode` and `speculative` captures with `1 <= tokens <= 128`
+    (`hyperflare_recipes/components/triton_pdl.py`). Defaults on (`True`) on
+    SM120 when `static_triton._run_launch_attributes` is available; pass
+    `--no-decode-triton-pdl` to disable.
+  - `--tree-bridge-rungs` / `--no-tree-bridge-rungs`: includes `B=1` chain
+    bridge widths `(4, 5)` between narrow chains `(2, 3)` and wide trees
+    `(6, 8)` in the SoloDSpark hybrid chain/tree graph catalog. Defaults on
+    (`True`); pass `--no-tree-bridge-rungs` to omit.
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
@@ -120,6 +146,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     offload.
   - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.
+  - *SM120 TP4 SoloDSpark adaptive tree speculation (qualified for resident
+    single-host SM120 TP4 PCIe serving; SM103, SM121, TP1/TP2/TP3/TP6,
+    multi-host RoCE, and `--enable-offload` tracked in
+    [docs/TODO.txt](../TODO.txt)):*
+    pairs a 1-layer read-only `GlobalKVTap` cross-attention bridge
+    (`kv_source_layer=20`, `index_source_layer=36` by default; `post_mtp2`,
+    `pre_mtp2_ffn`, and `pre_mtp1_ffn` placements with optional score-ranked
+    right-widening via `index_widen_width` in `1..16`), `LiteTree`
+    adaptive tree drafting, vocabulary-parallel 2-kernel tree verification, and
+    fused tree hidden+Engram commit with a hybrid chain/tree graph catalog.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging

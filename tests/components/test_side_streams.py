@@ -386,3 +386,42 @@ def test_side_streams_close_fails_closed_while_in_flight_and_rejects_post_close_
     finally:
         side_streams._EVENTS.pop(h1, None)
         side_streams._TASKS.pop(h1, None)
+
+
+def test_side_streams_require_open_skips_runtime_checks_during_dynamo_compile(monkeypatch):
+    """Task._require_open skips handle/callable checks while Dynamo traces compile workers."""
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from hyperflare_recipes.components import side_streams
+
+    class _UnavailablePlaceholder:
+        pass
+
+    shape_env = ShapeEnv()
+    sym_handle = shape_env.create_unbacked_symint()
+
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.handle = sym_handle
+    task.run = _UnavailablePlaceholder()
+    task.purpose = "staged-compile-test"
+    task._closed = False
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    task._require_open()
+
+    # Outside compilation, unregistered/closed/missing-callable tasks still fail closed.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    task.handle = next(side_streams._HANDLES)
+    with pytest.raises(RuntimeError, match="closed"):
+        task._require_open()
+
+    side_streams._TASKS[task.handle] = task
+    try:
+        task.run = None
+        with pytest.raises(RuntimeError, match="closed"):
+            task._require_open()
+        task.run = lambda inputs, outputs: None
+        task._closed = True
+        with pytest.raises(RuntimeError, match="closed"):
+            task._require_open()
+    finally:
+        side_streams._TASKS.pop(task.handle, None)

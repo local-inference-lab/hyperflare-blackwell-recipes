@@ -687,3 +687,11 @@
     `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
     `flashinfer@main`, and close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
+
+[ ] Extend DeepSeek V4.1 `--speculative-method solodspark` (`GlobalKVTap`,
+    `LiteTree`, hybrid chain/tree catalog, `--decode-triton-pdl`, and
+    `--tree-bridge-rungs`) qualification beyond resident single-host SM120 TP4
+    PCIe serving to SM103, SM121, TP1/TP2/TP3/TP6, multi-host RoCE, and
+    `--enable-offload`. Close once each remaining supported topology passes
+    exported-core parity and serving validation or is explicitly rejected by
+    planning.
