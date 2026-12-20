@@ -388,6 +388,14 @@
     references accounting for BF16 partial-output rounding, disabled rows
     preserve projection bits and scale selection adds no collective.
 
+[ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
+    Mistral 5 (`mistral5` / `nemochonk-nano`) for resident TP4 `ignition export`
+    and live `flare run` on clean `main` (and SM103/SM121 when base Mistral 5
+    hardware qualification completes); single-host SM120 resident TP1 and TP2
+    export, `--reuse-weights` rejection/reuse checks, and live 4-way mixed-batch
+    serving are verified. Close when resident TP4 (and SM103/SM121) pass export,
+    live serving parity, and weight-reuse manifest checks.
+
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
     core with text and vision, ordinary decoding and five MTP draft tokens.

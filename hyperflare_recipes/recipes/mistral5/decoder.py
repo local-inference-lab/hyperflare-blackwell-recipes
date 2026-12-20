@@ -20,6 +20,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     uses_quantized_dense_activation,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -121,6 +122,7 @@ class Mistral5Metadata:
     gdp: GDPMetadata
     sparse_mqa: SparseMQAMetadata
     logit_row_indices: torch.Tensor | None = None
+    steering_scale: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -135,6 +137,7 @@ class Mistral5Metadata:
         use_active_width: bool = False,
         use_local_positions: bool = False,
         logit_rows: int | None = None,
+        steering: bool = False,
     ) -> Mistral5Metadata:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("tokens must be a positive integer")
@@ -155,6 +158,7 @@ class Mistral5Metadata:
             logit_row_indices=(
                 torch.zeros((logit_rows,), dtype=torch.int64, device=device) if logit_rows is not None else None
             ),
+            steering_scale=torch.zeros((tokens, 1), dtype=torch.float32, device=device) if steering else None,
         )
 
     def clear(self) -> None:
@@ -164,6 +168,8 @@ class Mistral5Metadata:
         self.sparse_mqa.clear()
         if self.logit_row_indices is not None:
             self.logit_row_indices.zero_()
+        if self.steering_scale is not None:
+            self.steering_scale.zero_()
 
     def populate_single_sequence(
         self,
@@ -178,6 +184,7 @@ class Mistral5Metadata:
         checkpoint_slot: int | None = None,
         checkpoint_offset: int | None = None,
         shards: ContextShards | None = None,
+        steering_scale: float = 0.0,
     ) -> int:
         """Populate metadata buffers for one live sequence at ``start_pos``."""
         if isinstance(token_ids, torch.Tensor):
@@ -257,6 +264,8 @@ class Mistral5Metadata:
                 self.sparse_mqa.active_width.copy_(shards.local_tokens(total_t))
         if self.logit_row_indices is not None:
             self.logit_row_indices.fill_(count - 1)
+        if self.steering_scale is not None:
+            self.steering_scale[:count].fill_(float(steering_scale))
         return count
 
 
@@ -510,10 +519,33 @@ class _PreparedBlock:
     end_write_next_read: PreparedWideWriteDualRead
     next_emit_mixer_mxfp8: bool
     next_has_shortcut: bool
+    steering: LayerSteeringV2 | None = None
 
 
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
+
+
+def _steer_residual_update(
+    output: torch.Tensor,
+    steering: LayerSteeringV2,
+    token_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Apply schema-v2 subspace steering in place to a single-consumer residual writer scratch buffer.
+
+    Mutates ``output`` in place (contiguous ``[tokens, dim]`` scratch disjoint from
+    steering operands) so eager CUDA graph capture allocates zero extra ``graph_pool``
+    buffers and rows with ``token_scale == 0.0`` perform a bit-exact zero-copy passthrough.
+    """
+    return project_subspace_steering(
+        output,
+        steering.basis,
+        steering.strength,
+        token_scale,
+        read_input=output if steering.read_basis is not None else None,
+        read_basis=steering.read_basis,
+        inplace=True,
+    )
 
 
 class PreparedMistral5Decoder:
@@ -576,6 +608,19 @@ class PreparedMistral5Decoder:
         self.mode = mode
         self.device = metadata.token_ids.device
         self.tokens = int(metadata.token_ids.numel())
+        if weights.steering is not None:
+            if metadata.steering_scale is None:
+                raise ValueError("steering-enabled Mistral 5 decoder requires metadata.steering_scale")
+            if (
+                metadata.steering_scale.shape != (self.tokens, 1)
+                or metadata.steering_scale.dtype != torch.float32
+                or metadata.steering_scale.device != self.device
+            ):
+                raise ValueError(
+                    f"metadata.steering_scale must be FP32 {(self.tokens, 1)} on {self.device}, "
+                    f"got {metadata.steering_scale.dtype} {tuple(metadata.steering_scale.shape)} "
+                    f"on {metadata.steering_scale.device}"
+                )
         self.stream_overlap = bool(stream_overlap)
         self.compute_logits = bool(compute_logits)
         self.gather_logits = bool(gather_logits)
@@ -978,6 +1023,7 @@ class PreparedMistral5Decoder:
                     end_write_next_read=end_write_next_read,
                     next_emit_mixer_mxfp8=next_emit_mxfp8,
                     next_has_shortcut=next_sc_logit is not None,
+                    steering=None if weights.steering is None else weights.steering.layers.get(spec.block_idx),
                 )
             )
 
@@ -1088,6 +1134,7 @@ class PreparedMistral5Decoder:
         assert mixer_in is not None
         shortcut_in = None if second is None else second[0]
         last_idx = len(self.blocks) - 1
+        token_scale = meta.steering_scale
 
         for idx, block in enumerate(self.blocks):
             spec = block.spec
@@ -1117,6 +1164,10 @@ class PreparedMistral5Decoder:
                     mixer_in,
                     encoded_bases=None if mixer_mx is None else mixer_mx.bases,
                 )
+
+            if block.steering is not None:
+                assert token_scale is not None
+                mixer_out = _steer_residual_update(mixer_out, block.steering, token_scale)
 
             if spec.has_ffn:
                 assert block.mixer_write_ffn_read is not None
@@ -1158,6 +1209,11 @@ class PreparedMistral5Decoder:
                             routed_out = side_outputs[0]
                     end_update = routed_out
                     end_extra = shared_out
+                if block.steering is not None:
+                    assert token_scale is not None
+                    end_update = _steer_residual_update(end_update, block.steering, token_scale)
+                    if end_extra is not None:
+                        end_extra = _steer_residual_update(end_extra, block.steering, token_scale)
             else:
                 end_update = mixer_out
                 end_extra = None

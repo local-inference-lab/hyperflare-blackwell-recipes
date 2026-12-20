@@ -281,7 +281,7 @@ class SteeringSidecarV2:
         """Validate full-width CPU weights before allocating their persistent device copies."""
         metadata = {}
         effective = False
-        legacy = None
+        legacy = False if v1_rank is None else None
 
         if pre_o_proj_widths is not None:
             if layer_count is not None and len(pre_o_proj_widths) != layer_count:

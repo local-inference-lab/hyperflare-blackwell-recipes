@@ -106,7 +106,8 @@
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--no-stream-overlap`, `--no-context-parallel`,
-  `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`, plus
+  `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
+  `--steering-sidecar PATH` (see [Runtime steering](#runtime-steering)), plus
   standard vision and speculation flags
   (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).
@@ -115,3 +116,41 @@
   serving). TP4 export and serving, cross-node RoCE TP, and SM103/SM121
   execution are declared but unqualified (tracked in
   [`docs/TODO.txt`](../TODO.txt)).
+
+## Runtime steering
+
+`--steering-sidecar PATH` loads a safetensors steering sidecar
+(`schema_version="2"`, format `flare-runtime-steering-v2`, shared via
+`hyperflare_recipes/components/steering.py`) and exposes per-request
+`core_parameters.steering_scale` in `[0.0, 1.0]` across text-forward graphs
+(`prefill`, `decode`, `speculative`, and `resume`).
+
+- **Tensor layout and fused-block indexing:** `layers.N.*` indexes fused
+  backbone blocks `0..len(blocks)-1` (`0..39` on
+  `NemoChonk-Nano-95B-A7B-Preview`, `dim=3072`), not the 72 raw checkpoint
+  sublayers. For each selected block `N`, supply `layers.N.basis` as an FP32 or
+  BF16 orthonormal write matrix of shape `[R, 3072]` (`R` in `1..3`),
+  `layers.N.strength` as an FP32 scalar or length-`R` vector with entries in
+  `[0.0, 2.0]`, and an optional unnormalized `layers.N.read_basis` of shape
+  `[R, 3072]` for reduced-output reads (`read_site="post_o_proj"`).
+  Projection-input reads (`read_site="pre_o_proj"`) are rejected during sidecar
+  loading.
+- **Writer scope and weight identity:** Steering mutates every post-reduction
+  dense residual writer in each selected backbone block in place: mixer output
+  (`mixer_out`), dense FFN output or Shortcut Latent MoE routed output
+  (`end_update`), and Shortcut Latent MoE shared-expert output (`end_extra`).
+  Mixer-only blocks are steered once. The MTP drafter and Pixtral vision
+  encoder are excluded. Zero-scale tokens (`steering_scale == 0.0`) perform a
+  bit-exact zero-copy passthrough. Sidecar tensors are declared as model
+  weights and `mistral5.steering_sidecar_sha256` is recorded in target weight
+  identity so `--reuse-weights` never mixes unsteered cores or different
+  sidecars.
+- **Qualification:** Schema-v2 `post_o_proj` steering has CPU contract/routing
+  tests in CI, `FLARE_RUN_CUDA_TESTS=1`-gated SM120 Layer-2 CUDA Triton parity
+  and eager `CUDAGraph` capture tests, and clean-`main` single-host SM120
+  resident TP1 (`64.49 GiB`) and TP2 (`35.28 GiB/GPU`) `ignition export`,
+  `--reuse-weights` mismatch/reuse checks, and live `flare run` serving
+  verification (bit-exact `0.0` passthrough and range clamping, monotonic
+  steering shifts at `0.5`/`1.0`, and 4-way concurrent mixed-batch isolation).
+  TP4 and SM103/SM121 steering qualification remain open in
+  [`docs/TODO.txt`](../TODO.txt).

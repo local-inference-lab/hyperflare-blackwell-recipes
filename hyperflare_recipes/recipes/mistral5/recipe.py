@@ -7,10 +7,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
     ParameterGroup,
@@ -151,6 +154,47 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help=(
+            "path to a Flare Schema-v2 safetensors steering sidecar (rank 1..3 orthonormal directions,"
+            " scalar or vector strength in [0, 2], optional post_o_proj read_basis; pre_o_proj is not"
+            " implemented) applied to Mistral 5 block residual writers (mixer, dense FFN, MoE routed/shared"
+            " updates) and scaled per request by core_parameters.steering_scale in [0, 1]"
+        ),
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+
+    def __post_init__(self) -> None:
+        if self.steering_sidecar is not None and (
+            not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
+        ):
+            raise ValueError("steering_sidecar must be None or a non-empty path string")
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        if self.steering_sidecar is not None:
+            # Weight reuse compares target parameters independently of the forward cache.
+            path = Path(self.steering_sidecar).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = hashlib.file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
+            entries.append(("mistral5.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)

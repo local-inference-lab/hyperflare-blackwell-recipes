@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     _aligned_range,
@@ -403,6 +404,7 @@ class Mistral5Weights:
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
+    steering: SteeringSidecarV2 | None = None
 
     @classmethod
     def load(
@@ -415,6 +417,7 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        steering_sidecar: str | Path | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -462,6 +465,17 @@ class Mistral5Weights:
                         norm_weight=mtp.norm,
                     ),
                 )
+        steering = (
+            SteeringSidecarV2.load(
+                steering_sidecar,
+                torch.device(device),
+                hidden_size=manifest.config.dim,
+                layer_count=len(manifest.config.blocks),
+                label="Mistral 5",
+            )
+            if steering_sidecar is not None
+            else None
+        )
         return cls(
             config=manifest.config,
             shard=shard,
@@ -472,6 +486,7 @@ class Mistral5Weights:
             blocks=blocks,
             mtp=mtp,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            steering=steering,
         )
 
 

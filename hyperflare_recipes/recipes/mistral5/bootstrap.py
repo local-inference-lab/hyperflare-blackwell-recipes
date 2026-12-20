@@ -52,6 +52,7 @@ from hyperflare_recipes.components.vocabulary_sampling import (
     sampling_policy_uses_filters,
     verification_summary_words,
 )
+from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from ignition.components.capacity import (
     batch_capacities,
@@ -377,6 +378,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -509,9 +514,18 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
+    steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens: int, blocks: int, device: torch.device, *, capacity: int = 4) -> BatchInputs:
+    def allocate(
+        cls,
+        tokens: int,
+        blocks: int,
+        device: torch.device,
+        *,
+        capacity: int = 4,
+        steering: bool = False,
+    ) -> BatchInputs:
         if any(type(v) is not int or v <= 0 for v in (tokens, blocks)):
             raise ValueError("Mistral 5 upload capacities require positive token and page counts")
         return cls(
@@ -523,10 +537,15 @@ class BatchInputs:
             torch.zeros(tokens, dtype=torch.int64, device=device),
             torch.full((capacity, blocks), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
+            steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
         )
 
     def buffers(self) -> dict[str, torch.Tensor]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: val
+            for name in self.__dataclass_fields__
+            if (val := getattr(self, name)) is not None
+        }
 
 
 @dataclass(frozen=True)
@@ -804,6 +823,9 @@ class _Mistral5Batch:
             meta.token_ids.copy_(tok_i64.to(torch.int32))
             if meta.logit_row_indices is not None:
                 meta.logit_row_indices.copy_((length.long() - 1).clamp_min(0))
+            if meta.steering_scale is not None:
+                assert b.steering_scales is not None
+                meta.steering_scale.copy_(torch.where(valid_pos, b.steering_scales[0], 0.0).unsqueeze(1))
         else:
             lengths = active.to(torch.int32)
             ends = lengths.cumsum(0, dtype=torch.int32)
@@ -855,6 +877,11 @@ class _Mistral5Batch:
             tok_i64 = torch.where(valid_pos, pending_tokens[row_idx], 0)
             self.token_ids_i64.copy_(tok_i64)
             meta.token_ids.copy_(tok_i64.to(torch.int32))
+            if meta.steering_scale is not None:
+                assert b.steering_scales is not None
+                meta.steering_scale.copy_(
+                    gather_token_steering_scale(b.steering_scales[: self.rows], row_idx, valid_mask=valid_pos)
+                )
             if meta.logit_row_indices is not None:
                 meta.logit_row_indices.copy_(starts.long().clamp(0, self.tokens - 1))
 
@@ -1323,6 +1350,7 @@ class _PreparedSpeculativeRound:
             device,
             use_local_positions=ctx.context is not None,
             logit_rows=batch * width,
+            steering=(ctx.inputs.steering_scales is not None),
         )
         verify_overlap = ctx.stream_overlap and (ctx.weights.shard.world_size > 1 or batch * width >= 16)
         self.verify_decoder = PreparedMistral5Decoder(
@@ -1732,6 +1760,11 @@ class _PreparedSpeculativeRound:
         assert meta.logit_row_indices is not None
         cols = torch.arange(w, dtype=torch.int64, device=device)
         meta.logit_row_indices.copy_((starts[:, None].long() + cols).clamp(0, b * w - 1).reshape(-1))
+        if meta.steering_scale is not None:
+            assert ctx.inputs.steering_scales is not None
+            meta.steering_scale.copy_(
+                gather_token_steering_scale(ctx.inputs.steering_scales[:b], row_idx, valid_mask=valid_pos)
+            )
 
     def _validate_round(
         self,
@@ -2028,6 +2061,8 @@ def _preparation_identities(
     headers: list[str],
     config: PreparationConfig,
     world_size: int,
+    *,
+    steering_sidecar_sha256: str | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
     tuning_payload: dict[str, object] = {
@@ -2046,6 +2081,8 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if steering_sidecar_sha256 is not None:
+        forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -2096,6 +2133,7 @@ def prepare_rank(
             prepare_b12x_moe=True,
             draft_head_quantization=config.draft_head_quantization,
             gdp_quantization=config.gdp_quantization,
+            steering_sidecar=config.steering_sidecar,
             progress=progress,
         )
         if config.language_model_only:
@@ -2216,7 +2254,10 @@ def _prepare_rank_body(
             backed_slots=backed_slots,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=slots)
-        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        has_steering = weights.steering is not None
+        inputs = BatchInputs.allocate(
+            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=VOCABULARY, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -2298,6 +2339,7 @@ def _prepare_rank_body(
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
+            steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -2406,6 +2448,7 @@ def _prepare_rank_body(
     zero_scratch_tensors: list[torch.Tensor] = []
 
     graph_modes = serving_modes(config.mtp, config.mtp_only)
+    steer_field = ("steering_scales",) if has_steering else ()
     base_prefill_fields = (
         "request_state_rows",
         "row_slot_ids",
@@ -2416,6 +2459,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
+        *steer_field,
     )
     base_decode_fields = (
         "request_state_rows",
@@ -2425,6 +2469,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
+        *steer_field,
     )
     spec_fields = (
         "request_state_rows",
@@ -2436,6 +2481,7 @@ def _prepare_rank_body(
         "sample_enabled",
         "sampling_grammar_mask",
         "draft_page_tables",
+        *steer_field,
     )
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
 
@@ -2524,6 +2570,7 @@ def _prepare_rank_body(
                 shared_page_table=True,
                 use_local_positions=context is not None,
                 logit_rows=1,
+                steering=has_steering,
             )
             decoder = PreparedMistral5Decoder(
                 weights,
@@ -2594,6 +2641,7 @@ def _prepare_rank_body(
                         device,
                         use_local_positions=context is not None,
                         logit_rows=b_cap,
+                        steering=has_steering,
                     )
                     decoder = PreparedMistral5Decoder(
                         weights,
@@ -2678,7 +2726,7 @@ def _prepare_rank_body(
                     workspace=workspaces.main,
                     grammar_delivery=grammar_delivery,
                 )
-                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask", *steer_field), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     m_name = f"{mode}{b_cap}" + suffix
                     maint_op = _Mistral5Maintenance(
@@ -2794,6 +2842,7 @@ def _prepare_rank_body(
         include_vision=not config.language_model_only,
         page_tokens=config.page_tokens,
         replicated=context is None,
+        steering=has_steering,
     )
     server_config: dict[str, object] = {
         "identity": identity,
@@ -2854,6 +2903,8 @@ def _prepare_rank_body(
     }
     if weights.mtp is not None:
         weight_components["weights.mtp"] = "mtp"
+    if weights.steering is not None:
+        weight_components["weights.steering"] = "steering"
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
