@@ -414,6 +414,11 @@
     when every rank shows identical results and transfer byte counts match the
     cache geometry.
 
+[ ] Qualify Muse Glimmer 1.5 NVFP4 logits against the checkpoint decoder at
+    TP1 and two-host TP2. Measure reduction repeatability, resolve the first
+    token top-1 difference, and check chunked prefill across the 2,048-token
+    window, speculative rollback, and prefix restore with inactive rows.
+
 [ ] Run tests/frontend/test_muse_spark.py against the Muse Spark checkpoint. Its
     expected token IDs for request text that spells added tokens (`<|eot|>`,
     `<image>`, `<|start|>`, `<|eom|>`) come from tests/frontend/literal_reference.py,

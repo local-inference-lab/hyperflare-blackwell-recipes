@@ -1161,7 +1161,7 @@ class DirectWeightLoader:
             values.append(float(scalar.item()))
         return algorithm, tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
+    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, row_alignment=1):
         import torch
         from b12x.quantization import swizzle_block_scale
         from b12x.gemm.blockscaled import pack_weight
@@ -1190,6 +1190,7 @@ class DirectWeightLoader:
             raise ValueError("packed projections must share input width")
         stored_k = (logical_k + 127) // 128 * 128
         total_rows = sum(part.shape[0] for part, _ in parts)
+        total_rows = (total_rows + row_alignment - 1) // row_alignment * row_alignment
         empty = torch.empty if temporary else persistent_empty
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty

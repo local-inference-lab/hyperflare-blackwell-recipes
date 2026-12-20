@@ -674,3 +674,19 @@ def test_mixed_nvfp4_group_preserves_unequal_calibration(tmp_path, difference):
         assert torch.equal(part.values.cpu(), tensors[name + ".weight"])
         assert torch.equal(part.global_scale.cpu(), tensors[name + ".weight_scale_2"])
         assert torch.equal(part.activation_global_scale.cpu(), tensors[name + ".input_scale"].reciprocal())
+
+
+def test_nvfp4_vocabulary_tail(tmp_path):
+    from hyperflare_recipes.recipes.muse_glimmer.weights import GlimmerLoader
+
+    tensors, _ = packed(192, 256, "nvfp4", torch.Generator().manual_seed(871))
+    manifest = checkpoint(tmp_path, {"lm_head." + k: v for k, v in tensors.items()},
+                          {"lm_head": {"quant_algo": "W4A16_NVFP4", "group_size": 16}})
+    with GlimmerLoader(manifest, "cuda:0") as loader:
+        first = loader.load_head(0, 128, 128)
+        tail = loader.load_head(128, 192, 128)
+    assert first.out_features == tail.out_features == 128
+    assert torch.equal(first.values.cpu(), tensors["weight"][:128])
+    assert torch.equal(tail.values[:64].cpu(), tensors["weight"][128:])
+    assert torch.count_nonzero(tail.values[64:]).item() == 0
+    assert torch.equal(tail.global_scale.cpu(), tensors["weight_scale_2"])

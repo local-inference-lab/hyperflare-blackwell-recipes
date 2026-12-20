@@ -51,9 +51,15 @@ def test_annotations_preserve_utf8_and_require_exact_source(tmp_path):
 def test_recipe_patches_preserve_previously_exported_bytes(patch_path, tmp_path):
     recipe = patch_path.parent.parent.name
     filename = patch_path.name.replace(".patch.json", ".jinja")
-    source = fixture(recipe, filename.replace(".jinja", ".source.jinja")).read_bytes()
-    if recipe == "step5":
-        from hyperflare_recipes.recipes.step5.frontend import template_asset
+    source_path = fixture(recipe, filename.replace(".jinja", ".source.jinja"))
+    if recipe == "muse_glimmer" and not source_path.is_file():
+        pytest.skip("requires the Muse Glimmer template pair in FLARE_TEST_TEMPLATE_DIR")
+    source = source_path.read_bytes()
+    if recipe in ("step5", "muse_glimmer"):
+        if recipe == "muse_glimmer":
+            from hyperflare_recipes.recipes.muse_glimmer.frontend import template_asset
+        else:
+            from hyperflare_recipes.recipes.step5.frontend import template_asset
 
         (tmp_path / "chat_template.jinja").write_bytes(source)
         asset = template_asset(tmp_path)

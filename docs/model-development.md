@@ -167,6 +167,10 @@ Recipe frontend asset conventions in this repository:
 - **Insertion patches (`assets/*.patch.json`):** Bundled patch files store only
   message-mark offsets, pinned HF source location, and exact source/result
   SHA-256 digests—never upstream template text.
+- **Muse Glimmer 1.5** replaces the training-only generation span before
+  applying the annotation patch. The native chat parity test reads
+  `FLARE_MUSE_GLIMMER_SNAPSHOT` and uses a sibling `hyperflare-inference`
+  checkout for the Helios test binary and the literal marker reference.
 - **Step-5 (`hyperflare_recipes/recipes/step5/frontend.py`):** Replaces
   `generation`/`endgeneration` training-span tags before applying its patch.
 - **Kimi K3 and K3.1:** Bundle segmented XTML templates as project code in
