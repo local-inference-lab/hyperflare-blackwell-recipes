@@ -170,7 +170,7 @@ def test_parallel_draft_verify_dispatches_pack_verify_and_rejects_non_fp32_steer
 
         def run(self, *_a, **_kw):
             events.append("verify_run")
-            return SimpleNamespace(valid=torch.ones((b, w), dtype=torch.bool))
+            return SimpleNamespace(valid=torch.ones((b,), dtype=torch.bool))
 
     def _fake_commit(*_a, **_kw):
         events.append("commit")

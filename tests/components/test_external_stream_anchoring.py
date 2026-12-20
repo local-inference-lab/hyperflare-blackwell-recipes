@@ -1130,7 +1130,7 @@ def test_parallel_draft_actual_caller_anchors_dspark_context_before_target_run(m
     def _verify_run(draft_p, drafts, target_p, d_valid, t_valid, **kw):
         counts = torch.empty((b,), dtype=torch.int32)
         _main_rw(target_p, counts)
-        return SimpleNamespace(counts=counts)
+        return SimpleNamespace(counts=counts, valid=torch.ones((b,), dtype=torch.bool))
 
     def _commit_run(lg, *, acceptance, inputs, **kw):
         return SimpleNamespace(emitted_count=acceptance.counts)
@@ -1167,6 +1167,7 @@ def test_parallel_draft_actual_caller_anchors_dspark_context_before_target_run(m
         tile_masses=torch.ones((b, w), dtype=torch.float32),
         rotary_offsets=torch.zeros((b,), dtype=torch.int32),
         early_embed_prefetched=False,
+        limits=None,
     )
 
     def forward():

@@ -34,7 +34,8 @@ class PreparedCausalDraftRound:
             b * w, b, blocks, device, samples=b * w, steering=getattr(self.inputs, "steering_scales", None) is not None,
         )
         self.validator = PreparedBatch(o.inputs, o.requests, Metadata.allocate(b, b, blocks, device),
-            mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w)
+            mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w,
+            validate_query_lengths=True)
         self.validation = PreparedAllReduce(self.validator.validation_input, self.validator.validation_sum,
             runtime=o.collectives["runtime"], coordinator=o.collectives["coordinator"],
             session=o.session, name=name + ".validation").functional(session=o.session)

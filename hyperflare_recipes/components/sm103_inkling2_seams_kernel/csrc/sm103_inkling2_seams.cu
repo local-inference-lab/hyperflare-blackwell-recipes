@@ -2686,7 +2686,7 @@ __global__ void sm103_fused_decode_propose_setup_pdl_kernel(
         const int32_t sf = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
         const bool res = (tid < live_cnt) && (sl >= 0) && (sl < capacity) &&
                          (row_generations[tid] == r_generation[sf]);
-        const int32_t ln = (width > 1) ? query_lengths[tid] : 1;
+        const int32_t ln = query_lengths[tid];
         const bool pres = res && (r_status[sf] == 1);
         const int64_t pos = r_consumed[static_cast<int64_t>(sf) * consumed_stride];
         const int64_t end = pos + static_cast<int64_t>(ln);
@@ -2720,7 +2720,7 @@ __global__ void sm103_fused_decode_propose_setup_pdl_kernel(
     if (tid == 0) {
         int32_t sum = 0;
         for (int r = 0; r < rows; ++r) {
-            if (s_present[r]) sum += s_len[r];
+            if (s_present[r] && s_len[r] > 0 && s_len[r] <= width) sum += s_len[r];
         }
         s_offered_sum = sum;
     }
