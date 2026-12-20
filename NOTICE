@@ -70,3 +70,17 @@ DeepSeek
 Copyright (c) 2023 DeepSeek
 The MIT license supplied with the DeepSeek recipe assets is retained at
 hyperflare_recipes/recipes/deepseek41/assets/LICENSE.
+
+Fraser Price (vocabulary-parallel sampling)
+-------------------------------------------
+Copyright 2026 Fraser Price
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+Source: https://huggingface.co/fraserprice/DeepSeek-4.1-Flash-1017-BRRR (revision e23ec13ccbe2)
+
+hyperflare_recipes/components/vocabulary_sampling.py adapts its compact
+per-rank vocabulary summaries and speculative block-acceptance equations from
+Fraser Price's vocabulary-parallel speculative sampler (src/brrr/vp_sampling.py,
+revision e23ec13ccbe2). Hyperflare Recipes extends the design with FP32
+probabilities throughout, deferred two-position correction tiles, raw generation
+logprobs, and grammar masks for Flare's speculative execution contract. The
+upstream copyright notice is retained in that source file.

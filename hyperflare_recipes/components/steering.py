@@ -187,7 +187,7 @@ def _finite_matrix(tensor, shape, name):
 @weight_container(("basis", "read_basis", "strength"))
 @dataclass(frozen=True)
 class LayerSteeringV2:
-    """Replicated write directions and optional reduced-output read directions for one layer."""
+    """Replicated write directions and optional read directions for one layer."""
 
     basis: torch.Tensor
     strength: float | torch.Tensor
@@ -217,18 +217,28 @@ def _is_v1_sidecar(metadata, tensors, rank):
 class SteeringSidecarV2:
     layers: Mapping[int, LayerSteeringV2]
     sha256: bytes
+    read_site: str = "post_o_proj"
 
     @classmethod
     def load(cls, path: str | Path, device: torch.device, *, hidden_size: int,
-             layer_count: int | None = None, label: str = "v2", v1_rank: int | None = None) -> SteeringSidecarV2:
+             layer_count: int | None = None, label: str = "v2", v1_rank: int | None = None,
+             pre_o_proj_widths: tuple[int, ...] | None = None) -> SteeringSidecarV2:
         """Validate full-width CPU weights before allocating their persistent device copies."""
         metadata = {}
         effective = False
         legacy = None
 
+        if pre_o_proj_widths is not None:
+            if layer_count is not None and len(pre_o_proj_widths) != layer_count:
+                raise ValueError("pre_o_proj widths must cover every decoder layer")
+            layer_count = len(pre_o_proj_widths)
+
         def check_read_site(metadata):
-            if metadata.get("read_site") == "pre_o_proj":
-                raise ValueError("pre_o_proj steering is designed, not implemented; use post_o_proj")
+            if metadata.setdefault("read_site", "post_o_proj") == "pre_o_proj":
+                if metadata.get("schema_version") != "2":
+                    raise ValueError("pre_o_proj steering requires schema v2")
+                if pre_o_proj_widths is None:
+                    raise ValueError("pre_o_proj steering requires checkpoint projection widths")
 
         def store(value):
             tensor = persistent_empty(value.shape, torch.float32, device).copy_(value, non_blocking=False)
@@ -266,10 +276,12 @@ class SteeringSidecarV2:
             effective |= bool((nonzero & (strength > 0)).any())
 
             read = tensors.get(prefix + "read_basis")
-            if read is not None:
-                if read.ndim != 2 or read.shape[1] != hidden_size:
-                    raise ValueError(f"{prefix}read_basis requires [R,{hidden_size}] for post_o_proj")
-                _finite_matrix(read, (rank, hidden_size), prefix + "read_basis")
+            site = metadata["read_site"]
+            if site == "pre_o_proj" or read is not None:
+                width = pre_o_proj_widths[layer] if site == "pre_o_proj" else hidden_size
+                if read is None or read.ndim != 2 or read.shape[1] != width:
+                    raise ValueError(f"{prefix}read_basis requires [R,{width}] for {site}")
+                _finite_matrix(read, (rank, width), prefix + "read_basis")
             return LayerSteeringV2(
                 basis=store(basis), strength=store(strength) if strength.ndim else float(strength),
                 read_basis=None if read is None else store(read),
@@ -282,12 +294,13 @@ class SteeringSidecarV2:
         )
         if not effective:
             raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer with a unit basis")
-        return cls(layers, digest)
+        return cls(layers, digest, metadata["read_site"])
 
 
 @triton.jit
 def _project_subspace_steering_kernel(
     InPtr,
+    ReadPtr,
     OutPtr,
     BasisPtr,
     ReadBasisPtr,
@@ -296,12 +309,14 @@ def _project_subspace_steering_kernel(
     StrengthPtr,
     strength,
     in_row_stride,
+    read_row_stride,
     out_row_stride,
     basis_row_stride,
     read_basis_row_stride,
     scale_row_stride,
     strength_stride,
     HIDDEN: tl.constexpr,
+    READ_WIDTH: tl.constexpr,
     RANK: tl.constexpr,
     HAS_STRENGTH: tl.constexpr,
     STRENGTH_IS_TENSOR: tl.constexpr,
@@ -315,6 +330,9 @@ def _project_subspace_steering_kernel(
         in_base = out_base
     else:
         in_base = InPtr + row * in_row_stride
+    if STRENGTH_IS_TENSOR and not HAS_GAIN:
+        if strength_stride == 0 and tl.load(StrengthPtr) == 0.0:
+            s = 0.0
     if s == 0.0:
         if InPtr is not None:
             # Preserve disabled-row bits without converting NaN payloads or signed zeros.
@@ -331,10 +349,14 @@ def _project_subspace_steering_kernel(
         c0 = tl.full((), 0.0, tl.float32)
         c1 = tl.full((), 0.0, tl.float32)
         c2 = tl.full((), 0.0, tl.float32)
-        for start in range(0, HIDDEN, BLOCK_D):
+        if ReadPtr is None:
+            read_base = in_base
+        else:
+            read_base = ReadPtr + row * read_row_stride
+        for start in range(0, READ_WIDTH, BLOCK_D):
             cols = start + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN
-            x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
+            mask = cols < READ_WIDTH
+            x = tl.load(read_base + cols, mask, other=0.0).to(tl.float32)
             c0 += tl.sum(x * tl.load(ReadBasisPtr + cols, mask, other=0.0).to(tl.float32), 0)
             if RANK >= 2:
                 b1 = tl.load(ReadBasisPtr + read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
@@ -382,12 +404,12 @@ def check_projection_storage(output: torch.Tensor, inputs: tuple[torch.Tensor, .
 
 
 def _check_read_input(output, read_input, width, inplace):
-    if (read_input is None or read_input.shape != (output.shape[0], width) or width < 1
-            or read_input.device != output.device or not read_input.is_floating_point()):
-        raise ValueError("read_input must be floating point [M,D] matching read_basis on the output device")
+    if (read_input.shape != (output.shape[0], width) or width < 1 or read_input.device != output.device
+            or read_input.dtype not in (torch.bfloat16, torch.float16, torch.float32)):
+        raise ValueError("read_input must be BF16, FP16 or FP32 on the output device, "
+                         "with the output row count and read_basis width")
     if inplace and read_input is not output:
-        check_projection_storage(output, (read_input,),
-                                 "in-place steering requires read_input not to overlap output unless they are identical")
+        check_projection_storage(output, (read_input,), "in-place steering read_input must not overlap output")
 
 
 def _check_strength(strength, rank, device):
@@ -408,6 +430,8 @@ def _project_subspace_steering_torch(
     read_basis: torch.Tensor | None = None,
     inplace: bool = True,
 ) -> torch.Tensor:
+    if isinstance(strength, torch.Tensor) and strength.numel() == 1 and gain_delta is None:
+        token_scale = torch.where(strength == 0.0, 0.0, token_scale)
     fixed = _fixed_rows(output)
     if fixed:
         # Capture requires a fixed row count. Keep the original FP32 input intact until selection.
@@ -452,7 +476,8 @@ def project_subspace_steering(
     A layer strength can be bound as FP32[1] or FP32[R] to share a compiled forward
     across layers without specializing on its value. Use ``inplace=False`` if another
     consumer needs the original activations. Zero-scale rows retain their original bits,
-    including signed zeros and NaN payloads.
+    including signed zeros and NaN payloads. A separate ``read_input`` may be BF16,
+    FP16 or FP32 regardless of the output dtype. Read projections accumulate in FP32.
     """
     if (read_input is None) != (read_basis is None):
         raise ValueError("read_input and read_basis must be supplied together")
@@ -494,7 +519,7 @@ def project_subspace_steering(
                                  "in-place steering output must not overlap steering operands")
 
     fused_read = read_input is None or (
-        read_input is output and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1
+        read_input.stride(1) == 1 and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1
     )
     if (output.device.type == "cuda" and output.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and output.stride(1) == 1 and basis_2d.dtype == torch.float32 and basis_2d.stride(1) == 1
@@ -504,17 +529,21 @@ def project_subspace_steering(
         out = output if inplace else torch.empty_like(output, memory_format=torch.contiguous_format)
         if tokens == 0 or hidden == 0:
             return out
-        block_d = min(1024, triton.next_power_of_2(hidden))
+        fused_read_basis = basis_2d if read_basis is None else read_basis
+        read_width = fused_read_basis.shape[1]
+        block_d = min(1024, triton.next_power_of_2(max(hidden, read_width)))
         num_warps = 8 if block_d >= 1024 else 4
         gain_ptr = basis_2d if gain_delta is None else gain_delta
         strength_ptr = strength if tensor_strength else basis_2d
-        fused_read_basis = basis_2d if read_basis is None else read_basis
+        read = None if read_input is output else read_input
         torch.library.wrap_triton(_project_subspace_steering_kernel)[(tokens,)](
-            None if inplace else output, out, basis_2d, fused_read_basis, gain_ptr, token_scale,
+            None if inplace else output, read, out, basis_2d, fused_read_basis, gain_ptr, token_scale,
             strength_ptr, 0.0 if tensor_strength else strength,
-            output.stride(0), out.stride(0), basis_2d.stride(0), fused_read_basis.stride(0),
-            token_scale.stride(0), strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
-            HIDDEN=hidden, RANK=rank, HAS_STRENGTH=tensor_strength or strength != 0.0,
+            output.stride(0), 0 if read is None else read.stride(0), out.stride(0),
+            basis_2d.stride(0), fused_read_basis.stride(0), token_scale.stride(0),
+            strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
+            HIDDEN=hidden, READ_WIDTH=read_width, RANK=rank,
+            HAS_STRENGTH=tensor_strength or strength != 0.0,
             STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=gain_delta is not None,
             BLOCK_D=block_d, num_warps=num_warps,
         )

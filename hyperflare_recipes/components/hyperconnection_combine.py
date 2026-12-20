@@ -712,15 +712,22 @@ def _combine_norm_down_tiled_split4_no_norm(
         tl.store(PARTIAL + pbase + (col0 + cols)[None, :], acc, mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS))
 
 
-# SM121 (GB10, 48 SMs, 2 CTAs/SM -> 96 concurrent CTAs) producer-consumer schedules for
-# no-norm combine-down, keyed by (hidden, lowrank) -> (n_prod, n_cons_groups, n_split, window).
-# Each entry launches cooperatively with N_PROD + N_CONS_GROUPS * N_SPLIT == 96 CTAs only when
-# active SM count >= 48 and cuOccupancyMaxActiveBlocksPerMultiprocessor confirms full residency.
+# SM121 (GB10) producer-consumer schedules for no-norm combine-down, keyed by
+# (hidden, lowrank) -> (prod_num, prod_den, n_split, window).
+# Cooperative launches size grid.x to active_sms * blocks_per_sm and partition producer
+# vs consumer CTAs at runtime from tl.num_programs(0). Recording cooperative_grid_policy
+# as "clamp_largest_axis" with min_compute_sms = 1 + n_split lets Helios resize exported
+# graphs down to any SM121 variant or Green Context partition with >= 1 + n_split SMs.
 _SM121_PC_SCHEDULE: dict[tuple[int, int], tuple[int, int, int, int]] = {
-    (2560, 320): (18, 26, 3, 36),
-    (2048, 256): (24, 36, 2, 48),
+    (2560, 320): (3, 16, 3, 36),
+    (2048, 256): (1, 4, 2, 48),
 }
-for (_sched_hidden, _sched_lowrank), (_n_prod, _n_cons_groups, _n_split, _window) in _SM121_PC_SCHEDULE.items():
+for (_sched_hidden, _sched_lowrank), (_prod_num, _prod_den, _n_split, _window) in _SM121_PC_SCHEDULE.items():
+    if not (0 < _prod_num < _prod_den) or _n_split < 1 or _window < 1:
+        raise ValueError(
+            f"SM121 PC schedule ({_sched_hidden}, {_sched_lowrank}) has invalid parameters "
+            f"({_prod_num}, {_prod_den}, {_n_split}, {_window})"
+        )
     if _sched_lowrank + 4 > 512:
         raise ValueError(
             f"SM121 PC schedule ({_sched_hidden}, {_sched_lowrank}) exceeds _reduce_down_partial_silu_row1 BN=512 limit"
@@ -731,7 +738,6 @@ for (_sched_hidden, _sched_lowrank), (_n_prod, _n_cons_groups, _n_split, _window
         )
 _SM121_PC_MIN_TOKENS = 1024
 _SM121_PC_MAX_TOKENS = 16384
-_SM121_PC_MIN_SMS = 48
 _PC_SPIN_TIMEOUT_NS = tl.constexpr(5_000_000_000)
 
 
@@ -750,8 +756,9 @@ def _sm121_pc_combine_down_config(
     cfg = _SM121_PC_SCHEDULE.get((hidden, lowrank))
     if cfg is None:
         return None
+    _prod_num, _prod_den, n_split, _window = cfg
     active_sms = int(get_active_sm_count(device))
-    if active_sms < _SM121_PC_MIN_SMS:
+    if active_sms < 1 + n_split:
         return None
     return (*cfg, active_sms)
 
@@ -790,9 +797,10 @@ def _record_pc_cooperative_capture(
     compiled: object,
     total_ctas: int,
     *,
+    n_split: int,
     blocks_per_sm: int | None = None,
 ) -> None:
-    """Record fixed cooperative grid policy and min_compute_sms during graph capture."""
+    """Record cooperative grid policy and minimum SM floor during graph capture."""
     from b12x._lib.utils import device as b12x_device
 
     min_sms_local = getattr(b12x_device, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
@@ -807,12 +815,24 @@ def _record_pc_cooperative_capture(
         record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
     except ImportError:
         pass
-    if not min_sms_active and not (policy_active and callable(record_policy)):
+    can_record_policy = policy_active and callable(record_policy)
+    if not min_sms_active and not can_record_policy:
         return
     init_handles = getattr(compiled, "_init_handles", None)
     if callable(init_handles):
         init_handles()
-    if min_sms_active:
+    if can_record_policy:
+        function = int(getattr(compiled, "function", 0) or 0)
+        if function <= 0:
+            raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+        record_policy(function, "clamp_largest_axis")
+        if min_sms_active:
+            # 1 + n_split guarantees blocks_per_sm * avail_sms >= 1 + n_split even at 1 block/SM,
+            # so runtime clamping can never shrink grid.x below 1 producer + 1 consumer group.
+            b12x_device.record_min_compute_sms(1 + int(n_split))
+    elif min_sms_active:
+        # Without cooperative policy tracking, keep the conservative grid-derived SM floor so
+        # consumers that do not clamp unannotated cooperative grids cannot understate SM needs.
         if blocks_per_sm is None:
             blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
         if blocks_per_sm <= 0:
@@ -821,11 +841,6 @@ def _record_pc_cooperative_capture(
             )
         required_sms = (int(total_ctas) + blocks_per_sm - 1) // blocks_per_sm
         b12x_device.record_min_compute_sms(required_sms)
-    if policy_active and callable(record_policy):
-        function = int(getattr(compiled, "function", 0) or 0)
-        if function <= 0:
-            raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
-        record_policy(function, "fixed")
 
 
 @triton.jit
@@ -901,26 +916,38 @@ def _combine_norm_down_pc_splitn_no_norm(
     BK_P1: tl.constexpr,
     CHECK_M: tl.constexpr,
     BN0: tl.constexpr,
-    N_PROD: tl.constexpr,
-    N_CONS_GROUPS: tl.constexpr,
+    PROD_NUM: tl.constexpr,
+    PROD_DEN: tl.constexpr,
     N_SPLIT: tl.constexpr,
     WINDOW: tl.constexpr,
 ):
     """Producer-consumer SM-partitioned no-norm combine_norm + down projection for SM121.
 
-    N_PROD producer CTAs run Pass 1 (residual combine + RMS) into L2-hot COMBINED while
-    N_CONS_GROUPS * N_SPLIT consumer CTAs run Pass 2 (down projection) concurrently across
-    disjoint BN0-column slices of each tile. A bounded WINDOW-slot monotonic counter ring
-    in FLAGS prevents producers from evicting unconsumed COMBINED tiles from L2 while
-    preserving bit-exact Pass 1/Pass 2 rounding and FP32 partial accumulation order.
+    Partitions the launched cooperative grid (total_ctas = tl.num_programs(0) >= 1 + N_SPLIT)
+    into n_prod producer CTAs and n_cons_groups * N_SPLIT consumer CTAs with zero idle CTAs.
+    Producer CTAs run Pass 1 (residual combine + RMS) into L2-hot COMBINED while consumer
+    CTAs run Pass 2 (down projection) concurrently across disjoint BN0-column slices of each
+    tile. A bounded WINDOW-slot monotonic counter ring in FLAGS prevents producers from
+    evicting unconsumed COMBINED tiles from L2 while preserving bit-exact Pass 1/Pass 2
+    rounding and FP32 partial accumulation order for any total_ctas >= 1 + N_SPLIT.
     """
     raw_pid = tl.program_id(0)
+    total_ctas = tl.num_programs(0)
+    target_prod = tl.maximum(1, (total_ctas * PROD_NUM) // PROD_DEN)
+    n_cons_groups = tl.maximum(
+        1,
+        tl.minimum(
+            (total_ctas - target_prod + N_SPLIT // 2) // N_SPLIT,
+            (total_ctas - 1) // N_SPLIT,
+        ),
+    )
+    n_prod = total_ctas - n_cons_groups * N_SPLIT
     num_m = tl.cdiv(ROWS, BM)
     total_tiles = num_m * S
     STRIDE_GEN: tl.constexpr = N_SPLIT + 1
 
-    if raw_pid < N_PROD:
-        for t in range(raw_pid, total_tiles, N_PROD):
+    if raw_pid < n_prod:
+        for t in range(raw_pid, total_tiles, n_prod):
             slot = t % WINDOW
             base = (t // WINDOW) * STRIDE_GEN
             if t >= WINDOW:
@@ -990,13 +1017,13 @@ def _combine_norm_down_pc_splitn_no_norm(
             tl.debug_barrier()
             tl.atomic_add(FLAGS + slot, 1, sem="release")
     else:
-        cid = raw_pid - N_PROD
+        cid = raw_pid - n_prod
         group_id = cid // N_SPLIT
         col_slice = cid % N_SPLIT
         col0 = col_slice * BN0
         k = tl.arange(0, BK)
         cols = tl.arange(0, BN0)
-        for t in range(group_id, total_tiles, N_CONS_GROUPS):
+        for t in range(group_id, total_tiles, n_cons_groups):
             slot = t % WINDOW
             base = (t // WINDOW) * STRIDE_GEN
             want_min = base + 1
@@ -1344,14 +1371,14 @@ def _hc_combine_down_pc_splitn(
     bk: int,
     bk_p1: int,
     check_m: bool,
-    n_prod: int,
-    n_cons_groups: int,
+    prod_num: int,
+    prod_den: int,
     n_split: int,
     window: int,
 ) -> None:
     if fuse_mlp:
         _check_shared_projected_alignment(shared_projected)
-    total_ctas = n_prod + n_cons_groups * n_split
+    min_ctas = 1 + n_split
     active_sms = int(get_active_sm_count(state.device))
     pc_args = (
         state,
@@ -1371,12 +1398,12 @@ def _hc_combine_down_pc_splitn(
     )
     compiled = None
     blocks_per_sm = 0
-    if active_sms >= _SM121_PC_MIN_SMS:
+    if active_sms >= min_ctas:
         try:
             compiled = warmup_triton(
                 _combine_norm_down_pc_splitn_no_norm.fn,
                 pc_args,
-                (total_ctas, 1, 1),
+                (min_ctas, 1, 1),
                 num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
                 num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
                 EPS=eps,
@@ -1391,8 +1418,8 @@ def _hc_combine_down_pc_splitn(
                 BK_P1=bk_p1,
                 CHECK_M=check_m,
                 enable_fp_fusion=False,
-                N_PROD=n_prod,
-                N_CONS_GROUPS=n_cons_groups,
+                PROD_NUM=prod_num,
+                PROD_DEN=prod_den,
                 N_SPLIT=n_split,
                 WINDOW=window,
                 launch_cooperative_grid=True,
@@ -1401,9 +1428,10 @@ def _hc_combine_down_pc_splitn(
         except (_TritonOutOfResources, RuntimeError, KeyError):
             compiled = None
             blocks_per_sm = 0
-    if compiled is not None and blocks_per_sm * active_sms >= total_ctas:
+    total_ctas = active_sms * blocks_per_sm
+    if compiled is not None and blocks_per_sm > 0 and total_ctas >= min_ctas:
         compiled[(total_ctas, 1, 1)](*pc_args)
-        _record_pc_cooperative_capture(compiled, total_ctas, blocks_per_sm=blocks_per_sm)
+        _record_pc_cooperative_capture(compiled, total_ctas, n_split=n_split, blocks_per_sm=blocks_per_sm)
         return
     # Active SM count on the current stream/context or compiled occupancy of this
     # specialization cannot hold all cooperative CTAs concurrently; fall back to
@@ -1475,7 +1503,7 @@ def launch_tiled_combine_down_no_norm(
     next_injection = torch.empty((tokens, streams), dtype=torch.bfloat16, device=device) if out_rows > lowrank else None
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
-    use_pc = "N_PROD" in cn_options
+    use_pc = "PROD_NUM" in cn_options
     red_kernel = _reduce_down_partial_silu_row1 if use_pc else _reduce_down_partial_silu
     cn_head_args = (
         state,
@@ -1507,8 +1535,8 @@ def launch_tiled_combine_down_no_norm(
             int(cn_options["BK"]),
             int(cn_options["BK_P1"]),
             bool(cn_options["CHECK_M"]),
-            int(cn_options["N_PROD"]),
-            int(cn_options["N_CONS_GROUPS"]),
+            int(cn_options["PROD_NUM"]),
+            int(cn_options["PROD_DEN"]),
             int(cn_options["N_SPLIT"]),
             int(cn_options["WINDOW"]),
         )
@@ -1602,7 +1630,7 @@ def warmup_tiled_combine_down(
     pc_cfg = None if write_normalized else _sm121_pc_combine_down_config(tokens, hidden, lowrank, state.device)
     if not write_normalized and lowrank >= 128:
         # BN0=128 keeps register usage within the 2-CTA/SM SM121 occupancy budget
-        # (<=45.6 KB SMEM -> 96 concurrent CTAs across 48 SMs for R=256 and R=320).
+        # (<=45.6 KB SMEM -> 2 * active_sms resident CTAs for R=256 and R=320).
         bn0 = 128
     else:
         bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
@@ -1651,12 +1679,12 @@ def warmup_tiled_combine_down(
     lockstep_options = cn_options
     use_pc = False
     if pc_cfg is not None:
-        n_prod, n_cons_groups, n_split, window, active_sms = pc_cfg
-        pc_grid = (n_prod + n_cons_groups * n_split, 1, 1)
+        prod_num, prod_den, n_split, window, active_sms = pc_cfg
+        min_ctas = 1 + n_split
         pc_options = {
             **cn_options,
-            "N_PROD": n_prod,
-            "N_CONS_GROUPS": n_cons_groups,
+            "PROD_NUM": prod_num,
+            "PROD_DEN": prod_den,
             "N_SPLIT": n_split,
             "WINDOW": window,
             "launch_cooperative_grid": True,
@@ -1666,7 +1694,7 @@ def warmup_tiled_combine_down(
             compiled_pc = warmup_triton(
                 _combine_norm_down_pc_splitn_no_norm.fn,
                 (*cn_head_args, flags, *cn_tail_args),
-                pc_grid,
+                (min_ctas, 1, 1),
                 num_warps=cn_cfg.num_warps,
                 num_stages=cn_cfg.num_stages,
                 **pc_options,
@@ -1674,8 +1702,9 @@ def warmup_tiled_combine_down(
             pc_bps = _pc_compiled_blocks_per_sm(compiled_pc)
         except (_TritonOutOfResources, RuntimeError, KeyError):
             pc_bps = 0
-        if pc_bps * active_sms >= pc_grid[0]:
-            cn_grid = pc_grid
+        pc_total_ctas = pc_bps * active_sms
+        if pc_bps > 0 and pc_total_ctas >= min_ctas:
+            cn_grid = (pc_total_ctas, 1, 1)
             cn_options = pc_options
             red_bm = 1
             red_kernel = _reduce_down_partial_silu_row1

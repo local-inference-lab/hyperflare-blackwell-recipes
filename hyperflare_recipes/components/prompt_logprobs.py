@@ -219,6 +219,7 @@ class PreparedPromptScoring:
         rows = min(BLOCK_ROWS, source.shape[0])
         logits = zeros((rows, local), logits_dtype)
         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
+        from b12x.gemm.blockscaled import NVFP4LinearWeight
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.parts = []
@@ -227,7 +228,12 @@ class PreparedPromptScoring:
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:
-            projection_type, options = QuantizedProjection, dict(activation_mode="auto")
+            mode = (
+                "a16"
+                if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None
+                else "auto"
+            )
+            projection_type, options = QuantizedProjection, dict(activation_mode=mode)
         for start in range(0, source.shape[0], rows):
             count = min(rows, source.shape[0] - start)
             view = source[start:start + count]

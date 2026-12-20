@@ -943,17 +943,19 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
 
 
 def test_selected_attention_contract_semantic_version_cpu() -> None:
-    """PreparedSelectedAttention.CONTRACT uses semantic_version 4 with direct FP8 tactic and return_lse."""
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 5 with direct tactics (>=64 CTAs) and return_lse."""
     import inspect
 
     from b12x.attention.qsa import compile_sparse_paged_gqa, launch_sparse_paged_gqa
 
     from hyperflare_recipes.components import selected_attention
 
-    assert selected_attention.CONTRACT.semantic_version == 4
+    assert selected_attention.CONTRACT.semantic_version == 5
     assert "return_lse" in selected_attention.CONTRACT.query_fields
+    assert "output_contiguous" in selected_attention.CONTRACT.query_fields
     assert "return_lse" in inspect.signature(compile_sparse_paged_gqa).parameters
     assert "output_lse" in inspect.signature(launch_sparse_paged_gqa).parameters
+    assert "direct" in inspect.signature(launch_sparse_paged_gqa).parameters
 
 
 @pytest.mark.parametrize("world", [2, 4])
@@ -1650,8 +1652,94 @@ def test_selected_attention_direct_tactics_prefer_4_warps_cpu() -> None:
     sel_split_facts = ((4, 2048), (2048, 1), "int32")
     split_query = selected_attention.Query(operands=(q_split_facts, kv_facts, kv_facts, req_split_facts, sel_split_facts))
     assert split_query.direct is False
+    assert split_query.allows_direct is False
     assert split_query.supports_fp8_direct is False
     assert selected_attention._tactics(split_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+
+    # Below split_row_limit(1)=128, M=64..128 (rows * kv_heads >= 64) retains the split default
+    # first and appends direct tactics (including FP8-TC) for autotuning.
+    for rows in (64, 96, 128):
+        q_mid = ((rows, 16, 256), (4096, 256, 1), "bfloat16")
+        req_mid = ((rows,), (1,), "int32")
+        sel_mid = ((rows, 2048), (2048, 1), "int32")
+        mid_query = selected_attention.Query(
+            operands=(q_mid, kv_facts, kv_facts, req_mid, sel_mid),
+            key_scales=scale_facts,
+            value_scales=scale_facts,
+        )
+        assert mid_query.direct is False
+        assert mid_query.allows_direct is True
+        assert mid_query.supports_fp8_direct is True
+        assert selected_attention._tactics(mid_query) == (
+            (4, 2, False),
+            (8, 2, False),
+            (16, 2, False),
+            (32, 2, False),
+            (64, 2, False),
+            (1, 4, False),
+            (1, 2, False),
+            (1, 1, False),
+            (1, 2, True),
+        )
+        mid_lse_query = selected_attention.Query(
+            operands=(q_mid, kv_facts, kv_facts, req_mid, sel_mid),
+            key_scales=scale_facts,
+            value_scales=scale_facts,
+            return_lse=True,
+        )
+        assert mid_lse_query.direct is False
+        assert mid_lse_query.allows_direct is True
+        assert mid_lse_query.supports_fp8_direct is False
+        assert selected_attention._tactics(mid_lse_query) == (
+            (4, 2, False),
+            (8, 2, False),
+            (16, 2, False),
+            (32, 2, False),
+            (64, 2, False),
+            (1, 4, False),
+            (1, 2, False),
+            (1, 1, False),
+        )
+
+    # Non-contiguous query or output must not expose direct tactics when rows <= split_row_limit.
+    q_noncontig = ((64, 16, 256), (8192, 256, 1), "bfloat16")
+    req_64 = ((64,), (1,), "int32")
+    sel_64 = ((64, 2048), (2048, 1), "int32")
+    noncontig_q_query = selected_attention.Query(
+        operands=(q_noncontig, kv_facts, kv_facts, req_64, sel_64),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+    )
+    assert noncontig_q_query.allows_direct is False
+    assert noncontig_q_query.supports_fp8_direct is False
+    assert selected_attention._tactics(noncontig_q_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+
+    q_64 = ((64, 16, 256), (4096, 256, 1), "bfloat16")
+    noncontig_out_query = selected_attention.Query(
+        operands=(q_64, kv_facts, kv_facts, req_64, sel_64),
+        key_scales=scale_facts,
+        value_scales=scale_facts,
+        output_contiguous=False,
+    )
+    assert noncontig_out_query.allows_direct is False
+    assert noncontig_out_query.supports_fp8_direct is False
+    assert selected_attention._tactics(noncontig_out_query) == tuple((n, 2, False) for n in (4, 8, 16, 32, 64))
+
+    # Multi-KV-head queries (kv_heads=2) reach 64 CTAs at M=32.
+    kv2_facts = ((64, 64, 2, 256), (32768, 512, 256, 1), "float8_e4m3fn")
+    scale2_facts = ((64, 64, 2, 2), (256, 4, 2, 1), "float32")
+    q_32 = ((32, 16, 256), (4096, 256, 1), "bfloat16")
+    req_32 = ((32,), (1,), "int32")
+    sel_32 = ((32, 2048), (2048, 1), "int32")
+    kv2_query = selected_attention.Query(
+        operands=(q_32, kv2_facts, kv2_facts, req_32, sel_32),
+        key_scales=scale2_facts,
+        value_scales=scale2_facts,
+    )
+    assert kv2_query.direct is False
+    assert kv2_query.allows_direct is True
+    assert kv2_query.supports_fp8_direct is True
+    assert (1, 2, True) in selected_attention._tactics(kv2_query)
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])

@@ -563,7 +563,6 @@ def test_roce_row_shard_and_packed_prefill_engram_scratch_geometry(tmp_path, mon
     monkeypatch.setattr(bootstrap, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "_kv_gather_runtime", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "_context_gather_runtime", lambda *a, **kw: None)
-    monkeypatch.setattr(bootstrap, "_allocate_push_v2_inbox", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "RecordedPreparationSession", _StubSession)
     monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: object())
 

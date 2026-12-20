@@ -152,13 +152,14 @@ class ModelWeights:
                 vision = VisionWeights.load(tree.model.visual, loader)
         steering = None
         if steering_sidecar is not None:
-            from .steering import SteeringSidecar
+            from .steering import SteeringSidecar, projection_input_widths
 
             steering = SteeringSidecar.load(
                 steering_sidecar,
                 device,
                 hidden_size=int(tree.model.language_model.config.hidden_size),
-                layer_count=len(tree.model.language_model.layers),
+                pre_o_proj_widths=projection_input_widths(tree.model.language_model),
+                shard=shard,
             )
         torch.cuda.synchronize(device)
         return cls(
@@ -172,6 +173,12 @@ class ModelWeights:
             vision,
             steering,
         )
+
+
+def _validate_layer_types(layer_types):
+    if (not isinstance(layer_types, (list, tuple)) or len(layer_types) != 45
+            or any(kind not in ("linear_attention", "indexed_attention") for kind in layer_types)):
+        raise ValueError("GLM layer_types requires 45 entries of linear_attention or indexed_attention")
 
 
 class GlmWeightLoader(DirectWeightLoader):
@@ -196,9 +203,14 @@ class GlmWeightLoader(DirectWeightLoader):
         if (config.get("model_type") != "glm5_next"
                 or config.get("architectures") != ["Glm5NextForConditionalGeneration"]):
             raise ValueError("GLM weights require Glm5NextForConditionalGeneration")
+        raw_text = config.get("text_config")
+        if isinstance(raw_text, dict) and "layer_types" in raw_text:
+            _validate_layer_types(raw_text["layer_types"])
         from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
 
         text = Glm5NextConfig.from_dict(config).text_config.to_dict()
+        self.layer_types = text.get("layer_types")
+        _validate_layer_types(self.layer_types)
         for key, expected in {
             "hidden_size": 4096, "num_hidden_layers": 45, "intermediate_size": 12288,
             "moe_intermediate_size": 2048, "n_routed_experts": 288, "n_shared_experts": 1,
@@ -225,7 +237,7 @@ class GlmWeightLoader(DirectWeightLoader):
 
     def load_attention(self, layer, *, temporary_o_proj=False):
         prefix = self._layer(layer) + ".self_attn"
-        if layer < 45 and layer % 4 != 3:
+        if layer < len(self.layer_types) and self.layer_types[layer] == "linear_attention":
             return self._load_kda(prefix)
         head_channels = self.shard.partition(64 * 256, alignment=256)
         result = {"indexer.wq_b": self._projection(f"{prefix}.indexer.wq_b")}

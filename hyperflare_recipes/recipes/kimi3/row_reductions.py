@@ -24,6 +24,7 @@ from b12x.comm.pcie.island_row import prepared_rows, reduce_rows, select_row_pro
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.collectives import _all_reduce
+from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.composition_tuning import (
     PreparedComposition,
@@ -1112,6 +1113,7 @@ class RowReductionTuning:
                     report_catalog=False,
                     cache_root=self.cache_root,
                     retain_forwards=True,
+                    compile_options=pdl_compile_options(self.device),
                 )
                 with (
                     session._tuning_clocks(),

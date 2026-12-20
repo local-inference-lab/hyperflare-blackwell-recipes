@@ -2429,26 +2429,19 @@ def link_fused_mhc_layers(layers) -> None:
     NIC poll RTT rather than overlapping with ``prev_layer``'s MoE FFN.
     """
     for prev_layer, next_layer in zip(layers, layers[1:]):
-        prev_mega = (
-            getattr(prev_layer, "cute_megakernel", None) is not None
-            and not getattr(prev_layer, "cute_megakernel_full_layer", False)
-        ) or getattr(prev_layer, "ffn_megakernel", None) is not None
         next_attn = getattr(next_layer, "attn_fused_mhc", None)
         if (
             getattr(prev_layer, "split_mhc", False)
             and prev_layer.post is None
-            and not getattr(prev_layer, "cute_megakernel_full_layer", False)
             and getattr(next_layer, "split_mhc", False)
             and next_layer.carry
             and next_layer.engram is None
             and next_attn is not None
             and getattr(prev_layer, "fused_mhc_runtime", None) is next_attn.runtime
-            and (prev_mega == (not getattr(next_attn, "has_addend", True)))
+            and getattr(next_attn, "has_addend", True)
         ):
             prev_layer.defer_mlp_reduce = True
-            if prev_mega:
-                next_layer.attn_fused_mhc_deferred_mega = True
-            elif link_fused_mhc_sublayer(
+            if link_fused_mhc_sublayer(
                 getattr(prev_layer, "ffn_hc", None), next_attn
             ):
                 prev_layer.defer_ffn_sinkhorn = True

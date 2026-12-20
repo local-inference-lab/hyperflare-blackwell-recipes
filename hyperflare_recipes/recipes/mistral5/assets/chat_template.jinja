@@ -69,16 +69,25 @@ SPDX-License-Identifier: Apache-2.0 #}
         {%- endif -%}
     {%- endfor -%}
 {%- endmacro -%}
-{%- if reasoning_effort is defined and reasoning_effort is not none -%}
-    {%- if reasoning_effort == 'xhigh' -%}
+{%- set suppress_thinking = false -%}
+{%- if enable_thinking is defined and enable_thinking is false -%}
+    {%- set effort = 'low' -%}
+    {%- set suppress_thinking = true -%}
+{%- elif reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- if reasoning_effort == 'none' -%}
+        {%- set effort = 'low' -%}
+        {%- set suppress_thinking = true -%}
+    {%- elif reasoning_effort == 'minimal' -%}
+        {%- set effort = 'low' -%}
+    {%- elif reasoning_effort == 'medium' -%}
+        {%- set effort = 'high' -%}
+    {%- elif reasoning_effort == 'xhigh' -%}
         {%- set effort = 'max' -%}
     {%- elif reasoning_effort in ['low', 'high', 'max'] -%}
         {%- set effort = reasoning_effort -%}
     {%- else -%}
-        {{- raise_exception('reasoning_effort must be one of low, high, max') -}}
+        {{- raise_exception('reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max') -}}
     {%- endif -%}
-{%- elif enable_thinking is defined and enable_thinking is false -%}
-    {%- set effort = 'low' -%}
 {%- else -%}
     {%- set effort = 'high' -%}
 {%- endif -%}
@@ -256,5 +265,9 @@ SPDX-License-Identifier: Apache-2.0 #}
     {{- emit('[INST]', true) -}}
     {{- emit('[/INST]', true) -}}
     {%- mark ns.segments | length -%}
+{%- endif -%}
+{%- if suppress_thinking and (add_generation_prompt is defined and add_generation_prompt) and (not ns.saw_non_system or messages[-1].role in ['user', 'tool']) -%}
+    {{- emit('[THINK]', true) -}}
+    {{- emit('[/THINK]', true) -}}
 {%- endif -%}
 {{- ns.segments | tojson(ensure_ascii=false) -}}

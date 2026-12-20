@@ -18,7 +18,6 @@ from ignition.preparation.tuning import register_finalizer
 from .attention import AttentionGeometry, AttentionIndices, Rotary, collapse_rmsnorm, resolve_split_swa_h24
 from .decoder import (
     PreparedLayer,
-    _link_cute_megakernel_post_norm_layers,
     _link_fused_mhc_layers,
     allocate_mma_pads,
     initial_mix,
@@ -66,7 +65,7 @@ class PreparedDraft:
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
-                 policy: DeepSeek41TP3Policy | None = None, push_v2_peer_ptrs=None):
+                 policy: DeepSeek41TP3Policy | None = None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
@@ -137,15 +136,10 @@ class PreparedDraft:
                         window_metadata=self.window_metadata,
                         examples=examples,
                         policy=policy,
-                        push_v2_peer_ptrs=push_v2_peer_ptrs,
-                        prev_full_layer_mega=bool(
-                            i > 0 and getattr(draft_layers[i - 1], "cute_megakernel_full_layer", False)
-                        ),
                     )
                 )
             self.layers = tuple(draft_layers)
             _link_fused_mhc_layers(self.layers)
-            _link_cute_megakernel_post_norm_layers(self.layers)
             self.mma_pad_layouts = (
                 mma_pad_layouts(layer.attention for layer in self.layers)
                 if policy is not None and policy.decode.mma_pad_once

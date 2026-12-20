@@ -167,9 +167,11 @@ jobs:
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_collective_plan_choice.py \
+            tests/components/test_roce_reduce_scatter_addend.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
+            tests/components/test_vocabulary_nvfp4_scale_search.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
@@ -186,8 +188,10 @@ jobs:
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_pdl_fusion_wave.py \
+            tests/components/test_pdl_compile.py \
             tests/components/test_vram_diet_main_allocs.py \
             tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_image_sliding_attention.py \
@@ -237,7 +241,10 @@ jobs:
             tests/recipes/test_deepseek4_hosts.py \
             tests/recipes/test_deepseek41_hosts.py \
             tests/recipes/test_steering_sidecar.py \
+            tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_glm53_weights.py \
+            tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \

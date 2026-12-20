@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -367,14 +367,24 @@ class MTPWeights:
     draft_head: object | None = None
 
 
-def _quantize_draft_head(lm_head: torch.Tensor, fmt: str | None) -> object | None:
+def _quantize_draft_head(
+    lm_head: torch.Tensor,
+    fmt: str | None,
+    *,
+    norm_weight: torch.Tensor | None = None,
+) -> object | None:
     """Quantize a rank-local BF16 vocabulary head shard for MTP draft proposals."""
     if fmt is None:
         return None
-    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+    from hyperflare_recipes.components.vocabulary import (
+        mxfp8_draft_head,
+        norm_channel_importance,
+        nvfp4_draft_head,
+    )
 
     if fmt == "nvfp4":
-        return nvfp4_draft_head(lm_head)
+        importance = None if norm_weight is None else norm_channel_importance(norm_weight)
+        return nvfp4_draft_head(lm_head, channel_importance=importance)
     if fmt == "mxfp8":
         return mxfp8_draft_head(lm_head)
     raise ValueError(f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {fmt!r}")
@@ -439,11 +449,19 @@ class Mistral5Weights:
                 loader.load_mtp(
                     0,
                     prepare_b12x=prepare_b12x_moe,
-                    draft_head=_quantize_draft_head(lm_head, draft_head_quantization),
                 )
                 if load_mtp
                 else None
             )
+            if mtp is not None and draft_head_quantization is not None:
+                mtp = replace(
+                    mtp,
+                    draft_head=_quantize_draft_head(
+                        lm_head,
+                        draft_head_quantization,
+                        norm_weight=mtp.norm,
+                    ),
+                )
         return cls(
             config=manifest.config,
             shard=shard,
@@ -1073,7 +1091,6 @@ class Mistral5WeightLoader(DirectWeightLoader):
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
-        draft_head: object | None = None,
         temporary: bool = False,
     ) -> MTPWeights:
         """Load the 1-layer Mistral 5 MTP drafter weights."""
@@ -1121,5 +1138,5 @@ class Mistral5WeightLoader(DirectWeightLoader):
             attention=attention,
             ffn_norm=ffn_norm,
             ffn=ffn,
-            draft_head=draft_head,
+            draft_head=None,
         )

@@ -105,16 +105,12 @@ def test_vocabulary_channels_uses_single_row_under_vp_and_trim_vocab_gather() ->
     assert bootstrap.vocabulary_channels(cfg_vp_no_trim, sample_rows=64) == (64, False)
 
 
-def test_small_peer_slab_bytes_accounts_for_push_v2_inbox_and_fallback(monkeypatch) -> None:
-    """_small_peer_slab_bytes includes Push-v2 inbox bytes and stays 2 MiB-aligned."""
+def test_small_peer_slab_bytes_2mib_aligned() -> None:
+    """_small_peer_slab_bytes stays 2 MiB-aligned."""
     policy = SimpleNamespace(
         memory=SimpleNamespace(trim_vocab_gather=True, skip_draft_vocab_gather=True),
         prefill=SimpleNamespace(defer_cr_mlp1_mode="off", row_shard_weights=None),
-        decode=SimpleNamespace(
-            use_cute_megakernel=True,
-            cute_megakernel_full_layer=True,
-            cute_megakernel_max_rows=8,
-        ),
+        decode=SimpleNamespace(),
     )
     cfg = SimpleNamespace(
         policy=policy,
@@ -131,15 +127,9 @@ def test_small_peer_slab_bytes_accounts_for_push_v2_inbox_and_fallback(monkeypat
         prefill_chunk_size=512,
     )
 
-    monkeypatch.setattr(bootstrap, "_push_v2_inbox_aligned_bytes", lambda pol, w: 0)
     base_bytes = bootstrap._small_peer_slab_bytes(cfg, verification_samples=64, world=3)
     assert base_bytes % (2 << 20) == 0
     assert base_bytes >= (2 << 20)
-
-    monkeypatch.setattr(bootstrap, "_push_v2_inbox_aligned_bytes", lambda pol, w: 4 << 20)
-    with_inbox_bytes = bootstrap._small_peer_slab_bytes(cfg, verification_samples=64, world=3)
-    assert with_inbox_bytes % (2 << 20) == 0
-    assert with_inbox_bytes >= base_bytes + (4 << 20) - (2 << 20)
 
 
 def test_register_cublas_auxiliary_streams_trims_to_cublas_purposes_and_sets_skip_flag(monkeypatch) -> None:
@@ -256,12 +246,12 @@ def test_flush_examples_declaration_pools_supports_modern_and_flare_074_fallback
     assert pools2[-1].released == 1
 
 
-def test_graph_instantiation_flags_and_close_order_invariant() -> None:
-    """Graph flags return 9 (AUTO_FREE | USE_NODE_PRIORITY) and push_v2_inbox closes before small_peer_slab."""
+def test_graph_instantiation_flags_and_import_isolation() -> None:
+    """Graph flags return 9 (AUTO_FREE | USE_NODE_PRIORITY) and set_declaration_pool stays isolated."""
     for kind in ("prefill", "terminal_prefill", "decode", "speculative", "vision", None):
         assert bootstrap._graph_instantiation_flags_for_kind(kind) == 9
 
-    # Verify independent import structure and close_resources ordering in bootstrap.py source.
+    # Verify independent import structure in bootstrap.py source.
     src = Path(inspect.getsourcefile(bootstrap)).read_text()
     tree = ast.parse(src)
     set_decl_try = None
@@ -279,6 +269,3 @@ def test_graph_instantiation_flags_and_close_order_invariant() -> None:
     assert set_decl_try == ["set_declaration_pool"], (
         f"set_declaration_pool must be imported independently of flush/retire helpers, got {set_decl_try}"
     )
-
-    close_idx_push = src.index("push_v2_inbox, small_peer_slab")
-    assert close_idx_push > 0

@@ -219,3 +219,112 @@ def test_prepared_selected_attention_fp8_block128_direct_tactic(monkeypatch, gat
         ).item()
         assert rms_err < 0.01, f"rms_err={rms_err}"
         assert cos > 0.998, f"cos={cos}"
+
+
+@pytest.mark.parametrize("tokens", [64, 96, 128])
+@pytest.mark.parametrize("q_heads", [16, 8])
+def test_prepared_selected_attention_m64_to_128_direct_fp8_autotune_and_zero_scratch(
+    monkeypatch, tokens, q_heads
+):
+    """M=64..128 fp8_block128 exposes direct FP8-TC alongside split tactics, preserves split default, and frees scratch when direct is selected."""
+    from dataclasses import replace as _replace
+
+    from hyperflare_recipes.components import selected_attention as sa
+    from hyperflare_recipes.components.native_operator import NativeConfig
+
+    device = torch.device("cuda")
+    torch.manual_seed(300 + tokens + q_heads)
+    kv_heads, head_dim, page_size, num_pages, sel_width = 1, 256, 64, 32, 2048
+    seq_len = page_size * num_pages
+
+    q = torch.randn(tokens, q_heads, head_dim, device=device, dtype=torch.bfloat16)
+    k_bf16 = torch.randn(num_pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16)
+    v_bf16 = torch.randn(num_pages, page_size, kv_heads, head_dim, device=device, dtype=torch.bfloat16)
+    k_bf16[..., :128] = (k_bf16[..., :128].float() * 0.5).to(torch.bfloat16)
+    k_bf16[..., 128:] = (k_bf16[..., 128:].float() * 1.5).to(torch.bfloat16)
+    v_bf16[..., :128] = (v_bf16[..., :128].float() * 0.4).to(torch.bfloat16)
+    v_bf16[..., 128:] = (v_bf16[..., 128:].float() * 1.6).to(torch.bfloat16)
+
+    def quant_block128(t):
+        blk = t.float().view(num_pages, page_size, kv_heads, head_dim // 128, 128)
+        sc = (blk.abs().amax(dim=-1) / 448.0).clamp(min=1e-6)
+        q_fp8 = (blk / sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view_as(t)
+        return q_fp8.contiguous(), sc.contiguous()
+
+    k_cache, k_scales = quant_block128(k_bf16)
+    v_cache, v_scales = quant_block128(v_bf16)
+    pages = torch.arange(num_pages, device=device, dtype=torch.int32)[None]
+    requests = torch.zeros(tokens, device=device, dtype=torch.int32)
+    positions = torch.full((tokens,), seq_len - 1, device=device, dtype=torch.int64)
+    positions[-1] = -1
+    selected = torch.arange(sel_width, device=device, dtype=torch.int32)[None].expand(tokens, sel_width).contiguous()
+
+    k_deq = (k_cache.float().view(seq_len, kv_heads, 2, 128) * k_scales.view(seq_len, kv_heads, 2, 1)).view(seq_len, head_dim)
+    v_deq = (v_cache.float().view(seq_len, kv_heads, 2, 128) * v_scales.view(seq_len, kv_heads, 2, 1)).view(seq_len, head_dim)
+    scores = torch.einsum("thd,kd->thk", q.float(), k_deq) * (head_dim ** -0.5)
+    expected = (torch.softmax(scores, -1) @ v_deq).to(torch.bfloat16)
+    expected[-1].zero_()
+
+    # 1) autotune=False must keep the existing split default (4, 2, False).
+    output_default = torch.empty_like(q)
+    arena_default = ScratchArena(device)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        op_default = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, output_default,
+            key_scales=k_scales, value_scales=v_scales,
+            session=session, workspace=arena_default, name=f"sel_m{tokens}_h{q_heads}_default",
+        )
+        assert op_default.plan.query.direct is False
+        assert op_default.plan.query.allows_direct is True
+        assert op_default.plan.query.supports_fp8_direct is True
+        assert (1, 2, True) in sa._tactics(op_default.plan.query)
+        session.freeze()
+        arena_default.finalize()
+        arena_default.freeze()
+        assert op_default.plan.selection.config.tactic == (4, 2, False)
+        assert op_default.plan.scratch_specs()[0].nbytes > 0
+
+    # 2) autotune=True evaluates both split and direct tactics and picks a legal winner.
+    output_auto = torch.empty_like(q)
+    arena_auto = ScratchArena(device)
+    with PreparationSession(device=device, autotune=True, compile_workers=0) as session:
+        op_auto = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, output_auto,
+            key_scales=k_scales, value_scales=v_scales,
+            session=session, workspace=arena_auto, name=f"sel_m{tokens}_h{q_heads}_auto",
+        )
+        session.freeze()
+        arena_auto.finalize()
+        arena_auto.freeze()
+        chosen = op_auto.plan.selection.config.tactic
+        assert chosen in sa._tactics(op_auto.plan.query)
+        if chosen[0] == 1:
+            assert op_auto.plan.scratch_specs()[0].nbytes == 1
+        check_graph(op_auto, output_auto, arena_auto, expected, rtol=0.05, atol=0.10)
+
+    # 3) Deterministically force (1, 2, True) to verify zero scratch and FP8-TC CUDAGraph parity.
+    monkeypatch.setattr(
+        sa,
+        "CONTRACT",
+        _replace(sa.CONTRACT, default_config=lambda _q, _d=None: NativeConfig((1, 2, True))),
+    )
+    output_fp8 = torch.empty_like(q)
+    arena_fp8 = ScratchArena(device)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        op_fp8 = PreparedSelectedAttention(
+            q, k_cache, v_cache, pages, requests, positions, selected, output_fp8,
+            key_scales=k_scales, value_scales=v_scales,
+            session=session, workspace=arena_fp8, name=f"sel_m{tokens}_h{q_heads}_fp8",
+        )
+        session.freeze()
+        arena_fp8.finalize()
+        arena_fp8.freeze()
+        assert op_fp8.plan.selection.config.tactic == (1, 2, True)
+        assert op_fp8.plan.scratch_specs()[0].nbytes == 1
+        check_graph(op_fp8, output_fp8, arena_fp8, expected, rtol=0.05, atol=0.10)
+        rms_err = (output_fp8[:-1].float() - expected[:-1].float()).pow(2).mean().sqrt().item()
+        cos = torch.nn.functional.cosine_similarity(
+            output_fp8[:-1].float().flatten(), expected[:-1].float().flatten(), dim=0
+        ).item()
+        assert rms_err < 0.01, f"rms_err={rms_err}"
+        assert cos > 0.998, f"cos={cos}"

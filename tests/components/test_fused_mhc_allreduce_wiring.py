@@ -2994,11 +2994,10 @@ def test_roce_rtt_hidden_sinkhorn_layer_linking_and_storage_dag(monkeypatch):
     assert l1_fb.prev_ffn_hc is None
 
 
-def test_staged_deferred3_carry_and_prev_mega_link_boundary():
-    """Verify staged.py deferred3 carry round-trip, structural signatures, and prev_mega linking."""
+def test_staged_deferred3_carry_and_structural_signatures():
+    """Verify staged.py deferred3 carry round-trip and structural signatures."""
     from hyperflare_recipes.recipes.deepseek41 import staged
 
-    rt = _make_live_roce_runtime(world_size=4, rank=0, device="cpu")
     tokens, hidden = 4, 5120
 
     # 1. _layer_out_mode / _infer_standard_carry_layout / store+unpack for deferred3.
@@ -3007,8 +3006,6 @@ def test_staged_deferred3_carry_and_prev_mega_link_boundary():
         defer_ffn_sinkhorn=True,
         ffn_fused_mhc=SimpleNamespace(wait_sinkhorn_flag=True),
         attn_fused_mhc=None,
-        cute_megakernel=None,
-        cute_megakernel_full_layer=False,
         post=None,
         prev_ffn_hc=None,
     )
@@ -3017,8 +3014,6 @@ def test_staged_deferred3_carry_and_prev_mega_link_boundary():
         defer_ffn_sinkhorn=False,
         ffn_fused_mhc=SimpleNamespace(wait_sinkhorn_flag=False),
         attn_fused_mhc=None,
-        cute_megakernel=None,
-        cute_megakernel_full_layer=False,
         post=None,
         prev_ffn_hc=None,
     )
@@ -3027,8 +3022,6 @@ def test_staged_deferred3_carry_and_prev_mega_link_boundary():
         defer_ffn_sinkhorn=False,
         ffn_fused_mhc=None,
         attn_fused_mhc=SimpleNamespace(wait_sinkhorn_flag=True),
-        cute_megakernel=None,
-        cute_megakernel_full_layer=False,
         post=object(),
         prev_ffn_hc=object(),
     )
@@ -3067,40 +3060,9 @@ def test_staged_deferred3_carry_and_prev_mega_link_boundary():
         layer_tail_no_wait, in_mode="deferred3", out_mode="single"
     )
 
-    # 3. link_fused_mhc_layers preserves prev_mega (attn_fused_mhc_deferred_mega=True, defer_ffn_sinkhorn=False).
-    enabled_flags: list[str] = []
-    prev_mega_layer = SimpleNamespace(
-        split_mhc=True,
-        post=None,
-        cute_megakernel=object(),
-        cute_megakernel_full_layer=False,
-        fused_mhc_runtime=rt,
-        ffn_hc=SimpleNamespace(enable_done_flag=lambda: enabled_flags.append("done")),
-        defer_mlp_reduce=False,
-        defer_ffn_sinkhorn=False,
-    )
-    next_mega_layer = SimpleNamespace(
-        split_mhc=True,
-        carry=True,
-        engram=None,
-        attn_fused_mhc=SimpleNamespace(
-            runtime=rt,
-            has_addend=False,
-            enable_wait_sinkhorn_flag=lambda: enabled_flags.append("wait"),
-        ),
-        attn_fused_mhc_deferred_mega=False,
-        prev_ffn_hc=None,
-    )
-    link_fused_mhc_layers([prev_mega_layer, next_mega_layer])
-    assert prev_mega_layer.defer_mlp_reduce is True
-    assert next_mega_layer.attn_fused_mhc_deferred_mega is True
-    assert prev_mega_layer.defer_ffn_sinkhorn is False
-    assert next_mega_layer.prev_ffn_hc is None
-    assert enabled_flags == []
-
 
 def test_prepared_layer_defers_engram_side_collective_after_deferred3_attn_fused_mhc():
-    """Verify engram_side collective defers past deferred3 attn_fused_mhc while engram_side_post_megakernel passes reduced into att_reduce_deps."""
+    """Verify engram_side collective defers past deferred3 attn_fused_mhc."""
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
 
     def _build_base_layer(call_order, recorded_deps):
@@ -3139,12 +3101,9 @@ def test_prepared_layer_defers_engram_side_collective_after_deferred3_attn_fused
         layer = PreparedLayer.__new__(PreparedLayer)
         layer.engram = None
         layer.engram_side = None
-        layer.engram_side_post_megakernel = None
         layer.engram_side_stage1 = None
         layer.engram_side_stage2 = None
         layer.engram_low_prio_mode = "off"
-        layer.cute_megakernel = None
-        layer.cute_megakernel_full_layer = False
         layer.has_image_mask = False
         layer.has_valid_tokens = False
         layer.steering = None
@@ -3195,40 +3154,3 @@ def test_prepared_layer_defers_engram_side_collective_after_deferred3_attn_fused
     assert call_order.index("attn_fused_mhc") < call_order.index("engram_side.start_side")
     assert call_order.index("engram_side.start_side") < call_order.index("attention")
     assert len(handoff) == 1
-
-    # 2. engram_side_post_megakernel.reduce_partial forwards reduced tensor into att_reduce_deps.
-    call_order2: list[object] = []
-    recorded_deps2: list[tuple[str, tuple[object, ...]]] = []
-    reduced_tensor = torch.ones((4, 25600), dtype=torch.bfloat16)
-    layer2 = _build_base_layer(call_order2, recorded_deps2)
-    layer2.attn_fused_mhc = None
-    layer2.prev_ffn_hc = None
-
-    class _RunEngramPostMega:
-        def start_stage1(self, anchor, metadata, tokens=None):
-            call_order2.append("start_stage1")
-            return "s1"
-
-        def finish_stage1(self, side, dep):
-            call_order2.append("finish_stage1")
-            return "partial"
-
-        def reduce_partial(self, partial):
-            call_order2.append("reduce_partial")
-            return reduced_tensor
-
-    layer2.engram_side_post_megakernel = _RunEngramPostMega()
-    handoff2: list[torch.Tensor] = []
-    layer2._run((res_in,), pm_in, meta, idxs, (None, None, None), engram_handoff=handoff2)
-
-    assert call_order2 == [
-        "start_stage1",
-        "attention",
-        "finish_stage1",
-        "reduce_partial",
-        ("attn_hc.start_sinkhorn", reduced_tensor, True),
-        "ffn_fused_mhc",
-        "attn_hc.finish_sinkhorn",
-    ]
-    assert recorded_deps2 == [("ffn_fused_mhc", (reduced_tensor,))]
-    assert handoff2 == [reduced_tensor]

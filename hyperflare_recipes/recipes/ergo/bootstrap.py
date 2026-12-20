@@ -574,6 +574,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     def materialize():
         pool.clear_for_preparation()
 
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(
         forwards,
         signatures,
@@ -589,6 +591,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
         compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
     )
     session.freeze()

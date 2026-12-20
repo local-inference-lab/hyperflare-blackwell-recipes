@@ -1,7 +1,14 @@
+# SPDX-FileCopyrightText: Copyright 2026 Fraser Price
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
 """FP32 distributions and speculative block correction on vocabulary shards.
+
+The compact per-rank vocabulary summaries and speculative block-acceptance
+equations are adapted from Fraser Price's Apache-2.0 vocabulary-parallel
+speculative sampler (src/brrr/vp_sampling.py, revision e23ec13ccbe2;
+see NOTICE).
 
 Each rank retains its probabilities and exchanges compact reduction records.
 Proposal scores occupy their probability destination until normalization; only

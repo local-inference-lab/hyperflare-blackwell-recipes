@@ -13,8 +13,7 @@ composable, frozen dataclasses grouped under :class:`DeepSeek41TP3Policy`:
   peak-``pool0`` invariants (``<= 962 MiB`` at ``PREFILL=18432``), streamed sharded
   Engram, and staged compilation.
 - :class:`DecodeFusionPolicy`: SM120 decode/verify graph catalog shaping, split-K
-  ``mla_reduce_norm`` pinning, decode side-stream overlaps, and native ``b12x``
-  CuTe DSL persistent megakernel wiring (zero ``brrr/`` C++ extensions).
+  ``mla_reduce_norm`` pinning, and decode side-stream overlaps.
 
 All defaults are derived automatically from hardware/topology parameters
 ``(world_size, prefill_chunk_size, row_shard_prefill, row_shard_attention,
@@ -470,7 +469,7 @@ class PrefillSchedulePolicy:
 
 @dataclass(frozen=True)
 class DecodeFusionPolicy:
-    """Typed decode/verify graph catalog, overlap, reduce-norm, and CuTe megakernel policy."""
+    """Typed decode/verify graph catalog, overlap, and reduce-norm policy."""
 
     # Speculative graph catalog budget and token-capacity pruning.
     spec_graph_budget: int = 64
@@ -499,7 +498,6 @@ class DecodeFusionPolicy:
     engram2_dsa_overlap: bool = False
     engram2_stage1_layer: int | None = None
     engram2_stage2_layer: int | None = None
-    l0_engram_post_megakernel: bool = False
     engram_low_prio_mode: str = "after_q_b"  # "off" | "after_q_b" | "stream_only"
     index_side_stream: bool = False
     dsa_r2_hoist_kva: bool = False
@@ -517,12 +515,6 @@ class DecodeFusionPolicy:
     verify_correction_block: int = 256
     logprob_single_exchange: bool = False
     single_row_commit: bool = False
-
-    # Native b12x CuTe DSL persistent megakernel (W4A8PersistentFFN / W4A8PersistentLayer).
-    use_cute_megakernel: bool = False
-    cute_megakernel_max_rows: int = 96
-    cute_megakernel_draft: bool = False
-    cute_megakernel_full_layer: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
@@ -816,7 +808,6 @@ class DeepSeek41TP3Policy:
                 engram2_dsa_overlap=True,
                 engram2_stage1_layer=10,
                 engram2_stage2_layer=13,
-                l0_engram_post_megakernel=True,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -831,10 +822,6 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                use_cute_megakernel=True,
-                cute_megakernel_max_rows=96,
-                cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -932,7 +919,6 @@ class DeepSeek41TP3Policy:
                 engram2_dsa_overlap=True,
                 engram2_stage1_layer=10,
                 engram2_stage2_layer=13,
-                l0_engram_post_megakernel=True,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -946,10 +932,6 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                use_cute_megakernel=True,
-                cute_megakernel_max_rows=96,
-                cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -1065,7 +1047,6 @@ class DeepSeek41TP3Policy:
                 engram2_dsa_overlap=sharded,
                 engram2_stage1_layer=10 if sharded else None,
                 engram2_stage2_layer=13 if sharded else None,
-                l0_engram_post_megakernel=sharded,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -1080,10 +1061,6 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                use_cute_megakernel=True,
-                cute_megakernel_max_rows=96,
-                cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -1154,7 +1131,6 @@ class DeepSeek41TP3Policy:
                 engram2_dsa_overlap=sharded,
                 engram2_stage1_layer=10 if sharded else None,
                 engram2_stage2_layer=13 if sharded else None,
-                l0_engram_post_megakernel=sharded,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -1168,10 +1144,6 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                use_cute_megakernel=use_dspark_markov,
-                cute_megakernel_max_rows=96,
-                cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,

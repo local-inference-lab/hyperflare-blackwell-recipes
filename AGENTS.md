@@ -115,6 +115,16 @@ documentation.
     CLI flags ([CLI design](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md)).
     Test variables (such as `FLARE_RUN_CUDA_TESTS`) must not alter code under
     test.
+  - Cooperative kernels must tolerate Helios runtime grid clamping
+    (`COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`), deriving worker or
+    producer-consumer splits from `gridDim`/`tl.num_programs` and recording only
+    their true minimum SM floor in `min_compute_sms` so cores exported on larger
+    SKUs load on smaller-SM SKUs and CUDA Green Context partitions. Reserve
+    `COOPERATIVE_GRID_POLICY_FIXED` strictly for algorithms that cannot tolerate
+    grid reduction; see
+    [cooperative kernels and SM-count portability](docs/model-development.md#reusable-model-components)
+    for the `ignition.runtime_patches.static_triton` registration helpers and
+    clamped-grid verification requirements.
 
 ## CUDA kernel and model optimization authorship
 

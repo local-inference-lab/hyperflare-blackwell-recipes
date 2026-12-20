@@ -9,7 +9,12 @@ import weakref
 import torch
 from b12x.attention import qsa
 
-from hyperflare_recipes.components.linear import _parallel_mx_projections
+from hyperflare_recipes.components.linear import (
+    _parallel_mx_projections,
+    _parallel_mx_projections_flags,
+    ensure_persistent_flags,
+    pack_persistent_flags,
+)
 from ignition.preparation.tuning import register_finalizer
 
 _CONTEXTS = weakref.WeakValueDictionary()
@@ -93,12 +98,17 @@ class ConcurrentAttention:
         self.dynamic_names = tuple(attention.dynamic())
         self.handle = next(_HANDLES)
         _CONTEXTS[self.handle] = self
+        self.flag_tensors: list[torch.Tensor] = []
+        self.flag_indices: list[int] = []
         register_finalizer(session, self.refresh, workspace=workspace)
 
     def refresh(self):
         self.workspace, *self.projection_workspaces = self.arena.views(*(
             ((plan.memory_requirements().scratch_nbytes,), torch.uint8)
             for plan in (self.attention.plan, *(projection.plan for projection in self.projections))))
+        self.flag_tensors, self.flag_indices = pack_persistent_flags(
+            [ensure_persistent_flags(projection) for projection in self.projections]
+        )
 
     def functional(self, *, session):
         self.output_layouts = tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in self.outputs)
@@ -116,8 +126,13 @@ class ConcurrentAttention:
                    for shape, stride, dtype in self.output_layouts]
         workspaces = [torch.empty(size, dtype=torch.uint8, device=source.device)
                       for size in self.projection_workspace_bytes]
-        _parallel_mx_projections(source, self.values, self.scales, outputs,
-            workspaces, self.plans, self.stream_handle, False)
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _parallel_mx_projections_flags(source, self.values, self.scales, outputs,
+                workspaces, flag_tensors, self.flag_indices, self.plans, self.stream_handle, False)
+        else:
+            _parallel_mx_projections(source, self.values, self.scales, outputs,
+                workspaces, self.plans, self.stream_handle, False)
         return outputs, workspaces
 
     def attend_runtime(self, source, bindings, dynamic, projection_workspaces):
@@ -128,8 +143,13 @@ class ConcurrentAttention:
         _parallel_qsa(source, reads, writes, workspace, self.handle)
 
     def project(self, source):
-        _parallel_mx_projections(source, self.values, self.scales, self.outputs,
-            self.projection_workspaces, self.plans, self.stream_handle, False)
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _parallel_mx_projections_flags(source, self.values, self.scales, self.outputs,
+                self.projection_workspaces, flag_tensors, self.flag_indices, self.plans, self.stream_handle, False)
+        else:
+            _parallel_mx_projections(source, self.values, self.scales, self.outputs,
+                self.projection_workspaces, self.plans, self.stream_handle, False)
 
     def attend(self, source):
         bindings = self.attention.binding_kwargs

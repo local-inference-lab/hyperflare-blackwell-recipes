@@ -910,6 +910,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
     target = GPUTarget("cuda", 120, 32)
     signature = {
         "InPtr": "*bf16",
+        "ReadPtr": "constexpr",
         "OutPtr": "*bf16",
         "BasisPtr": "*fp32",
         "ReadBasisPtr": "*fp32",
@@ -918,6 +919,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "StrengthPtr": "*fp32",
         "strength": "fp64",  # Whole-forward compilation may widen Python floats.
         "in_row_stride": "i32",
+        "read_row_stride": "i32",
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
         "read_basis_row_stride": "i32",
@@ -939,7 +941,9 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
             variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
             constexprs = {
+                "ReadPtr": None,
                 "HIDDEN": hidden,
+                "READ_WIDTH": hidden,
                 "RANK": rank,
                 "HAS_STRENGTH": has_strength,
                 "STRENGTH_IS_TENSOR": tensor_strength,

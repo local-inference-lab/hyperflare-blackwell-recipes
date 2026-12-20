@@ -21,7 +21,6 @@ Validates all four DS41 TP=3/TP=4 catalog families strictly on CPU (CUDA_VISIBLE
    - Ping-pong carry/wg slots alternate cleanly with zero intra-stage read/write aliasing
    - Zero ``UntypedStorage`` aliasing across all runtime tensor arguments of every stage
 4. Clean architecture verification:
-   - Native ``b12x`` CuTe megakernel structural signatures & ``cute_megakernel`` namespace isolation
    - Typed ``DeepSeek41TP3Policy`` controls (``staged_compile``, ``staged_row_shard_max_tokens``,
      ``phased_wg_l1_19``) + clean fallbacks for TieredMoE / DFly2 / RoCE (zero env-var sprawl).
 """
@@ -385,35 +384,6 @@ class _FakeSteering:
         self.direction = torch.ones((hidden,), dtype=torch.bfloat16) * 0.01
 
 
-class _FakeCuteMegakernel:
-    """CPU stand-in for native ``b12x`` ``PreparedDS41Mxfp4Megakernel`` / ``PreparedDS41FullLayerMegakernel``."""
-
-    def __init__(
-        self,
-        handle: int,
-        *,
-        tokens: int,
-        full_layer: bool = False,
-        csf_inline: bool = True,
-        world_size: int = 3,
-    ):
-        self.handle = int(handle)
-        self.tokens = int(tokens)
-        self.max_rows = 8 if tokens <= 8 else (16 if tokens <= 16 else 96)
-        self.experts = 384
-        self.top_k = 6
-        self.intermediate = 768
-        self.oa = 3072 if full_layer else 0
-        self.csf_inline = bool(csf_inline)
-        self.cps = 1
-        self.has_image_mask = False
-        self.has_valid_tokens = False
-        self.sh_dn_k_stride = 768
-        self.world_size = int(world_size)
-        self.score_func = "sqrtsoftplus"
-        self.use_pdl = True
-
-
 class _FakeCompressor:
     def __init__(self, ratio: int, deferred: bool = False):
         self.ratio = int(ratio)
@@ -505,8 +475,6 @@ class _FakeStandardLayer:
         engram_side_stage1_consumer: int = 0,
         engram_side_stage2=None,
         engram_side_stage2_consumer: int = 0,
-        cute_megakernel: _FakeCuteMegakernel | None = None,
-        cute_megakernel_full_layer: bool = False,
         has_post: bool = False,
         steering: _FakeSteering | None = None,
         boundary=None,
@@ -534,13 +502,10 @@ class _FakeStandardLayer:
         self.post = SimpleNamespace() if has_post else None
         self.incoming_post = None
         self.defer_post_a_to_engram = False
-        self.split_mhc = cute_megakernel is not None
+        self.split_mhc = False
         self.attn_fused_mhc = None
-        self.attn_fused_mhc_deferred_mega = False
         self.ffn_fused_mhc = None
         self.defer_mlp_reduce = False
-        self.cute_megakernel = cute_megakernel
-        self.cute_megakernel_full_layer = bool(cute_megakernel_full_layer)
         self.steering = steering
         self.engram = _FakeEngram() if has_engram else None
         self.no_engram = False
@@ -1059,8 +1024,6 @@ def _build_ds41_40layer_standard_decoder(
     tokens: int,
     rows: int,
     packing_window: int | None = None,
-    use_cute_megakernel: bool = False,
-    cute_full_layer: bool = False,
     steered_layers: tuple[int, ...] = (),
     aux_layers: tuple[int, ...] = (25, 31, 37),
     engram_side_split: bool = True,
@@ -1086,15 +1049,6 @@ def _build_ds41_40layer_standard_decoder(
         next_has_eng = (i + 1) in engram_layers
         has_post = next_has_eng or (i == 39)
         steering = _FakeSteering(0.15 + 0.01 * i, hidden=hidden) if i in steered_layers else None
-        mega = (
-            _FakeCuteMegakernel(
-                handle=7000 + i,
-                tokens=l_tokens,
-                full_layer=cute_full_layer,
-            )
-            if (use_cute_megakernel and steering is None and (not has_packing or i < decoder_start))
-            else None
-        )
         bndry = _FakeBoundary(window=packing_window) if (has_packing and i == decoder_start) else None
         layers.append(
             _FakeStandardLayer(
@@ -1106,8 +1060,6 @@ def _build_ds41_40layer_standard_decoder(
                 is_candidate_producer=is_cand_prod,
                 uses_candidates=uses_cands,
                 has_engram=has_eng,
-                cute_megakernel=mega,
-                cute_megakernel_full_layer=bool(cute_full_layer and mega is not None),
                 has_post=has_post,
                 steering=steering,
                 boundary=bndry,
@@ -1336,11 +1288,8 @@ class _FakeRowShardLayer:
         self.defer_post_a_to_engram = bool(defer_post_a_to_engram)
         self.split_mhc = False
         self.attn_fused_mhc = None
-        self.attn_fused_mhc_deferred_mega = False
         self.ffn_fused_mhc = None
         self.defer_mlp_reduce = False
-        self.cute_megakernel = None
-        self.cute_megakernel_full_layer = False
         self.steering = steering
         self.engram = _FakeEngram() if has_engram else None
         self.no_engram = False
@@ -1829,7 +1778,7 @@ def test_family4_vision_collapse_guards_vram_and_parity():
         assert len(block_tkeys) == 1
         unique_block_keys.update(block_tkeys)
         for s in stages:
-            assert s.namespace_exclude == ("cute_megakernel", "steering", "tiered_moe_offload", "tiered_moe_weights")
+            assert s.namespace_exclude == ("steering", "tiered_moe_offload", "tiered_moe_weights")
         for s in block_stages:
             assert s.writes == ()
             assert s.isolate_outputs is False
@@ -1857,16 +1806,14 @@ def test_family4_vision_collapse_guards_vram_and_parity():
 
 
 class _FakePackedProposalSource(PreparedParallelDraftRound):
-    def __init__(self, owner, batch: int, width: int, *, draft_uses_cute: bool = True):
+    def __init__(self, owner, batch: int, width: int):
         self.owner = owner
         self.batch = int(batch)
         self.width = int(width)
         self.probability_shape = (batch, width - 1, 8)
         self.vocabulary_parallel = False
         self.deferred_vocab_norm = False
-        self.draft = SimpleNamespace(
-            layers=(SimpleNamespace(cute_megakernel=_FakeCuteMegakernel(9001, tokens=batch) if draft_uses_cute else None),)
-        )
+        self.draft = SimpleNamespace(layers=(SimpleNamespace(),))
         self.proposal_only = True
         self.generate_proposals = True
         self.fuse_decode_prologue = False
@@ -1897,8 +1844,6 @@ class _FakePackedTarget(PreparedParallelDraftRound):
         width: int,
         packed_tokens: int,
         *,
-        use_cute_megakernel: bool = True,
-        cute_full_layer: bool = False,
         steered_layers=(),
         generate_proposals: bool = False,
     ):
@@ -1922,8 +1867,6 @@ class _FakePackedTarget(PreparedParallelDraftRound):
             mode="verify",
             tokens=packed_tokens,
             rows=batch,
-            use_cute_megakernel=use_cute_megakernel,
-            cute_full_layer=cute_full_layer,
             steered_layers=steered_layers,
             with_staging=True,
             hidden=64,
@@ -2059,7 +2002,7 @@ def test_family1_packed_spec_64_to_15_proposals_and_target_collapse():
     ]
     assert len(bd_pairs) == 15
     owner = _make_fake_spec_owner(max_batch=48)
-    sources = {(b, d): _FakePackedProposalSource(owner, b, d + 1, draft_uses_cute=True) for b, d in bd_pairs}
+    sources = {(b, d): _FakePackedProposalSource(owner, b, d + 1) for b, d in bd_pairs}
 
     rounds = []
     p_offsets = (0, 2, 4, 6, 8)
@@ -2074,7 +2017,7 @@ def test_family1_packed_spec_64_to_15_proposals_and_target_collapse():
     proposal_tkeys = set()
     sample_same_bd_stages = []
     for b, d, p in rounds:
-        target = _FakePackedTarget(owner, b, d + 1, p, use_cute_megakernel=True)
+        target = _FakePackedTarget(owner, b, d + 1, p)
         packed = _FakePackedRound(sources[(b, d)], target)
         staged = wrap_staged_forward(packed, kind="speculative", name=f"packed-speculative{b}x6-drafts{d}-tokens{p}")
         assert isinstance(staged, StagedPackedSpeculativeForward)
@@ -2084,7 +2027,6 @@ def test_family1_packed_spec_64_to_15_proposals_and_target_collapse():
         proposal_tkeys.add(prop_stage.template_key)
         assert "tiered_moe_offload" in prop_stage.namespace_exclude
         assert "steering" in prop_stage.namespace_exclude
-        assert "cute_megakernel" not in prop_stage.namespace_exclude  # draft uses CuTe megakernel!
         if (b, d) == (4, 5) and len(sample_same_bd_stages) < 3:
             sample_same_bd_stages.append((p, stages))
 
@@ -2099,15 +2041,12 @@ def test_family1_packed_spec_64_to_15_proposals_and_target_collapse():
         assert len(prop_out) == sum(c for _, c in st_list[0].writes)
 
 
-@pytest.mark.parametrize("cute_full_layer,tokens", [(False, 16), (True, 2)])
-def test_family1_target_40layer_collapse_guards_vram_and_parity(cute_full_layer: bool, tokens: int):
-    steered = (21, 22) if not cute_full_layer else ()
+@pytest.mark.parametrize("steered,tokens", [((21, 22), 16), ((), 2)])
+def test_family1_target_40layer_collapse_guards_vram_and_parity(steered: tuple[int, ...], tokens: int):
     dec_ref = _build_ds41_40layer_standard_decoder(
         mode="decode",
         tokens=tokens,
         rows=tokens,
-        use_cute_megakernel=True,
-        cute_full_layer=cute_full_layer,
         steered_layers=steered,
         aux_layers=(25, 31, 37),
         hidden=64,
@@ -2116,8 +2055,6 @@ def test_family1_target_40layer_collapse_guards_vram_and_parity(cute_full_layer:
         mode="decode",
         tokens=tokens,
         rows=tokens,
-        use_cute_megakernel=True,
-        cute_full_layer=cute_full_layer,
         steered_layers=steered,
         aux_layers=(25, 31, 37),
         hidden=64,
@@ -2164,7 +2101,7 @@ def test_family1_target_40layer_collapse_guards_vram_and_parity(cute_full_layer:
 def test_family1_verify_staging_and_compressor_indexed_reads():
     owner = _make_fake_spec_owner(max_batch=4, hidden=64)
     source = _FakePackedProposalSource(owner, batch=4, width=6)
-    target = _FakePackedTarget(owner, batch=4, width=6, packed_tokens=16, use_cute_megakernel=True)
+    target = _FakePackedTarget(owner, batch=4, width=6, packed_tokens=16)
     packed = _FakePackedRound(source, target)
     staged = wrap_staged_forward(packed, kind="speculative", name="packed-speculative4x6-drafts5-tokens16")
     stages = staged.compiled_stages()
@@ -2191,7 +2128,7 @@ def test_family1_verify_staging_and_compressor_indexed_reads():
 
 def test_family1_parallel_draft_speculative_bx1_guards_vram_and_wrapper_metadata():
     owner = _make_fake_spec_owner(max_batch=4, hidden=64)
-    target = _FakePackedTarget(owner, batch=4, width=2, packed_tokens=8, use_cute_megakernel=True, generate_proposals=True)
+    target = _FakePackedTarget(owner, batch=4, width=2, packed_tokens=8, generate_proposals=True)
     target.compilation_namespace_exclude = ("tiered_moe_offload",)
     target.compilation_variant = "shared"
     staged = wrap_staged_forward(target, kind="speculative", name="speculative4x1")

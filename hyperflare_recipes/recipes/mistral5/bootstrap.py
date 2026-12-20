@@ -2747,6 +2747,8 @@ def _prepare_rank_body(
             vision_inputs.vision_slot.fill_(-1)
         pool.clear_for_preparation()
 
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(
         forwards,
         signatures,
@@ -2762,6 +2764,7 @@ def _prepare_rank_body(
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
         compile_kinds=_COMPILED_KINDS,
     )
     cleanup.graphs = graphs

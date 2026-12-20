@@ -118,7 +118,13 @@ independently without a shared model framework:
   `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
   orthonormal write bases with scalar or per-direction vector `strength` and an
   optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
-  Projection-input reads through `pre_o_proj` are designed, not implemented.
+  GLM-5.3 also accepts `pre_o_proj` with a required input-width `read_basis`.
+  For each head partition, read the BF16 projection input with the matching
+  columns of `read_basis` and subtract the FP32 correction from the partial
+  output before reduction. The write basis stays replicated. Row-sharded
+  attention uses all read columns and only its own token scales. Neither
+  layout requires a scale collective. See [GLM-5.3](models/glm53.md) for
+  checkpoint dimensions and qualification limits.
   [Qwen3.8 Flash Next and Qwen4-35B-A3B](models/qwen38.md#attention-output-steering)
   bound both scalar and vector strengths to `[0, 2]` for v2 and retain the
   uncapped scalar for rank-2 v1 files. Declare the sidecar tensors as weights
@@ -150,6 +156,28 @@ independently without a shared model framework:
   before active metadata and prefill target residuals through feedback
   absorption; recurrent correction/compressor records through accepted-state
   commit; DeepSeek bounded decoder suffix disjoint from full prefill).
+- **Cooperative kernels and SM-count portability:** Cores exported on a larger
+  GPU SKU (for example, a 48-SM GB10) must load on smaller-SM SKUs of the same
+  architecture (for example, 40-SM SM121 parts) and under Helios CUDA Green
+  Context SM partitions (persistent workers and GPU KV compression). Any kernel
+  launched with `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` must:
+  1. Derive persistent worker or producer-consumer role splits at runtime from
+     `gridDim` / `tl.num_programs(0)` rather than compiling export-device CTA or
+     SM counts as `tl.constexpr` constants.
+  2. Cap or size the captured grid from `active_sms * blocks_per_sm` (launching
+     fewer CTAs when a bounded-work kernel has fewer tasks than resident slots,
+     and keeping lockstep or non-cooperative fallback prewarmed when residency
+     drops below the kernel's minimum floor).
+  3. Register `policy="clamp_largest_axis"` and only the kernel's true minimum
+     SM floor in `min_compute_sms` via `declare_cooperative_grid_policy` or
+     `record_cooperative_kernel_capture` from
+     `ignition.runtime_patches.static_triton` (never pinning `min_compute_sms`
+     to the export device's full SM count unless the algorithm is provably
+     non-clampable).
+  4. Verify CUDA parity on the **same compiled kernel specialization** across
+     reduced launch grids (including smaller-SM SKU CTA counts, Green Context
+     partition sizes, and the kernel's minimum CTA floor) alongside CPU contract
+     tests asserting the recorded policy and `min_compute_sms`.
 
 ## Sampling and frontend assets
 

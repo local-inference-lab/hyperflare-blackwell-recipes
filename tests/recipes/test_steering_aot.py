@@ -152,8 +152,8 @@ class _GlmSteeringStage:
     def __init__(self, steering):
         self.steering = steering
 
-    def __call__(self, output, token_scale):
-        return steer_glm_attention(output, self.steering, token_scale)
+    def __call__(self, output, token_scale, read_input=None):
+        return steer_glm_attention(output, self.steering, token_scale, read_input=read_input)
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
@@ -195,8 +195,40 @@ def test_compiled_steering_cuda_graph_rebinds_layer_alpha(tmp_path):
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
+@pytest.mark.parametrize("width", [8192, 16384])
+@pytest.mark.parametrize("world", [2, 4])
 @torch.no_grad()
-def test_compiled_glm53_oblique_steering_cuda_graph_rebinds_vector_strength(monkeypatch):
+def test_compiled_glm53_pre_projection_rebinds_head_ranks(tmp_path, width, world):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm53.steering import SteeringSidecar as GlmSidecar
+
+    device = torch.device("cuda")
+    columns = width // world
+    path = tmp_path / "heads.safetensors"
+    read = torch.arange(1, world + 1).repeat_interleave(columns).view(1, width) / columns
+    save_file({"layers.0.basis": torch.eye(1, 4096), "layers.0.read_basis": read,
+               "layers.0.strength": torch.tensor(1.0)}, path,
+              metadata={"schema_version": "2", "read_site": "pre_o_proj"})
+    stages = []
+    for rank in (0, 1):
+        shard = TensorParallelShard(rank, world)
+        sidecar = GlmSidecar.load(path, device, hidden_size=4096, pre_o_proj_widths=(width,), shard=shard)
+        stages.append(_GlmSteeringStage(sidecar.layers[0].for_attention(shard, row_shard=False)))
+    args = (torch.zeros(3, 4096, dtype=torch.bfloat16, device=device),
+            torch.tensor([[0.0], [0.5], [1.0]], device=device),
+            torch.ones(3, columns, dtype=torch.bfloat16, device=device))
+    compiled = aot_forward(stages[0], example_args=args, options={"compile_threads": 1, "max_autotune": False})
+    for rank, stage in enumerate(stages):
+        assert compiled.guard_check(stage, args)
+        expected = torch.zeros_like(args[0])
+        expected[:, 0] = -(rank + 1) * args[1][:, 0]
+        assert torch.equal(compiled(stage, args), expected)
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
+@torch.no_grad()
+@pytest.mark.parametrize("read_width", [None, 4096, 8192, 16384])
+def test_compiled_glm53_oblique_steering_cuda_graph_rebinds_vector_strength(monkeypatch, read_width):
     device = torch.device("cuda")
     hidden = 4096
     generator = torch.Generator(device=device).manual_seed(941)
@@ -205,8 +237,9 @@ def test_compiled_glm53_oblique_steering_cuda_graph_rebinds_vector_strength(monk
         basis = torch.linalg.qr(
             torch.randn(hidden, 3, generator=generator, device=device, dtype=torch.float32), mode="reduced"
         ).Q.t().contiguous()
-        read_basis = torch.randn(3, hidden, generator=generator, device=device, dtype=torch.float32)
-        return GlmLayerSteering(torch.tensor(strength, device=device, dtype=torch.float32), basis, read_basis)
+        read_basis = torch.randn(3, read_width or hidden, generator=generator, device=device, dtype=torch.float32)
+        return GlmLayerSteering(torch.tensor(strength, device=device, dtype=torch.float32), basis, read_basis,
+                                read_site="pre_o_proj" if read_width is not None else "post_o_proj")
 
     layers = (
         make_layer((0.5, 1.0, 1.5)),
@@ -217,7 +250,9 @@ def test_compiled_glm53_oblique_steering_cuda_graph_rebinds_vector_strength(monk
     output[0, :2] = torch.tensor([0x8000, 0x7FC1], device=device, dtype=torch.uint16).view(torch.bfloat16)
     original = output.clone()
     token_scale = torch.zeros(4, 1, device=device, dtype=torch.float32)
-    args = (output, token_scale)
+    read = (None if read_width is None else
+            torch.randn(4, read_width, generator=generator, device=device, dtype=torch.bfloat16))
+    args = (output, token_scale) if read is None else (output, token_scale, read)
 
     def forbid_torch_fallback(*args, **kwargs):
         raise AssertionError("compiled GLM steering must use wrap_triton")
@@ -244,7 +279,7 @@ def test_compiled_glm53_oblique_steering_cuda_graph_rebinds_vector_strength(monk
         torch.cuda.synchronize()
         assert torch.equal(output.view(torch.uint16), original.view(torch.uint16))
         for actual, layer in zip(outputs, layers, strict=True):
-            coefficients = original.float() @ layer.read_basis.t()
+            coefficients = (original if read is None else read).float() @ layer.read_basis.t()
             expected = (original.float() - (coefficients * token_scale * layer.strength) @ layer.basis).to(output.dtype)
             expected = torch.where(token_scale != 0.0, expected, original)
             torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2, equal_nan=True)
@@ -398,6 +433,94 @@ def test_asymmetric_fake_and_fullgraph_preserve_dynamic_scales():
     with pytest.raises(ValueError, match="overlap"):
         compiled(shared[:8].view(2, 4), shared[:12].view(2, 6), torch.eye(4)[:3], torch.ones(3, 6), strength, scales)
     assert torch.equal(shared, before)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("width,rank,tensor_strength", [(2048, 1, True), (4096, 2, False),
+                                                        (8192, 3, True), (16384, 1, True)])
+def test_pre_o_proj_sm120_cubin(width, rank, tensor_strength, inplace):
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from hyperflare_recipes.components.steering import _project_subspace_steering_kernel as kernel
+
+    signature = {
+        "InPtr": "constexpr" if inplace else "*bf16", "ReadPtr": "*bf16", "OutPtr": "*bf16",
+        "BasisPtr": "*fp32", "ReadBasisPtr": "*fp32", "GainPtr": "*fp32", "ScalePtr": "*fp32",
+        "StrengthPtr": "*fp32", "strength": "fp32", "in_row_stride": "i32", "read_row_stride": "i32",
+        "out_row_stride": "i32", "basis_row_stride": "i32", "read_basis_row_stride": "i32",
+        "scale_row_stride": "i32", "strength_stride": "i32",
+    }
+    constants = dict(HIDDEN=4096, READ_WIDTH=width, RANK=rank, HAS_STRENGTH=True,
+                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, BLOCK_D=1024)
+    if inplace:
+        constants["InPtr"] = None
+    source = ASTSource(fn=kernel, signature=signature, constexprs=constants)
+    binary = triton.compile(source, target=GPUTarget("cuda", 120, 32), options={"num_warps": 8})
+    assert binary.asm["cubin"].startswith(b"\x7fELF")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_read_input_precision_is_independent_of_output(dtype):
+    read = torch.tensor([[1.5, -0.5], [3.0, 4.0]], dtype=dtype)
+    result = project_subspace_steering(
+        torch.ones(2, 3, dtype=torch.bfloat16), torch.eye(1, 3), 0.5, torch.tensor([[1.0], [0.0]]),
+        read_input=read, read_basis=torch.tensor([[2.0, -1.0]]),
+    )
+    assert torch.equal(result, torch.tensor([[-0.75, 1.0, 1.0], [1.0, 1.0, 1.0]], dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("via_glm", [False, True])
+def test_oblique_post_o_proj_reads_output_before_inplace_write(via_glm):
+    layer = GlmLayerSteering(1.0, torch.eye(2), torch.eye(2).flip(0))
+    scales = torch.tensor([[0.0], [0.5], [1.0]])
+    x = torch.tensor([[-0.0, 0.0], [2.0, 3.0], [4.0, 1.0]], dtype=torch.bfloat16)
+    x[0].view(torch.int16)[1] = 0x7FC1
+    disabled = x[0].view(torch.int16).clone()
+
+    def project(inplace):
+        if via_glm:
+            return steer_glm_attention(x, layer, scales, inplace=inplace)
+        return project_subspace_steering(
+            x, layer.basis, layer.strength, scales, read_input=x, read_basis=layer.read_basis, inplace=inplace,
+        )
+
+    expected = project(inplace=False)
+    assert expected is not x
+    assert project(inplace=True) is x
+    assert torch.equal(x.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(x[0].view(torch.int16), disabled)
+    assert torch.equal(x[1:], x.new_tensor([[0.5, 2.0], [3.0, -3.0]]))
+
+
+def test_read_input_validation_precedes_mutation():
+    storage = torch.arange(16).float().view(4, 4)
+    output = storage[:3]
+    before = storage.clone()
+    basis = torch.eye(4)[:2]
+    args = (output, basis, 1.0, torch.ones(3, 1))
+    for read in (torch.ones(3, 4, 1), torch.ones(2, 4), torch.ones(3, 5),
+                 torch.ones(3, 4, dtype=torch.float64), torch.ones(3, 4, dtype=torch.int32),
+                 torch.ones(3, 4, device="meta")):
+        with pytest.raises(ValueError, match="read_input"):
+            project_subspace_steering(*args, read_input=read, read_basis=basis, inplace=True)
+    with pytest.raises(ValueError, match="supplied together"):
+        project_subspace_steering(*args, read_input=output)
+    for read in (output.view_as(output), storage[1:]):
+        with pytest.raises(ValueError, match="overlap"):
+            project_subspace_steering(*args, read_input=read, read_basis=basis, inplace=True)
+    assert torch.equal(storage, before)
+
+
+@pytest.mark.parametrize("strength", [0.0, torch.tensor([0.0])])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_zero_strength_preserves_projection_bits(strength, inplace):
+    output = torch.tensor([[0x8000, 0x7FC1], [0x7FC2, 0x8000]], dtype=torch.uint16).view(torch.bfloat16)
+    before = output.view(torch.uint16).clone()
+    result = project_subspace_steering(
+        output, torch.eye(2), strength, torch.ones(2, 1), read_input=torch.ones(2, 3, dtype=output.dtype),
+        read_basis=torch.ones(2, 3), inplace=inplace)
+    assert torch.equal(result.view(torch.uint16), before)
 
 
 def test_inplace_steering_rejects_aliased_operands():

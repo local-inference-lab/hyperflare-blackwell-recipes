@@ -45,6 +45,7 @@ from hyperflare_recipes.components.linear import (
     BatchedUnquantizedProjection,
     QuantizedProjection,
     UnquantizedProjection,
+    ensure_persistent_flags,
 )
 from hyperflare_recipes.components.mla_norm_quant import (
     PreparedMLANormQuant,
@@ -2475,6 +2476,7 @@ class IndexSideChain:
                 query_low, vals, sc, gain, attention.index_query.activation_scale, kind,
                 index_query, workspace, attention.index_query.plan.handle, angles,
                 128, 64, torch.cuda.current_stream(source.device),
+                flags=getattr(attention.index_query, "persistent_flags", None),
             )
         else:
             iq_bases = tuple(shared_bases) if shared_bases else (tuple(bases) if bases else None)
@@ -3422,7 +3424,8 @@ class PreparedAttention:
             )
         )
         mg_q_angles = bool(
-            mla_mode == "extend"
+            not self.fused_mxfp8_wo
+            and mla_mode == "extend"
             and query_buf.shape[1] == 64
             and self.angles is not None
             and supports_prefill_mg_q_angles()
@@ -3609,7 +3612,10 @@ class PreparedAttention:
                 and self.concurrent_query is None and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)
                 and q_b.encoded is None and q_b.encoded_layout is None):
-            self.q_b_fused_rope = register_tc_gemv_rope(q_b.plan, head_dim=512, rope_dim=64)
+            ensure_persistent_flags(q_b)
+            self.q_b_fused_rope = register_tc_gemv_rope(
+                q_b.plan, head_dim=512, rope_dim=64
+            )
         if (not self.q_b_fused_rope and not self.mla_fused_q_rope
                 and self.concurrent_query is None and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)):
@@ -3620,8 +3626,11 @@ class PreparedAttention:
                 and (self.concurrent_query is None or not self.concurrent_query.has_indexer)
                 and self.index_angles is not None and self.index_angles.split
                 and self.index_query.encoded is None and self.index_query.encoded_layout is None):
+            ensure_persistent_flags(self.index_query)
             self.index_query_fused_rope = register_tc_gemv_rope(
-                self.index_query.plan, head_dim=128, rope_dim=64,
+                self.index_query.plan,
+                head_dim=128,
+                rope_dim=64,
             )
         if (not self.index_query_fused_rope and self.selectors
                 and (self.concurrent_query is None or not self.concurrent_query.has_indexer)
