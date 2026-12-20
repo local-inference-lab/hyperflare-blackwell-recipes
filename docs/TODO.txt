@@ -682,12 +682,15 @@
     currently export text-only with `--language-model-only`. Close once their
     vision encoders pass HF parity and multimodal server checks.
 
-[ ] Qualify Mistral 5 (`mistral5` / `nemochonk-nano`) on declared-but-untested
-    topologies: single-host SM120 TP4 (`ignition export` and live `flare run`
-    including overlapped Shortcut MoE with cooperative SM reservation),
-    cross-node RoCE TP (`--ranks` / `ignition join`), and SM103/SM121 hardware
-    execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
-    MTP serving are qualified; see `docs/models/mistral.md`. Close once each
+[ ] Qualify Mistral 5 (`mistral5`) on declared-but-untested topologies:
+    single-host SM120 TP4 (resident) and TP2 (`--enable-offload`) for
+    `nemochonk-nano`, single-host/multi-host TP8 for `nemochonk-flash`,
+    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants, and
+    SM103/SM121 resident and tiered MoE offload execution. Single-host SM120
+    resident TP1/TP2 and TP1 tiered MoE offload for `nemochonk-nano`, plus
+    resident TP4 and TP1/TP2 tiered MoE offload for `nemochonk-flash` (text,
+    Pixtral vision, and depth-3 MTP) have passed core export and live
+    `flare run` serving; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
 
 [ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered

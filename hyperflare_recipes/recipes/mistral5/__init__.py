@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mistral 5 (NemoChonk Nano) recipe foundation modules."""
+"""Mistral 5 recipe foundation modules."""
 
 from .config import (
     DSAConfig,

@@ -56,7 +56,7 @@ def _snapshot_conv_history_32l_kernel(
     NULL_SLOT: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Snapshot pre-verify causal short-conv history across all 32 GDP layers in one launch."""
+    """Snapshot pre-verify causal short-conv history across all GDP layers in one launch."""
     lr = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1).to(tl.int64)
     layer = lr // MAX_SEQS
@@ -236,12 +236,12 @@ def _commit_conv_history_32l_kernel(
     NULL_SLOT: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Commit or roll back 32-layer causal short-conv history for accepted_len in [0, MAX_WIDTH].
+    """Commit or roll back multi-layer causal short-conv history for accepted_len in [0, MAX_WIDTH].
 
     Given pre-verify snapshot ``[h0, h1, h2]`` and verify raw inputs
     ``[x0, ..., x_{MAX_WIDTH-1}]``, writes the 3-element window starting at index
     ``k = clamp(accepted_len, 0, MAX_WIDTH)`` of ``[h0, h1, h2, x0, ..., x_{MAX_WIDTH-1}]``
-    into ``conv_state[final_slot]`` across all 32 GDP layers in a single launch.
+    into ``conv_state[final_slot]`` across all GDP layers in a single launch.
     """
     lr = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1).to(tl.int64)
@@ -368,12 +368,12 @@ def _rollback_conv_tail_32l_kernel(
 
 
 class ConvSpeculativeState:
-    """32-layer causal short-conv snapshot and accepted-length rollback/commit state.
+    """Multi-layer causal short-conv snapshot and accepted-length rollback/commit state.
 
-    Maintains ``snapshot [32, max_seqs, 3, conv_dim]`` BF16 and
-    ``verify_inputs [32, max_seqs, max_width, conv_dim]`` BF16 so all 32 GDP
+    Maintains ``snapshot [num_layers, max_seqs, 3, conv_dim]`` BF16 and
+    ``verify_inputs [num_layers, max_seqs, max_width, conv_dim]`` BF16 so all GDP
     layers snapshot and commit/roll back in single CUDA launches with zero host
-    syncs across every ``accepted_len in (0, 1, 2, 3, 4)``.
+    syncs across every ``accepted_len in [0, max_width]``.
     """
 
     def __init__(
@@ -442,11 +442,11 @@ class ConvSpeculativeState:
         *,
         index_dtype: torch.dtype = torch.int32,
     ) -> None:
-        """Bind persistent conv_state tensors across all 32 GDP layers and precompile kernels.
+        """Bind persistent conv_state tensors across all GDP layers and precompile kernels.
 
-        Accepts either a stacked 4D tensor ``[32, slots, 3, conv_dim]`` /
-        ``[32, slots, conv_dim, cols]`` or a sequence of 32 3D tensors
-        ``[slots, 3, conv_dim]`` / ``[slots, conv_dim, cols]`` (BF16).
+        Accepts either a stacked 4D tensor ``[num_layers, slots, 3, conv_dim]`` /
+        ``[num_layers, slots, conv_dim, cols]`` or a sequence of ``num_layers``
+        3D tensors ``[slots, 3, conv_dim]`` / ``[slots, conv_dim, cols]`` (BF16).
         """
         if isinstance(conv_states, torch.Tensor):
             if conv_states.ndim != 4 or int(conv_states.shape[0]) != self.num_layers:
@@ -625,7 +625,7 @@ class ConvSpeculativeState:
 
     @torch.no_grad()
     def snapshot_history(self, source_state_indices: torch.Tensor, num_seqs: torch.Tensor) -> None:
-        """Snapshot pre-verify 3-token conv history across all 32 GDP layers in one launch."""
+        """Snapshot pre-verify 3-token conv history across all GDP layers in one launch."""
         self._require_bound()
         launch_triton(
             _snapshot_conv_history_32l_kernel,
@@ -780,7 +780,7 @@ class ConvSpeculativeState:
         *,
         final_state_indices: torch.Tensor | None = None,
     ) -> None:
-        """Commit/roll back all 32 GDP layers' conv_state from snapshot + verify_inputs in one launch."""
+        """Commit/roll back all GDP layers' conv_state from snapshot + verify_inputs in one launch."""
         self._require_bound()
         if self.verify_inputs is None:
             raise RuntimeError("commit_history requires allocate_verify_inputs=True")

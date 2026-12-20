@@ -1633,7 +1633,8 @@ void tiered_moe_wait_only(
     c10::optional<torch::Tensor> ram_slot_n_cmds,
     c10::optional<torch::Tensor> inflight_n_cmds,
     c10::optional<torch::Tensor> ram_inflight_n_cmds,
-    c10::optional<torch::Tensor> wait_n_cmds
+    c10::optional<torch::Tensor> wait_n_cmds,
+    c10::optional<torch::Tensor> gather_src_slots
 ) {
     auto stream = c10::cuda::getCurrentCUDAStream();
     tiered_moe_wait_kernel<<<1, 256, 0, stream>>>(
@@ -1650,7 +1651,7 @@ void tiered_moe_wait_only(
         inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
-        nullptr,
+        gather_src_slots.has_value() ? gather_src_slots->data_ptr<int32_t>() : nullptr,
         wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
         wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr,
         layer, E);

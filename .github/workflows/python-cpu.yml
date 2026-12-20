@@ -199,6 +199,7 @@ jobs:
             tests/components/test_owner_topk_fused.py \
             tests/components/test_sm_p2p_allgather_collectives.py \
             tests/components/test_tiered_moe_canonical_atoms.py \
+            tests/components/test_tiered_moe_offload_contracts.py \
             tests/recipes/test_deepseek41_dspark.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
             tests/recipes/test_qwen38_bootstrap.py \

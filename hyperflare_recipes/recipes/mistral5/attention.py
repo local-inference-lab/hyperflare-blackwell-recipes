@@ -444,7 +444,7 @@ class DSAIndexerScratch:
 
 
 class PreparedDSAIndexer:
-    """Prepared Mistral 5 NoPE FP8 DSA lightning indexer (``n_heads=4, head_dim=128, topk=2048``)."""
+    """Prepared Mistral 5 NoPE FP8 DSA lightning indexer (``head_dim=128, topk=2048``)."""
 
     def __init__(
         self,
@@ -461,6 +461,7 @@ class PreparedDSAIndexer:
         workspace: ScratchArena | torch.Tensor | None,
         activation_mode: str = "auto",
         context: ContextParallel | None = None,
+        supertile_k: int = 0,
     ) -> None:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"PreparedDSAIndexer mode must be 'prefill' or 'decode', got {mode!r}")
@@ -529,7 +530,7 @@ class PreparedDSAIndexer:
             DIM=self.hidden,
             EPS=self.norm_eps,
             BLOCK=self._ln_block,
-            num_warps=4,
+            num_warps=4 if self._ln_block <= 4096 else 8,
         )
         self._ln_compiled = prepare_triton(
             _layer_norm_kernel,
@@ -590,6 +591,10 @@ class PreparedDSAIndexer:
         ).compiled
 
         indexer_mode = "prefill" if (mode == "prefill" and metadata.shared_page_table) else "decode"
+        max_kv_tokens = int(metadata.token_page_table.shape[1]) * PAGE_TOKENS
+        effective_supertile_k = (
+            min(int(supertile_k), max_kv_tokens) if (indexer_mode == "prefill" and int(supertile_k) > 0) else 0
+        )
         caps = dsa_indexer.Caps(
             device=self.device,
             num_q_heads=self.n_heads,
@@ -598,6 +603,7 @@ class PreparedDSAIndexer:
             topk=dsa.topk,
             mode=indexer_mode,
             page_size=PAGE_TOKENS,
+            supertile_k=effective_supertile_k,
             cache_format="fp8",
         )
         if context is not None and (
@@ -1023,6 +1029,7 @@ class PreparedSparseMQA:
         encoded=None,
         activation_mode: str = "auto",
         selected_positions: torch.Tensor | None = None,
+        indexer_supertile_k: int = 0,
         runtime=None,
         coordinator=None,
         context: ContextParallel | None = None,
@@ -1088,6 +1095,7 @@ class PreparedSparseMQA:
                 workspace=workspace,
                 activation_mode=activation_mode,
                 context=context,
+                supertile_k=indexer_supertile_k,
             )
             decl_selected = scratch.indexer.selected_positions
         else:
