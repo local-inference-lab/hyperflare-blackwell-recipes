@@ -35,15 +35,23 @@ def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
                        bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+    from .trellis_linear import PreparedTrellisProjection
     from .weights import GroupedLinearWeights
 
-    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if source_activation != "identity" and isinstance(
+        weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, PreparedTrellis256DenseWeight)
+    ):
         raise ValueError(f"{name}: source_activation={source_activation!r} requires a blockscaled QuantizedProjection")
-    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
-        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
-    if encoded is not None and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if bias is not None and isinstance(
+        weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight, PreparedTrellis256DenseWeight)
+    ):
+        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, tensor-FP8, or EXL3 projections")
+    if encoded is not None and isinstance(
+        weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, PreparedTrellis256DenseWeight)
+    ):
         raise ValueError(f"{name}: encoded requires a blockscaled QuantizedProjection")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
@@ -54,6 +62,10 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    if isinstance(weight, PreparedTrellis256DenseWeight):
+        return PreparedTrellisProjection(
+            source, weight, output, session=session, name=name, workspace=workspace, staging=staging
+        )
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,

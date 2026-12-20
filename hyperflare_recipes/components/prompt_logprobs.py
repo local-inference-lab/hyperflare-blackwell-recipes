@@ -219,13 +219,18 @@ class PreparedPromptScoring:
         rows = min(BLOCK_ROWS, source.shape[0])
         logits = zeros((rows, local), logits_dtype)
         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
+        from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+        from .trellis_linear import PreparedTrellisProjection, WidenedTrellisProjection
 
         self.parts = []
         if isinstance(weight, torch.Tensor):
             projection_type, options = UnquantizedProjection, {}
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
+        elif isinstance(weight, PreparedTrellis256DenseWeight):
+            projection_type = WidenedTrellisProjection if logits_dtype == torch.float32 else PreparedTrellisProjection
+            options = {}
         else:
             projection_type, options = QuantizedProjection, dict(activation_mode="auto")
         for start in range(0, source.shape[0], rows):

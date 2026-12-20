@@ -258,6 +258,8 @@ for _container, _fields in (
     ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
      ('gate_suh', 'up_suh', 'intermediate_rotations', 'intermediate_sign_table',
       'intermediate_sign_patterns', 'down_svh', 'fc1_pair_modes', 'fc2_pair_modes')),
+    ('b12x.moe._shared.kernels.w4a16.prepare.PreparedTrellis256DenseWeight',
+     ('trellis', 'suh', 'svh', 'scale', 'global_scale', 'mcg', 'mul1')),
     # b12x packed linear weight objects hold the stored projection bytes.
     ('b12x.gemm.blockscaled._linear.MXFP8LinearWeight', ('weight',)),
     ('b12x.gemm.blockscaled._linear.TensorFP8LinearWeight',
@@ -2006,6 +2008,135 @@ class DirectWeightLoader:
         if representation is None or representation.value.trellis is None:
             raise ValueError("EXL3 preparation did not retain its Trellis scale tables")
         return prepared, representation.value.trellis
+
+    def load_trellis_linear_parts(
+        self,
+        prefix: str,
+        *,
+        rows: tuple[int, int] | None = None,
+        columns: tuple[int, int] | None = None,
+        pad_rows_to: int | None = None,
+        temporary: bool = False,
+    ):
+        """Load and validate one native EXL3 dense linear's sliced ``(trellis, suh, svh, codebook, marker)``.
+
+        Both row (``N``) and column (``K``) slices must align to 128-channel Hadamard blocks so
+        the block-diagonal ``H128`` rotations remain exact without dequantization or requantization.
+        Optional ``pad_rows_to`` appends trailing 128-aligned zero-scaled rows (for TP vocabulary
+        shards) with zero ``svh`` so padded output columns evaluate to exact zero.
+        """
+        import torch
+        from hyperflare_recipes.components.trellis_linear import (
+            EXL3_HADAMARD_BLOCK_SIZE,
+            detect_exl3_codebook,
+            exl3_linear_dims,
+            validate_exl3_sentinel,
+        )
+
+        self._require_open()
+        trellis_name = f"{prefix}.trellis"
+        suh_name = f"{prefix}.suh"
+        svh_name = f"{prefix}.svh"
+        for required_name in (trellis_name, suh_name, svh_name):
+            if required_name not in self._sources:
+                raise ValueError(f"{prefix}: missing required EXL3 tensor {required_name!r}")
+        codebook = detect_exl3_codebook(self._sources, prefix)
+        if codebook is None:
+            raise ValueError(f"{prefix}: missing EXL3 codebook marker (.mul1 or .mcg)")
+        trellis_src = self._sources[trellis_name]
+        suh_src = self._sources[suh_name]
+        svh_src = self._sources[svh_name]
+        marker_src = self._sources[f"{prefix}.{codebook}"]
+        if trellis_src.dtype != torch.int16:
+            raise ValueError(f"{trellis_name}: expected int16 trellis, got {trellis_src.dtype}")
+        if suh_src.dtype != torch.float16 or svh_src.dtype != torch.float16:
+            raise ValueError(
+                f"{prefix}: expected fp16 suh/svh scales, got {suh_src.dtype} and {svh_src.dtype}"
+            )
+        out_features, in_features, _bits = exl3_linear_dims(
+            tuple(trellis_src.shape),
+            tuple(suh_src.shape),
+            tuple(svh_src.shape),
+            codebook=codebook,
+            name=prefix,
+        )
+        r0, r1 = (0, out_features) if rows is None else (int(rows[0]), int(rows[1]))
+        c0, c1 = (0, in_features) if columns is None else (int(columns[0]), int(columns[1]))
+        if not (0 <= r0 < r1 <= out_features) or r0 % EXL3_HADAMARD_BLOCK_SIZE or r1 % EXL3_HADAMARD_BLOCK_SIZE:
+            raise ValueError(
+                f"{prefix}: EXL3 row slice {(r0, r1)} must lie in [0, {out_features}] and align to 128"
+            )
+        if not (0 <= c0 < c1 <= in_features) or c0 % EXL3_HADAMARD_BLOCK_SIZE or c1 % EXL3_HADAMARD_BLOCK_SIZE:
+            raise ValueError(
+                f"{prefix}: EXL3 column slice {(c0, c1)} must lie in [0, {in_features}] and align to 128"
+            )
+        local_n = r1 - r0
+        local_k = c1 - c0
+        target_n = local_n if pad_rows_to is None else int(pad_rows_to)
+        if target_n < local_n or target_n % EXL3_HADAMARD_BLOCK_SIZE:
+            raise ValueError(
+                f"{prefix}: pad_rows_to={target_n} must be a 128-aligned extent >= {local_n}"
+            )
+        tile_i16 = int(trellis_src.shape[2])
+        alloc_empty = (
+            (lambda shape, dtype: torch.empty(shape, dtype=dtype, device=self.device))
+            if temporary
+            else (lambda shape, dtype: persistent_empty(shape, dtype=dtype, device=self.device))
+        )
+        alloc_zeros = (
+            (lambda shape, dtype: torch.zeros(shape, dtype=dtype, device=self.device))
+            if temporary
+            else (lambda shape, dtype: persistent_zeros(shape, dtype=dtype, device=self.device))
+        )
+        if target_n == local_n:
+            trellis = alloc_empty((local_k // 16, target_n // 16, tile_i16), torch.int16)
+            svh = alloc_empty((target_n,), torch.float16)
+        else:
+            trellis = alloc_zeros((local_k // 16, target_n // 16, tile_i16), torch.int16)
+            svh = alloc_zeros((target_n,), torch.float16)
+        suh = alloc_empty((local_k,), torch.float16)
+        marker = alloc_empty(tuple(marker_src.shape), marker_src.dtype)
+        self._copy(
+            trellis[:, : local_n // 16, :],
+            trellis_src[c0 // 16 : c1 // 16, r0 // 16 : r1 // 16, :],
+        )
+        self._copy(suh, suh_src[c0:c1])
+        self._copy(svh[:local_n], svh_src[r0:r1])
+        self._copy(marker, marker_src)
+        self._session.flush()
+        validate_exl3_sentinel(marker, codebook=codebook, name=prefix)
+        return trellis, suh, svh, codebook, marker
+
+    def load_trellis_linear(
+        self,
+        prefix: str,
+        *,
+        rows: tuple[int, int] | None = None,
+        columns: tuple[int, int] | None = None,
+        pad_rows_to: int | None = None,
+        params_dtype=None,
+        temporary: bool = False,
+    ):
+        """Load one native EXL3 dense linear directly into a ``PreparedTrellis256DenseWeight``."""
+        import torch
+        from hyperflare_recipes.components.trellis_linear import prepare_trellis_dense_weight
+
+        trellis, suh, svh, codebook, marker = self.load_trellis_linear_parts(
+            prefix,
+            rows=rows,
+            columns=columns,
+            pad_rows_to=pad_rows_to,
+            temporary=temporary,
+        )
+        return prepare_trellis_dense_weight(
+            trellis,
+            suh,
+            svh,
+            mul1=marker if codebook == "mul1" else None,
+            mcg=marker if codebook == "mcg" else None,
+            codebook=codebook,
+            params_dtype=torch.float16 if params_dtype is None else params_dtype,
+        )
 
     def load_fp4_experts(self, prefixes, *, hidden_size, intermediate_size, format, activation_mode,
                          intermediate_range=None, scale_vectors=None, swiglu_limit=None,

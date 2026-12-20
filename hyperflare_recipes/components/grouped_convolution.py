@@ -207,6 +207,17 @@ class PreparedGroupedConvolution:
         self.taps = self.base.shape[1]
         if self.hidden % group_size or self.tokens % block_size or not 1 <= self.taps <= block_size:
             raise ValueError("dynamic convolution groups and blocks must divide their input extents")
+        from hyperflare_recipes.components.muse_glimmer_kernels import (
+            is_muse_glimmer_kernels_supported,
+        )
+
+        self._mg_conv_supported = (
+            self.block_size == 16
+            and self.group_size == 16
+            and self.taps == 2
+            and self.hidden * 2 <= 48 * 1024
+            and is_muse_glimmer_kernels_supported(source.device)
+        )
         channels = 2 * self.taps * self.hidden // group_size
 
         def ensure_buffer(key, width, dtype):
@@ -321,6 +332,29 @@ class PreparedGroupedConvolution:
         if not self.can_fuse_residual_norm(source, coefficients, residual, weight, indices=indices):
             raise ValueError("fused convolution residual normalization requires functional CUDA BF16 operands with hidden <= 8192")
         tokens = source.shape[0]
+        if (
+            indices is None
+            and self._mg_conv_supported
+            and tokens % 16 == 0
+            and coefficients.shape[1] == 4 * (self.hidden // 16)
+            and source.is_contiguous()
+            and coefficients.is_contiguous()
+            and residual.is_contiguous()
+        ):
+            from hyperflare_recipes.components.muse_glimmer_kernels import (
+                op_dflash2_dyn_conv2_res_norm,
+            )
+
+            batch = tokens // 16
+            out_r3, out_n3 = op_dflash2_dyn_conv2_res_norm(
+                source.view(batch, 16, self.hidden),
+                coefficients,
+                self.base.view(4, self.hidden),
+                residual.view(batch, 16, self.hidden),
+                weight,
+                float(eps),
+            )
+            return out_r3.view(tokens, self.hidden), out_n3.view(tokens, self.hidden)
         block_h, num_warps = _row_norm_launch_config(self.hidden)
         indexed = indices is not None
         index_arg = indices.contiguous() if indexed else source
