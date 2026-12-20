@@ -919,6 +919,69 @@ def _sm_p2p_all_gather(runtime) -> bool:
     return cls is not None and isinstance(runtime, cls)
 
 
+def fixed_channel_fp32_words(runtime) -> int | None:
+    """Return the fixed FP32 column width for a PCIe ``DcpAllToAll`` runtime, or ``None``.
+
+    Runtimes that support variable packet widths (``None``, RoCE, ``SmP2PAllGather``,
+    and ``DmaAllReduce``) return ``None`` so callers can size packets compactly.
+    Fixed-width PCIe ``DcpAllToAll`` channels view FP32 packets as
+    ``heads_per_rank * query_head_dim`` BF16 columns, so every gather bound to the
+    channel, including shared gather handles, must match ``bf16_cols // 2`` FP32 words.
+    """
+    if runtime is None or _roce(runtime) or _sm_p2p_all_gather(runtime) or _dma(runtime):
+        return None
+    if not (hasattr(runtime, "heads_per_rank") and hasattr(runtime, "query_head_dim")):
+        return None
+    heads_per_rank = int(runtime.heads_per_rank)
+    query_head_dim = int(runtime.query_head_dim)
+    bf16_cols = heads_per_rank * query_head_dim
+    if heads_per_rank < 1 or query_head_dim < 1 or bf16_cols < 2 or (bf16_cols % 2) != 0:
+        return None
+    return bf16_cols // 2
+
+
+def resolve_allgather_packet_words(
+    required_words: int,
+    *,
+    runtime,
+    max_words: int = 256,
+    min_compact_words: int = 64,
+    compact: bool = True,
+) -> int:
+    """Resolve FP32 packet width for an AllGather caller across fixed and compact transports.
+
+    When ``runtime`` is a fixed-column PCIe ``DcpAllToAll`` channel, returns its exact
+    FP32 width (validating ``required_words <= channel_words``) regardless of whether
+    the caller shares an existing ``PreparedAllGather`` handle. For variable-width
+    channels (``SmP2PAllGather``, RoCE, single-rank ``runtime=None``, or custom gather
+    callables), validates ``required_words <= max_words`` and returns either the
+    smallest power of two at least ``max(min_compact_words, required_words)`` when
+    ``compact=True`` or ``max_words`` when ``compact=False``.
+    """
+    required = int(required_words)
+    maximum = int(max_words)
+    minimum = int(min_compact_words)
+    if required < 1:
+        raise ValueError(f"required_words must be positive, got {required}")
+    if maximum < 1 or minimum < 1:
+        raise ValueError(f"max_words ({maximum}) and min_compact_words ({minimum}) must be positive")
+    channel_words = fixed_channel_fp32_words(runtime)
+    if channel_words is not None:
+        if required > channel_words:
+            raise ValueError(
+                f"packet requires {required} FP32 words, exceeding collective channel width "
+                f"({channel_words} FP32 words)"
+            )
+        return channel_words
+    if required > maximum:
+        raise ValueError(
+            f"packet requires {required} FP32 words, exceeding packet capacity ({maximum} FP32 words)"
+        )
+    if not compact:
+        return maximum
+    return min(maximum, max(minimum, int(triton.next_power_of_2(required))))
+
+
 def _dcp_kv_gather(runtime) -> bool:
     """True for a single-host SM-P2P DCP selected-KV gather channel."""
     from b12x.comm import pcie

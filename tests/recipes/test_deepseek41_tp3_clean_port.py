@@ -1874,3 +1874,115 @@ def test_release_core_storage_preparation_caches_rotates_pool_on_tight_tp3(monke
     assert cs.pool is not old_pool
     assert cs.pool.id in cs._preparation_pools
     assert events == ["sync", "exit:old", "enter:pool:new_pool", "empty_cache"]
+
+
+def test_prepared_layer_guards_missing_experts_correction_bias(monkeypatch):
+    """PreparedLayer.__init__ passes correction_bias=None when weights.experts omits correction."""
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    class _StopAtRouter(Exception):
+        pass
+
+    captured_router_kwargs: dict = {}
+
+    class _Noop:
+        def __init__(self, *args, **kwargs):
+            self.plan = None
+            self.output = args[0] if args else None
+
+    def _spy_router(*args, **kwargs):
+        captured_router_kwargs.update(kwargs)
+        raise _StopAtRouter()
+
+    monkeypatch.setattr(decoder, "PreparedAttention", _Noop)
+    monkeypatch.setattr(decoder, "PreparedMHC", _Noop)
+    monkeypatch.setattr(decoder, "PreparedAllReduce", _Noop)
+    monkeypatch.setattr(decoder, "PreparedChunkedAllReduce", _Noop)
+    monkeypatch.setattr(decoder, "UnquantizedProjection", _Noop)
+    monkeypatch.setattr(decoder, "PreparedRouter", _spy_router)
+
+    tokens = 4
+    pool = SimpleNamespace(
+        config=SimpleNamespace(
+            text={
+                "rms_norm_eps": 1e-6,
+                "hc_eps": 1e-6,
+                "hc_sinkhorn_iters": 4,
+                "scoring_func": "sigmoid",
+                "norm_topk_prob": True,
+                "routed_scaling_factor": 1.0,
+                "swiglu_limit": 10.0,
+                "compress_ratios": [0, 0],
+            }
+        )
+    )
+    scratch = SimpleNamespace(
+        residual=torch.zeros((tokens, 4, 64), dtype=torch.bfloat16),
+        engram_residual=torch.zeros((tokens, 4, 64), dtype=torch.bfloat16),
+        attention_output=torch.zeros((tokens, 64), dtype=torch.bfloat16),
+        attention_hc=SimpleNamespace(
+            normalized=torch.zeros((tokens, 64), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, 4, 64), dtype=torch.bfloat16),
+            post=torch.zeros((tokens, 4), dtype=torch.float32),
+            comb=torch.zeros((tokens, 4, 4), dtype=torch.float32),
+        ),
+        ffn_hc=SimpleNamespace(
+            normalized=torch.zeros((tokens, 64), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, 4, 64), dtype=torch.bfloat16),
+            post=torch.zeros((tokens, 4), dtype=torch.float32),
+            comb=torch.zeros((tokens, 4, 4), dtype=torch.float32),
+        ),
+        attention=SimpleNamespace(output=torch.zeros((tokens, 64), dtype=torch.bfloat16)),
+        router_logits=torch.zeros((tokens, 8), dtype=torch.float32),
+        router=SimpleNamespace(
+            ids=torch.zeros((tokens, 2), dtype=torch.int32),
+            weights=torch.zeros((tokens, 2), dtype=torch.float32),
+        ),
+        routed=torch.zeros((tokens, 64), dtype=torch.bfloat16),
+        pre_mix=None,
+        attn_mix=None,
+        mlp_output=torch.zeros((tokens, 64), dtype=torch.bfloat16),
+    )
+    weights = SimpleNamespace(
+        engram=None,
+        attention={},
+        residual={
+            "attn_norm.weight": torch.ones(64, dtype=torch.bfloat16),
+            "ffn_norm.weight": torch.ones(64, dtype=torch.bfloat16),
+            "hc_attn_fn": torch.zeros((4, 4), dtype=torch.float32),
+            "hc_attn_scale": torch.ones((4,), dtype=torch.float32),
+            "hc_attn_base": torch.zeros((4,), dtype=torch.float32),
+            "hc_ffn_fn": torch.zeros((4, 4), dtype=torch.float32),
+            "hc_ffn_scale": torch.ones((4,), dtype=torch.float32),
+            "hc_ffn_base": torch.zeros((4,), dtype=torch.float32),
+        },
+        experts=SimpleNamespace(vision_correction=None, router="router_w", experts="experts_w", shared=None),
+    )
+    meta = Metadata.allocate(tokens, 1, 10, "cpu")
+    pol = DeepSeek41TP3Policy.resolve(world_size=1, prefill_chunk_size=1024)
+
+    with pytest.raises(_StopAtRouter):
+        decoder.PreparedLayer(
+            0,
+            weights,
+            None,
+            scratch,
+            meta,
+            pool,
+            None,
+            shard=TensorParallelShard(0, 1),
+            mode="decode",
+            runtime=None,
+            coordinator=None,
+            session=SimpleNamespace(record=lambda *a, **kw: None),
+            name="layer0",
+            workspace=SimpleNamespace(overlap=False),
+            carry=False,
+            defer_post=False,
+            policy=pol,
+        )
+
+    assert captured_router_kwargs["correction_bias"] is None
+    assert captured_router_kwargs["image_correction_bias"] is None
