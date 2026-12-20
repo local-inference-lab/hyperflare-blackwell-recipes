@@ -1018,7 +1018,8 @@ class PreparedParallelDraftRound:
             target_valid=target.valid, token_limits=o.inputs.query_lengths[:b], workspace=None,
             draft_tile_masses=self.draft_tile_masses, target_tile_masses=retained.get("tile_masses"),
             draft_norm_stats=self.draft_norm_stats, target_norm_stats=retained.get("norm_stats"),
-            point_mass_proposal=self.point_mass_proposal, **index_kwargs)
+            point_mass_proposal=self.point_mass_proposal, fused_summary=self.vocab_fused_summary,
+            **index_kwargs)
         verify.prepare()
         from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
 

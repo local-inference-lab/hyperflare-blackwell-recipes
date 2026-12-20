@@ -839,6 +839,12 @@ def test_shared_components_opt_in_defaults_are_false():
     assert paged_batch.PreparedBatch.fuse_decode_prologue is False
     assert inspect.signature(vocabulary_sampling.PreparedVocabularySoftmax.__init__).parameters["fused_summary"].default is False
     assert (
+        inspect.signature(vocabulary_sampling.PreparedVocabularyBlockVerification.__init__).parameters[
+            "fused_summary"
+        ].default
+        is False
+    )
+    assert (
         inspect.signature(mxfp4_indexer.PreparedMXFP4Indexer.__init__).parameters["persistent_merge_state_max_rows"].default
         == 0
     )
@@ -2398,6 +2404,7 @@ def test_vocabulary_sampling_no_env_switch_and_explicit_fence_constexpr():
         vocabulary_sampling._score_tiles,
         vocabulary_sampling._score_tiles_markov_batched,
         vocabulary_sampling._score_tiles_markov_batched_t,
+        vocabulary_sampling._correction_tiles_deferred,
     ):
         sig = inspect.signature(fn.fn)
         assert "EMIT_GPU_FENCE" in sig.parameters
@@ -3809,3 +3816,210 @@ def test_shared_column_reads_close_after_close_local_raises_runtime_error():
     with pytest.raises(RuntimeError, match="cannot be called after close_local"):
         obj.close()
 
+
+def test_vocabulary_block_verification_fused_summary_and_block_contracts(monkeypatch):
+    """PreparedVocabularyBlockVerification enforces fused_summary, deferred_norm, and correction_block contracts."""
+    sig = inspect.signature(vocabulary_sampling.PreparedVocabularyBlockVerification.__init__)
+    assert sig.parameters["fused_summary"].default is False
+    assert sig.parameters["correction_block"].default == vocabulary_sampling.DEFAULT_VERIFY_CORRECTION_BLOCK
+    assert 2048 in vocabulary_sampling.ALLOWED_VERIFY_CORRECTION_BLOCKS
+
+    batch, width, local = 2, 4, 3000
+    depth = width - 1
+    draft_probs = torch.zeros((batch, depth, local), dtype=torch.float32)
+    drafts = torch.zeros((batch, depth), dtype=torch.int64)
+    target_probs = torch.zeros((batch, width, local), dtype=torch.float32)
+    draft_valid = torch.ones((batch, depth), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+    draft_ns = torch.zeros((batch, depth, vocabulary_sampling.NORM_STATS_WORDS), dtype=torch.float32)
+    target_ns = torch.zeros((batch, width, vocabulary_sampling.NORM_STATS_WORDS), dtype=torch.float32)
+    req = SimpleNamespace(
+        capacity=4,
+        vocab_size=local,
+        status=torch.zeros(4, dtype=torch.int32),
+        generation=torch.zeros(4, dtype=torch.int64),
+        seed=torch.zeros(4, dtype=torch.int64),
+        parameters=torch.zeros((4, 6), dtype=torch.float32),
+    )
+    rng = SimpleNamespace(
+        generation=torch.zeros(4, dtype=torch.int64),
+        target_offset=torch.zeros(4, dtype=torch.int64),
+    )
+    slots = torch.zeros(batch, dtype=torch.int32)
+    gens = torch.zeros(batch, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    common = dict(
+        start=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        rng=rng,
+        draft_valid=draft_valid,
+        target_valid=target_valid,
+    )
+
+    with pytest.raises(TypeError, match="fused_summary"):
+        vocabulary_sampling.PreparedVocabularyBlockVerification(
+            draft_probs, drafts, target_probs, req, slots, gens, live,
+            name="verify.bad_fused", draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+            fused_summary=1, **common,
+        )
+
+    with pytest.raises(ValueError, match="correction_block"):
+        vocabulary_sampling.PreparedVocabularyBlockVerification(
+            draft_probs, drafts, target_probs, req, slots, gens, live,
+            name="verify.bad_block", draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+            correction_block=128, **common,
+        )
+
+    monkeypatch.setattr(
+        vocabulary_sampling,
+        "prepare_triton",
+        lambda kernel, args, grid, **options: SimpleNamespace(kernel=kernel, args=args, grid=grid, options=options),
+    )
+
+    non_deferred = vocabulary_sampling.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, target_probs, req, slots, gens, live,
+        name="verify.non_deferred", fused_summary=True, **common,
+    )
+    non_deferred.prepare()
+    assert non_deferred.deferred_norm is False
+    assert non_deferred.fused_summary is False
+    assert non_deferred.arrival_counts is None
+    assert non_deferred.kernels[2].kernel is vocabulary_sampling._correction_tiles
+    assert non_deferred.kernels[3] is not None
+    assert non_deferred.kernels[3].kernel is vocabulary_sampling._correction_records
+
+    unfused = vocabulary_sampling.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, target_probs, req, slots, gens, live,
+        name="verify.unfused", draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+        correction_block=2048, fused_summary=False, **common,
+    )
+    unfused.prepare()
+    assert unfused.deferred_norm is True
+    assert unfused.fused_summary is False
+    assert unfused.corr_block == 2048
+    assert unfused.corr_blocks == 2
+    assert unfused.arrival_counts is None
+    assert unfused.kernels[2].kernel is vocabulary_sampling._correction_tiles_deferred
+    assert unfused.kernels[2].options["BLOCK"] == 2048
+    assert unfused.kernels[2].options["num_warps"] == 8
+    assert unfused.kernels[2].options["FUSE_SUMMARY"] is False
+    assert unfused.kernels[3] is not None
+    assert unfused.kernels[3].kernel is vocabulary_sampling._correction_records
+
+    fused = vocabulary_sampling.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, target_probs, req, slots, gens, live,
+        name="verify.fused", draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+        correction_block=2048, fused_summary=True, **common,
+    )
+    fused.prepare()
+    assert fused.deferred_norm is True
+    assert fused.fused_summary is True
+    assert fused.corr_block == 2048
+    assert fused.arrival_counts is not None
+    assert fused.arrival_counts.shape == (batch * fused.corr_pos_groups,)
+    assert fused.arrival_counts.dtype == torch.int32
+    assert (fused.arrival_counts == 0).all()
+    assert fused.kernels[2].kernel is vocabulary_sampling._correction_tiles_deferred
+    assert fused.kernels[2].options["FUSE_SUMMARY"] is True
+    assert fused.kernels[3] is None
+
+
+@pytest.mark.parametrize("vocab_fused_summary", [False, True])
+def test_parallel_draft_forwards_vocab_fused_summary_to_block_verification(monkeypatch, vocab_fused_summary):
+    """PreparedParallelDraftRound forwards vocab_fused_summary to PreparedVocabularyBlockVerification."""
+    from hyperflare_recipes.components import parallel_draft, vocabulary_logprobs
+
+    captured = {"softmax": [], "verify": []}
+
+    class _FakeSoftmax:
+        def __init__(self, logits, probabilities, valid, *args, **kwargs):
+            self.probabilities = probabilities
+            self.valid = valid
+            self.grammar_delivery = None
+            captured["softmax"].append(kwargs)
+
+        def prepare(self):
+            return None
+
+    class _FakeVerify:
+        def __init__(self, *args, **kwargs):
+            self.output = SimpleNamespace()
+            captured["verify"].append(kwargs)
+
+        def prepare(self):
+            return None
+
+    class _FakeLogprobs:
+        def __init__(self, *args, **kwargs):
+            return None
+
+    class _FakeCommit:
+        def __init__(self, *args, **kwargs):
+            self.grammar_delivery = None
+
+        def prepare(self):
+            return None
+
+    monkeypatch.setattr(vocabulary_sampling, "PreparedVocabularySoftmax", _FakeSoftmax)
+    monkeypatch.setattr(vocabulary_sampling, "PreparedVocabularyBlockVerification", _FakeVerify)
+    monkeypatch.setattr(vocabulary_logprobs, "PreparedVocabularyParallelLogprobs", _FakeLogprobs)
+    monkeypatch.setattr(parallel_draft, "PreparedSpeculativeCommit", _FakeCommit)
+
+    b, w, local = 2, 3, 16
+    rnd = parallel_draft.PreparedParallelDraftRound.__new__(parallel_draft.PreparedParallelDraftRound)
+    rnd.batch = b
+    rnd.width = w
+    rnd.name = "pd.verify_fused"
+    rnd.draft = None
+    rnd.context = None
+    rnd.proposal_only = False
+    rnd.use_compact_target_logits = False
+    rnd.deferred_vocab_norm = True
+    rnd.vocab_fused_summary = vocab_fused_summary
+    rnd.point_mass_proposal = False
+    rnd.overlap_logprobs = False
+    rnd.reported_verification_width = w
+    rnd.probability_shape = (b, w - 1, local)
+    rnd.target_norm_stats_shape = (b, w, vocabulary_sampling.NORM_STATS_WORDS)
+    rnd.probabilities = torch.zeros((b, w - 1, local), dtype=torch.float32)
+    rnd.drafts = torch.zeros((b, w - 1), dtype=torch.int64)
+    rnd.candidates = torch.zeros((b, w), dtype=torch.int64)
+    rnd.valid = torch.ones((b, w - 1), dtype=torch.bool)
+    rnd.draft_tile_masses = None
+    rnd.draft_norm_stats = torch.zeros((b, w - 1, vocabulary_sampling.NORM_STATS_WORDS), dtype=torch.float32)
+    rnd.metadata = SimpleNamespace(query_start_loc=torch.zeros((b,), dtype=torch.int32))
+    rnd.decoder = SimpleNamespace(
+        local_logits=torch.zeros((b * w, local), dtype=torch.bfloat16),
+        release_outputs=lambda: None,
+    )
+    rnd.owner = SimpleNamespace(
+        requests=SimpleNamespace(vocab_size=local),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.zeros((b,), dtype=torch.int32),
+            row_generations=torch.zeros((b,), dtype=torch.int64),
+            live_rows=torch.tensor([b], dtype=torch.int32),
+            query_lengths=torch.full((b,), w, dtype=torch.int32),
+        ),
+        weights=SimpleNamespace(shard=SimpleNamespace(rank=0)),
+        sampling_runtime=None,
+        logprob_runtime=None,
+        result_runtime=None,
+        session=None,
+        collectives={"coordinator": None},
+        completion=SimpleNamespace(logprobs=None, requested=None),
+        frame=torch.zeros((1,), dtype=torch.int32),
+        sequence=torch.zeros((1,), dtype=torch.int64),
+        rng=SimpleNamespace(),
+    )
+    rnd._is_private_round = lambda: False
+    rnd._release_examples = lambda: None
+
+    rnd._prepare_vocabulary_parallel()
+
+    assert len(captured["softmax"]) == 1
+    assert captured["softmax"][0]["fused_summary"] is vocab_fused_summary
+    assert len(captured["verify"]) == 1
+    assert captured["verify"][0]["fused_summary"] is vocab_fused_summary

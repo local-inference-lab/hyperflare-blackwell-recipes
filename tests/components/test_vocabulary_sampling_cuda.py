@@ -1464,3 +1464,232 @@ def test_greedy_draft_functional_run_step_penalties_grammar_and_invalid_cudagrap
         graph.reset()
 
 
+@pytest.mark.parametrize("correction_block", [256, 512, 2048])
+@pytest.mark.parametrize(
+    "point_mass_proposal,compact",
+    [(False, False), (False, True), (True, True)],
+)
+def test_deferred_block_verification_fused_summary_parity_and_cudagraph_replay(
+    correction_block, point_mass_proposal, compact
+):
+    """Fused deferred block verification matches unfused summary reduction bit-for-bit under CUDAGraph replay."""
+    from hyperflare_recipes.components.vocabulary_sampling import NORM_STATS_WORDS
+
+    device = torch.device("cuda")
+    batch, width, vocab = 8, 4, 4123
+    depth = width - 1
+    gen = torch.Generator().manual_seed(9100 + correction_block + 7 * int(point_mass_proposal) + 13 * int(compact))
+
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(23)
+    state.seed.copy_(torch.arange(batch, device=device, dtype=torch.int64) + 1700)
+    state.parameters.copy_(torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+    # Mix greedy (temp=0.0) and stochastic (temp>0.0) across active and inactive rows.
+    state.parameters[:, 0].copy_(torch.tensor([0.0, 0.0, 0.8, 0.7, 0.7, 0.0, 0.8, 0.0], device=device))
+    state.top_k.fill_(-1)
+
+    slots = torch.arange(batch, device=device, dtype=torch.int32)
+    epochs = torch.full((batch,), 23, device=device, dtype=torch.int64)
+    live = torch.tensor([batch], device=device, dtype=torch.int32)
+    token_limits = torch.tensor([4, 2, 3, 4, 4 if compact else 1, 4, 3, 2], device=device, dtype=torch.int32)
+
+    draft_logits = (torch.randn((batch, depth, vocab), generator=gen) * 0.5).to(device, torch.float32)
+    draft_logits[0, 0].fill_(-5.0)
+    draft_logits[0, 0, 17] = 5.0
+    draft_logits[0, 1].fill_(-5.0)
+    draft_logits[0, 1, 1500] = 5.0
+    draft_logits[0, 2].fill_(-5.0)
+    draft_logits[0, 2, 3900] = 5.0
+    draft_logits[1, 0].fill_(-5.0)
+    draft_logits[1, 0, 2050] = 5.0
+
+    expanded_target_logits = (torch.randn((batch, width, vocab), generator=gen) * 0.5).to(device, torch.float32)
+    # Row 0 (greedy, limit=4): match at pos 0, tail-tile mismatch at pos 1, zero prefix at pos 2, bonus at pos 3.
+    expanded_target_logits[0, 0].fill_(-5.0)
+    expanded_target_logits[0, 0, 17] = 5.0
+    expanded_target_logits[0, 1].fill_(-5.0)
+    expanded_target_logits[0, 1, 3905] = 5.0
+    expanded_target_logits[0, 2].fill_(-5.0)
+    expanded_target_logits[0, 2, 2100] = 5.0
+    expanded_target_logits[0, 3].fill_(-5.0)
+    expanded_target_logits[0, 3, vocab - 1] = 5.0
+    # Row 1 (greedy, limit=2): match at pos 0, bonus at pos 1, pos group [2, 3] beyond token_limits.
+    expanded_target_logits[1, 0].fill_(-5.0)
+    expanded_target_logits[1, 0, 2050] = 5.0
+    expanded_target_logits[1, 1].fill_(-5.0)
+    expanded_target_logits[1, 1, 513] = 5.0
+
+    draft_tokens = torch.zeros((batch, depth), device=device, dtype=torch.int64)
+    draft_probs = torch.empty((batch, depth, vocab), device=device, dtype=torch.float32)
+    draft_valid = torch.empty((batch, depth), device=device, dtype=torch.bool)
+    draft_ns = torch.empty((batch, depth, NORM_STATS_WORDS), device=device, dtype=torch.float32)
+    seeds = state.seed.view(torch.int64) ^ DRAFT_RNG_DOMAIN
+    offsets = torch.full((batch,), 2**32 + 17, device=device, dtype=torch.int64)
+
+    proposal = PreparedVocabularySoftmax(
+        draft_logits, draft_probs, draft_valid, state, slots, epochs, live, draft_tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="corr_parity.proposal",
+        seeds=seeds, offsets=offsets, tokens=draft_tokens, norm_stats=draft_ns,
+    )
+    proposal.prepare()
+    proposal()
+
+    if compact:
+        sample_limits = torch.tensor([4, 2, 3, 4, 2, 4, 3, 2], device=device, dtype=torch.int32)
+        total_tokens = int(sample_limits.sum().item())
+        sample_indices_cpu = torch.zeros((batch * width,), dtype=torch.int64)
+        compact_logits = torch.empty((total_tokens, vocab), device=device, dtype=torch.float32)
+        cursor = total_tokens - 1
+        for r in range(batch):
+            for p in range(int(sample_limits[r].item())):
+                sample_indices_cpu[r * width + p] = cursor
+                compact_logits[cursor].copy_(expanded_target_logits[r, p])
+                cursor -= 1
+        sample_indices = sample_indices_cpu.to(device)
+        target_logits = compact_logits
+    else:
+        sample_indices = None
+        sample_limits = None
+        target_logits = expanded_target_logits
+
+    target_probs = torch.empty_like(target_logits, dtype=torch.float32)
+    target_valid = torch.empty((batch, width), device=device, dtype=torch.bool)
+    target_ns = torch.empty((batch, width, NORM_STATS_WORDS), device=device, dtype=torch.float32)
+    target = PreparedVocabularySoftmax(
+        target_logits, target_probs, target_valid, state, slots, epochs, live, draft_tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="corr_parity.target",
+        norm_stats=target_ns, token_limits=token_limits,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    target.prepare()
+    target()
+
+    # Leave rows 5 and 6 inactive (live_rows < batch) for initial verification.
+    live.fill_(5)
+    rng = SpeculativeRngState.allocate(device, capacity=batch)
+    rng.generation.fill_(23)
+    rng.target_offset.fill_(32)
+
+    draft_probs_arg = None if point_mass_proposal else draft_probs
+    draft_ns_arg = None if point_mass_proposal else draft_ns
+
+    def make_verify(*, fused_summary: bool, suffix: str):
+        op = PreparedVocabularyBlockVerification(
+            draft_probs_arg, draft_tokens, target_probs, state, slots, epochs, live,
+            start=0, runtime=None, session=None, coordinator=None, name=f"corr_parity.{suffix}",
+            rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+            token_limits=token_limits, draft_norm_stats=draft_ns_arg, target_norm_stats=target_ns,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+            point_mass_proposal=point_mass_proposal, correction_block=correction_block,
+            fused_summary=fused_summary,
+        )
+        op.prepare()
+        return op
+
+    ref_verify = make_verify(fused_summary=False, suffix="ref")
+    fused_verify = make_verify(fused_summary=True, suffix="fused")
+    assert ref_verify.kernels[3] is not None and fused_verify.kernels[3] is None
+
+    def assert_acceptance_bit_exact(actual, expected):
+        for field_name in SpeculativeAcceptance.__dataclass_fields__:
+            lhs = getattr(actual, field_name)
+            rhs = getattr(expected, field_name)
+            if lhs.is_floating_point():
+                assert torch.equal(lhs.view(torch.int32), rhs.view(torch.int32)), field_name
+            else:
+                assert torch.equal(lhs, rhs), field_name
+
+    # Bound-mode CUDAGraph replay with NaN-poisoned partials and residual_summary scratch.
+    ref_verify()
+    fused_verify()
+    torch.cuda.synchronize()
+    bound_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(bound_graph):
+        ref_verify()
+        fused_verify()
+    try:
+        for shift in (0, ref_verify.draw_reservation):
+            rng.target_offset.fill_(32 + shift)
+            for op in (ref_verify, fused_verify):
+                for buf in op.scratch.values():
+                    buf.fill_(float("nan"))
+            torch.cuda.synchronize()
+            bound_graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(
+                fused_verify.scratch["residual_summary"].view(torch.int32),
+                ref_verify.scratch["residual_summary"].view(torch.int32),
+            )
+            assert (fused_verify.arrival_counts == 0).all()
+            assert_acceptance_bit_exact(fused_verify.output, ref_verify.output)
+            assert bool(fused_verify.output.valid[0].item()) is True
+            assert int(fused_verify.output.accepted_drafts[0].item()) == 1
+            assert int(fused_verify.output.proposed_count[0].item()) == 2
+            assert fused_verify.output.token_ids[0, :2].tolist() == [17, 3905]
+            assert bool(fused_verify.output.valid[1].item()) is True
+            assert int(fused_verify.output.accepted_drafts[1].item()) == 1
+            assert int(fused_verify.output.proposed_count[1].item()) == 2
+            assert fused_verify.output.token_ids[1, :2].tolist() == [2050, 513]
+            assert fused_verify.output.valid[2:4].all()
+            assert bool(fused_verify.output.valid[4].item()) is (not compact)
+            assert not fused_verify.output.valid[5:].any()
+            assert (fused_verify.output.token_ids[5:] == -1).all()
+    finally:
+        bound_graph.reset()
+
+    # Functional-mode CUDAGraph replay across changing live_rows and target_offset values.
+    ref_verify.functional(session=None)
+    fused_verify.functional(session=None)
+    ref_out = SpeculativeAcceptance.allocate_empty(batch, width, device)
+    fused_out = SpeculativeAcceptance.allocate_empty(batch, width, device)
+
+    def run_functional():
+        r_acc = ref_verify.run(
+            draft_probs_arg, draft_tokens, target_probs, draft_valid, target_valid,
+            token_limits=token_limits, draft_norm_stats=draft_ns_arg, target_norm_stats=target_ns,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+        f_acc = fused_verify.run(
+            draft_probs_arg, draft_tokens, target_probs, draft_valid, target_valid,
+            token_limits=token_limits, draft_norm_stats=draft_ns_arg, target_norm_stats=target_ns,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+        for field_name in SpeculativeAcceptance.__dataclass_fields__:
+            getattr(ref_out, field_name).copy_(getattr(r_acc, field_name))
+            getattr(fused_out, field_name).copy_(getattr(f_acc, field_name))
+
+    run_functional()
+    torch.cuda.synchronize()
+    func_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(func_graph):
+        run_functional()
+    try:
+        for live_val, offset_val in (
+            (5, 32),
+            (3, 32 + ref_verify.draw_reservation),
+            (6, 32 + 2 * ref_verify.draw_reservation),
+        ):
+            live.fill_(live_val)
+            rng.target_offset.fill_(offset_val)
+            for out in (ref_out, fused_out):
+                out.survival.fill_(float("nan"))
+                out.token_ids.fill_(-99)
+                out.valid.fill_(True)
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_stats()["allocation.all.allocated"]
+            func_graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            assert (fused_verify.arrival_counts == 0).all()
+            assert_acceptance_bit_exact(fused_out, ref_out)
+            assert not fused_out.valid[live_val:].any()
+            assert (fused_out.token_ids[live_val:] == -1).all()
+            assert fused_out.valid[:min(live_val, 4)].all()
+            if live_val == 6:
+                assert bool(fused_out.valid[5].item()) is True
+    finally:
+        func_graph.reset()
+
+
+

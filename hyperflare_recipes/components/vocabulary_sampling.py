@@ -43,8 +43,8 @@ _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
 
 DEFAULT_VERIFY_SCORE_BLOCK = 2048
 ALLOWED_VERIFY_SCORE_BLOCKS = (256, 512, 1024, 2048)
-DEFAULT_VERIFY_CORRECTION_BLOCK = 256
-ALLOWED_VERIFY_CORRECTION_BLOCKS = (256, 512, 1024)
+DEFAULT_VERIFY_CORRECTION_BLOCK = 512
+ALLOWED_VERIFY_CORRECTION_BLOCKS = (256, 512, 1024, 2048)
 DEFAULT_MARKOV_BATCHED_OPT = 3
 ALLOWED_MARKOV_BATCHED_OPTS = (0, 1, 2, 3)
 
@@ -2080,6 +2080,38 @@ def _selected_records_deferred(
 
 
 @triton.jit
+def _store_neutral_correction_summary(Summary, distribution, WORDS: tl.constexpr):
+    word = tl.arange(0, WORDS)
+    record = tl.where(word == 1, -float("inf"), 0.0)
+    tl.store(Summary + distribution * WORDS + word, record)
+
+
+@triton.jit
+def _reduce_correction_summary_cg(
+    Partials,
+    Summary,
+    distribution,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    WORDS: tl.constexpr,
+):
+    tile = tl.arange(0, PAD)
+    base = Partials + distribution * 3 * BLOCKS + tile
+    masses = tl.load(base, tile < BLOCKS, other=0.0, cache_modifier=".cg")
+    scores = tl.load(base + BLOCKS, tile < BLOCKS, other=-float("inf"), cache_modifier=".cg")
+    ids = tl.load(base + 2 * BLOCKS, tile < BLOCKS, other=0.0, cache_modifier=".cg")
+    max_score, winner = tl.max(scores, 0, return_indices=True, return_indices_tie_break_left=True)
+    token = tl.sum(tl.where(tile == winner, ids, 0.0), 0)
+    word = tl.arange(0, WORDS)
+    record = tl.where(
+        word == 0,
+        tl.sum(masses, 0),
+        tl.where(word == 1, max_score, tl.where(word == 2, token, 0.0)),
+    )
+    tl.store(Summary + distribution * WORDS + word, record)
+
+
+@triton.jit
 def _correction_tiles_deferred(
     VocabularyOffset,
     P,
@@ -2100,6 +2132,8 @@ def _correction_tiles_deferred(
     SampleIndices,
     SampleLimits,
     LiveRows=None,
+    Summary=None,
+    ArrivalCounts=None,
     CAPACITY: tl.constexpr = 1,
     LOCAL: tl.constexpr = 1,
     VOCAB: tl.constexpr = 1,
@@ -2116,15 +2150,31 @@ def _correction_tiles_deferred(
     POINT_MASS_PROPOSAL: tl.constexpr = False,
     BATCH: tl.constexpr = 0,
     HAS_LIVE_ROWS: tl.constexpr = False,
+    FUSE_SUMMARY: tl.constexpr = False,
+    SUMMARY_PAD: tl.constexpr = 1,
+    EMIT_GPU_FENCE: tl.constexpr = True,
 ):
-    """Speculative block correction normalizing raw FP32 P/Q scores on-the-fly in registers."""
+    """Speculative block correction normalizing raw FP32 P/Q scores on-the-fly in registers.
+
+    Evaluates each position in the CTA's ``POS_PAD`` group in 1D ``(BLOCK,)`` register tiles so
+    ``BLOCK`` up to 2048 compiles without spills, skips Philox/Gumbel noise on zero-correction
+    tiles, uses an O(1) scalar indicator fast path when ``temperature <= 0``, and optionally fuses
+    the tile reduction into ``Summary`` via a self-resetting GPU-scope atomic arrival counter.
+    """
     tile, row = tl.program_id(0), tl.program_id(1)
     pos_group = tl.program_id(2)
     first_position = pos_group * POS_PAD
-    position = first_position + tl.arange(0, POS_PAD)
     if HAS_LIVE_ROWS:
         live_rows = tl.load(LiveRows)
         if (row >= live_rows) | (live_rows <= 0) | (live_rows > BATCH):
+            if FUSE_SUMMARY:
+                if tile == 0:
+                    for p_idx in tl.static_range(POS_PAD):
+                        pos = first_position + p_idx
+                        if pos < WIDTH:
+                            _store_neutral_correction_summary(Summary, row * WIDTH + pos, WORDS)
+                return
+            position = first_position + tl.arange(0, POS_PAD)
             base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
             tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
@@ -2133,6 +2183,14 @@ def _correction_tiles_deferred(
     limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
     if HAS_LIMITS:
         if first_position >= limit:
+            if FUSE_SUMMARY:
+                if tile == 0:
+                    for p_idx in tl.static_range(POS_PAD):
+                        pos = first_position + p_idx
+                        if pos < WIDTH:
+                            _store_neutral_correction_summary(Summary, row * WIDTH + pos, WORDS)
+                return
+            position = first_position + tl.arange(0, POS_PAD)
             base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
             tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
@@ -2141,81 +2199,152 @@ def _correction_tiles_deferred(
     rank = tl.arange(0, RANK_PAD)
     selected = Selected + (row * WORLD + rank) * WORDS
     log_prefix = tl.full((), 0.0, tl.float32)
-    prefix = tl.full((POS_PAD,), 0.0, tl.float32)
-    for step in tl.static_range(WIDTH):
-        if (step >= first_position) & (step < first_position + POS_PAD):
-            prefix = tl.where(position == step, tl.exp(log_prefix), prefix)
-        if step < WIDTH - 1:
-            if step < first_position + POS_PAD - 1:
-                p_chosen = tl.sum(tl.load(selected + step, rank < WORLD, other=0.0), 0)
-                q_chosen = tl.sum(tl.load(selected + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
-                log_prefix = tl.minimum(log_prefix + tl.log(p_chosen) - tl.log(q_chosen), 0.0)
+    for step in tl.static_range(WIDTH - 1):
+        if step < first_position:
+            p_chosen = tl.sum(tl.load(selected + step, rank < WORLD, other=0.0), 0)
+            q_chosen = tl.sum(tl.load(selected + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
+            log_prefix = tl.minimum(log_prefix + tl.log(p_chosen) - tl.log(q_chosen), 0.0)
+    vocab_offset = tl.load(VocabularyOffset)
     local = tile * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(VocabularyOffset) + local
-    active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
-    inside = active_pos[:, None] & (position[:, None] < WIDTH) & (local[None, :] < LOCAL) & (token[None, :] < VOCAB)
+    token = vocab_offset + local
+    tile_inside = (local < LOCAL) & (token < VOCAB)
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     temp = tl.load(Params + slot * PARAMETERS)
-    if HAS_INDICES:
-        sample_limit = tl.load(SampleLimits + row)
-        p_pos = active_pos & (position < sample_limit) & (position < WIDTH)
-        p_row = tl.load(SampleIndices + row * WIDTH + position, p_pos, other=0)
-        p_mask = inside & (position[:, None] < sample_limit)
-        p_score = tl.load(P + p_row[:, None] * LOCAL + local[None, :], p_mask, other=-float("inf"))
-        q_pos = active_pos & (position < limit - 1) & (position < sample_limit - 1) & (position < WIDTH - 1)
-        q_mask = (
-            inside
-            & (position[:, None] < limit - 1)
-            & (position[:, None] < sample_limit - 1)
-            & (position[:, None] < WIDTH - 1)
-        )
-    else:
-        p_pos = active_pos & (position < WIDTH)
-        p_mask = inside
-        p_score = tl.load(P + (row * WIDTH + position[:, None]) * LOCAL + local[None, :], p_mask, other=-float("inf"))
-        q_pos = active_pos & (position < limit - 1) & (position < WIDTH - 1)
-        q_mask = inside & (position[:, None] < limit - 1) & (position[:, None] < WIDTH - 1)
-    p_ns = TargetNormStats + (row * WIDTH + position) * 4
-    p_max = tl.load(p_ns, p_pos, other=0.0)
-    p_total = tl.load(p_ns + 1, p_pos, other=1.0)
-    p_winner = tl.load(p_ns + 3, p_pos, other=0.0).to(tl.int64)
-    p_valid = tl.load(TargetValid + row * WIDTH + position, p_pos, other=False)
-    p_prob = tl.exp(p_score - p_max[:, None]) / p_total[:, None]
-    p_prob = tl.where(temp > 0, p_prob, (token[None, :].to(tl.int64) == p_winner[:, None]).to(tl.float32))
-    p = tl.where(p_mask, tl.where(p_valid[:, None], p_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
-    if POINT_MASS_PROPOSAL:
-        draft_tok = tl.load(
-            Q + row * (WIDTH - 1) + position,
-            (position < WIDTH - 1) & (position < limit - 1),
-            other=-1,
-        )
-        q = tl.where(q_mask & (token[None, :].to(tl.int64) == draft_tok[:, None]), 1.0, 0.0)
-    else:
-        q_score = tl.load(
-            Q + (row * (WIDTH - 1) + position[:, None]) * LOCAL + local[None, :],
-            q_mask,
-            other=-float("inf"),
-        )
-        q_ns = DraftNormStats + (row * (WIDTH - 1) + position) * 4
-        q_max = tl.load(q_ns, q_pos, other=0.0)
-        q_total = tl.load(q_ns + 1, q_pos, other=1.0)
-        q_winner = tl.load(q_ns + 3, q_pos, other=0.0).to(tl.int64)
-        q_valid = tl.load(DraftValid + row * (WIDTH - 1) + position, q_pos, other=False)
-        q_prob = tl.exp(q_score - q_max[:, None]) / q_total[:, None]
-        q_prob = tl.where(temp > 0, q_prob, (token[None, :].to(tl.int64) == q_winner[:, None]).to(tl.float32))
-        q = tl.where(q_mask, tl.where(q_valid[:, None], q_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
-    correction = tl.where(position[:, None] < limit - 1, tl.maximum(prefix[:, None] * p - q, 0.0), p)
-    seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
-    offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
-    score = tl.log(correction) + _token_noise(seed, offset + position[:, None], token[None, :])
-    score = tl.where(inside & (correction > 0) & (score == score), score, -float("inf"))
-    selected_local = tl.argmax(score, 1, tie_break_left=True)
-    base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
-    tl.store(base, tl.sum(correction, 1), position < WIDTH)
-    tl.store(base + BLOCKS, tl.max(score, 1), position < WIDTH)
-    tl.store(
-        base + 2 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + selected_local).to(tl.float32), position < WIDTH
-    )
+    sample_limit = tl.load(SampleLimits + row) if HAS_INDICES else WIDTH
+    default_winner = (vocab_offset + tile * BLOCK).to(tl.float32)
+    for p_idx in tl.static_range(POS_PAD):
+        pos = first_position + p_idx
+        if pos < WIDTH:
+            base = Partials + (row * WIDTH + pos) * 3 * BLOCKS + tile
+            pos_active = (pos < limit) if HAS_LIMITS else True
+            if not pos_active:
+                if not FUSE_SUMMARY:
+                    tl.store(base, 0.0)
+                    tl.store(base + BLOCKS, -float("inf"))
+                    tl.store(base + 2 * BLOCKS, 0.0)
+            else:
+                if p_idx > 0:
+                    prev_step = pos - 1
+                    p_chosen = tl.sum(tl.load(selected + prev_step, rank < WORLD, other=0.0), 0)
+                    q_chosen = tl.sum(tl.load(selected + WORDS // 4 + prev_step, rank < WORLD, other=0.0), 0)
+                    log_prefix = tl.minimum(log_prefix + tl.log(p_chosen) - tl.log(q_chosen), 0.0)
+                cur_prefix = tl.exp(log_prefix)
+                is_draft = pos < limit - 1
+                has_p = (pos < sample_limit) if HAS_INDICES else True
+                if (not has_p) | (is_draft & (cur_prefix == 0.0)):
+                    tl.store(base, 0.0)
+                    tl.store(base + BLOCKS, -float("inf"))
+                    tl.store(base + 2 * BLOCKS, default_winner)
+                else:
+                    has_q = is_draft & (pos < WIDTH - 1) & ((pos < sample_limit - 1) if HAS_INDICES else True)
+                    p_ns = TargetNormStats + (row * WIDTH + pos) * 4
+                    if temp > 0:
+                        p_row = (
+                            tl.load(SampleIndices + row * WIDTH + pos).to(tl.int64)
+                            if HAS_INDICES
+                            else (row * WIDTH + pos).to(tl.int64)
+                        )
+                        p_score = tl.load(P + p_row * LOCAL + local, tile_inside, other=-float("inf"))
+                        p_max = tl.load(p_ns)
+                        p_total = tl.load(p_ns + 1)
+                        p_valid = tl.load(TargetValid + row * WIDTH + pos)
+                        p_prob = tl.exp(p_score - p_max) / p_total
+                        p = tl.where(tile_inside, tl.where(p_valid, p_prob, (token == 0).to(tl.float32)), 0.0)
+                        if has_q:
+                            if POINT_MASS_PROPOSAL:
+                                draft_tok = tl.load(Q + row * (WIDTH - 1) + pos)
+                                q = tl.where(tile_inside & (token.to(tl.int64) == draft_tok), 1.0, 0.0)
+                            else:
+                                q_row = (row * (WIDTH - 1) + pos).to(tl.int64)
+                                q_score = tl.load(Q + q_row * LOCAL + local, tile_inside, other=-float("inf"))
+                                q_ns = DraftNormStats + (row * (WIDTH - 1) + pos) * 4
+                                q_max = tl.load(q_ns)
+                                q_total = tl.load(q_ns + 1)
+                                q_valid = tl.load(DraftValid + row * (WIDTH - 1) + pos)
+                                q_prob = tl.exp(q_score - q_max) / q_total
+                                q = tl.where(tile_inside, tl.where(q_valid, q_prob, (token == 0).to(tl.float32)), 0.0)
+                        else:
+                            q = tl.zeros((BLOCK,), dtype=tl.float32)
+                        correction = tl.maximum(cur_prefix * p - q, 0.0) if is_draft else p
+                        corr_mass = tl.sum(correction, 0)
+                        pos_mask = tile_inside & (correction > 0)
+                        if tl.sum(pos_mask.to(tl.int32), 0) != 0:
+                            seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
+                            offset = tl.where(
+                                tl.load(RngGeneration + slot) == tl.load(Generations + row),
+                                tl.load(RngOffset + slot),
+                                0,
+                            )
+                            score = tl.log(correction) + _token_noise(seed, offset + pos, token)
+                            score = tl.where(pos_mask & (score == score), score, -float("inf"))
+                            max_score, selected_local = tl.max(
+                                score, 0, return_indices=True, return_indices_tie_break_left=True
+                            )
+                            winner_token = (vocab_offset + tile * BLOCK + selected_local).to(tl.float32)
+                        else:
+                            max_score = tl.full((), -float("inf"), tl.float32)
+                            winner_token = default_winner
+                        tl.store(base, corr_mass)
+                        tl.store(base + BLOCKS, max_score)
+                        tl.store(base + 2 * BLOCKS, winner_token)
+                    else:
+                        # Greedy (temp <= 0): p and q are point-mass indicators at their NormStats
+                        # winners (or token 0 when invalid). At most one token across the entire
+                        # vocabulary has correction > 0, so deterministic log(correction) selects the
+                        # same token and validity across tiles and TP ranks without P/Q loads or Philox.
+                        p_winner = tl.load(p_ns + 3).to(tl.int64)
+                        p_valid = tl.load(TargetValid + row * WIDTH + pos)
+                        p_tok = tl.where(p_valid, p_winner, 0)
+                        tile_start = (vocab_offset + tile * BLOCK).to(tl.int64)
+                        tile_end = tl.minimum(
+                            (vocab_offset + tl.minimum((tile + 1) * BLOCK, LOCAL)).to(tl.int64),
+                            VOCAB,
+                        )
+                        p_in_tile = (p_tok >= tile_start) & (p_tok < tile_end)
+                        if not p_in_tile:
+                            tl.store(base, 0.0)
+                            tl.store(base + BLOCKS, -float("inf"))
+                            tl.store(base + 2 * BLOCKS, default_winner)
+                        else:
+                            q_matches_p = tl.full((), False, tl.int1)
+                            if has_q:
+                                if POINT_MASS_PROPOSAL:
+                                    q_tok = tl.load(Q + row * (WIDTH - 1) + pos).to(tl.int64)
+                                else:
+                                    q_ns = DraftNormStats + (row * (WIDTH - 1) + pos) * 4
+                                    q_winner = tl.load(q_ns + 3).to(tl.int64)
+                                    q_valid = tl.load(DraftValid + row * (WIDTH - 1) + pos)
+                                    q_tok = tl.where(q_valid, q_winner, 0)
+                                q_matches_p = q_tok == p_tok
+                            q_at_p = tl.where(q_matches_p, 1.0, 0.0)
+                            corr_val = tl.maximum(cur_prefix - q_at_p, 0.0) if is_draft else tl.full((), 1.0, tl.float32)
+                            has_corr = corr_val > 0.0
+                            tl.store(base, corr_val)
+                            tl.store(base + BLOCKS, tl.where(has_corr, tl.log(corr_val), -float("inf")))
+                            tl.store(base + 2 * BLOCKS, tl.where(has_corr, p_tok.to(tl.float32), default_winner))
+    if FUSE_SUMMARY:
+        _gpu_release_fence(EMIT_GPU_FENCE)
+        tl.debug_barrier()
+        pos_groups: tl.constexpr = (WIDTH + POS_PAD - 1) // POS_PAD
+        arrival_idx = row * pos_groups + pos_group
+        arrived = tl.atomic_add(ArrivalCounts + arrival_idx, 1, sem="acq_rel", scope="gpu")
+        if arrived == BLOCKS - 1:
+            tl.atomic_xchg(ArrivalCounts + arrival_idx, 0, sem="release", scope="gpu")
+            _gpu_acquire_fence(EMIT_GPU_FENCE)
+            for p_idx in tl.static_range(POS_PAD):
+                pos = first_position + p_idx
+                if pos < WIDTH:
+                    if HAS_LIMITS:
+                        if pos < limit:
+                            _reduce_correction_summary_cg(
+                                Partials, Summary, row * WIDTH + pos, BLOCKS, SUMMARY_PAD, WORDS
+                            )
+                        else:
+                            _store_neutral_correction_summary(Summary, row * WIDTH + pos, WORDS)
+                    else:
+                        _reduce_correction_summary_cg(
+                            Partials, Summary, row * WIDTH + pos, BLOCKS, SUMMARY_PAD, WORDS
+                        )
 
 
 @triton.jit
@@ -3577,6 +3706,7 @@ class PreparedVocabularyBlockVerification:
         sample_limits=None,
         point_mass_proposal=False,
         correction_block: int = DEFAULT_VERIFY_CORRECTION_BLOCK,
+        fused_summary: bool = False,
     ):
         self.point_mass_proposal = bool(point_mass_proposal)
         self.deferred_norm = target_norm_stats is not None
@@ -3588,6 +3718,8 @@ class PreparedVocabularyBlockVerification:
             raise ValueError(
                 f"correction_block must be one of {ALLOWED_VERIFY_CORRECTION_BLOCKS}, got {correction_block!r}"
             )
+        if type(fused_summary) is not bool:
+            raise TypeError("fused_summary must be a boolean")
         has_indices = sample_indices is not None
         if has_indices:
             if target_probs.ndim != 2 or target_valid.ndim != 2:
@@ -3683,6 +3815,12 @@ class PreparedVocabularyBlockVerification:
         self.corr_blocks = triton.cdiv(local, self.corr_block)
         self.corr_pos_pad = min(w, 2)
         self.corr_pos_groups = triton.cdiv(w, self.corr_pos_pad)
+        self.fused_summary = bool(fused_summary) and self.deferred_norm
+        self.arrival_counts = (
+            persistent_zeros((b * self.corr_pos_groups,), torch.int32, device)
+            if self.fused_summary
+            else None
+        )
         partials_blocks = self.corr_blocks if self.deferred_norm else blocks
         self.scratch = bind_scratch(
             dict(
@@ -3821,6 +3959,8 @@ class PreparedVocabularyBlockVerification:
                     self.sample_indices,
                     self.sample_limits,
                     self.live_rows,
+                    s["residual_summary"],
+                    self.arrival_counts,
                 ),
                 (corr_blocks, b, self.corr_pos_groups),
                 CAPACITY=state.capacity,
@@ -3839,6 +3979,8 @@ class PreparedVocabularyBlockVerification:
                 POINT_MASS_PROPOSAL=self.point_mass_proposal,
                 BATCH=b,
                 HAS_LIVE_ROWS=True,
+                FUSE_SUMMARY=self.fused_summary,
+                SUMMARY_PAD=triton.next_power_of_2(corr_blocks),
                 num_warps=corr_warps,
                 enable_fp_fusion=False,
             )
@@ -3877,14 +4019,18 @@ class PreparedVocabularyBlockVerification:
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-        summary = prepare_triton(
-            _correction_records,
-            (s["partials"], s["residual_summary"]),
-            (b * w, 1, 1),
-            BLOCKS=self.corr_blocks if self.deferred_norm else blocks,
-            PAD=triton.next_power_of_2(self.corr_blocks if self.deferred_norm else blocks),
-            WORDS=self.summary_words,
-            num_warps=4,
+        summary = (
+            None
+            if self.fused_summary
+            else prepare_triton(
+                _correction_records,
+                (s["partials"], s["residual_summary"]),
+                (b * w, 1, 1),
+                BLOCKS=self.corr_blocks if self.deferred_norm else blocks,
+                PAD=triton.next_power_of_2(self.corr_blocks if self.deferred_norm else blocks),
+                WORDS=self.summary_words,
+                num_warps=4,
+            )
         )
         finish = prepare_triton(
             _complete_block,

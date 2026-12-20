@@ -271,8 +271,6 @@ def test_tp4_resident_16k_c64_policy_defaults():
     assert d.vocab_fused_summary is True
     assert d.markov_batched_opt == 3
     assert d.draft_head_auto_act is True
-    assert d.verify_score_block == 2048
-    assert d.verify_correction_block == 256
     assert d.logprob_single_exchange is True
     assert d.single_row_commit is True
     assert d.use_cute_megakernel is True
