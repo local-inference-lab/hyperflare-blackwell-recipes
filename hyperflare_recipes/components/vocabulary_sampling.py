@@ -1189,7 +1189,7 @@ def _write_tc_summary_or_tp1(
             tl.store(Summary + s_base + 5, s2_cur, mask=r_in)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("step",))
 def _vocab_score_tiles_markov_tc(
     Offset,
     Logits,
@@ -4358,7 +4358,10 @@ class PreparedVocabularySoftmax:
         self.finish_blocks = triton.cdiv(self.local, self.finish_block)
         self.partial_words = 6 if self.has_confidence else 5
 
-        # Direct 1-launch TP1 deferred finalize when fused_summary=True, world==1, deferred_norm, no filters/raw_lse/stage_rows
+        # Direct 1-launch TP1 deferred finalize when fused_summary=True, world==1, deferred_norm,
+        # no filters/raw_lse/stage_rows/indices, and the selected scoring kernel implements
+        # DIRECT_TP1_FINALIZE (TC Markov or _score_tiles; non-TC batched/tiled Markov kernels
+        # reduce into Summary only).
         self._direct_tp1_deferred = bool(
             self.fused_summary
             and self.world == 1
@@ -4367,6 +4370,7 @@ class PreparedVocabularySoftmax:
             and not self.has_raw_lse
             and not self.stage_rows
             and not self.has_indices
+            and (self._use_tc_markov or not (self.use_batched_markov or self.use_tiled_markov))
         )
 
         # 2-stage parallel atomic tree for TC Markov fused_summary=True when blocks > 32

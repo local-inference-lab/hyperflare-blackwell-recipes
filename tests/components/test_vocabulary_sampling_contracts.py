@@ -990,6 +990,7 @@ def _run_interpreter_checks():
         _check_staged_pending_oob_fail_closed(vs, DRAFT_RNG_DOMAIN)
         _check_batched_markov_explicit_grammar_delivery(vs, DRAFT_RNG_DOMAIN)
         _check_mixed_verification_functional_run_and_residual_layout(vs, SpeculativeRngState)
+        _check_non_tc_batched_markov_tp1_fused_deferred(vs, DRAFT_RNG_DOMAIN)
     finally:
         vs.prepare_triton = orig_prepare
 
@@ -1772,6 +1773,8 @@ def test_correction_block_grammar_delivery_tc_dtype_and_mixed_verify_run_contrac
     assert op_gd.steps[0][0].options["HAS_ASYNC_GRAMMAR"] is True
 
     # 3. _use_tc_markov enables BF16/FP8 Markov weights and refuses FP32 weights to avoid silent downcast.
+    assert "step" in vs._vocab_score_tiles_markov_tc.do_not_specialize
+
     op_bf16 = vs.PreparedVocabularySoftmax(
         logits, probs, valid, state, slots, gens, live, tokens,
         start=0, runtime=None, session=None, coordinator=None, name="markov.bf16",
@@ -1800,6 +1803,38 @@ def test_correction_block_grammar_delivery_tc_dtype_and_mixed_verify_run_contrac
         tokens=tokens,
     )
     assert op_fp32_head._use_tc_markov is False
+
+    # 3b. _direct_tp1_deferred requires a scoring kernel implementing DIRECT_TP1_FINALIZE.
+    ns_markov = torch.empty((batch, width - 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    op_tc_direct = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.tc.direct",
+        embedding=emb_bf16, head=head_bf16, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens, norm_stats=ns_markov, stage_rows=False, fused_summary=True,
+    )
+    assert op_tc_direct._use_tc_markov is True
+    assert op_tc_direct._direct_tp1_deferred is True
+    op_tc_direct.prepare()
+    assert op_tc_direct.steps[0][2] is None
+
+    for label, e_w, h_w, opt in (
+        ("opt0", emb_bf16, head_bf16, 0),
+        ("rank8", torch.zeros((vocab, 8), dtype=torch.bfloat16), torch.zeros((vocab, 8), dtype=torch.bfloat16), 3),
+        ("fp32", emb_bf16.float(), head_bf16.float(), 3),
+    ):
+        op_nontc = vs.PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, tokens,
+            start=0, runtime=None, session=None, coordinator=None, name=f"markov.nontc.{label}",
+            embedding=e_w, head=h_w, pending=pending, seeds=seeds, offsets=offsets,
+            tokens=tokens, norm_stats=ns_markov, stage_rows=False, fused_summary=True,
+            markov_batched_opt=opt,
+        )
+        assert op_nontc._use_tc_markov is False
+        assert op_nontc.use_batched_markov is True
+        assert op_nontc._direct_tp1_deferred is False
+        op_nontc.prepare()
+        assert op_nontc.steps[0][2] is not None
+        assert op_nontc.steps[0][2].kernel is vs._finalize_distribution_stats
 
     # 4. PreparedVocabularyBlockVerification.run() accepts mixed deferred/eager & precomputed/scanned contracts.
     dp = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
@@ -2039,6 +2074,62 @@ def _check_mixed_verification_functional_run_and_residual_layout(vs, Speculative
     assert out_func.valid.all()
     assert torch.equal(out_func.token_ids, out_bound.token_ids)
     assert torch.equal(out_func.accepted_drafts, out_bound.accepted_drafts)
+
+
+def _check_non_tc_batched_markov_tp1_fused_deferred(vs, draft_domain):
+    batch, width, vocab = 2, 3, 64
+    gen = torch.Generator().manual_seed(909)
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 0.8
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    logits = torch.randn((batch, width, vocab), generator=gen, dtype=torch.float32)
+    pending = torch.tensor([4, 19], dtype=torch.int64)
+    seeds = state.seed[:batch] ^ draft_domain
+    offsets = torch.full((batch,), 16, dtype=torch.int64)
+    emb_bf16 = (torch.randn((vocab, 16), generator=gen) * 0.2).bfloat16()
+    head_bf16 = (torch.randn((vocab, 16), generator=gen) * 0.2).bfloat16()
+    emb_rank8 = (torch.randn((vocab, 8), generator=gen) * 0.2).bfloat16()
+    head_rank8 = (torch.randn((vocab, 8), generator=gen) * 0.2).bfloat16()
+
+    cases = (
+        ("opt0", emb_bf16, head_bf16, 0),
+        ("fp32", emb_bf16.float(), head_bf16.float(), 3),
+        ("rank8", emb_rank8, head_rank8, 3),
+    )
+    for label, emb_w, head_w, opt in cases:
+        results = {}
+        for fused in (False, True):
+            probs = torch.full((batch, width, vocab), float("nan"), dtype=torch.float32)
+            valid = torch.zeros((batch, width), dtype=torch.bool)
+            tokens = torch.full((batch, width), -1, dtype=torch.int64)
+            ns = torch.full((batch, width, vs.NORM_STATS_WORDS), float("nan"), dtype=torch.float32)
+            conf = torch.full((batch, width), float("nan"), dtype=torch.float32)
+            op = vs.PreparedVocabularySoftmax(
+                logits, probs, valid, state, slots, gens, live, tokens,
+                start=0, runtime=None, session=None, coordinator=None,
+                name=f"nontc.tp1.{label}.f{int(fused)}",
+                embedding=emb_w, head=head_w, pending=pending, seeds=seeds, offsets=offsets,
+                tokens=tokens, norm_stats=ns, confidence=conf,
+                stage_rows=False, markov_batched_opt=opt, fused_summary=fused,
+            )
+            assert op._use_tc_markov is False
+            assert op.use_batched_markov is True
+            assert op._direct_tp1_deferred is False
+            op.prepare()
+            assert op.steps[0][2] is not None
+            op()
+            assert valid.all(), f"{label} fused={fused}: expected all valid rows"
+            assert (tokens >= 0).all() and (tokens < vocab).all()
+            assert torch.isfinite(ns).all()
+            assert torch.isfinite(conf).all()
+            results[fused] = (valid.clone(), tokens.clone(), ns.clone(), conf.clone())
+
+        assert torch.equal(results[True][0], results[False][0]), f"{label}: valid mismatch"
+        assert torch.equal(results[True][1], results[False][1]), f"{label}: tokens mismatch"
+        torch.testing.assert_close(results[True][2], results[False][2], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(results[True][3], results[False][3], rtol=1e-6, atol=1e-6)
 
 
 def test_triton_kernels_hygiene_and_cuda_compile_coherence():
