@@ -44,7 +44,7 @@ from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
@@ -970,6 +970,7 @@ class _MTPCacheWriteBuffers:
     slot_mapping: torch.Tensor | None
     local_state_rows: torch.Tensor | None = None
     local_positions: torch.Tensor | None = None
+    local_embedded: torch.Tensor | None = None
 
     def rows(self, count: int) -> _MTPCacheWriteBuffers:
         """Return offset-zero contiguous prefix views covering ``count`` token rows."""
@@ -991,6 +992,7 @@ class _MTPCacheWriteBuffers:
             slot_mapping=None if self.slot_mapping is None else self.slot_mapping[:count],
             local_state_rows=None if self.local_state_rows is None else self.local_state_rows[:count],
             local_positions=None if self.local_positions is None else self.local_positions[:count],
+            local_embedded=None if self.local_embedded is None else self.local_embedded[:count],
         )
 
 
@@ -1011,6 +1013,8 @@ class _MTPCacheWriteLane:
         session: PreparationSession,
         workspace: ScratchArena,
         all_reduce: Callable[..., torch.Tensor] | None,
+        embedding_runtime=None,
+        coordinator=None,
         activation_mode: str,
         name: str,
         slot_mapping: torch.Tensor | None = None,
@@ -1078,6 +1082,11 @@ class _MTPCacheWriteLane:
                 ),
                 local_state_rows=torch.zeros((rows,), dtype=torch.int64, device=device) if self.is_local else None,
                 local_positions=torch.full((rows,), -1, dtype=torch.int64, device=device) if self.is_local else None,
+                local_embedded=(
+                    torch.zeros((rows, int(tok_embeddings.shape[1])), dtype=torch.bfloat16, device=device)
+                    if int(tok_embeddings.shape[1]) != dim
+                    else None
+                ),
             )
         else:
             if int(buffers.token_ids.shape[0]) != rows:
@@ -1091,6 +1100,7 @@ class _MTPCacheWriteLane:
         self.token_ids = buffers.token_ids
         self.input_hidden = buffers.input_hidden
         self.embedded = buffers.embedded
+        self.local_embedded = buffers.local_embedded
         self.fused_in = buffers.fused_in
         self.local_residual = buffers.local_residual
         self.residual = buffers.residual
@@ -1108,9 +1118,23 @@ class _MTPCacheWriteLane:
             self._index_k_fp8 = None
             self._index_k_f32 = None
 
-        self.embedding = PreparedEmbedding(
-            tok_embeddings, self.token_ids, self.embedded, session=session, name=f"{name}.embed"
-        )
+        if int(tok_embeddings.shape[1]) != dim:
+            if embedding_runtime is None or buffers.local_embedded is None:
+                raise ValueError("sharded Mistral 5 MTP embeddings require embedding_runtime and local_embedded")
+            self.embedding: PreparedEmbedding | PreparedShardedEmbedding = PreparedShardedEmbedding(
+                tok_embeddings,
+                self.token_ids,
+                buffers.local_embedded,
+                self.embedded,
+                runtime=embedding_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.embed",
+            )
+        else:
+            self.embedding = PreparedEmbedding(
+                tok_embeddings, self.token_ids, self.embedded, session=session, name=f"{name}.embed"
+            )
         self.mtp_linear = prepare_projection(
             self.fused_in,
             weights.linear,
@@ -1298,6 +1322,7 @@ class _MTPCacheWriteLane:
             self.token_ids,
             self.input_hidden,
             self.embedded,
+            self.local_embedded,
             self.fused_in,
             self.local_residual,
             self.residual,
@@ -1466,6 +1491,8 @@ class _MTPLane(_MTPCacheWriteLane):
         session: PreparationSession,
         workspace: ScratchArena,
         all_reduce: Callable[..., torch.Tensor] | None,
+        embedding_runtime=None,
+        coordinator=None,
         activation_mode: str,
         name: str,
         context: ContextParallel | None = None,
@@ -1492,6 +1519,8 @@ class _MTPLane(_MTPCacheWriteLane):
             session=session,
             workspace=workspace,
             all_reduce=all_reduce,
+            embedding_runtime=embedding_runtime,
+            coordinator=coordinator,
             activation_mode=activation_mode,
             name=name,
             slot_mapping=None if self.metadata is None else self.metadata.slot_mapping,
@@ -2679,6 +2708,8 @@ class PreparedMistral5MTP:
         session: PreparationSession | None = None,
         workspace: ScratchArena | None = None,
         all_reduce: Callable[..., torch.Tensor] | None = None,
+        embedding_runtime=None,
+        coordinator=None,
         vocab_all_gather: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         sample_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         activation_mode: str = "auto",
@@ -2816,6 +2847,8 @@ class PreparedMistral5MTP:
                 session=active_session,
                 workspace=self.workspace,
                 all_reduce=all_reduce,
+                embedding_runtime=embedding_runtime,
+                coordinator=coordinator,
                 activation_mode=activation_mode,
                 name=lane_name,
                 context=context,
@@ -2836,6 +2869,8 @@ class PreparedMistral5MTP:
                 session=active_session,
                 workspace=self.workspace,
                 all_reduce=all_reduce,
+                embedding_runtime=embedding_runtime,
+                coordinator=coordinator,
                 activation_mode=activation_mode,
                 name=f"{name}.prefill",
             )
@@ -2857,6 +2892,8 @@ class PreparedMistral5MTP:
                 session=active_session,
                 workspace=self.workspace,
                 all_reduce=all_reduce,
+                embedding_runtime=embedding_runtime,
+                coordinator=coordinator,
                 activation_mode=activation_mode,
                 name=f"{name}.prefill",
                 context=context,
@@ -2878,6 +2915,8 @@ class PreparedMistral5MTP:
                 session=active_session,
                 workspace=self.workspace,
                 all_reduce=all_reduce,
+                embedding_runtime=embedding_runtime,
+                coordinator=coordinator,
                 activation_mode=activation_mode,
                 name=lane_name,
                 buffers=shared_absorb_buffers.rows(cap),

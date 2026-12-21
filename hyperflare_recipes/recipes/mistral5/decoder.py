@@ -19,7 +19,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     SWIGLU_QUANT_MIN_AUTO_ROWS,
     uses_quantized_dense_activation,
 )
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
@@ -290,6 +290,7 @@ class DecoderScratch:
     reduced_dense_ffn: torch.Tensor
     moe: LatentMoEScratch
     overlay_slab: torch.Tensor | None = None
+    local_embed_out: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -433,6 +434,11 @@ class DecoderScratch:
                 allocate_tiered_prefill_acc=allocate_tiered_prefill_acc,
             ),
             overlay_slab=slab,
+            local_embed_out=(
+                torch.zeros((tokens, dim // world_size), dtype=torch.bfloat16, device=device)
+                if world_size > 1 and dim % (world_size * 64) == 0
+                else None
+            ),
         )
 
     def rows(self, tokens: int, *, logit_rows: int | None = None) -> DecoderScratch:
@@ -484,6 +490,7 @@ class DecoderScratch:
             reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
             moe=self.moe.rows(tokens),
             overlay_slab=self.overlay_slab,
+            local_embed_out=None if self.local_embed_out is None else self.local_embed_out[:tokens],
         )
 
 
@@ -688,6 +695,7 @@ class PreparedMistral5Decoder:
         activation_mode: str = "auto",
         indexer_supertile_k: int = 0,
         runtime=None,
+        embedding_runtime=None,
         vocabulary_runtime=None,
         coordinator=None,
         context: ContextParallel | None = None,
@@ -834,14 +842,29 @@ class PreparedMistral5Decoder:
             raise ValueError("PreparedMistral5Decoder with MXFP8 weights requires mixer_mx and ffn_mx scratch")
 
         # Embedding lookup and pre-warmed 3-stream expansion.
-        self.embedding = PreparedEmbedding(
-            weights.embedding,
-            metadata.token_ids,
-            self.scratch.embed_out,
-            session=session,
-            name=f"{name}.embedding",
-            num_rows=metadata.gdp.num_tokens,
-        )
+        if int(weights.embedding.shape[1]) != config.dim:
+            if embedding_runtime is None or self.scratch.local_embed_out is None:
+                raise ValueError("sharded Mistral 5 embeddings require embedding_runtime and local_embed_out")
+            self.embedding: PreparedEmbedding | PreparedShardedEmbedding = PreparedShardedEmbedding(
+                weights.embedding,
+                metadata.token_ids,
+                self.scratch.local_embed_out,
+                self.scratch.embed_out,
+                runtime=embedding_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.embedding",
+                num_rows=metadata.gdp.num_tokens,
+            )
+        else:
+            self.embedding = PreparedEmbedding(
+                weights.embedding,
+                metadata.token_ids,
+                self.scratch.embed_out,
+                session=session,
+                name=f"{name}.embedding",
+                num_rows=metadata.gdp.num_tokens,
+            )
         expand_block = triton.next_power_of_2(config.dim)
         self._expand_grid = (self.tokens, 1, 1)
         self._expand_options = dict(
