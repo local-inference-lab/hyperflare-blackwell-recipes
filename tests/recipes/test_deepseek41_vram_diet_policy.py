@@ -26,7 +26,6 @@ import torch
 
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.host_embedding import HostRowGather
-from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prefill_capacity import (
     aligned_prefill_capacities,
     row_shard_prefill_alignment,
@@ -34,7 +33,7 @@ from hyperflare_recipes.components.prefill_capacity import (
 from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
 from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.weight_gather import _precompact_wob_config
-from hyperflare_recipes.recipes.deepseek41 import bootstrap, weights as weights_mod
+from hyperflare_recipes.recipes.deepseek41 import bootstrap
 from hyperflare_recipes.recipes.deepseek41.decoder_prefill import encoder_capacities
 from hyperflare_recipes.recipes.deepseek41.engram import _select_engram_dual_proj_rows
 from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
@@ -315,129 +314,6 @@ def test_sm103_and_roce_trellismx_remain_isolated_from_host_staging():
         assert pol.memory.embed_host is False
         assert pol.memory.vision_host is False
         assert pol.memory.admission_histogram_host is False
-
-
-# ---------------------------------------------------------------------------
-# 5. Fix #7: TP=2 CuTe-megakernel untiled wo_a & optional include_tiled=False
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    (
-        "world",
-        "use_mega",
-        "mega_draft",
-        "tiered_offload",
-        "has_packer",
-        "draft",
-        "expected_tiled",
-    ),
-    [
-        (2, True, True, False, False, False, False),
-        (2, True, True, False, False, True, False),
-        (2, True, False, False, False, False, False),
-        (2, True, False, False, False, True, None),
-        (2, True, True, True, False, False, None),
-        (2, True, True, True, False, True, None),
-        (2, True, True, False, True, False, None),
-        (2, False, False, False, False, False, None),
-        (3, True, True, False, False, False, None),
-        (1, True, True, False, False, False, None),
-    ],
-)
-def test_deepseek_weight_loader_passes_tiled_false_only_on_tp2_cute_megakernel(
-    world: int,
-    use_mega: bool,
-    mega_draft: bool,
-    tiered_offload: bool,
-    has_packer: bool,
-    draft: bool,
-    expected_tiled: bool | None,
-):
-    recorded_wo_kw: list[dict] = []
-
-    class _StubLoader(weights_mod.DeepSeekWeightLoader):
-        def load_attention_output(self, prefix, groups, **kwargs):
-            recorded_wo_kw.append(dict(kwargs))
-            raise RuntimeError("_stop_after_wo")
-
-    loader = object.__new__(_StubLoader)
-    loader.config = SimpleNamespace(
-        text={
-            "n_routed_experts": 4,
-            "moe_intermediate_size": 256,
-            "hidden_size": 5120,
-            "o_groups": 8,
-            "engram_layer_ids": (),
-            "kv_source_layer_ids": (),
-            "index_source_layer_ids": (),
-        },
-        draft=None,
-        vision=None,
-    )
-    loader.shard = TensorParallelShard(0, world)
-    loader.device = torch.device("cpu")
-    loader.tiered_packer = object() if has_packer else None
-    loader.policy = SimpleNamespace(
-        tiered_offload=tiered_offload,
-        decode=SimpleNamespace(
-            use_cute_megakernel=use_mega,
-            cute_megakernel_draft=mega_draft,
-        ),
-    )
-    loader.load_linear_group = lambda *a, **kw: SimpleNamespace()
-    loader.load_padded_tensor = lambda *a, **kw: torch.zeros((4,))
-    loader.load_tensor = lambda *a, **kw: torch.zeros((4,))
-
-    with pytest.raises(RuntimeError, match="_stop_after_wo"):
-        loader.load_layer(0, draft=draft)
-
-    assert len(recorded_wo_kw) == 1
-    assert recorded_wo_kw[0].get("tiled") is expected_tiled
-
-
-def test_deepseek_weight_loader_resolved_tp2_offload_keeps_tiled_true():
-    recorded_wo_kw: list[dict] = []
-
-    class _StubLoader(weights_mod.DeepSeekWeightLoader):
-        def load_attention_output(self, prefix, groups, **kwargs):
-            recorded_wo_kw.append(dict(kwargs))
-            raise RuntimeError("_stop_after_wo")
-
-    for offload, expected_tiled in ((True, None), (False, False)):
-        recorded_wo_kw.clear()
-        loader = object.__new__(_StubLoader)
-        loader.config = SimpleNamespace(
-            text={
-                "n_routed_experts": 4,
-                "moe_intermediate_size": 256,
-                "hidden_size": 5120,
-                "o_groups": 8,
-                "engram_layer_ids": (),
-                "kv_source_layer_ids": (),
-                "index_source_layer_ids": (),
-            },
-            draft=None,
-            vision=None,
-        )
-        loader.shard = TensorParallelShard(0, 2)
-        loader.device = torch.device("cpu")
-        loader.tiered_packer = None
-        loader.policy = DeepSeek41TP3Policy.resolve(
-            world_size=2,
-            prefill_chunk_size=8192,
-            trellismx=True,
-            tiered_offload=offload,
-        )
-        loader.load_linear_group = lambda *a, **kw: SimpleNamespace()
-        loader.load_padded_tensor = lambda *a, **kw: torch.zeros((4,))
-        loader.load_tensor = lambda *a, **kw: torch.zeros((4,))
-
-        with pytest.raises(RuntimeError, match="_stop_after_wo"):
-            loader.load_layer(0, draft=False)
-
-        assert len(recorded_wo_kw) == 1
-        assert recorded_wo_kw[0].get("tiled") is expected_tiled
 
 
 @pytest.mark.parametrize("supports_include_tiled", [True, False])

@@ -173,7 +173,6 @@ def _has_w4a8_canonical_presplit_constant() -> bool:
     for module_name in (
         "b12x.moe._shared.kernels.w4a8",
         "b12x.moe.fused_moe",
-        "b12x.moe.persistent",
     ):
         try:
             module = import_module(module_name)

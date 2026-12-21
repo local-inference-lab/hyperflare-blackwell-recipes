@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tests for GLM-5.3 per-request schema-v2 subspace steering sidecars."""
+"""GLM-5.3 per-request schema-v2 subspace steering and tensor-parallel bindings."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,7 +24,9 @@ from hyperflare_recipes.recipes.glm53 import decoder as glm_decoder
 from hyperflare_recipes.recipes.glm53 import stack as glm_stack
 from hyperflare_recipes.recipes.glm53.batch import BatchInputs, PreparedBatch
 from hyperflare_recipes.recipes.glm53.speculative import PreparedRound
-from hyperflare_recipes.recipes.glm53.steering import LayerSteering, SteeringSidecar, steer_attention
+from hyperflare_recipes.recipes.glm53.steering import (
+    LayerSteering, SteeringSidecar, project_attention_output, projection_input_widths, steer_attention,
+)
 from ignition.components.sampling import DeviceRequestState
 from ignition.components.state import StateLayout
 from ignition.errors import UsageError
@@ -272,7 +275,7 @@ def test_glm53_post_projection_read_basis_and_vector_strength(tmp_path: Path) ->
         assert tensor is getattr(layer, field.rsplit(".", 1)[1])
 
 
-def test_glm53_sidecar_rejects_unimplemented_or_ambiguous_read_sites(tmp_path: Path) -> None:
+def test_glm53_sidecar_requires_explicit_input_widths_and_read_site(tmp_path: Path) -> None:
     hidden = 32
     tensors = {
         "layers.0.basis": _orthonormal_basis(1, hidden, seed=41),
@@ -285,12 +288,378 @@ def test_glm53_sidecar_rejects_unimplemented_or_ambiguous_read_sites(tmp_path: P
         pre_path,
         metadata={"schema_version": "2", "format": "flare-runtime-steering-v2", "read_site": "pre_o_proj"},
     )
-    with pytest.raises(ValueError, match="pre_o_proj steering is designed, not implemented"):
+    with pytest.raises(ValueError, match="requires checkpoint projection widths"):
         SteeringSidecar.load(pre_path, torch.device("cpu"), hidden_size=hidden, layer_count=45)
+    with pytest.raises(ValueError, match="cover every decoder layer"):
+        SteeringSidecar.load(pre_path, torch.device("cpu"), hidden_size=hidden, layer_count=45,
+                             pre_o_proj_widths=(2 * hidden,))
+
+    save_file(tensors, pre_path, metadata={"format": "flare-runtime-steering-v2", "read_site": "pre_o_proj"})
+    with pytest.raises(ValueError, match="requires schema v2"):
+        SteeringSidecar.load(pre_path, torch.device("cpu"), hidden_size=hidden, pre_o_proj_widths=(2 * hidden,))
 
     ambiguous_path = _write_sidecar(tmp_path / "ambiguous_projection.safetensors", tensors)
     with pytest.raises(ValueError, match=rf"read_basis requires \[R,{hidden}\] for post_o_proj"):
         SteeringSidecar.load(ambiguous_path, torch.device("cpu"), hidden_size=hidden, layer_count=45)
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+def test_pre_o_proj_uses_checkpoint_block_order_and_attention_partition(tmp_path, world):
+    language = SimpleNamespace(
+        config=SimpleNamespace(linear_num_heads=4, linear_head_dim=2, num_attention_heads=4, v_head_dim=5),
+        layers=[SimpleNamespace(block_type=kind) for kind in ("indexed_attention", "linear_attention")],
+    )
+    widths = projection_input_widths(language)
+    assert widths == (20, 8)
+    gen = torch.Generator().manual_seed(36)
+    tensors = {}
+    for i, width in enumerate(widths):
+        tensors[f"layers.{i}.basis"] = _orthonormal_basis(3, 8, seed=i)
+        tensors[f"layers.{i}.read_basis"] = torch.randn(3, width, generator=gen)
+        tensors[f"layers.{i}.strength"] = torch.tensor([0.25, 1.5, 0.5]) if i else torch.tensor(0.75)
+    path = tmp_path / "inputs.safetensors"
+    save_file(tensors, path, metadata={"schema_version": "2", "read_site": "pre_o_proj"})
+    shards = [TensorParallelShard(rank, world) for rank in range(world)]
+    sidecars = [SteeringSidecar.load(path, torch.device("cpu"), hidden_size=8, pre_o_proj_widths=widths, shard=shard)
+                for shard in shards]
+    assert sidecars[0].sha256 == hashlib.sha256(path.read_bytes()).digest()
+    scales = torch.tensor([[0.0], [0.5], [1.0], [-0.0]])
+    for i, layer in sidecars[0].layers.items():
+        assert layer.is_pre_o_proj
+        h = torch.randn(4, widths[i], generator=gen)
+        weight = torch.randn(8, widths[i], generator=gen)
+        x = h @ weight.T
+        expected = x - ((h @ tensors[f"layers.{i}.read_basis"].T) * scales * layer.strength) @ layer.basis
+        partials, owned = [], []
+        for shard, sidecar in zip(shards, sidecars, strict=True):
+            start, end = shard.partition(widths[i])
+            local = sidecar.layers[i].for_attention(shard, row_shard=False)
+            partials.append(project_attention_output(
+                lambda v: v @ weight[:, start:end].T, h[:, start:end], local, scales))
+            rows = slice(*shard.partition(len(h)))
+            owned.append(project_attention_output(
+                lambda v: v @ weight.T, h[rows], sidecar.layers[i].for_attention(shard, row_shard=True), scales[rows]))
+        torch.testing.assert_close(sum(partials), expected)
+        torch.testing.assert_close(torch.cat(owned), expected)
+        with pytest.raises(ValueError, match="per-token scale"):
+            project_attention_output(lambda v: v @ weight.T, h, layer, None)
+        with pytest.raises(ValueError, match="projection input"):
+            steer_attention(x, layer, scales)
+
+
+@dataclass
+class _PreProjectionStage:
+    steering: LayerSteering
+    h: torch.Tensor
+    weight: torch.Tensor
+    scales: torch.Tensor
+
+    def __call__(self):
+        return project_attention_output(torch.nn.functional.linear, self.h, self.steering, self.scales,
+                                        weight=self.weight)
+
+
+def _write_pre_projection(path, hidden, width):
+    # Dyadic values keep all BF16 partial sums exact while distinguishing the four head partitions.
+    bands = torch.arange(1, 5, dtype=torch.float32).repeat_interleave(width // 4)
+    read = torch.stack((bands, torch.ones_like(bands))) / width
+    save_file({"layers.0.basis": torch.eye(2, hidden), "layers.0.read_basis": read,
+               "layers.0.strength": torch.tensor([0.5, 1.5])}, path,
+              metadata={"schema_version": "2", "read_site": "pre_o_proj"})
+    return read
+
+
+def _projection_stage(layer, shard):
+    hidden, width = layer.basis.shape[1], layer.read_basis.shape[1]
+    device = layer.basis.device
+    start, end = shard.partition(width)
+    bands = 1 + torch.arange(start, end, device=device) // (width // 4)
+    h = (torch.tensor([[1], [2], [4]], device=device) * bands).bfloat16()
+    weight = torch.full((hidden, end - start), 1 / width, dtype=torch.bfloat16, device=device)
+    scales = torch.tensor([[0.0], [0.5], [1.0]], device=device)
+    return _PreProjectionStage(layer.for_attention(shard, row_shard=False), h, weight, scales)
+
+
+@pytest.mark.parametrize("width", [8192, 16384])
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_pre_o_proj_head_ranks_bind_one_signature(tmp_path, width, world_size):
+    from ignition.preparation.aot import _signature
+    from tests.components._triton_test_support import compile_and_check_aot_guards
+
+    path = tmp_path / "heads.safetensors"
+    read = _write_pre_projection(path, 8, width)
+    signatures, stages = set(), []
+    for rank in range(world_size):
+        shard = TensorParallelShard(rank, world_size)
+        sidecar = SteeringSidecar.load(path, torch.device("cpu"), hidden_size=8, pre_o_proj_widths=(width,), shard=shard)
+        layer = sidecar.layers[0]
+        stage = _projection_stage(layer, shard)
+        stages.append(stage)
+        local = stage.steering.read_basis
+        start, end = shard.partition(width)
+        assert local.storage_offset() == 0 and local.is_contiguous()
+        assert torch.equal(local, read[:, start:end])
+        signatures.add(_signature((local,)))
+        assert stage.steering.head_read_basis is None
+        assert layer.for_attention(shard, row_shard=True) is layer
+        assert torch.equal(layer.read_basis, read)
+        if world_size == 1:
+            assert stage.steering is layer
+        else:
+            decl = declare_weights({"steering": sidecar}, components={"steering": "steering"})
+            views = {name: tensor for name, _, tensor, _, _ in declared_views(decl)}
+            assert views["steering.layers[0].head_read_basis"] is local
+            assert views["steering.layers[0].read_basis"] is layer.read_basis
+    assert len(signatures) == 1
+    if world_size > 1:
+        compiled = compile_and_check_aot_guards(stages[0], stages[1])
+        for stage in stages:
+            assert compiled.guard_check(stage)
+            torch.testing.assert_close(compiled(stage), stage(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("loaded_world", [1, 4])
+def test_pre_o_proj_rejects_missing_or_wrong_head_partition(tmp_path, loaded_world):
+    path = tmp_path / "heads.safetensors"
+    _write_pre_projection(path, 8, 32)
+    sidecar = SteeringSidecar.load(path, torch.device("cpu"), hidden_size=8, pre_o_proj_widths=(32,),
+                                   shard=TensorParallelShard(0, loaded_world))
+    with pytest.raises(ValueError, match="head_read_basis loaded for TP2"):
+        sidecar.layers[0].for_attention(TensorParallelShard(0, 2), row_shard=False)
+
+
+@torch.no_grad()
+def _run_pre_projection_rank(rank, world, root):
+    import torch.distributed as dist
+    from ignition import runtime_patches
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.device_binding import bind_device
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    runtime_patches.apply()
+    dist.init_process_group("nccl", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=world,
+                            device_id=device)
+    try:
+        shard = TensorParallelShard(rank, world)
+        for width in (8192, 16384):
+            sidecar = SteeringSidecar.load(root / f"{width}.safetensors", device, hidden_size=4096,
+                                           pre_o_proj_widths=(width,), shard=shard)
+            layer = sidecar.layers[0]
+            stage = _projection_stage(layer, shard)
+            archive = root / f"{width}.pt"
+            if rank == 0:
+                compiled = aot_forward(stage, options={"compile_threads": 1, "max_autotune": False})
+                compiled.save_compiled_function(str(archive))
+            dist.barrier()
+            with archive.open("rb") as file, bind_device(device):
+                compiled = torch.compiler.load_compiled_function(file)
+            assert compiled.guard_check(stage)
+            partial = compiled(stage)
+            raw = stage.h @ stage.weight.T
+            assert torch.equal(partial[0].view(torch.uint16), raw[0].view(torch.uint16))
+            dist.all_reduce(partial)
+            full = _projection_stage(layer, TensorParallelShard(0, 1))
+            expected = full()
+            unsteered = full.h @ full.weight.T
+            assert torch.equal(partial[0].view(torch.uint16), unsteered[0].view(torch.uint16))
+            assert (expected[1:, 0] != unsteered[1:, 0]).all()
+            torch.testing.assert_close(partial, expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
+                    reason="requires FLARE_RUN_CUDA_TESTS=1 and FLARE_RUN_TP_CUDA_TESTS=1")
+@pytest.mark.parametrize("world", [2, 4])
+def test_pre_projection_tp_matches_full_width(tmp_path, world):
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"requires {world} assigned GPUs")
+    for width in (8192, 16384):
+        _write_pre_projection(tmp_path / f"{width}.safetensors", 4096, width)
+    mp.spawn(_run_pre_projection_rank, args=(world, tmp_path), nprocs=world)
+
+
+def test_kda_prefill_steering_keeps_mxfp8_projection():
+    # Triton selects the interpreter when the kernels are imported.
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve())],
+        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1"),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _check_kda_prefill():
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.components import gated_norm, sm103_projection
+    from hyperflare_recipes.recipes.glm53 import kda
+
+    rows, heads, width = 128, 16, 2048
+    scratch = kda.KDAScratch.allocate(rows, heads, "cpu")
+    state = kda.DeltaState.allocate(2, "cpu", heads=heads, channels=3 * width)
+    metadata = kda.DeltaMetadata.allocate(1, "cpu")
+    module = SimpleNamespace(num_heads=64, head_dim=128, conv_kernel_size=4,
+                             o_norm=SimpleNamespace(activation="sigmoid", variance_epsilon=1e-6),
+                             forget_gate=SimpleNamespace(safe_gate_lower_bound=-5.0))
+    source = SimpleNamespace(ndim=2, shape=(rows, 4096), dtype=torch.bfloat16, device=torch.device("cuda:0"))
+    weights = dict(input_proj=object(), f_b_proj=object(), g_a_proj=object(), g_b_proj=object(),
+                   o_proj=MXFP8LinearWeight(None, width, width, 4096), A_log=torch.ones(heads), dt_bias=torch.ones(width))
+    weights["conv1d.weight"] = torch.ones(3 * width, 4)
+    weights["o_norm.weight"] = torch.ones(128)
+    weights["o_norm.weight"][0] = 1.03125  # BF16 distinguishes this value from its MXFP8 rounding.
+    rec = torch.full((rows, heads, 128), 8.0, dtype=torch.bfloat16)
+    gate = torch.zeros_like(rec)
+    live = torch.tensor([rows - 1], dtype=torch.int32)
+    scales = torch.ones(rows, 1)
+    scales[:2, 0] = torch.tensor([0.0, 0.5])
+    basis = torch.eye(1, 2)
+    pre = LayerSteering(1.0, basis, torch.eye(1, width), "pre_o_proj")
+    planes, gated = [], []
+
+    def launch(kernel, compiled, args, grid, **options):
+        kernel[grid](*args, **options)
+        gated.append(args[3])
+
+    def project(source, *, encoded_bases, weight):
+        # Project the first two encoded columns with an identity weight.
+        planes.append(tuple(base.view(torch.uint8) for base in encoded_bases))
+        values, compact, _ = encoded_bases
+        return (values[:, :2].float() * torch.exp2(compact[0, :, :1].float() - 127)).bfloat16()
+
+    # Only device declarations and the GEMM are replaced. The fused norm and steering run on CPU.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sm103_projection, "is_sm103", lambda device: False)
+        mp.setattr(mxfp8, "dense_rows_from_bases", mxfp8.MXFP8Rows)
+        mp.setattr(mxfp8, "dense_scale_storage", lambda storage: storage)
+        mp.setattr(gated_norm, "launch_triton", launch)
+        mp.setattr(kda, "prepare_projection", lambda *args, **kwargs: SimpleNamespace(**kwargs))
+        for backend in (kda.short_conv, kda.kda_prefill):
+            mp.setattr(backend, "invocation_from_tensors", lambda **inputs: inputs)
+            mp.setattr(backend, "plan", lambda caps, invocation: (caps, invocation))
+        mp.setattr(kda, "prepare_sequence_binding", lambda plan, *args, **kwargs: plan)
+        for steering in (None, LayerSteering(1.0, basis), pre):
+            op = kda.PreparedGlmKDA(module, weights, source, scratch, state, metadata, mode="prefill",
+                                    session=None, name="kda", workspace=SimpleNamespace(overlap=False), steering=steering)
+            encoded = op.projections["o_proj"].encoded
+            assert encoded is not None and encoded is scratch.shared_encoded_o_proj(rows)
+            project.encoded_layout = tuple((t.shape, t.dtype) for t in op.output_norm.args[6:])
+            op.projections["o_proj"] = project
+            norm = op.output_norm.functional(dynamic_live=True)
+            assert norm.encoded and norm.writes_output == (steering is pre)
+            actual = op._project_output(rec, gate, live, token_scale=scales)
+            expected = torch.full((rows, 2), 0.5, dtype=torch.bfloat16)
+            expected[-1].zero_()
+            if steering is pre:
+                reference = (0.5 * module.o_norm.weight).bfloat16().expand_as(rec).clone()
+                reference[-1].zero_()
+                assert gated[-1].dtype == torch.bfloat16 and gated[-1].storage_offset() == 0
+                assert torch.equal(gated[-1], reference)
+                expected[:, 0] -= scales[:, 0] * reference[:, 0, 0]
+            else:
+                assert gated[-1] is None
+            assert torch.equal(actual, expected)
+            for base, original in zip(planes[-1], planes[0], strict=True):
+                assert torch.equal(base, original)
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
+@torch.no_grad()
+def test_kda_functional_gated_norm_mxfp8_steering_cuda():
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+
+    device = torch.device("cuda")
+    rows, heads, dim = 128, 16, 128
+    width = heads * dim
+    rec = torch.full((rows, heads, dim), 8.0, dtype=torch.bfloat16, device=device)
+    rec[1::2].neg_()
+    gate = torch.zeros_like(rec)
+    gate[..., 1::2] = 1.0
+    weight = torch.ones(dim, device=device)
+    weight[0] = 1.03125  # The gated BF16 value 0.515625 rounds to 0.5 in MXFP8.
+    live = torch.tensor([rows - 1], dtype=torch.int32, device=device)
+    shapes = mxfp8.dense_rows_storage_shapes(rows, width)
+
+    def emit(output):
+        bases = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in zip(
+            shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True))
+        for base in bases:
+            base.view(torch.uint8).fill_(0 if output is None else 255)
+        norm = PreparedGatedRMSNorm(rec, gate, weight, output, live, eps=1e-6,
+                                    encoded=mxfp8.dense_rows_from_bases(*bases)).functional(dynamic_live=True)
+        return norm(rec, gate, encoded_bases=bases, live=live), bases
+
+    single, baseline = emit(None)
+    gated, encoded = emit(torch.empty_like(rec))
+    assert single is None
+    for actual, expected in zip(encoded, baseline, strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    x = rec.float()
+    normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    reference = (weight * normalized * torch.sigmoid(gate.float())).bfloat16()
+    reference[-1].zero_()
+    torch.testing.assert_close(gated, reference, rtol=0, atol=0)
+
+    # Project the first two encoded columns, but read the steering coefficient from BF16.
+    output = mxfp8.dequantize_mxfp8_rows_torch(*encoded[:2])[:, :2].bfloat16()
+    disabled = torch.tensor([0x8000, 0x7FC1], dtype=torch.uint16, device=device)
+    output[0] = disabled.view(torch.bfloat16)
+    layer = LayerSteering(1.0, torch.eye(1, 2, device=device), torch.eye(1, width, device=device), "pre_o_proj")
+    scales = torch.ones(rows, 1, device=device)
+    scales[:2, 0] = torch.tensor([0.0, 0.5], device=device)
+    coeffs = reference.flatten(1).float() @ layer.read_basis.T
+    expected = output.float() - (coeffs * scales) @ layer.basis
+    result = steer_attention(output, layer, scales, read_input=gated.view(rows, width), inplace=True)
+    assert result is output
+    assert torch.equal(result[0].view(torch.uint16), disabled)
+    torch.testing.assert_close(result[1:], expected[1:].bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("layout", ["fresh", "alias", "base", "strided"])
+def test_pre_o_proj_reuses_only_disjoint_contiguous_outputs(layout, compiled):
+    h = torch.arange(1, 13).view(3, 4).float()
+    original = h.clone()
+    layer = LayerSteering(1.0, torch.eye(4)[:1], torch.ones(1, 4), "pre_o_proj")
+    scales = torch.tensor([[0.0], [0.5], [1.0]])
+
+    def run(x):
+        if layout == "base":
+            output = x
+            x = x.view(3, 2, 2)
+        elif layout == "alias":
+            output = x.view_as(x)
+        elif layout == "strided":
+            output = x.T.contiguous().T
+        else:
+            output = x.clone()
+        return output, project_attention_output(lambda _: output, x, layer, scales)
+
+    expected = h.clone()
+    expected[:, 0] -= h.sum(1) * scales[:, 0]
+    output, result = torch.compile(run, backend="eager", fullgraph=True)(h) if compiled else run(h)
+    assert (result is output) == (layout == "fresh")
+    assert torch.equal(result, expected)
+    assert torch.equal(h, original)
+    if layout != "fresh":
+        assert torch.equal(output, original)
+
+
+@pytest.mark.parametrize("read", [None, torch.ones(1, 8), torch.ones(2, 20), torch.full((1, 20), torch.nan)])
+def test_pre_o_proj_requires_matching_finite_read_basis(tmp_path, read):
+    tensors = {"layers.0.basis": torch.eye(8)[:1], "layers.0.strength": torch.tensor(1.0)}
+    if read is not None:
+        tensors["layers.0.read_basis"] = read
+    path = tmp_path / "invalid.safetensors"
+    for version, error in (("1", "requires schema v2"), ("2", "read_basis")):
+        save_file(tensors, path, metadata={"schema_version": version, "read_site": "pre_o_proj"})
+        with pytest.raises(ValueError, match=error):
+            SteeringSidecar.load(path, torch.device("cpu"), hidden_size=8, pre_o_proj_widths=(20,))
 
 
 def test_glm53_batch_inputs_speculative_metadata_and_contract_bindings() -> None:
@@ -412,15 +781,18 @@ def test_glm53_batch_inputs_speculative_metadata_and_contract_bindings() -> None
 
 
 @pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("pre,row_attention", [(False, False), (True, False), (True, True)])
 def test_glm53_decoder_serial_and_sharded_steering_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     sharded: bool,
+    pre: bool,
+    row_attention: bool,
 ) -> None:
     """PreparedDecoder passes full or shard-indexed token_scale to steered layers and fails closed if missing."""
     hidden = 16
     basis = _orthonormal_basis(2, hidden, seed=5)
     steering = SteeringSidecar(
-        layers={1: LayerSteering(strength=1.0, basis=basis)},
+        layers={1: LayerSteering(1.0, basis, basis, "pre_o_proj") if pre else LayerSteering(1.0, basis)},
         sha256=b"\x01" * 32,
     )
     recorded: list[tuple[int, list[float]]] = []
@@ -430,7 +802,7 @@ def test_glm53_decoder_serial_and_sharded_steering_dispatch(
             self.idx = idx
             self.steering = layer_steering
             self.module = SimpleNamespace(block_type="linear_attention")
-            self.row_shard_kda = False
+            self.row_shard_kda = row_attention and sharded
             self.row_shard_mla = False
 
         def __call__(self, source, _meta, _carry=None, *, token_scale=None, **_kw):
@@ -464,7 +836,8 @@ def test_glm53_decoder_serial_and_sharded_steering_dispatch(
         steering_scale=scales,
     )
     dec(meta)
-    expected = [0.2, 0.6, 1.0] if sharded else [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    local = sharded and (not pre or row_attention)
+    expected = [0.2, 0.6, 1.0] if local else [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
     assert len(recorded) == 1
     assert recorded[0][0] == 1
     assert recorded[0][1] == pytest.approx(expected)
@@ -645,11 +1018,15 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
     assert torch.equal(seen_mlp_att[0].view(torch.uint16), raw_att.view(torch.uint16))
 
 
-@pytest.mark.parametrize("block_type", ["linear_attention", "indexed_attention"])
-@pytest.mark.parametrize("contiguous_shards", [False, True])
+@pytest.mark.parametrize("block_type,contiguous_shards,pre", [
+    ("linear_attention", False, False), ("linear_attention", True, False), ("linear_attention", False, True),
+    ("indexed_attention", False, False), ("indexed_attention", True, False), ("indexed_attention", False, True),
+    ("indexed_attention", True, True),
+])
 @pytest.mark.parametrize("has_carry", [False, True])
 def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     block_type: str,
+    pre: bool,
     contiguous_shards: bool,
     has_carry: bool,
 ) -> None:
@@ -661,9 +1038,10 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     rank = 1
     gen = torch.Generator(device="cpu").manual_seed(202)
     basis = _orthonormal_basis(2, hidden, seed=22)
-    layer_steering = LayerSteering(strength=0.9, basis=basis)
-
-    full_raw = torch.randn((half_tokens * 2, hidden), generator=gen, dtype=torch.bfloat16)
+    h = torch.randn(half_tokens * 2, 2 * hidden, generator=gen, dtype=torch.bfloat16)
+    proj_w = torch.randn(hidden, 2 * hidden, generator=gen, dtype=torch.bfloat16)
+    read_basis = torch.randn(2, 2 * hidden, generator=gen) if pre else basis
+    layer_steering = LayerSteering(0.9, basis, read_basis, "pre_o_proj") if pre else LayerSteering(0.9, basis)
     if contiguous_shards:
         base = rank * (shard_tokens * 2)
         rows_a = torch.arange(base, base + shard_tokens)
@@ -713,14 +1091,15 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     layer._finish_pipelined_ffn = lambda ffn_a, ffn_b, ca, cb, **_kw: ((ffn_a, ffn_b), None, None)
 
     if block_type == "linear_attention":
-        half_a_out = torch.zeros((half_tokens, hidden), dtype=torch.bfloat16)
-        half_b_out = torch.zeros((half_tokens, hidden), dtype=torch.bfloat16)
-        half_a_out[rank * shard_tokens : (rank + 1) * shard_tokens] = full_raw.index_select(0, rows_a)
-        half_b_out[rank * shard_tokens : (rank + 1) * shard_tokens] = full_raw.index_select(0, rows_b)
-        calls = iter([half_a_out, half_b_out])
-        layer.attention = lambda _norm, _meta, records=None: next(calls)
+        halves = h.view(world, 2, shard_tokens, -1).unbind(1) if contiguous_shards else h.chunk(2)
+        calls = iter(half.reshape(half_tokens, -1) for half in halves)
     else:
-        layer.attention = lambda _full_norm, _meta: full_raw
+        calls = iter([h])
+
+    def project(_norm, _meta, records=None, token_scale=None):
+        return project_attention_output(lambda x: x @ proj_w.T, next(calls), layer_steering, token_scale)
+
+    layer.attention = project
 
     a_t = torch.zeros((shard_tokens, 4, hidden), dtype=torch.bfloat16)
     b_t = torch.zeros((shard_tokens, 4, hidden), dtype=torch.bfloat16)
@@ -737,15 +1116,17 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
         meta_a=SimpleNamespace(),
         meta_b=SimpleNamespace(),
         pending_mlp_b=pending,
-        scale_a=scale_a,
-        scale_b=scale_b,
+        scale_a=None if pre else scale_a,
+        scale_b=None if pre else scale_b,
+        full_scale=full_scales,
     )
 
     assert len(seen_mlp_att) == 2
-    exp_a = steer_attention(full_raw.index_select(0, rows_a), layer_steering, scale_a)
-    exp_b = steer_attention(full_raw.index_select(0, rows_b), layer_steering, scale_b)
-    assert torch.equal(seen_mlp_att[0].view(torch.uint16), exp_a.view(torch.uint16))
-    assert torch.equal(seen_mlp_att[1].view(torch.uint16), exp_b.view(torch.uint16))
+    raw = h @ proj_w.T
+    coeffs = (h if pre else raw).float() @ read_basis.T
+    expected = (raw.float() - (coeffs * (full_scales * 0.9)) @ basis).to(raw.dtype)
+    for actual, rows in zip(seen_mlp_att, (rows_a, rows_b), strict=True):
+        assert torch.equal(actual.view(torch.uint16), expected[rows].view(torch.uint16))
 
 
 @pytest.mark.parametrize("mlp_quarters", [False, True])
@@ -984,3 +1365,7 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     for got, raw, sc in zip(seen_mlp_att, raw_chunks, expected_scales):
         exp = steer_attention(raw, layer_steering, sc)
         assert torch.equal(got.view(torch.uint16), exp.view(torch.uint16))
+
+
+if __name__ == "__main__":
+    _check_kda_prefill()

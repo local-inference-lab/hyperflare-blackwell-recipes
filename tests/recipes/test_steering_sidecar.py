@@ -910,6 +910,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
     target = GPUTarget("cuda", 120, 32)
     signature = {
         "InPtr": "*bf16",
+        "ReadPtr": "constexpr",
         "OutPtr": "*bf16",
         "BasisPtr": "*fp32",
         "ReadBasisPtr": "*fp32",
@@ -918,6 +919,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "StrengthPtr": "*fp32",
         "strength": "fp64",  # Whole-forward compilation may widen Python floats.
         "in_row_stride": "i32",
+        "read_row_stride": "i32",
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
         "read_basis_row_stride": "i32",
@@ -935,11 +937,15 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         (4096, 2, True, False, False),
         (4096, 3, True, False, False),
         (4096, 3, True, False, True),
+        (8192, 1, True, False, False),
+        (8192, 3, True, False, True),
     ):
         for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
             variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
             constexprs = {
+                "ReadPtr": None,
                 "HIDDEN": hidden,
+                "READ_WIDTH": hidden,
                 "RANK": rank,
                 "HAS_STRENGTH": has_strength,
                 "STRENGTH_IS_TENSOR": tensor_strength,
@@ -955,6 +961,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
             )
             compiled = triton.compile(src, target=target, options={"num_warps": 8})
             assert compiled.asm.get("ptx")
+            assert compiled.asm.get("cubin")
 
 
 @pytest.mark.parametrize("inplace", [False, True])
@@ -979,6 +986,7 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(
         (4096, 3, 1.35, False, False),
         (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False, False),
         (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), True, True),
+        (8192, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False, True),
     ):
         # Include row-strided non-contiguous x (sliced from wider stride) and explicit BF16 NaN payload
         backing = torch.randn((34, hidden), generator=g, device=dev, dtype=torch.bfloat16)

@@ -23,6 +23,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig
 from .residual import residual_coefficients
+from .steering import SteeringSidecar
 
 
 @weight_container(("wqkv", "wo", "q_norm", "k_norm"))
@@ -79,7 +80,7 @@ class LayerWeights:
     post_ffn_residual_coef: torch.Tensor
 
 
-@weight_container(("embedding", "norm", "head", "layers", "draft"))
+@weight_container(("embedding", "norm", "head", "layers", "draft", "steering"))
 @dataclass(frozen=True)
 class ModelWeights:
     config: ModelConfig
@@ -90,14 +91,19 @@ class ModelWeights:
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     draft: object | None = None
+    steering: SteeringSidecar | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+    def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None,
+             steering_sidecar=None):
         before = allocated_tensor_bytes(device)
         with transient_storage_context(core_storage), ErgoWeightLoader(
             manifest, device, shard=shard, progress=progress, draft_snapshot=draft_snapshot
         ) as loader:
             config = loader.config
+            steering = None
+            if steering_sidecar is not None:
+                steering = SteeringSidecar.load(steering_sidecar, device, config=config)
             h0, h1 = shard.partition(config.hidden)
             embedding = loader.load_tensor("tok_embeddings.weight", extent=(slice(None), slice(h0, h1)))
             if embedding.dtype != torch.float32:
@@ -128,6 +134,7 @@ class ModelWeights:
             layers=layers,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             draft=draft,
+            steering=steering,
         )
 
 

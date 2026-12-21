@@ -611,10 +611,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         if speculation is not None and speculation.markov_state is not None:
             speculation.markov_state.clear_all()
 
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
             stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
             retain_graphs=config.retain_graphs, materialize=materialize, warmup_storage=core_storage,
+            compile_options=pdl_compile_options(device),
             compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "vision", "speculative", "init", "restore", "snapshot"))
     observers = None
     if config.benchmark_selection is not None:

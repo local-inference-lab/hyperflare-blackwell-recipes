@@ -68,6 +68,7 @@ def allocate_mxfp8_activation(
     device: torch.device | str,
     *,
     allocator=None,
+    scale_mma_allocator=None,
 ) -> MXFP8Activation:
     """Allocate contiguous MXFP8 activation buffers compatible with ``QuantizedProjection``.
 
@@ -79,8 +80,9 @@ def allocate_mxfp8_activation(
     n_tokens = int(tokens)
     values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(n_tokens, int(hidden))
     make = (lambda shape, dtype: torch.empty(shape, dtype=dtype, device=device)) if allocator is None else allocator
-    scale_mma = make(mma_shape, torch.uint8)
-    if n_tokens % 128 != 0:
+    make_scale_mma = make if scale_mma_allocator is None else scale_mma_allocator
+    scale_mma = make_scale_mma(mma_shape, torch.uint8)
+    if n_tokens % 128 != 0 and scale_mma.device.type != "meta":
         scale_mma.zero_()
     return MXFP8Activation(
         values=make(values_shape, torch.float8_e4m3fn),

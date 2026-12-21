@@ -542,3 +542,67 @@ def test_fused_mxfp8_wo_respects_already_mapped_guard():
         else:
             assert torch.equal(cap[0]["page_table"], token_pt)
 
+
+def test_prepared_attention_h64_extend_disables_mg_q_angles_when_fused_mxfp8_wo(monkeypatch):
+    """64-head extend clears q_angles_present when fused_mxfp8_wo is active and preserves it otherwise."""
+    from hyperflare_recipes.components.paged_batch import Metadata
+
+    class Component(SimpleNamespace):
+        def functional(self, **kwargs):
+            return self
+
+    mla_decls: list[dict] = []
+
+    def fake_mla(query, window, win_idx, win_len, sink, attended, **kwargs):
+        q_angles = bool(kwargs.get("q_angles_present"))
+        mla_decls.append({
+            "heads": int(query.shape[1]), "mode": kwargs.get("mode"),
+            "q_angles_present": kwargs.get("q_angles_present"),
+            "mxfp8_wo_bases": kwargs.get("mxfp8_wo_bases"), "attended": attended,
+        })
+        return Component(plan=object(), uses_q_rope=lambda q=q_angles: q)
+
+    monkeypatch.setattr(ds_attention.sm103_projection, "is_sm103", lambda _dev: False)
+    for name in ("QuantizedProjection", "PreparedCompressedCacheWriter", "PreparedGroupedOutputProjection"):
+        monkeypatch.setattr(ds_attention, name, lambda *args, **kwargs: Component(plan=object()))
+    monkeypatch.setattr(ds_attention, "PreparedCompressedMLA", fake_mla)
+    monkeypatch.setattr(ds_attention, "supports_prefill_mg_q_angles", lambda: True)
+    monkeypatch.setattr(
+        ds_attention.wo_projection, "input_storage_shapes", _stub_input_storage_shapes, raising=False
+    )
+
+    tokens = 64
+    cfg = SimpleNamespace(
+        text={"compress_ratios": [0], "rms_norm_eps": 1e-20, "candidate_source_layer_id": 0},
+        source=lambda _layer: None,
+    )
+    pool = SimpleNamespace(
+        config=cfg, window=lambda _layer, draft=False: torch.zeros((2, (128 + tokens) * 528), dtype=torch.uint8),
+    )
+    rotary = SimpleNamespace(frequencies={False: torch.zeros((128, 64)), True: torch.zeros((128, 64))})
+    metadata = Metadata.allocate(tokens, 1, 4, "cpu", max_query_tokens=tokens)
+    scratch = ds_attention.AttentionScratch.allocate(tokens, 1, "cpu")
+    source = torch.zeros((tokens, 5120), dtype=torch.bfloat16)
+    weights = {
+        "qkv_a": SimpleNamespace(out_features=1792), "q_b": SimpleNamespace(out_features=64 * 512),
+        "q_norm": torch.ones(1280, dtype=torch.bfloat16), "kv_norm": torch.ones(512, dtype=torch.bfloat16),
+        "output": _fake_wo_weights(groups=8, group_width=4096), "sink": torch.zeros(64, dtype=torch.float32),
+    }
+
+    for fused_wo in (True, False):
+        mla_decls.clear()
+        monkeypatch.setattr(ds_attention, "_supports_fused_mxfp8_wo", lambda *_a, _v=fused_wo, **_kw: _v)
+        attn = ds_attention.PreparedAttention(
+            0, weights, source, scratch, metadata, pool, rotary,
+            mode="prefill", world=1, session=None, name=f"h64.{fused_wo}",
+            workspace=None, mla_compute_mode="auto",
+        )
+        assert attn._want_mxfp8_wo is False
+        assert attn.fused_mxfp8_wo is fused_wo
+        assert attn.mla_fused_q_rope is (not fused_wo)
+        assert len(mla_decls) == 1
+        assert mla_decls[0]["heads"] == 64
+        assert mla_decls[0]["mode"] == "extend"
+        assert (mla_decls[0]["mxfp8_wo_bases"] is not None) is fused_wo
+        assert (mla_decls[0]["attended"] is None) is fused_wo
+        assert mla_decls[0]["q_angles_present"] is (not fused_wo)

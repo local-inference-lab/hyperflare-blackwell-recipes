@@ -768,6 +768,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     def materialize_cache():
         pool.clear_for_preparation()
 
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(
         forwards,
         signatures,
@@ -783,6 +785,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         retain_graphs=config.retain_graphs,
         materialize=materialize_cache,
         warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
         compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"),
     )
 

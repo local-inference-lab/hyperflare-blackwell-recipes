@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .weights import HostWeightAllocator, HostWeightRegion
+
 import torch
 import torch.nn.functional as F
 
@@ -496,6 +498,39 @@ class PixtralVisionWeights:
     adapter_w_out: torch.Tensor
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
+    mapped_host_bytes: int = 0
+
+    @staticmethod
+    def _host_slab_bytes(cfg: PixtralVisionSpec, active_shard: TensorParallelShard) -> int:
+        h = cfg.hidden_size
+        inter = cfg.intermediate_size
+        m2 = cfg.patches_per_feature
+        h0, h1 = active_shard.partition(h, alignment=cfg.head_dim)
+        m0, m1 = active_shard.partition(inter)
+        local_h = h1 - h0
+        local_m = m1 - m0
+        bf16 = torch.bfloat16.itemsize
+        shapes = [
+            (h, cfg.patch_features),
+            *(
+                shape
+                for _ in range(cfg.num_hidden_layers)
+                for shape in (
+                    (3 * local_h, h),
+                    (h, local_h),
+                    (2 * local_m, h),
+                    (h, local_m),
+                )
+            ),
+            (h, h * m2),
+            (cfg.text_hidden_size, h),
+            (cfg.text_hidden_size, cfg.text_hidden_size),
+        ]
+        offset = 0
+        for shape in shapes:
+            start = ((offset + 255) // 256) * 256
+            offset = start + math.prod(shape) * bf16
+        return max(256, offset)
 
     @classmethod
     def _assemble(
@@ -508,11 +543,44 @@ class PixtralVisionWeights:
         *,
         cfg: PixtralVisionSpec,
         active_shard: TensorParallelShard,
+        host_allocator: HostWeightAllocator | None = None,
     ) -> PixtralVisionWeights:
         target_device = torch.device(device)
         before = allocated_tensor_bytes(target_device) if target_device.type == "cuda" else 0
 
+        host_region: HostWeightRegion | None = None
+        host_bytes_cpu: torch.Tensor | None = None
+        host_bytes_dev: torch.Tensor | None = None
+        host_cursor = 0
+        if host_allocator is not None:
+            slab_bytes = cls._host_slab_bytes(cfg, active_shard)
+            host_region = host_allocator("mistral5.vision_weights", (slab_bytes,), torch.uint8)
+            host_bytes_cpu = host_region.host_view.view(torch.uint8).reshape(-1)
+            host_bytes_dev = host_region.device_view.view(torch.uint8).reshape(-1)
+
+        def take_host_pair(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal host_cursor
+            assert host_bytes_cpu is not None and host_bytes_dev is not None
+            nbytes = math.prod(shape) * dtype.itemsize
+            start = ((host_cursor + 255) // 256) * 256
+            end = start + nbytes
+            if end > host_bytes_dev.numel():
+                raise ValueError(f"vision host slab overflow: {end} > {host_bytes_dev.numel()}")
+            host_cursor = end
+            return (
+                host_bytes_cpu[start:end].view(dtype).view(shape),
+                host_bytes_dev[start:end].view(dtype).view(shape),
+            )
+
         def copy_persistent(tensor: torch.Tensor) -> torch.Tensor:
+            if host_region is not None and tensor.ndim >= 2:
+                host_dst, dev_dst = take_host_pair(tuple(tensor.shape), tensor.dtype)
+                if tensor.device.type == "cpu":
+                    host_dst.copy_(tensor)
+                else:
+                    dev_dst.copy_(tensor)
+                record_numeric_tensor(dev_dst)
+                return dev_dst
             dest = persistent_empty(tuple(tensor.shape), tensor.dtype, target_device)
             dest.copy_(tensor)
             record_numeric_tensor(dest)
@@ -521,6 +589,17 @@ class PixtralVisionWeights:
         def cat_persistent(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
             total_rows = sum(t.shape[0] for t in tensors)
             cols = tensors[0].shape[1]
+            if host_region is not None:
+                host_dst, dev_dst = take_host_pair((total_rows, cols), tensors[0].dtype)
+                offset = 0
+                for t in tensors:
+                    if t.device.type == "cpu":
+                        host_dst.narrow(0, offset, t.shape[0]).copy_(t)
+                    else:
+                        dev_dst.narrow(0, offset, t.shape[0]).copy_(t)
+                    offset += t.shape[0]
+                record_numeric_tensor(dev_dst)
+                return dev_dst
             dest = persistent_empty((total_rows, cols), tensors[0].dtype, target_device)
             offset = 0
             for t in tensors:
@@ -634,6 +713,7 @@ class PixtralVisionWeights:
             adapter_w_out=adapter_w_out,
             allocated_bytes=allocated,
             shard=active_shard,
+            mapped_host_bytes=0 if host_region is None else int(host_region.nbytes),
         )
 
     @classmethod
@@ -674,6 +754,7 @@ class PixtralVisionWeights:
         *,
         spec: object | None = None,
         shard: TensorParallelShard | None = None,
+        host_allocator: HostWeightAllocator | None = None,
     ) -> PixtralVisionWeights:
         """Load persistent vision weights through a DirectWeightLoader instance."""
         cfg = PixtralVisionSpec.from_config(spec)
@@ -700,7 +781,7 @@ class PixtralVisionWeights:
                 raise ValueError(f"{name}: expected local shape {local_shape}, got {tuple(tensor.shape)}")
             return tensor
 
-        return cls._assemble(read_slice, loader.device, cfg=cfg, active_shard=active_shard)
+        return cls._assemble(read_slice, loader.device, cfg=cfg, active_shard=active_shard, host_allocator=host_allocator)
 
 
 def _resolve_vision_shard_map(checkpoint_dir: Path) -> dict[str, Path]:

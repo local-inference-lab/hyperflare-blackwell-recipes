@@ -238,8 +238,18 @@ class GDPScratch:
         gated = make((tokens, output_dim), torch.bfloat16) if include_bf16_gated else None
         local_out = make((tokens, hidden), torch.bfloat16) if output is None else output
         reduced_out = local_out if world_size == 1 else make((tokens, hidden), torch.bfloat16)
+        # _gated_rms_norm_mxfp8 launches only `rows` programs and never rewrites padded
+        # M-tail rows [rows, ceil(rows / 128) * 128), so scale_mma must not alias
+        # overlay_slab (where sparse_mqa / dense_ffn can write 0xFF UE8M0 NaN bytes).
+        make_scale_mma = make if buffers is None else getattr(buffers, "dedicated_zeros", make)
         gated_mx = (
-            allocate_mxfp8_activation(tokens, output_dim, device, allocator=make)
+            allocate_mxfp8_activation(
+                tokens,
+                output_dim,
+                device,
+                allocator=make,
+                scale_mma_allocator=make_scale_mma,
+            )
             if include_mxfp8_gated
             else None
         )

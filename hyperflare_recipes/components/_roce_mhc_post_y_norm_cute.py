@@ -85,11 +85,24 @@ from b12x._lib.intrinsics.conversion import (
     ue8m0_to_output_scale,
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, st_global_v2_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    shared_ptr_to_u32,
+    st_global_v2_u32,
+)
 from b12x._lib.program_cache import program_cache, register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
+
+from hyperflare_recipes.components._l2_prefetch_cute import (
+    PREFETCH_CHUNK_BYTES,
+    cp_async_bulk_prefetch_l2,
+    globaltimer_u64,
+    ld_acquire_cta_shared_u32,
+    ld_acquire_gpu_u64,
+    st_release_cta_shared_u32,
+)
 
 from ignition.components.roce._cute_intrinsics import (
     atomic_add_relaxed_gpu_u32,
@@ -255,6 +268,121 @@ def _warp_allreduce_sum(value: Float32) -> Float32:
     return value
 
 
+@cute.jit
+def _prefetch_range_until_shared_flag(
+    base: Int64,
+    nbytes: Int64,
+    worker_id: Int32,
+    total_workers: Int32,
+    phase: Int64,
+    pace_ns: Uint64,
+    poll_done_addr: Int32,
+    t_last: Uint64,
+    has_issued: Int32,
+    done: Int32,
+) -> tuple[Int64, Uint64, Int32, Int32]:
+    """Issue paced 16 KiB TMA L2 prefetches until ``*poll_done_addr != 0``."""
+    if done == Int32(0) and nbytes >= Int64(16):
+        aligned_base = ((base + Int64(15)) >> Int64(4)) << Int64(4)
+        aligned_nbytes = (base + nbytes) - aligned_base
+        if aligned_nbytes >= Int64(16):
+            chunks = (aligned_nbytes + Int64(PREFETCH_CHUNK_BYTES - 1)) // Int64(
+                PREFETCH_CHUNK_BYTES
+            )
+            w64 = Int64(total_workers)
+            idx = Int64(worker_id) - (phase % w64)
+            if idx < Int64(0):
+                idx = idx + w64
+            while idx < chunks and done == Int32(0):
+                if has_issued != Int32(0):
+                    waiting = Int32(1)
+                    while waiting != Int32(0):
+                        if ld_acquire_cta_shared_u32(poll_done_addr) != Uint32(0):
+                            done = Int32(1)
+                            waiting = Int32(0)
+                        elif (globaltimer_u64() - t_last) >= pace_ns:
+                            waiting = Int32(0)
+                if done == Int32(0):
+                    if ld_acquire_cta_shared_u32(poll_done_addr) != Uint32(0):
+                        done = Int32(1)
+                    else:
+                        off = idx * Int64(PREFETCH_CHUNK_BYTES)
+                        rem = aligned_nbytes - off
+                        sz = (
+                            Int64(PREFETCH_CHUNK_BYTES)
+                            if rem > Int64(PREFETCH_CHUNK_BYTES)
+                            else rem
+                        )
+                        sz = (sz >> Int64(4)) << Int64(4)
+                        if sz > Int64(0):
+                            t_last = globaltimer_u64()
+                            cp_async_bulk_prefetch_l2(aligned_base + off, Uint32(sz))
+                            has_issued = Int32(1)
+                        idx = idx + w64
+            phase = phase + chunks
+    return phase, t_last, has_issued, done
+
+
+@cute.jit
+def _prefetch_range_until_ready_seq(
+    base: Int64,
+    nbytes: Int64,
+    worker_id: Int32,
+    total_workers: Int32,
+    phase: Int64,
+    pace_ns: Uint64,
+    ready_ptr: Int64,
+    seq: Uint64,
+    t_last: Uint64,
+    has_issued: Int32,
+    done: Int32,
+) -> tuple[Int64, Uint64, Int32, Int32]:
+    """Issue paced 16 KiB TMA L2 prefetches until ``*ready_ptr == seq``."""
+    if done == Int32(0) and nbytes >= Int64(16):
+        aligned_base = ((base + Int64(15)) >> Int64(4)) << Int64(4)
+        aligned_nbytes = (base + nbytes) - aligned_base
+        if aligned_nbytes >= Int64(16):
+            chunks = (aligned_nbytes + Int64(PREFETCH_CHUNK_BYTES - 1)) // Int64(
+                PREFETCH_CHUNK_BYTES
+            )
+            w64 = Int64(total_workers)
+            idx = Int64(worker_id) - (phase % w64)
+            if idx < Int64(0):
+                idx = idx + w64
+            while idx < chunks and done == Int32(0):
+                if has_issued != Int32(0):
+                    waiting = Int32(1)
+                    while waiting != Int32(0):
+                        if ld_acquire_gpu_u64(ready_ptr) == seq:
+                            done = Int32(1)
+                            waiting = Int32(0)
+                        else:
+                            now_t = globaltimer_u64()
+                            if (now_t - t_last) >= pace_ns:
+                                t_last = now_t
+                                waiting = Int32(0)
+                else:
+                    if ld_acquire_gpu_u64(ready_ptr) == seq:
+                        done = Int32(1)
+                    else:
+                        t_last = globaltimer_u64()
+                if done == Int32(0):
+                    off = idx * Int64(PREFETCH_CHUNK_BYTES)
+                    rem = aligned_nbytes - off
+                    sz = (
+                        Int64(PREFETCH_CHUNK_BYTES)
+                        if rem > Int64(PREFETCH_CHUNK_BYTES)
+                        else rem
+                    )
+                    sz = (sz >> Int64(4)) << Int64(4)
+                    if sz > Int64(0):
+                        cp_async_bulk_prefetch_l2(aligned_base + off, Uint32(sz))
+                        has_issued = Int32(1)
+                    idx = idx + w64
+            phase = phase + chunks
+    return phase, t_last, has_issued, done
+
+
 def _mhc_launch_geometry(
     hidden: int, world_size: int, hca_count: int
 ) -> tuple[int, int, int]:
@@ -282,17 +410,26 @@ def _mhc_launch_geometry(
     return packs_per_thread, pass_packs, threads
 
 
-def _mhc_grid_blocks(tokens: int, max_blocks: int) -> int:
+def _mhc_grid_blocks(
+    tokens: int,
+    max_blocks: int,
+    *,
+    has_l2_prefetch: bool = False,
+) -> int:
     """Smallest power-of-two CTA count >= ``min(tokens, max_pow2)``, at least 1.
 
     Rounding up to a power of two gives non-power-of-two verify shapes (such as
     ``tokens = 3, 5, 7``) one row per CTA instead of serializing two rows on the
     low-index CTAs, while staying compatible with power-of-two arrival counters;
     CTAs with ``bidx >= tokens`` skip data loops and participate only in arrival
-    barriers.
+    barriers (and paced TMA L2 weight prefetch when ``has_l2_prefetch`` is set,
+    expanding small-token launches up to ``min(8, max_pow2)`` blocks so 7 peer
+    CTAs stream upcoming weights into L2 during the RoCE RTT).
     """
     max_pow2 = 1 << (max(1, int(max_blocks)).bit_length() - 1)
     limit = min(max(1, int(tokens)), max_pow2)
+    if has_l2_prefetch and max_pow2 >= 2:
+        limit = max(limit, min(8, max_pow2))
     return 1 << (limit - 1).bit_length()
 
 
@@ -315,6 +452,7 @@ class RoceOneshotMhcPostYNormLaunch:
         release_dependents: bool = False,
         use_pdl: bool = True,
         wait_sinkhorn_flag: bool = False,
+        has_l2_prefetch: bool = False,
     ) -> None:
         self._world_size = int(world_size)
         self._rank = int(rank)
@@ -355,10 +493,15 @@ class RoceOneshotMhcPostYNormLaunch:
         self._use_pdl = bool(use_pdl)
         self._release_dependents = bool(release_dependents) and self._use_pdl
         self._wait_sinkhorn_flag = bool(wait_sinkhorn_flag)
+        self._has_l2_prefetch = bool(has_l2_prefetch)
         self._packs_per_thread, self._pass_packs, self._threads = _mhc_launch_geometry(
             self._hidden, self._world_size, self._hca_count
         )
         self._num_warps = self._threads // 32
+        self._poll_warps = (self._world_size * self._hca_count + 31) // 32
+        self._m1_prefetch_workers = (
+            min(8, max(0, self._num_warps - 1)) if self._poll_warps == 1 else 0
+        )
 
     @cute.jit
     def __call__(
@@ -387,6 +530,12 @@ class RoceOneshotMhcPostYNormLaunch:
         ready_ptr: Int64,
         poison_ptr: Int64,
         sinkhorn_done_flag_ptr: Int64,
+        pf0_ptr: cute.Pointer,
+        pf0_nbytes: Int64,
+        pf1_ptr: cute.Pointer,
+        pf1_nbytes: Int64,
+        pf2_ptr: cute.Pointer,
+        pf2_nbytes: Int64,
         spin_limit: Uint32,
         grid_x: Int32,
         stream: cuda.CUstream,
@@ -420,6 +569,12 @@ class RoceOneshotMhcPostYNormLaunch:
             ready_ptr,
             poison_ptr,
             sinkhorn_done_flag_ptr,
+            pf0_ptr,
+            pf0_nbytes,
+            pf1_ptr,
+            pf1_nbytes,
+            pf2_ptr,
+            pf2_nbytes,
             spin_limit,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -699,6 +854,75 @@ class RoceOneshotMhcPostYNormLaunch:
                             row_i64 * Int64(self._groups_k) + Int64(pack >> Int32(2))
                         ] = scale_byte.to(Uint8)
 
+    @cute.jit
+    def _poll_rdma_flags(
+        self,
+        tidx: Int32,
+        slot: Int64,
+        seq: Uint64,
+        flag_base: Int64,
+        ctrl_base: Int64,
+        poison_ptr: Int64,
+        spin_limit: Uint32,
+    ) -> None:
+        """Poll per-peer/per-HCA host RDMA arrival flags and latch timeout poison."""
+        if tidx < Int32(self._world_size * self._hca_count):
+            peer = tidx // Int32(self._hca_count)
+            hca = tidx - peer * Int32(self._hca_count)
+            if peer != Int32(self._rank):
+                flag_addr = flag_base + (
+                    (Int64(peer) * Int64(self._slots) + slot)
+                    * Int64(self._hca_count)
+                    + Int64(hca)
+                ) * Int64(self._flag_stride)
+                timed_out = spin_until_eq_acquire_sys_u64(
+                    flag_addr, seq, spin_limit, sleep_ns=HOST_POLL_SLEEP_NS
+                )
+                if timed_out != Uint32(0):
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                    fence_sc_sys()
+                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                    st_release_gpu_u64(poison_ptr, seq)
+
+    @cute.jit
+    def _wait_sinkhorn_done(
+        self,
+        seq: Uint64,
+        ctrl_base: Int64,
+        poison_ptr: Int64,
+        sinkhorn_done_flag_ptr: Int64,
+        spin_limit: Uint32,
+    ) -> None:
+        """Wait for the side-stream Sinkhorn done flag on thread 0 and latch timeout poison."""
+        if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
+            sinkhorn_limit = spin_limit
+            if cutlass.const_expr(_SINKHORN_SPIN_SCALE > 1):
+                max_unscaled = Uint32(0xFFFFFFFF // _SINKHORN_SPIN_SCALE)
+                if spin_limit > max_unscaled:
+                    sinkhorn_limit = Uint32(0xFFFFFFFF)
+                else:
+                    sinkhorn_limit = spin_limit * Uint32(_SINKHORN_SPIN_SCALE)
+            sinkhorn_timed_out = _spin_until_eq_acquire_gpu_u32(
+                sinkhorn_done_flag_ptr,
+                Uint32(1),
+                sinkhorn_limit,
+                sleep_ns=GPU_WAKE_SLEEP_NS,
+            )
+            if sinkhorn_timed_out == Uint32(0):
+                _st_release_gpu_u32(sinkhorn_done_flag_ptr, Uint32(0))
+            else:
+                st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(self._rank))
+                st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(0xFFFFFFFF))
+                st_relaxed_sys_u32(
+                    ctrl_base + Int64(0x0038),
+                    Uint32(ERROR_KIND_SINKHORN_TIMEOUT),
+                )
+                fence_sc_sys()
+                st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                st_release_gpu_u64(poison_ptr, seq)
+
     @cute.kernel
     def kernel(
         self,
@@ -727,6 +951,12 @@ class RoceOneshotMhcPostYNormLaunch:
         ready_ptr: Int64,
         poison_ptr: Int64,
         sinkhorn_done_flag_ptr: Int64,
+        pf0_ptr: cute.Pointer,
+        pf0_nbytes: Int64,
+        pf1_ptr: cute.Pointer,
+        pf1_nbytes: Int64,
+        pf2_ptr: cute.Pointer,
+        pf2_nbytes: Int64,
         spin_limit: Uint32,
     ) -> None:
         """Device kernel: RoCE one-shot all-reduce fused with mHC post-Y RMSNorm."""
@@ -745,6 +975,9 @@ class RoceOneshotMhcPostYNormLaunch:
         warp_sq = smem.allocate_tensor(Float32, cute.make_layout((32,)), 16)
         cta_sq = smem.allocate_tensor(Float32, cute.make_layout((1,)), 16)
         coeff_smem = smem.allocate_tensor(Float32, cute.make_layout((24,)), 16)
+        if cutlass.const_expr(self._has_l2_prefetch):
+            poll_done_smem = smem.allocate_tensor(Uint32, cute.make_layout((1,)), 16)
+            poll_done_addr = shared_ptr_to_u32(poll_done_smem.iterator)
 
         x_base = Int64(x_ptr.toint())
         addend_base = Int64(addend_ptr.toint())
@@ -790,6 +1023,9 @@ class RoceOneshotMhcPostYNormLaunch:
                                 in_words[3],
                             )
                 row += gdim
+            if cutlass.const_expr(self._has_l2_prefetch):
+                if tidx == Int32(0):
+                    st_release_cta_shared_u32(poll_done_addr, Uint32(0))
             cute.arch.sync_threads()
 
             # 2. Last arriving block writes per-slot metadata and rings doorbell.
@@ -810,76 +1046,223 @@ class RoceOneshotMhcPostYNormLaunch:
                     st_relaxed_sys_u64(ctrl_base, seq)
 
             # 3. Block 0 polls host stripe flags with polite nanosleep, then
-            #    wakes peer blocks through GPU-L2 ready_ptr.
-            if bidx == Int32(0):
-                if tidx < Int32(self._world_size * self._hca_count):
-                    peer = tidx // Int32(self._hca_count)
-                    hca = tidx - peer * Int32(self._hca_count)
-                    if peer != Int32(self._rank):
-                        flag_addr = flag_base + (
-                            (Int64(peer) * Int64(self._slots) + slot)
-                            * Int64(self._hca_count)
-                            + Int64(hca)
-                        ) * Int64(self._flag_stride)
-                        timed_out = spin_until_eq_acquire_sys_u64(
-                            flag_addr, seq, spin_limit, sleep_ns=HOST_POLL_SLEEP_NS
-                        )
-                        if timed_out != Uint32(0):
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                            st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                            fence_sc_sys()
-                            st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                            st_release_gpu_u64(poison_ptr, seq)
-                cute.arch.sync_threads()
-                if cutlass.const_expr(self._wait_sinkhorn_flag):
-                    if tidx == Int32(0):
-                        if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
-                            sinkhorn_limit = spin_limit
-                            if cutlass.const_expr(_SINKHORN_SPIN_SCALE > 1):
-                                max_unscaled = Uint32(
-                                    0xFFFFFFFF // _SINKHORN_SPIN_SCALE
-                                )
-                                if spin_limit > max_unscaled:
-                                    sinkhorn_limit = Uint32(0xFFFFFFFF)
-                                else:
-                                    sinkhorn_limit = spin_limit * Uint32(
-                                        _SINKHORN_SPIN_SCALE
-                                    )
-                            sinkhorn_timed_out = _spin_until_eq_acquire_gpu_u32(
-                                sinkhorn_done_flag_ptr,
-                                Uint32(1),
-                                sinkhorn_limit,
-                                sleep_ns=GPU_WAKE_SLEEP_NS,
-                            )
-                            if sinkhorn_timed_out == Uint32(0):
-                                _st_release_gpu_u32(sinkhorn_done_flag_ptr, Uint32(0))
-                            else:
-                                st_relaxed_sys_u32(
-                                    ctrl_base + Int64(0x0030), Uint32(self._rank)
-                                )
-                                st_relaxed_sys_u32(
-                                    ctrl_base + Int64(0x0034), Uint32(0xFFFFFFFF)
-                                )
-                                st_relaxed_sys_u32(
-                                    ctrl_base + Int64(0x0038),
-                                    Uint32(ERROR_KIND_SINKHORN_TIMEOUT),
-                                )
-                                fence_sc_sys()
-                                st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                                st_release_gpu_u64(poison_ptr, seq)
-                        if gdim != Int32(1):
-                            st_release_gpu_u64(ready_ptr, seq)
-                    cute.arch.sync_threads()
-                elif gdim != Int32(1):
-                    if tidx == Int32(0):
-                        st_release_gpu_u64(ready_ptr, seq)
-            else:
-                if tidx == Int32(0):
-                    spin_until_eq_acquire_gpu_u64(
-                        ready_ptr, seq, sleep_ns=GPU_WAKE_SLEEP_NS
+            #    wakes peer blocks through GPU-L2 ready_ptr. When
+            #    has_l2_prefetch is enabled, idle warps (gdim == 1) or peer
+            #    blocks (gdim >= 2) issue paced 16 KiB TMA L2 weight prefetches
+            #    during the poll RTT and exit as soon as RDMA (+ Sinkhorn) ends.
+            if cutlass.const_expr(not self._has_l2_prefetch):
+                if bidx == Int32(0):
+                    self._poll_rdma_flags(
+                        tidx, slot, seq, flag_base, ctrl_base, poison_ptr, spin_limit
                     )
-                cute.arch.sync_threads()
+                    cute.arch.sync_threads()
+                    if cutlass.const_expr(self._wait_sinkhorn_flag):
+                        if tidx == Int32(0):
+                            self._wait_sinkhorn_done(
+                                seq,
+                                ctrl_base,
+                                poison_ptr,
+                                sinkhorn_done_flag_ptr,
+                                spin_limit,
+                            )
+                            if gdim != Int32(1):
+                                st_release_gpu_u64(ready_ptr, seq)
+                        cute.arch.sync_threads()
+                    elif gdim != Int32(1):
+                        if tidx == Int32(0):
+                            st_release_gpu_u64(ready_ptr, seq)
+                else:
+                    if tidx == Int32(0):
+                        spin_until_eq_acquire_gpu_u64(
+                            ready_ptr, seq, sleep_ns=GPU_WAKE_SLEEP_NS
+                        )
+                    cute.arch.sync_threads()
+            else:
+                pf0_base = Int64(pf0_ptr.toint())
+                pf1_base = Int64(pf1_ptr.toint())
+                pf2_base = Int64(pf2_ptr.toint())
+                if gdim == Int32(1):
+                    if cutlass.const_expr(self._m1_prefetch_workers > 0):
+                        if warp == Int32(0):
+                            self._poll_rdma_flags(
+                                tidx,
+                                slot,
+                                seq,
+                                flag_base,
+                                ctrl_base,
+                                poison_ptr,
+                                spin_limit,
+                            )
+                            cute.arch.sync_warp()
+                            if cutlass.const_expr(self._wait_sinkhorn_flag):
+                                if tidx == Int32(0):
+                                    self._wait_sinkhorn_done(
+                                        seq,
+                                        ctrl_base,
+                                        poison_ptr,
+                                        sinkhorn_done_flag_ptr,
+                                        spin_limit,
+                                    )
+                            if tidx == Int32(0):
+                                st_release_cta_shared_u32(poll_done_addr, Uint32(1))
+                        else:
+                            if lane == Int32(0) and warp <= Int32(
+                                self._m1_prefetch_workers
+                            ):
+                                worker_id = warp - Int32(1)
+                                total_workers = Int32(self._m1_prefetch_workers)
+                                pace_ns = Uint64(
+                                    max(64, int(self._m1_prefetch_workers * 62))
+                                )
+                                t_last = Uint64(0)
+                                has_issued = Int32(0)
+                                pf_done = Int32(0)
+                                phase = Int64(0)
+                                phase, t_last, has_issued, pf_done = (
+                                    _prefetch_range_until_shared_flag(
+                                        pf0_base,
+                                        pf0_nbytes,
+                                        worker_id,
+                                        total_workers,
+                                        phase,
+                                        pace_ns,
+                                        poll_done_addr,
+                                        t_last,
+                                        has_issued,
+                                        pf_done,
+                                    )
+                                )
+                                phase, t_last, has_issued, pf_done = (
+                                    _prefetch_range_until_shared_flag(
+                                        pf1_base,
+                                        pf1_nbytes,
+                                        worker_id,
+                                        total_workers,
+                                        phase,
+                                        pace_ns,
+                                        poll_done_addr,
+                                        t_last,
+                                        has_issued,
+                                        pf_done,
+                                    )
+                                )
+                                phase, t_last, has_issued, pf_done = (
+                                    _prefetch_range_until_shared_flag(
+                                        pf2_base,
+                                        pf2_nbytes,
+                                        worker_id,
+                                        total_workers,
+                                        phase,
+                                        pace_ns,
+                                        poll_done_addr,
+                                        t_last,
+                                        has_issued,
+                                        pf_done,
+                                    )
+                                )
+                        cute.arch.sync_threads()
+                    else:
+                        self._poll_rdma_flags(
+                            tidx, slot, seq, flag_base, ctrl_base, poison_ptr, spin_limit
+                        )
+                        cute.arch.sync_threads()
+                        if cutlass.const_expr(self._wait_sinkhorn_flag):
+                            if tidx == Int32(0):
+                                self._wait_sinkhorn_done(
+                                    seq,
+                                    ctrl_base,
+                                    poison_ptr,
+                                    sinkhorn_done_flag_ptr,
+                                    spin_limit,
+                                )
+                            cute.arch.sync_threads()
+                elif bidx == Int32(0):
+                    self._poll_rdma_flags(
+                        tidx, slot, seq, flag_base, ctrl_base, poison_ptr, spin_limit
+                    )
+                    cute.arch.sync_threads()
+                    if cutlass.const_expr(self._wait_sinkhorn_flag):
+                        if tidx == Int32(0):
+                            self._wait_sinkhorn_done(
+                                seq,
+                                ctrl_base,
+                                poison_ptr,
+                                sinkhorn_done_flag_ptr,
+                                spin_limit,
+                            )
+                            st_release_gpu_u64(ready_ptr, seq)
+                        cute.arch.sync_threads()
+                    else:
+                        if tidx == Int32(0):
+                            st_release_gpu_u64(ready_ptr, seq)
+                else:
+                    active_ctas = gdim - Int32(1)
+                    warps_per_cta = Int32(8) // active_ctas
+                    if warps_per_cta < Int32(1):
+                        warps_per_cta = Int32(1)
+                    if warps_per_cta > Int32(self._num_warps):
+                        warps_per_cta = Int32(self._num_warps)
+                    if lane == Int32(0) and warp < warps_per_cta:
+                        worker_id = (bidx - Int32(1)) * warps_per_cta + warp
+                        total_workers = active_ctas * warps_per_cta
+                        pace_raw = Int64(total_workers) * Int64(62)
+                        pace_ns = Uint64(
+                            Int64(64) if pace_raw < Int64(64) else pace_raw
+                        )
+                        t_last = Uint64(0)
+                        has_issued = Int32(0)
+                        pf_done = Int32(0)
+                        phase = Int64(0)
+                        phase, t_last, has_issued, pf_done = (
+                            _prefetch_range_until_ready_seq(
+                                pf0_base,
+                                pf0_nbytes,
+                                worker_id,
+                                total_workers,
+                                phase,
+                                pace_ns,
+                                ready_ptr,
+                                seq,
+                                t_last,
+                                has_issued,
+                                pf_done,
+                            )
+                        )
+                        phase, t_last, has_issued, pf_done = (
+                            _prefetch_range_until_ready_seq(
+                                pf1_base,
+                                pf1_nbytes,
+                                worker_id,
+                                total_workers,
+                                phase,
+                                pace_ns,
+                                ready_ptr,
+                                seq,
+                                t_last,
+                                has_issued,
+                                pf_done,
+                            )
+                        )
+                        phase, t_last, has_issued, pf_done = (
+                            _prefetch_range_until_ready_seq(
+                                pf2_base,
+                                pf2_nbytes,
+                                worker_id,
+                                total_workers,
+                                phase,
+                                pace_ns,
+                                ready_ptr,
+                                seq,
+                                t_last,
+                                has_issued,
+                                pf_done,
+                            )
+                        )
+                    if tidx == Int32(0):
+                        spin_until_eq_acquire_gpu_u64(
+                            ready_ptr, seq, sleep_ns=GPU_WAKE_SLEEP_NS
+                        )
+                    cute.arch.sync_threads()
 
             # 4. Fused reduction + mHC post-Y + RMSNorm (+ optional MXFP8).
             failed = ld_relaxed_gpu_u64(poison_ptr)
@@ -958,6 +1341,7 @@ def _process_key(
     release_dependents: bool,
     use_pdl: bool,
     wait_sinkhorn_flag: bool,
+    has_l2_prefetch: bool,
     device_index: int,
 ) -> tuple[object, ...]:
     return (
@@ -974,6 +1358,7 @@ def _process_key(
         bool(release_dependents) and bool(use_pdl),
         bool(use_pdl),
         bool(wait_sinkhorn_flag),
+        bool(has_l2_prefetch),
         int(device_index),
     )
 
@@ -994,6 +1379,7 @@ def launcher_process_key(
     release_dependents: bool = False,
     use_pdl: bool = True,
     wait_sinkhorn_flag: bool = False,
+    has_l2_prefetch: bool = False,
 ) -> tuple[object, ...]:
     """Return the process-local cache key matching ``get_launcher`` arguments."""
     return _process_key(
@@ -1010,6 +1396,7 @@ def launcher_process_key(
         release_dependents,
         use_pdl,
         wait_sinkhorn_flag,
+        has_l2_prefetch,
         device_index,
     )
 
@@ -1030,6 +1417,7 @@ def is_launcher_prepared(
     release_dependents: bool = False,
     use_pdl: bool = True,
     wait_sinkhorn_flag: bool = False,
+    has_l2_prefetch: bool = False,
 ) -> bool:
     """Return whether this exact process-local fused mHC launcher is loaded."""
     return (
@@ -1048,6 +1436,7 @@ def is_launcher_prepared(
             release_dependents=release_dependents,
             use_pdl=use_pdl,
             wait_sinkhorn_flag=wait_sinkhorn_flag,
+            has_l2_prefetch=has_l2_prefetch,
         )
         in _PREPARED_LAUNCHERS
     )
@@ -1070,6 +1459,7 @@ def get_launcher(
     release_dependents: bool = False,
     use_pdl: bool = True,
     wait_sinkhorn_flag: bool = False,
+    has_l2_prefetch: bool = False,
 ) -> Callable[..., None]:
     """Compile and cache one fused RoCE one-shot + mHC post-Y RMSNorm launcher.
 
@@ -1078,13 +1468,16 @@ def get_launcher(
     ``use_pdl=True``) emits ``griddepcontrol_launch_dependents`` after the
     final CTA advances ``epoch_ptr``; ``wait_sinkhorn_flag`` waits on and
     resets a caller-owned 32-bit GPU-L2 semaphore written by a concurrent
-    Sinkhorn kernel before entering step 4.
+    Sinkhorn kernel before entering step 4; ``has_l2_prefetch`` overlaps
+    paced 16 KiB hardware TMA L2 prefetches for up to three weight ranges
+    during step 3's poll RTT.
     """
     norm_dtype_name = _normalize_norm_dtype(norm_dtype)
     norm_is_bf16 = norm_dtype_name == "bfloat16"
     use_pdl_b = bool(use_pdl)
     release_b = bool(release_dependents) and use_pdl_b
     wait_sinkhorn_b = bool(wait_sinkhorn_flag)
+    has_l2_prefetch_b = bool(has_l2_prefetch)
     process_key = launcher_process_key(
         world_size,
         rank,
@@ -1100,6 +1493,7 @@ def get_launcher(
         release_dependents=release_b,
         use_pdl=use_pdl_b,
         wait_sinkhorn_flag=wait_sinkhorn_b,
+        has_l2_prefetch=has_l2_prefetch_b,
     )
     del device_index
     launch = RoceOneshotMhcPostYNormLaunch(
@@ -1116,6 +1510,7 @@ def get_launcher(
         release_dependents=release_b,
         use_pdl=use_pdl_b,
         wait_sinkhorn_flag=wait_sinkhorn_b,
+        has_l2_prefetch=has_l2_prefetch_b,
     )
     cache_key = (
         int(world_size),
@@ -1133,6 +1528,7 @@ def get_launcher(
         wait_sinkhorn_b,
         int(HOST_POLL_SLEEP_NS),
         int(GPU_WAKE_SLEEP_NS),
+        has_l2_prefetch_b,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -1164,11 +1560,17 @@ def get_launcher(
         Int64(16),
         Int64(16),
         Int64(16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        Int64(0),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        Int64(0),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        Int64(0),
         Uint32(1),
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.oneshot_mhc_post_y_norm", 3, cache_key
+            "comm.roce.oneshot_mhc_post_y_norm", 6, cache_key
         ),
     )
 
@@ -1200,6 +1602,12 @@ def get_launcher(
         a_values_address: int = 0,
         a_scales_address: int = 0,
         sinkhorn_done_flag_address: int = 0,
+        pf0_address: int = 0,
+        pf0_nbytes: int = 0,
+        pf1_address: int = 0,
+        pf1_nbytes: int = 0,
+        pf2_address: int = 0,
+        pf2_nbytes: int = 0,
     ) -> None:
         """Launch the compiled fused kernel with runtime addresses and scalars.
 
@@ -1255,6 +1663,32 @@ def get_launcher(
             raise ValueError(
                 "RoCE fused mHC launcher compiled with wait_sinkhorn_flag=False does not accept sinkhorn_done_flag_address"
             )
+        pf0_addr_i, pf0_nb_i = int(pf0_address), int(pf0_nbytes)
+        pf1_addr_i, pf1_nb_i = int(pf1_address), int(pf1_nbytes)
+        pf2_addr_i, pf2_nb_i = int(pf2_address), int(pf2_nbytes)
+        if not has_l2_prefetch_b:
+            if any(
+                v != 0
+                for v in (
+                    pf0_addr_i,
+                    pf0_nb_i,
+                    pf1_addr_i,
+                    pf1_nb_i,
+                    pf2_addr_i,
+                    pf2_nb_i,
+                )
+            ):
+                raise ValueError(
+                    "RoCE fused mHC launcher compiled with has_l2_prefetch=False does not accept prefetch ranges"
+                )
+        else:
+            for slot_idx, (p_addr, p_nb) in enumerate(
+                ((pf0_addr_i, pf0_nb_i), (pf1_addr_i, pf1_nb_i), (pf2_addr_i, pf2_nb_i))
+            ):
+                if p_nb < 0 or (p_nb > 0 and p_addr == 0):
+                    raise ValueError(
+                        f"RoCE fused mHC prefetch range {slot_idx} requires non-zero address when nbytes > 0, got ({p_addr}, {p_nb})"
+                    )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             grid_x_i + (1 if wait_sinkhorn_b else 0),
@@ -1265,6 +1699,12 @@ def get_launcher(
         eff_a_vals = int(a_values_address) if emit_mxfp8 else int(y_address)
         eff_a_scales = int(a_scales_address) if emit_mxfp8 else int(y_address)
         eff_flag = flag_addr_i if wait_sinkhorn_b else int(poison_address)
+        eff_pf0 = pf0_addr_i if (has_l2_prefetch_b and pf0_nb_i > 0) else int(x_address)
+        eff_pf1 = pf1_addr_i if (has_l2_prefetch_b and pf1_nb_i > 0) else int(x_address)
+        eff_pf2 = pf2_addr_i if (has_l2_prefetch_b and pf2_nb_i > 0) else int(x_address)
+        eff_pf0_nb = pf0_nb_i if (has_l2_prefetch_b and pf0_nb_i > 0) else 0
+        eff_pf1_nb = pf1_nb_i if (has_l2_prefetch_b and pf1_nb_i > 0) else 0
+        eff_pf2_nb = pf2_nb_i if (has_l2_prefetch_b and pf2_nb_i > 0) else 0
         raw(
             make_ptr(BFloat16, int(x_address), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(
@@ -1304,6 +1744,12 @@ def get_launcher(
             Int64(int(ready_address)),
             Int64(int(poison_address)),
             Int64(eff_flag),
+            make_ptr(Uint8, eff_pf0, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(eff_pf0_nb),
+            make_ptr(Uint8, eff_pf1, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(eff_pf1_nb),
+            make_ptr(Uint8, eff_pf2, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(eff_pf2_nb),
             Uint32(int(spin_limit)),
             Int32(int(grid_x)),
             launch_stream,

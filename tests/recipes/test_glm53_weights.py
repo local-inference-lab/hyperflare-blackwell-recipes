@@ -4,6 +4,7 @@
 
 """Bit-exact checkpoint partitioning for GLM tensor-parallel weights."""
 
+import json
 import os
 from itertools import pairwise
 from pathlib import Path
@@ -39,8 +40,6 @@ def read(manifest, name, extent=None):
 
 def declaration(manifest, prefix):
     """The checkpoint's quantization declaration of a layer prefix, or None when it declares none."""
-    import json
-
     config = json.loads((manifest.snapshot / "config.json").read_text())
     return config["quantization_config"]["quantized_layers"].get(prefix)
 
@@ -67,6 +66,45 @@ def test_loader_construction_leaves_cuda_uninitialized(manifest):
     with pytest.raises(RuntimeError, match="open GlmWeightLoader"):
         loader.load_tensor(f"{TEXT_PREFIX}.embed_tokens.weight")
     assert torch.cuda.is_initialized() == initialized
+
+
+def _attention_manifest(tmp_path, layer_types):
+    config = {
+        "model_type": "glm5_next",
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "text_config": {"first_k_dense_replace": 3, "layer_types": layer_types},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return SimpleNamespace(snapshot=tmp_path)
+
+
+@pytest.mark.parametrize("layer_types", [
+    ["linear_attention"] * 44,
+    ["indexed_attention"] * 46,
+    ["linear_attention"] * 44 + ["unknown_attention"],
+    ["linear_attention"] * 44 + ["sliding_attention"],
+    "linear_attention",
+])
+def test_glm_loader_rejects_invalid_layer_types(tmp_path, layer_types):
+    with pytest.raises(ValueError, match="layer_types"):
+        GlmWeightLoader(_attention_manifest(tmp_path, layer_types), "cpu", shard=TensorParallelShard(0, 1))
+
+
+@pytest.mark.parametrize("last_type,last_projection", [
+    ("linear_attention", "f_b_proj"), ("indexed_attention", "indexer.wq_b"),
+])
+def test_glm_loader_routes_nonperiodic_decoder_and_mtp_attention(tmp_path, last_type, last_projection):
+    # Stop at the checkpoint boundary, before any device transfer.
+    class ProjectionReader(GlmWeightLoader):
+        def load_linear(self, prefix, **kwargs):
+            raise KeyError(prefix)
+
+    kinds = ["indexed_attention"] + ["linear_attention"] * 43 + [last_type]
+    loader = ProjectionReader(_attention_manifest(tmp_path, kinds), "cpu", shard=TensorParallelShard(1, 2))
+    for layer, projection in ((0, "indexer.wq_b"), (3, "f_b_proj"), (44, last_projection), (45, "indexer.wq_b")):
+        with pytest.raises(KeyError) as exc:
+            loader.load_attention(layer)
+        assert exc.value.args == (f"{TEXT_PREFIX}.layers.{layer}.self_attn.{projection}",)
 
 
 # Routed-expert declarations of both checkpoints: the NVIDIA checkpoint's layers 3..44 declare compressed

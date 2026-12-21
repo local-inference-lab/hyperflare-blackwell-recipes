@@ -22,7 +22,12 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 from .compressed_mla import PreparedCompressedCacheWriter
 from .embedding import PreparedEmbedding
-from .linear import QuantizedProjection, UnquantizedProjection
+from .linear import (
+    QuantizedProjection,
+    UnquantizedProjection,
+    ensure_persistent_flags,
+    pack_persistent_flags,
+)
 from .markov_sampling import PreparedRowScaledFP8MarkovProjection, RowScaledFP8MarkovWeight
 from .rms_norm import PreparedRMSNorm
 from .rotary import CompressedRotary as Rotary, _angles as _rotary_angles_kernel
@@ -317,6 +322,57 @@ def _draft_kv_commit_3l_kernel(
     tl.store(dst + 512 + 15, sb15)
 
 
+def _run_dspark_context(
+    auxiliary, positions,
+    main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
+    norm_w, norm_eps, norm_plan, norm_zero_centered,
+    kv_w, kv_s, kv_gain, kv_act_scale, kv_scale_kind, kv_plan,
+    kv_norm_weights, frequencies, num_stages, eps,
+    gather_handles, gather_starts, gather_ends,
+    buffers, workspace, normalized_all, stream,
+    flags=(), flag_indices=None,
+) -> None:
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.sm103_projection import packed_out_workspace
+
+    main_flags = None if not flag_indices or flag_indices[0] < 0 else flags[flag_indices[0]]
+    kv_flags = None if not flag_indices or flag_indices[1] < 0 else flags[flag_indices[1]]
+    kinds = ("none", "multiplier", "reciprocal")
+    aux = torch.cuda.ExternalStream(stream, device=auxiliary.device)
+    aux.wait_stream(torch.cuda.current_stream(auxiliary.device))
+    with torch.cuda.stream(aux):
+        main_extra = {} if main_flags is None else {"flags": main_flags}
+        kv_extra = {} if kv_flags is None else {"flags": kv_flags}
+        if not gather_handles:
+            projected, main, kv = buffers
+            packed_out_workspace(
+                auxiliary, main_w, main_s, main_gain, main_act_scale, projected, workspace,
+                kinds[main_scale_kind], None, main_plan, "any", **main_extra,
+            )
+        else:
+            local_projected, projected, main, kv = buffers
+            packed_out_workspace(
+                auxiliary, main_w, main_s, main_gain, main_act_scale, local_projected, workspace,
+                kinds[main_scale_kind], None, main_plan, "any", **main_extra,
+            )
+            for begin, end, handle in zip(gather_starts, gather_ends, gather_handles, strict=True):
+                if handle < 0:
+                    projected[begin:end].copy_(local_projected[begin:end])
+                else:
+                    collectives._gather_columns(local_projected[begin:end], projected[begin:end], handle)
+        torch.ops.b12x.hyperconnection_grouped_rmsnorm(
+            projected, norm_w, main, norm_eps, norm_plan, norm_zero_centered,
+        )
+        packed_out_workspace(
+            main, kv_w, kv_s, kv_gain, kv_act_scale, kv, workspace,
+            kinds[kv_scale_kind], None, kv_plan, "any", **kv_extra,
+        )
+        _context_kv_norm_rope_kernel[(kv.shape[0], num_stages)](
+            kv, kv_norm_weights, positions, frequencies, normalized_all,
+            kv.stride(0), normalized_all.stride(0), normalized_all.stride(1), eps, num_warps=4,
+        )
+
+
 @torch.library.custom_op(
     "flare::start_dspark_context",
     mutates_args=("buffers", "workspace", "normalized_all"),
@@ -352,41 +408,15 @@ def _start_dspark_context(
     normalized_all: torch.Tensor,
     stream: int,
 ) -> None:
-    from hyperflare_recipes.components import collectives
-    from hyperflare_recipes.components.sm103_projection import packed_out_workspace
-
-    kinds = ("none", "multiplier", "reciprocal")
-    aux = torch.cuda.ExternalStream(stream, device=auxiliary.device)
-    aux.wait_stream(torch.cuda.current_stream(auxiliary.device))
-    with torch.cuda.stream(aux):
-        if not gather_handles:
-            projected, main, kv = buffers
-            packed_out_workspace(
-                auxiliary, main_w, main_s, main_gain, main_act_scale, projected, workspace,
-                kinds[main_scale_kind], None, main_plan, "any",
-            )
-        else:
-            local_projected, projected, main, kv = buffers
-            packed_out_workspace(
-                auxiliary, main_w, main_s, main_gain, main_act_scale, local_projected, workspace,
-                kinds[main_scale_kind], None, main_plan, "any",
-            )
-            for begin, end, handle in zip(gather_starts, gather_ends, gather_handles, strict=True):
-                if handle < 0:
-                    projected[begin:end].copy_(local_projected[begin:end])
-                else:
-                    collectives._gather_columns(local_projected[begin:end], projected[begin:end], handle)
-        torch.ops.b12x.hyperconnection_grouped_rmsnorm(
-            projected, norm_w, main, norm_eps, norm_plan, norm_zero_centered,
-        )
-        packed_out_workspace(
-            main, kv_w, kv_s, kv_gain, kv_act_scale, kv, workspace,
-            kinds[kv_scale_kind], None, kv_plan, "any",
-        )
-        _context_kv_norm_rope_kernel[(kv.shape[0], num_stages)](
-            kv, kv_norm_weights, positions, frequencies, normalized_all,
-            kv.stride(0), normalized_all.stride(0), normalized_all.stride(1), eps, num_warps=4,
-        )
+    _run_dspark_context(
+        auxiliary, positions,
+        main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
+        norm_w, norm_eps, norm_plan, norm_zero_centered,
+        kv_w, kv_s, kv_gain, kv_act_scale, kv_scale_kind, kv_plan,
+        kv_norm_weights, frequencies, num_stages, eps,
+        gather_handles, gather_starts, gather_ends,
+        buffers, workspace, normalized_all, stream,
+    )
 
 
 @_start_dspark_context.register_fake
@@ -398,6 +428,68 @@ def _fake_start_dspark_context(
     kv_norm_weights, frequencies, num_stages, eps,
     gather_handles, gather_starts, gather_ends,
     buffers, workspace, normalized_all, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_dspark_context_flags",
+    mutates_args=("buffers", "workspace", "normalized_all", "flags"),
+)
+def _start_dspark_context_flags(
+    auxiliary: torch.Tensor,
+    positions: torch.Tensor,
+    main_w: torch.Tensor,
+    main_s: torch.Tensor,
+    main_gain: torch.Tensor | None,
+    main_act_scale: torch.Tensor | None,
+    main_scale_kind: int,
+    main_plan: int,
+    norm_w: torch.Tensor,
+    norm_eps: float,
+    norm_plan: int,
+    norm_zero_centered: bool,
+    kv_w: torch.Tensor,
+    kv_s: torch.Tensor,
+    kv_gain: torch.Tensor | None,
+    kv_act_scale: torch.Tensor | None,
+    kv_scale_kind: int,
+    kv_plan: int,
+    kv_norm_weights: torch.Tensor,
+    frequencies: torch.Tensor,
+    num_stages: int,
+    eps: float,
+    gather_handles: list[int],
+    gather_starts: list[int],
+    gather_ends: list[int],
+    buffers: list[torch.Tensor],
+    workspace: torch.Tensor,
+    normalized_all: torch.Tensor,
+    flags: list[torch.Tensor],
+    flag_indices: list[int],
+    stream: int,
+) -> None:
+    _run_dspark_context(
+        auxiliary, positions,
+        main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
+        norm_w, norm_eps, norm_plan, norm_zero_centered,
+        kv_w, kv_s, kv_gain, kv_act_scale, kv_scale_kind, kv_plan,
+        kv_norm_weights, frequencies, num_stages, eps,
+        gather_handles, gather_starts, gather_ends,
+        buffers, workspace, normalized_all, stream,
+        flags=flags, flag_indices=flag_indices,
+    )
+
+
+@_start_dspark_context_flags.register_fake
+def _fake_start_dspark_context_flags(
+    auxiliary, positions,
+    main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
+    norm_w, norm_eps, norm_plan, norm_zero_centered,
+    kv_w, kv_s, kv_gain, kv_act_scale, kv_scale_kind, kv_plan,
+    kv_norm_weights, frequencies, num_stages, eps,
+    gather_handles, gather_starts, gather_ends,
+    buffers, workspace, normalized_all, flags, flag_indices, stream,
 ):
     pass
 
@@ -423,6 +515,32 @@ def _join_dspark_context(
 @_join_dspark_context.register_fake
 def _fake_join_dspark_context(
     dependency, auxiliary, positions, buffers, workspace, normalized_all, stream
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_dspark_context_flags",
+    mutates_args=("buffers", "workspace", "normalized_all", "flags"),
+)
+def _join_dspark_context_flags(
+    dependency: torch.Tensor,
+    auxiliary: torch.Tensor,
+    positions: torch.Tensor,
+    buffers: list[torch.Tensor],
+    workspace: torch.Tensor,
+    normalized_all: torch.Tensor,
+    flags: list[torch.Tensor],
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(normalized_all.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=normalized_all.device)
+    )
+
+
+@_join_dspark_context_flags.register_fake
+def _fake_join_dspark_context_flags(
+    dependency, auxiliary, positions, buffers, workspace, normalized_all, flags, stream
 ):
     pass
 
@@ -459,6 +577,43 @@ def _start_dspark_main_proj(
 def _fake_start_dspark_main_proj(
     auxiliary, main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
     local_projected, workspace, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_dspark_main_proj_flags",
+    mutates_args=("local_projected", "workspace", "flags"),
+)
+def _start_dspark_main_proj_flags(
+    auxiliary: torch.Tensor,
+    main_w: torch.Tensor,
+    main_s: torch.Tensor,
+    main_gain: torch.Tensor | None,
+    main_act_scale: torch.Tensor | None,
+    main_scale_kind: int,
+    main_plan: int,
+    local_projected: torch.Tensor,
+    workspace: torch.Tensor,
+    flags: torch.Tensor,
+    stream: int,
+) -> None:
+    from hyperflare_recipes.components.sm103_projection import packed_out_workspace
+
+    kinds = ("none", "multiplier", "reciprocal")
+    aux = torch.cuda.ExternalStream(stream, device=auxiliary.device)
+    aux.wait_stream(torch.cuda.current_stream(auxiliary.device))
+    with torch.cuda.stream(aux):
+        packed_out_workspace(
+            auxiliary, main_w, main_s, main_gain, main_act_scale, local_projected, workspace,
+            kinds[main_scale_kind], None, main_plan, "any", flags=flags,
+        )
+
+
+@_start_dspark_main_proj_flags.register_fake
+def _fake_start_dspark_main_proj_flags(
+    auxiliary, main_w, main_s, main_gain, main_act_scale, main_scale_kind, main_plan,
+    local_projected, workspace, flags, stream,
 ):
     pass
 
@@ -552,6 +707,31 @@ def _join_dspark_context_tail(
 def _fake_join_dspark_context_tail(
     counts, dependencies, auxiliary, local_projected, main_workspace,
     gathered, main_out, kv_out, kv_workspace, kv_bases, stream,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_dspark_main_proj_flags",
+    mutates_args=("local_projected", "workspace", "flags"),
+)
+def _join_dspark_main_proj_flags(
+    dependency: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    auxiliary: torch.Tensor,
+    local_projected: torch.Tensor,
+    workspace: torch.Tensor,
+    flags: torch.Tensor,
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(local_projected.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=local_projected.device)
+    )
+
+
+@_join_dspark_main_proj_flags.register_fake
+def _fake_join_dspark_main_proj_flags(
+    dependency, dependencies, auxiliary, local_projected, workspace, flags, stream
 ):
     pass
 
@@ -746,6 +926,9 @@ class PreparedContext:
         self._gather_parts = ()
         self._gather_starts = []
         self._gather_ends = []
+        self._main_flags: torch.Tensor | None = None
+        self._context_flag_tensors: list[torch.Tensor] = []
+        self._context_flag_indices: list[int] = []
         if self._overlap_supported or self._main_overlap_supported:
             from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
@@ -808,11 +991,16 @@ class PreparedContext:
         if main_bytes is None:
             main_bytes = self._main_proj_op.plan.memory_requirements().scratch_nbytes
         self._main_workspace_nbytes = max(256, ((int(main_bytes) + 255) // 256) * 256)
+        self._main_flags = ensure_persistent_flags(self._main_proj_op)
         if self._overlap_supported:
             kv_bytes = getattr(self.context_projection, "workspace_nbytes", None)
             if kv_bytes is None:
                 kv_bytes = self.context_projection.plan.memory_requirements().scratch_nbytes
             self._overlap_workspace_nbytes = max(256, ((max(int(main_bytes), int(kv_bytes)) + 255) // 256) * 256)
+            kv_flags = ensure_persistent_flags(self.context_projection)
+            self._context_flag_tensors, self._context_flag_indices = pack_persistent_flags(
+                (self._main_flags, kv_flags)
+            )
             self.plans = [
                 self._main_proj_op.plan.handle,
                 self.norm.plan.handle,
@@ -903,17 +1091,32 @@ class PreparedContext:
             (num_layers, auxiliary.shape[0], 512), dtype=torch.bfloat16, device=device
         )
         gather_handles = [-1 if part.single else part.handle for part in self._gather_parts]
-        _start_dspark_context(
-            auxiliary, metadata.positions,
-            self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
-            self._main_scale_kind, self.plans[0],
-            self.norm.weight, self.norm.eps, self.plans[1], self.norm.zero_centered,
-            self._kv_weights[0], self._kv_weights[1], self._kv_gain, self._kv_act_scale,
-            self._kv_scale_kind, self.plans[2],
-            self.kv_norm_weights, self.rotary.frequencies[False], num_layers, self.eps,
-            gather_handles, self._gather_starts, self._gather_ends,
-            buffers, workspace_buf, normalized_all, self.stream_handle,
-        )
+        flag_tensors = getattr(self, "_context_flag_tensors", None)
+        if flag_tensors:
+            _start_dspark_context_flags(
+                auxiliary, metadata.positions,
+                self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
+                self._main_scale_kind, self.plans[0],
+                self.norm.weight, self.norm.eps, self.plans[1], self.norm.zero_centered,
+                self._kv_weights[0], self._kv_weights[1], self._kv_gain, self._kv_act_scale,
+                self._kv_scale_kind, self.plans[2],
+                self.kv_norm_weights, self.rotary.frequencies[False], num_layers, self.eps,
+                gather_handles, self._gather_starts, self._gather_ends,
+                buffers, workspace_buf, normalized_all,
+                flag_tensors, self._context_flag_indices, self.stream_handle,
+            )
+        else:
+            _start_dspark_context(
+                auxiliary, metadata.positions,
+                self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
+                self._main_scale_kind, self.plans[0],
+                self.norm.weight, self.norm.eps, self.plans[1], self.norm.zero_centered,
+                self._kv_weights[0], self._kv_weights[1], self._kv_gain, self._kv_act_scale,
+                self._kv_scale_kind, self.plans[2],
+                self.kv_norm_weights, self.rotary.frequencies[False], num_layers, self.eps,
+                gather_handles, self._gather_starts, self._gather_ends,
+                buffers, workspace_buf, normalized_all, self.stream_handle,
+            )
         for anchor in anchors:
             order_barrier(anchor, [normalized_all])
         return auxiliary, metadata.positions, buffers, workspace_buf, normalized_all
@@ -930,12 +1133,21 @@ class PreparedContext:
         shape, dtype = self._main_output_layout
         local_projected = torch.empty(shape, dtype=dtype, device=device)
         workspace_buf = torch.empty((self._main_workspace_nbytes,), dtype=torch.uint8, device=device)
-        _start_dspark_main_proj(
-            auxiliary,
-            self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
-            self._main_scale_kind, self.plans[0],
-            local_projected, workspace_buf, self.stream_handle,
-        )
+        main_flags = getattr(self, "_main_flags", None)
+        if main_flags is not None:
+            _start_dspark_main_proj_flags(
+                auxiliary,
+                self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
+                self._main_scale_kind, self.plans[0],
+                local_projected, workspace_buf, main_flags, self.stream_handle,
+            )
+        else:
+            _start_dspark_main_proj(
+                auxiliary,
+                self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
+                self._main_scale_kind, self.plans[0],
+                local_projected, workspace_buf, self.stream_handle,
+            )
         for anchor in anchors:
             order_barrier(anchor, [local_projected])
         return auxiliary, local_projected, workspace_buf
@@ -974,9 +1186,15 @@ class PreparedContext:
         if not self._main_overlap_supported:
             raise RuntimeError("overlapped DSpark main projection is not enabled for this configuration")
         auxiliary, local_projected, workspace_buf = state
-        _join_dspark_main_proj(
-            counts, list(dependencies), auxiliary, local_projected, workspace_buf, self.stream_handle
-        )
+        main_flags = getattr(self, "_main_flags", None)
+        if main_flags is not None:
+            _join_dspark_main_proj_flags(
+                counts, list(dependencies), auxiliary, local_projected, workspace_buf, main_flags, self.stream_handle
+            )
+        else:
+            _join_dspark_main_proj(
+                counts, list(dependencies), auxiliary, local_projected, workspace_buf, self.stream_handle
+            )
         m = metadata
         compute_slot = self.fused_commit and not self.compact
         positions = m.positions
@@ -1001,9 +1219,15 @@ class PreparedContext:
         if not self._overlap_supported:
             raise RuntimeError("overlapped DSpark context preparation is not enabled for this configuration")
         auxiliary, positions, buffers, workspace_buf, normalized_all = state
-        _join_dspark_context(
-            counts, auxiliary, positions, buffers, workspace_buf, normalized_all, self.stream_handle
-        )
+        flag_tensors = getattr(self, "_context_flag_tensors", None)
+        if flag_tensors:
+            _join_dspark_context_flags(
+                counts, auxiliary, positions, buffers, workspace_buf, normalized_all, flag_tensors, self.stream_handle
+            )
+        else:
+            _join_dspark_context(
+                counts, auxiliary, positions, buffers, workspace_buf, normalized_all, self.stream_handle
+            )
         m = metadata
         positions = m.positions
         offset = positions - m.starts[m.requests]

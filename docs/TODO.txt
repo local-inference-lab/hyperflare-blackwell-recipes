@@ -356,6 +356,13 @@
     0.5 and 1. Verify `--reuse-weights` with unchanged and replaced sidecars.
     Close when replay matches the reference and no stale weights are reused.
 
+[ ] Qualify Ergo attention and shared-expert steering on TP4, TP8 and TP16
+    for both checkpoints. Compare GPU replay and native serving with and
+    without DSpark against branch references at request scales 0, 0.5 and 1.
+    Close when disabled rows preserve their bits, active rows match the
+    reference, and replacing sidecar contents prevents stale weight and
+    forward reuse across export and prefix restore.
+
 [ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
     GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed
     TP1 and TP2 `ignition export` and TP1 `--enable-offload` native `flare run`;
@@ -368,12 +375,26 @@
     component references for mixed `steering_scale` requests at 0.0, 0.5, and
     1.0. Close when those configurations pass export and live serving checks.
 
-[ ] Implement and qualify schema-v2 `pre_o_proj` steering on GLM-5.3. Derive
-    each read width from the checkpoint layer's `block_type` (8,192 for hybrid
-    KDA and 16,384 for MLA), reuse replicated token scales without an additional
-    collective, and exercise mixed active and zero-scale requests. Close when
-    `ignition export` and native `flare run` replay pass numerical parity for
-    both KDA and MLA layers at the supported TP widths.
+[ ] Require Layer-3 qualification before admitting GLM-5.3 schema-v2
+    `pre_o_proj` steering for serving. CPU tests cover persistent offset-zero
+    head partitions, offline tests compile SM120 cubins, and single-GPU SM120
+    CUDA tests (`FLARE_RUN_CUDA_TESTS=1`) cover compiled forward reuse,
+    cross-rank `pre_o_proj` AOT rebinding, and functional dual-emit MXFP8 KDA
+    steering. Run the multi-GPU reduction tests with
+    `FLARE_RUN_TP_CUDA_TESTS=1`, plus `ignition export` on a full GLM-5.3
+    checkpoint and live `flare run` at TP1, TP2 and TP4 with mixed 0.0, 0.5
+    and 1.0 request scales. Check KDA and MLA decode, speculative verification
+    and prefill with head and row partitions. Close when replay matches
+    references accounting for BF16 partial-output rounding, disabled rows
+    preserve projection bits and scale selection adds no collective.
+
+[ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
+    Mistral 5 (`mistral5` / `nemochonk-nano`) for resident TP4 `ignition export`
+    and live `flare run` on clean `main` (and SM103/SM121 when base Mistral 5
+    hardware qualification completes); single-host SM120 resident TP1 and TP2
+    export, `--reuse-weights` rejection/reuse checks, and live 4-way mixed-batch
+    serving are verified. Close when resident TP4 (and SM103/SM121) pass export,
+    live serving parity, and weight-reuse manifest checks.
 
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
@@ -560,7 +581,7 @@
     `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
     --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
     and KLD ablation are verified on GB10).
-    
+
 [ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
     SM121, and measure live MTP mean accepted tokens per round against matched
     BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
@@ -666,12 +687,15 @@
     currently export text-only with `--language-model-only`. Close once their
     vision encoders pass HF parity and multimodal server checks.
 
-[ ] Qualify Mistral 5 (`mistral5` / `nemochonk-nano`) on declared-but-untested
-    topologies: single-host SM120 TP4 (`ignition export` and live `flare run`
-    including overlapped Shortcut MoE with cooperative SM reservation),
-    cross-node RoCE TP (`--ranks` / `ignition join`), and SM103/SM121 hardware
-    execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
-    MTP serving are qualified; see `docs/models/mistral.md`. Close once each
+[ ] Qualify Mistral 5 (`mistral5`) on declared-but-untested topologies:
+    single-host SM120 TP4 (resident) and TP2 (`--enable-offload`) for
+    `nemochonk-nano`, single-host/multi-host TP8 for `nemochonk-flash`,
+    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants, and
+    SM103/SM121 resident and tiered MoE offload execution. Single-host SM120
+    resident TP1/TP2 and TP1 tiered MoE offload for `nemochonk-nano`, plus
+    resident TP4 and TP1/TP2 tiered MoE offload for `nemochonk-flash` (text,
+    Pixtral vision, and depth-3 MTP) have passed core export and live
+    `flare run` serving; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
 
 [ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
@@ -692,3 +716,28 @@
     `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
     `flashinfer@main`, and close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
+
+[ ] Qualify default-on same-stream Triton PDL (`triton.enable_pdl=True` via
+    `hyperflare_recipes/components/pdl_compile.py`) across the remaining
+    supported architectures and compiled recipe configurations: SM103 and SM121
+    exported-core execution, MLA (`deepseek4`, `deepseek41`, `glm53`, `kimi3`,
+    `kimi31`), W4A8 (`mistral5`), and the remaining compiled recipes, multi-GPU
+    TP exports, vision graphs, and `--autotune-effort default` parity and
+    performance once the pre-existing b12x race-context issue in
+    `flashinfer/experimental/b12x/preparation/_measurement.py` is resolved.
+    SM120 `inkling-2-mini` TP1 exported-core native `flare run` serving
+    (`--autotune-effort off --language-model-only`) and SM >= 9.0 CUDA
+    `capture_forwards` programmatic-edge and replay checks are verified. Close
+    once SM103/SM121 and the remaining compiled recipe families pass
+    exported-core parity and native serving qualification.
+
+[ ] Qualify Inkling 2 Mini TP1 (1x SM120 and 1x GB10) exported cores prepared
+    with `b12x.moe.situ_moe` (default dense and `--expert-scale-compression csf`).
+    Measure matched before/after `flare run` throughput, mean accepted tokens
+    per round, logit and greedy agreement against the baseline cores, and
+    multi-length prefill sweeps beyond 8,707 tokens; reconcile
+    `scale_compressed_device_bytes["csf"]` in
+    `hyperflare_recipes/recipes/inkling2/recipe.py` against the measured
+    resident deltas for both Mini checkpoints (`inkling-2-mini` and
+    `tml-d24-varloop-research`) once recorded. Close when matched baselines and
+    accuracy results are documented in `docs/models/inkling2.md`.

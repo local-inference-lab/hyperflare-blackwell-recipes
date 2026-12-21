@@ -422,7 +422,7 @@ class MTPConfig:
             norm_strategy=norm_strategy,
             is_moe=_require_bool(raw, "is_moe", default=True),
             nope=raw.get("nope"),
-            shortcut_moe=_require_bool(raw, "shortcut_moe", default=True),
+            shortcut_moe=_require_bool(raw, "shortcut_moe", default=False),
             dsa=None if raw_dsa is None else DSAConfig.from_dict(raw_dsa),
         )
 
@@ -573,6 +573,7 @@ class Mistral5Config:
     vision: PixtralVisionConfig | None
     mtp: MTPConfig | None
     blocks: tuple[FusedBlockSpec, ...]
+    pack_mxfp4_routed_experts: bool = False
 
     @classmethod
     def load(cls, snapshot: str | Path) -> Mistral5Config:
@@ -605,11 +606,17 @@ class Mistral5Config:
         dsa = DSAConfig.from_dict(raw["dsa"])
         moe = MoEConfig.from_dict(raw["moe"])
         wide_residual = WideResidualConfig.from_dict(raw["residual"])
+        converted_raw = raw.get("converted")
+        pack_mxfp4_routed_experts = bool(
+            converted_raw.get("PackMxfp4RoutedExperts", False)
+            if isinstance(converted_raw, Mapping)
+            else False
+        )
         quant_raw = raw.get("quantization")
         quantization = (
             None
             if quant_raw is None
-            else QuantizationConfig.from_dict(quant_raw, converted=raw.get("converted"))
+            else QuantizationConfig.from_dict(quant_raw, converted=converted_raw)
         )
         vision_raw = raw.get("vision_encoder")
         vision = None if vision_raw is None else PixtralVisionConfig.from_dict(vision_raw)
@@ -643,6 +650,7 @@ class Mistral5Config:
             vision=vision,
             mtp=mtp,
             blocks=blocks,
+            pack_mxfp4_routed_experts=pack_mxfp4_routed_experts,
         )
         if cfg.n_kv_heads != 1:
             raise ValueError(f"Mistral 5 sparse MQA requires n_kv_heads=1, got {cfg.n_kv_heads}")
@@ -803,7 +811,9 @@ class Mistral5Config:
         self._add_mxfp8_linear_spec(
             specs, f"{prefix}.shared_experts.w2", self.dim, moe.shared_intermediate_dim
         )
-        packed = self.quantization is not None and self.quantization.pack_mxfp4_routed_experts
+        packed = self.pack_mxfp4_routed_experts or (
+            self.quantization is not None and self.quantization.pack_mxfp4_routed_experts
+        )
         for e in range(moe.num_experts):
             ep = f"{prefix}.experts.{e}"
             if packed:

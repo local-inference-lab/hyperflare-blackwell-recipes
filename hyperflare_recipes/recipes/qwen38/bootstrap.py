@@ -1360,11 +1360,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
         compiled_functions = {}
         def capture_catalog(*, compile_decoder, materialize=None, label="Prepare serving graphs"):
+            from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
             captured, compiled = capture_forwards(functions, signatures, session=session, device=device,
                 stream=stream, pool=graph_pool, compile_decoder=compile_decoder, materialize=materialize,
                 progress=progress, label=label, cache_root=config.kernel_cache,
                 collective=collective, coordinator=coordinator, retain_graphs=config.retain_graphs,
-                warmup_storage=core_storage)
+                warmup_storage=core_storage, compile_options=pdl_compile_options(device))
             graphs.update(captured)
             compiled_functions.clear()
             compiled_functions.update(compiled)

@@ -16,20 +16,140 @@ https://github.com/vllm-project/vllm/blob/b3c0ff75424ea9393ce2dbfd2e912bb19f7323
 Flare prepares persistent buffers and captures these operations through b12x.
 """
 
+import weakref
+
 import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from triton.runtime.jit import MockTensor
+from b12x.moe import situ_moe
 from b12x.moe.fused_moe import (
     token_outer_clear as _clear,
     token_outer_pack as _pack,
     token_outer_tasks as _tasks,
 )
+from b12x.preparation import PreparationSession, PreparedCall, plan_from_handle
 
+from ignition.preparation.scratch import planned_scratch, prime_owners
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import prepare_triton, launch_triton
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 from hyperflare_recipes.components.four_six_quantization import _quantize_block
+
+_PREPARED_SCALES: weakref.WeakKeyDictionary[
+    object, dict[tuple[int, int], tuple[object, object]]
+] = weakref.WeakKeyDictionary()
+
+
+def _register_prepared_scales(plan, s13: torch.Tensor, s2: torch.Tensor, s13_scale, s2_scale) -> None:
+    entries = _PREPARED_SCALES.get(plan)
+    if entries is None:
+        entries = {}
+        _PREPARED_SCALES[plan] = entries
+    entries[(s13.data_ptr(), s2.data_ptr())] = (s13_scale, s2_scale)
+
+
+def _prepare_scale_operand(existing, scale, exc, slab_offsets, *, has_csf: bool, is_mxfp8: bool,
+                           num_experts: int, rows: int, k: int):
+    if has_csf:
+        if exc is None or slab_offsets is None:
+            raise ValueError("CSF situ_moe requires both exception records and slab offsets")
+        record_numeric_tensor(scale)
+        record_numeric_tensor(exc)
+        record_numeric_tensor(slab_offsets)
+        if (
+            isinstance(existing, situ_moe.PreparedCsfScales)
+            and existing.fixed.data_ptr() == scale.data_ptr()
+            and existing.exceptions.data_ptr() == exc.data_ptr()
+            and existing.slab_offsets.data_ptr() == slab_offsets.data_ptr()
+            and (existing.num_experts, existing.rows, existing.cols) == (num_experts, rows, k // 16)
+        ):
+            return existing
+        return situ_moe.PreparedCsfScales(
+            fixed=scale,
+            exceptions=exc,
+            slab_offsets=slab_offsets,
+            num_experts=num_experts,
+            rows=rows,
+            cols=k // 16,
+        )
+    if is_mxfp8:
+        if (
+            isinstance(existing, situ_moe.PreparedMxfp8Scale)
+            and existing.scales.data_ptr() == scale.data_ptr()
+            and (existing.num_experts, existing.rows, existing.k) == (num_experts, rows, k)
+        ):
+            return existing
+        return situ_moe.prepare_mxfp8_scale(scale, num_experts=num_experts, rows=rows, k=k)
+    return scale
+
+
+def _resolve_runtime_scale(prepared, scale, exc, slab_offsets, *, has_csf: bool, is_mxfp8: bool):
+    if has_csf:
+        if exc is None or slab_offsets is None:
+            raise RuntimeError("CSF flare::situ_moe requires both exception records and slab offsets")
+        if (
+            isinstance(prepared, situ_moe.PreparedCsfScales)
+            and prepared.fixed.data_ptr() == scale.data_ptr()
+            and prepared.exceptions.data_ptr() == exc.data_ptr()
+            and prepared.slab_offsets.data_ptr() == slab_offsets.data_ptr()
+        ):
+            return prepared
+        raise RuntimeError(
+            "flare::situ_moe CSF scale tensors do not match any registered PreparedCsfScales descriptor"
+        )
+    if is_mxfp8:
+        if (
+            isinstance(prepared, situ_moe.PreparedMxfp8Scale)
+            and prepared.scales.data_ptr() == scale.data_ptr()
+        ):
+            return prepared
+        raise RuntimeError(
+            "flare::situ_moe MXFP8 scale tensor does not match any registered PreparedMxfp8Scale descriptor"
+        )
+    return scale
+
+
+@torch.library.custom_op("flare::situ_moe", mutates_args=("output", "scratch"))
+def _situ_moe_op(x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+                 w13: torch.Tensor, s13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+                 g13: torch.Tensor | None, g2: torch.Tensor | None,
+                 s13_exc: torch.Tensor | None, s13_slab_offsets: torch.Tensor | None,
+                 s2_exc: torch.Tensor | None, s2_slab_offsets: torch.Tensor | None,
+                 output: torch.Tensor, scratch: list[torch.Tensor], handle: int) -> None:
+    plan = plan_from_handle(handle)
+    has_csf = any(t is not None for t in (s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets))
+    is_mxfp8 = g13 is None
+    if has_csf or is_mxfp8:
+        entries = _PREPARED_SCALES.get(plan)
+        prepared_pair = None if entries is None else entries.get((s13.data_ptr(), s2.data_ptr()))
+        if prepared_pair is None:
+            raise RuntimeError(
+                "flare::situ_moe requires scale descriptors prepared and registered before execution"
+            )
+        s13_op = _resolve_runtime_scale(
+            prepared_pair[0], s13, s13_exc, s13_slab_offsets,
+            has_csf=has_csf, is_mxfp8=is_mxfp8,
+        )
+        s2_op = _resolve_runtime_scale(
+            prepared_pair[1], s2, s2_exc, s2_slab_offsets,
+            has_csf=has_csf, is_mxfp8=is_mxfp8,
+        )
+    else:
+        s13_op, s2_op = s13, s2
+    situ_moe.run(situ_moe.bind(
+        plan, scratch=scratch, x=x, ids=ids, weights=weights,
+        w13=w13, s13=s13_op, w2=w2, s2=s2_op, output=output,
+        g13=g13, g2=g2))
+
+
+@_situ_moe_op.register_fake
+def _fake_situ_moe_op(x, ids, weights, w13, s13, w2, s2, g13, g2,
+                      s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets,
+                      output, scratch, handle):
+    pass
 
 
 @triton.jit
@@ -144,14 +264,154 @@ def _gemm_tile(tokens, nvfp4):
 
 
 class PreparedSiTUExperts:
-    def __init__(self, weights, *, tokens, top_k):
+    def __init__(self, weights, *, tokens, top_k, session=None, workspace=None, name=None):
+        if (session is None) != (workspace is None):
+            raise ValueError("PreparedSiTUExperts requires both session and workspace, or neither")
         self.weights, self.tokens, self.top_k = weights, tokens, top_k
         self.hidden, self.intermediate = weights.w2.shape[1], weights.w13.shape[1] // 2
         self.experts, self.rows = weights.w2.shape[0], tokens * top_k
+        s13_exc = getattr(weights, "s13_exc", None)
+        s13_slab_offsets = getattr(weights, "s13_slab_offsets", None)
+        s2_exc = getattr(weights, "s2_exc", None)
+        s2_slab_offsets = getattr(weights, "s2_slab_offsets", None)
+        csf_fields = (s13_exc, s13_slab_offsets, s2_exc, s2_slab_offsets)
+        if any(t is not None for t in csf_fields) and not all(t is not None for t in csf_fields):
+            raise ValueError("CSF situ_moe requires s13 and s2 exception records and slab offsets")
+        self.has_csf = s13_exc is not None
+        self.plan = None
+        self._scratch_layout = None
+        fmt = "nvfp4" if weights.nvfp4 else "mxfp8"
+        device = weights.w13.device
+        can_b12x = (
+            situ_moe.is_supported(device)
+            and situ_moe.supports(
+                weight_format=fmt,
+                hidden=self.hidden,
+                intermediate=self.intermediate,
+                num_experts=self.experts,
+                top_k=top_k,
+                max_tokens=tokens,
+                has_csf=self.has_csf,
+            )
+        )
+        if can_b12x and (session is not None or self.has_csf):
+            caps = situ_moe.Caps(
+                device=device,
+                weight_format=fmt,
+                hidden=self.hidden,
+                intermediate=self.intermediate,
+                num_experts=self.experts,
+                top_k=top_k,
+                max_tokens=tokens,
+                has_csf=self.has_csf,
+            )
+            plan = situ_moe.plan(caps)
+            self.plan = plan
+            w = self.weights
+            s13_scale = _prepare_scale_operand(
+                getattr(w, "s13_prepared", None), w.s13,
+                s13_exc, s13_slab_offsets,
+                has_csf=self.has_csf, is_mxfp8=not w.nvfp4,
+                num_experts=self.experts, rows=2 * self.intermediate, k=self.hidden,
+            )
+            s2_scale = _prepare_scale_operand(
+                getattr(w, "s2_prepared", None), w.s2,
+                s2_exc, s2_slab_offsets,
+                has_csf=self.has_csf, is_mxfp8=not w.nvfp4,
+                num_experts=self.experts, rows=self.hidden, k=self.intermediate,
+            )
+            self._s13_scale = s13_scale
+            self._s2_scale = s2_scale
+            if self.has_csf or not w.nvfp4:
+                _register_prepared_scales(plan, w.s13, w.s2, s13_scale, s2_scale)
+            hidden = self.hidden
+            num_experts = self.experts
+            op_name = name or "situ_moe"
+
+            def _alloc_scratch(state):
+                specs = state.scratch_specs()
+                if workspace is not None:
+                    scratch = planned_scratch(specs, workspace)
+                    return list(scratch) if isinstance(scratch, tuple) else [scratch]
+                return [torch.empty(tuple(spec.shape), dtype=spec.dtype, device=device) for spec in specs]
+
+            def prepare_call(state):
+                scratch = _alloc_scratch(state)
+                x_ex = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+                ids_ex = torch.full((tokens, top_k), -1, dtype=torch.int32, device=device)
+                rw_ex = torch.zeros((tokens, top_k), dtype=torch.float32, device=device)
+                out_ex = torch.empty_like(x_ex)
+                binding = state.bind(
+                    plan=plan, scratch=scratch, x=x_ex, ids=ids_ex, weights=rw_ex,
+                    w13=w.w13, s13=s13_scale, w2=w.w2, s2=s2_scale, output=out_ex,
+                    g13=w.g13 if w.nvfp4 else None, g2=w.g2 if w.nvfp4 else None,
+                )
+                return PreparedCall(
+                    run=lambda: state.run(binding),
+                    owners=prime_owners(workspace, scratch, binding, x_ex, ids_ex, rw_ex, out_ex),
+                )
+
+            def benchmark_call(state):
+                from hyperflare_recipes.components.moe import RouterScratch
+                from hyperflare_recipes.fixtures.fused_moe import ExpertBenchmarkInputs
+
+                operands = benchmark_resource(
+                    active_session,
+                    ("situ_moe_inputs", op_name),
+                    lambda: ExpertBenchmarkInputs(
+                        torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device),
+                        experts=num_experts,
+                        top_k=top_k,
+                        allocate_router=RouterScratch.allocate,
+                    ),
+                )
+                scratch = _alloc_scratch(state)
+                binding = state.bind(
+                    plan=plan, scratch=scratch, x=operands.source, ids=operands.router.ids,
+                    weights=operands.router.weights, w13=w.w13, s13=s13_scale, w2=w.w2,
+                    s2=s2_scale, output=operands.output,
+                    g13=w.g13 if w.nvfp4 else None, g2=w.g2 if w.nvfp4 else None,
+                )
+                producers = operands.producers
+                return PreparedCall(
+                    run=lambda: state.run(binding),
+                    output=operands.output,
+                    produce=producers[0],
+                    benchmark_producers=producers,
+                    owners=(operands, binding, *prime_owners(workspace, scratch)),
+                )
+
+            if session is not None:
+                active_session = session
+                declare(
+                    session,
+                    (plan.request(name=op_name, prepare_call=prepare_call, benchmark_call=benchmark_call),),
+                )
+                register_finalizer(session, self._bind_scratch)
+            else:
+                local_session = PreparationSession(device=device, autotune=False, compile_workers=0)
+                active_session = local_session
+                local_session.__enter__()
+                try:
+                    local_session.prepare((
+                        plan.request(name=op_name, prepare_call=prepare_call, benchmark_call=benchmark_call),
+                    ))
+                    self._bind_scratch()
+                except BaseException:
+                    local_session.close()
+                    raise
+                self._local_session = local_session
+                weakref.finalize(self, local_session.close)
+            return
+        if self.has_csf:
+            raise RuntimeError("CSF expert scale compression requires SM120/SM121 b12x.moe.situ_moe support")
         self.bm, self.bn, self.bk, self.num_warps = _gemm_tile(tokens, weights.nvfp4)
         self.tasks = triton.cdiv(self.rows, self.bm) + self.experts
         self.programs = {}
         self._declare()
+
+    def _bind_scratch(self):
+        self._scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
 
     def _call(self, name, kernel, args, grid, **options):
         grid = (*grid, *((1,) * (3 - len(grid))))
@@ -209,4 +469,19 @@ class PreparedSiTUExperts:
         return torch.where((ids >= 0)[:, :, None], output, 0).sum(1).to(torch.bfloat16)
 
     def __call__(self, source, ids, weights):
+        if self.plan is not None:
+            if self._scratch_layout is None:
+                raise RuntimeError("prepared b12x situ_moe requires finalized preparation")
+            w = self.weights
+            output = torch.empty_like(source)
+            scratch = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self._scratch_layout]
+            _situ_moe_op(
+                source, ids, weights,
+                w.w13, w.s13, w.w2, w.s2,
+                w.g13 if w.nvfp4 else None, w.g2 if w.nvfp4 else None,
+                getattr(w, "s13_exc", None), getattr(w, "s13_slab_offsets", None),
+                getattr(w, "s2_exc", None), getattr(w, "s2_slab_offsets", None),
+                output, scratch, self.plan.handle,
+            )
+            return output
         return self._execute(source, ids, weights)

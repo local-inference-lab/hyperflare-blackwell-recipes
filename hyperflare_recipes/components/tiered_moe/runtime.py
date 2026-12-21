@@ -59,6 +59,165 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 TRELLIS_UNPACK_SCRATCH_SLOTS = 16
 
 
+def _w4a8_layout_activation(layout: Any) -> str | None:
+    outer_plan = getattr(layout, "template_outer_plan", None)
+    outer_act = getattr(outer_plan, "activation", None)
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    if outer_act is not None and getattr(outer_act, "nonlinearity", None) is not None:
+        return str(outer_act.nonlinearity)
+    if impl_plan is not None and getattr(impl_plan, "activation", None) is not None:
+        return str(impl_plan.activation)
+    return None
+
+
+def direct_pool_w4a8_slab_compatible(
+    layout: Any,
+    *,
+    hidden: int,
+    inter: int,
+    device: torch.device | str | None = None,
+    csf_resident: bool = False,
+) -> bool:
+    """Return whether a single-slab W4A8 layout supports zero-copy SM120 tiny_decode direct-pool."""
+    if csf_resident:
+        return False
+    if int(getattr(layout, "atoms_per_expert", 0)) != 0:
+        return False
+    if bool(getattr(layout, "n64_repack", False)):
+        return False
+    rep_spec = getattr(layout, "template_rep_spec", None)
+    if (
+        rep_spec is None
+        or getattr(rep_spec, "quant_mode", None) != "w4a8_mx"
+        or tuple(getattr(rep_spec, "field_names", ())) != ("w13_rp", "w2_rp", "w13_sfb", "w2_sfb")
+    ):
+        return False
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return False
+        major, _ = torch.cuda.get_device_capability(dev)
+        if major < 12:
+            return False
+    e8m0_dt = getattr(torch, "float8_e8m0fnu", None)
+    fp4_dt = getattr(torch, "float4_e2m1fn_x2", None)
+    valid_w_dts = tuple(dt for dt in (torch.uint8, torch.int32, fp4_dt) if dt is not None)
+    valid_s_dts = tuple(dt for dt in (torch.uint8, torch.int32, e8m0_dt) if dt is not None)
+    if getattr(layout, "w1_dtype", None) not in valid_w_dts or getattr(layout, "w2_dtype", None) not in valid_w_dts:
+        return False
+    if getattr(layout, "w1s_dtype", None) not in valid_s_dts or getattr(layout, "w2s_dtype", None) not in valid_s_dts:
+        return False
+    activation = _w4a8_layout_activation(layout)
+    if activation not in ("silu", "clamped_relu2"):
+        return False
+    is_gated = activation != "clamped_relu2"
+    if is_gated and direct_pool_nvfp4_w13_layout(layout) != "w31":
+        return False
+    if hidden <= 0 or inter <= 0 or hidden % 256 != 0 or inter % 32 != 0:
+        return False
+    kt13 = hidden // 128
+    inter_stride = (2 * inter) if is_gated else inter
+    nt13 = -(-inter_stride // 256)
+    kt2 = -(-inter // 128)
+    nt2 = hidden // 256
+    exp_w1 = nt13 * kt13 * 16384
+    exp_w2 = nt2 * kt2 * 16384
+    exp_w1s = nt13 * kt13 * 1024
+    exp_w2s = nt2 * kt2 * 1024
+    b_w1 = int(getattr(layout, "b_w1", 0))
+    b_w2 = int(getattr(layout, "b_w2", 0))
+    b_w1s = int(getattr(layout, "b_w1s", 0))
+    b_w2s = int(getattr(layout, "b_w2s", 0))
+    slab_bytes = int(getattr(layout, "slab_bytes", 0))
+    if (b_w1, b_w2, b_w1s, b_w2s) != (exp_w1, exp_w2, exp_w1s, exp_w2s):
+        return False
+    off_w1 = 0
+    off_w2 = b_w1
+    off_w1s = b_w1 + b_w2
+    off_w2s = b_w1 + b_w2 + b_w1s
+    if (
+        slab_bytes <= 0
+        or (slab_bytes % 256) != 0
+        or (slab_bytes % 16) != 0
+        or any((off % 16) != 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
+        or (b_w1 + b_w2 + b_w1s + b_w2s) > slab_bytes
+    ):
+        return False
+    return True
+
+
+def probe_direct_pool_w4a8_support(
+    config: TieredMoeConfig,
+    layout: ExpertSlabLayout,
+    device: torch.device | str | None,
+) -> tuple[bool, bool]:
+    """Probe SM120+ direct-pool W4A8 tiny_decode support across decode token counts.
+
+    Returns ``(any_decode_supported, all_decode_supported)`` after probing every
+    ``m`` in ``range(1, min(max_decode_tokens, 16) + 1)``.
+    ``any_decode_supported`` is True when the slab is compatible and at least one
+    probed ``m <= 16`` passes, enabling direct-pool W4A8 for supported decode
+    capacities even when ``max_decode_tokens > 16``.
+    ``all_decode_supported`` is True only when ``1 <= max_decode_tokens <= 16``
+    and every ``m`` in ``range(1, max_decode_tokens + 1)`` passes.
+    """
+    hidden = int(config.hidden_size)
+    inter = int(config.intermediate_size)
+    csf_resident = bool(getattr(layout, "csf_resident_scales", False))
+    if not direct_pool_w4a8_slab_compatible(
+        layout,
+        hidden=hidden,
+        inter=inter,
+        device=device,
+        csf_resident=csf_resident,
+    ):
+        return False, False
+    if not hasattr(fused_moe, "w4a8_tiny_decode_direct_pool_supported"):
+        return False, False
+    activation = _w4a8_layout_activation(layout)
+    if activation is None:
+        return False, False
+    outer_plan = getattr(layout, "template_outer_plan", None)
+    outer_act = getattr(outer_plan, "activation", None)
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    relu2_clamp = (
+        getattr(outer_act, "relu2_clamp_scale", None)
+        if outer_act is not None
+        else getattr(impl_plan, "relu2_clamp_scale", None)
+    )
+    swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
+    if swiglu_limit is None and outer_act is not None:
+        swiglu_limit = getattr(outer_act, "swiglu_limit", None)
+    weight_pack = (
+        "canonical_presplit"
+        if getattr(layout, "weight_pack", "standard") == "canonical_presplit"
+        else "standard"
+    )
+    max_decode = int(config.max_decode_tokens)
+    if max_decode < 1:
+        return False, False
+    probe_limit = min(max_decode, 16)
+    supported_ms = [
+        bool(
+            fused_moe.w4a8_tiny_decode_direct_pool_supported(
+                k=hidden,
+                inter=inter,
+                m=m,
+                top_k=int(config.top_k),
+                num_experts=int(config.num_experts),
+                activation=activation,
+                weight_pack=weight_pack,
+                swiglu_limit=swiglu_limit,
+                relu2_clamp_scale=relu2_clamp,
+            )
+        )
+        for m in range(1, probe_limit + 1)
+    ]
+    any_ok = any(supported_ms)
+    all_ok = max_decode <= 16 and all(supported_ms)
+    return any_ok, all_ok
+
+
 def direct_pool_nvfp4_w13_layout(layout: ExpertSlabLayout) -> str:
     """Return effective FC1 gate/up layout for direct-pool kernels ('w13' when slabs were normalized in place)."""
     impl_plan = getattr(layout, "template_impl_plan", None)
@@ -203,6 +362,25 @@ def _create_dedicated_stream(device: torch.device) -> tuple[int, Any]:
     return int(handle), handle
 
 
+def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
+    """Yield child modules/tensors inside ``weights.layers`` or ``weights.blocks`` (and optional ``weights.mtp``)."""
+    layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+    for layer in layer_containers:
+        children = (
+            layer.values() if isinstance(layer, Mapping)
+            else (vars(layer).values() if hasattr(layer, "__dict__") else ())
+        )
+        yield from children
+    if include_mtp:
+        mtp = getattr(weights, "mtp", None)
+        if mtp is not None:
+            children = (
+                mtp.values() if isinstance(mtp, Mapping)
+                else (vars(mtp).values() if hasattr(mtp, "__dict__") else ())
+            )
+            yield from children
+
+
 class TieredMoeRuntime:
     """Owns Helios AsyncTransfer pools, 3-tier GPU directory, predictors, and optional staging."""
 
@@ -232,10 +410,16 @@ class TieredMoeRuntime:
         for scales in self.layer_scales:
             scales.bind_runtime(self)
         self.router_weights = tuple(w.contiguous() for w in router_weights)
+        pred_hidden = (
+            int(self.router_weights[0].shape[1])
+            if (self.router_weights and self.router_weights[0].ndim == 2)
+            else int(config.hidden_size)
+        )
+        self.pred_hidden = pred_hidden
         use_int8_router = (
             config.predictor_mode in ("learned", "direct")
-            and config.hidden_size >= 64
-            and (config.hidden_size % 32) == 0
+            and pred_hidden >= 64
+            and (pred_hidden % 32) == 0
             and all(w.ndim == 2 and w.dtype == torch.bfloat16 for w in self.router_weights)
         )
         if use_int8_router:
@@ -275,6 +459,8 @@ class TieredMoeRuntime:
             assert isinstance(self.layout, TrellisSlabLayout)
             self.slab_bytes = 0
             self.direct_pool_nvfp4 = False
+            self.direct_pool_w4a8_decode = False
+            self.all_decode_direct_pool_w4a8 = False
             unit_bytes = 2 << 20  # 2 MiB VMM unit granularity for exact variable-rate packing
             max_units = (self.layout.total_model_bytes + unit_bytes - 1) // unit_bytes
             prep_bytes = min(
@@ -294,6 +480,9 @@ class TieredMoeRuntime:
             slab_bytes = self.layout.slab_bytes
             self.slab_bytes = int(slab_bytes)
             self.direct_pool_nvfp4 = supports_direct_pool_nvfp4(config, self.layout, self.device)
+            self.direct_pool_w4a8_decode, self.all_decode_direct_pool_w4a8 = (
+                probe_direct_pool_w4a8_support(config, self.layout, self.device)
+            )
             prep_slots = min(total_experts, max(config.s_active_max, 64))
             pool_shape = (prep_slots, slab_bytes)
             pool_units = prep_slots
@@ -435,7 +624,7 @@ class TieredMoeRuntime:
                 raw_ckpt,
                 num_layers=L,
                 num_experts=E,
-                hidden_size=config.hidden_size,
+                hidden_size=pred_hidden,
                 require_shadow_recur=(config.predictor_mode == "learned"),
             )
 
@@ -551,7 +740,7 @@ class TieredMoeRuntime:
             if torch.cuda.is_available():
                 with torch.cuda.device(self.device):
                     torch.cuda.empty_cache()
-        elif not self.direct_pool_nvfp4:
+        elif not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
             self.ensure_staging()
 
         # 6. Upload validated knapsack weights, priority order, and ShadowRecurDepthAttn / Embed-Reshaper tensors.
@@ -692,12 +881,27 @@ class TieredMoeRuntime:
         self._init_graph: Any = None
         self._closed = False
 
-    def ensure_staging(self) -> fused_moe.PreparedExperts:
+    def ensure_staging(self, *, min_slots: int | None = None) -> fused_moe.PreparedExperts:
         """Lazily allocate the shared contiguous S_max staging buffer for staged fallback paths."""
         if self.staged_experts_weights is not None:
+            if (
+                min_slots is not None
+                and self.stg_w1 is not None
+                and int(self.stg_w1.shape[0]) < int(min_slots)
+            ):
+                raise RuntimeError(
+                    f"TieredMoeRuntime staging buffer was initialized with {int(self.stg_w1.shape[0])} slots, "
+                    f"smaller than required min_slots={int(min_slots)}"
+                )
             return self.staged_experts_weights
 
-        S_max = self.config.s_active_max
+        use_prefill_only_staging = bool(
+            getattr(self, "all_decode_direct_pool_w4a8", False)
+            and self.config.max_decode_tokens <= 16
+            and (min_slots is None or int(min_slots) <= self.config.s_active_prefill)
+        )
+        base_s_max = self.config.s_active_prefill if use_prefill_only_staging else self.config.s_active_max
+        S_max = max(base_s_max, int(min_slots)) if min_slots is not None else base_s_max
         e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
 
         def _alloc_staging(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
@@ -957,19 +1161,16 @@ class TieredMoeRuntime:
     def from_weights(cls, weights: Any) -> TieredMoeRuntime | None:
         """Recover the bound runtime from any offloaded layer container held inside ``weights``."""
         offloaded_types = (OffloadedLayerScales, OffloadedTrellisLayer)
-        for layer in getattr(weights, "layers", ()):
+        layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
+        for layer in layer_containers:
             if isinstance(layer, offloaded_types) and layer.runtime is not None:
                 return layer.runtime
-            children = (
-                layer.values() if isinstance(layer, Mapping)
-                else (vars(layer).values() if hasattr(layer, "__dict__") else ())
-            )
-            for child in children:
-                if isinstance(child, offloaded_types) and child.runtime is not None:
-                    return child.runtime
-                experts = getattr(child, "experts", None)
-                if isinstance(experts, offloaded_types) and experts.runtime is not None:
-                    return experts.runtime
+        for child in _iter_layer_children(weights, include_mtp=True):
+            if isinstance(child, offloaded_types) and child.runtime is not None:
+                return child.runtime
+            experts = getattr(child, "experts", None)
+            if isinstance(experts, offloaded_types) and experts.runtime is not None:
+                return experts.runtime
         return None
 
     @property
@@ -1124,7 +1325,10 @@ class TieredMoeRuntime:
             return  # Decode / low-concurrency speculative path only.
         if (
             embedding.shape[0] == 1
-            and getattr(self, "direct_pool_nvfp4", False)
+            and (
+                getattr(self, "direct_pool_nvfp4", False)
+                or getattr(self, "direct_pool_w4a8_decode", False)
+            )
             and getattr(self, "slab_bytes", 0) < (8 << 20)
         ):
             return  # Single-token small-slab direct-pool decode skips per-token lookahead overhead.
@@ -1517,6 +1721,7 @@ class TieredMoeAttachment:
         rank: int = 0,
         world_size: int = 1,
         lcm_shards: int | None = None,
+        include_mtp: bool = False,
     ) -> TieredMoeAttachment:
         use_rank_subdir = world_size > 1 or (lcm_shards is not None and lcm_shards > 1)
         needs_extents = params is not None and (
@@ -1565,6 +1770,7 @@ class TieredMoeAttachment:
                 shared_base_dir=base_extents_dir,
                 model_tag=model_tag,
                 checkpoint_key=checkpoint_key,
+                include_mtp=bool(include_mtp),
             )
             return cls(
                 params,
@@ -1620,6 +1826,7 @@ class TieredMoeAttachment:
             shared_base_dir=base_extents_dir,
             model_tag=effective_tag,
             checkpoint_key=checkpoint_key,
+            include_mtp=bool(include_mtp),
         )
         return cls(params, cfg, TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards), kernel_cache=kernel_cache)
 
@@ -1714,17 +1921,13 @@ class TieredMoeAttachment:
             if self.slab_packer is not None:
                 from b12x.moe import fused_moe
 
-                resident: list[fused_moe.PreparedExperts] = []
-                for layer in getattr(weights, "layers", ()):
-                    children = (
-                        layer.values() if isinstance(layer, Mapping)
-                        else (vars(layer).values() if hasattr(layer, "__dict__") else ())
-                    )
-                    for child in children:
-                        experts = child if isinstance(child, fused_moe.PreparedExperts) else getattr(child, "experts", None)
-                        if isinstance(experts, fused_moe.PreparedExperts):
-                            resident.append(experts)
                 assert self.config is not None
+                include_mtp = bool(getattr(self.config, "include_mtp", False))
+                resident: list[fused_moe.PreparedExperts] = []
+                for child in _iter_layer_children(weights, include_mtp=include_mtp):
+                    experts = child if isinstance(child, fused_moe.PreparedExperts) else getattr(child, "experts", None)
+                    if isinstance(experts, fused_moe.PreparedExperts):
+                        resident.append(experts)
                 if len(resident) != self.config.num_layers:
                     raise ValueError(
                         f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
@@ -1758,19 +1961,22 @@ class TieredMoeAttachment:
                     self.slab_packer.attach_resident_layer(layer_idx, experts)
                 self.slab_packer.finalize()
             return None
+        include_mtp = bool(getattr(self.config, "include_mtp", False))
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
-        for layer in getattr(weights, "layers", ()):
-            children = vars(layer).values() if hasattr(layer, "__dict__") else ()
-            for child in children:
-                experts = getattr(child, "experts", None)
-                if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
-                    router = getattr(child, "router", None)
-                    if router is None:
-                        raise ValueError(
-                            f"offloaded MoE layer {experts.layer} container lacks a 'router' tensor"
-                        )
-                    bias = getattr(child, "correction", None)
-                    discovered.append((experts.layer, router, bias))
+        for child in _iter_layer_children(weights, include_mtp=include_mtp):
+            experts = getattr(child, "experts", None)
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
+                router = getattr(child, "router", None)
+                if router is None:
+                    router = getattr(child, "gate", None)
+                if router is None:
+                    raise ValueError(
+                        f"offloaded MoE layer {experts.layer} container lacks a 'router' or 'gate' tensor"
+                    )
+                bias = getattr(child, "correction", None)
+                if bias is None:
+                    bias = getattr(child, "router_biases", None)
+                discovered.append((experts.layer, router, bias))
         discovered.sort(key=lambda item: item[0])
         assert self.config is not None
         if len(discovered) != self.config.num_layers:

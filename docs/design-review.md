@@ -72,11 +72,20 @@ architectural invariants.
     only consumed structural frontend fields in Protobuf; bundle only tokenizer
     and chat template; clamp request distribution parameters to declared ranges
     (or defaults if absent); keep seed request-controlled.
-11. **Complete GPU optimization.** Consider compatible projection/norm fusion,
-    branch overlap, and TP vocabulary sharding while preserving strides,
-    precision, mutations, and scratch lifetimes across all capacities. Let b12x
-    autotune rather than pinning plans to hide bugs. Width-one speculative
-    execution uses decode work while keeping draft context for wider rounds.
+11. **Complete GPU optimization and cooperative-grid portability.** Consider
+    compatible projection/norm fusion, branch overlap, and TP vocabulary
+    sharding while preserving strides, precision, mutations, and scratch
+    lifetimes across all capacities. Let b12x autotune rather than pinning plans
+    to hide bugs. Width-one speculative execution uses decode work while keeping
+    draft context for wider rounds. Cooperative kernels must tolerate Helios
+    runtime grid clamping (`COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`) by
+    deriving worker or producer-consumer partitions from
+    `gridDim`/`tl.num_programs` rather than baking export-device CTA or SM
+    counts into the cubin, and must record only their true minimum SM floor in
+    `min_compute_sms`. Reserve `COOPERATIVE_GRID_POLICY_FIXED` and full-grid
+    `min_compute_sms` strictly for kernels whose algorithm cannot survive grid
+    reduction; reject any cooperative kernel that pins exported cores to a
+    single SKU's full SM count when runtime clamping works.
 12. **Real-path validation and honest evidence.** Exercise affected shapes,
     tails, inactive rows, graph transitions, cache boundaries, request
     lifecycles, and allocation stability. Comparative serving benchmarks against
@@ -130,13 +139,20 @@ runnable CPU checks.
    `tests/preparation/test_template_patches.py` with `FLARE_TEST_TEMPLATE_DIR`
    when changing chat templates or patches). Exercise production entry points
    and rejection without partial mutation; avoid source-text checks or bypassing
-   mocks.
+   mocks. Cooperative kernel changes must include CPU contract tests asserting
+   recorded `cooperative_grid_policy`, `min_compute_sms` (confirming smaller-SM
+   SKUs and Green Context partitions are not locked out), and clean fallback
+   when active SM residency falls below the kernel's minimum floor.
 2. **CUDA kernel, replay, and numerical parity tests (`FLARE_RUN_CUDA_TESTS=1`).**
    Run affected `*_cuda.py` suites, `qualify/gpu_replay.py` (including
    `--check-compiled` where deterministic), and checkpoint reference parity
    checks covering decode, chunked prefill through `>= 4,096` tokens, inactive
    rows, alternating graph variants, disposable scratch poisoning, and
-   allocation stability.
+   allocation stability. Every clampable cooperative kernel must compile once
+   and pass bit-exact or operator-contract CUDA parity across reduced launch
+   grids on that exact compiled specialization (covering smaller-SM SKU counts,
+   Green Context partition sizes, and the kernel's minimum CTA floor) with no
+   deadlocks, watchdog traps, or extra compilation.
 3. **Exported-core native serving and multi-GPU qualification.** Recipe
    execution, memory, collective, or speculative serving changes require
    `ignition export` and live `flare run CORE` validation (and

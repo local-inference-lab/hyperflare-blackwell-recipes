@@ -198,13 +198,16 @@ class UngatedMLPScratch:
         if any(type(value) is not int or value <= 0 for value in (tokens, hidden, intermediate)):
             raise ValueError("UngatedMLPScratch dimensions must be positive integers")
 
-        def make(width: int) -> torch.Tensor:
+        def make_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             if buffers is None:
-                return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
-            return buffers.zeros((tokens, width), torch.bfloat16)
+                return torch.zeros(shape, dtype=dtype, device=device)
+            return buffers.zeros(shape, dtype)
+
+        def make(width: int) -> torch.Tensor:
+            return make_tensor((tokens, width), torch.bfloat16)
 
         w2_mx = (
-            allocate_mxfp8_activation(tokens, intermediate, device)
+            allocate_mxfp8_activation(tokens, intermediate, device, allocator=make_tensor)
             if allocate_w2_mx and intermediate % 128 == 0
             else None
         )
@@ -229,7 +232,7 @@ class PreparedUngatedMLP:
     Supports MXFP8 (``MXFP8LinearWeight``) and BF16 weights, optional pre-encoded
     MXFP8 activations on ``w1`` (which require ``workspace`` to be a
     ``ScratchArena``, matching ``QuantizedProjection``), and rank-local
-    intermediate partitioning for TP1/TP2/TP4 (returning rank-local partial sums
+    intermediate partitioning for TP1/TP2/TP4/TP8 (returning rank-local partial sums
     before the caller's collective all-reduce).
     """
 

@@ -702,13 +702,25 @@ def _fake_packed_out(source, values, scales, global_scale, out, workspace, plan_
 
 
 def packed_out_workspace(source, values, scales, global_scale, activation_scale, out, workspace,
-                         global_scale_kind, stream, plan_handle, required_mode):
+                         global_scale_kind, stream, plan_handle, required_mode, flags=None):
     """Run a prepared packed projection with b12x's caller-buffer signature on any architecture."""
     if owns(plan_handle):
         if activation_scale is not None or stream is not None:
             raise ValueError("SM103 packed projections run on the current stream without an activation scale")
         run(source, values, scales, global_scale, out, workspace, plan_handle)
         return
+    if flags is not None:
+        from b12x.gemm import blockscaled
+
+        if hasattr(blockscaled, "allocate_persistent_flags"):
+            # Ensure blockscaled._ops custom ops are registered before invoking the flagged op.
+            getattr(blockscaled, "out_workspace")
+            if hasattr(torch.ops.b12x, "blockscaled_bf16_out_workspace_flags"):
+                torch.ops.b12x.blockscaled_bf16_out_workspace_flags(
+                    source, values, scales, global_scale, activation_scale, out, workspace, flags,
+                    global_scale_kind, stream, plan_handle, required_mode,
+                )
+                return
     from b12x.gemm.blockscaled import out_workspace as _out_workspace
 
     _out_workspace(source, values, scales, global_scale, activation_scale, out, workspace,
@@ -780,12 +792,26 @@ def dense_plan(query: DenseProjectionQuery, device) -> Plan:
                        materialize=PreparedDenseProjection)
 
 
-def bf16_out(source, weight, out, plan_handle):
+def bf16_out(source, weight, out, plan_handle, flags=None, workspace=None):
     """Run a prepared BF16 projection by its plan handle: FlashInfer's GEMM on SM103, b12x's GEMV elsewhere."""
     plan = plan_from_handle(plan_handle)
     if plan.component_id == DENSE_COMPONENT:
         dense_out(source, weight, out, plan_handle)
         return
+    if flags is not None:
+        from b12x.gemm import bf16_gemv
+
+        # Touch the lazy API so b12x::bf16_gemv_small_n_out*_flags ops are registered before checking.
+        getattr(bf16_gemv, "mm")
+        if (workspace is not None and workspace.numel() > 0
+                and hasattr(torch.ops.b12x, "bf16_gemv_small_n_out_workspace_flags")):
+            torch.ops.b12x.bf16_gemv_small_n_out_workspace_flags(
+                source, weight, out, workspace, flags, plan_handle, None
+            )
+            return
+        if hasattr(torch.ops.b12x, "bf16_gemv_small_n_out_flags"):
+            torch.ops.b12x.bf16_gemv_small_n_out_flags(source, weight, out, flags, plan_handle, None)
+            return
     torch.ops.b12x.bf16_gemv_small_n_out(source, weight, out, plan_handle, None)
 
 

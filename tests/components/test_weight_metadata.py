@@ -33,7 +33,7 @@ def session(device):
 
 
 @cuda
-@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4", "mxfp8", "mxfp8-online",
+@pytest.mark.parametrize("fmt", ["nvfp4", "nvfp4-bias", "mxfp4", "mxfp8", "mxfp8-online",
                                   "tensor_fp8", "block_fp8", "bf16", "batched", "grouped"])
 def test_projection_weight_storage_is_numeric(fmt):
     from b12x._lib.intrinsics.reference import swizzle_block_scale
@@ -79,26 +79,30 @@ def test_projection_weight_storage_is_numeric(fmt):
             TensorFP8Projection(source, weight, torch.empty_like(source), **options)
             planes = (packed.values, packed.scale_mma, packed.block_scale, packed.output_scale, weight.input_scale)
         else:
+            bias = None
             if fmt == "mxfp8-online":
                 weight = quantize_bf16_linear_as_mxfp8(zeros((256, 256), torch.bfloat16))
             elif fmt == "mxfp8":
                 weight = blockscaled.pack_weight(zeros((256, 256), torch.float8_e4m3fn),
                     zeros((256, 8), torch.uint8).fill_(127), recipe=fmt)
             else:
-                nv = fmt == "nvfp4"
+                nv = fmt.startswith("nvfp4")
                 scales = (torch.ones((256, 16), device=device).to(torch.float8_e4m3fn) if nv
                           else zeros((256, 8), torch.uint8).fill_(127))
                 gains = dict(global_scale=torch.ones(1, device=device), global_scale_kind="multiplier",
                              activation_global_scale=torch.ones(1, device=device)) if nv else {}
                 weight = blockscaled.pack_weight(zeros((256, 128), torch.uint8),
-                    swizzle_block_scale(scales), recipe=fmt, **gains)
-            QuantizedProjection(source, weight, torch.empty_like(source), activation_mode="auto", **options)
+                    swizzle_block_scale(scales), recipe="nvfp4" if nv else fmt, **gains)
+                if fmt == "nvfp4-bias":
+                    bias = zeros(256, torch.bfloat16)
+            QuantizedProjection(source, weight, torch.empty_like(source), activation_mode="auto",
+                                bias=bias, **options)
             if fmt.startswith("mxfp8"):
                 planes = (weight.weight.values, weight.weight.scale_rows, weight.weight.scale_mma,
                           weight.weight.values_tiled)
             else:
                 planes = (weight.values, weight.scale_mma, getattr(weight, "global_scale", None),
-                          getattr(weight, "activation_global_scale", None))
+                          getattr(weight, "activation_global_scale", None), bias)
     assert_numeric(numeric, planes)
 
 

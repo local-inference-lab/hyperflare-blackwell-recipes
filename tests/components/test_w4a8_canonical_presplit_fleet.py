@@ -13,7 +13,6 @@ import pytest
 import torch
 
 from hyperflare_recipes.components import (
-    ds41_mxfp4_megakernel as mxfp4_mega,
     moe as moe_comp,
     moe_sm103,
     weights as weights_comp,
@@ -43,13 +42,12 @@ def _make_plan(source, activation, *, inter: int = 128, scale_compression: str |
 
 def test_supports_w4a8_canonical_presplit_live_and_strict_kwarg_probe(monkeypatch) -> None:
     """Capability probe checks the b12x constant and explicit prepare_weights parameters, not **kwargs."""
-    from b12x.moe import fused_moe, persistent
+    from b12x.moe import fused_moe
     from b12x.moe._shared.kernels import w4a8 as w4a8_kernels
     from b12x.moe.fused_moe import api as fused_api, planning as fused_planning
 
     # Live flashinfer install (>= 0de296b46) exposes canonical_presplit via b12x.moe._shared.kernels.w4a8.
     assert weights_comp.supports_w4a8_canonical_presplit() is True
-    assert mxfp4_mega.supports_w4a8_canonical_presplit() is True
 
     def _var_kw(**kwargs):
         return kwargs
@@ -72,10 +70,9 @@ def test_supports_w4a8_canonical_presplit_live_and_strict_kwarg_probe(monkeypatc
     monkeypatch.setattr(fused_planning, "prepare_weights", _explicit_kw)
     assert weights_comp.supports_w4a8_canonical_presplit() is True
 
-    # Missing constant from all three modules disables support even when kwargs exist.
+    # Missing constant disables support even when kwargs exist.
     monkeypatch.delattr(w4a8_kernels, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT", raising=False)
     monkeypatch.delattr(fused_moe, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT", raising=False)
-    monkeypatch.delattr(persistent, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT", raising=False)
     assert weights_comp.supports_w4a8_canonical_presplit() is False
 
 

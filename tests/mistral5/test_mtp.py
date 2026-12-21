@@ -1572,7 +1572,7 @@ def test_mtp_quantized_draft_head_nvfp4_and_mxfp8_real_weights(mtp_bundle, fmt: 
 
     torch.cuda.synchronize(device)
     before_bytes = allocated_tensor_bytes(device)
-    draft_head = _quantize_draft_head(lm_head, fmt)
+    draft_head = _quantize_draft_head(lm_head, fmt, norm_weight=mtp_weights.norm)
     torch.cuda.synchronize(device)
     after_bytes = allocated_tensor_bytes(device)
     assert draft_head is not None

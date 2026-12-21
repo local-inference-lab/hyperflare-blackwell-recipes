@@ -314,6 +314,8 @@ class DeepSeek41Parameters(RecipeParameters):
         *,
         world_size: int | None = None,
         trellismx: bool | None = None,
+        is_sm121: bool | None = None,
+        is_roce: bool | None = None,
     ) -> DeepSeek41TP3Policy:
         """Resolve the typed SM120 / TP=1..4 (MXFP4 & TrellisMX) memory, prefill, and decode policy."""
         world = world_size if world_size is not None else (
@@ -321,7 +323,20 @@ class DeepSeek41Parameters(RecipeParameters):
         )
         gpus = () if context is None else tuple(context.gpus or ())
         is_sm103 = bool(gpus and all(gpu.capability == (10, 3) for gpu in gpus))
-        is_roce = bool(gpus and all(gpu.capability == (12, 1) for gpu in gpus))
+        resolved_sm121 = (
+            bool(gpus and all(gpu.capability == (12, 1) for gpu in gpus))
+            if is_sm121 is None
+            else bool(is_sm121)
+        )
+        if is_roce is None:
+            gpu_hosts = {
+                host
+                for gpu in gpus
+                if (host := getattr(gpu, "host", None)) is not None
+            }
+            resolved_roce = bool(self.multi_host) or len(gpu_hosts) > 1
+        else:
+            resolved_roce = bool(is_roce)
         is_trellismx = (
             bool(trellismx)
             if trellismx is not None
@@ -349,7 +364,8 @@ class DeepSeek41Parameters(RecipeParameters):
             mtp_only=bool(spec and spec.mtp_only),
             is_dfly2=bool(spec and spec.method == "dfly2"),
             is_sm103=is_sm103,
-            is_roce=is_roce,
+            is_sm121=resolved_sm121,
+            is_roce=resolved_roce,
             tiered_offload=offload_enabled,
             shared_extents=shared_extents,
             multi_tp=multi_tp,
@@ -812,10 +828,30 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if tmx_source is not None
         else ({"is_exl3": True} if is_exl3 else {})
     )
+    spans_hosts = ranks is not None and len(set(ranks.hosts)) > 1
+    plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
+    is_sm121 = (
+        bool(all(gpu.capability == (12, 1) for gpu in plan_gpus))
+        if plan_gpus
+        else None
+    )
+    param_ctx = getattr(plan, "parameter_context", None)
+    if param_ctx is None and plan_gpus:
+        param_ctx = ParameterContext(
+            recipe=getattr(plan, "recipe", None),
+            checkpoint=getattr(plan, "checkpoint", None),
+            root=plan.parameters,
+            gpus=plan_gpus,
+            world_size=plan.world_size,
+        )
+    elif param_ctx is not None and not param_ctx.gpus and plan_gpus:
+        param_ctx = replace(param_ctx, gpus=plan_gpus)
     policy = plan.parameters.resolve_policy(
-        getattr(plan, "parameter_context", None),
+        param_ctx,
         world_size=plan.world_size,
         trellismx=(tmx_source is not None),
+        is_sm121=is_sm121,
+        is_roce=spans_hosts if ranks is not None else None,
     )
     config = PreparationConfig(
         **prep_kwargs,
@@ -825,6 +861,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
         sm103=getattr(plan, "sm103", None),
+        is_sm121=is_sm121,
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
         policy=policy,
         **extra_config,

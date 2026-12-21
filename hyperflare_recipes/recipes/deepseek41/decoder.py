@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
-from functools import partial
 import inspect
 import itertools
 import math
@@ -57,22 +57,12 @@ from hyperflare_recipes.components.mhc_overlap import (
     link_fused_mhc_sublayer as _link_fused_mhc_sublayer,
     pack_mxfp8_scale_mma,
 )
-from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
-    PreparedDS41FullLayerMegakernel,
-    PreparedDS41Mxfp4Megakernel,
-    link_cute_megakernel_post_norm_layers as _link_cute_megakernel_post_norm_layers,
-)
-from hyperflare_recipes.components.ds41_trellismx_megakernel import (
-    PreparedDS41TrellisMXLayerMegakernel,
-)
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import (
     PreparedRoutedExperts,
     PreparedRouter,
     RouteRecord,
     RouterScratch,
-    record_routed_expert_tensors,
-    release_unused_csf_scale_templates,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
@@ -3196,18 +3186,12 @@ def _row_shard_roce_engram_overlap_targets(
 
 class PreparedLayer:
     hot_map = None
-    cute_megakernel = None
-    cute_megakernel_full_layer = False
-    mega_post_norm_hc = None
-    mega_post_norm_fused = False
     steering = None
     has_valid_tokens = False
     incoming_post = None
     ffn_packed_gather = False
     engram_side = None
     engram_side_consumer = None
-    engram_side_post_megakernel = None
-    engram_side_post_megakernel_consumer = None
     engram_side_stage1 = None
     engram_side_stage1_consumer = None
     engram_side_stage2 = None
@@ -3310,8 +3294,6 @@ class PreparedLayer:
         engram_gather_runtime=None,
         pace_mlp_b=False,
         encoder_only=False,
-        push_v2_peer_ptrs=None,
-        prev_full_layer_mega=False,
         next_is_engram=False,
         ffn_overlaps_roce: bool | None = None,
     ):
@@ -3597,78 +3579,6 @@ class PreparedLayer:
         self.prev_ffn_hc = None
         self.fused_mhc_runtime = None
         self.attn_hc_emit_mxfp8 = False
-        _mega_max_rows = int(decode_pol.cute_megakernel_max_rows)
-        _mega_prefill_ok = bool(
-            mode == "prefill"
-            and boundary is None
-            and tokens <= _mega_max_rows
-        )
-        _mega_enabled = bool(
-            decode_pol.use_cute_megakernel
-            and (
-                decode_pol.cute_megakernel_draft
-                if mode == "draft"
-                else (mode in ("decode", "verify") or _mega_prefill_ok)
-            )
-            and not (self.row_shard_dma or self.row_shard_roce or self.pipelined_ffn)
-            and steering is None
-        )
-        _mega_fits_full_layer = (
-            _mega_enabled
-            and bool(decode_pol.cute_megakernel_full_layer)
-            and boundary is None
-            and PreparedDS41FullLayerMegakernel.fits(
-                s.ffn_hc.normalized,
-                weights,
-                top_k=s.router.ids.shape[1],
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                swiglu_limit=text["swiglu_limit"],
-                world_size=shard.world_size,
-                allreduce_peer_ptrs=push_v2_peer_ptrs,
-                enabled=True,
-                max_rows=_mega_max_rows,
-            )
-        )
-        _mega_fits_trellis_layer = (
-            _mega_enabled
-            and not _mega_fits_full_layer
-            and bool(decode_pol.cute_megakernel_full_layer)
-            and boundary is None
-            and mode != "draft"
-            and PreparedDS41TrellisMXLayerMegakernel.fits(
-                s.ffn_hc.normalized,
-                weights,
-                top_k=s.router.ids.shape[1],
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                swiglu_limit=text["swiglu_limit"],
-                world_size=shard.world_size,
-                allreduce_peer_ptrs=push_v2_peer_ptrs,
-                enabled=True,
-                max_rows=_mega_max_rows,
-            )
-        )
-        _mega_fits_ffn = (
-            _mega_enabled
-            and not _mega_fits_full_layer
-            and not _mega_fits_trellis_layer
-            and PreparedDS41Mxfp4Megakernel.fits(
-                s.ffn_hc.normalized,
-                weights.experts,
-                top_k=s.router.ids.shape[1],
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                swiglu_limit=text["swiglu_limit"],
-                enabled=True,
-                max_rows=_mega_max_rows,
-            )
-        )
-        self.attn_fused_mhc_deferred_mega = False
-        self.cute_megakernel = None
-        self.cute_megakernel_full_layer = False
-        self.mega_post_norm_hc = None
-        self.mega_post_norm_fused = False
         if self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = (
@@ -3733,7 +3643,7 @@ class PreparedLayer:
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"), session=session, workspace=workspace, **options
             )
-            if carry and not prev_full_layer_mega and PreparedFusedMhcAllReducePostYNorm.fits(
+            if carry and PreparedFusedMhcAllReducePostYNorm.fits(
                 runtime, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype, device=source.device
             ):
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
@@ -3742,9 +3652,20 @@ class PreparedLayer:
                     runtime=runtime,
                     session=session,
                     norm_eps=text["rms_norm_eps"],
-                    has_addend=(not _mega_fits_ffn),
+                    has_addend=True,
                     release_dependents=True,
                 )
+                if (
+                    getattr(decode_pol, "roce_l2_prefetch", False)
+                    and 1 <= tokens <= 16
+                    and isinstance(weights.attention, Mapping)
+                ):
+                    from hyperflare_recipes.components._l2_prefetch_cute import (
+                        extract_linear_prefetch_tensors,
+                    )
+
+                    qkv_a_t = extract_linear_prefetch_tensors(weights.attention.get("qkv_a"))
+                    self.attn_fused_mhc.set_l2_prefetch_tensors(tuple(qkv_a_t[:2]))
         else:
             incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
             self.attention_hc = (
@@ -3877,7 +3798,6 @@ class PreparedLayer:
             pin_small_qproj=bool(decode_pol.pin_small_qproj and mode != "prefill"),
             pin_mid_qkv_norm=bool(decode_pol.pin_mid_qkv_norm and mode != "prefill"),
             a16_qkv=bool(decode_pol.a16_qkv),
-            external_tail=bool(_mega_fits_full_layer or _mega_fits_trellis_layer),
         )
         if self.split_mhc and hasattr(self.attention, "projections") and "qkv_a" in self.attention.projections:
             if self.attention_hc is not None:
@@ -5310,287 +5230,241 @@ class PreparedLayer:
             )
             self.dynamic_live_rows = use_dynamic_live_rows
             self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
-            if _mega_fits_full_layer:
+            if use_ffn_fused_mhc:
                 self.attention_reduce = None
-                self.router_projection = None
-                self.router = None
-                self.experts = None
-                record_routed_expert_tensors(weights.experts.experts)
-                if getattr(weights.experts.experts, "has_csf_blocks", False) and isinstance(workspace, ScratchArena):
-                    workspace.register_preparation_release(
-                        partial(release_unused_csf_scale_templates, weights.experts.experts)
-                    )
-                self.cute_megakernel = PreparedDS41FullLayerMegakernel(
-                    s.ffn_hc.normalized,
-                    weights,
-                    session=session,
-                    top_k=s.router.ids.shape[1],
-                    routed_scaling_factor=text["routed_scaling_factor"],
-                    swiglu_limit=text["swiglu_limit"],
-                    has_image_mask=(self.image_mask is not None),
-                    has_valid_tokens=self.has_valid_tokens,
-                    rank=getattr(shard, "rank", 0),
-                    world_size=shard.world_size,
-                    allreduce_peer_ptrs=push_v2_peer_ptrs,
-                    norm_eps=text["rms_norm_eps"],
-                    hc_eps=text["hc_eps"],
-                    score_func=text["scoring_func"],
-                    use_pdl=True,
+            elif use_padded_dma:
+                self.full_pad_tokens = tokens_pad
+                att_in = declaration_tensor(examples, "decoder.dma_pad_in", (tokens_pad, 5120), dtype, device)
+                att_out = declaration_tensor(examples, "decoder.dma_pad_out", (tokens_pad, 5120), dtype, device)
+                mlp_in, mlp_out = att_in, att_out
+                self.attention_reduce = PreparedAllReduce(
+                    att_in, att_out, runtime=runtime, coordinator=coordinator, session=session, name=name + ".attention_reduce"
                 )
-                self.cute_megakernel_full_layer = True
-                self.ffn_hc = None
-                self.shared = None
-                self.concurrent_shared = None
-                self.mlp_reduce = None
-            elif _mega_fits_trellis_layer:
-                self.attention_reduce = None
-                self.router_projection = None
-                self.router = None
-                self.experts = PreparedRoutedExperts(
-                    s.ffn_hc.normalized,
-                    weights.experts.experts,
-                    s.router.ids,
-                    s.router.weights,
-                    s.routed,
+            elif use_plain_reduce:
+                self.attention_reduce = PreparedAllReduce(
+                    s.attention.output,
+                    s.attention_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
                     session=session,
-                    name=name + ".experts",
-                    workspace=workspace,
-                    router_plan=None,
-                    reserve_sms=0 if reserve_sms is None else reserve_sms,
+                    name=name + ".attention_reduce",
+                    has_live_rows=use_dynamic_live_rows,
                 )
-                self.cute_megakernel = PreparedDS41TrellisMXLayerMegakernel(
-                    s.ffn_hc.normalized,
-                    weights,
-                    routed_experts=self.experts,
-                    session=session,
-                    top_k=s.router.ids.shape[1],
-                    routed_scaling_factor=text["routed_scaling_factor"],
-                    swiglu_limit=text["swiglu_limit"],
-                    has_image_mask=(self.image_mask is not None),
-                    has_valid_tokens=self.has_valid_tokens,
-                    rank=getattr(shard, "rank", 0),
-                    world_size=shard.world_size,
-                    allreduce_peer_ptrs=push_v2_peer_ptrs,
-                    norm_eps=text["rms_norm_eps"],
-                    hc_eps=text["hc_eps"],
-                    score_func=text["scoring_func"],
-                    use_pdl=True,
-                )
-                self.cute_megakernel_full_layer = True
-                self.ffn_hc = None
-                self.shared = None
-                self.concurrent_shared = None
-                self.mlp_reduce = None
             else:
+                self.attention_reduce = PreparedChunkedAllReduce(
+                    s.attention.output,
+                    s.attention_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".attention_reduce",
+                    has_live_rows=use_chunked_live_rows,
+                )
+                if getattr(self.attention_reduce, "dynamic_live_rows", False):
+                    self.dynamic_live_rows = True
+            self.router_projection = UnquantizedProjection(
+                s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
+            )
+            self.router = PreparedRouter(
+                s.router_logits,
+                s.router,
+                session=session,
+                name=name + ".topk",
+                score_func=text["scoring_func"],
+                renormalize=text["norm_topk_prob"],
+                routed_scaling_factor=text["routed_scaling_factor"],
+                correction_bias=weights.experts.correction,
+                image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                image_mask=self.image_mask,
+                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+            )
+            self.experts = PreparedRoutedExperts(
+                s.ffn_hc.normalized,
+                weights.experts.experts,
+                s.router.ids,
+                s.router.weights,
+                s.routed,
+                session=session,
+                name=name + ".experts",
+                workspace=workspace,
+                router_plan=self.router.plan,
+                reserve_sms=0 if reserve_sms is None else reserve_sms,
+                prequant_mxfp8=self.split_mhc,
+            )
+            if self.split_mhc:
+                ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
+                self.ffn_hc = SplitLaggedMHC(
+                    (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                    ffn_weights,
+                    session=session,
+                    workspace=workspace,
+                    experts=None if use_ffn_fused_mhc else self.experts,
+                    compile_post_y=not use_ffn_fused_mhc,
+                    **options,
+                )
                 if use_ffn_fused_mhc:
-                    self.attention_reduce = None
-                elif use_padded_dma:
-                    self.full_pad_tokens = tokens_pad
-                    att_in = declaration_tensor(examples, "decoder.dma_pad_in", (tokens_pad, 5120), dtype, device)
-                    att_out = declaration_tensor(examples, "decoder.dma_pad_out", (tokens_pad, 5120), dtype, device)
-                    mlp_in, mlp_out = att_in, att_out
-                    self.attention_reduce = PreparedAllReduce(
-                        att_in, att_out, runtime=runtime, coordinator=coordinator, session=session, name=name + ".attention_reduce"
-                    )
-                elif use_plain_reduce:
-                    self.attention_reduce = PreparedAllReduce(
-                        s.attention.output,
-                        s.attention_output,
-                        runtime=runtime,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name + ".attention_reduce",
-                        has_live_rows=use_dynamic_live_rows,
-                    )
-                else:
-                    self.attention_reduce = PreparedChunkedAllReduce(
-                        s.attention.output,
-                        s.attention_output,
-                        runtime=runtime,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name + ".attention_reduce",
-                        has_live_rows=use_chunked_live_rows,
-                    )
-                    if getattr(self.attention_reduce, "dynamic_live_rows", False):
-                        self.dynamic_live_rows = True
-                if _mega_fits_ffn:
-                    self.router_projection = None
-                    self.router = None
-                    self.experts = None
-                    record_routed_expert_tensors(weights.experts.experts)
-                    if getattr(weights.experts.experts, "has_csf_blocks", False) and isinstance(workspace, ScratchArena):
-                        workspace.register_preparation_release(
-                            partial(release_unused_csf_scale_templates, weights.experts.experts)
-                        )
-                    self.cute_megakernel = PreparedDS41Mxfp4Megakernel(
-                        s.ffn_hc.normalized,
-                        weights.experts,
-                        session=session,
-                        top_k=s.router.ids.shape[1],
-                        routed_scaling_factor=text["routed_scaling_factor"],
-                        swiglu_limit=text["swiglu_limit"],
-                        has_image_mask=(self.image_mask is not None),
-                        has_valid_tokens=self.has_valid_tokens,
-                        score_func=text["scoring_func"],
-                        use_pdl=True,
-                    )
-                else:
-                    self.router_projection = UnquantizedProjection(
-                        s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
-                    )
-                    self.router = PreparedRouter(
-                        s.router_logits,
-                        s.router,
-                        session=session,
-                        name=name + ".topk",
-                        score_func=text["scoring_func"],
-                        renormalize=text["norm_topk_prob"],
-                        routed_scaling_factor=text["routed_scaling_factor"],
-                        correction_bias=weights.experts.correction,
-                        image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
-                        image_mask=self.image_mask,
-                        num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
-                    )
-                    self.experts = PreparedRoutedExperts(
-                        s.ffn_hc.normalized,
-                        weights.experts.experts,
-                        s.router.ids,
-                        s.router.weights,
-                        s.routed,
-                        session=session,
-                        name=name + ".experts",
-                        workspace=workspace,
-                        router_plan=self.router.plan,
-                        reserve_sms=0 if reserve_sms is None else reserve_sms,
-                        prequant_mxfp8=self.split_mhc,
-                    )
-                if self.split_mhc:
-                    ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
-                    self.ffn_hc = SplitLaggedMHC(
-                        (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                    self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
+                        (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                         ffn_weights,
+                        runtime=runtime,
                         session=session,
-                        workspace=workspace,
-                        experts=None if (use_ffn_fused_mhc or self.cute_megakernel is not None) else self.experts,
-                        compile_post_y=not use_ffn_fused_mhc,
-                        **options,
+                        norm_eps=text["rms_norm_eps"],
+                        has_addend=False,
+                        release_dependents=True,
+                        early_release_dependents=False,
+                        experts=self.experts,
                     )
-                    if use_ffn_fused_mhc:
-                        self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
-                            (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                            ffn_weights,
-                            runtime=runtime,
-                            session=session,
-                            norm_eps=text["rms_norm_eps"],
-                            has_addend=False,
-                            release_dependents=True,
-                            early_release_dependents=(self.cute_megakernel is not None),
-                            experts=None if self.cute_megakernel is not None else self.experts,
-                        )
-                        _link_fused_mhc_sublayer(self.attention_hc, self.ffn_fused_mhc)
-                        self.attention_reduce = self.ffn_fused_mhc
-                        self.fused_mhc_runtime = runtime
-                else:
-                    self.ffn_hc = PreparedMHC(
-                        (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                        _mhc_weights(weights, "ffn", "ffn_norm"),
-                        s.ffn_hc,
-                        session=session,
-                        name=name + ".ffn_hc",
-                        workspace=workspace,
-                        pre_mix=s.attn_mix,
-                        pre_out=s.pre_mix,
-                        **({"in_place_post_pre": True} if tokens >= POST_PRE_INPLACE_MIN_TOKENS else {}),
-                        **options,
-                    )
-                if _mega_fits_ffn:
-                    self.shared = None
-                    self.concurrent_shared = None
-                else:
-                    self.shared = PreparedMLP(
-                        s.ffn_hc.normalized,
-                        weights.experts.shared,
-                        s.shared.gate_up,
-                        s.shared.intermediate,
-                        s.shared.output,
-                        session=session,
-                        name=name + ".shared",
-                        workspace=workspace,
-                        swiglu_limit=text["swiglu_limit"],
-                        round_silu=False,
-                        activation_mode="auto",
-                    )
-                    self.concurrent_shared = None
                     if (
-                        mode in ("decode", "verify", "draft")
-                        and s.ffn_hc.normalized.shape[0] <= 128
-                        and workspace.overlap
+                        getattr(decode_pol, "roce_l2_prefetch", False)
+                        and 1 <= tokens <= 16
+                        and weights.experts is not None
                     ):
-                        rows = s.ffn_hc.normalized.shape[0]
-                        self.concurrent_shared = ConcurrentSharedExpert(
-                            self.shared,
-                            parallel_plans=(self.router.plan, self.experts.plan),
-                            session=session,
-                            workspace=workspace,
-                            defer_launch=(rows <= 4) or (rows > 64),
+                        from hyperflare_recipes.components._l2_prefetch_cute import (
+                            extract_linear_prefetch_tensors,
                         )
-                    elif (
-                        mode == "prefill"
-                        and device.type == "cuda"
-                        and prefill_pol.prefill_shared_overlap
-                        and s.ffn_hc.normalized.shape[0] <= 128
-                        and isinstance(workspace, ScratchArena)
-                        and workspace.overlap
-                    ):
-                        from hyperflare_recipes.components import side_streams
 
-                        m128_shared_parallel = tuple(
-                            p
-                            for p in (
-                                getattr(self.ffn_hc, "plan", None),
-                                self.router_projection.plan,
-                                self.router.plan,
-                                self.experts.plan,
-                                getattr(self.experts, "scale_plan", None),
-                            )
-                            if p is not None
+                        router_t = extract_linear_prefetch_tensors(
+                            getattr(weights.experts, "router", None)
                         )
-                        self.concurrent_shared = ConcurrentSharedExpert(
-                            self.shared,
-                            parallel_plans=m128_shared_parallel,
-                            session=session,
-                            workspace=workspace,
-                            defer_launch=False,
-                            stream=side_streams.side_stream(device, "ds41-prefill-shared"),
+                        shared_w = getattr(weights.experts, "shared", None)
+                        sh_t = extract_linear_prefetch_tensors(
+                            None if shared_w is None else getattr(shared_w, "gate_up", None)
                         )
-                if use_padded_dma:
-                    self.mlp_reduce = PreparedAllReduce(
-                        mlp_in, mlp_out, runtime=runtime, coordinator=coordinator, session=session, name=name + ".mlp_reduce"
+                        self.ffn_fused_mhc.set_l2_prefetch_tensors(
+                            (*router_t[:1], *sh_t[:2])
+                        )
+                    _link_fused_mhc_sublayer(self.attention_hc, self.ffn_fused_mhc)
+                    self.attention_reduce = self.ffn_fused_mhc
+                    self.fused_mhc_runtime = runtime
+            else:
+                self.ffn_hc = PreparedMHC(
+                    (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                    _mhc_weights(weights, "ffn", "ffn_norm"),
+                    s.ffn_hc,
+                    session=session,
+                    name=name + ".ffn_hc",
+                    workspace=workspace,
+                    pre_mix=s.attn_mix,
+                    pre_out=s.pre_mix,
+                    **({"in_place_post_pre": True} if tokens >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                    **options,
+                )
+            self.shared = PreparedMLP(
+                s.ffn_hc.normalized,
+                weights.experts.shared,
+                s.shared.gate_up,
+                s.shared.intermediate,
+                s.shared.output,
+                session=session,
+                name=name + ".shared",
+                workspace=workspace,
+                swiglu_limit=text["swiglu_limit"],
+                round_silu=False,
+                activation_mode="auto",
+            )
+            self.concurrent_shared = None
+            self._split_shared_after_route = False
+            if (
+                mode in ("decode", "verify", "draft")
+                and s.ffn_hc.normalized.shape[0] <= 128
+                and workspace.overlap
+            ):
+                rows = s.ffn_hc.normalized.shape[0]
+                use_split_down = bool(decode_pol.roce_l2_prefetch and rows <= 16)
+                up_proj = getattr(self.shared, "up_projection", None)
+                sh1_out = getattr(up_proj, "out_features", 0)
+                if not isinstance(sh1_out, int) or sh1_out <= 0:
+                    sh1_out = int(s.shared.gate_up.shape[-1])
+                is_sm121_subwave_sh1 = bool(
+                    device.type == "cuda"
+                    and torch.cuda.is_available()
+                    and torch.cuda.get_device_capability(device) == (12, 1)
+                    and 1024 <= sh1_out < 1536
+                )
+                # On 48-SM SM121 TP=4 (SH1 N=1152 -> 36 CTAs at tile_n=32),
+                # launching SH1 on a low-priority side stream right after
+                # router_projection drains L2 before routed MoE evicts it
+                # while leaving 12 SMs free for _route_topk and dispatch;
+                # wider TP=3 SH1 (N=1536 -> 96 CTAs) launches after routing.
+                self._split_shared_after_route = bool(
+                    use_split_down and not is_sm121_subwave_sh1
+                )
+                decode_shared_stream = None
+                if use_split_down and device.type == "cuda" and torch.cuda.is_available():
+                    from hyperflare_recipes.components import side_streams
+
+                    cuda_dev = (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if device.index is None
+                        else device
                     )
-                elif use_plain_reduce:
-                    self.mlp_reduce = PreparedAllReduce(
-                        s.mlp_partial,
-                        s.mlp_output,
-                        runtime=runtime,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name + ".mlp_reduce",
-                        has_addend=(self.cute_megakernel is None),
-                        has_live_rows=use_dynamic_live_rows,
+                    decode_shared_stream = side_streams.side_stream(
+                        cuda_dev, "ds41-decode-shared", low_priority=True
                     )
-                else:
-                    self.mlp_reduce = PreparedChunkedAllReduce(
-                        s.mlp_partial,
-                        s.mlp_output,
-                        runtime=runtime,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name + ".mlp_reduce",
-                        has_live_rows=use_chunked_live_rows,
+                self.concurrent_shared = ConcurrentSharedExpert(
+                    self.shared,
+                    parallel_plans=(self.router.plan, self.experts.plan),
+                    session=session,
+                    workspace=workspace,
+                    defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
+                    **({"split_down": True, "stream": decode_shared_stream} if use_split_down else {}),
+                )
+            elif (
+                mode == "prefill"
+                and device.type == "cuda"
+                and prefill_pol.prefill_shared_overlap
+                and s.ffn_hc.normalized.shape[0] <= 128
+                and isinstance(workspace, ScratchArena)
+                and workspace.overlap
+            ):
+                from hyperflare_recipes.components import side_streams
+
+                m128_shared_parallel = tuple(
+                    p
+                    for p in (
+                        getattr(self.ffn_hc, "plan", None),
+                        self.router_projection.plan,
+                        self.router.plan,
+                        self.experts.plan,
+                        getattr(self.experts, "scale_plan", None),
                     )
-                    if getattr(self.mlp_reduce, "dynamic_live_rows", False):
-                        self.dynamic_live_rows = True
+                    if p is not None
+                )
+                self.concurrent_shared = ConcurrentSharedExpert(
+                    self.shared,
+                    parallel_plans=m128_shared_parallel,
+                    session=session,
+                    workspace=workspace,
+                    defer_launch=False,
+                    stream=side_streams.side_stream(device, "ds41-prefill-shared"),
+                )
+            if use_padded_dma:
+                self.mlp_reduce = PreparedAllReduce(
+                    mlp_in, mlp_out, runtime=runtime, coordinator=coordinator, session=session, name=name + ".mlp_reduce"
+                )
+            elif use_plain_reduce:
+                self.mlp_reduce = PreparedAllReduce(
+                    s.mlp_partial,
+                    s.mlp_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".mlp_reduce",
+                    has_addend=True,
+                    has_live_rows=use_dynamic_live_rows,
+                )
+            else:
+                self.mlp_reduce = PreparedChunkedAllReduce(
+                    s.mlp_partial,
+                    s.mlp_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".mlp_reduce",
+                    has_live_rows=use_chunked_live_rows,
+                )
+                if getattr(self.mlp_reduce, "dynamic_live_rows", False):
+                    self.dynamic_live_rows = True
             self.post = (
                 None
                 if defer_post
@@ -5774,8 +5648,6 @@ class PreparedLayer:
         prelaunched_engram_side=None,
         residual_handoff=None,
         has_draft_ctx: bool = False,
-        mega_out=None,
-        mega_post_norm_out=None,
         packed_engram_blk0_prefetch=None,
     ):
         run_fn = getattr(self, "_run", None)
@@ -5823,8 +5695,6 @@ class PreparedLayer:
             prelaunched_engram_side=prelaunched_engram_side,
             residual_handoff=residual_handoff,
             has_draft_ctx=has_draft_ctx,
-            mega_out=mega_out,
-            mega_post_norm_out=mega_post_norm_out,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
         )
         return incoming, next_mix, records, selection
@@ -9625,8 +9495,6 @@ class PreparedLayer:
         prelaunched_engram_side=None,
         residual_handoff=None,
         has_draft_ctx: bool = False,
-        mega_out=None,
-        mega_post_norm_out=None,
         packed_engram_blk0_prefetch=None,
     ):
         if getattr(self, "row_shard_dma", False):
@@ -9681,7 +9549,6 @@ class PreparedLayer:
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
             getattr(self, "engram_side", None) is not None
-            or getattr(self, "engram_side_post_megakernel", None) is not None
             or getattr(self, "engram_side_stage1", None) is not None
             or getattr(self, "engram_side_stage2", None) is not None
         )
@@ -9712,8 +9579,6 @@ class PreparedLayer:
                 return
             if self.engram_side is not None:
                 side = self.engram_side.start_side(anchor, metadata)
-            elif self.engram_side_post_megakernel is not None:
-                side = self.engram_side_post_megakernel.start_stage1(anchor, metadata)
             elif self.engram_side_stage1 is not None:
                 side = self.engram_side_stage1.start_stage1(anchor, metadata)
             elif self.engram_side_stage2 is not None:
@@ -9884,10 +9749,7 @@ class PreparedLayer:
                 if getattr(self, "split_mhc", False):
                     attn_fused = getattr(self, "attn_fused_mhc", None)
                     prev_ffn_hc = getattr(self, "prev_ffn_hc", None)
-                    if len(incoming) == 3 and getattr(self, "mega_post_norm_fused", False):
-                        residual, normalized, prequant_qkv_bases = incoming
-                        attn_pq_0 = attn_pq_1 = None
-                    elif (
+                    if (
                         len(incoming) == 3
                         and attn_fused is not None
                         and getattr(attn_fused, "wait_sinkhorn_flag", False)
@@ -9922,24 +9784,13 @@ class PreparedLayer:
                         residual, normalized, attn_pq_0, attn_pq_1 = attn_fused(
                             prev_routed, prev_res, prev_post, prev_comb, pre_mix=pre_mix, input_addend=prev_shared
                         )
-                    elif (
-                        len(incoming) == 4
-                        and getattr(self, "attn_fused_mhc_deferred_mega", False)
-                        and attn_fused is not None
-                    ):
-                        prev_mlp, prev_res, prev_post, prev_comb = incoming
-                        residual, normalized, attn_pq_0, attn_pq_1 = attn_fused(
-                            prev_mlp, prev_res, prev_post, prev_comb, pre_mix=pre_mix
-                        )
                     else:
                         residual, normalized, attn_pq_0, attn_pq_1 = self.attention_hc.post_y_norm(
                             *incoming, pre_mix=pre_mix, **({} if mma_pads is None else {"mma_pads": mma_pads})
                         )
                     post = comb = attn_mix = None
                     ffn_fused = getattr(self, "ffn_fused_mhc", None)
-                    if (
-                        ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False)
-                    ) or getattr(self, "cute_megakernel_full_layer", False):
+                    if ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False):
                         if isinstance(attn_pq_0, tuple):
                             sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
                         elif attn_pq_0 is not None and attn_pq_1 is not None:
@@ -9989,7 +9840,7 @@ class PreparedLayer:
                     cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
                 )
             full_wo_pad = None
-            if not pipelined_ffn and not getattr(self, "cute_megakernel_full_layer", False):
+            if not pipelined_ffn:
                 _tokens = getattr(self, "tokens", normalized.shape[0])
                 _full_pad = getattr(self, "full_pad_tokens", _tokens)
                 if _full_pad > _tokens:
@@ -10024,91 +9875,13 @@ class PreparedLayer:
                 engram_chunk = cr_engram.finish(pending_engram, attended)
                 engram_state["chunks"].append(engram_chunk)
                 att_reduce_deps = (engram_chunk,)
-        if side is not None and not (
-            self.engram_side_post_megakernel is not None
-            and self.cute_megakernel is not None
-            and self.cute_megakernel_full_layer
-        ):
+        if side is not None:
             if self.engram_side is not None:
                 engram_handoff.append(self.engram_side.finish_side(side, attended))
-            elif self.engram_side_post_megakernel is not None:
-                partial = self.engram_side_post_megakernel.finish_stage1(side, attended)
-                reduced = self.engram_side_post_megakernel.reduce_partial(partial)
-                engram_handoff.append(reduced)
-                if isinstance(reduced, torch.Tensor):
-                    att_reduce_deps = (*att_reduce_deps, reduced)
             elif self.engram_side_stage1 is not None:
                 engram_stage1_handoff.append(self.engram_side_stage1.finish_stage1(side, attended))
             else:
                 engram_handoff.append(self.engram_side_stage2.finish_stage2(side, attended))
-
-        # Native b12x CuTe DSL full-layer persistent megakernel (invRoPE + wo_a/wo_b + Push-v2 AR + mHC + MoE + Shared).
-        if getattr(self, "cute_megakernel", None) is not None and getattr(self, "cute_megakernel_full_layer", False):
-            if steering is not None:
-                raise ValueError(
-                    "full-layer persistent megakernel fuses attention and routed+shared FFN and does not support "
-                    "external steering"
-                )
-            if self.has_image_mask and image_mask is None:
-                image_mask = metadata.token_ids >= 129280
-            if pending_attn_hc is not None:
-                post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attended)
-            angle_key = (bool(getattr(self.attention, "use_compressed_rope", self.attention.ratio)), 0)
-            layer_angles = indices.angles.get(angle_key) if indices.angles else None
-            valid_tokens = metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None
-            next_hc = getattr(self, "mega_post_norm_hc", None)
-            if next_hc is not None:
-                dense_layout = next_hc.dense_encoded_layout if getattr(next_hc, "emit_mxfp8_dense", False) else None
-                pn_out_kw: dict[str, object] = {}
-                if mega_post_norm_out is not None:
-                    out_res, out_norm, out_qkv, out_mix = mega_post_norm_out
-                    pn_out_kw = dict(
-                        out_residual=out_res,
-                        out_normalized=out_norm,
-                        out_qkv_bases=out_qkv,
-                        out_pre_mix=out_mix,
-                    )
-                incoming, next_mix = self.cute_megakernel.run_post_norm(
-                    attended,
-                    residual,
-                    post,
-                    comb,
-                    attn_mix,
-                    getattr(indices, "position", None),
-                    next_hc.weights.norm,
-                    angles=layer_angles,
-                    image_mask=image_mask,
-                    num_valid_tokens=valid_tokens,
-                    dense_encoded_layout=dense_layout,
-                    mma_pads=mma_pads,
-                    norm_eps=next_hc.norm_eps,
-                    min_amax=float(getattr(next_hc, "mxfp8_min_amax", 0.0)) if dense_layout is not None else 0.0,
-                    token_scale=token_scale if steering is not None else None,
-                    **pn_out_kw,
-                )
-            else:
-                output, (residual, post, comb), next_mix = self.cute_megakernel.run_full_layer(
-                    attended,
-                    residual,
-                    post,
-                    comb,
-                    attn_mix,
-                    getattr(indices, "position", None),
-                    angles=layer_angles,
-                    image_mask=image_mask,
-                    num_valid_tokens=valid_tokens,
-                    out=mega_out,
-                    token_scale=token_scale if steering is not None else None,
-                )
-                incoming = (
-                    (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
-                )
-            if side is not None and self.engram_side_post_megakernel is not None:
-                partial = self.engram_side_post_megakernel.finish_stage1(side, incoming[0])
-                engram_handoff.append(self.engram_side_post_megakernel.reduce_partial(partial))
-            observations = {"attention." + key: value for key, value in observations.items()}
-            observations.update({"attention_hc.normalized": attention_normalized, "output": incoming[0]})
-            return incoming, next_mix, records, selection, observations
 
         if self.has_image_mask:
             if image_mask is None:
@@ -10322,43 +10095,6 @@ class PreparedLayer:
                     attention_output, residual, post, comb, pre_mix=attn_mix, pre_out=next_mix
                 )
 
-        # Native b12x CuTe DSL FFN-only persistent megakernel (M=1..96, TP=3/TP=4, dense+CSF).
-        if getattr(self, "cute_megakernel", None) is not None and not getattr(self, "cute_megakernel_full_layer", False):
-            if steering is not None:
-                raise ValueError(
-                    "FFN-only persistent megakernel returns combined routed+shared output and does not support "
-                    "external shared-expert steering"
-                )
-            mlp_deps = ()
-            if split_mhc and pending_ffn_hc is None:
-                pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, normalized)
-                mlp_deps = (pending_ffn_hc.pre_out,)
-            partial = self.cute_megakernel(
-                normalized,
-                image_mask=image_mask,
-                num_valid_tokens=metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None,
-                positions=getattr(indices, "position", None),
-            )
-            if getattr(self, "defer_mlp_reduce", False) and pending_ffn_hc is not None:
-                post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, partial)
-                incoming = (partial, residual, post, comb)
-            else:
-                mlp_src = _pad_rows(partial, full_pad)
-                output = _unpad_rows(
-                    self.mlp_reduce(mlp_src, dependencies=mlp_deps, **ar_live_kw)
-                    if mlp_deps
-                    else self.mlp_reduce(mlp_src, **ar_live_kw),
-                    tokens,
-                )
-                if split_mhc and pending_ffn_hc is not None:
-                    post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
-                incoming = (
-                    (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
-                )
-            observations = {"attention." + key: value for key, value in observations.items()}
-            observations.update({"attention_hc.normalized": attention_normalized, "output": incoming[0]})
-            return incoming, next_mix, records, selection, observations
-
         p_packed_blk0 = None
         if packed_engram_blk0_prefetch is not None:
             p_eng_b0, p_eng_handoff = packed_engram_blk0_prefetch
@@ -10368,15 +10104,23 @@ class PreparedLayer:
                 dma_only=bool(getattr(p_eng_b0, "has_stream_dual_k6144_seg", False)),
             )
         router_logits = self.router_projection(normalized)
+        split_shared_after_route = (
+            self.concurrent_shared is not None
+            and bool(getattr(self, "_split_shared_after_route", False))
+        )
         pending = (
             None
-            if self.concurrent_shared is None
+            if (self.concurrent_shared is None or split_shared_after_route)
             else self.concurrent_shared.start(normalized, anchors=(router_logits,))
         )
         router_kwargs = {"image_mask": image_mask}
         if getattr(self, "has_valid_tokens", False):
             router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
         route = self.router(router_logits, **router_kwargs)
+        if split_shared_after_route:
+            pending = self.concurrent_shared.start(
+                normalized, anchors=(router_logits, route.ids)
+            )
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
@@ -10507,7 +10251,6 @@ def _engram_side_slot_free(layer) -> bool:
         layer.boundary is None
         and layer.engram is None
         and layer.engram_side is None
-        and getattr(layer, "engram_side_post_megakernel", None) is None
         and getattr(layer, "engram_side_stage1", None) is None
         and getattr(layer, "engram_side_stage2", None) is None
     )
@@ -10516,6 +10259,19 @@ def _engram_side_slot_free(layer) -> bool:
 def _layer_is_dsa_full(layer) -> bool:
     attn = getattr(layer, "attention", None)
     return attn is not None and getattr(attn, "global_kv", None) is not None and bool(getattr(attn, "selectors", ()))
+
+
+def _layer_uses_roce(layer, engram=None, runtime=None) -> bool:
+    for candidate in (
+        runtime,
+        getattr(layer, "fused_mhc_runtime", None),
+        getattr(getattr(layer, "attention_reduce", None), "runtime", None),
+        getattr(getattr(layer, "mlp_reduce", None), "runtime", None),
+        getattr(getattr(engram, "reduce", None), "runtime", None),
+    ):
+        if candidate is not None and collectives._roce(candidate):
+            return True
+    return False
 
 
 def configure_engram_side(
@@ -10528,7 +10284,7 @@ def configure_engram_side(
     tokens: int | None = None,
     stage1_layer: int | None = None,
     stage2_layer: int | None = None,
-    l0_post_megakernel: bool = False,
+    runtime=None,
 ):
     if mode not in ("decode", "verify") or not engram_side_layers:
         return
@@ -10542,6 +10298,12 @@ def configure_engram_side(
     for index in sorted(engram_side_layers):
         engram = layers[index].engram if index < len(layers) else None
         if engram is None or index == 0:
+            continue
+        previous = layers[index - 1]
+        if _layer_uses_roce(previous, engram, runtime) or _layer_uses_roce(layers[index], engram, runtime):
+            # Never run _run_side or _run_side_stage2 on RoCE: both execute a collective
+            # on the side stream concurrently with main-stream RoCE AllReduce and would
+            # race on the shared RoCE epoch counter.
             continue
         if split and index >= 2:
             s1_idx, s2_idx = index - 2, index - 1
@@ -10576,23 +10338,10 @@ def configure_engram_side(
             stage2_layer_obj.engram_side_stage2 = engram
             stage2_layer_obj.engram_side_stage2_consumer = index
             continue
-        previous = layers[index - 1]
         if not _engram_side_slot_free(previous):
             continue
-        wait_handle = getattr(getattr(getattr(engram, "lookup", None), "wait", None), "handle", 0)
-        if (
-            index == 1
-            and l0_post_megakernel
-            and getattr(previous, "cute_megakernel_full_layer", False)
-            and getattr(previous, "cute_megakernel", None) is not None
-            and not getattr(engram, "use_all_gather", False)
-            and not wait_handle
-        ):
-            previous.engram_side_post_megakernel = engram.enable_side(stage1_only=True)
-            previous.engram_side_post_megakernel_consumer = index
-        else:
-            previous.engram_side = engram.enable_side()
-            previous.engram_side_consumer = index
+        previous.engram_side = engram.enable_side()
+        previous.engram_side_consumer = index
 
 
 # ---------------------------------------------------------------------------
@@ -10639,7 +10388,6 @@ class PreparedDecoder:
         lookahead_inputs=None,
         compact_logits=False,
         engram_gather_runtime=None,
-        push_v2_peer_ptrs=None,
         policy: DeepSeek41TP3Policy | None = None,
     ):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
@@ -11475,10 +11223,6 @@ class PreparedDecoder:
                 ),
                 pace_mlp_b=pace_mlp_b,
                 encoder_only=self.encoder_only,
-                push_v2_peer_ptrs=push_v2_peer_ptrs,
-                prev_full_layer_mega=bool(
-                    index > 0 and getattr(self.layers[index - 1], "cute_megakernel_full_layer", False)
-                ),
                 next_is_engram=next_is_engram,
                 ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
             )
@@ -11857,7 +11601,6 @@ class PreparedDecoder:
             self.weight_gather.register_parallel(workspace, parallel_plans, reserve_sms=wg_reserve_sms)
             self.weight_gather.functional(session=session)
         _link_fused_mhc_layers(self.layers)
-        _link_cute_megakernel_post_norm_layers(self.layers)
         configure_engram_side(
             self.layers,
             decode_pol.engram_side_layers,
@@ -11867,7 +11610,7 @@ class PreparedDecoder:
             tokens=metadata.positions.numel(),
             stage1_layer=decode_pol.engram2_stage1_layer,
             stage2_layer=decode_pol.engram2_stage2_layer,
-            l0_post_megakernel=bool(decode_pol.l0_engram_post_megakernel),
+            runtime=runtime,
         )
         self.mma_pad_layouts = (
             mma_pad_layouts(layer.attention for layer in self.layers)
@@ -12202,10 +11945,6 @@ class PreparedDecoder:
                 )
                 if getattr(layer0, "engram_side", None) is not None:
                     hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
-                elif getattr(layer0, "engram_side_post_megakernel", None) is not None:
-                    hoisted_l0_engram = layer0.engram_side_post_megakernel.start_stage1(
-                        engram_anchor, metadata, tokens=l0_tokens
-                    )
                 elif getattr(layer0, "engram_side_stage1", None) is not None:
                     hoisted_l0_engram = layer0.engram_side_stage1.start_stage1(engram_anchor, metadata, tokens=l0_tokens)
         weight_gather = getattr(self, "weight_gather", None)
@@ -12484,7 +12223,6 @@ class PreparedDecoder:
                 None
                 if (
                     getattr(layer, "engram_side", None) is None
-                    and getattr(layer, "engram_side_post_megakernel", None) is None
                     and getattr(layer, "engram_side_stage2", None) is None
                 )
                 else []
@@ -12597,8 +12335,6 @@ class PreparedDecoder:
             if handoff:
                 if getattr(layer, "engram_side_stage2", None) is not None:
                     proj_consumer = getattr(layer, "engram_side_stage2_consumer", index + 1)
-                elif getattr(layer, "engram_side_post_megakernel", None) is not None:
-                    proj_consumer = getattr(layer, "engram_side_post_megakernel_consumer", index + 1)
                 else:
                     proj_consumer = getattr(layer, "engram_side_consumer", index + 1)
                 engram_side_projected_by_consumer[proj_consumer] = handoff[0]

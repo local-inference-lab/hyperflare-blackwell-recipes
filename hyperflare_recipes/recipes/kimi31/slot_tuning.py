@@ -11,6 +11,7 @@ import torch
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection
+from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.composition_tuning import (
     PreparedComposition,
@@ -191,7 +192,8 @@ def _measure_batch(fixtures, session, namespace):
     try:
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
             stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(), coordinator=coordinator,
-            report_catalog=False, cache_root=namespace, retain_forwards=True)
+            report_catalog=False, cache_root=namespace, retain_forwards=True,
+            compile_options=pdl_compile_options(device))
         with (
             session._tuning_clocks(),
             composition_race_session(session, coordinator=coordinator, cache_policy="warm") as race_session,

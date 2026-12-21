@@ -132,8 +132,8 @@ class Glm53Parameters(RecipeParameters):
         group="advanced options",
         scope=ParameterScope.COMBINE,
         help="path to a steering safetensors sidecar; v2 supports rank 1..3 orthonormal directions, scalar or vector"
-             " strength, and optional post_o_proj read_basis, with per-request scaling by"
-             " core_parameters.steering_scale in [0, 1]; pre_o_proj is not implemented",
+             " strength, optional post_o_proj read_basis or required pre_o_proj read_basis (not qualified for serving),"
+             " with per-request scaling by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).

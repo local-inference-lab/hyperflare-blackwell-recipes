@@ -5,11 +5,20 @@
 """Amazon-FMR/Ergo checkpoint declarations and Pure-TP preparation entry points."""
 
 from dataclasses import dataclass
+from hashlib import file_digest
 from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import PromptLogprobsParameters, RecipeParameters, SpeculationParameters
+from ignition.errors import UsageError
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    PromptLogprobsParameters,
+    RecipeParameters,
+    SpeculationParameters,
+    param,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
@@ -37,6 +46,40 @@ class ErgoParameters(RecipeParameters):
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors sidecar for attention and shared-expert outputs, scaled per request by "
+             "core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+
+    def __post_init__(self):
+        if self.steering_sidecar is not None and (
+            not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
+        ):
+            raise ValueError("steering_sidecar must be None or a non-empty path string")
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.steering_sidecar is not None and not Path(self.steering_sidecar).expanduser().is_file():
+            raise UsageError(f"--steering-sidecar file does not exist: {self.steering_sidecar}")
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        if self.steering_sidecar is not None:
+            path = Path(self.steering_sidecar).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
+            entries.append(("ergo.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
 
 
 def prepare(

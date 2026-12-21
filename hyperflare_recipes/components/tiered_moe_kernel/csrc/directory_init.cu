@@ -348,7 +348,7 @@ __global__ void tiered_moe_init_kernel(
                 }
                 vram_slot[l * E + e] = vs;
                 vram_owner[vs] = e;
-                vram_last_use[vs] = static_cast<uint64_t>(vcap - i);
+                vram_last_use[vs] = 2ULL + static_cast<uint64_t>(vcap - i);
                 admit_score[l * E + e] = ADMIT_THRESHOLD;
                 batch_cslots[batch_cnt] = cslot;
                 batch_cookies[batch_cnt] = cookie;
@@ -380,7 +380,7 @@ __global__ void tiered_moe_init_kernel(
             }
             vram_slot[l * E + e] = s;
             vram_owner[s] = e;
-            vram_last_use[s] = static_cast<uint64_t>(v_warm - i);
+            vram_last_use[s] = 2ULL + static_cast<uint64_t>(v_warm - i);
             admit_score[l * E + e] = ADMIT_THRESHOLD;
             batch_cslots[batch_cnt] = cslot;
             batch_cookies[batch_cnt] = cookie;
@@ -418,7 +418,7 @@ __global__ void tiered_moe_init_kernel(
 
     if (!flush_init_batch()) { *status_out = 6; return; }
     // Advance step_clock past initial priority timestamps so runtime touches strictly dominate startup order.
-    dir_meta[7] = static_cast<int64_t>(E) + 2;
+    dir_meta[7] = static_cast<int64_t>(E) + 3;
 
     *status_out = 0;
 }
@@ -1206,7 +1206,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                 }
                 vram_slot[idx] = vs;
                 vram_owner[vs] = e;
-                vram_last_use[vs] = static_cast<uint64_t>(E - i);
+                vram_last_use[vs] = 2ULL + static_cast<uint64_t>(E - i);
                 batch_cslots[batch_cnt] = cslot;
                 batch_cookies[batch_cnt] = cookie;
                 batch_ncmds[batch_cnt] = n_cmds;
@@ -1235,7 +1235,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                     }
                     vram_slot[idx] = vs;
                     vram_owner[vs] = e;
-                    vram_last_use[vs] = static_cast<uint64_t>(E - i);
+                    vram_last_use[vs] = 2ULL + static_cast<uint64_t>(E - i);
                     batch_cslots[batch_cnt] = cslot;
                     batch_cookies[batch_cnt] = cookie;
                     batch_ncmds[batch_cnt] = n_cmds;
@@ -1274,7 +1274,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     for (int64_t i = 0; i < total_exp; ++i) {
         admit_score[i] = (vram_slot[i] >= 0) ? ADMIT_THRESHOLD : 0;
     }
-    dir_meta[7] = static_cast<int64_t>(E) + 2;
+    dir_meta[7] = static_cast<int64_t>(E) + 3;
     *status_out = 0;
 }
 

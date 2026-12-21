@@ -2306,3 +2306,268 @@ def test_roce_fused_mhc_wait_sinkhorn_flag_launcher_validation_and_sm_guard(monk
     with pytest.raises(RuntimeError, match="stop-before-raw-launch"):
         launcher_nowait(*dummy_args)
     assert recorded_min_sms == [5, 4]
+
+
+@pytest.mark.parametrize(
+    ("tokens", "max_blocks", "expected_grid"),
+    [
+        (1, 1, 1),
+        (1, DEFAULT_BLOCKS, 8),
+        (8, DEFAULT_BLOCKS, 8),
+    ],
+)
+@pytest.mark.parametrize("wait_sinkhorn_flag", [False, True])
+def test_roce_fused_mhc_l2_prefetch_parity_and_cuda_graph_cuda(
+    tokens: int, max_blocks: int, expected_grid: int, wait_sinkhorn_flag: bool
+):
+    """Verify paced TMA L2 prefetch inside RoceOneshotMhcPostYNorm for both gdim=1 and gdim=8."""
+    if torch.cuda.get_device_capability(0)[0] < 12:
+        pytest.skip("Blackwell TMA L2 prefetch requires SM120 or newer")
+
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.scratch import ScratchArena
+
+    from hyperflare_recipes.components.mhc_overlap import SplitLaggedMHC
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    world_size = 4
+    rank = 1
+    hca_count = 2
+    hidden = 5120
+    norm_eps = 1e-6
+
+    assert _mhc_grid_blocks(tokens, max_blocks, has_l2_prefetch=True) == expected_grid
+    slot_bytes = ((tokens * hidden * 2 + 4095) // 4096) * 4096
+    region = _SimulatedRoceRegion(
+        world_size=world_size,
+        hca_count=hca_count,
+        slot_bytes=slot_bytes,
+        max_blocks=max_blocks,
+        device=device,
+    )
+    rt = _build_mock_roce_runtime(region, rank=rank, max_size=slot_bytes)
+
+    gen = torch.Generator(device="cpu").manual_seed(4100 + tokens * 13 + int(wait_sinkhorn_flag))
+    norm_weight = (0.75 + 0.25 * torch.randn(hidden, generator=gen)).to(
+        dtype=torch.bfloat16, device=device
+    )
+    weights = MHCWeights(
+        fn=(0.02 * torch.randn((24, 4 * hidden), generator=gen)).to(dtype=torch.float32, device=device),
+        scale=torch.full((3,), 0.1, dtype=torch.float32, device=device),
+        base=torch.zeros((24,), dtype=torch.float32, device=device),
+        norm=norm_weight,
+    )
+    # Realistic prefetch tensors (including a strided MXFP8Rows-like physical view).
+    pf0 = torch.randint(0, 255, (1536, 5120), dtype=torch.uint8, device=device)
+    pf1 = torch.randint(0, 255, (1, 12, 40, 32, 4, 4), dtype=torch.uint8, device=device)
+    pf2 = torch.randint(0, 255, (2048, 5120), dtype=torch.uint8, device=device)
+
+    raw_inputs = [
+        torch.randn((tokens, hidden), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+        for _ in range(world_size)
+    ]
+    x_local = raw_inputs[rank].to(device)
+    residual = torch.randn((tokens, 4, hidden), generator=gen).to(dtype=torch.bfloat16, device=device)
+    x_reduced_ref = _reference_reduce(raw_inputs, torch.bfloat16).to(device)
+
+    def stage_peers(seq: int) -> None:
+        slot = seq & 1
+        for peer in range(world_size):
+            if peer == rank:
+                continue
+            region.write_peer_payload(peer, slot, raw_inputs[peer])
+            for hca in range(hca_count):
+                region.write_peer_flag(peer, slot, hca, seq)
+
+    arena = ScratchArena(device, overlap=True)
+    with PreparationSession(device=device, compile_workers=0, autotune=False) as session:
+        hc = SplitLaggedMHC(
+            (residual,),
+            weights,
+            session=session,
+            workspace=arena,
+            rms_eps=norm_eps,
+            norm_eps=norm_eps,
+            hc_eps=1e-6,
+            sinkhorn_iters=20,
+            compile_post_y=False,
+            emit_done_flag=wait_sinkhorn_flag,
+        ).functional()
+        fused = PreparedFusedMhcAllReducePostYNorm(
+            (x_local, residual, torch.zeros((tokens, 4), device=device), torch.zeros((tokens, 4, 4), device=device)),
+            weights,
+            runtime=rt,
+            session=session,
+            norm_eps=norm_eps,
+            has_addend=False,
+            emit_mxfp8=True,
+            release_dependents=True,
+            wait_sinkhorn_flag=wait_sinkhorn_flag,
+        ).functional(session=session)
+        assert fused.set_l2_prefetch_tensors((pf0, pf1, pf2)) is True
+
+        def step(x_, res_):
+            if wait_sinkhorn_flag:
+                pending = hc.start_sinkhorn(res_, x_, done_flag=fused.sinkhorn_done_flag)
+                out_t, y_t, av_t, as_t = fused(
+                    x_,
+                    res_,
+                    pending.post_out,
+                    pending.comb_out,
+                    pre_mix=pending.pre_out,
+                    sinkhorn_done_flag=fused.sinkhorn_done_flag,
+                )
+                hc.finish_sinkhorn(pending, out_t, anchors=(out_t, y_t, av_t, as_t))
+                return out_t, y_t, av_t, as_t, pending.post_out, pending.comb_out, pending.pre_out
+            pending = hc.start_sinkhorn(res_, x_)
+            post_t, comb_t, pre_t = hc.finish_sinkhorn(pending, x_)
+            out_t, y_t, av_t, as_t = fused(x_, res_, post_t, comb_t, pre_mix=pre_t)
+            return out_t, y_t, av_t, as_t, post_t, comb_t, pre_t
+
+        compiled = torch.compile(step, backend="eager", fullgraph=True)
+
+        stage_peers(1)
+        out_t, y_t, av_t, as_t, post_t, comb_t, pre_t = compiled(x_local, residual)
+        torch.cuda.synchronize(device)
+
+        ref_out, ref_y, ref_av, ref_as = _unfused_mhc_post_y_norm_reference(
+            x_reduced_ref,
+            residual,
+            post_t,
+            comb_t,
+            pre_t,
+            norm_weight,
+            norm_eps=norm_eps,
+            emit_mxfp8=True,
+            cluster_size=1,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(out_t.view(torch.uint16), ref_out.view(torch.uint16))
+        assert torch.equal(y_t.view(torch.uint16), ref_y.view(torch.uint16))
+        assert torch.equal(av_t, ref_av)
+        assert torch.equal(as_t, ref_as)
+        assert int(region.counters_u64[1].item()) == 0
+
+        # Capture compiled path into a CUDA graph and replay 5 times.
+        cap_stream = torch.cuda.Stream(device=device)
+        cap_stream.wait_stream(torch.cuda.current_stream(device))
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with session.capture(), torch.cuda.graph(graph, stream=cap_stream):
+                g_res = compiled(x_local, residual)
+            torch.cuda.synchronize(device)
+            session.freeze()
+            for idx in range(5):
+                seq = 2 + idx
+                stage_peers(seq)
+                with torch.cuda.stream(cap_stream):
+                    graph.replay()
+                torch.cuda.synchronize(device)
+                assert int(region.counters_u64[0].item()) == seq
+                assert torch.equal(g_res[0].view(torch.uint16), ref_out.view(torch.uint16))
+                assert torch.equal(g_res[1].view(torch.uint16), ref_y.view(torch.uint16))
+        finally:
+            graph.reset()
+
+
+@pytest.mark.parametrize("tokens", [1, 8])
+def test_roce_fused_mhc_l2_prefetch_timeout_no_deadlock_cuda(tokens: int):
+    """Verify L2 prefetch worker warps/blocks exit cleanly without deadlock on RDMA timeout."""
+    if torch.cuda.get_device_capability(0)[0] < 12:
+        pytest.skip("Blackwell TMA L2 prefetch requires SM120 or newer")
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    hidden = 5120
+    slot_bytes = ((tokens * hidden * 2 + 4095) // 4096) * 4096
+    region = _SimulatedRoceRegion(
+        world_size=4, hca_count=2, slot_bytes=slot_bytes, max_blocks=DEFAULT_BLOCKS, device=device
+    )
+    launcher = get_launcher(
+        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 2, 0,
+        has_addend=False, emit_mxfp8=False, release_dependents=False, has_l2_prefetch=True,
+    )
+    x = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16, device=device)
+    post = torch.zeros((tokens, 4), dtype=torch.float32, device=device)
+    comb = torch.zeros((tokens, 4, 4), dtype=torch.float32, device=device)
+    pre_mix = torch.zeros((tokens, 4), dtype=torch.float32, device=device)
+    norm_w = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(res)
+    y = torch.empty_like(x)
+    pf0 = torch.zeros((2048, 5120), dtype=torch.uint8, device=device)
+    grid_x = _mhc_grid_blocks(tokens, DEFAULT_BLOCKS)
+    stage_c, tail_c = region.counter_addresses(grid_x)
+
+    # Deliberately do NOT stage peer flags: tiny spin_limit triggers timeout; prefetch workers must exit!
+    launcher(
+        x.data_ptr(), res.data_ptr(), post.data_ptr(), comb.data_ptr(), pre_mix.data_ptr(),
+        norm_w.data_ptr(), out.data_ptr(), y.data_ptr(),
+        tokens, tokens * hidden * 2,
+        region.recv_base, region.flag_base, region.send_base, region.ctrl_base, slot_bytes,
+        region.epoch_address, stage_c, tail_c, region.ready_address, region.poison_address,
+        64, grid_x,
+        pf0_address=pf0.data_ptr(), pf0_nbytes=pf0.nbytes,
+    )
+    torch.cuda.synchronize(device)
+    assert int(region.counters_u64[1].item()) != 0
+
+
+def test_standalone_l2_prefetch_side_stream_cuda_graph_and_compile():
+    """Verify PreparedL2Prefetch compiles under torch.compile(fullgraph=True) and replays in a CUDA graph."""
+    if torch.cuda.get_device_capability(0)[0] < 12:
+        pytest.skip("Blackwell TMA L2 prefetch requires SM120 or newer")
+
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_recipes.components._l2_prefetch_cute import PreparedL2Prefetch
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    # Include a non-contiguous 3D MXFP8Rows.values-style physical view.
+    w0_phys = torch.randint(0, 255, (1, 1024, 5120), dtype=torch.uint8, device=device)
+    w0_strided = w0_phys.permute(1, 2, 0)
+    w1_phys = torch.randint(0, 255, (1, 8, 40, 32, 4, 4), dtype=torch.uint8, device=device)
+    w1_strided = w1_phys.permute(3, 4, 1, 5, 2, 0)
+    anchor = torch.ones((4, 64), dtype=torch.bfloat16, device=device)
+
+    with PreparationSession(device=device, compile_workers=0, autotune=False) as session:
+        pf = PreparedL2Prefetch(
+            (w0_strided, w1_strided),
+            device=device,
+            max_ns=10_000,
+            purpose="ds41-l2-prefetch",
+            session=session,
+        )
+        assert pf.active is True
+        assert pf.low_priority is True
+        assert pf.purpose == "ds41-l2-prefetch"
+        assert len(pf.tensors) == 2
+
+        def step(x):
+            pending = pf.start(x)
+            y = x + 1.0
+            pf.finish(pending, x, (y,))
+            return y
+
+        compiled = torch.compile(step, backend="eager", fullgraph=True)
+        out_eager = compiled(anchor)
+        torch.cuda.synchronize(device)
+        assert torch.equal(out_eager, anchor + 1.0)
+
+        cap_stream = torch.cuda.Stream(device=device)
+        cap_stream.wait_stream(torch.cuda.current_stream(device))
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with session.capture(), torch.cuda.graph(graph, stream=cap_stream):
+                g_out = compiled(anchor)
+            torch.cuda.synchronize(device)
+            session.freeze()
+            for _ in range(5):
+                with torch.cuda.stream(cap_stream):
+                    graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.equal(g_out, anchor + 1.0)
+        finally:
+            graph.reset()

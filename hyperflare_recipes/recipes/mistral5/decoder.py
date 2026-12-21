@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared 40-block Mistral 5 backbone decoder with Shortcut MoE side-stream overlap."""
+"""Prepared Mistral 5 backbone decoder with Shortcut MoE side-stream overlap."""
 
 from __future__ import annotations
 
@@ -20,12 +20,14 @@ from hyperflare_recipes.components.dense_epilogues import (
     uses_quantized_dense_activation,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .attention import PreparedSparseMQA, SparseMQAMetadata, SparseMQAScratch
 from .config import FusedBlockSpec, Mistral5Config
+from .dcp import ContextParallel, ContextShards
 from .gdp import (
     GDPMetadata,
     GDPMultiLayerRecords,
@@ -120,6 +122,7 @@ class Mistral5Metadata:
     gdp: GDPMetadata
     sparse_mqa: SparseMQAMetadata
     logit_row_indices: torch.Tensor | None = None
+    steering_scale: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -132,7 +135,9 @@ class Mistral5Metadata:
         shared_page_table: bool = False,
         checkpoint_export: bool = False,
         use_active_width: bool = False,
+        use_local_positions: bool = False,
         logit_rows: int | None = None,
+        steering: bool = False,
     ) -> Mistral5Metadata:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("tokens must be a positive integer")
@@ -148,10 +153,12 @@ class Mistral5Metadata:
                 device,
                 shared_page_table=shared_page_table,
                 use_active_width=use_active_width,
+                use_local_positions=use_local_positions,
             ),
             logit_row_indices=(
                 torch.zeros((logit_rows,), dtype=torch.int64, device=device) if logit_rows is not None else None
             ),
+            steering_scale=torch.zeros((tokens, 1), dtype=torch.float32, device=device) if steering else None,
         )
 
     def clear(self) -> None:
@@ -161,6 +168,8 @@ class Mistral5Metadata:
         self.sparse_mqa.clear()
         if self.logit_row_indices is not None:
             self.logit_row_indices.zero_()
+        if self.steering_scale is not None:
+            self.steering_scale.zero_()
 
     def populate_single_sequence(
         self,
@@ -174,6 +183,8 @@ class Mistral5Metadata:
         initial_state_slot: int | None = None,
         checkpoint_slot: int | None = None,
         checkpoint_offset: int | None = None,
+        shards: ContextShards | None = None,
+        steering_scale: float = 0.0,
     ) -> int:
         """Populate metadata buffers for one live sequence at ``start_pos``."""
         if isinstance(token_ids, torch.Tensor):
@@ -210,7 +221,8 @@ class Mistral5Metadata:
             self.gdp.checkpoint_offsets[0] = int(checkpoint_offset)
 
         total_len = start_pos + count
-        needed_pages = (total_len + PAGE_TOKENS - 1) // PAGE_TOKENS
+        page_tokens = PAGE_TOKENS if shards is None else shards.page_tokens
+        needed_pages = (total_len + page_tokens - 1) // page_tokens
         table_width = int(self.sparse_mqa.page_table.shape[1])
         if needed_pages > table_width:
             raise ValueError(f"Sequence length {total_len} needs {needed_pages} pages, exceeding table width {table_width}")
@@ -229,31 +241,45 @@ class Mistral5Metadata:
                 pages_t[:needed_pages].unsqueeze(0).expand(count, -1)
             )
         positions = torch.arange(start_pos, total_len, dtype=torch.int64, device=self.token_ids.device)
-        logical_pages = positions // PAGE_TOKENS
-        page_offsets = positions % PAGE_TOKENS
-        phys_pages = pages_t[logical_pages].to(torch.int64)
         self.sparse_mqa.request_ids[:count].zero_()
         self.sparse_mqa.positions[:count].copy_(positions)
-        self.sparse_mqa.slots[:count].copy_(phys_pages * PAGE_TOKENS + page_offsets)
-        self.sparse_mqa.cache_lengths[:count].copy_((positions + 1).to(torch.int32))
-        if self.sparse_mqa.active_width is not None:
-            self.sparse_mqa.active_width[0] = total_len
+        if shards is None:
+            logical_pages = positions // PAGE_TOKENS
+            page_offsets = positions % PAGE_TOKENS
+            phys_pages = pages_t[logical_pages].to(torch.int64)
+            self.sparse_mqa.slots[:count].copy_(phys_pages * PAGE_TOKENS + page_offsets)
+            self.sparse_mqa.cache_lengths[:count].copy_((positions + 1).to(torch.int32))
+            if self.sparse_mqa.local_positions is not None:
+                self.sparse_mqa.local_positions[:count].copy_(positions)
+            if self.sparse_mqa.active_width is not None:
+                self.sparse_mqa.active_width[0] = total_len
+        else:
+            self.sparse_mqa.slots[:count].copy_(shards.token_slots(positions, self.sparse_mqa.page_table[:1]))
+            local_lens = shards.local_tokens(positions + 1).to(torch.int32)
+            self.sparse_mqa.cache_lengths[:count].copy_(local_lens)
+            if self.sparse_mqa.local_positions is not None:
+                self.sparse_mqa.local_positions[:count].copy_(local_lens.to(torch.int64) - 1)
+            if self.sparse_mqa.active_width is not None:
+                total_t = torch.tensor([total_len], dtype=torch.int32, device=self.token_ids.device)
+                self.sparse_mqa.active_width.copy_(shards.local_tokens(total_t))
         if self.logit_row_indices is not None:
             self.logit_row_indices.fill_(count - 1)
+        if self.steering_scale is not None:
+            self.steering_scale[:count].fill_(float(steering_scale))
         return count
 
 
 @dataclass(frozen=True)
 class DecoderScratch:
-    """Shared fixed-address activation scratch across all 40 Mistral 5 decoder blocks."""
+    """Shared fixed-address activation scratch across all Mistral 5 decoder blocks."""
 
     embed_out: torch.Tensor
     streams: torch.Tensor
     mixer_in: torch.Tensor
-    mixer_mx: MXFP8Activation
+    mixer_mx: MXFP8Activation | None
     shortcut_in: torch.Tensor
     ffn_in: torch.Tensor
-    ffn_mx: MXFP8Activation
+    ffn_mx: MXFP8Activation | None
     final_hidden: torch.Tensor
     selected_hidden: torch.Tensor
     local_logits: torch.Tensor | None
@@ -263,6 +289,7 @@ class DecoderScratch:
     dense_ffn: UngatedMLPScratch
     reduced_dense_ffn: torch.Tensor
     moe: LatentMoEScratch
+    overlay_slab: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -274,11 +301,16 @@ class DecoderScratch:
         world_size: int = 1,
         logit_rows: int | None = None,
         compute_logits: bool = True,
+        context_parallel: bool = False,
+        remote: bool = False,
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
+        allocate_mxfp8: bool = True,
+        allocate_tiered_scratch: bool = False,
+        allocate_tiered_prefill_acc: bool = False,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -304,13 +336,66 @@ class DecoderScratch:
                 else torch.zeros((eff_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
 
+        class _OverlayPool:
+            def __init__(self, backing=None):
+                self._backing = backing
+                self._offset = 0
+                self.high_water = 0
+
+            def reset(self, offset: int = 0) -> None:
+                self._offset = offset
+
+            def zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+                nbytes = 1
+                for d in shape:
+                    nbytes *= int(d)
+                nbytes *= dtype.itemsize
+                start = ((self._offset + 255) // 256) * 256
+                end = start + nbytes
+                self._offset = end
+                if end > self.high_water:
+                    self.high_water = end
+                if self._backing is None:
+                    return torch.empty(shape, dtype=dtype, device="meta")
+                return self._backing[start:end].view(dtype).view(shape)
+
+            def dedicated_zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+                if self._backing is None:
+                    return torch.empty(shape, dtype=dtype, device="meta")
+                return torch.zeros(shape, dtype=dtype, device=self._backing.device)
+
+        ffn_mx = allocate_mxfp8_activation(tokens, dim, device) if allocate_mxfp8 else None
+        # Pass 1: measure mutually-exclusive GDP / SparseMQA / DenseFFN overlay size.
+        probe = _OverlayPool(None)
+        GDPScratch.allocate(
+            tokens, dim, config.gdp, device, world_size=world_size, buffers=probe,
+            include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
+        )
+        probe.reset(0)
+        SparseMQAScratch.allocate(
+            tokens, config, device, world_size=world_size, has_indexer=True,
+            context_parallel=context_parallel, remote=remote, buffers=probe,
+        )
+        probe.reset(0)
+        UngatedMLPScratch.allocate(
+            tokens, dim, config.hidden_dim // world_size, device, buffers=probe,
+            allocate_w2_mx=allocate_w2_mx, allocate_intermediate=allocate_intermediate,
+        )
+        slab = torch.zeros((max(256, probe.high_water),), dtype=torch.uint8, device=device)
+        pool = _OverlayPool(slab)
+        gdp = GDPScratch.allocate(
+            tokens, dim, config.gdp, device, world_size=world_size, buffers=pool,
+            include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
+        )
+        pool.reset(0)
+        sparse_mqa = SparseMQAScratch.allocate(
+            tokens, config, device, world_size=world_size, has_indexer=True,
+            context_parallel=context_parallel, remote=remote, buffers=pool,
+        )
+        pool.reset(0)
         dense_ffn = UngatedMLPScratch.allocate(
-            tokens,
-            dim,
-            config.hidden_dim // world_size,
-            device,
-            allocate_w2_mx=allocate_w2_mx,
-            allocate_intermediate=allocate_intermediate,
+            tokens, dim, config.hidden_dim // world_size, device, buffers=pool,
+            allocate_w2_mx=allocate_w2_mx, allocate_intermediate=allocate_intermediate,
         )
         reduced_dense_ffn = (
             dense_ffn.output
@@ -321,24 +406,16 @@ class DecoderScratch:
             embed_out=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
             streams=torch.zeros((tokens, num_streams, dim), dtype=torch.bfloat16, device=device),
             mixer_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
-            mixer_mx=allocate_mxfp8_activation(tokens, dim, device),
+            mixer_mx=allocate_mxfp8_activation(tokens, dim, device) if allocate_mxfp8 else None,
             shortcut_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
             ffn_in=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
-            ffn_mx=allocate_mxfp8_activation(tokens, dim, device),
+            ffn_mx=ffn_mx,
             final_hidden=final_hidden,
             selected_hidden=selected_hidden,
             local_logits=local_logits,
             logits=logits,
-            gdp=GDPScratch.allocate(
-                tokens,
-                dim,
-                config.gdp,
-                device,
-                world_size=world_size,
-                include_mxfp8_gated=include_mxfp8_gdp_gated,
-                include_bf16_gated=include_bf16_gdp_gated,
-            ),
-            sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
+            gdp=gdp,
+            sparse_mqa=sparse_mqa,
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
             moe=LatentMoEScratch.allocate(
@@ -349,7 +426,10 @@ class DecoderScratch:
                 world_size=world_size,
                 allocate_w2_mx=allocate_w2_mx,
                 allocate_intermediate=allocate_intermediate,
+                allocate_tiered_scratch=allocate_tiered_scratch,
+                allocate_tiered_prefill_acc=allocate_tiered_prefill_acc,
             ),
+            overlay_slab=slab,
         )
 
     def rows(self, tokens: int, *, logit_rows: int | None = None) -> DecoderScratch:
@@ -387,10 +467,10 @@ class DecoderScratch:
             embed_out=self.embed_out[:tokens],
             streams=self.streams[:tokens],
             mixer_in=self.mixer_in[:tokens],
-            mixer_mx=self.mixer_mx.rows(tokens),
+            mixer_mx=None if self.mixer_mx is None else self.mixer_mx.rows(tokens),
             shortcut_in=self.shortcut_in[:tokens],
             ffn_in=self.ffn_in[:tokens],
-            ffn_mx=self.ffn_mx.rows(tokens),
+            ffn_mx=None if self.ffn_mx is None else self.ffn_mx.rows(tokens),
             final_hidden=final_h,
             selected_hidden=sel_h,
             local_logits=local_logits,
@@ -483,26 +563,104 @@ class _PreparedBlock:
     end_write_next_read: PreparedWideWriteDualRead
     next_emit_mixer_mxfp8: bool
     next_has_shortcut: bool
+    steering: LayerSteeringV2 | None = None
+
+
+def decoder_weights_have_mxfp8_inputs(weights: Mistral5Weights) -> bool:
+    """Return True when any decoder mixer or FFN block consumes MXFP8 input projections."""
+    for block in weights.blocks:
+        if block.spec.is_sparse_mqa:
+            if _is_mxfp8_weight(block.mixer.qkv_proj):
+                return True
+        elif _is_mxfp8_weight(block.mixer.wqkv_gate):
+            return True
+        if block.spec.is_dense_ffn and block.ffn is not None and _is_mxfp8_weight(block.ffn.w1):
+            return True
+        if (
+            block.spec.is_moe
+            and isinstance(block.ffn, LatentMoEWeights)
+            and _is_mxfp8_weight(block.ffn.shared_experts.w1)
+        ):
+            return True
+    return False
+
+
+def decoder_weights_have_tiered_moe(weights: Mistral5Weights) -> bool:
+    """Return True when any decoder MoE block uses offloaded tiered MoE scales."""
+    return any(
+        block.spec.is_moe
+        and isinstance(block.ffn, LatentMoEWeights)
+        and bool(getattr(block.ffn.experts, "_is_offloaded_layer_scales", False))
+        for block in weights.blocks
+    )
+
+
+def decoder_needs_tiered_prefill_acc(
+    weights: Mistral5Weights,
+    tokens: int,
+    *,
+    mode: str = "decode",
+) -> bool:
+    """Return True when offloaded MoE blocks will enter bound tiled prefill for ``tokens``."""
+    if not decoder_weights_have_tiered_moe(weights):
+        return False
+    if mode == "prefill":
+        return True
+    for block in weights.blocks:
+        if (
+            block.spec.is_moe
+            and isinstance(block.ffn, LatentMoEWeights)
+            and bool(getattr(block.ffn.experts, "_is_offloaded_layer_scales", False))
+        ):
+            rt = getattr(block.ffn.experts, "runtime", None)
+            cfg = getattr(rt, "config", None)
+            if cfg is not None:
+                top_k = weights.config.moe.num_experts_per_tok
+                max_decode_tokens = getattr(cfg, "max_decode_tokens", 8)
+                return (tokens * top_k > cfg.s_active_decode) or (tokens > max_decode_tokens)
+    return tokens > 8
 
 
 def _is_mxfp8_weight(weight) -> bool:
     return not isinstance(weight, torch.Tensor)
 
 
+def _steer_residual_update(
+    output: torch.Tensor,
+    steering: LayerSteeringV2,
+    token_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Apply schema-v2 subspace steering in place to a single-consumer residual writer scratch buffer.
+
+    Mutates ``output`` in place (contiguous ``[tokens, dim]`` scratch disjoint from
+    steering operands) so eager CUDA graph capture allocates zero extra ``graph_pool``
+    buffers and rows with ``token_scale == 0.0`` perform a bit-exact zero-copy passthrough.
+    """
+    return project_subspace_steering(
+        output,
+        steering.basis,
+        steering.strength,
+        token_scale,
+        read_input=output if steering.read_basis is not None else None,
+        read_basis=steering.read_basis,
+        inplace=True,
+    )
+
+
 class PreparedMistral5Decoder:
-    """Prepared 40-block Mistral 5 backbone decoder with Shortcut MoE side-stream overlap.
+    """Prepared Mistral 5 backbone decoder with Shortcut MoE side-stream overlap.
 
     Executes:
-      ``tok_embeddings`` -> ``expand_embedding`` -> 40 fused wide-residual blocks
-      (32 GDP + 8 Sparse MQA/DSA; 4 dense FFNs, 8 mixer-only, 28 Shortcut Latent MoEs)
-      -> ``readout_norm`` -> FP32 ``lm_head``.
+      ``tok_embeddings`` -> ``expand_embedding`` -> fused wide-residual blocks
+      (GDP and Sparse MQA/DSA mixers paired with dense FFNs, mixer-only layers,
+      or Shortcut Latent MoEs) -> ``readout_norm`` -> FP32 ``lm_head``.
 
     When ``stream_overlap=True``, Shortcut MoE blocks launch their routed MoE
     branch on a dedicated non-blocking CUDA side stream (``mistral5-shortcut-moe``)
     backed by an isolated ``moe_workspace`` while the main stream concurrently runs
     the mixer, mixer-to-FFN wide-residual transition, and post-mixer shared expert.
     In TP > 1, the side stream executes the collective-free rank-local routed path
-    and joins before the 768-wide routed all-reduce on the main stream.
+    and joins before the latent-width routed all-reduce on the main stream.
     """
 
     def __init__(
@@ -524,9 +682,11 @@ class PreparedMistral5Decoder:
         compute_logits: bool = True,
         gather_logits: bool = True,
         activation_mode: str = "auto",
+        indexer_supertile_k: int = 0,
         runtime=None,
         vocabulary_runtime=None,
         coordinator=None,
+        context: ContextParallel | None = None,
     ) -> None:
         if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"PreparedMistral5Decoder mode must be 'prefill', 'decode', or 'verify', got {mode!r}")
@@ -548,6 +708,19 @@ class PreparedMistral5Decoder:
         self.mode = mode
         self.device = metadata.token_ids.device
         self.tokens = int(metadata.token_ids.numel())
+        if weights.steering is not None:
+            if metadata.steering_scale is None:
+                raise ValueError("steering-enabled Mistral 5 decoder requires metadata.steering_scale")
+            if (
+                metadata.steering_scale.shape != (self.tokens, 1)
+                or metadata.steering_scale.dtype != torch.float32
+                or metadata.steering_scale.device != self.device
+            ):
+                raise ValueError(
+                    f"metadata.steering_scale must be FP32 {(self.tokens, 1)} on {self.device}, "
+                    f"got {metadata.steering_scale.dtype} {tuple(metadata.steering_scale.shape)} "
+                    f"on {metadata.steering_scale.device}"
+                )
         self.stream_overlap = bool(stream_overlap)
         self.compute_logits = bool(compute_logits)
         self.gather_logits = bool(gather_logits)
@@ -557,16 +730,27 @@ class PreparedMistral5Decoder:
             raise ValueError(
                 f"Decoder runtime world_size={self.world_size} disagrees with weights shard TP={weights.shard.world_size}"
             )
+        self.context = context
         collective_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
+        if self.stream_overlap and context is not None:
+            collective_sms = max(
+                collective_sms,
+                _collective_reserve_sms(context.heads),
+                _collective_reserve_sms(context.candidates),
+            )
         if collective_sms > 0 and isinstance(moe_workspace, ScratchArena):
             moe_workspace.require_reserve_sms(collective_sms)
         # During decode/verify, persistent routed MoE is memory-bandwidth-bound while
         # concurrent mixer kernels need SM headroom to avoid CTA starvation & L2 thrashing.
-        moe_reserve_sms = _decoder_moe_reserve_sms(
-            stream_overlap=self.stream_overlap,
-            mode=self.mode,
-            device=self.device,
-            collective_sms=collective_sms,
+        moe_reserve_sms = (
+            collective_sms
+            if decoder_weights_have_tiered_moe(weights)
+            else _decoder_moe_reserve_sms(
+                stream_overlap=self.stream_overlap,
+                mode=self.mode,
+                device=self.device,
+                collective_sms=collective_sms,
+            )
         )
 
         allocate_w2_mx = (
@@ -579,6 +763,8 @@ class PreparedMistral5Decoder:
                 device=self.device,
             )
         )
+        any_mxfp8 = decoder_weights_have_mxfp8_inputs(weights)
+        has_tiered_moe = decoder_weights_have_tiered_moe(weights)
         logit_rows = None if metadata.logit_row_indices is None else int(metadata.logit_row_indices.numel())
         use_fused_mxfp8 = _should_emit_fused_mxfp8(
             self.tokens,
@@ -605,14 +791,21 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
+                context_parallel=context is not None,
+                remote=False if context is None else context.remote,
                 allocate_w2_mx=allocate_w2_mx,
                 gather_logits=self.gather_logits,
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
+                allocate_mxfp8=any_mxfp8,
+                allocate_tiered_scratch=has_tiered_moe,
+                allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
             )
             if scratch is None
             else scratch
         )
+        if any_mxfp8 and (self.scratch.mixer_mx is None or self.scratch.ffn_mx is None):
+            raise ValueError("PreparedMistral5Decoder with MXFP8 weights requires mixer_mx and ffn_mx scratch")
 
         # Embedding lookup and pre-warmed 3-stream expansion.
         self.embedding = PreparedEmbedding(
@@ -706,8 +899,16 @@ class PreparedMistral5Decoder:
         )
 
         mqa_mode = "prefill" if mode == "prefill" else "decode"
-        mixer_mx_rows = self.scratch.mixer_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
-        ffn_mx_rows = self.scratch.ffn_mx.as_mxfp8_rows() if use_fused_mxfp8 else None
+        mixer_mx_rows = (
+            None
+            if (not use_fused_mxfp8 or self.scratch.mixer_mx is None)
+            else self.scratch.mixer_mx.as_mxfp8_rows()
+        )
+        ffn_mx_rows = (
+            None
+            if (not use_fused_mxfp8 or self.scratch.ffn_mx is None)
+            else self.scratch.ffn_mx.as_mxfp8_rows()
+        )
 
         prepared_blocks: list[_PreparedBlock] = []
         gdp_block_indices: list[int] = []
@@ -762,8 +963,11 @@ class PreparedMistral5Decoder:
                     dsa=config.dsa,
                     encoded=mixer_mx_rows if mixer_emit_mxfp8 else None,
                     activation_mode=activation_mode,
+                    indexer_supertile_k=indexer_supertile_k,
                     runtime=runtime,
                     coordinator=coordinator,
+                    context=context,
+                    stream_overlap=self.stream_overlap,
                 )
 
             mixer_write_ffn_read: PreparedWideWriteDualRead | None = None
@@ -850,13 +1054,25 @@ class PreparedMistral5Decoder:
                     )
                     if self.stream_overlap:
                         if isinstance(moe_workspace, ScratchArena):
-                            for ar in (mixer.all_reduce, moe_layer.shared_all_reduce):
-                                if ar is not None and not ar.single:
+                            if isinstance(mixer, PreparedSparseMQA):
+                                for plan, rt in mixer.collective_plans():
                                     moe_workspace.register_parallel(
-                                        ar.plan,
+                                        plan,
                                         moe_layer.experts.plan,
-                                        reserve_sms=_collective_reserve_sms(ar.runtime),
+                                        reserve_sms=_collective_reserve_sms(rt),
                                     )
+                            elif mixer.all_reduce is not None and not mixer.all_reduce.single:
+                                moe_workspace.register_parallel(
+                                    mixer.all_reduce.plan,
+                                    moe_layer.experts.plan,
+                                    reserve_sms=_collective_reserve_sms(mixer.all_reduce.runtime),
+                                )
+                            if moe_layer.shared_all_reduce is not None and not moe_layer.shared_all_reduce.single:
+                                moe_workspace.register_parallel(
+                                    moe_layer.shared_all_reduce.plan,
+                                    moe_layer.experts.plan,
+                                    reserve_sms=_collective_reserve_sms(moe_layer.shared_all_reduce.runtime),
+                                )
                         layer_ref = moe_layer
                         if layer_ref.has_routed_collective:
                             def _run_side(inputs, outputs, _layer=layer_ref):
@@ -927,6 +1143,7 @@ class PreparedMistral5Decoder:
                     end_write_next_read=end_write_next_read,
                     next_emit_mixer_mxfp8=next_emit_mxfp8,
                     next_has_shortcut=next_sc_logit is not None,
+                    steering=None if weights.steering is None else weights.steering.layers.get(spec.block_idx),
                 )
             )
 
@@ -1006,7 +1223,7 @@ class PreparedMistral5Decoder:
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Run the 40-block backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
+        """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
         meta = self.metadata
@@ -1037,6 +1254,7 @@ class PreparedMistral5Decoder:
         assert mixer_in is not None
         shortcut_in = None if second is None else second[0]
         last_idx = len(self.blocks) - 1
+        token_scale = meta.steering_scale
 
         for idx, block in enumerate(self.blocks):
             spec = block.spec
@@ -1066,6 +1284,10 @@ class PreparedMistral5Decoder:
                     mixer_in,
                     encoded_bases=None if mixer_mx is None else mixer_mx.bases,
                 )
+
+            if block.steering is not None:
+                assert token_scale is not None
+                mixer_out = _steer_residual_update(mixer_out, block.steering, token_scale)
 
             if spec.has_ffn:
                 assert block.mixer_write_ffn_read is not None
@@ -1107,6 +1329,11 @@ class PreparedMistral5Decoder:
                             routed_out = side_outputs[0]
                     end_update = routed_out
                     end_extra = shared_out
+                if block.steering is not None:
+                    assert token_scale is not None
+                    end_update = _steer_residual_update(end_update, block.steering, token_scale)
+                    if end_extra is not None:
+                        end_extra = _steer_residual_update(end_extra, block.steering, token_scale)
             else:
                 end_update = mixer_out
                 end_extra = None
@@ -1144,7 +1371,7 @@ class PreparedMistral5Decoder:
         return logits, final_hidden
 
     def close(self) -> None:
-        """Deregister side-stream closures so deleted decoders release pinned MoE and MQA tasks."""
+        """Deregister side-stream closures so deleted decoders release pinned MoE, MQA, and DCP tasks."""
         for block in self.blocks:
             if block.routed_task is not None:
                 block.routed_task.close()
@@ -1158,7 +1385,7 @@ class PreparedMistral5Decoder:
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Run embedding lookup followed by the 40-block backbone and optional FP32 ``lm_head``."""
+        """Run embedding lookup followed by the decoder backbone and optional FP32 ``lm_head``."""
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
         meta = self.metadata

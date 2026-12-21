@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import torch
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from hyperflare_recipes.components.shared_pages import SharedPages
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (PreparedComposition, composition_race_session, plan_identity,
@@ -172,7 +173,8 @@ class ContextGatherTuning:
                 signatures = {kind: GraphSignature("prefill", 1, positions) for kind in fixture.forwards}
                 graphs, compiled = capture_forwards(fixture.forwards, signatures, session=trials,
                     device=device, stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(),
-                    coordinator=coordinator, report_catalog=False, cache_root=self.cache_root, retain_forwards=True)
+                    coordinator=coordinator, report_catalog=False, cache_root=self.cache_root, retain_forwards=True,
+                    compile_options=pdl_compile_options(device))
                 chosen = self._race(fixture, compiled, trials)
                 # The winner must also reproduce the exact bytes at holdout lengths the race never timed.
                 for holdout in fixture.holdout_indices:

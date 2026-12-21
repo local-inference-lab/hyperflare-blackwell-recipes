@@ -896,10 +896,13 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             torch.cuda.empty_cache()
         memory("after KV allocation")
 
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
         stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
         compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
         retain_graphs=config.retain_graphs, materialize=materialize_cache, warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
         compile_kinds=_COMPILED_KINDS, retain_forwards=True)
     tiered_export = tiered.export_kwargs(
         stream=stream, graph_pool=graph_pool, core_storage=core_storage,
