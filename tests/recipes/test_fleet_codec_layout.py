@@ -22,6 +22,7 @@ from hyperflare_recipes.recipes.inkling2_parallax import contract as inkling2_pa
 from hyperflare_recipes.recipes.kimi3 import contract as kimi3_contract
 from hyperflare_recipes.recipes.mimo_v2 import contract as mimo_v2_contract
 from hyperflare_recipes.recipes.minimax_m3 import contract as minimax_m3_contract
+from hyperflare_recipes.recipes.muse_glimmer import contract as muse_glimmer_contract
 from hyperflare_recipes.recipes.muse_spark import contract as muse_spark_contract
 from hyperflare_recipes.recipes.nemotron_h import contract as nemotron_h_contract
 from hyperflare_recipes.recipes.qwen38 import contract as qwen38_contract
@@ -499,3 +500,50 @@ def test_inkling2_dspark_real_layout_codec_encodings(tmp_path, world_size, expec
     assert by_key[("state_pool", rnn_region.offset)].encoding == E.BFLOAT16
     assert inkling2_contract.checkpoint_encoding("other.key", torch.uint8, (128 * 512,)) == E.BYTES
     assert inkling2_contract.checkpoint_encoding("cache.draft1.key", torch.uint8, (128 * 1024,)) == E.BYTES
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+@pytest.mark.parametrize("kv_dtype", ["fp8", "bf16"])
+def test_muse_glimmer_codec_layout(world_size, kv_dtype):
+    """Muse-Glimmer TP1/TP2 x FP8/BF16 layout, pinning TP2 draft0.{key,value} -> FP8_PAGE_512."""
+    E = c.CodecEncoding
+    kv_heads = 2 // world_size
+    draft_kv_heads = 8 // world_size
+    itemsize = 2 if kv_dtype == "bf16" else 1
+    window_dtype = torch.bfloat16 if kv_dtype == "bf16" else torch.float8_e4m3fn
+    page_bytes = 128 * kv_heads * 128 * itemsize
+
+    layout = StateLayout.from_specs([
+        ("layer0.key", (2048, kv_heads, 128), window_dtype),
+        ("layer0.value", (2048, kv_heads, 128), window_dtype),
+        ("layer3.key", (page_bytes,), torch.uint8),
+        ("layer3.value", (page_bytes,), torch.uint8),
+        ("draft0.key", (2048, draft_kv_heads, 128), torch.float8_e4m3fn),
+        ("draft0.value", (2048, draft_kv_heads, 128), torch.float8_e4m3fn),
+        ("last_hidden", (6656,), torch.bfloat16),
+        ("consumed_tokens", (1,), torch.int64),
+    ])
+    pool = SimpleNamespace(
+        layout=layout,
+        pages={
+            "layer3.key": torch.zeros((2, page_bytes), dtype=torch.uint8),
+            "layer3.value": torch.zeros((2, page_bytes), dtype=torch.uint8),
+        },
+    )
+    buffers = {"state_pool": torch.zeros((2, layout.row_bytes), dtype=torch.uint8)}
+    parsed = _assert_selene_plan_invariants(
+        muse_glimmer_contract.prepare({}, buffers, pool, vocabulary=202048, kv_dtype=kv_dtype),
+        pool,
+        buffers,
+    )
+    by_key = {(f.buffer, f.offset): f.encoding for f in parsed.cache.codec_layout.fields}
+
+    expected_window = E.BFLOAT16 if kv_dtype == "bf16" else E.BYTES
+    expected_page = E.BFLOAT16 if kv_dtype == "bf16" else E.BYTES
+    assert by_key[("state_pool", layout.region("layer0.key").offset)] == expected_window
+    assert by_key[("state_pool", layout.region("layer0.value").offset)] == expected_window
+    assert by_key[("cache.layer3.key", 0)] == expected_page
+    assert by_key[("cache.layer3.value", 0)] == expected_page
+    expected_draft = E.FP8_PAGE_512 if world_size == 2 else E.BYTES
+    assert by_key[("state_pool", layout.region("draft0.key").offset)] == expected_draft
+    assert by_key[("state_pool", layout.region("draft0.value").offset)] == expected_draft

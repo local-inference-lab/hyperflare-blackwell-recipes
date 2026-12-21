@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -91,7 +92,13 @@ class MuseGlimmerParameters(RecipeParameters):
 
 
 def inspect_replacement(metadata, replacement):
-    cfg = ModelConfig.load(metadata)
+    raw = json.loads((metadata / "config.json").read_text())
+    if not isinstance(raw.get("text_config"), dict):
+        return None
+    try:
+        cfg = ModelConfig.from_dict(raw)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
     has_vision = cfg.vision is not None
     return replace(
         replacement,

@@ -296,3 +296,56 @@ def test_vision_memory_accounting_replicated_on_tp2_and_relieved_by_language_mod
     assert lmo_plan.minimum_pages >= mm_plan.minimum_pages
     assert lmo_plan.parameters.vision.effective_image_concurrency(4) == 0
     assert mm_plan.parameters.vision.effective_image_concurrency(4) == 4
+
+
+def test_two_host_remote_peer_resolves_sharded_embedded_assistant(tmp_path):
+    from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+    from hyperflare_recipes.recipes.muse_glimmer.draft_config import REPOSITORY, REVISION
+
+    snapshot = tmp_path / "glimmer-sharded"
+    assistant = snapshot / "assistant"
+    assistant.mkdir(parents=True)
+    (assistant / "config.json").write_text("{}")
+    (assistant / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"model.layers.0.weight": "model-00001-of-00002.safetensors"}}'
+    )
+    (assistant / "model-00001-of-00002.safetensors").write_bytes(b"")
+
+    resolved = resolve_draft_snapshot(
+        tmp_path / "head-only-path" / "assistant",
+        repository=REPOSITORY,
+        revision=REVISION,
+        rank=1,
+        hosts=("host-a", "host-b"),
+        local_subdir=snapshot / "assistant",
+        expect_local_subdir=True,
+        allow_sharded=True,
+    )
+    assert resolved == assistant
+    with pytest.raises(FileNotFoundError):
+        resolve_draft_snapshot(
+            tmp_path / "head-only-path" / "assistant",
+            repository=REPOSITORY,
+            revision=REVISION,
+            rank=1,
+            hosts=("host-a", "host-b"),
+            local_subdir=snapshot / "assistant",
+            expect_local_subdir=True,
+            allow_sharded=False,
+        )
+
+
+def test_inspect_replacement_handles_minimal_and_invalid_config(tmp_path):
+    from ignition.errors import UsageError
+    from hyperflare_recipes.recipes.muse_glimmer.recipe import inspect_replacement
+
+    minimal = tmp_path / "minimal"
+    minimal.mkdir()
+    (minimal / "config.json").write_text('{"architectures": ["MuseGlimmerForConditionalGeneration"]}')
+    assert inspect_replacement(minimal, RECIPE.checkpoints[0]) is None
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "config.json").write_text('{"text_config": {"hidden_size": 128}}')
+    with pytest.raises(UsageError):
+        inspect_replacement(broken, RECIPE.checkpoints[0])

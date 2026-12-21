@@ -35,8 +35,6 @@ def checkpoint_encoding(
             num_elements = math.prod(dims)
             if num_elements > 0 and num_elements % 2 == 0:
                 return c.CodecEncoding.BFLOAT16
-        elif dims == (PAGE_TOKENS * 512,):
-            return c.CodecEncoding.FP8_PAGE_512
     if (
         dtype_name == "torch.float8_e4m3fn"
         and base.endswith((".key", ".value"))

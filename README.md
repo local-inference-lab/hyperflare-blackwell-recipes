@@ -27,7 +27,7 @@ qualification drivers for preparing runtime cores served by
 
 ## Repository layout
 
-- `hyperflare_recipes/recipes/` — 22 official model recipes (`deepseek4`,
+- `hyperflare_recipes/recipes/` — 23 official model recipes (`deepseek4`,
   `deepseek41`, `ergo`, `ergo_parallax`, `gemma4`, `glm53`, `inkling2`
   including `inkling2_mini`, `inkling2_parallax`, `kimi3`, `kimi31`, `mimo_v2`,
   `minimax_m3`, `mistral5`, `muse_glimmer`, `muse_spark`, `nemotron_h`, `qwen38`

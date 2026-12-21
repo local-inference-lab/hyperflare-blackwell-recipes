@@ -43,9 +43,12 @@
 
 - **Checkpoint and topology:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`
   (16.2 GiB stored / 19.8 GiB resident with vision + DFlash2 + BF16 embeddings),
-  qualified at TP1 on SM120 with FP8 KV, vision, DFlash2,
-  `--language-model-only`, and `--native-dense-activations`; two-host TP2
-  (`ignition export --ranks 2` and `ignition join`) and
+  qualified at TP1 on SM120 with FP8 KV, vision, and DFlash2 on exported cores
+  via `flare run --verify-weights`; `--native-dense-activations` is verified
+  through live uncompiled SM120 preparation plus CPU tests and
+  `--language-model-only` through `qualify/glimmer_text.py` text parity plus CPU
+  planning tests (neither has been served through `flare run`), while two-host
+  TP2 (`ignition export --ranks 2` and `ignition join`) and
   `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
   GPU-qualified. Default context is 262,144 tokens (up to 1,048,576),
   128-token pages, concurrency 4 (up to 32), 2,048-token prefill chunks, and

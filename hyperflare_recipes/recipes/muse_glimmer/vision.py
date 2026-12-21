@@ -308,11 +308,10 @@ class VisionWeights:
 
             def linear_with_bias(prefixes: tuple[str, ...]):
                 first_prefix = prefixes[0]
-                scale_name = (
-                    "weight_scale_inv"
-                    if f"{first_prefix}.weight_scale_inv" in loader._sources
-                    else "weight_scale"
-                )
+                has_scale_inv = [f"{p}.weight_scale_inv" in loader._sources for p in prefixes]
+                if any(has_scale_inv) and not all(has_scale_inv):
+                    raise ValueError(f"mixed weight_scale_inv / weight_scale across fused vision group {prefixes!r}")
+                scale_name = "weight_scale_inv" if all(has_scale_inv) else "weight_scale"
                 weight = loader.load_linear_group(prefixes, scale_name=scale_name)
                 if len(prefixes) == 1:
                     bias = loader.load_tensor(first_prefix + ".bias", dtype=torch.bfloat16)

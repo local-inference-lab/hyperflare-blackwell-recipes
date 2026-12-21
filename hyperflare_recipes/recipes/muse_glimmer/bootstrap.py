@@ -72,7 +72,6 @@ class PreparationConfig(BasePreparationConfig):
     parameters: MuseGlimmerParameters = RECIPE.parameters
     devices: tuple[int, ...] = (0,)
     hosts: tuple[str, ...] | None = None
-    stream_overlap: bool = False
     draft_snapshot: Path | None = None
     draft_is_embedded: bool = False
 
@@ -188,6 +187,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             hosts=config.hosts,
             local_subdir=snapshot / "assistant",
             expect_local_subdir=config.draft_is_embedded,
+            allow_sharded=True,
         ).resolve()
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
@@ -308,7 +308,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             benchmark_storage=core_storage,
         )
         session.__enter__()
-        arena = ScratchArena(device, overlap=config.stream_overlap)
+        arena = ScratchArena(device, overlap=False)
         session.register_scratch(arena)
         graph_buffers, private_buffers = (GraphBufferPool(device, chunk_bytes=2 << 20) for _ in range(2))
         scratch_pool_ctx = (
