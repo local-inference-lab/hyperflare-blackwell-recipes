@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import math
 from typing import Any, ClassVar
 
 from ignition.errors import UsageError
@@ -1184,3 +1185,128 @@ class KvCacheDtypeParameters(ParameterGroup):
             state_row_bytes=costs.state_row_bytes - saved,
             page_bytes=costs.page_bytes - saved,
         )
+
+
+@dataclass(frozen=True)
+class ThinkCloseGuardParameters(ParameterGroup):
+    """Opt-in XTML reasoning-section premature close-token guard."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--think-close-guard",
+        manifest_key="think_close_guard",
+        dict_key="think_close_guard",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="off",
+        help="suppress premature mid-sentence <|close|> emission inside XTML reasoning blocks"
+             " after a minimum reasoning token count or mid-UTF-8 character boundary",
+    )
+    min_tokens: int | None = param(
+        None,
+        flag="--think-close-min-tokens",
+        metavar="N",
+        value_type=int,
+        manifest_key="think_close_min_tokens",
+        dict_key="think_close_min_tokens",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="192",
+        help="minimum reasoning tokens before applying the think-close guard (1..511;"
+             " requires --think-close-guard)",
+    )
+    penalty: float | None = param(
+        None,
+        flag="--think-close-penalty",
+        metavar="DELTA",
+        value_type=float,
+        manifest_key="think_close_penalty",
+        dict_key="think_close_penalty",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="-10.0",
+        help="negative FP32 logit delta added to <|close|> when the think-close guard is active"
+             " ([-100.0, 0.0); requires --think-close-guard)",
+    )
+    default_min_tokens: int = 192
+    default_penalty: float = -10.0
+    state_row_bytes: int = 256
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("think_close_guard.enabled must be a boolean")
+        if type(self.default_min_tokens) is not int or not (1 <= self.default_min_tokens <= 511):
+            raise ValueError("default_min_tokens must be an integer in [1, 511]")
+        if (
+            type(self.default_penalty) is bool
+            or not isinstance(self.default_penalty, (int, float))
+            or not math.isfinite(float(self.default_penalty))
+            or float(self.default_penalty) >= 0.0
+            or float(self.default_penalty) < -100.0
+        ):
+            raise ValueError("default_penalty must be finite in [-100.0, 0.0)")
+        if type(self.state_row_bytes) is not int or self.state_row_bytes <= 0 or self.state_row_bytes % 256:
+            raise ValueError("state_row_bytes must be a positive 256-aligned integer")
+
+    @property
+    def effective_min_tokens(self) -> int:
+        return self.default_min_tokens if self.min_tokens is None else self.min_tokens
+
+    @property
+    def effective_penalty(self) -> float:
+        return float(self.default_penalty if self.penalty is None else self.penalty)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.min_tokens is not None and not self.enabled:
+            raise UsageError("--think-close-min-tokens requires --think-close-guard")
+        if self.penalty is not None and not self.enabled:
+            raise UsageError("--think-close-penalty requires --think-close-guard")
+        if not self.enabled:
+            return
+        min_tok = self.effective_min_tokens
+        if type(min_tok) is not int or not (1 <= min_tok <= 511):
+            raise UsageError(f"--think-close-min-tokens must be an integer in [1, 511], got {min_tok!r}")
+        pen = self.effective_penalty
+        if not math.isfinite(pen) or pen >= 0.0 or pen < -100.0:
+            raise UsageError(f"--think-close-penalty must be finite in [-100.0, 0.0), got {pen!r}")
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if not self.enabled:
+            return costs
+        return replace(costs, state_row_bytes=costs.state_row_bytes + self.state_row_bytes)
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        if not self.enabled:
+            return []
+        return [
+            ("think_close_guard", ParameterScope.TARGET_WEIGHT, True),
+            ("think_close_min_tokens", ParameterScope.DEPLOYMENT, int(self.effective_min_tokens)),
+            ("think_close_penalty", ParameterScope.DEPLOYMENT, float(self.effective_penalty)),
+        ]
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        args = ["--think-close-guard"]
+        if self.min_tokens is not None and self.min_tokens != self.default_min_tokens:
+            args.extend(["--think-close-min-tokens", str(self.min_tokens)])
+        if self.penalty is not None and float(self.penalty) != float(self.default_penalty):
+            args.extend(["--think-close-penalty", f"{float(self.penalty):g}"])
+        return args
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        return [
+            f"think-close guard (min={self.effective_min_tokens}, penalty={self.effective_penalty:g})"
+        ]
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        if not self.enabled:
+            return {"think_close_guard": False}
+        return {
+            "think_close_guard": True,
+            "think_close_min_tokens": int(self.effective_min_tokens),
+            "think_close_penalty": float(self.effective_penalty),
+        }

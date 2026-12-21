@@ -8,6 +8,7 @@ import torch
 
 from hyperflare_recipes.components.paged_state import PagedStateStorage
 from hyperflare_recipes.components.recurrent import DeltaState
+from hyperflare_recipes.components.think_close_guard import THINK_CLOSE_STATE_REGION
 from ignition.components.state import StateLayout
 
 from .config import PAGE_TOKENS
@@ -33,7 +34,7 @@ def page_bytes(config):
     return sum(shape[0] for _, shape in page_specs(config))
 
 
-def continuation_layout(config, world_size, *, speculative_tokens=0):
+def continuation_layout(config, world_size, *, speculative_tokens=0, think_close_guard=False):
     """One continuation row preserves KDA history and each cache region's partial page.
 
     Speculation widens KDA convolution history by the verified drafts. Sliding-window drafts
@@ -56,15 +57,20 @@ def continuation_layout(config, world_size, *, speculative_tokens=0):
                 regions.append((f"draft{layer}.{kind}", (d.window, d.kv_heads // world_size, d.head_dim),
                                 torch.bfloat16))
     regions.extend((("last_hidden", (config.hidden,), torch.bfloat16), ("consumed_tokens", (1,), torch.int64)))
+    if think_close_guard:
+        regions.append((THINK_CLOSE_STATE_REGION, (1,), torch.int32))
     return StateLayout.from_specs(regions)
 
 
 class ContinuationPool(PagedStateStorage):
     @classmethod
-    def for_model(cls, config, world_size, slots, pages, device, *, speculative_tokens=0, **kwargs):
+    def for_model(cls, config, world_size, slots, pages, device, *, speculative_tokens=0,
+                  think_close_guard=False, **kwargs):
         specs = tuple(page_specs(config))
         return cls.allocate(
-            continuation_layout(config, world_size, speculative_tokens=speculative_tokens), specs, slots, pages, device,
+            continuation_layout(config, world_size, speculative_tokens=speculative_tokens,
+                                think_close_guard=think_close_guard),
+            specs, slots, pages, device,
             pinned_pages=(name for name, _ in specs if name.endswith(".indexer")), **kwargs,
         )
 

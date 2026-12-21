@@ -31,6 +31,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
+    ThinkCloseGuardParameters,
     TieredMoeOffloadParameters,
 )
 
@@ -54,6 +55,7 @@ class Kimi3Parameters(RecipeParameters):
         # (92 MoE layers x 896 latent MXFP4 experts; offloaded and shared slabs bypass CSF).
         offloaded_expert_bytes=1_446_106_255_360,
     )
+    think_close_guard: ThinkCloseGuardParameters = ThinkCloseGuardParameters()
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",

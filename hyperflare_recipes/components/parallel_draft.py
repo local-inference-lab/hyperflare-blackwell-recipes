@@ -33,6 +33,11 @@ from .speculation import (
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
 )
+from .think_close_guard import (
+    THINK_CLOSE_STATE_REGION,
+    apply_think_close_guard_verify,
+    commit_think_close_speculative,
+)
 from .vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from ignition.components.state import save_hidden
 
@@ -401,6 +406,8 @@ class PreparedParallelDraftRound:
     fuse_decode_prologue = False
     deferred_vocab_norm = False
     supports_early_engram_publish = False
+    _think_close_guard = None
+    _think_close_vocab_offset = 0
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
@@ -495,6 +502,16 @@ class PreparedParallelDraftRound:
         )
         self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
         self.supports_early_engram_publish = _decoder_accepts_prepublished_raw_history(self.decoder)
+        self._think_close_guard = None if proposal_only else getattr(o.weights, "think_close_guard", None)
+        if self._think_close_guard is not None:
+            o.pool.layout.region(THINK_CLOSE_STATE_REGION)
+            if self.vocabulary_parallel or self.sparse_verification:
+                local_vocab_slice = int(self.decoder.local_logits.shape[-1])
+                self._think_close_vocab_offset = int(o.weights.shard.rank * local_vocab_slice)
+            else:
+                self._think_close_vocab_offset = 0
+        else:
+            self._think_close_vocab_offset = 0
         self.context = None if proposal_only else forwards.context(
             o.weights,
             self.decoder.auxiliary,
@@ -1818,11 +1835,25 @@ class PreparedParallelDraftRound:
             hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
         else:
             hidden, logits, auxiliary, records = self.decoder(metadata)
+        use_compact = self.use_compact_target_logits
+        if self._think_close_guard is not None:
+            apply_think_close_guard_verify(
+                logits,
+                o.pool.region(THINK_CLOSE_STATE_REGION),
+                o.pool.memory_capacity,
+                self._think_close_guard,
+                metadata.state_rows,
+                proposal.candidates,
+                metadata.lengths,
+                o.inputs.live_rows,
+                width=w,
+                sample_indices=metadata.sample_indices if use_compact else None,
+                vocab_offset=self._think_close_vocab_offset,
+            )
         start = None if self.context is None else getattr(self.context, "start", None)
         early = None if start is None else start(auxiliary)
         pending_context = None
         pending_context_main = None
-        use_compact = self.use_compact_target_logits
         if early is None:
             if getattr(self, "overlap_context", False):
                 pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
@@ -1963,6 +1994,16 @@ class PreparedParallelDraftRound:
             else:
                 committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **commit_kwargs)
             counts = committed.emitted_count
+            if self._think_close_guard is not None:
+                commit_think_close_speculative(
+                    o.pool.region(THINK_CLOSE_STATE_REGION),
+                    o.pool.memory_capacity,
+                    self._think_close_guard,
+                    metadata.state_rows,
+                    proposal.candidates,
+                    counts,
+                    width=w,
+                )
             pending_context_tail = None
             if (
                 self.context is not None
