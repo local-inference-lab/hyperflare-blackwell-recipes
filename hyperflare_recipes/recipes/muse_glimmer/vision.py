@@ -131,8 +131,7 @@ def window_partition(
 
     counts = torch.zeros(max_windows, dtype=torch.int32, device=positions.device)
     counts.scatter_add_(0, clamped_win, live.to(torch.int32))
-    cu_window = torch.empty(max_windows + 1, dtype=torch.int32, device=positions.device)
-    cu_window[0] = 0
+    cu_window = torch.zeros(max_windows + 1, dtype=torch.int32, device=positions.device)
     torch.cumsum(counts, dim=0, out=cu_window[1:])
     return perm, inv_perm, cu_window
 
@@ -444,7 +443,7 @@ class _VisionEncoderLayer(torch.nn.Module):
             session=session,
             name=name + ".mlp.fc1",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode="a16",
             bias=weights.fc1_bias,
         ).functional(session=session)
         self.fc2 = prepare_projection(

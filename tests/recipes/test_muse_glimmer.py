@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from hyperflare_recipes.recipes.muse_glimmer.config import ModelConfig
-from hyperflare_recipes.recipes.muse_glimmer.recipe import RECIPE, _resolve_draft_snapshot
+from hyperflare_recipes.recipes.muse_glimmer.recipe import RECIPE, _TEXT_BYTES
 
 
 @pytest.fixture
@@ -106,15 +106,18 @@ def test_assistant_geometry_and_costs(checkpoint, assistant):
     assert not PreparationConfig(parameters=plain).speculative_round_shapes
     cp = RECIPE.checkpoints[0]
     assert RECIPE.weights_bytes(cp, 1) - RECIPE.weights_bytes(cp, 1, plain) == cp.draft_bytes
-    assert RECIPE.weights_bytes(cp, 1, plain) == cp.stored_bytes + cp.expansion_bytes
+    assert RECIPE.weights_bytes(cp, 1, plain) == _TEXT_BYTES + cp.expansion_bytes
 
 
-def test_local_assistant_resolution(tmp_path):
-    snap = tmp_path / "model"
-    asst = snap / "assistant"
+def test_local_assistant_requires_weights_not_just_config(tmp_path):
+    from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
+    asst = tmp_path / "model" / "assistant"
     asst.mkdir(parents=True)
     (asst / "config.json").write_text("{}")
-    assert _resolve_draft_snapshot(snap, None).resolve() == asst.resolve()
+    assert not has_draft_checkpoint_files(asst, allow_sharded=True)
+    (asst / "model.safetensors").touch()
+    assert has_draft_checkpoint_files(asst, allow_sharded=True)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -257,3 +260,39 @@ def test_multimodal_frontend_and_language_model_only(checkpoint):
     )
     cfg = PreparationConfig(parameters=lm_only_params)
     assert cfg.vision is False and cfg.image_concurrency == 0
+
+
+def test_vision_memory_accounting_replicated_on_tp2_and_relieved_by_language_model_only(tmp_path):
+    from hyperflare_recipes.recipes.muse_glimmer.recipe import _VISION_RANK_BYTES, _IMAGE_SLOT_BYTES
+    from ignition.cli.config import Configuration
+    from ignition.cli.preparation import Host, derive
+    from ignition.planning import Gpu
+    from hyperflare_recipes.recipes import ResolvedModel
+
+    tp1 = RECIPE.ranks[1]
+    tp2 = RECIPE.ranks[2]
+    assert tp1.vision_bytes == _VISION_RANK_BYTES > 0
+    assert tp2.vision_bytes == _VISION_RANK_BYTES
+    assert tp1.vision_slot_bytes == _IMAGE_SLOT_BYTES > 0
+    assert tp2.vision_slot_bytes == _IMAGE_SLOT_BYTES
+    # Vision weights live on replicated RankCosts.vision_bytes, not sharded Checkpoint.device_bytes.
+    assert RECIPE.checkpoints[0].device_bytes < 18_500_000_000
+
+    cfg = Configuration(tmp_path / "config.toml", {}, exists=True)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    host1 = Host((Gpu(0, "Blackwell", "GPU-0", 32 << 30, 31 << 30, (12, 0)),), None)
+    mm_plan = derive(cfg, model, host1, gpus="0", parameters=replace(RECIPE.parameters, max_concurrency=4))
+    lmo_plan = derive(
+        cfg,
+        model,
+        host1,
+        gpus="0",
+        parameters=replace(
+            RECIPE.parameters,
+            max_concurrency=4,
+            vision=replace(RECIPE.parameters.vision, language_model_only=True),
+        ),
+    )
+    assert lmo_plan.minimum_pages >= mm_plan.minimum_pages
+    assert lmo_plan.parameters.vision.effective_image_concurrency(4) == 0
+    assert mm_plan.parameters.vision.effective_image_concurrency(4) == 4

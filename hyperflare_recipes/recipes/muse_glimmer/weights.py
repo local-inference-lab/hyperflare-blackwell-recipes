@@ -101,7 +101,7 @@ class ModelWeights:
 class GlimmerLoader(DirectWeightLoader):
     def load_head(self, first, last, width):
         """Both ranks need the same output width, including the final vocabulary tail."""
-        return self._load_nvfp4_group(("lm_head",), row_ranges=((first, last),), row_alignment=width)
+        return self.load_linear_group(("lm_head",), row_ranges=((first, last),), row_alignment=width)
 
     def load_embedding(self, config, shard):
         """Materialize the BF16 lookup table in bounded chunks using both NVFP4 scales."""

@@ -28,7 +28,7 @@ from ignition.preparation.execution import GraphSignature, PreparedExecution
 
 RECIPES = (
     "deepseek41", "deepseek4", "qwen38", "qwen38_dense", "glm53", "mimo_v2",
-    "kimi3", "minimax_m3", "nemotron_h", "step5", "gemma4",
+    "kimi3", "minimax_m3", "nemotron_h", "step5", "gemma4", "muse_glimmer",
 )
 
 
@@ -81,6 +81,8 @@ def _recipe_metadata(
     fields = bootstrap.PreparationConfig.__dataclass_fields__
     if recipe == "qwen38_dense":
         params = replace(params, max_concurrency=32, vision=replace(params.vision, language_model_only=True))
+        options["draft_snapshot"] = Path("metadata-draft")
+    if recipe == "muse_glimmer":
         options["draft_snapshot"] = Path("metadata-draft")
     if recipe == "qwen38":
         params = replace(params, mixed_prefill=MixedPrefillParameters(enabled=True))

@@ -27,8 +27,10 @@ from .config import (
 
 # The planner adds the BF16 embedding expansion to the packed text weights.
 _TEXT_BYTES = 15_670_316_280
-# 50-layer MXFP8/W4A16_NVFP4 vision tower plus BF16 adapter and text-space projection.
+# Replicated 50-layer MXFP8/W4A16_NVFP4 vision tower plus BF16 adapter, projection, and upload inputs.
 _VISION_BYTES = 1_731_113_616
+_VISION_UPLOAD_BYTES = 78 << 20
+_VISION_RANK_BYTES = _VISION_BYTES + _VISION_UPLOAD_BYTES
 # W4A16 assistant and five independently calibrated context KV projections.
 _DRAFT_BYTES = 1_870_207_632 + 5 * (2048 * 6656 * 9 // 16 + 4)
 _EMBEDDING_EXPANSION = 202048 * 6656 * (32 - 9) // 16 - 4
@@ -37,12 +39,20 @@ _IMAGE_SLOT_BYTES = VISION_FEATURES * VISION_WIDTH * 2
 
 # FP8 default costs (13 global KV layers x 128 tokens x local KV heads x 128 dim x 2 planes x 1 B).
 _FP8_RANKS = MappingProxyType({
-    1: RankCosts(60 << 20, 851_968, 4 << 30),
-    2: RankCosts(30 << 20, 425_984, 5 << 30),
+    1: RankCosts(60 << 20, 851_968, 4 << 30, vision_bytes=_VISION_RANK_BYTES, vision_slot_bytes=_IMAGE_SLOT_BYTES),
+    2: RankCosts(30 << 20, 425_984, 5 << 30, vision_bytes=_VISION_RANK_BYTES, vision_slot_bytes=_IMAGE_SLOT_BYTES),
 })
 _FP8_PLAIN_RANKS = MappingProxyType({
-    1: RankCosts(40 << 20, 851_968, 4 << 30),
-    2: RankCosts(20 << 20, 425_984, 5 << 30),
+    1: RankCosts(40 << 20, 851_968, 4 << 30, vision_bytes=_VISION_RANK_BYTES, vision_slot_bytes=_IMAGE_SLOT_BYTES),
+    2: RankCosts(20 << 20, 425_984, 5 << 30, vision_bytes=_VISION_RANK_BYTES, vision_slot_bytes=_IMAGE_SLOT_BYTES),
+})
+_FP8_TEXT_ONLY_RANKS = MappingProxyType({
+    world: replace(costs, vision_bytes=0, vision_slot_bytes=0)
+    for world, costs in _FP8_RANKS.items()
+})
+_FP8_TEXT_ONLY_PLAIN_RANKS = MappingProxyType({
+    world: replace(costs, vision_bytes=0, vision_slot_bytes=0)
+    for world, costs in _FP8_PLAIN_RANKS.items()
 })
 _FP8_TO_BF16_COSTS = {
     (60 << 20, 851_968): (100 << 20, 1_703_936),
@@ -80,33 +90,16 @@ class MuseGlimmerParameters(RecipeParameters):
     vision: VisionParameters = VisionParameters(separable_encoder=True)
 
 
-def _resolve_draft_snapshot(snapshot: str | Path, hub_cache: Path | None) -> Path:
-    """Resolve a co-located ``assistant/`` directory before downloading the pinned DFlash2 snapshot."""
-    local_assistant = Path(snapshot) / "assistant"
-    if (local_assistant / "config.json").is_file():
-        return local_assistant
-    from huggingface_hub import snapshot_download
-    from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
-    from .draft_config import REPOSITORY, REVISION
-
-    return Path(
-        snapshot_download(
-            REPOSITORY,
-            revision=REVISION,
-            cache_dir=hub_cache,
-            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-        )
-    )
-
-
 def inspect_replacement(metadata, replacement):
     cfg = ModelConfig.load(metadata)
-    vision_bytes = _VISION_BYTES if cfg.vision is not None else 0
+    has_vision = cfg.vision is not None
     return replace(
         replacement,
-        device_bytes=_TEXT_BYTES + vision_bytes + _DRAFT_BYTES,
+        device_bytes=_TEXT_BYTES + _DRAFT_BYTES,
         draft_bytes=_DRAFT_BYTES,
         expansion_bytes=_EMBEDDING_EXPANSION,
+        ranks=_FP8_RANKS if has_vision else _FP8_TEXT_ONLY_RANKS,
+        plain_ranks=_FP8_PLAIN_RANKS if has_vision else _FP8_TEXT_ONLY_PLAIN_RANKS,
     )
 
 
@@ -127,10 +120,32 @@ def prepare(
     if plan.world_size != (1 if ranks is None else 2):
         raise ValueError("Glimmer requires one GPU per host on one or two hosts")
     draft_snapshot = None
+    draft_is_embedded = False
     if plan.speculation is not None:
-        draft_snapshot = _resolve_draft_snapshot(snapshot, plan.hub_cache)
+        from hyperflare_recipes.components.draft_snapshot import (
+            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            has_draft_checkpoint_files,
+        )
+        from .draft_config import REPOSITORY, REVISION
+
+        local_assistant = Path(snapshot) / "assistant"
+        if has_draft_checkpoint_files(local_assistant, allow_sharded=True):
+            draft_snapshot = local_assistant
+            draft_is_embedded = True
+        else:
+            from huggingface_hub import snapshot_download
+
+            draft_snapshot = Path(
+                snapshot_download(
+                    REPOSITORY,
+                    revision=REVISION,
+                    cache_dir=plan.hub_cache,
+                    allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                )
+            )
     config = PreparationConfig(
         draft_snapshot=draft_snapshot,
+        draft_is_embedded=draft_is_embedded,
         devices=(0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         **common_preparation_kwargs(
@@ -176,7 +191,7 @@ RECIPE = Recipe(
             architecture="MuseGlimmerForConditionalGeneration",
             stored_bytes=17_401_429_896,
             draft_bytes=_DRAFT_BYTES,
-            device_bytes=_TEXT_BYTES + _VISION_BYTES + _DRAFT_BYTES,
+            device_bytes=_TEXT_BYTES + _DRAFT_BYTES,
             expansion_bytes=_EMBEDDING_EXPANSION,
         ),
     ),

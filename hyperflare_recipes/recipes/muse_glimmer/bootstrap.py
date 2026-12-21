@@ -74,6 +74,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     stream_overlap: bool = False
     draft_snapshot: Path | None = None
+    draft_is_embedded: bool = False
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -180,7 +181,13 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         from .draft_config import REPOSITORY, REVISION
 
         draft_snapshot = resolve_draft_snapshot(
-            config.draft_snapshot, repository=REPOSITORY, revision=REVISION, rank=rank, hosts=config.hosts,
+            config.draft_snapshot,
+            repository=REPOSITORY,
+            revision=REVISION,
+            rank=rank,
+            hosts=config.hosts,
+            local_subdir=snapshot / "assistant",
+            expect_local_subdir=config.draft_is_embedded,
         ).resolve()
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)

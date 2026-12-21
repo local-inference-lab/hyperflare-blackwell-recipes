@@ -43,8 +43,11 @@
 
 - **Checkpoint and topology:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`
   (16.2 GiB stored / 19.8 GiB resident with vision + DFlash2 + BF16 embeddings),
-  TP1 on a single SM120/SM121 GPU or two-host TP2 via `ignition export --ranks 2`
-  and `ignition join`. Default context is 262,144 tokens (up to 1,048,576),
+  qualified at TP1 on SM120 with FP8 KV, vision, DFlash2,
+  `--language-model-only`, and `--native-dense-activations`; two-host TP2
+  (`ignition export --ranks 2` and `ignition join`) and
+  `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
+  GPU-qualified. Default context is 262,144 tokens (up to 1,048,576),
   128-token pages, concurrency 4 (up to 32), 2,048-token prefill chunks, and
   `--prompt-logprobs`. Sampling follows the model card (`temperature=1.0`,
   `top_p=0.95`, `top_k=64`).

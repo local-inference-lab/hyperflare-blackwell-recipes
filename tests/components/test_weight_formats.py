@@ -326,3 +326,47 @@ def test_mxfp8_experts_refuse_sm103(monkeypatch):
     monkeypatch.setattr(sm103, "is_sm103", lambda device: True)
     with pytest.raises(ValueError, match="MXFP8 experts require SM120/121"):
         loader.load_mxfp8_experts(("expert",), hidden_size=256, intermediate_size=256)
+
+
+@pytest.mark.parametrize("bad_alignment", [0, -16, True, 1.5])
+def test_nvfp4_group_rejects_invalid_row_alignment(tmp_path, bad_alignment):
+    (tmp_path / "config.json").write_text(json.dumps(config({"head": {"quant_algo": "W4A16_NVFP4", "group_size": 16}})))
+    loader = DirectWeightLoader(SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path), "cpu")
+    loader._session = object()
+    with pytest.raises(ValueError, match="row_alignment must be a positive integer"):
+        loader._load_nvfp4_group(("head",), row_ranges=(None,), row_alignment=bad_alignment)
+
+
+def test_load_linear_group_forwards_nvfp4_row_alignment(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    import torch
+    from b12x import quantization
+    from b12x.gemm import blockscaled
+    from ignition.preparation import provenance
+
+    @dataclass(frozen=True)
+    class FakePacked:
+        values: torch.Tensor
+        scales: torch.Tensor
+        kwargs: dict
+        in_features: int = 0
+
+    (tmp_path / "config.json").write_text(json.dumps(config({"head": {"quant_algo": "W4A16_NVFP4", "group_size": 16}})))
+    loader = DirectWeightLoader(SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path), "cpu")
+    loader._session = SimpleNamespace(flush=lambda: None)
+    loader._sources = {
+        "head.weight": torch.ones((10, 64), dtype=torch.uint8),
+        "head.weight_scale": torch.ones((10, 8), dtype=torch.float8_e4m3fn),
+        "head.weight_scale_2": torch.tensor(0.5, dtype=torch.float32),
+    }
+    monkeypatch.setattr(loader, "_copy", lambda destination, source: destination.copy_(source))
+    monkeypatch.setattr(quantization, "swizzle_block_scale", lambda scales, **kwargs: scales)
+    monkeypatch.setattr(blockscaled, "pack_weight", lambda values, scales, **kwargs: FakePacked(values, scales, kwargs))
+    monkeypatch.setattr(provenance, "record_sources", lambda *args, **kwargs: None)
+    packed = loader.load_linear_group(("head",), row_ranges=((0, 10),), row_alignment=16, temporary=True)
+    assert packed.values.shape == (16, 64)
+    assert packed.scales.shape == (16, 8)
+    assert packed.in_features == 128
+    assert packed.kwargs["activation_global_scale"] is None
+    assert torch.equal(packed.values[:10], torch.ones((10, 64), dtype=torch.uint8))
+    assert torch.equal(packed.values[10:], torch.zeros((6, 64), dtype=torch.uint8))

@@ -52,9 +52,10 @@ def test_recipe_patches_preserve_previously_exported_bytes(patch_path, tmp_path)
     recipe = patch_path.parent.parent.name
     filename = patch_path.name.replace(".patch.json", ".jinja")
     source = fixture(recipe, filename.replace(".jinja", ".source.jinja")).read_bytes()
-    if recipe == "step5":
-        from hyperflare_recipes.recipes.step5.frontend import template_asset
+    if recipe in ("step5", "muse_glimmer"):
+        import importlib
 
+        template_asset = importlib.import_module(f"hyperflare_recipes.recipes.{recipe}.frontend").template_asset
         (tmp_path / "chat_template.jinja").write_bytes(source)
         asset = template_asset(tmp_path)
         source = source.replace(b"{%- generation %}", b"{%- if true %}").replace(

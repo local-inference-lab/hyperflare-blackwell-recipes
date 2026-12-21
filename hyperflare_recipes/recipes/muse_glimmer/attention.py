@@ -328,14 +328,14 @@ class PreparedAttention(torch.nn.Module):
             v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             stage_windows(self.key_cache, k, k_cache, m)
             stage_windows(self.value_cache, v, v_cache, m)
-            lengths = (m.starts.clamp(max=a.window) + m.lengths).int()
+            lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
             pages = self.staged_pages
         else:
             k_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             stage_windows(self.key_cache, k, k_cache, m)
             stage_windows(self.value_cache, v, v_cache, m)
-            lengths = (m.starts.clamp(max=a.window) + m.lengths).int()
+            lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
             pages = self.staged_pages
             if self._active_records is not None:
                 self._active_records.append((k, v))

@@ -9,6 +9,7 @@ after both a single prefill and two chunks spanning the sliding window.
 from pathlib import Path
 import argparse
 from dataclasses import replace
+import os
 
 from ignition.cli.config import Configuration
 from ignition.cli import environment
@@ -156,10 +157,22 @@ def main():
     parser.add_argument("config", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--long-prefill", action="store_true")
+    parser.add_argument("--gpu", default=None)
     args = parser.parse_args()
     cfg = Configuration.load(args.config)
     from ignition.planning import discover_gpus
-    environment.apply(cfg, (discover_gpus()[0],))
+    gpus = discover_gpus()
+    if args.gpu is not None:
+        selected = next((g for g in gpus if g.uuid == args.gpu or str(g.index) == args.gpu), None)
+        if selected is None:
+            parser.error(f"unknown GPU {args.gpu!r}")
+    else:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+        selected = next(
+            (g for g in gpus if visible and (g.uuid == visible or str(g.index) == visible)),
+            gpus[0],
+        )
+    environment.apply(cfg, (selected,))
     import torch
     from tokenizers import Tokenizer
     from hyperflare_recipes.recipes.muse_glimmer.bootstrap import prepare, PreparationConfig, RECIPE
@@ -179,6 +192,7 @@ def main():
         data = torch.load(args.reference, weights_only=True)
         assert data["ids"] == ids
         params = replace(RECIPE.parameters, speculation=None, max_concurrency=2,
+                         vision=replace(RECIPE.parameters.vision, language_model_only=True),
                          prefill_chunk=4096 if args.long_prefill else 128,
                          autotune_effort="off", compiled_forwards=False, compile_workers=2)
         opts = PreparationConfig(parameters=params, context=65536, snapshot_budget_bytes=256 << 20,
