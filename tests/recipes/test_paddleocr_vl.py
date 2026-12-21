@@ -516,6 +516,7 @@ def test_contract_prepare_bindings_vision_and_mtp(tmp_path):
         "row_generations",
         "live_rows",
         "prefill_positions",
+        "vision_token_indices",
         "vision_feature_slots",
     )
     decode_fields = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
@@ -552,6 +553,8 @@ def test_contract_prepare_bindings_vision_and_mtp(tmp_path):
     single_inputs = {b["buffer"]: b for b in graphs_by_name["prefill256"]["inputs"]}
     assert {"vision_token_indices", "vision_feature_slot", "prefill_positions"} <= set(single_inputs)
     packed_inputs = {b["buffer"]: b for b in graphs_by_name["terminal_prefill4x256_p512"]["inputs"]}
+    assert packed_inputs["vision_token_indices"]["source"] == p.IMAGE_FEATURE_INDEX
+    assert packed_inputs["vision_token_indices"]["indexing"] == p.PACKED_TOKEN
     assert packed_inputs["vision_feature_slots"]["source"] == p.IMAGE_FEATURE_SLOT
     assert packed_inputs["vision_feature_slots"]["indexing"] == p.SUBMISSION_ROW
     assert packed_inputs["vision_feature_slots"]["padding"] == -1

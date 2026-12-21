@@ -1,7 +1,7 @@
 # PaddleOCR-VL recipe (`paddleocr_vl`)
 
-Single-GPU (`TP=1`) SM120 multimodal OCR recipe combining an 18-layer Ernie4_5
-GQA language model (16 query / 2 KV heads, `head_dim=128`, hidden `1024`,
+Single-GPU (`TP=1`) SM120/SM121 multimodal OCR recipe combining an 18-layer
+Ernie4_5 GQA language model (16 query / 2 KV heads, `head_dim=128`, hidden `1024`,
 SwiGLU intermediate `3072`, untied 103,424 vocabulary, 3D contiguous MRoPE
 `[16, 24, 24]`), a 27-layer NaViT vision encoder (`hidden=1152`, 16 heads,
 `head_dim=72`, 2x2 `mlp_AR` projector), GPU bicubic patch extraction for
@@ -53,10 +53,36 @@ future qualification once a trained drafter checkpoint is published.
     (`--no-compile --autotune-effort off --max-concurrency 8 --image-concurrency 4
     --prefill-chunk-size 2048 --packed-prefill --sentinels 0xa5 0x5a 0xff`:
     45/45 graphs `active=True`, bitwise exact across 3,797 ranges / 1,251.62 MiB).
-  - Unqualified / limits: SM121 (GB10) and live DFlash2 speculative serving have
-    not been qualified on hardware; batched raw-RGB8 vision (`rows=32`) and
-    per-row packed `vision_feature_slots` depend on the companion batched-vision
-    Helios contract support in `NVIDIA/hyperflare-inference`.
+  - Live DFlash2 speculative serving remains unqualified. Batched raw-RGB8
+    vision (`rows=32`) and packed `vision_feature_slots` require the batched
+    vision contract in `NVIDIA/hyperflare-inference`.
 - **Flags:** `--online-mxfp8`, `--online-mxfp8-scope`, `--packed-prefill`,
   `--draft-checkpoint`, `--no-draft` / `--no-mtp`, `--draft-head-quantization`,
   `--draft-body-quantization`, `--native-dense-activations`.
+
+## DGX Spark (GB10, SM121) BF16 image serving
+
+Use target-only BF16 with packed prefill and the 8,192-token context.
+The image frontend needs the 3D Bracketed positions from
+`NVIDIA/hyperflare-inference#1297` and batched vision and packed feature
+slots from `NVIDIA/hyperflare-inference#1298`.
+
+Prepare with 32 request slots even when serving four requests. Vision graphs
+have a fixed batch capacity of 32. Helios checks that capacity against the
+prepared request count rounded up to a power of two. Preparing four slots
+passes replay but fails core loading. Set the lower limit at serving time.
+FP8 KV and MXFP8 serving remain unqualified on GB10.
+
+On one GB10 GPU, `qualify.disposable_replay` passes on 55 graphs with the
+`0xa5` and `0x5a` scratch fills. Use the same preparation flags for replay
+and export. After export, set `CORE` to the printed cache entry and run
+the server command with a trusted local publisher.
+
+```bash
+args=(paddleocr-vl --gpus 0 --max-concurrency 32 --image-concurrency 4
+      --prefill-chunk-size 2048 --compile-workers 1 --autotune-effort off --packed-prefill)
+.venv/bin/python -m qualify.disposable_replay "${args[@]}" --output paddleocr-vl-gb10.json
+.venv/bin/ignition export "${args[@]}"
+flare run "${CORE:?Set CORE to the exported cache entry}" --gpus 0 --verify-weights \
+  --max-concurrency 4 --memory-limit 12g --host 127.0.0.1 --port 18081 --no-advertise
+```
