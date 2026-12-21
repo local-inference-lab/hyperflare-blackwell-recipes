@@ -107,7 +107,11 @@ def steer_attention(
 
 
 def steer_shared_expert(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor,
+    steering: LayerSteering,
+    token_scale: torch.Tensor,
+    *,
+    addend: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply scaled directional removal to one rank's shared-expert partial before all-reduce."""
     return project_subspace_steering(
@@ -115,4 +119,5 @@ def steer_shared_expert(
         steering.direction,
         steering.alpha_tensor,
         token_scale,
+        addend=addend,
     )

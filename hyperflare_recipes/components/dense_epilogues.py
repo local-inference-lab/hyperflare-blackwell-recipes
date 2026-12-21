@@ -19,7 +19,8 @@ from dataclasses import replace
 import torch
 from b12x import gemm
 from b12x.gemm import blockscaled, wo_projection
-from b12x.preparation import PreparedCall, get_num_sm
+from b12x._lib.utils.device import get_active_sm_count
+from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle
 from b12x.quantization import mxfp8
 
@@ -480,7 +481,7 @@ def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
 
 def _device_sm_count(device: torch.device, session=None) -> int:
     if device.type == "cuda":
-        return int(get_num_sm(device))
+        return int(get_active_sm_count(device))
     identity = getattr(session, "device_identity", None)
     if identity is not None and getattr(identity, "sm_count", None) is not None:
         return int(identity.sm_count)

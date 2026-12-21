@@ -1122,6 +1122,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         trellismx_sidecar_sha256: object = None
         trellismx_source: object = None
         policy: object = None
+        is_sm121: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None
@@ -1198,6 +1199,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert glm_plan.parameters.tiered_moe_offload.predictor_weights is None
 
     # Exercise deepseek41.recipe.prepare on standard MXFP4 (no TrellisMX sidecar): TP2 keeps learned.
+    from ignition import planning
     import ignition.preparation.rank_group as rank_group_mod
     import hyperflare_recipes.recipes.deepseek41.trellismx as ds41_trellismx
 
@@ -1206,11 +1208,15 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         ds41_recipe.RECIPE.parameters,
         tiered_moe_offload=replace(ds41_recipe.RECIPE.parameters.tiered_moe_offload, enabled=True),
     )
+    ds41_gpus = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i:04d}", 96 << 30, 96 << 30, (12, 0))
+        for i in range(2)
+    )
     ds41_plan = SimpleNamespace(
         parameters=ds41_params,
         speculation=None,
         world_size=2,
-        gpus=(0, 1),
+        gpus=ds41_gpus,
         hub_cache=tmp_path,
         checkpoint=ds41_recipe.RECIPE.checkpoints[0],
         minimum_pages=0,

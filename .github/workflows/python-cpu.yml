@@ -165,13 +165,17 @@ jobs:
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_megamoe_contracts.py \
             tests/components/test_sm103_decode_components_contracts.py \
+            tests/components/test_active_sm_awareness.py \
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_collective_plan_choice.py \
             tests/components/test_roce_reduce_scatter_addend.py \
+            tests/components/test_global_kv_tap_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_vocabulary_nvfp4_scale_search.py \
+            tests/components/test_vocabulary_sampling_contracts.py \
+            tests/components/test_vocabulary_topk.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
@@ -195,6 +199,7 @@ jobs:
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_image_sliding_attention.py \
+            tests/components/test_tether.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
             tests/components/test_owner_topk_fused.py \
             tests/components/test_sm_p2p_allgather_collectives.py \

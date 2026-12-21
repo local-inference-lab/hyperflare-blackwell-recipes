@@ -311,6 +311,7 @@ class DecoderScratch:
         allocate_mxfp8: bool = True,
         allocate_tiered_scratch: bool = False,
         allocate_tiered_prefill_acc: bool = False,
+        dedicated_selected_positions: bool = False,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -375,6 +376,7 @@ class DecoderScratch:
         SparseMQAScratch.allocate(
             tokens, config, device, world_size=world_size, has_indexer=True,
             context_parallel=context_parallel, remote=remote, buffers=probe,
+            dedicated_selected_positions=dedicated_selected_positions,
         )
         probe.reset(0)
         UngatedMLPScratch.allocate(
@@ -391,6 +393,7 @@ class DecoderScratch:
         sparse_mqa = SparseMQAScratch.allocate(
             tokens, config, device, world_size=world_size, has_indexer=True,
             context_parallel=context_parallel, remote=remote, buffers=pool,
+            dedicated_selected_positions=dedicated_selected_positions,
         )
         pool.reset(0)
         dense_ffn = UngatedMLPScratch.allocate(
@@ -480,6 +483,7 @@ class DecoderScratch:
             dense_ffn=self.dense_ffn.rows(tokens),
             reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
             moe=self.moe.rows(tokens),
+            overlay_slab=self.overlay_slab,
         )
 
 
@@ -800,10 +804,32 @@ class PreparedMistral5Decoder:
                 allocate_mxfp8=any_mxfp8,
                 allocate_tiered_scratch=has_tiered_moe,
                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
+                dedicated_selected_positions=pool.include_donor_indices,
             )
             if scratch is None
             else scratch
         )
+        if pool.include_donor_indices and self.scratch.overlay_slab is not None:
+            idx_scratch = self.scratch.sparse_mqa.indexer
+            if idx_scratch is not None:
+                sel = idx_scratch.selected_positions
+                slab = self.scratch.overlay_slab
+                if (
+                    sel.device.type != "meta"
+                    and slab.device.type != "meta"
+                    and sel.device == slab.device
+                    and sel.numel() > 0
+                    and slab.numel() > 0
+                ):
+                    sel_start = sel.data_ptr()
+                    sel_end = sel_start + sel.numel() * sel.element_size()
+                    slab_start = slab.data_ptr()
+                    slab_end = slab_start + slab.nbytes
+                    if sel_start < slab_end and slab_start < sel_end:
+                        raise ValueError(
+                            "PreparedMistral5Decoder with pool.include_donor_indices=True requires "
+                            "DecoderScratch allocated with dedicated_selected_positions=True"
+                        )
         if any_mxfp8 and (self.scratch.mixer_mx is None or self.scratch.ffn_mx is None):
             raise ValueError("PreparedMistral5Decoder with MXFP8 weights requires mixer_mx and ffn_mx scratch")
 

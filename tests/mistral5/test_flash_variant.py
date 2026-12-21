@@ -393,6 +393,40 @@ def test_flash_recipe_resolution_aliases_cpu(alias: str) -> None:
     assert nano.recipe.checkpoint_tensor_parallel(nano.checkpoint) == (1, 2, 4)
 
 
+def test_flash_filter_world_sizes_gates_tp1_tp2_to_offload_or_sm103_cpu() -> None:
+    """Flash resident planning restricts non-SM103 topologies to TP4/TP8 while offload and SM103 allow TP1/TP2."""
+    from ignition.parameters import ParameterContext
+
+    flash = resolve_recipe("nemochonk-flash").checkpoint
+    nano = resolve_recipe("nemochonk-nano").checkpoint
+    params = RECIPE.parameters
+    raw_flash = RECIPE.checkpoint_tensor_parallel(flash)
+    raw_nano = RECIPE.checkpoint_tensor_parallel(nano)
+
+    default_ctx = ParameterContext(recipe=RECIPE, checkpoint=flash, root=params, defaults=params)
+    assert params.filter_world_sizes(raw_flash, default_ctx) == (4, 8)
+
+    sm120_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=flash, root=params, defaults=params, gpus=(_gpu(0, 96, 95),)
+    )
+    assert params.filter_world_sizes(raw_flash, sm120_ctx) == (4, 8)
+
+    sm103_gpu = replace(_gpu(0, 288, 287), capability=(10, 3))
+    sm103_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=flash, root=params, defaults=params, gpus=(sm103_gpu,)
+    )
+    assert params.filter_world_sizes(raw_flash, sm103_ctx) == (1, 2, 4, 8)
+
+    offload_params = replace(params, tiered_moe_offload=replace(params.tiered_moe_offload, enabled=True))
+    offload_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=flash, root=offload_params, defaults=params, gpus=(_gpu(0, 72, 71),)
+    )
+    assert offload_params.filter_world_sizes(raw_flash, offload_ctx) == (1, 2, 4, 8)
+
+    nano_ctx = ParameterContext(recipe=RECIPE, checkpoint=nano, root=params, defaults=params)
+    assert params.filter_world_sizes(raw_nano, nano_ctx) == (1, 2, 4)
+
+
 def test_flash_weight_budget_adjustments_and_scratch_rows_cpu() -> None:
     """Verify Flash checkpoint-specific draft-head/GDP weight adjustments, TP8 rejection, and DecoderScratch.rows."""
     from ignition.errors import UsageError

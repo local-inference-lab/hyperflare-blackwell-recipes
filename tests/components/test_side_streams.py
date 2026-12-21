@@ -386,3 +386,218 @@ def test_side_streams_close_fails_closed_while_in_flight_and_rejects_post_close_
     finally:
         side_streams._EVENTS.pop(h1, None)
         side_streams._TASKS.pop(h1, None)
+
+
+def test_side_streams_require_open_compiling_and_symint_avoids_tasks_and_run_guards(monkeypatch):
+    """_require_open skips _TASKS and run checks under torch.compile / SymInt while keeping eager + _closed checks."""
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from hyperflare_recipes.components import side_streams
+
+    def _make_task(handle, run, *, closed=False):
+        task = side_streams.Task.__new__(side_streams.Task)
+        task.handle = handle
+        task.run = run
+        task.purpose = "aot-compile-test"
+        task.low_priority = False
+        task.high_priority = False
+        task.stream_handle = 1234
+        task._closed = closed
+        return task
+
+    # 1) Under torch.compiler.is_compiling() == True, _require_open must NOT read _TASKS or `run`,
+    #    even when handle is unregistered/symbolic and run is an _Unavailable sentinel.
+    unregistered_handle = 999_997
+    assert unregistered_handle not in side_streams._TASKS
+    sym_handle = ShapeEnv().create_unbacked_symint()
+    assert isinstance(sym_handle, torch.SymInt)
+
+    class _RunAccessForbiddenTask(side_streams.Task):
+        @property
+        def run(self):
+            raise AssertionError("_require_open must not inspect self.run while compiling or on SymInt")
+
+    forbidden = _RunAccessForbiddenTask.__new__(_RunAccessForbiddenTask)
+    forbidden.handle = unregistered_handle
+    forbidden.purpose = "no-run-guard"
+    forbidden._closed = False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        forbidden._require_open()
+        task_sentinel = _make_task(unregistered_handle, _UnavailableSentinel(), closed=False)
+        task_sentinel._require_open()
+        task_sym = _make_task(sym_handle, _UnavailableSentinel(), closed=False)
+        task_sym._require_open()
+        # _closed=True must still fail even when compiling.
+        task_closed = _make_task(unregistered_handle, _UnavailableSentinel(), closed=True)
+        with pytest.raises(RuntimeError, match="closed"):
+            task_closed._require_open()
+
+    # 2) Outside is_compiling(), a SymInt handle still skips _TASKS / self.run checks unless _closed=True.
+    forbidden.handle = sym_handle
+    forbidden._require_open()
+    with pytest.raises(RuntimeError, match="closed"):
+        _make_task(sym_handle, _UnavailableSentinel(), closed=True)._require_open()
+
+    # 3) At eager runtime (is_compiling() == False, concrete int handle), unregistered handle or run=None fail.
+    with pytest.raises(RuntimeError, match="closed"):
+        _make_task(unregistered_handle, lambda ins, outs: None, closed=False)._require_open()
+    live_handle = next(side_streams._HANDLES)
+    live_task = _make_task(live_handle, lambda ins, outs: None, closed=False)
+    side_streams._TASKS[live_handle] = live_task
+    try:
+        live_task._require_open()
+        live_task.run = None
+        with pytest.raises(RuntimeError, match="closed"):
+            live_task._require_open()
+        live_task.run = lambda ins, outs: None
+        live_task._closed = True
+        with pytest.raises(RuntimeError, match="closed"):
+            live_task._require_open()
+    finally:
+        side_streams._TASKS.pop(live_handle, None)
+
+    # 4) Under real TorchDynamo compilation, replacing task.run from an _Unavailable sentinel to a real
+    #    callable must not trigger a guard mismatch / recompilation.
+    compile_handle = next(side_streams._HANDLES)
+    compile_task = _make_task(compile_handle, _UnavailableSentinel(), closed=False)
+
+    class _FakeStream:
+        def __init__(self, handle=0, device=None):
+            self.cuda_stream = handle
+            self.device = device
+
+        def wait_stream(self, _other):
+            pass
+
+        def wait_event(self, _ev):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _FakeEvent:
+        def record(self, _stream):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: _FakeStream(handle, device))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+
+    compile_count = 0
+
+    def _counting_backend(gm, example_inputs):
+        nonlocal compile_count
+        compile_count += 1
+        return gm
+
+    def _fn(anchor, inp, out):
+        compile_task.launch(anchor, (inp,), (out,))
+        compile_task.join(anchor, (inp,), (out,))
+        return out + 1
+
+    compiled = torch.compile(_fn, fullgraph=True, dynamic=False, backend=_counting_backend)
+    anchor = torch.zeros((1,), dtype=torch.bfloat16)
+    inp = torch.zeros((4,), dtype=torch.bfloat16)
+    out = torch.zeros((4,), dtype=torch.bfloat16)
+
+    # Populate _TASKS for eager execution after tracing, keeping compile_task.run as _Unavailable during trace
+    # and switching to a real callable between calls to verify no guard was emitted on compile_task.run.
+    side_streams._TASKS[compile_handle] = SimpleNamespace(purpose="aot-compile-test", run=lambda ins, outs: None)
+    try:
+        assert compiled(anchor, inp, out).shape == out.shape
+        assert compile_count == 1
+        compile_task.run = lambda ins, outs: None
+        assert compiled(anchor, inp, out).shape == out.shape
+        assert compile_count == 1
+    finally:
+        side_streams._EVENTS.pop(compile_handle, None)
+        side_streams._TASKS.pop(compile_handle, None)
+
+
+class _UnavailableSentinel:
+    pass
+
+
+class _AOTSideStreamModule:
+    def __init__(self, task):
+        self.task = task
+
+    def __call__(self):
+        anchor = torch.zeros((1,), dtype=torch.bfloat16)
+        inp = torch.zeros((4,), dtype=torch.bfloat16)
+        out = torch.zeros((4,), dtype=torch.bfloat16)
+        self.task.launch(anchor, (inp,), (out,))
+        self.task.join(anchor, (inp,), (out,))
+        return out + 1
+
+
+def test_side_streams_require_open_survives_ignition_aot_unbacked_handle(monkeypatch):
+    """Real ignition.preparation.aot.aot_forward marks .*handle as an unbacked SymInt (aot.py:853-854) and rebinds without run guards."""
+    from ignition.preparation.aot import BoundForward, aot_forward
+    from hyperflare_recipes.components import side_streams
+
+    class _FakeStream:
+        def __init__(self, handle=0, device=None):
+            self.cuda_stream = handle
+            self.device = device
+
+        def wait_stream(self, _other):
+            pass
+
+        def wait_event(self, _ev):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _FakeEvent:
+        def record(self, _stream):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: _FakeStream(handle, device))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+
+    compile_task = side_streams.Task.__new__(side_streams.Task)
+    compile_task.handle = 999_993
+    compile_task.stream_handle = 1234
+    compile_task.purpose = "aot-unbacked-handle"
+    compile_task.low_priority = False
+    compile_task.high_priority = False
+    compile_task.run = _UnavailableSentinel()
+    compile_task._closed = False
+    assert compile_task.handle not in side_streams._TASKS
+    assert compile_task.handle not in side_streams._EVENTS
+
+    artifact = aot_forward(_AOTSideStreamModule(compile_task))
+    assert artifact is not None
+
+    # Rebind to a distinct live Task with a different handle, stream_handle, and real callable run.
+    calls = []
+    live_handle = next(side_streams._HANDLES)
+    live_task = side_streams.Task.__new__(side_streams.Task)
+    live_task.handle = live_handle
+    live_task.stream_handle = 5678
+    live_task.purpose = "aot-unbacked-handle"
+    live_task.low_priority = False
+    live_task.high_priority = False
+    live_task.run = lambda ins, outs: calls.append((len(ins), len(outs)))
+    live_task._closed = False
+    side_streams._TASKS[live_handle] = live_task
+    try:
+        bound = BoundForward(artifact, _AOTSideStreamModule(live_task), cache_hit=True)
+        out = bound()
+        assert out.shape == (4,)
+        assert calls == [(1, 1)]
+    finally:
+        side_streams._EVENTS.pop(live_handle, None)
+        side_streams._TASKS.pop(live_handle, None)

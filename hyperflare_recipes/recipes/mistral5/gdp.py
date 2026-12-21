@@ -28,6 +28,10 @@ from hyperflare_recipes.components.linear import (
     prepare_projection,
 )
 from hyperflare_recipes.components.recurrent import prepare_sequence_binding
+from hyperflare_recipes.fixtures.recurrent import (
+    BenchmarkStateArena,
+    _benchmark_state_key,
+)
 from .wide_residual import MXFP8Activation, allocate_mxfp8_activation, should_emit_fused_mxfp8
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -295,18 +299,21 @@ def _gdp_benchmark_call(
     tokens, heads, key_dim = q_shape
     h_count = int(args["k"].shape[2])
     value_dim = int(args["v"].shape[3])
-    state_slots = int(args["recurrent_state"].shape[0])
-
-    def build_state() -> torch.Tensor:
-        return torch.zeros((state_slots, heads, value_dim, key_dim), dtype=torch.float32, device=device)
-
-    bench_state = benchmark_resource(
-        session,
-        ("mistral5_gdp_state", str(device), state_slots, heads, value_dim, key_dim),
-        build_state,
-    )
+    state_template = args["recurrent_state"]
+    state_slots = int(state_template.shape[0])
+    if state_slots < 2:
+        raise ValueError(
+            f"GDP benchmark recurrent_state requires at least 2 slots (null and live), got {state_slots}"
+        )
+    state_key = _benchmark_state_key(state_template)
 
     def build_inputs():
+        arena = benchmark_resource(
+            session,
+            state_key,
+            lambda: BenchmarkStateArena(state_template),
+        )
+        bench_state = arena.view(state_template)
         q = torch.randn(q_shape, dtype=torch.bfloat16, device=device) * 0.2
         k = torch.randn((tokens, heads, h_count, key_dim), dtype=torch.bfloat16, device=device) * 0.2
         v = torch.randn((tokens, heads, h_count, value_dim), dtype=torch.bfloat16, device=device) * 0.2
@@ -315,14 +322,8 @@ def _gdp_benchmark_call(
         out = torch.empty((tokens, heads, value_dim), dtype=torch.bfloat16, device=device)
         loc_key = "cu_seqlens" if mode == "prefill" else "query_start_loc"
         seq_cap = int(args[loc_key].numel()) - 1
-        max_live = min(seq_cap, tokens, max(1, state_slots - 1))
-        if mode != "prefill":
-            min_seqs = (tokens + max_width - 1) // max_width
-            live_seqs = min(seq_cap, max(min_seqs, min(max_live, seq_cap)))
-            live_tokens = min(tokens, live_seqs * max_width)
-        else:
-            live_seqs = max_live
-            live_tokens = tokens
+        live_seqs = min(seq_cap, tokens, state_slots - 1)
+        live_tokens = tokens if mode == "prefill" else min(tokens, live_seqs * max_width)
         quotient, remainder = divmod(live_tokens, live_seqs)
         lengths = [quotient + (1 if idx < remainder else 0) for idx in range(live_seqs)]
         cu = [0]
@@ -332,6 +333,7 @@ def _gdp_benchmark_call(
         loc = torch.tensor(cu, dtype=torch.int32, device=device)
         num_seqs = torch.tensor([live_seqs], dtype=torch.int32, device=device)
         num_tokens = torch.tensor([live_tokens], dtype=torch.int32, device=device)
+        live_slots = live_seqs + 1
 
         bench_args: dict[str, torch.Tensor | None] = {
             "q": q,
@@ -365,16 +367,26 @@ def _gdp_benchmark_call(
             for cache_key in ("delta_cache", "k_cache", "decay_cache"):
                 if args.get(cache_key) is not None:
                     bench_args[cache_key] = args[cache_key]
-        return bench_args
+        return bench_args, arena, live_slots
 
-    bench_args = benchmark_resource(session, ("mistral5_gdp_inputs", name), build_inputs)
+    bench_args, arena, live_slots = benchmark_resource(session, ("mistral5_gdp_inputs", name), build_inputs)
+    bench_state = bench_args["recurrent_state"]
+    assert bench_state is not None
     scratch = planned_scratch(prepared.layout.scratch_specs(), workspace)
     binding = prepared.bind(scratch=scratch, **bench_args)
+
+    def _reset_state() -> None:
+        # Zero only the live slot prefix; reserved virtual continuation rows beyond the backed prefix may be unmapped.
+        bench_state[:live_slots].zero_()
+        bench_args["output"].zero_()
+
     return PreparedCall(
         run=lambda: prepared.run(binding, **run_options),
         output=bench_args["output"],
-        produce=lambda: bench_state.zero_(),
-        owners=prime_owners(workspace, scratch, binding),
+        produce=_reset_state,
+        reset=_reset_state,
+        restore=_reset_state,
+        owners=(bench_args, arena, scratch, binding, *(() if workspace is None else (workspace,))),
     )
 
 

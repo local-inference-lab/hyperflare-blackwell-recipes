@@ -212,8 +212,8 @@ def test_mistral5_quantize_draft_head_forwards_norm_importance(monkeypatch) -> N
     )
 
     class _FakeLoader:
-        def __init__(self, manifest, device, *, shard, include_mtp, progress):
-            pass
+        def __init__(self, manifest, device, *, shard, include_mtp, progress, host_allocator=None):
+            self.mapped_host_bytes = 0
 
         def __enter__(self):
             return self
@@ -233,13 +233,13 @@ def test_mistral5_quantize_draft_head_forwards_norm_importance(monkeypatch) -> N
         def load_block(self, *args, **kwargs):
             return SimpleNamespace()
 
-        def load_mtp(self, layer_idx=0, *, prepare_b12x=True):
+        def load_mtp(self, layer_idx=0, *, prepare_b12x=True, tiered_packer=None, moe_layer_idx=None):
             return fake_mtp
 
     monkeypatch.setattr(m5_weights, "Mistral5WeightLoader", _FakeLoader)
     monkeypatch.setattr(m5_weights, "_quantize_draft_head", fake_qdh)
     monkeypatch.setattr(m5_weights, "allocated_tensor_bytes", lambda _dev: 0)
-    fake_manifest = SimpleNamespace(config=SimpleNamespace(mtp=SimpleNamespace(n_layers=1), blocks=()))
+    fake_manifest = SimpleNamespace(config=SimpleNamespace(mtp=SimpleNamespace(n_layers=1, is_moe=False), blocks=()))
 
     loaded = m5_weights.Mistral5Weights.load(
         fake_manifest,

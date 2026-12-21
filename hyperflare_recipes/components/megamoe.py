@@ -14,6 +14,7 @@ import triton
 from b12x._lib.compile_plan import _NATIVE_JITS, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -131,7 +132,7 @@ class MegaMoeWorkspace:
                 activation=geometry.activation, with_post_norm=geometry.with_post_norm,
                 tiled_weights=geometry.tiled_weights, l1_only_sparse=geometry.l1_only_sparse)
             g = self.geometry
-            device_sms = torch.cuda.get_device_properties(device).multi_processor_count
+            device_sms = int(get_active_sm_count(device))
             self.device_sms = device_sms
             prev_sms = self.library.get_num_sms()
             if prev_sms != device_sms:

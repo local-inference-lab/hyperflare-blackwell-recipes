@@ -1727,7 +1727,7 @@ def test_configure_engram_side_roce_forces_stage1_only_and_sequential_reduce():
     assert s1_map == {}
     assert s2_map == {}
     assert proj_map == {}
-    assert cons_map == {}
+    assert cons_map == {1: eng1, 14: eng14}
 
     # When wait_handle != 0 or use_all_gather=True on RoCE, NEVER enable a side-stream collective.
     for bad_eng in (_FakeEngram(wait_handle=7), _FakeEngram(use_all_gather=True)):

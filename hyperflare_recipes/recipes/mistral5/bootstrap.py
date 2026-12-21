@@ -10,6 +10,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -45,16 +46,10 @@ from hyperflare_recipes.components.speculation import (
 )
 from hyperflare_recipes.components.token_state import PreparedTokenState
 from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
-from hyperflare_recipes.components.vocabulary_sampling import (
-    NORM_STATS_WORDS,
-    PreparedVocabularyBlockVerification,
-    PreparedVocabularySoftmax,
-    sampling_policy_uses_filters,
-    verification_summary_words,
-)
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
+from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from ignition.components.capacity import (
     batch_capacities,
@@ -83,6 +78,7 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
+from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
@@ -103,9 +99,24 @@ from .decoder import (
 )
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
 from .gdp import GDPMultiLayerRecords
+from .localspark import (
+    DONOR_KV_BLOCK_IDX,
+    DONOR_TOPK,
+    LocalMTPPool,
+    _gather_donor_selected_positions_kernel,
+    _save_donor_selected_positions_kernel,
+    validate_donor_blocks,
+)
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
-from .recipe import RECIPE, Mistral5Parameters
+from .recipe import (
+    RECIPE,
+    Mistral5Parameters,
+    _overlay_has_global_kv_tap,
+    _overlay_has_mtp_experts,
+    _overlay_sha256,
+    tiered_model_tag,
+)
 from .speculative_state import ConvSpeculativeState
 from .tokenizer import convert_with_config
 from .vision import (
@@ -120,6 +131,9 @@ from .vision import (
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+
+if TYPE_CHECKING:
+    from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
 
 # Functional graph families compiled through ForwardCache; bound Mistral 5 backbone and MTP graphs
 # capture directly into CUDA graphs without TorchDynamo tracing.
@@ -151,8 +165,12 @@ def _decode_batch_capacities(config: PreparationConfig, slots: int) -> tuple[int
 
 def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
     """Return sorted distinct token counts absorbed by MTP across prefill and speculative graphs."""
-    caps = set(config.prefill_capacities)
-    caps.update(b * w for b, w in config.speculative_shapes)
+    w = config.mtp_local_window
+    if w is not None:
+        caps = {min(cap, w) for cap in config.prefill_capacities}
+    else:
+        caps = set(config.prefill_capacities)
+    caps.update(b * w_spec for b, w_spec in config.speculative_shapes)
     return tuple(sorted(caps)) if caps else (slots,)
 
 
@@ -170,6 +188,8 @@ def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size
 
 def _sampling_summary_columns(world_size: int, max_width: int) -> int:
     """Return BF16 column count for the sharded vocabulary softmax/verification summary channel."""
+    from hyperflare_recipes.components.vocabulary_sampling import verification_summary_words
+
     return 2 * verification_summary_words(max_width) * world_size
 
 
@@ -232,10 +252,13 @@ def _one_shot_all_reduce_tokens(
     """Return the token bound for the one-shot all-reduce channel."""
     sample_rows = _sample_rows(config, slots)
     max_absorb_tokens = _max_absorb_tokens(config, slots)
+    prefill_caps = config.prefill_capacities
+    if config.mtp_local_window is not None:
+        prefill_caps = (*prefill_caps, min(config.prefill_chunk_size, config.mtp_local_window))
     if uses_prefill_dma:
         return one_shot_all_reduce_tokens(
             decode_tokens=sample_rows,
-            prefill_capacities=config.prefill_capacities,
+            prefill_capacities=prefill_caps,
             dma_threshold=DMA_PREFILL_TOKENS,
             draft_tokens=max_absorb_tokens,
             extra_tokens=slots,
@@ -398,6 +421,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def mtp_overlay(self) -> str | None:
+        return self.parameters.localspark.mtp_overlay
+
+    @property
+    def mtp_local_window(self) -> int | None:
+        return self.parameters.localspark.mtp_local_window
+
+    @property
     def speculative_widths(self) -> tuple[int, ...]:
         base = super().speculative_widths
         if (
@@ -457,7 +488,8 @@ class PreparationConfig(BasePreparationConfig):
     def page_capacity(self) -> int:
         if self.pages is not None:
             return self.pages
-        return self.minimum_pages or (self.context // self.page_tokens + int(self.mtp)) * self.max_active
+        has_paged_mtp = bool(self.mtp and self.mtp_local_window is None)
+        return self.minimum_pages or (self.context // self.page_tokens + int(has_paged_mtp)) * self.max_active
 
     @property
     def preparation_pages(self) -> int:
@@ -485,6 +517,21 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
+        if self.mtp_overlay is not None:
+            if not self.mtp:
+                raise ValueError("--mtp-overlay requires enabled MTP speculation with positive draft depth")
+            if not Path(self.mtp_overlay).expanduser().is_file():
+                raise ValueError(f"--mtp-overlay file not found: {self.mtp_overlay!r}")
+            if _overlay_has_global_kv_tap(self.mtp_overlay) and self.context_parallel:
+                raise ValueError(
+                    "--mtp-overlay with GlobalKVTap requires replicated KV caches; "
+                    "pass --no-context-parallel on TP > 1"
+                )
+        if self.mtp_local_window is not None:
+            if not self.mtp:
+                raise ValueError("--mtp-local-window requires enabled MTP speculation with positive draft depth")
+            if type(self.mtp_local_window) is not int or self.mtp_local_window < 16:
+                raise ValueError(f"--mtp-local-window must be an integer >= 16, got {self.mtp_local_window!r}")
         if self.mtp and max(self.speculative_widths) > 8:
             raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
@@ -980,6 +1027,27 @@ class _PreparedTextGeneration:
             name=f"{name}.sampling",
         )
         self.sampling.functional(session=session)
+        self._save_donor_opts: dict[str, object] | None = None
+        self._save_donor_prog = None
+        if pool.include_donor_indices:
+            assert batch.metadata.logit_row_indices is not None
+            self._save_donor_grid = (batch.rows, DONOR_TOPK // 256, 1)
+            self._save_donor_opts = dict(TOPK=DONOR_TOPK, BLOCK_K=256, num_warps=4)
+            dummy_active = torch.zeros((batch.rows,), dtype=torch.int32, device=device)
+            self._save_donor_prog = prepare_triton(
+                _save_donor_selected_positions_kernel,
+                (
+                    decoder.scratch.sparse_mqa.indexer.selected_positions,
+                    batch.metadata.logit_row_indices,
+                    pool.donor_selected_positions,
+                    batch.metadata.gdp.final_state_indices,
+                    dummy_active,
+                    decoder.scratch.sparse_mqa.indexer.selected_positions.stride(0),
+                    pool.donor_selected_positions.stride(0),
+                ),
+                self._save_donor_grid,
+                **self._save_donor_opts,
+            ).compiled
 
     def forward(
         self,
@@ -995,12 +1063,30 @@ class _PreparedTextGeneration:
             self.vision_state.inject(self.batch.metadata, embed_out)
         logits, final_hidden = self.decoder.forward_embeddings(embed_out)
         assert logits is not None
+        active_i32 = active.to(torch.int32)
         save_hidden(
             self.decoder.scratch.selected_hidden,
             self.pool.last_hidden,
             self.batch.metadata.gdp.final_state_indices,
-            active.to(torch.int32),
+            active_i32,
         )
+        if self._save_donor_prog is not None:
+            assert self.batch.metadata.logit_row_indices is not None and self._save_donor_opts is not None
+            launch_triton(
+                _save_donor_selected_positions_kernel,
+                self._save_donor_prog,
+                (
+                    self.decoder.scratch.sparse_mqa.indexer.selected_positions,
+                    self.batch.metadata.logit_row_indices,
+                    self.pool.donor_selected_positions,
+                    self.batch.metadata.gdp.final_state_indices,
+                    active_i32,
+                    self.decoder.scratch.sparse_mqa.indexer.selected_positions.stride(0),
+                    self.pool.donor_selected_positions.stride(0),
+                ),
+                self._save_donor_grid,
+                **self._save_donor_opts,
+            )
         self.batch.finish()
         if self.grammar_delivery is not None:
             publish_single_token_grammar_proposals(
@@ -1025,7 +1111,7 @@ class _PreparedMTPPrefill:
         self,
         generation: _PreparedTextGeneration,
         mtp: PreparedMistral5MTP,
-        draft_tables: torch.Tensor,
+        draft_tables: torch.Tensor | None,
     ) -> None:
         self.generation = generation
         self.mtp = mtp
@@ -1053,13 +1139,29 @@ class _PreparedMTPPrefill:
         shifted_tokens = b.token_ids_i64[src_idx]
         shifted_hidden = final_hidden[(src_idx - 1).clamp_min(0)]
         shifted_hidden = torch.where(((rows_idx == 0) & (before > 0))[:, None], previous, shifted_hidden)
-        self.mtp.absorb_batch(
-            shifted_tokens.unsqueeze(0),
-            shifted_hidden.unsqueeze(0),
-            start_positions=draft_start.view(1),
-            counts=draft_length.view(1).to(torch.int32),
-            page_tables=self.draft_tables[safe_slots],
-        )
+        if self.mtp.is_local:
+            assert isinstance(self.mtp.pool, LocalMTPPool)
+            w_cap = min(self.tokens, self.mtp.pool.window_size)
+            tail_off = (draft_length - w_cap).clamp_min(0)
+            tail_len = (draft_length - tail_off).clamp_max(w_cap)
+            tail_start = draft_start + tail_off
+            tail_idx = (tail_off + torch.arange(w_cap, dtype=torch.int64, device=device)).clamp_max(self.tokens - 1)
+            self.mtp.absorb_batch(
+                shifted_tokens[tail_idx].unsqueeze(0),
+                shifted_hidden[tail_idx].unsqueeze(0),
+                start_positions=tail_start.view(1),
+                counts=tail_len.view(1).to(torch.int32),
+                state_rows=b.inputs.request_state_rows[safe_slots, 0],
+            )
+        else:
+            assert self.draft_tables is not None
+            self.mtp.absorb_batch(
+                shifted_tokens.unsqueeze(0),
+                shifted_hidden.unsqueeze(0),
+                start_positions=draft_start.view(1),
+                counts=draft_length.view(1).to(torch.int32),
+                page_tables=self.draft_tables[safe_slots],
+            )
 
 
 class _MTPCollectives:
@@ -1191,6 +1293,7 @@ class _SpeculativeContext:
         context: ContextParallel | None = None,
         page_tokens: int = PAGE_TOKENS,
         offload_overlap: bool = False,
+        mtp_local_window: int | None = None,
     ) -> None:
         device = pool.backing.device
         blocks = int(inputs.page_tables.shape[1])
@@ -1216,30 +1319,43 @@ class _SpeculativeContext:
         self.shards = None if context is None else context.shards
         self.page_tokens = page_tokens
         self.offload_overlap = bool(offload_overlap)
+        self.mtp_local_window = mtp_local_window
+        self.has_paged_mtp = mtp_local_window is None
         self.collectives = dict(
             runtime=runtime,
             vocabulary_runtime=vocabulary_runtime,
             coordinator=coordinator,
         )
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
-        self.draft_tables = torch.full_like(inputs.page_tables, -1)
+        self.draft_tables: torch.Tensor | None = (
+            torch.full_like(inputs.page_tables, -1) if self.has_paged_mtp else None
+        )
         self.draft_generation = torch.zeros_like(requests.generation)
         self.draft_offset = torch.zeros_like(requests.generation)
 
-        mtp_view = pool.mtp()
-        assert mtp_view.index_k_cache is not None
-        self.mtp_pool = MTPPool.from_views(
-            mtp_view.key_cache,
-            mtp_view.value_cache,
-            mtp_view.index_k_cache,
-        )
+        if mtp_local_window is not None:
+            lk, lv = pool.local_mtp_kv()
+            self.mtp_pool: MTPPool | LocalMTPPool = LocalMTPPool(lk, lv, window_size=mtp_local_window)
+        else:
+            mtp_view = pool.mtp()
+            assert mtp_view.index_k_cache is not None
+            self.mtp_pool = MTPPool.from_views(
+                mtp_view.key_cache,
+                mtp_view.value_cache,
+                mtp_view.index_k_cache,
+            )
         decode_caps = tuple(sorted(set(decode_batch_capacities)))
         absorb_caps = tuple(sorted(set(absorb_capacities)))
         max_decode_batch = decode_caps[-1]
+        eff_max_prefill_tokens = (
+            max(*absorb_caps, min(max_prefill_tokens, mtp_local_window))
+            if mtp_local_window is not None
+            else max_prefill_tokens
+        )
         logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
         self.mtp_collectives = (
             _MTPCollectives(
-                dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, max_prefill_tokens})),
+                dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, eff_max_prefill_tokens})),
                 latent_row_counts=decode_caps,
                 vocab_row_counts=decode_caps,
                 dim=weights.config.dim,
@@ -1261,14 +1377,16 @@ class _SpeculativeContext:
         )
         assert weights.mtp is not None
         draft_lm_head = weights.lm_head if weights.mtp.draft_head is None else weights.mtp.draft_head
+        donor_kv = pool.sparse_mqa(DONOR_KV_BLOCK_IDX) if weights.mtp.global_kv_tap is not None else None
         self.mtp = PreparedMistral5MTP(
             weights.config,
             weights.mtp,
             weights.embedding,
             draft_lm_head,
             self.mtp_pool,
+            donor_kv=donor_kv,
             max_batch_size=max_decode_batch,
-            max_prefill_tokens=max_prefill_tokens,
+            max_prefill_tokens=eff_max_prefill_tokens,
             decode_batch_capacities=decode_caps,
             absorb_capacities=absorb_caps,
             prefill_cache_only=True,
@@ -1285,7 +1403,7 @@ class _SpeculativeContext:
             ),
             prefill_compute_logits=False,
             name="mistral5.mtp",
-            context=context,
+            context=None if self.mtp_local_window is not None else context,
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
@@ -1330,6 +1448,7 @@ class _SpeculativeContext:
             allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
                 weights, max_verify_tokens, mode="verify"
             ),
+            dedicated_selected_positions=pool.include_donor_indices,
         )
 
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
@@ -1448,6 +1567,13 @@ class _PreparedSpeculativeRound:
         self.sharded_logprobs: PreparedVocabularyParallelLogprobs | None = None
         self._has_raw_lse = False
         if self.vocabulary_parallel:
+            from hyperflare_recipes.components.vocabulary_sampling import (
+                NORM_STATS_WORDS,
+                PreparedVocabularyBlockVerification,
+                PreparedVocabularySoftmax,
+                sampling_policy_uses_filters,
+            )
+
             self.sampling_layouts = {}
             assert self.verify_decoder.scratch.local_logits is not None
             local_vocab = self.local_vocab
@@ -1673,6 +1799,49 @@ class _PreparedSpeculativeRound:
                 low_priority=True,
             )
 
+        self.donor_sel_buf: torch.Tensor | None = None
+        self.donor_pt_buf: torch.Tensor | None = None
+        self.donor_clens_buf: torch.Tensor | None = None
+        self._gather_donor_prog = None
+        self._save_donor_prog = None
+        if ctx.pool.include_donor_indices:
+            self._donor_grid = (batch, DONOR_TOPK // 256, 1)
+            self._donor_opts = dict(TOPK=DONOR_TOPK, BLOCK_K=256, num_warps=4)
+            dummy_rows = torch.zeros((batch,), dtype=torch.int64, device=device)
+            dummy_act = torch.zeros((batch,), dtype=torch.int32, device=device)
+            self._save_donor_prog = prepare_triton(
+                _save_donor_selected_positions_kernel,
+                (
+                    self.verify_decoder.scratch.sparse_mqa.indexer.selected_positions,
+                    dummy_rows,
+                    ctx.pool.donor_selected_positions,
+                    dummy_rows,
+                    dummy_act,
+                    self.verify_decoder.scratch.sparse_mqa.indexer.selected_positions.stride(0),
+                    ctx.pool.donor_selected_positions.stride(0),
+                ),
+                self._donor_grid,
+                **self._donor_opts,
+            ).compiled
+            if width > 1:
+                d_lane = ctx.mtp.decode_lane(batch)
+                self.donor_sel_buf = torch.full((d_lane.rows, DONOR_TOPK), -1, dtype=torch.int32, device=device)
+                if batch < d_lane.rows:
+                    self.donor_pt_buf = torch.full((d_lane.rows, blocks), -1, dtype=torch.int32, device=device)
+                    self.donor_clens_buf = torch.zeros((d_lane.rows,), dtype=torch.int32, device=device)
+                self._gather_donor_prog = prepare_triton(
+                    _gather_donor_selected_positions_kernel,
+                    (
+                        ctx.pool.donor_selected_positions,
+                        dummy_rows,
+                        self.donor_sel_buf,
+                        ctx.pool.donor_selected_positions.stride(0),
+                        self.donor_sel_buf.stride(0),
+                    ),
+                    self._donor_grid,
+                    **self._donor_opts,
+                ).compiled
+
     def close(self) -> None:
         """Deregister post-verify side-stream task."""
         if self.commit_task is not None:
@@ -1693,35 +1862,50 @@ class _PreparedSpeculativeRound:
         tokens: torch.Tensor,
         hidden: torch.Tensor,
         positions: torch.Tensor,
-        page_tables: torch.Tensor,
+        page_tables: torch.Tensor | None,
         active_mask: torch.Tensor,
+        *,
+        step_idx: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one MTP decode step on the lane sized to ``self.batch`` without host syncs."""
         mtp = self.ctx.mtp
         b = self.batch
         d = mtp.decode_lane(b)
-        src_pages = int(page_tables.shape[1])
-        meta = MTPMetadata.for_decode_batch(
-            positions, page_tables, active_mask=active_mask, shards=self.ctx.shards
-        )
+        if mtp.is_local:
+            assert d.local_decode_positions is not None
+            d.token_ids[:b].copy_(tokens)
+            d.input_hidden[:b].copy_(hidden)
+            d.local_decode_positions[:b].copy_(torch.where(active_mask, positions, -1))
+            if b < d.rows:
+                d.token_ids[b:].zero_()
+                d.input_hidden[b:].zero_()
+                d.local_decode_positions[b:].fill_(-1)
+            d.run_full(compute_logits=True, local_step_idx=step_idx)
+        else:
+            assert page_tables is not None and d.metadata is not None
+            src_pages = int(page_tables.shape[1])
+            meta = MTPMetadata.for_decode_batch(
+                positions, page_tables, active_mask=active_mask, shards=self.ctx.shards
+            )
 
-        d.token_ids[:b].copy_(tokens)
-        d.input_hidden[:b].copy_(hidden)
-        d.metadata.positions[:b].copy_(meta.positions)
-        d.metadata.slot_mapping[:b].copy_(meta.slot_mapping)
-        d.metadata.cache_lengths[:b].copy_(meta.cache_lengths)
-        d.metadata.page_table[:b, :src_pages].copy_(meta.page_table)
-        if src_pages < d.max_pages:
-            d.metadata.page_table[:b, src_pages:].fill_(-1)
-        if b < d.rows:
-            d.token_ids[b:].zero_()
-            d.input_hidden[b:].zero_()
-            d.metadata.positions[b:].fill_(-1)
-            d.metadata.slot_mapping[b:].fill_(-1)
-            d.metadata.cache_lengths[b:].zero_()
-            d.metadata.page_table[b:].fill_(-1)
+            d.token_ids[:b].copy_(tokens)
+            d.input_hidden[:b].copy_(hidden)
+            d.metadata.positions[:b].copy_(meta.positions)
+            d.metadata.slot_mapping[:b].copy_(meta.slot_mapping)
+            d.metadata.cache_lengths[:b].copy_(meta.cache_lengths)
+            d.metadata.page_table[:b, :src_pages].copy_(meta.page_table)
+            if src_pages < d.max_pages:
+                d.metadata.page_table[:b, src_pages:].fill_(-1)
+            if b < d.rows:
+                d.token_ids[b:].zero_()
+                d.input_hidden[b:].zero_()
+                d.metadata.positions[b:].fill_(-1)
+                d.metadata.slot_mapping[b:].fill_(-1)
+                d.metadata.cache_lengths[b:].zero_()
+                d.metadata.page_table[b:].fill_(-1)
 
-        d.run_full(compute_logits=True)
+            d.run_full(compute_logits=True)
+
         assert d.logits is not None
         if not self.vocabulary_parallel and mtp.vocab_all_gather is not None:
             full_logits = mtp.vocab_all_gather(d.logits, mtp.full_logits_buffer(d.rows))
@@ -1823,12 +2007,13 @@ class _PreparedSpeculativeRound:
         block_ids = torch.arange(pages.shape[1], device=device)
         required = block_ids < (end[:, None] + pt - 1) // pt
         bad |= (required & ((pages < 0) | (pages >= self.validator.pages))).any(1)
-        draft_start = (before_req - 1).clamp_min(0)
-        draft_end = draft_start + limits
-        bad |= draft_end > ctx.draft_tables.shape[1] * pt
-        draft_pages = ctx.draft_tables[safe]
-        draft_required = block_ids < (draft_end[:, None] + pt - 1) // pt
-        bad |= (draft_required & ((draft_pages < 0) | (draft_pages >= self.validator.pages))).any(1)
+        if ctx.draft_tables is not None:
+            draft_start = (before_req - 1).clamp_min(0)
+            draft_end = draft_start + limits
+            bad |= draft_end > ctx.draft_tables.shape[1] * pt
+            draft_pages = ctx.draft_tables[safe]
+            draft_required = block_ids < (draft_end[:, None] + pt - 1) // pt
+            bad |= (draft_required & ((draft_pages < 0) | (draft_pages >= self.validator.pages))).any(1)
         bad = present_row & bad
         slot_ids = torch.arange(ctx.requests.capacity, device=device)
         bad_slots = ((slot_ids[:, None] == slots[None, :]) & bad[None, :]).any(1)
@@ -1868,16 +2053,55 @@ class _PreparedSpeculativeRound:
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
         probabilities = torch.zeros((b, w - 1, self.local_vocab), dtype=torch.float32, device=device)
         valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
-        draft_norm_stats = (
-            torch.zeros((b, w - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
-            if self.vocabulary_parallel
-            else None
-        )
+        draft_norm_stats = None
+        if self.vocabulary_parallel:
+            from hyperflare_recipes.components.vocabulary_sampling import NORM_STATS_WORDS
+
+            draft_norm_stats = torch.zeros((b, w - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
         gates = None
         if self.vocabulary_parallel and self.sharded_proposal is not None:
             gates = self.sharded_proposal.prepare_proposal_step_gates(limits, valid=valid, tokens=drafts)
         else:
             sampled = torch.zeros_like(before)
+
+        if w > 1:
+            d_lane = ctx.mtp.decode_lane(b)
+            if ctx.pool.include_donor_indices and d_lane.global_kv_tap is not None:
+                assert self.donor_sel_buf is not None and self._gather_donor_prog is not None
+                launch_triton(
+                    _gather_donor_selected_positions_kernel,
+                    self._gather_donor_prog,
+                    (
+                        ctx.pool.donor_selected_positions,
+                        state_rows,
+                        self.donor_sel_buf,
+                        ctx.pool.donor_selected_positions.stride(0),
+                        self.donor_sel_buf.stride(0),
+                    ),
+                    self._donor_grid,
+                    **self._donor_opts,
+                )
+                if b < d_lane.rows:
+                    assert self.donor_pt_buf is not None and self.donor_clens_buf is not None
+                    self.donor_sel_buf[b:].fill_(-1)
+                    self.donor_pt_buf[:b].copy_(ctx.inputs.page_tables[safe])
+                    self.donor_pt_buf[b:].fill_(-1)
+                    self.donor_clens_buf[:b].copy_(before.to(torch.int32))
+                    self.donor_clens_buf[b:].zero_()
+                    d_lane.global_kv_tap.prepare_round_slots(
+                        self.donor_sel_buf, self.donor_pt_buf, self.donor_clens_buf
+                    )
+                else:
+                    d_lane.global_kv_tap.prepare_round_slots(
+                        self.donor_sel_buf, ctx.inputs.page_tables[safe], before.to(torch.int32)
+                    )
+            if ctx.mtp.is_local:
+                assert d_lane.local_decode_state_rows is not None and d_lane.local_decode_committed_lens is not None
+                d_lane.local_decode_state_rows[:b].copy_(state_rows)
+                d_lane.local_decode_committed_lens[:b].copy_((before - 1).clamp_min(0).to(torch.int32))
+                if b < d_lane.rows:
+                    d_lane.local_decode_state_rows[b:].zero_()
+                    d_lane.local_decode_committed_lens[b:].zero_()
 
         draft_hidden = previous
         for step in range(w - 1):
@@ -1889,8 +2113,9 @@ class _PreparedSpeculativeRound:
                 token,
                 draft_hidden,
                 draft_pos,
-                ctx.draft_tables[safe],
+                None if ctx.draft_tables is None else ctx.draft_tables[safe],
                 proposing,
+                step_idx=step,
             )
             if self.vocabulary_parallel:
                 assert self.sharded_proposal is not None
@@ -1957,6 +2182,8 @@ class _PreparedSpeculativeRound:
         verify_logits, _ = self.verify_decoder()
         assert verify_logits is not None
         if self.vocabulary_parallel:
+            from hyperflare_recipes.components.vocabulary_sampling import NORM_STATS_WORDS
+
             logits_bw = verify_logits.view(b, w, self.local_vocab)
             target_norm_stats = torch.empty((b, w, NORM_STATS_WORDS), dtype=torch.float32, device=device)
             raw_lse = torch.empty((b, w), dtype=torch.float32, device=device) if self._has_raw_lse else None
@@ -2027,24 +2254,62 @@ class _PreparedSpeculativeRound:
         hidden_bw = self.verify_decoder.scratch.selected_hidden.view(b, w, dim)
         row_arange = torch.arange(b, device=device)
         last_hidden = hidden_bw[row_arange, (emitted - 1).clamp_min(0).long()]
+        emitted_active = (emitted > 0).to(torch.int32)
+        emitted_state_rows = torch.where(emitted > 0, state_rows, 0)
         save_hidden(
             last_hidden,
             ctx.pool.last_hidden,
-            torch.where(emitted > 0, state_rows, 0),
-            (emitted > 0).to(torch.int32),
+            emitted_state_rows,
+            emitted_active,
         )
+        if self._save_donor_prog is not None:
+            last_verify_row = (
+                self.verify_metadata.gdp.query_start_loc[:b].long() + (emitted - 1).clamp_min(0).long()
+            ).clamp(0, b * w - 1)
+            launch_triton(
+                _save_donor_selected_positions_kernel,
+                self._save_donor_prog,
+                (
+                    self.verify_decoder.scratch.sparse_mqa.indexer.selected_positions,
+                    last_verify_row,
+                    ctx.pool.donor_selected_positions,
+                    emitted_state_rows,
+                    emitted_active,
+                    self.verify_decoder.scratch.sparse_mqa.indexer.selected_positions.stride(0),
+                    ctx.pool.donor_selected_positions.stride(0),
+                ),
+                self._donor_grid,
+                **self._donor_opts,
+            )
 
         context_bw = torch.cat((previous[:, None, :], hidden_bw[:, :-1, :]), dim=1)
-        ctx.mtp.absorb_batch(
-            candidates,
-            context_bw,
-            start_positions=(before - 1).clamp_min(0),
-            counts=emitted,
-            page_tables=ctx.draft_tables[safe],
-        )
+        if ctx.mtp.is_local:
+            ctx.mtp.absorb_batch(
+                candidates,
+                context_bw,
+                start_positions=(before - 1).clamp_min(0),
+                counts=emitted,
+                state_rows=state_rows,
+            )
+        else:
+            assert ctx.draft_tables is not None
+            ctx.mtp.absorb_batch(
+                candidates,
+                context_bw,
+                start_positions=(before - 1).clamp_min(0),
+                counts=emitted,
+                page_tables=ctx.draft_tables[safe],
+            )
         if self.commit_task is not None:
             assert commit_inputs is not None and commit_outputs is not None
-            self.commit_task.join(ctx.mtp.pool.key_cache, commit_inputs, commit_outputs)
+            # In local-window mode, local_mtp_k/v live inside ctx.pool.backing and overlap the
+            # strided byte span of commit_outputs[0] (gdp0.recurrent_state), which fails
+            # side_streams.Task.join's disjoint-storage check. absorb_lane(b * w).qkv is a
+            # disjoint scratch allocation, and speculative graphs capture directly without
+            # Inductor reordering so _write_local_ring_kv_kernel is already enqueued on the
+            # main stream before join() waits on the side-stream event.
+            join_anchor = ctx.mtp.absorb_lane(b * w).qkv if ctx.mtp.is_local else ctx.mtp.pool.key_cache
+            self.commit_task.join(join_anchor, commit_inputs, commit_outputs)
 
 
 def _collect_close_resources(
@@ -2101,6 +2366,7 @@ def _preparation_identities(
     *,
     steering_sidecar_sha256: str | None = None,
     tiered_identity: dict[str, str] | None = None,
+    has_global_kv_tap: bool | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
     tuning_payload: dict[str, object] = {
@@ -2123,6 +2389,21 @@ def _preparation_identities(
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
     if tiered_identity:
         forward_namespace.update(tiered_identity)
+    gkv_active = (
+        _overlay_has_global_kv_tap(config.mtp_overlay)
+        if has_global_kv_tap is None
+        else bool(has_global_kv_tap)
+    )
+    if gkv_active:
+        tuning_payload["has_global_kv_tap"] = True
+        forward_namespace["has_global_kv_tap"] = True
+    if config.mtp_overlay is not None:
+        # Keep the overlay content digest out of tuning_payload so swapping overlays with
+        # identical graph topology reuses the warm 40-layer backbone tuning cache.
+        forward_namespace["mtp_overlay_sha256"] = _overlay_sha256(config.mtp_overlay)
+    if config.mtp_local_window is not None:
+        tuning_payload["mtp_local_window"] = config.mtp_local_window
+        forward_namespace["mtp_local_window"] = config.mtp_local_window
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -2137,6 +2418,123 @@ def _is_low_vram_discrete_gpu(device: torch.device) -> bool:
         return False
     props = torch.cuda.get_device_properties(device)
     return not bool(props.is_integrated) and int(props.total_memory) <= _LOW_VRAM_HOST_OFFLOAD_MAX_BYTES
+
+
+_TIERED_MTP_OVERLAY_SALT_MARKER = ".mistral5_mtp_overlay_salt"
+
+
+def _tiered_mtp_overlay_salt(
+    mtp_overlay: str | Path | None,
+    *,
+    include_mtp_moe: bool,
+) -> str | None:
+    """Return a tiered-MoE checkpoint_key salt when an MTP overlay overrides routed experts."""
+    if mtp_overlay is None or not include_mtp_moe:
+        return None
+    if not _overlay_has_mtp_experts(mtp_overlay):
+        return None
+    return f"mtp_overlay:{_overlay_sha256(mtp_overlay)}"
+
+
+def _validate_tiered_extents_overlay_salt(
+    extents_dir: Path,
+    *,
+    overlay_salt: str | None,
+) -> None:
+    """Fail closed when reusing an extents directory across mismatched MTP expert overlays."""
+    marker_path = extents_dir / _TIERED_MTP_OVERLAY_SALT_MARKER
+    existing_entries = (
+        [entry for entry in extents_dir.iterdir() if entry.name != _TIERED_MTP_OVERLAY_SALT_MARKER]
+        if extents_dir.is_dir()
+        else []
+    )
+    if marker_path.exists():
+        if not existing_entries:
+            if marker_path.is_file():
+                marker_path.unlink()
+        else:
+            try:
+                recorded = marker_path.read_text(encoding="utf-8").strip() if marker_path.is_file() else ""
+            except OSError as exc:
+                raise ValueError(
+                    f"Cannot read MTP overlay marker {marker_path}; use a fresh --offload-extents-dir"
+                ) from exc
+            if overlay_salt is None:
+                raise ValueError(
+                    f"Tiered MoE extents directory {extents_dir} was populated with an MTP expert overlay "
+                    f"({recorded or 'unknown'}); use a fresh --offload-extents-dir for base or dense-only exports"
+                )
+            if recorded != overlay_salt:
+                raise ValueError(
+                    f"Tiered MoE extents directory {extents_dir} was populated with a different MTP expert overlay "
+                    f"({recorded or 'unknown'} != {overlay_salt}); use a fresh --offload-extents-dir"
+                )
+            return
+    if overlay_salt is not None:
+        if existing_entries:
+            raise ValueError(
+                f"Tiered MoE extents directory {extents_dir} already contains extents without a matching "
+                f"MTP expert overlay marker ({overlay_salt}); use a fresh --offload-extents-dir or omit "
+                "--offload-extents-dir to use an isolated default cache directory"
+            )
+        extents_dir.mkdir(parents=True, exist_ok=True)
+        marker_path.write_text(f"{overlay_salt}\n", encoding="utf-8")
+
+
+def _configure_tiered_moe(
+    config: PreparationConfig,
+    manifest: Any,
+    *,
+    shard: TensorParallelShard,
+    group: Any,
+    is_low_vram_discrete: bool,
+) -> TieredMoeAttachment:
+    """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
+    model_cfg: Mistral5Config = manifest.config
+    include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
+    max_decode_tokens = max(
+        max(config.batch_capacities, default=1),
+        max((b * w for b, w in config.speculative_shapes), default=1),
+    )
+    s_active_decode = min(
+        model_cfg.moe.num_experts,
+        max(80, min(160, max_decode_tokens * model_cfg.moe.num_experts_per_tok)),
+    )
+    s_active_prefill = 64 if (config.tiered_moe_offload.enabled and is_low_vram_discrete) else 80
+    overlay_salt = _tiered_mtp_overlay_salt(config.mtp_overlay, include_mtp_moe=include_mtp_moe)
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag=tiered_model_tag(dim=model_cfg.dim),
+        num_layers=num_moe_layers,
+        num_experts=model_cfg.moe.num_experts,
+        hidden_size=model_cfg.moe.expert_latent_dim,
+        intermediate_size=model_cfg.moe.expert_hidden_dim // shard.world_size,
+        top_k=model_cfg.moe.num_experts_per_tok,
+        kernel_cache=config.kernel_cache,
+        manifest=manifest,
+        group=group,
+        checkpoint_key_salt=overlay_salt,
+        s_active_decode=s_active_decode,
+        s_active_prefill=s_active_prefill,
+        max_decode_tokens=max_decode_tokens,
+        is_sigmoid_router=True,
+        router_score_mode="sigmoid",
+        rank=shard.rank,
+        world_size=shard.world_size,
+        lcm_shards=None,
+        include_mtp=include_mtp_moe,
+    )
+    if tiered.config is not None:
+        try:
+            _validate_tiered_extents_overlay_salt(
+                tiered.config.extents_dir,
+                overlay_salt=overlay_salt,
+            )
+        except BaseException:
+            tiered.close()
+            raise
+    return tiered
 
 
 @torch.no_grad()
@@ -2175,40 +2573,13 @@ def prepare_rank(
 
     cleanup = _RankCleanup(device)
     try:
-        from .recipe import tiered_model_tag
-
         is_low_vram_discrete = _is_low_vram_discrete_gpu(device)
-        include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
-        num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
-        max_decode_tokens = max(
-            max(config.batch_capacities, default=1),
-            max((b * w for b, w in config.speculative_shapes), default=1),
-        )
-        s_active_decode = min(
-            model_cfg.moe.num_experts,
-            max(80, min(160, max_decode_tokens * model_cfg.moe.num_experts_per_tok)),
-        )
-        s_active_prefill = 64 if (config.tiered_moe_offload.enabled and is_low_vram_discrete) else 80
-        tiered = TieredMoeAttachment.configure(
-            config.tiered_moe_offload,
-            model_tag=tiered_model_tag(dim=model_cfg.dim),
-            num_layers=num_moe_layers,
-            num_experts=model_cfg.moe.num_experts,
-            hidden_size=model_cfg.moe.expert_latent_dim,
-            intermediate_size=model_cfg.moe.expert_hidden_dim // shard.world_size,
-            top_k=model_cfg.moe.num_experts_per_tok,
-            kernel_cache=config.kernel_cache,
-            manifest=manifest,
+        tiered = _configure_tiered_moe(
+            config,
+            manifest,
+            shard=shard,
             group=group,
-            s_active_decode=s_active_decode,
-            s_active_prefill=s_active_prefill,
-            max_decode_tokens=max_decode_tokens,
-            is_sigmoid_router=True,
-            router_score_mode="sigmoid",
-            rank=shard.rank,
-            world_size=shard.world_size,
-            lcm_shards=None,
-            include_mtp=include_mtp_moe,
+            is_low_vram_discrete=is_low_vram_discrete,
         )
         cleanup.tiered = tiered
 
@@ -2230,6 +2601,8 @@ def prepare_rank(
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
+                mtp_overlay=config.mtp_overlay,
+                load_mtp_indexer=(config.mtp_local_window is None),
                 progress=progress,
             )
             if config.language_model_only:
@@ -2326,14 +2699,24 @@ def _prepare_rank_body(
     cleanup: _RankCleanup,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
+        has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
+        if has_global_kv_tap:
+            validate_donor_blocks(model_cfg)
+            if config.context_parallel:
+                raise ValueError(
+                    "GlobalKVTap requires replicated KV caches; pass --no-context-parallel on TP > 1"
+                )
+        has_paged_mtp = bool(config.mtp and config.mtp_local_window is None)
         layout = continuation_layout(
             model_cfg,
             shard,
             speculative_tokens=config.max_draft_tokens,
             include_mtp=config.mtp,
-            mtp_trailing_pages=config.mtp,
+            mtp_trailing_pages=has_paged_mtp,
+            include_donor_indices=has_global_kv_tap,
+            mtp_local_window=config.mtp_local_window,
         )
-        bytes_per_page = page_bytes(model_cfg, shard, include_mtp=config.mtp)
+        bytes_per_page = page_bytes(model_cfg, shard, include_mtp=has_paged_mtp)
         snapshots = 1 if core_storage is not None else max(1, layout.snapshot_capacity(config.snapshot_budget_bytes))
         slots = config.request_capacity
         state_rows = snapshots + slots
@@ -2352,8 +2735,10 @@ def _prepare_rank_body(
             shard=shard,
             speculative_tokens=config.max_draft_tokens,
             include_mtp=config.mtp,
-            mtp_trailing_pages=config.mtp,
+            mtp_trailing_pages=has_paged_mtp,
             page_tokens=config.page_tokens,
+            include_donor_indices=has_global_kv_tap,
+            mtp_local_window=config.mtp_local_window,
             storage=core_storage,
             maximum_pages=max_cache_pages,
             maximum_rows=max_state_rows,
@@ -2447,6 +2832,7 @@ def _prepare_rank_body(
             shard.world_size,
             steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
             tiered_identity=tiered.identity_fields(),
+            has_global_kv_tap=has_global_kv_tap,
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -2465,6 +2851,12 @@ def _prepare_rank_body(
         )
         session.__enter__()
         cleanup.session = session
+        register_benchmark_state(
+            session,
+            pool.reserved_backing,
+            storage=pool.reserved_backing,
+            restore=pool.clear_for_preparation,
+        )
         min_reserve_sms = 0
         if config.stream_overlap and context is not None:
             min_reserve_sms = max(
@@ -2546,8 +2938,11 @@ def _prepare_rank_body(
                 context=context,
                 page_tokens=config.page_tokens,
                 offload_overlap=bool(tiered.enabled),
+                mtp_local_window=config.mtp_local_window,
             )
-            buffers["draft_page_tables"] = spec_ctx.draft_tables
+            if has_paged_mtp:
+                assert spec_ctx.draft_tables is not None
+                buffers["draft_page_tables"] = spec_ctx.draft_tables
 
     forwards: dict[str, object] = {}
     signatures: dict[str, GraphSignature] = {}
@@ -2589,7 +2984,7 @@ def _prepare_rank_body(
         "page_tables",
         "sample_enabled",
         "sampling_grammar_mask",
-        "draft_page_tables",
+        *(("draft_page_tables",) if has_paged_mtp else ()),
         *steer_field,
     )
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
@@ -2670,6 +3065,7 @@ def _prepare_rank_body(
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=tiered.enabled,
             allocate_tiered_prefill_acc=tiered.enabled,
+            dedicated_selected_positions=pool.include_donor_indices,
         )
         zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_prefill_scratch))
         prefill_indexer_supertile_k = 4096 if (tiered.enabled and _is_low_vram_discrete_gpu(device)) else 0
@@ -2740,7 +3136,8 @@ def _prepare_rank_body(
                 if enabled:
                     assert spec_ctx is not None
                     fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
-                    fields.append("draft_page_tables")
+                    if has_paged_mtp:
+                        fields.append("draft_page_tables")
                 if vision_state is not None:
                     fields.extend(("vision_token_indices", "vision_feature_slot"))
                 add(name, fwd, "prefill", 1, cap, fields, enabled=enabled)
@@ -2809,11 +3206,16 @@ def _prepare_rank_body(
                 cleanup.decoders.append(round_op)
                 cleanup.decoders.append(round_op.verify_decoder)
                 zero_scratch_tensors.extend(
-                    (
+                    t
+                    for t in (
                         round_op.gdp_records.delta_cache,
                         round_op.gdp_records.k_cache,
                         round_op.gdp_records.decay_cache,
+                        round_op.donor_sel_buf,
+                        round_op.donor_pt_buf,
+                        round_op.donor_clens_buf,
                     )
+                    if t is not None
                 )
                 add(name, round_op, "speculative", b_cap, width, spec_fields, enabled=True)
 
@@ -2858,7 +3260,7 @@ def _prepare_rank_body(
                         name=m_name,
                         capacity=b_cap,
                         admission_buffers=admission,
-                        draft_tables=spec_ctx.draft_tables if (enabled and spec_ctx is not None) else None,
+                        draft_tables=spec_ctx.draft_tables if (enabled and spec_ctx is not None and has_paged_mtp) else None,
                         page_tokens=config.page_tokens,
                     )
                     m_fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
@@ -2868,7 +3270,7 @@ def _prepare_rank_body(
                         mode,
                         b_cap,
                         1,
-                        (*m_fields, "page_tables", *(("draft_page_tables",) if enabled else ()), *commands.buffers()),
+                        (*m_fields, "page_tables", *(("draft_page_tables",) if (enabled and has_paged_mtp) else ()), *commands.buffers()),
                         enabled=enabled,
                     )
 
@@ -2952,6 +3354,10 @@ def _prepare_rank_body(
         converted=converted,
     )
     assets = runtime_assets(snapshot, tokenizer=converted[0])
+    # MTP predicts token t+1 from (token_t, target_hidden_{t-1}), so committed MTP state
+    # lags target consumed_tokens by one token in both paged KV and continuation-row local
+    # ring-buffer modes. Local-window exports omit draft_page_tables while snapshotting
+    # local_mtp_k/v and donor_selected_positions atomically with each continuation row.
     model_contract = prepare_contract(
         signatures,
         buffers,

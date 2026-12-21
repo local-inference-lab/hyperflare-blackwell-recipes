@@ -7,6 +7,7 @@ import math
 from dataclasses import dataclass
 
 import torch
+from b12x._lib.utils.device import get_active_sm_count
 
 from hyperflare_recipes.components.megamoe_weights import (
     MegaMoeCsfScales, MegaMoeWeights, allocate_mxfp4_weights, load_mxfp4_weights_into,
@@ -136,7 +137,7 @@ class MegaMoeHostTier:
         properties = torch.cuda.get_device_properties(device)
         if (properties.major, properties.minor) != (10, 3):
             raise ValueError("the MegaMoE Grace tier requires SM103")
-        if host_lane_clusters >= properties.multi_processor_count // 2:
+        if host_lane_clusters >= int(get_active_sm_count(device)) // 2:
             raise ValueError("MegaMoE host lane must leave at least one cluster for HBM work")
         self.geometry, self.rows = geometry, rows
         self.host_lane_clusters = host_lane_clusters
@@ -186,7 +187,7 @@ class MegaMoeStaticL1HostTier:
         properties = torch.cuda.get_device_properties(device)
         if (properties.major, properties.minor) != (10, 3):
             raise ValueError("static L1 MegaMoE Grace tier requires SM103")
-        if host_lane_clusters >= properties.multi_processor_count // 2:
+        if host_lane_clusters >= int(get_active_sm_count(device)) // 2:
             raise ValueError("MegaMoE host lane must leave at least one cluster for HBM work")
         self.geometry = geometry
         self.rows = rows
@@ -238,7 +239,7 @@ class MegaMoeStaticCsfHostTier:
         properties = torch.cuda.get_device_properties(device)
         if (properties.major, properties.minor) != (10, 3):
             raise ValueError("static CSF MegaMoE Grace tier requires SM103")
-        if host_lane_clusters >= properties.multi_processor_count // 2:
+        if host_lane_clusters >= int(get_active_sm_count(device)) // 2:
             raise ValueError("MegaMoE host lane must leave at least one cluster for HBM work")
         self.geometry = geometry
         self.rows = rows
@@ -313,7 +314,7 @@ class MegaMoeDynamicHostTier:
         properties = torch.cuda.get_device_properties(device)
         if (properties.major, properties.minor) != (10, 3):
             raise ValueError("the dynamic MegaMoE Grace tier requires SM103")
-        if host_lane_clusters >= properties.multi_processor_count // 2:
+        if host_lane_clusters >= int(get_active_sm_count(device)) // 2:
             raise ValueError("dynamic MegaMoE host lane must leave at least one cluster for HBM work")
         self.geometry = geometry
         self.experts = geometry.experts

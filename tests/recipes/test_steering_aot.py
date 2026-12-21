@@ -148,6 +148,21 @@ class _CudaSteeringStage(_SteeringStage):
         return attention, shared, scalar
 
 
+class _CudaFusedAddendSteeringStage(_SteeringStage):
+    def __call__(self, shared, shared_ip, routed, scale):
+        unfused = steer_shared_expert(shared, self.layer.steering, scale)
+        fused_oo = steer_shared_expert(shared, self.layer.steering, scale, addend=routed)
+        fused_ip = project_subspace_steering(
+            shared_ip,
+            self.layer.steering.direction,
+            self.layer.steering.alpha_tensor,
+            scale,
+            addend=routed,
+            inplace=True,
+        )
+        return unfused, fused_oo, fused_ip
+
+
 class _GlmSteeringStage:
     def __init__(self, steering):
         self.steering = steering
@@ -192,6 +207,67 @@ def test_compiled_steering_cuda_graph_rebinds_layer_alpha(tmp_path):
             assert torch.equal(attention.view(torch.uint16), expected.view(torch.uint16))
             expected[:2, 0] = 2.0 * (1.0 - s * 1.75)
             assert torch.equal(scalar.view(torch.uint16), expected.view(torch.uint16))
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
+@torch.no_grad()
+def test_compiled_steering_addend_cuda_graph_rebinds_layers(tmp_path, monkeypatch):
+    device = torch.device("cuda")
+    hidden = 5120
+    path = _write_sidecar(tmp_path, hidden=hidden)
+    layers = SteeringSidecar.load(path, device, hidden_size=hidden).layers
+    first, second = (_CudaFusedAddendSteeringStage(layers[i]) for i in (0, 1))
+    stages = (first, second, first)
+    gen = torch.Generator(device=device).manual_seed(2026)
+    shared = torch.randn((4, hidden), generator=gen, device=device, dtype=torch.bfloat16)
+    shared[2, :2] = torch.tensor([0x8000, 0x7FC1], device=device, dtype=torch.uint16).view(torch.bfloat16)
+    routed = torch.randn((4, hidden), generator=gen, device=device, dtype=torch.bfloat16)
+    scale = torch.zeros((4, 1), device=device, dtype=torch.float32)
+    shared_ip_bufs = tuple(shared.clone() for _ in stages)
+    example_args = (shared, shared_ip_bufs[0], routed, scale)
+
+    def forbid_torch_fallback(*args, **kwargs):
+        raise AssertionError("compiled fused-addend steering must lower through wrap_triton")
+
+    monkeypatch.setattr("hyperflare_recipes.components.steering._project_subspace_steering_torch", forbid_torch_fallback)
+    compiled = aot_forward(first, example_args=example_args, options={"compile_threads": 1, "max_autotune": False})
+    for stage, ip_buf in zip(stages, shared_ip_bufs, strict=True):
+        stage_args = (shared, ip_buf, routed, scale)
+        assert compiled.guard_check(stage, stage_args)
+        ip_buf.copy_(shared)
+        compiled(stage, stage_args)
+    torch.cuda.synchronize(device)
+
+    for ip_buf in shared_ip_bufs:
+        ip_buf.copy_(shared)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [
+            compiled(stage, (shared, ip_buf, routed, scale))
+            for stage, ip_buf in zip(stages, shared_ip_bufs, strict=True)
+        ]
+    torch.cuda.synchronize(device)
+
+    for scales in ((1.0, 0.5, -0.0, 0.0), (0.0, 0.0, 0.0, 0.0)):
+        scale.copy_(torch.tensor(scales, device=device, dtype=torch.float32).unsqueeze(1))
+        for ip_buf in shared_ip_bufs:
+            ip_buf.copy_(shared)
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+        for (unfused, fused_oo, fused_ip), ip_buf, layer in zip(
+            outputs, shared_ip_bufs, (layers[0], layers[1], layers[0]), strict=True,
+        ):
+            assert fused_ip is ip_buf
+            ref_unfused = steer_shared_expert(shared, layer, scale)
+            ref_fused = routed + ref_unfused
+            assert torch.equal(unfused.view(torch.uint16), ref_unfused.view(torch.uint16))
+            assert torch.equal(fused_oo.view(torch.uint16), ref_fused.view(torch.uint16))
+            assert torch.equal(fused_ip.view(torch.uint16), ref_fused.view(torch.uint16))
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
@@ -446,13 +522,15 @@ def test_pre_o_proj_sm120_cubin(width, rank, tensor_strength, inplace):
 
     signature = {
         "InPtr": "constexpr" if inplace else "*bf16", "ReadPtr": "*bf16", "OutPtr": "*bf16",
+        "AddendPtr": "constexpr",
         "BasisPtr": "*fp32", "ReadBasisPtr": "*fp32", "GainPtr": "*fp32", "ScalePtr": "*fp32",
         "StrengthPtr": "*fp32", "strength": "fp32", "in_row_stride": "i32", "read_row_stride": "i32",
-        "out_row_stride": "i32", "basis_row_stride": "i32", "read_basis_row_stride": "i32",
+        "out_row_stride": "i32", "addend_row_stride": "i32",
+        "basis_row_stride": "i32", "read_basis_row_stride": "i32",
         "scale_row_stride": "i32", "strength_stride": "i32",
     }
-    constants = dict(HIDDEN=4096, READ_WIDTH=width, RANK=rank, HAS_STRENGTH=True,
-                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, BLOCK_D=1024)
+    constants = dict(AddendPtr=None, HIDDEN=4096, READ_WIDTH=width, RANK=rank, HAS_STRENGTH=True,
+                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, HAS_ADDEND=False, BLOCK_D=1024)
     if inplace:
         constants["InPtr"] = None
     source = ASTSource(fn=kernel, signature=signature, constexprs=constants)

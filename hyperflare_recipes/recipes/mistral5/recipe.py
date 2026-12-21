@@ -9,7 +9,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import hashlib
+import json
 from pathlib import Path
+import stat
+import struct
 from types import MappingProxyType
 from typing import Any, ClassVar
 
@@ -53,6 +56,16 @@ _FLASH_HIDDEN_SIZE = 5_632
 _LOW_VRAM_HOST_OFFLOAD_MAX_BYTES = 36 << 30
 _NANO_EMBEDDING_BYTES = _VOCAB_SIZE * _NANO_HIDDEN_SIZE * 2
 _FLASH_EMBEDDING_BYTES = _VOCAB_SIZE * _FLASH_HIDDEN_SIZE * 2
+# Replicated per-rank bytes for the 7-tensor GlobalKVTap cross-attention bridge on Nano.
+_GLOBAL_KV_TAP_BYTES = 7_353_408
+# Replicated per-rank bytes of the MTP DSA lightning indexer omitted when --mtp-local-window is active.
+_NANO_MTP_DSA_INDEXER_BYTES = 2_494_976
+_FLASH_MTP_DSA_INDEXER_BYTES = 13_089_280
+# Per-continuation-row bytes for 2,048 int32 donor top-K logical positions (256-byte aligned).
+_DONOR_INDICES_ROW_BYTES = 8_192
+# Per-continuation-row bytes of the two trailing shifted 64-token MTP KV + index pages replaced by --mtp-local-window.
+_MTP_TRAILING_PAGES_ROW_BYTES = 147_968
+_LOCAL_MTP_HEAD_DIM = 256
 
 _NANO_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 _NANO_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
@@ -287,6 +300,207 @@ class GDPQuantizationParameters(ParameterGroup):
     )
 
 
+def _local_mtp_ring_row_bytes(window: int) -> int:
+    """Return 256-byte-aligned continuation-row bytes for local BF16 K and V ring planes."""
+    plane_bytes = ((window * _LOCAL_MTP_HEAD_DIM * 2) + 255) // 256 * 256
+    return 2 * plane_bytes
+
+
+@dataclass
+class _OverlayMetadata:
+    """Stat-cached safetensors overlay header flags and lazy SHA-256 digest."""
+
+    has_global_kv_tap: bool | None = None
+    has_mtp_experts: bool | None = None
+    sha256: str | None = None
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 64 << 20
+_OVERLAY_CACHE_MAX_ENTRIES = 64
+_OVERLAY_METADATA_CACHE: dict[tuple[str, int, int], _OverlayMetadata] = {}
+
+
+def _overlay_stat_key(path: str | Path) -> tuple[Path, tuple[str, int, int]] | None:
+    resolved = Path(path).expanduser().resolve()
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return resolved, (str(resolved), st.st_size, st.st_mtime_ns)
+
+
+def _read_safetensors_header(resolved: Path) -> dict[str, Any] | None:
+    try:
+        with resolved.open("rb") as handle:
+            raw_len = handle.read(8)
+            if len(raw_len) != 8:
+                return None
+            (header_len,) = struct.unpack("<Q", raw_len)
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return None
+            raw_header = handle.read(header_len)
+            if len(raw_header) != header_len:
+                return None
+            header = json.loads(raw_header.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, struct.error):
+        return None
+    return header if isinstance(header, dict) else None
+
+
+def _get_overlay_metadata(cache_key: tuple[str, int, int]) -> _OverlayMetadata:
+    cached = _OVERLAY_METADATA_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if len(_OVERLAY_METADATA_CACHE) >= _OVERLAY_CACHE_MAX_ENTRIES:
+        _OVERLAY_METADATA_CACHE.clear()
+    meta = _OverlayMetadata()
+    _OVERLAY_METADATA_CACHE[cache_key] = meta
+    return meta
+
+
+def _overlay_header_metadata(path: str | Path | None) -> _OverlayMetadata | None:
+    if path is None:
+        return None
+    stat_info = _overlay_stat_key(path)
+    if stat_info is None:
+        return None
+    resolved, cache_key = stat_info
+    cached = _OVERLAY_METADATA_CACHE.get(cache_key)
+    if cached is not None and cached.has_global_kv_tap is not None and cached.has_mtp_experts is not None:
+        return cached
+    header = _read_safetensors_header(resolved)
+    if header is None:
+        return None
+    meta = _get_overlay_metadata(cache_key)
+    meta.has_global_kv_tap = any(
+        key != "__metadata__" and key.startswith("mtp_layers.0.global_kv_tap.") for key in header
+    )
+    meta.has_mtp_experts = any(
+        key != "__metadata__" and key.startswith("mtp_layers.0.experts.") for key in header
+    )
+    return meta
+
+
+def _overlay_has_global_kv_tap(path: str | Path | None) -> bool:
+    """Return True when a safetensors MTP overlay header declares GlobalKVTap tensors."""
+    meta = _overlay_header_metadata(path)
+    return bool(meta is not None and meta.has_global_kv_tap)
+
+
+def _overlay_has_mtp_experts(path: str | Path | None) -> bool:
+    """Return True when a safetensors MTP overlay header overrides routed MTP experts."""
+    meta = _overlay_header_metadata(path)
+    return bool(meta is not None and meta.has_mtp_experts)
+
+
+def _overlay_sha256(path: str | Path) -> str:
+    """Return streamed SHA-256 hex digest of an MTP overlay safetensors file."""
+    stat_info = _overlay_stat_key(path)
+    if stat_info is None:
+        raise UsageError(f"--mtp-overlay file does not exist: {Path(path).expanduser()}")
+    resolved, cache_key = stat_info
+    cached = _OVERLAY_METADATA_CACHE.get(cache_key)
+    if cached is not None and cached.sha256 is not None:
+        return cached.sha256
+    try:
+        with resolved.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as exc:
+        raise UsageError(f"failed to read --mtp-overlay file {resolved}: {exc}") from exc
+    meta = _get_overlay_metadata(cache_key)
+    meta.sha256 = digest
+    return digest
+
+
+@dataclass(frozen=True)
+class LocalSparkParameters(ParameterGroup):
+    """Optional MTP weight overlay (with optional GlobalKVTap) and fixed-window local BF16 ring buffer."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    mtp_overlay: str | None = param(
+        None,
+        flag="--mtp-overlay",
+        metavar="PATH",
+        value_type=str,
+        requires_speculation=True,
+        scope=ParameterScope.NONE,
+        default_label="checkpoint MTP weights",
+        help=(
+            "path to a safetensors overlay overriding MTP weights and optionally enabling the "
+            "read-only GlobalKVTap cross-attention bridge"
+        ),
+        status_label=lambda v: f"MTP overlay ({Path(v).name})" if v else None,
+    )
+    mtp_local_window: int | None = param(
+        None,
+        flag="--mtp-local-window",
+        metavar="W",
+        value_type=int,
+        min_value=16,
+        requires_speculation=True,
+        scope=ParameterScope.DRAFT_WEIGHT,
+        default_label="full sparse MQA",
+        help=(
+            "replace paged MTP KV cache and draft DSA indexer with a fixed W-token BF16 local "
+            "ring buffer in continuation storage; checkpoint MTP weights were trained with full "
+            "sparse context, so long-context acceptance benefits from an adapted --mtp-overlay"
+        ),
+        status_label=lambda v: f"MTP local W={v}" if v is not None else None,
+    )
+
+    @staticmethod
+    def _speculation_active(context: ParameterContext) -> bool:
+        spec = None if context.root is None else context.root.speculation
+        return spec is not None and spec.draft_tokens > 0
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.mtp_overlay is not None:
+            if context.root is not None and not self._speculation_active(context):
+                raise UsageError(
+                    "--mtp-overlay requires enabled speculation with positive draft depth (--mtp-draft-tokens >= 1)"
+                )
+            overlay_path = Path(self.mtp_overlay).expanduser()
+            if not overlay_path.is_file():
+                raise UsageError(f"--mtp-overlay file does not exist: {overlay_path}")
+        if self.mtp_local_window is not None:
+            if context.root is not None and not self._speculation_active(context):
+                raise UsageError(
+                    "--mtp-local-window requires enabled speculation with positive draft depth (--mtp-draft-tokens >= 1)"
+                )
+            if type(self.mtp_local_window) is not int or self.mtp_local_window < 16:
+                raise UsageError(f"--mtp-local-window must be an integer >= 16; got {self.mtp_local_window!r}")
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        if context.root is not None and not self._speculation_active(context):
+            return []
+        entries: list[tuple[str, ParameterScope, Any]] = []
+        if self.mtp_overlay is not None:
+            digest = _overlay_sha256(self.mtp_overlay)
+            entries.append(("mistral5.mtp_overlay_sha256", ParameterScope.DRAFT_WEIGHT, digest))
+        if self.mtp_local_window is not None:
+            entries.append(("mtp_local_window", ParameterScope.DRAFT_WEIGHT, int(self.mtp_local_window)))
+        return entries
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if context.root is not None and not self._speculation_active(context):
+            return []
+        args: list[str] = []
+        if self.mtp_overlay is not None:
+            args.extend(["--mtp-overlay", Path(self.mtp_overlay).name])
+        if self.mtp_local_window is not None:
+            args.extend(["--mtp-local-window", str(self.mtp_local_window)])
+        return args
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if context.root is not None and not self._speculation_active(context):
+            return []
+        return super().status_parts(context)
+
+
 @dataclass(frozen=True)
 class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
     """Checkpoint-aware tiered MoE offload weight budgeting for Mistral 5 Nano and Flash."""
@@ -341,12 +555,21 @@ class Mistral5Parameters(RecipeParameters):
         default_draft_tokens=3,
         default_speculative_token_capacity=8,
     )
+    localspark: LocalSparkParameters = LocalSparkParameters()
 
     def __post_init__(self) -> None:
         if self.steering_sidecar is not None and (
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
         ):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
+
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
+            is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+            if not is_sm103:
+                sizes = tuple(size for size in sizes if size not in (1, 2))
+        return sizes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -375,6 +598,24 @@ class Mistral5Parameters(RecipeParameters):
                     f"--offload-predictor {resolved_mode!r} is not supported for Mistral 5; "
                     "use 'auto' or 'none' (Shortcut MoE uses exact pre-mixer demand fetch)"
                 )
+        if (
+            self.localspark.mtp_overlay is not None
+            and _overlay_has_global_kv_tap(self.localspark.mtp_overlay)
+        ):
+            if _is_flash_checkpoint(context.checkpoint):
+                raise UsageError(
+                    "--mtp-overlay with GlobalKVTap is only supported on NemoChonk Nano "
+                    "(40-block shortcut-MoE donor topology)"
+                )
+            if (
+                context.world_size is not None
+                and context.world_size > 1
+                and self.context_parallel.enabled
+            ):
+                raise UsageError(
+                    "--mtp-overlay with GlobalKVTap requires replicated KV caches; "
+                    "pass --no-context-parallel on TP > 1"
+                )
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)
@@ -396,23 +637,13 @@ class Mistral5Parameters(RecipeParameters):
             return False
         return _is_low_vram_discrete_gpus(context.gpus)
 
-    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
-        if self.uses_low_vram_host_mapped_weights(context):
-            # 2D+ PixtralVisionWeights (~760 MiB) are host-mapped; ~254 KiB of 1D vision norms remain resident in VRAM.
-            costs = replace(costs, vision_bytes=0)
-        return super().adjust_rank_costs(costs, context)
-
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         is_flash = _is_flash_checkpoint(context.checkpoint)
         hidden_size = _FLASH_HIDDEN_SIZE if is_flash else _NANO_HIDDEN_SIZE
+        spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
         fmt = self.draft_quantization.draft_head_quantization
-        if (
-            fmt is not None
-            and self.speculation is not None
-            and self.speculation.draft_tokens > 0
-            and context.world_size is not None
-        ):
+        if fmt is not None and spec_active and context.world_size is not None:
             weights_bytes += _draft_head_bytes(fmt, context.world_size, hidden_size=hidden_size)
         if (
             self.gdp_quantization.gdp_quantization == "mxfp8"
@@ -431,7 +662,37 @@ class Mistral5Parameters(RecipeParameters):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)
             weights_bytes = max(0, weights_bytes - embed_bytes // world)
+        if spec_active:
+            if _overlay_has_global_kv_tap(self.localspark.mtp_overlay):
+                weights_bytes += _GLOBAL_KV_TAP_BYTES
+            if self.localspark.mtp_local_window is not None:
+                indexer_bytes = _FLASH_MTP_DSA_INDEXER_BYTES if is_flash else _NANO_MTP_DSA_INDEXER_BYTES
+                weights_bytes = max(0, weights_bytes - indexer_bytes)
         return weights_bytes
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.uses_low_vram_host_mapped_weights(context):
+            # 2D+ PixtralVisionWeights (~760 MiB) are host-mapped; ~254 KiB of 1D vision norms remain resident in VRAM.
+            costs = replace(costs, vision_bytes=0)
+        costs = super().adjust_rank_costs(costs, context)
+        spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
+        if not spec_active:
+            return costs
+        state_row_bytes = costs.state_row_bytes
+        page_bytes = costs.page_bytes
+        if self.localspark.mtp_local_window is not None:
+            page_bytes = (
+                _FLASH_PLAIN_PAGE_BYTES if _is_flash_checkpoint(context.checkpoint) else _NANO_PLAIN_PAGE_BYTES
+            )
+            state_row_bytes += (
+                -_MTP_TRAILING_PAGES_ROW_BYTES
+                + _local_mtp_ring_row_bytes(self.localspark.mtp_local_window)
+            )
+        if _overlay_has_global_kv_tap(self.localspark.mtp_overlay):
+            state_row_bytes += _DONOR_INDICES_ROW_BYTES
+        if state_row_bytes == costs.state_row_bytes and page_bytes == costs.page_bytes:
+            return costs
+        return replace(costs, state_row_bytes=state_row_bytes, page_bytes=page_bytes)
 
 
 def prepare(
@@ -557,6 +818,7 @@ RECIPE = Recipe(
 )
 
 __all__ = [
+    "LocalSparkParameters",
     "Mistral5Parameters",
     "RECIPE",
     "prepare",

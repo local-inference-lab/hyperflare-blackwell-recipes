@@ -183,3 +183,95 @@ def test_vocabulary_topk_rejects_zero_local_vocab():
             logits, state, slots, gens, live, candidates,
             start=0, runtime=None, session=None, coordinator=None, name="empty.shard",
         )
+
+
+def test_plan_stage1_scales_wave_target_with_active_sms():
+    # SM103 (160) and SM120 (170, 188) preserve the exact 1920-CTA floor plan.
+    for rows, local_vocab, k in (
+        (1, 124160, 32),
+        (16, 248320, 32),
+        (32, 248320, 32),
+        (64, 124160, 32),
+        (128, 124160, 32),
+        (256, 248320, 64),
+    ):
+        baseline = _plan_stage1(rows, local_vocab, k)
+        for sms in (160, 170, 188):
+            assert _plan_stage1(rows, local_vocab, k, active_sms=sms) == baseline
+
+    # 40-48-SM SM121 and 32-SM Green Context partitions coalesce into a single resident wave (<= 16 CTAs/SM).
+    for rows, local_vocab, k in (
+        (16, 248320, 32),
+        (32, 248320, 32),
+        (64, 248320, 32),
+        (64, 124160, 32),
+        (128, 124160, 32),
+    ):
+        _, base_tpc, base_chunks, _ = _plan_stage1(rows, local_vocab, k, active_sms=170)
+        for sms in (32, 40, 44, 48):
+            tile, tpc, num_chunks, num_warps = _plan_stage1(rows, local_vocab, k, active_sms=sms)
+            assert num_chunks >= 1
+            assert num_chunks * tile * tpc >= local_vocab
+            assert num_chunks * k <= 2048
+            assert tile * tpc <= 65536
+            assert num_warps == 1
+            assert tpc > base_tpc
+            assert num_chunks < base_chunks
+            assert rows * num_chunks <= sms * 16
+
+    # Shapes that cannot fit inside one resident wave at the tpc=64 ceiling retain the 1920-CTA floor
+    # rather than stepping into a partial second wave (~21 CTAs/SM).
+    assert _plan_stage1(256, 124160, 32, active_sms=48) == _plan_stage1(256, 124160, 32, active_sms=170)
+
+    for bad_sms in (0, -4, True, 48.0):
+        for local_vocab in (256, 248320):
+            with pytest.raises(ValueError, match="positive integer"):
+                _plan_stage1(32, local_vocab, 32, active_sms=bad_sms)
+
+
+def test_prepared_vocabulary_topk_uses_active_sm_count_and_session_identity(monkeypatch):
+    from ignition.components.sampling import DeviceRequestState
+    from hyperflare_recipes.components import vocabulary_topk as vtk
+    from hyperflare_recipes.components.vocabulary_topk import (
+        PreparedVocabularyTopKDistributions,
+        _resolve_stage1_active_sms,
+    )
+
+    device = torch.device("cpu")
+    batch, width, vocab, max_top_k = 8, 4, 248320, 32
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    logits = torch.empty((batch, width, vocab), dtype=torch.bfloat16, device=device)
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    gens = torch.ones((batch,), dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    candidates = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
+
+    sess_48 = SimpleNamespace(device_identity=SimpleNamespace(sm_count=48))
+    sess_170 = SimpleNamespace(device_identity=SimpleNamespace(sm_count=170))
+    op_48 = PreparedVocabularyTopKDistributions(
+        logits, state, slots, gens, live, candidates,
+        start=0, runtime=None, session=sess_48, coordinator=None, name="topk.sm48",
+        max_top_k=max_top_k,
+    )
+    op_170 = PreparedVocabularyTopKDistributions(
+        logits, state, slots, gens, live, candidates,
+        start=0, runtime=None, session=sess_170, coordinator=None, name="topk.sm170",
+        max_top_k=max_top_k,
+    )
+    assert (op_48._tpc, op_48._num_chunks) == (32, 16)
+    assert (op_170._tpc, op_170._num_chunks) == (8, 61)
+    assert op_48._stage1_keys.shape == (batch * width, 16 * max_top_k)
+    assert op_170._stage1_keys.shape == (batch * width, 61 * max_top_k)
+
+    seen_devices = []
+
+    def fake_active_sm_count(dev):
+        seen_devices.append(dev)
+        return 32
+
+    monkeypatch.setattr(vtk, "get_active_sm_count", fake_active_sm_count)
+    cuda_dev = torch.device("cuda", 0)
+    assert _resolve_stage1_active_sms(cuda_dev) == 32
+    assert seen_devices == [cuda_dev]
+    assert _resolve_stage1_active_sms(device, None) is None
+    assert _resolve_stage1_active_sms(device, SimpleNamespace(device_identity=SimpleNamespace(sm_count=0))) is None

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from types import SimpleNamespace
 
 import torch
@@ -14,10 +14,24 @@ import triton
 import triton.language as tl
 
 from b12x.gemm.blockscaled import NVFP4LinearWeight
+from b12x.preparation import (
+    CompileJob,
+    Knob,
+    PreparedCall,
+    TuningContract,
+    attach_programs,
+    compile_only_launches,
+    launch_triton,
+    load_programs,
+    program_cache,
+    scratch_buffer_spec,
+)
+from b12x.preparation.types import DeviceIdentity, plan_from_handle, require_prepared
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import PreparedMLP
+from hyperflare_recipes.components.native_operator import NativeConfig, native_plan
 from hyperflare_recipes.components.shortlist_topk import (
     can_shortlist_topk,
     shortlist_topk,
@@ -27,6 +41,8 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.scratch import planned_scratch, prime_owners
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 
 def _tether_activation_mode(*weights) -> str:
@@ -248,7 +264,10 @@ def _tether_q_norm_partial_rope_kernel(
     tl.store(dst_base + ROT_HALF + r_offs, rot1)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["bt_stride_b", "bt_cols", "num_kv_pages"],
+    do_not_specialize_on_alignment=["bt_stride_b", "bt_cols", "num_kv_pages"],
+)
 def _tether_paged_kv_cross_attn_split_kernel(
     q_ptr,
     k_cache_ptr,
@@ -733,15 +752,439 @@ class PreparedTetherContext:
         save_hidden(residual[idx], self.target_residual, metadata.state_rows, active)
 
 
+_TETHER_KV_BLOCK_N = 32
+_TETHER_KV_SPLIT_CANDIDATES = (1, 2, 4, 8, 16)
+_TETHER_KV_MAX_SCRATCH_BYTES = 256 << 20
+_TETHER_KV_LSE_ALIGN_FLOATS = 64
+_TETHER_BENCH_MAX_PAGES = 256
+
+
 def _tether_kv_splits(batch: int, window: int, k_blk: int, capability: tuple[int, int]) -> int:
-    # Measured on GB10 with seven draft slots. Leave short windows and other
-    # devices on the original schedule. Each split must span whole 32-token tiles.
+    # Default split schedule used when autotuning is off. Each split spans whole 32-token tiles.
     if capability == (12, 1) and window == 1024 and k_blk == 7:
         if batch in (1, 2):
             return 16
         if batch in (4, 6, 8):
             return 8
     return 4 if batch <= 4 and window >= 128 and window % 128 == 0 else 1
+
+
+def _tether_legal_kv_splits(window: int) -> tuple[int, ...]:
+    """Return legal KV split counts dividing ``window // 32`` from ``(1, 2, 4, 8, 16)``."""
+    if (
+        isinstance(window, bool)
+        or not isinstance(window, int)
+        or window < _TETHER_KV_BLOCK_N
+        or window % _TETHER_KV_BLOCK_N != 0
+    ):
+        raise ValueError("Tether kv_window_size must be a multiple of 32 >= 32")
+    tiles = window // _TETHER_KV_BLOCK_N
+    return tuple(splits for splits in _TETHER_KV_SPLIT_CANDIDATES if tiles % splits == 0)
+
+
+@dataclass(frozen=True)
+class TetherCrossAttentionQuery:
+    """Problem geometry and cache stride signature for Tether paged KV cross-attention."""
+
+    batch: int
+    k_blk: int
+    q_heads: int
+    kv_heads: int
+    head_dim: int
+    page_size: int
+    window: int
+    sink: int
+    kv_dtype: str
+    k_strides: tuple[int, int, int]
+    v_strides: tuple[int, int, int]
+
+    def __post_init__(self):
+        if isinstance(self.k_strides, list):
+            object.__setattr__(self, "k_strides", tuple(self.k_strides))
+        if isinstance(self.v_strides, list):
+            object.__setattr__(self, "v_strides", tuple(self.v_strides))
+
+    @property
+    def group(self) -> int:
+        return self.q_heads // self.kv_heads
+
+    @property
+    def m_q(self) -> int:
+        return self.group * self.k_blk
+
+    @property
+    def m_pad(self) -> int:
+        return max(16, triton.next_power_of_2(self.m_q))
+
+    @property
+    def rows(self) -> int:
+        return self.batch * self.k_blk
+
+    def scratch_bytes(self, splits: int) -> int:
+        if splits == 1:
+            return 0
+        po_elems = self.batch * self.kv_heads * splits * self.m_q * self.head_dim
+        lse_offset = triton.cdiv(po_elems, _TETHER_KV_LSE_ALIGN_FLOATS) * _TETHER_KV_LSE_ALIGN_FLOATS
+        lse_elems = self.batch * self.kv_heads * splits * self.m_q
+        return (lse_offset + lse_elems) * 4
+
+
+def _tether_cross_attn_splits(query: TetherCrossAttentionQuery) -> tuple[int, ...]:
+    return tuple(
+        splits
+        for splits in _tether_legal_kv_splits(query.window)
+        if splits == 1 or query.scratch_bytes(splits) <= _TETHER_KV_MAX_SCRATCH_BYTES
+    )
+
+
+def _tether_default_kv_splits(query: TetherCrossAttentionQuery, device: DeviceIdentity | None) -> int:
+    capability = (0, 0) if device is None else tuple(device.compute_capability)
+    legal = _tether_cross_attn_splits(query)
+    preferred = _tether_kv_splits(query.batch, query.window, query.k_blk, capability)
+    if preferred in legal:
+        return preferred
+    return max((splits for splits in legal if splits <= preferred), default=legal[0])
+
+
+def _tether_cross_attn_tactics(query: TetherCrossAttentionQuery, device: DeviceIdentity | None) -> tuple[int, ...]:
+    legal = _tether_cross_attn_splits(query)
+    default = _tether_default_kv_splits(query, device)
+    return (default, *(splits for splits in legal if splits != default))
+
+
+def _validate_tether_cross_attn_query(query, device) -> None:
+    del device
+    if not isinstance(query, TetherCrossAttentionQuery):
+        raise TypeError("flare.tether_cross_attention queries must be TetherCrossAttentionQuery")
+    for name in ("batch", "k_blk", "q_heads", "kv_heads", "head_dim", "page_size", "window"):
+        value = getattr(query, name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"Tether cross-attention {name} must be a positive integer")
+    if query.q_heads % query.kv_heads != 0:
+        raise ValueError("Tether cross-attention q_heads must be divisible by kv_heads")
+    if query.head_dim < 32 or (query.head_dim & (query.head_dim - 1)) != 0:
+        raise ValueError("Tether cross-attention head_dim must be a power of two >= 32")
+    if query.window < _TETHER_KV_BLOCK_N or query.window % _TETHER_KV_BLOCK_N != 0:
+        raise ValueError("Tether kv_window_size must be a multiple of 32 >= 32")
+    if type(query.sink) is not int or not 0 <= query.sink < query.window:
+        raise ValueError("Tether cross-attention sink must be in [0, window)")
+    if query.kv_dtype not in ("float8_e4m3fn", "bfloat16"):
+        raise ValueError(f"unsupported Tether cross-attention KV dtype {query.kv_dtype!r}")
+    for name in ("k_strides", "v_strides"):
+        strides = getattr(query, name)
+        if (
+            not isinstance(strides, tuple)
+            or len(strides) != 3
+            or any(type(s) is not int or s <= 0 for s in strides)
+        ):
+            raise ValueError(f"Tether cross-attention {name} must be a 3-tuple of positive integers")
+
+
+def _validate_tether_cross_attn_config(query, config, device) -> None:
+    del device
+    if not isinstance(config, NativeConfig):
+        raise TypeError("flare.tether_cross_attention configs must be NativeConfig")
+    if type(config.tactic) is not int or config.tactic not in _tether_cross_attn_splits(query):
+        raise ValueError(f"{config.tactic!r} is not a legal flare.tether_cross_attention kv_splits value")
+
+
+_TETHER_CROSS_ATTN_QUERY_FIELDS = frozenset(field.name for field in fields(TetherCrossAttentionQuery))
+
+TETHER_CROSS_ATTN_CONTRACT = TuningContract(
+    component_id="flare.tether_cross_attention",
+    query_schema_version=1,
+    config_schema_version=1,
+    query_fields=_TETHER_CROSS_ATTN_QUERY_FIELDS,
+    config_fields=frozenset({"tactic"}),
+    encode_query=lambda query: {name: getattr(query, name) for name in _TETHER_CROSS_ATTN_QUERY_FIELDS},
+    encode_config=NativeConfig.to_dict,
+    decode_config=NativeConfig.from_config,
+    validate_query=_validate_tether_cross_attn_query,
+    validate_config=_validate_tether_cross_attn_config,
+    default_config=lambda query, device: NativeConfig(_tether_default_kv_splits(query, device)),
+    knobs=(Knob(name="tactic", values=None),),
+    parameters=lambda query, device: {"tactic": _tether_cross_attn_tactics(query, device)},
+    semantic_version=1,
+)
+
+
+def _tether_split_views(
+    scratch: torch.Tensor,
+    query: TetherCrossAttentionQuery,
+    splits: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    values = scratch.view(torch.float32)
+    po_elems = query.batch * query.kv_heads * splits * query.m_q * query.head_dim
+    lse_offset = triton.cdiv(po_elems, _TETHER_KV_LSE_ALIGN_FLOATS) * _TETHER_KV_LSE_ALIGN_FLOATS
+    lse_elems = query.batch * query.kv_heads * splits * query.m_q
+    partial_out = values[:po_elems].view(query.batch, query.kv_heads, splits, query.m_q, query.head_dim)
+    partial_lse = values[lse_offset : lse_offset + lse_elems].view(query.batch, query.kv_heads, splits, query.m_q)
+    return partial_out, partial_lse
+
+
+def _tether_cross_attn_split_args(
+    q_g: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    before: torch.Tensor,
+    active: torch.Tensor,
+    k_descale: torch.Tensor,
+    v_descale: torch.Tensor,
+    partial_out: torch.Tensor,
+    partial_lse: torch.Tensor,
+    merged: torch.Tensor,
+    num_kv_pages: int,
+    query: TetherCrossAttentionQuery,
+    splits: int,
+):
+    args = (
+        q_g,
+        k_cache,
+        v_cache,
+        page_table,
+        before,
+        active,
+        k_descale,
+        v_descale,
+        partial_out,
+        partial_lse,
+        merged,
+        int(k_cache.stride(0)),
+        int(k_cache.stride(1)),
+        int(k_cache.stride(2)),
+        int(v_cache.stride(0)),
+        int(v_cache.stride(1)),
+        int(v_cache.stride(2)),
+        int(page_table.stride(0)),
+        int(page_table.shape[1]),
+        int(num_kv_pages),
+    )
+    constexprs = dict(
+        QK_SCALE=float(query.head_dim ** -0.5),
+        K_BLK=query.k_blk,
+        Q_HEADS=query.q_heads,
+        HKV=query.kv_heads,
+        M_Q=query.m_q,
+        M_PAD=query.m_pad,
+        D_HALF=query.head_dim // 2,
+        PAGE_SIZE=query.page_size,
+        WIN=query.window,
+        SINK=query.sink,
+        BLOCK_N=_TETHER_KV_BLOCK_N,
+        SPLITS=splits,
+    )
+    grid = (query.batch, query.kv_heads, splits)
+    return grid, args, constexprs
+
+
+def _tether_cross_attn_merge_args(
+    partial_out: torch.Tensor,
+    partial_lse: torch.Tensor,
+    active: torch.Tensor,
+    merged: torch.Tensor,
+    query: TetherCrossAttentionQuery,
+    splits: int,
+):
+    args = (partial_out, partial_lse, active, merged)
+    constexprs = dict(
+        K_BLK=query.k_blk,
+        Q_HEADS=query.q_heads,
+        HKV=query.kv_heads,
+        M_Q=query.m_q,
+        D_FULL=query.head_dim,
+        SPLITS=splits,
+    )
+    grid = (query.batch * query.m_q, query.kv_heads, 1)
+    return grid, args, constexprs
+
+
+@program_cache(scope="preparation")
+def compile_cross_attention(payload, tactic, ordinal):
+    query = TetherCrossAttentionQuery(**dict(payload))
+    splits = int(tactic)
+    kv_dtype = getattr(torch, query.kv_dtype)
+    q_g = torch.empty((query.batch, query.kv_heads, query.m_q, query.head_dim), dtype=torch.bfloat16, device="meta")
+    k_cache = torch.empty_strided(
+        (1, query.page_size, query.kv_heads, query.head_dim),
+        (*query.k_strides, 1),
+        dtype=kv_dtype,
+        device="meta",
+    )
+    v_cache = torch.empty_strided(
+        (1, query.page_size, query.kv_heads, query.head_dim),
+        (*query.v_strides, 1),
+        dtype=kv_dtype,
+        device="meta",
+    )
+    page_table = torch.empty((query.batch, 1), dtype=torch.int32, device="meta")
+    before = torch.empty((query.batch,), dtype=torch.int64, device="meta")
+    active = torch.empty((query.batch,), dtype=torch.bool, device="meta")
+    k_descale = torch.empty((1,), dtype=torch.float32, device="meta")
+    v_descale = torch.empty((1,), dtype=torch.float32, device="meta")
+    merged = torch.empty((query.rows, query.q_heads * query.head_dim), dtype=torch.bfloat16, device="meta")
+    if splits > 1:
+        scratch = torch.empty((query.scratch_bytes(splits),), dtype=torch.uint8, device="meta")
+        partial_out, partial_lse = _tether_split_views(scratch, query, splits)
+    else:
+        partial_out, partial_lse = merged, merged
+    with torch.cuda.device(ordinal), compile_only_launches():
+        s_grid, s_args, s_const = _tether_cross_attn_split_args(
+            q_g,
+            k_cache,
+            v_cache,
+            page_table,
+            before,
+            active,
+            k_descale,
+            v_descale,
+            partial_out,
+            partial_lse,
+            merged,
+            1,
+            query,
+            splits,
+        )
+        split_prog = launch_triton(
+            _tether_paged_kv_cross_attn_split_kernel,
+            s_grid,
+            *s_args,
+            **s_const,
+            num_warps=4,
+            num_stages=2,
+        )
+        programs = {"split": split_prog}
+        if splits > 1:
+            m_grid, m_args, m_const = _tether_cross_attn_merge_args(
+                partial_out,
+                partial_lse,
+                active,
+                merged,
+                query,
+                splits,
+            )
+            programs["merge"] = launch_triton(
+                _tether_paged_kv_merge_kernel,
+                m_grid,
+                *m_args,
+                **m_const,
+                num_warps=4,
+            )
+        return programs
+
+
+@dataclass(frozen=True)
+class TetherCrossAttentionState:
+    query: TetherCrossAttentionQuery
+    splits: int
+    programs: dict
+
+    def run(
+        self,
+        q_g: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        before: torch.Tensor,
+        active: torch.Tensor,
+        k_descale: torch.Tensor,
+        v_descale: torch.Tensor,
+        merged: torch.Tensor,
+        scratch: torch.Tensor,
+        num_kv_pages: int,
+    ) -> None:
+        if self.splits > 1:
+            partial_out, partial_lse = _tether_split_views(scratch, self.query, self.splits)
+        else:
+            partial_out, partial_lse = merged, merged
+        s_grid, s_args, _ = _tether_cross_attn_split_args(
+            q_g,
+            k_cache,
+            v_cache,
+            page_table,
+            before,
+            active,
+            k_descale,
+            v_descale,
+            partial_out,
+            partial_lse,
+            merged,
+            num_kv_pages,
+            self.query,
+            self.splits,
+        )
+        self.programs["split"][s_grid](*s_args)
+        if self.splits > 1:
+            m_grid, m_args, _ = _tether_cross_attn_merge_args(
+                partial_out,
+                partial_lse,
+                active,
+                merged,
+                self.query,
+                self.splits,
+            )
+            self.programs["merge"][m_grid](*m_args)
+
+
+@torch.library.custom_op("flare::tether_cross_attention", mutates_args=("output", "scratch"))
+def _execute_tether_cross_attention(
+    q_g: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    before: torch.Tensor,
+    active: torch.Tensor,
+    k_descale: torch.Tensor,
+    v_descale: torch.Tensor,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    num_kv_pages: int,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, plan.component_id, q_g.device)
+    state.run(
+        q_g,
+        k_cache,
+        v_cache,
+        page_table,
+        before,
+        active,
+        k_descale,
+        v_descale,
+        output,
+        scratch,
+        num_kv_pages,
+    )
+
+
+@_execute_tether_cross_attention.register_fake
+def _fake_tether_cross_attention(
+    q_g,
+    k_cache,
+    v_cache,
+    page_table,
+    before,
+    active,
+    k_descale,
+    v_descale,
+    output,
+    scratch,
+    num_kv_pages,
+    handle,
+):
+    pass
+
+
+def _fill_tether_benchmark_kv(tensor: torch.Tensor) -> None:
+    if tensor.dtype == torch.float8_e4m3fn:
+        if tensor.is_contiguous():
+            # Bytes 0x30..0x3f span finite normal FP8 E4M3FN values in [0.5, 1.875].
+            tensor.view(torch.uint8).random_(0x30, 0x40)
+        else:
+            tensor.fill_(1.0)
+    else:
+        tensor.normal_(std=0.2)
 
 
 class PreparedTetherCrossAttention:
@@ -764,6 +1207,36 @@ class PreparedTetherCrossAttention:
         name: str,
         workspace,
     ):
+        device = inv_freq.device
+        k_cache = qsa_state.main_k_cache
+        v_cache = qsa_state.main_v_cache
+        if (
+            k_cache.ndim != 4
+            or v_cache.ndim != 4
+            or k_cache.shape[1:] != v_cache.shape[1:]
+            or k_cache.shape[1] <= 0
+            or k_cache.shape[2] != config.target_num_kv_heads
+            or k_cache.shape[3] != config.target_head_dim
+            or k_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+            or v_cache.dtype != k_cache.dtype
+            or k_cache.stride(3) != 1
+            or v_cache.stride(3) != 1
+            or k_cache.device != device
+            or v_cache.device != device
+        ):
+            raise ValueError(
+                "Tether cross-attention requires matching FP8/BF16 paged K/V caches on the query device"
+            )
+        if (
+            k_descale.dtype != torch.float32
+            or k_descale.numel() != 1
+            or k_descale.device != device
+            or v_descale.dtype != torch.float32
+            or v_descale.numel() != 1
+            or v_descale.device != device
+        ):
+            raise ValueError("Tether cross-attention requires float32 scalar KV descales on the query device")
+
         self.config = config
         self.state = qsa_state
         self.max_cache_pages = max_cache_pages
@@ -774,10 +1247,121 @@ class PreparedTetherCrossAttention:
         self.batch = batch
         self.k_blk = k_blk
         self.rows = batch * k_blk
-        device = inv_freq.device
-        self.splits = _tether_kv_splits(
-            batch, config.kv_window_size, k_blk, torch.cuda.get_device_capability(device)
+        self.splits: int | None = None
+        self.scratch_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...] | None = None
+        self.cache_abi = (
+            tuple(k_cache.shape[1:]),
+            tuple(int(s) for s in k_cache.stride()),
+            tuple(int(s) for s in v_cache.stride()),
+            k_cache.dtype,
+            device,
         )
+
+        sink = min(config.kv_sink_tokens, max(0, config.kv_window_size - 1))
+        query = TetherCrossAttentionQuery(
+            batch=int(batch),
+            k_blk=int(k_blk),
+            q_heads=int(config.cross_num_q_heads),
+            kv_heads=int(config.target_num_kv_heads),
+            head_dim=int(config.target_head_dim),
+            page_size=int(k_cache.shape[1]),
+            window=int(config.kv_window_size),
+            sink=int(sink),
+            kv_dtype=str(k_cache.dtype).removeprefix("torch."),
+            k_strides=tuple(int(s) for s in k_cache.stride()[:3]),
+            v_strides=tuple(int(s) for s in v_cache.stride()[:3]),
+        )
+        _validate_tether_cross_attn_query(query, None)
+        self.query = query
+        payload = TETHER_CROSS_ATTN_CONTRACT.encode_query(query)
+
+        def materialize(splits):
+            ordinal = torch.cuda.current_device() if device.index is None else device.index
+            programs = compile_cross_attention(payload, splits, ordinal)
+            load_programs(programs)
+            return attach_programs(TetherCrossAttentionState(query, splits, programs), *programs.values())
+
+        self.plan = native_plan(
+            contract=TETHER_CROSS_ATTN_CONTRACT,
+            query=query,
+            device=device,
+            scratch_bytes=query.scratch_bytes,
+            materialize=materialize,
+            compile_jobs=lambda splits, detected: (
+                CompileJob.create(
+                    "hyperflare_recipes.components.tether:compile_cross_attention",
+                    payload,
+                    splits,
+                    detected.ordinal,
+                ),
+            ),
+        )
+
+        def call(state: TetherCrossAttentionState, benchmark: bool = False):
+            def inputs():
+                window_pages = triton.cdiv(query.window, query.page_size)
+                bench_pages = min(query.batch * window_pages, max(window_pages, _TETHER_BENCH_MAX_PAGES))
+                if k_cache.shape[0] >= bench_pages and v_cache.shape[0] >= bench_pages:
+                    bk, bv = k_cache, v_cache
+                else:
+                    bk = torch.empty_strided(
+                        (bench_pages, query.page_size, query.kv_heads, query.head_dim),
+                        (*query.k_strides, 1),
+                        dtype=k_cache.dtype,
+                        device=device,
+                    )
+                    bv = torch.empty_strided(
+                        (bench_pages, query.page_size, query.kv_heads, query.head_dim),
+                        (*query.v_strides, 1),
+                        dtype=v_cache.dtype,
+                        device=device,
+                    )
+                    _fill_tether_benchmark_kv(bk)
+                    _fill_tether_benchmark_kv(bv)
+                bq = torch.empty(
+                    (query.batch, query.kv_heads, query.m_q, query.head_dim),
+                    dtype=torch.bfloat16,
+                    device=device,
+                ).normal_(std=0.2)
+                page_ids = (
+                    torch.arange(query.batch, device=device, dtype=torch.int64)[:, None] * window_pages
+                    + torch.arange(window_pages, device=device, dtype=torch.int64)[None, :]
+                )
+                bpt = (page_ids % bk.shape[0]).to(torch.int32).contiguous()
+                bbefore = torch.full((query.batch,), query.window, dtype=torch.int64, device=device)
+                bactive = torch.ones((query.batch,), dtype=torch.bool, device=device)
+                bscale = torch.ones((1,), dtype=torch.float32, device=device)
+                bout = torch.zeros(
+                    (query.rows, query.q_heads * query.head_dim), dtype=torch.bfloat16, device=device
+                )
+                return (bq, bk, bv, bpt, bbefore, bactive, bscale, bscale, bout, int(bk.shape[0])), bq.clone()
+
+            args, seed = benchmark_resource(session, ("tether_cross_attention", query, device), inputs)
+            produce = (lambda: args[0].copy_(seed)) if benchmark else None
+            nbytes = query.scratch_bytes(state.splits)
+            scratch = planned_scratch(
+                (scratch_buffer_spec(TETHER_CROSS_ATTN_CONTRACT.component_id, nbytes=nbytes, device=device),),
+                workspace,
+            )
+            return PreparedCall(
+                run=lambda: state.run(*args[:-1], scratch, args[-1]),
+                output=args[-2],
+                produce=produce,
+                owners=prime_owners(workspace, scratch, (args, seed)),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: replace(call(state, False), owners=()),
+                    benchmark_call=lambda state: call(state, True),
+                ),
+            ),
+        )
+        register_finalizer(session, self._finalize_cross_attention)
+
         q_width = config.cross_num_q_heads * config.target_head_dim
         src_ex = declaration_tensor(examples, f"{name}.src", (self.rows, config.d_draft), torch.bfloat16, device)
         q_ex = declaration_tensor(examples, f"{name}.q", (self.rows, q_width), torch.bfloat16, device)
@@ -791,7 +1375,25 @@ class PreparedTetherCrossAttention:
             merged_ex, layer_weights.ctx_o_proj, out_ex, session=session, name=name + ".o_proj", workspace=workspace
         )
 
+    def _finalize_cross_attention(self) -> None:
+        prepared = getattr(self.plan, "prepared", None)
+        if prepared is not None:
+            self.splits = int(prepared.selection.config.tactic)
+        self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
+
     def rebind_pages_for_preparation(self, qsa_state) -> None:
+        shape_tail, k_stride, v_stride, kv_dtype, device = self.cache_abi
+        for tensor, expected_stride in (
+            (qsa_state.main_k_cache, k_stride),
+            (qsa_state.main_v_cache, v_stride),
+        ):
+            if (
+                tuple(tensor.shape[1:]) != shape_tail
+                or tuple(int(s) for s in tensor.stride()) != expected_stride
+                or tensor.dtype != kv_dtype
+                or tensor.device != device
+            ):
+                raise ValueError("Tether page rebinding must preserve the prepared KV cache ABI")
         self.state = qsa_state
 
     def __call__(
@@ -803,6 +1405,10 @@ class PreparedTetherCrossAttention:
         active: torch.Tensor,
         rotary_offsets: torch.Tensor | None,
     ) -> torch.Tensor:
+        if self.scratch_layout is None:
+            raise RuntimeError("PreparedTetherCrossAttention requires finalized preparation")
+        if normed.device != self.cache_abi[4]:
+            raise ValueError("Tether cross-attention input device differs from prepared device")
         cfg = self.config
         q_raw = self.q_proj(normed)
         hkv = cfg.target_num_kv_heads
@@ -810,7 +1416,38 @@ class PreparedTetherCrossAttention:
         head_dim = cfg.target_head_dim
         group = q_heads // hkv
         m_q = group * self.k_blk
-        m_pad = max(16, triton.next_power_of_2(m_q))
+
+        k_cache = self.state.main_k_cache
+        v_cache = self.state.main_v_cache
+        shape_tail, k_stride, v_stride, kv_dtype, device = self.cache_abi
+        if (
+            tuple(k_cache.shape[1:]) != shape_tail
+            or tuple(v_cache.shape[1:]) != shape_tail
+            or tuple(int(s) for s in k_cache.stride()) != k_stride
+            or tuple(int(s) for s in v_cache.stride()) != v_stride
+            or k_cache.dtype != kv_dtype
+            or v_cache.dtype != kv_dtype
+            or k_cache.device != device
+            or v_cache.device != device
+        ):
+            raise ValueError("Tether cross-attention KV caches differ from prepared ABI")
+        if (
+            page_table.ndim != 2
+            or page_table.shape[0] != self.batch
+            or page_table.shape[1] <= 0
+            or page_table.dtype != torch.int32
+            or page_table.stride(1) != 1
+            or page_table.device != device
+            or before.shape != (self.batch,)
+            or before.dtype != torch.int64
+            or before.stride(0) != 1
+            or before.device != device
+            or active.shape != (self.batch,)
+            or active.dtype != torch.bool
+            or active.stride(0) != 1
+            or active.device != device
+        ):
+            raise ValueError("Tether cross-attention metadata differs from prepared layout")
 
         q_g = torch.empty((self.batch, hkv, m_q, head_dim), dtype=torch.bfloat16, device=normed.device)
         has_rot_off = rotary_offsets is not None
@@ -832,23 +1469,10 @@ class PreparedTetherCrossAttention:
             num_warps=4,
         )
 
-        k_cache = self.state.main_k_cache
-        v_cache = self.state.main_v_cache
-        page_size = int(k_cache.shape[1])
         merged = torch.empty((self.rows, q_heads * head_dim), dtype=torch.bfloat16, device=normed.device)
-        if self.splits > 1:
-            partial_out = torch.empty(
-                (self.batch, hkv, self.splits, m_q, head_dim), dtype=torch.float32, device=normed.device
-            )
-            partial_lse = torch.empty(
-                (self.batch, hkv, self.splits, m_q), dtype=torch.float32, device=normed.device
-            )
-        else:
-            partial_out = merged
-            partial_lse = merged
-
-        sink = min(cfg.kv_sink_tokens, max(0, cfg.kv_window_size - 1))
-        torch.library.wrap_triton(_tether_paged_kv_cross_attn_split_kernel)[(self.batch, hkv, self.splits)](
+        scratch, = (torch.empty(shape, dtype=dtype, device=normed.device) for shape, dtype in self.scratch_layout)
+        num_kv_pages = self.max_cache_pages or int(k_cache.shape[0])
+        _execute_tether_cross_attention(
             q_g,
             k_cache,
             v_cache,
@@ -857,47 +1481,11 @@ class PreparedTetherCrossAttention:
             active,
             self.k_descale,
             self.v_descale,
-            partial_out,
-            partial_lse,
             merged,
-            int(k_cache.stride(0)),
-            int(k_cache.stride(1)),
-            int(k_cache.stride(2)),
-            int(v_cache.stride(0)),
-            int(v_cache.stride(1)),
-            int(v_cache.stride(2)),
-            int(page_table.stride(0)),
-            int(page_table.shape[1]),
-            self.max_cache_pages or int(k_cache.shape[0]),
-            float(head_dim ** -0.5),
-            self.k_blk,
-            q_heads,
-            hkv,
-            m_q,
-            m_pad,
-            head_dim // 2,
-            page_size,
-            int(cfg.kv_window_size),
-            int(sink),
-            32,
-            self.splits,
-            num_warps=4,
-            num_stages=2,
+            scratch,
+            num_kv_pages,
+            self.plan.handle,
         )
-        if self.splits > 1:
-            torch.library.wrap_triton(_tether_paged_kv_merge_kernel)[(self.batch * m_q, hkv)](
-                partial_out,
-                partial_lse,
-                active,
-                merged,
-                self.k_blk,
-                q_heads,
-                hkv,
-                m_q,
-                head_dim,
-                self.splits,
-                num_warps=4,
-            )
         return self.o_proj(merged)
 
 

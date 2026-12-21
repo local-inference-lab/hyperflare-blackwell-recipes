@@ -366,6 +366,7 @@ def _make_cpu_batch(
     batch.metadata = metadata
     batch.mode = mode
     batch.shard = TensorParallelShard(0, 1)
+    batch.shards = None
     batch.pages = torch.tensor([16], dtype=torch.int64, device=torch.device("cpu"))
     batch.rows = int(metadata.gdp.state_slot_ids.numel())
     batch.tokens = int(metadata.token_ids.numel())
@@ -502,7 +503,7 @@ def test_speculative_populate_verify_metadata_gathers_steering_scales_cpu() -> N
     inputs.steering_scales[:2] = torch.tensor([0.4, 0.85], dtype=torch.float32)
 
     round_op = _PreparedSpeculativeRound.__new__(_PreparedSpeculativeRound)
-    round_op.ctx = SimpleNamespace(inputs=inputs)
+    round_op.ctx = SimpleNamespace(inputs=inputs, shards=None)
     round_op.batch = batch_size
     round_op.width = width
     round_op.verify_metadata = verify_meta

@@ -5824,7 +5824,7 @@ class PreparedLayer:
 
         def _combine(routed_out, shared_out):
             if steering is not None:
-                return routed_out + steer_shared_expert(shared_out, steering, token_scale)
+                return steer_shared_expert(shared_out, steering, token_scale, addend=routed_out)
             return routed_out + shared_out
 
         if getattr(self, "ffn_packed_gather", False):
@@ -9938,6 +9938,9 @@ class PreparedLayer:
             )
             if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
                 partial_a = self.shared(norm_a, residual=routed_a)
+            elif steering is not None and h_pad == h:
+                shared_a = self.shared(norm_a)
+                partial_a = steer_shared_expert(shared_a, steering, token_scale[:h], addend=routed_a)
             else:
                 shared_a = self.shared(norm_a)
                 if steering is not None:
@@ -9975,6 +9978,9 @@ class PreparedLayer:
             )
             if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
                 partial_b = self.shared(norm_b, residual=routed_b)
+            elif steering is not None and h_pad == h:
+                shared_b = self.shared(norm_b)
+                partial_b = steer_shared_expert(shared_b, steering, token_scale[h:], addend=routed_b)
             else:
                 shared_b = self.shared(norm_b)
                 if steering is not None:
@@ -10187,29 +10193,45 @@ class PreparedLayer:
                 )
         else:
             shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
-            if steering is not None:
-                shared = steer_shared_expert(shared, steering, token_scale)
+            fuse_steered_add = (
+                steering is not None
+                and not getattr(self.mlp_reduce, "fused_addend", False)
+                and full_pad == tokens
+            )
             mlp_deps = (packed_blk0_dep,) if packed_blk0_dep is not None else ()
-            if split_mhc:
-                pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
-                mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
-            if getattr(self.mlp_reduce, "fused_addend", False):
+            if fuse_steered_add:
+                mlp_src = steer_shared_expert(shared, steering, token_scale, addend=routed)
+                if split_mhc:
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, mlp_src)
+                    mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
                 output = (
-                    self.mlp_reduce(routed, addend=shared, dependencies=mlp_deps, **ar_live_kw)
-                    if mlp_deps
-                    else self.mlp_reduce(routed, addend=shared, **ar_live_kw)
-                )
-            else:
-                if full_pad > tokens:
-                    mlp_src = _add_and_pad_rows(routed, shared, full_pad)
-                else:
-                    mlp_src = _pad_rows(routed + shared, full_pad)
-                output = _unpad_rows(
                     self.mlp_reduce(mlp_src, dependencies=mlp_deps, **ar_live_kw)
                     if mlp_deps
-                    else self.mlp_reduce(mlp_src, **ar_live_kw),
-                    tokens,
+                    else self.mlp_reduce(mlp_src, **ar_live_kw)
                 )
+            else:
+                if steering is not None:
+                    shared = steer_shared_expert(shared, steering, token_scale)
+                if split_mhc:
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
+                    mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
+                if getattr(self.mlp_reduce, "fused_addend", False):
+                    output = (
+                        self.mlp_reduce(routed, addend=shared, dependencies=mlp_deps, **ar_live_kw)
+                        if mlp_deps
+                        else self.mlp_reduce(routed, addend=shared, **ar_live_kw)
+                    )
+                else:
+                    if full_pad > tokens:
+                        mlp_src = _add_and_pad_rows(routed, shared, full_pad)
+                    else:
+                        mlp_src = _pad_rows(routed + shared, full_pad)
+                    output = _unpad_rows(
+                        self.mlp_reduce(mlp_src, dependencies=mlp_deps, **ar_live_kw)
+                        if mlp_deps
+                        else self.mlp_reduce(mlp_src, **ar_live_kw),
+                        tokens,
+                    )
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
         incoming = (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)

@@ -386,6 +386,7 @@ class DSAIndexerScratch:
         *,
         buffers=None,
         context_world: int = 1,
+        dedicated_selected_positions: bool = False,
     ) -> DSAIndexerScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DSAIndexerScratch tokens must be a positive integer")
@@ -394,6 +395,16 @@ class DSAIndexerScratch:
             if buffers is None:
                 return torch.zeros(shape, dtype=dtype, device=device)
             return buffers.zeros(shape, dtype)
+
+        # When GlobalKVTap reads donor top-K indices after the full decoder
+        # completes, trailing GDP / dense-FFN blocks after the final Sparse MQA
+        # block overwrite DecoderScratch.overlay_slab, so selected_positions
+        # must live in a dedicated buffer outside overlay_slab.
+        make_selected_positions = (
+            make
+            if (buffers is None or not dedicated_selected_positions)
+            else getattr(buffers, "dedicated_zeros", make)
+        )
 
         if context_world > 1:
             slice_rows = min(tokens, SLICE_ROWS)
@@ -411,7 +422,7 @@ class DSAIndexerScratch:
             kw_raw=make((tokens, dsa.head_dim + dsa.n_heads), torch.bfloat16),
             q_fp8=make((tokens, dsa.n_heads, dsa.head_dim), torch.float8_e4m3fn),
             query_weights=make((tokens, dsa.n_heads), torch.float32),
-            selected_positions=make((tokens, dsa.topk), torch.int32),
+            selected_positions=make_selected_positions((tokens, dsa.topk), torch.int32),
             selected_scores=selected_scores,
             packed_scores=packed_scores,
             gathered_scores=gathered_scores,
@@ -910,6 +921,7 @@ class SparseMQAScratch:
         output: torch.Tensor | None = None,
         context_parallel: bool = False,
         remote: bool = False,
+        dedicated_selected_positions: bool = False,
     ) -> SparseMQAScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("SparseMQAScratch token capacity must be a positive integer")
@@ -930,7 +942,13 @@ class SparseMQAScratch:
         reduced_out = local_out if world_size == 1 else make((tokens, config.dim), torch.bfloat16)
         idx_scratch = (
             DSAIndexerScratch.allocate(
-                tokens, config.dim, dsa_cfg, device, buffers=buffers, context_world=dcp_world
+                tokens,
+                config.dim,
+                dsa_cfg,
+                device,
+                buffers=buffers,
+                context_world=dcp_world,
+                dedicated_selected_positions=dedicated_selected_positions,
             )
             if has_indexer
             else None

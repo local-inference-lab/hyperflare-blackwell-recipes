@@ -231,7 +231,7 @@ FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates \
 Comparative serving benchmarks against other runtimes must use exported cores
 through `flare run` (never `ignition debug-serve`). Within this repository, use:
 
-- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-4b` and
+- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-2b`, `qwen3.5-4b`, and
   `qwen3.5-9b` (`--prefill` only), `kimi-k3.1-pro`, and `nemotron-bolt-24gb`
   (`benchmark_world_sizes` on `Recipe`); times complete speculative rounds or
   `--prefill --prefill-chunk-size N` chunks with CUDA events without export or

@@ -396,6 +396,17 @@
     serving are verified. Close when resident TP4 (and SM103/SM121) pass export,
     live serving parity, and weight-reuse manifest checks.
 
+[ ] Qualify DeepSeek-V4.1 fused shared-expert steering addend
+    (`steer_shared_expert(..., addend=routed)` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
+    `ignition export` and live `flare run CORE --steering-sidecar` across
+    non-pipelined (`split_mhc`), `pipelined_ffn`, and multi-GPU TP row-sharded
+    DMA/RoCE (`_run_ffn_gathered`) paths on SM121, SM120, and SM103 GPUs;
+    single-GPU GB10 CUDA parity, `aot_forward` lowering, and CUDA Graph replay
+    are verified. Close when exported-core serving with mixed 0.0, 0.5, and 1.0
+    request scales matches unfused `routed + steer_shared_expert(shared, ...)`
+    outputs across each topology.
+
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
     core with text and vision, ordinary decoding and five MTP draft tokens.
@@ -693,6 +704,20 @@
     `flare run` serving; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
 
+[ ] Qualify Mistral 5 LocalSpark MTP (`--mtp-overlay` and `--mtp-local-window`)
+    across remaining topologies and public-checkpoint-only configurations:
+    single-host SM120 TP1 and TP4 (`--no-context-parallel` for `GlobalKVTap`)
+    on `nemochonk-nano`, public-checkpoint-only `--mtp-local-window` serving
+    without an external overlay (both replicated KV and DCP-enabled TP2/TP4),
+    `nemochonk-flash` `--mtp-local-window`, cross-node RoCE TP, SM103/SM121
+    execution, and DCP-aware sharded-KV `GlobalKVTap` if needed on TP > 1
+    without `--no-context-parallel`. Single-host SM120 TP2 replicated-KV
+    (`--no-context-parallel`) `nemochonk-nano` export and live `flare run`
+    serving with external `GlobalKVTap` overlays (full sparse MQA and
+    `--mtp-local-window 256`) are qualified; see `docs/models/mistral.md`.
+    Close once each remaining configuration passes core export and native
+    serving parity checks.
+
 [ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
     4B/9B dense replacement checkpoints) `ignition export` and native
     `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and
@@ -736,3 +761,23 @@
     resident deltas for both Mini checkpoints (`inkling-2-mini` and
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
+
+[ ] Qualify active-SM component wiring (`dense_epilogues`, `megamoe`,
+    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`, and
+    `vocabulary_topk`) under live CUDA Green Context partitions and across
+    SM103, SM120, and multi-GPU TP2 (`test_vocabulary_topk_cuda.py` TP2 cases,
+    `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
+    and exported-core `ignition export` + `flare run` serving), and evaluate
+    whether `hyperflare_recipes/components/shortlist_topk.py` benefits from an
+    analogous single-wave SM-relative stage-1 chunk schedule; also promote
+    `get_active_sm_count` from `b12x._lib.utils.device` to `b12x.preparation`
+    in `flashinfer`. Close once live Green Context, SM103/SM120, TP2, and
+    exported-core checks pass.
+
+[ ] Qualify preparation-time `TETHER_CROSS_ATTN_CONTRACT` (`flare.tether_cross_attention`)
+    `kv_splits` tuning in `hyperflare_recipes/components/tether.py` through Layer-3
+    `ignition export` and live `flare run CORE` (Qwen4-35B-A3B Tether checkpoint,
+    matching `--autotune-effort off` vs `--autotune-effort default`), and verify
+    `tests/components/test_tether_cuda.py` plus split-selection parity on discrete
+    SM120 and SM103 GPUs (and reduced-SM / Green Context SM121 partitions). Close
+    once Qwen4 Tether exported-core serving and SM120/SM103 CUDA runs pass.
