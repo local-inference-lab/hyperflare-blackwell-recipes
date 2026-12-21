@@ -736,3 +736,14 @@
     resident deltas for both Mini checkpoints (`inkling-2-mini` and
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
+    exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`,
+    with `#502` merged on `main` and companion `local-inference-lab/flashinfer`
+    `#578/#579/#580/#581/#586` merged on `flashinfer@main`); close once wired
+    DCP export and native serving pass parity checks on supported SM120
+    topologies.
+
+[ ] Qualify the fused SiTU expert preparation (`moe_glue._prepare_experts`, offered
+    while `rows * experts <= GLUE_ROW_BUDGET = 16384`) on SM121 GB10 and at the
+    default `--prefill-chunk-size 8192` on SM120. The measured plan covers the
+    decode-width row counts on SM120 only; close when an exported core serves
+    both configurations and the served-token delta holds.

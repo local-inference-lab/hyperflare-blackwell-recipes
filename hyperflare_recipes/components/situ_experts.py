@@ -37,6 +37,9 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import prepare_triton, launch_triton
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 from hyperflare_recipes.components.four_six_quantization import _quantize_block
+from hyperflare_recipes.components.moe_glue import (
+    _ROUTE_BLOCK, _prepare_experts, _reduce_routes, expert_step_names,
+    glue_supported, prepare_chunks, reduce_blocks)
 
 _PREPARED_SCALES: weakref.WeakKeyDictionary[
     object, dict[tuple[int, int], tuple[object, object]]
@@ -248,6 +251,127 @@ def _activate(Pair, Weights, Ids, Y, I: tl.constexpr, B: tl.constexpr):
     tl.store(Y + route * I + cols, value, cols < I)
 
 
+@triton.jit
+def _activate_quantize(Pair, Weights, Ids, Q, S, Outer, I: tl.constexpr, B: tl.constexpr,
+                       FP4: tl.constexpr, CHUNK: tl.constexpr):
+    """SiTU epilogue followed by the activation quantization of the FC2 operand.
+
+    Numerically identical to `_activate` (BF16 intermediate) followed by
+    `_quantize`: the intermediate is rounded to BF16, then the same full-row
+    amax and the same per-block rule quantize it, either the four-or-six FP4
+    blocks with the amax/1536 outer scale or nearest E4M3 values with
+    upward-rounded UE8M0 block scales. One launch replaces two, and the BF16
+    intermediate never reaches memory.
+
+    Every live route's bytes are the bytes `_activate` followed by `_quantize`
+    writes. A padding route (``Ids[route] < 0``) stores nothing, so the slots of
+    the ``torch.empty`` buffers it owns stay untouched and no launch reads them.
+
+    Program ``(route, sub)`` owns the ``CHUNK`` quantizer columns that start at
+    ``sub * CHUNK``. The rule needs the full-row amax and the row amax supplies
+    the scalar scales, so every program evaluates the SiTU epilogue of its whole
+    row and the quantizer of its chunk only: the arithmetic of a column does not
+    depend on the columns next to it, so the bytes written are the bytes one
+    program per row writes. A decode visit launches one program per route, which
+    leaves the row's quantizer work serialized behind one SM; the chunk grid
+    spreads it over the SMs the producer already freed.
+    """
+    route = tl.program_id(0).to(tl.int64)
+    sub = tl.program_id(1)
+    cols = tl.arange(0, B)
+    live = cols < I
+    weight = tl.load(Weights + route)
+    padding = tl.load(Ids + route) < 0
+    if not padding:
+        gate = tl.load(Pair + route * (2 * I) + 2 * cols, live, 0).to(tl.float32)
+        up = tl.load(Pair + route * (2 * I) + 2 * cols + 1, live, 0).to(tl.float32)
+        sigmoid = tl.inline_asm_elementwise(
+            "{ .reg .f32 t; mul.rn.f32 t, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 t, t; "
+            "add.rn.f32 t, t, 0f3F800000; rcp.approx.ftz.f32 $0, t; }",
+            "=f,f", [gate], dtype=tl.float32, is_pure=True, pack=1)
+        gate = 4. * tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f",
+            [tl.div_rn(gate, 4.)], dtype=tl.float32, is_pure=True, pack=1)
+        up = 25. * tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f",
+            [tl.div_rn(up, 25.)], dtype=tl.float32, is_pure=True, pack=1)
+        value = (gate * sigmoid) * up
+        value *= weight
+        value = tl.where(live, value, 0.0).to(tl.bfloat16).to(tl.float32)
+        # A chunk is a whole number of quantizer blocks, so its bytes depend on
+        # its own columns and the row scalars only.
+        if CHUNK < B:
+            flat = tl.reshape(value, (B,))
+            chunk_columns = sub * CHUNK + tl.arange(0, CHUNK)
+            picked = tl.gather(flat, tl.minimum(chunk_columns, B - 1), 0)
+        else:
+            chunk_columns = tl.arange(0, CHUNK)
+            picked = value
+        if FP4:
+            amax = tl.max(tl.abs(value), 0)
+            encode = tl.minimum(tl.div_rn(1536., amax), 3.4028234663852886e38)
+            outer = amax * (1. / 1536.)
+            q, s = _quantize_block(picked, encode, tl.div_rn(1., encode), outer, CHUNK)
+            quantized = q
+            scales = s
+            # The expert GEMM applies the 1/1536 outer scale, so this value is the
+            # row amax, exactly as the separate `_quantize` launch leaves it.
+            outer_scale = amax
+            q_columns = sub * (CHUNK // 2) + tl.arange(0, CHUNK // 2)
+            s_columns = sub * (CHUNK // 16) + tl.arange(0, CHUNK // 16)
+            q_live = q_columns < I // 2
+            s_live = s_columns < I // 16
+        else:
+            blocks = tl.reshape(picked, (CHUNK // 32, 32))
+            raw = tl.max(tl.abs(blocks), 1) * (1. / 448.)
+            minimum = tl.full((), 2. ** -127, tl.float32)
+            exponent = ((raw.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23
+            exponent = tl.where(raw <= minimum, 0, tl.minimum(exponent, 254))
+            scale = tl.maximum((exponent << 23).to(tl.float32, bitcast=True), minimum)
+            inverse = tl.where(exponent == 0, 2. ** 127, libdevice.rcp_rn(scale))
+            e4m3 = tl.minimum(tl.maximum(blocks * inverse[:, None], -448.), 448.).to(tl.float8e4nv)
+            quantized = tl.reshape(e4m3, (CHUNK,))
+            scales = exponent
+            # E4M3 values carry the row and every block scale is an exponent, so
+            # the outer scale the GEMM applies is one.
+            outer_scale = 1.
+            q_columns = chunk_columns
+            s_columns = sub * (CHUNK // 32) + tl.arange(0, CHUNK // 32)
+            q_live = q_columns < I
+            s_live = s_columns < I // 32
+        if FP4:
+            tl.store(Q + route * (I // 2) + q_columns, quantized, q_live)
+            tl.store(S + route * (I // 16) + s_columns, scales, s_live)
+        else:
+            tl.store(Q + route * I + q_columns, quantized, q_live)
+            tl.store(S + route * (I // 32) + s_columns, scales, s_live)
+        if sub == 0:
+            tl.store(Outer + route, outer_scale)
+
+
+# One quantization program per route row leaves the FC2 quantizer serialized on
+# one SM: the four-or-six rule of a 1152-wide row costs about 3.3 us there while
+# a decode visit asks for eight rows. The chunk keeps every program's quantizer
+# work to whole blocks of its own columns; the row amax stays exact because each
+# program evaluates the whole row's epilogue.
+ACTIVATE_CHUNK = 128
+ACTIVATE_CHUNK_MAX_ROWS = 128
+
+
+def activate_chunks(intermediate: int, rows: int = 1) -> tuple[int, int]:
+    """Return the quantizer chunk width and the column grid for one route row.
+
+    At small decode/verify row counts (`rows <= ACTIVATE_CHUNK_MAX_ROWS`), split
+    columns into 128-wide chunks to spread across SMs. At prefill widths where
+    `rows` already saturates the device, keep `subs = 1` so each route reads and
+    computes its SiTU activation once.
+    """
+    if type(intermediate) is not int or intermediate < 32:
+        raise ValueError("the activation quantizer requires an intermediate width >= 32")
+    if rows > ACTIVATE_CHUNK_MAX_ROWS:
+        return triton.next_power_of_2(intermediate), 1
+    chunk = min(ACTIVATE_CHUNK, max(32, triton.next_power_of_2(intermediate)))
+    return chunk, triton.cdiv(intermediate, chunk)
+
+
 def _gemm_tile(tokens, nvfp4):
     """Select bit-exact GEMM tile geometry (BM, BN, BK, num_warps) for token count and format."""
     if nvfp4:
@@ -263,8 +387,39 @@ def _gemm_tile(tokens, nvfp4):
     return 16, 64, 256, 4
 
 
+def task_grid(rows: int, bm: int, experts: int) -> int:
+    """The largest task-table entry count a routing of ``rows`` routes can produce.
+
+    The preparation compacts the task table: it holds one entry per prepared
+    (expert, row tile) pair, every tile holds at least one routed row, and one
+    expert needs at most ``ceil(rows / BM)`` tiles. The three bounds that follow
+    from that - one slot per expert plus the row tiles, the routed rows
+    themselves, and every expert filling its row tiles - each cover every
+    routing, and their minimum is what the projection grid dispatches. A grid of
+    that bound retires the slots no routing fills instead of starting a program
+    that loads a task id only to exit.
+    """
+    return min(triton.cdiv(rows, bm) + experts, rows, experts * triton.cdiv(rows, bm))
+
+
 class PreparedSiTUExperts:
-    def __init__(self, weights, *, tokens, top_k, session=None, workspace=None, name=None):
+    """Prepared W4A4/W8A8 routed experts for one prepared token count.
+
+    ``fuse_glue`` selects the one-launch task preparation of
+    :mod:`~hyperflare_recipes.components.moe_glue` in place of b12x's
+    ``token_outer_clear``/``token_outer_pack``/``token_outer_tasks`` plus the
+    separate FC1 quantizer; ``fuse_activate`` merges the SiTU epilogue with the
+    FC2 quantizer. Both are offered where they are defined, which is every
+    checkpoint precision this path packages and the decode-width row counts of
+    `glue_supported`, and both produce bit-identical expert output. The route
+    reduction is one launch in both plans.
+
+    ``launches`` records the launch names of the last eager execution in order,
+    so a caller or test can assert the executed plan.
+    """
+
+    def __init__(self, weights, *, tokens, top_k, session=None, workspace=None, name=None,
+                 fuse_glue=True, fuse_activate=True):
         if (session is None) != (workspace is None):
             raise ValueError("PreparedSiTUExperts requires both session and workspace, or neither")
         self.weights, self.tokens, self.top_k = weights, tokens, top_k
@@ -406,15 +561,33 @@ class PreparedSiTUExperts:
         if self.has_csf:
             raise RuntimeError("CSF expert scale compression requires SM120/SM121 b12x.moe.situ_moe support")
         self.bm, self.bn, self.bk, self.num_warps = _gemm_tile(tokens, weights.nvfp4)
-        self.tasks = triton.cdiv(self.rows, self.bm) + self.experts
+        self.tasks = task_grid(self.rows, self.bm, self.experts)
+        self.fuse_activate = bool(fuse_activate)
+        self.fuse_glue = bool(fuse_glue) and glue_supported(self.rows, self.experts)
+        self.steps = expert_step_names(fused=self.fuse_glue, fuse_activate=self.fuse_activate)
+        self.launches = []
         self.programs = {}
         self._declare()
+        self.launches.clear()
+
+    def _record_plan(self):
+        """Whether this execution records the launch plan.
+
+        The record is an attribute of the prepared object, so appending to it inside
+        a traced forward becomes a guard on the list length; the warm phase then
+        re-checks that guard against an object whose last eager run left the list
+        full. A traced execution therefore leaves the record untouched, and eager
+        executions keep asserting the plan.
+        """
+        return not (torch.compiler.is_compiling() or get_proxy_mode() is not None)
 
     def _bind_scratch(self):
         self._scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
 
     def _call(self, name, kernel, args, grid, **options):
         grid = (*grid, *((1,) * (3 - len(grid))))
+        if self._record_plan():
+            self.launches.append(name)
         # Compiled forwards trace the kernel, never the process-local launch handle.
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
             launch_triton(kernel, None, args, grid, **options)
@@ -426,47 +599,84 @@ class PreparedSiTUExperts:
     def _declare(self):
         # Mock tensors compile each specialization without retaining example storage.
         mock = lambda dtype: MockTensor(dtype, (1,))
-        self._execute(mock(torch.bfloat16), mock(torch.int32), mock(torch.float32), mock=mock)
+        self._execute(mock(torch.bfloat16), mock(torch.int32), mock(torch.float32), mock=True)
 
     def _execute(self, source, ids, weights, mock=None):
         w, h, i, r = self.weights, self.hidden, self.intermediate, self.rows
         fp4 = w.nvfp4
         def empty(shape, dtype):
-            return mock(dtype) if mock else torch.empty(shape, dtype=dtype, device=source.device)
+            # The shape keeps the mock strides of the real launch's operands.
+            return (MockTensor(dtype, tuple(shape)) if mock
+                    else torch.empty(shape, dtype=dtype, device=source.device))
         counts = empty((self.experts,), torch.int32)
         rows = empty((self.experts, r), torch.int32)
         valid = empty((r,), torch.uint8)
         te, tb = (empty((self.tasks,), torch.int32) for _ in range(2))
-        self._call("clear", _clear, (counts, te), (triton.cdiv(max(self.experts, self.tasks), 256),),
-                   E=self.experts, Tasks=self.tasks, B=256)
-        self._call("pack", _pack, (ids, counts, rows, valid, r), (triton.cdiv(r, 256),),
-                   E=self.experts, Capacity=r, B=256)
-        self._call("tasks", _tasks, (counts, te, tb), (self.experts,), E=self.experts, BM=self.bm,
-                   BE=triton.next_power_of_2(self.experts), BT=triton.next_power_of_2(triton.cdiv(r, self.bm)))
-        value = source
-        for first, n, k, matrix, scales, gain in ((True, 2*i, h, w.w13, w.s13, w.g13),
-                                                 (False, h, i, w.w2, w.s2, w.g2)):
-            label = "first" if first else "second"
-            m = self.tokens if first else r
-            q = empty((m, k // 2 if fp4 else k), torch.uint8 if fp4 else torch.float8_e4m3fn)
-            s = empty((m, k // (16 if fp4 else 32)), torch.float8_e4m3fn if fp4 else torch.uint8)
-            outer = empty((m,), torch.float32)
-            self._call(label + "_quant", _quantize, (value, q, s, outer), (m,),
-                       K=k, FP4=fp4, B=triton.next_power_of_2(k), enable_fp_fusion=False)
+        be, bt = (triton.next_power_of_2(value) for value in (self.experts, triton.cdiv(r, self.bm)))
+        first_q = empty((self.tokens, h // 2 if fp4 else h),
+                        torch.uint8 if fp4 else torch.float8_e4m3fn)
+        first_s = empty((self.tokens, h // (16 if fp4 else 32)),
+                        torch.float8_e4m3fn if fp4 else torch.uint8)
+        first_outer = empty((self.tokens,), torch.float32)
+        chunk, subs = prepare_chunks(h)
+        if self.fuse_glue:
+            # Row windows, task table, and the FC1 activation quantizer are
+            # independent, so one grid carries all three and the launches that a
+            # four-stage preparation spent on the task table and the quantizer
+            # disappear.
+            self._call("prepare_experts", _prepare_experts,
+                       (source, first_q, first_s, first_outer, ids, counts, rows, valid, te, tb),
+                       (self.tokens * subs + self.experts + 1,), T=self.tokens, R=r, K=h,
+                       B=triton.next_power_of_2(h), E=self.experts, Capacity=r, BM=self.bm,
+                       BE=be, BT=bt, TASKS=self.tasks,
+                       RB=min(_ROUTE_BLOCK, triton.next_power_of_2(r)), TASK_BLOCK=256,
+                       FP4=fp4, CHUNK=chunk, SUBS=subs, enable_fp_fusion=False)
+        else:
+            self._call("clear", _clear, (counts, te), (triton.cdiv(max(self.experts, self.tasks), 256),),
+                       E=self.experts, Tasks=self.tasks, B=256)
+            self._call("pack", _pack, (ids, counts, rows, valid, r), (triton.cdiv(r, 256),),
+                       E=self.experts, Capacity=r, B=256)
+            self._call("tasks", _tasks, (counts, te, tb), (self.experts,), E=self.experts, BM=self.bm,
+                       BE=be, BT=bt)
+        if not self.fuse_glue:
+            self._call("quantize_first", _quantize, (source, first_q, first_s, first_outer), (self.tokens,),
+                       K=h, FP4=fp4, B=triton.next_power_of_2(h), enable_fp_fusion=False)
+        value, value_q, value_s, value_outer = source, first_q, first_s, first_outer
+        for first, n, k in ((True, 2*i, h), (False, h, i)):
+            matrix, scales, gain = (w.w13, w.s13, w.g13) if first else (w.w2, w.s2, w.g2)
             output = empty((r, n), torch.bfloat16)
-            self._call(label + "_gemm", _gemm,
-                       (q, s, outer, matrix, scales, gain, rows, counts, te, tb, output),
+            self._call("gemm_first" if first else "gemm_second",
+                       _gemm, (value_q, value_s, value_outer, matrix, scales, gain, rows, counts, te, tb, output),
                        (self.tasks, triton.cdiv(n, self.bn)), K=k, N=n, TopK=self.top_k, Capacity=r,
                        FIRST=first, FP4=fp4, E=self.experts, BM=self.bm, BN=self.bn, BK=self.bk,
                        num_warps=self.num_warps, enable_fp_fusion=False)
             if first:
-                value = empty((r, i), torch.bfloat16)
-                self._call("activate", _activate, (output, weights, ids, value), (r,),
-                           I=i, B=triton.next_power_of_2(i), enable_fp_fusion=False)
+                # The second projection's activation buffers are allocated here,
+                # before the epilogue writes them, so the FC2 GEMM reads what the
+                # epilogue produced rather than fresh storage.
+                value_q = empty((r, i // 2 if fp4 else i), torch.uint8 if fp4 else torch.float8_e4m3fn)
+                value_s = empty((r, i // (16 if fp4 else 32)), torch.float8_e4m3fn if fp4 else torch.uint8)
+                value_outer = empty((r,), torch.float32)
+                if self.fuse_activate:
+                    chunk, subs = activate_chunks(i, r)
+                    self._call("activate_quantize", _activate_quantize,
+                               (output, weights, ids, value_q, value_s, value_outer), (r, subs),
+                               I=i, B=triton.next_power_of_2(i), FP4=fp4, CHUNK=chunk,
+                               enable_fp_fusion=False)
+                else:
+                    value = empty((r, i), torch.bfloat16)
+                    self._call("activate", _activate, (output, weights, ids, value), (r,),
+                               I=i, B=triton.next_power_of_2(i), enable_fp_fusion=False)
+                    self._call("quantize_second", _quantize, (value, value_q, value_s, value_outer), (r,),
+                               K=i, FP4=fp4, B=triton.next_power_of_2(i), enable_fp_fusion=False)
+        reduced = empty((self.tokens, h), torch.bfloat16)
+        block, subs = reduce_blocks(h)
+        self._call("reduce_routes", _reduce_routes, (output, ids, reduced),
+                   (self.tokens, subs), N=h, TopK=self.top_k,
+                   B=block, num_warps=4, enable_fp_fusion=False)
         if mock:
             return None
-        output = output.view(self.tokens, self.top_k, h).float()
-        return torch.where((ids >= 0)[:, :, None], output, 0).sum(1).to(torch.bfloat16)
+        return reduced
 
     def __call__(self, source, ids, weights):
         if self.plan is not None:
@@ -484,4 +694,13 @@ class PreparedSiTUExperts:
                 output, scratch, self.plan.handle,
             )
             return output
-        return self._execute(source, ids, weights)
+        record = self._record_plan()
+        if record:
+            del self.launches[:]
+        result = self._execute(source, ids, weights)
+        # The plan is asserted, not assumed: a launch added or dropped without
+        # updating `expert_step_names` fails here instead of in the ledger.
+        if record and tuple(self.launches) != self.steps:
+            raise RuntimeError(f"expert launch plan changed: executed {tuple(self.launches)}, "
+                               f"declared {self.steps}")
+        return result
