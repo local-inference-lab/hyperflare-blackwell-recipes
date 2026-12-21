@@ -331,9 +331,9 @@ class LatentMoEWeights:
     shortcut_norm: torch.Tensor | None
     gate: torch.Tensor
     router_biases: torch.Tensor | None
-    routed_expert_down_proj: torch.Tensor
+    routed_expert_down_proj: MXFP8LinearWeight | torch.Tensor
     routed_expert_norm: torch.Tensor
-    routed_expert_up_proj: torch.Tensor
+    routed_expert_up_proj: MXFP8LinearWeight | torch.Tensor
     experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
 

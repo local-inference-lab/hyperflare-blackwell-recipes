@@ -1719,12 +1719,14 @@ class _MTPLane(_MTPCacheWriteLane):
             session=session,
             name=f"{name}.router_gate",
         )
-        self.down_proj = UnquantizedProjection(
+        self.down_proj = prepare_projection(
             self.shortcut_in,
             weights.ffn.routed_expert_down_proj,
             self.latent_in,
             session=session,
             name=f"{name}.routed_down",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         is_offloaded_experts = bool(getattr(prepared_experts, "_is_offloaded_layer_scales", False))
         self.tiered_local_ids = (
@@ -1759,12 +1761,14 @@ class _MTPLane(_MTPCacheWriteLane):
             if self._is_tiered_experts and getattr(self.routed_experts, "is_tiled_prefill", False)
             else None
         )
-        self.up_proj = UnquantizedProjection(
+        self.up_proj = prepare_projection(
             self.routed_normed,
             weights.ffn.routed_expert_up_proj,
             self.routed_out,
             session=session,
             name=f"{name}.routed_up",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         self.shared_mlp = PreparedUngatedMLP(
             self.normed,

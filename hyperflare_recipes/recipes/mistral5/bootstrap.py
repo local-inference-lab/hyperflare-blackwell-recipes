@@ -2322,17 +2322,23 @@ def _collect_close_resources(
 
 
 def _moe_workspace_required_bytes(decoders) -> int:
-    """Return max routed-expert scratch bytes required across overlapped decoders bound to ``workspaces.moe``."""
+    """Return max routed-branch scratch bytes required across overlapped decoders bound to ``workspaces.moe``."""
     required = 0
     for decoder in decoders:
         if not getattr(decoder, "stream_overlap", False):
             continue
         for block in getattr(decoder, "blocks", ()):
             moe = getattr(block, "moe", None)
-            experts = None if moe is None else getattr(moe, "experts", None)
-            plan = None if experts is None else getattr(experts, "plan", None)
-            if plan is not None:
-                required = max(required, int(plan.memory_requirements().scratch_nbytes))
+            if moe is None:
+                continue
+            for member in (
+                getattr(moe, "proj_down", None),
+                getattr(moe, "experts", None),
+                getattr(moe, "proj_up", None),
+            ):
+                plan = None if member is None else getattr(member, "plan", None)
+                if plan is not None:
+                    required = max(required, int(plan.memory_requirements().scratch_nbytes))
     return required
 
 
