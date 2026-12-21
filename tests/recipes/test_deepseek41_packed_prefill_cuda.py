@@ -83,12 +83,12 @@ def test_prepared_batch_multi_request_packed_prefill_cuda_graph_and_validation()
     metadata = Metadata.allocate(256, 4, 4, device, max_query_tokens=128)
     pool = SimpleNamespace(memory_capacity=torch.tensor([8, 16], dtype=torch.int64, device=device))
 
-    with pytest.raises(ValueError, match="vision prefill validation"):
-        PreparedBatch(
-            inputs, requests, metadata, mode="prefill",
-            shard=TensorParallelShard(0, 1), pool=pool,
-            validate_prefill=lambda tokens, lengths: torch.tensor(True, device=device),
-        )
+    validated_batch = PreparedBatch(
+        inputs, requests, metadata, mode="prefill",
+        shard=TensorParallelShard(0, 1), pool=pool,
+        validate_prefill=lambda tokens, lengths: torch.ones(4, dtype=torch.bool, device=device),
+    )
+    assert validated_batch.validate_prefill is not None
 
     with pytest.raises(ValueError, match="one sample index per request row"):
         PreparedBatch(

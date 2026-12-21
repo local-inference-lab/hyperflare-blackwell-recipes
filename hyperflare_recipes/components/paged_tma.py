@@ -20,9 +20,10 @@ class Query:
     page: int
     gated: bool
     fp8_input: bool
+    balanced: bool = True
 
 
-CONTRACT = native_contract(component_id="flare.paged_tma", query_type=Query, tactics=lambda q: (128,), semantic_version=3)
+CONTRACT = native_contract(component_id="flare.paged_tma", query_type=Query, tactics=lambda q: (128,), semantic_version=4)
 
 
 @dataclass(frozen=True)
@@ -42,20 +43,23 @@ class State:
         output.zero_()
         arguments = (query_fp8, key.permute(0, 2, 1, 3), value.permute(0, 2, 1, 3), output, None,
             Float32(math.log2(math.e) / math.sqrt(self.query.dim)), Float32(1), None,
-            lengths_i32, cu, pages, None, Int32(self.query.rows), False)
+            lengths_i32, cu, pages, None, Int32(self.query.rows), self.query.dim == 128)
         self.kernel(*arguments, *((output_gate, None) if output_gate is not None else (None,)))
 
 
 def supports(q, key, value, pages, cu, output):
+    dim = q.shape[2]
     return (torch.cuda.get_device_capability(q.device) in ((12, 0), (12, 1))
         and q.dtype in (torch.bfloat16, torch.float8_e4m3fn) and output.dtype == torch.bfloat16
         and q.shape[0] >= 128
-        and q.shape[2] == key.shape[3] == value.shape[3] == 256
+        and dim in (128, 256)
+        and key.shape[3] == value.shape[3] == dim
         and key.dtype == value.dtype == torch.float8_e4m3fn
-        and key.shape[1] == value.shape[1] == 128 and pages.shape[0] == 1
+        and key.shape[1] == value.shape[1] == 128
+        and (pages.shape[0] == 1 or (pages.shape[0] > 1 and q.dtype == torch.float8_e4m3fn))
         and pages.dtype == cu.dtype == torch.int32
         and all(t.is_contiguous() for t in (q, output, pages, cu))
-        and all(t.stride()[1:] == (t.shape[2] * 256, 256, 1) for t in (key, value)))
+        and all(t.stride()[1:] == (t.shape[2] * dim, dim, 1) for t in (key, value)))
 
 
 class PreparedTma:
@@ -65,8 +69,9 @@ class PreparedTma:
                 or any(stride % 8 for stride in output_gate.stride()[:-1]) or output_gate.data_ptr() % 16):
             raise ValueError("TMA output gate requires an aligned BF16 view matching query geometry")
         self.output_gate = output_gate
+        balanced = pages.shape[0] == 1
         geometry = Query(q.shape[0], q.shape[1], key.shape[2], q.shape[2], key.shape[1],
-                         output_gate is not None, q.dtype == torch.float8_e4m3fn)
+                         output_gate is not None, q.dtype == torch.float8_e4m3fn, balanced)
         self.arguments = q, key, value, pages, lengths, cu, output
         device = q.device
         scratch_bytes = (0 if geometry.fp8_input else q.numel()) + 4 * lengths.numel()
@@ -79,7 +84,7 @@ class PreparedTma:
                 num_qo_heads=geometry.heads, num_kv_heads=geometry.kv_heads,
                 head_dim=geometry.dim, is_causal=True, kv_tile=128, q_tile=tile,
                 num_tokens_per_page=geometry.page, device=device,
-                balanced_scheduler=True, kv_layout="NHD", with_output_gate=geometry.gated)
+                balanced_scheduler=geometry.balanced, kv_layout="NHD", with_output_gate=geometry.gated)
             return State(geometry, kernel)
 
         self.plan = native_plan(contract=CONTRACT, query=geometry, device=device,

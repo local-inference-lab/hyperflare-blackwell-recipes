@@ -1174,8 +1174,6 @@ class PreparedBatch:
         if mode not in ("prefill", "decode"):
             raise ValueError("Paged batch requires prefill or decode mode")
         if mode == "prefill" and self.rows != 1:
-            if validate_prefill is not None:
-                raise ValueError("Packed multi-request prefill does not support vision prefill validation")
             if self.sample_count != self.rows:
                 raise ValueError("Packed multi-request prefill requires one sample index per request row")
         self.pool = pool
@@ -1292,7 +1290,12 @@ class PreparedBatch:
                 invalid = token_invalid & (offsets < nonneg_lengths[0])
                 valid = conj(valid, (pending < 0) & ~invalid.any())
             if self.validate_prefill is not None:
-                valid = conj(valid, self.validate_prefill(tokens, lengths))
+                mask = self.validate_prefill(tokens, lengths)
+                if self.rows > 1 and mask.shape != (self.rows,):
+                    raise ValueError(
+                        f"validate_prefill must return shape {(self.rows,)}, got {tuple(mask.shape)}"
+                    )
+                valid = conj(valid, mask)
         else:
             valid = conj(valid, (pending >= 0) & (pending < r.vocab_size))
         present = resident & (r.status[safe] == RUNNING)

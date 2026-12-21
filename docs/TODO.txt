@@ -736,3 +736,11 @@
     resident deltas for both Mini checkpoints (`inkling-2-mini` and
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
+
+[ ] Qualify `paddleocr_vl` (`PaddlePaddle/PaddleOCR-VL-1.8`) on SM121 (GB10)
+    and qualify live DFlash2 speculative serving (`--draft-checkpoint` /
+    `<model>/dflash2`) on SM120 through `ignition export` and `flare run`.
+    Single-GPU SM120 BF16 and `--online-mxfp8 --online-mxfp8-scope bf16kv-bf16vit`
+    target-only (`--no-mtp`) serving is qualified in `docs/models/paddleocr_vl.md`.
+    Close once SM121 export/serving and live DFlash2 speculative acceptance and
+    parity checks pass and are documented in `docs/models/paddleocr_vl.md`.
