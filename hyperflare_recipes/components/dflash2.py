@@ -37,6 +37,7 @@ from hyperflare_recipes.components.shortlist_topk import (
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.weights import GroupedLinearWeights
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 
 PAGE_TOKENS = 128
@@ -153,7 +154,13 @@ class PreparedContext:
         self.norm = _norm(weights.draft.hidden_norm, c.text["rms_norm_eps"])
         kv_shape = (tokens, c.layers * kv_heads * (a.key_dim + a.value_dim))
         kv = declaration_tensor(examples, "dflash.context.kv", kv_shape, torch.bfloat16, auxiliary.device)
-        self.project_kv = prepare_projection(projected, weights.draft.context_kv, kv,
+        context_kv = weights.draft.context_kv
+        staging = None
+        if isinstance(context_kv, GroupedLinearWeights):
+            # Each packed projection requires a contiguous example before functional tracing.
+            staging = declaration_tensor(examples, "dflash.context.kv_part",
+                (tokens, max(context_kv.widths)), kv.dtype, auxiliary.device)
+        self.project_kv = prepare_projection(projected, context_kv, kv, staging=staging,
             session=session, name=name + ".kv", workspace=workspace).functional(session=session)
         self.layers = []
         for index, layer in enumerate(weights.draft.layers):

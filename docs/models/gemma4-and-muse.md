@@ -1,4 +1,4 @@
-# Gemma 4 and Muse Spark recipes
+# Gemma 4 and Muse recipes
 
 ## `gemma4`
 
@@ -38,6 +38,32 @@
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.
+
+## Muse Glimmer 1.5
+
+The `muse-glimmer-1.5-30b-nvfp4` recipe prepares the text decoder from
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`. Export on one GPU or
+on two hosts with one GPU each using `ignition export --ranks 2` and
+`ignition join`. The default context is 262,144 tokens with up to four
+requests and 2,048-token prefill chunks.
+
+The target uses W4A16 attention and output projections, NVFP4 MLPs and a
+BF16 embedding table decoded from the checkpoint. Each continuation holds
+39 BF16 sliding windows of 2,048 tokens. The 13 global layers use 128-token
+BF16 pages. At TP2 each rank owns one global KV head. Both output shards
+have 101,056 rows. Sampling excludes the 64 padding rows on rank 1.
+
+DFlash2 uses `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`.
+Its five layers keep independent KV calibration scales and FP8 windows.
+The default verification budget is 16 target rows with up to 15 draft
+tokens. The chat template supports recipient headers, ATEM tool calls and
+`low`, `medium`, `high` or `xhigh` reasoning effort (default `xhigh`).
+
+Native serving checks on SM121 cover streamed text, tool calls and
+four concurrent long prompts at TP1 and two-host TP2. For these checks
+use `--mtp-draft-tokens 15 --no-mtp-adaptive-verification` at export and
+`--memory-limit 40G --kv-cache-limit 1114112` per serving rank. Full
+numerical qualification remains open.
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

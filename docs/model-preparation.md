@@ -199,7 +199,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 21 recipes registered in
+All 23 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -226,6 +226,7 @@ architecture, quirks, and qualification status):
 | [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations`, `--steering-sidecar` |
 | [Ergo](models/ergo.md) | `ergo_parallax` (`ergo-parallax`) | 1 | 1,048,576 (128) | 8 / 4096 / 7 packed (64, b=64) | N / Y / N | SM103 GB300 single-GPU Parallax (`--sm103-split-tier`, `--sm103-config`, `--sm103-split-scale-max-clamp-delta`, `--sm103-split-scale-max-clamped-scales`, `--native-dense-activations`) |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | Y (26B/31B) / Y / N | `--native-dense-activations` |
+| [Muse Glimmer 1.5](models/gemma4-and-muse.md#muse-glimmer-15) | `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`) | 1, 2 (one GPU per host) | 262,144 (128) | 4 / 2048 / 15 packed (16, b=8) | N / N / N | `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
 | [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash) | 1,048,576 (64; 128/256/512 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--enable-offload`, `--gdp-quantization`, `--draft-head-quantization`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
 
