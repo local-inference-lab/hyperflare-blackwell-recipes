@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -73,7 +74,8 @@ from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.execution import GraphSignature
-from ignition.preparation.host_memory import release_unused
+from ignition.preparation.compile_pool import worker_device_bytes_override
+from ignition.preparation.host_memory import release_page_cache, release_unused, tuning_growth_bytes_override
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -2312,6 +2314,30 @@ class _PreparedSpeculativeRound:
             self.commit_task.join(join_anchor, commit_inputs, commit_outputs)
 
 
+_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
+
+
+def _is_integrated_cuda(device: str | torch.device) -> bool:
+    return bool(
+        torch.device(device).type == "cuda"
+        and getattr(torch.cuda.get_device_properties(device), "is_integrated", False)
+    )
+
+
+def _tuning_growth_scope(device: str | torch.device):
+    # Apply tight integrated growth budget on all unified-memory GPUs so large
+    # Mistral 5 exports reserve maximum room for candidate tuning fixtures.
+    return tuning_growth_bytes_override(0) if _is_integrated_cuda(device) else nullcontext()
+
+
+def _compile_worker_scope(device: str | torch.device):
+    return (
+        worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
+        if _is_integrated_cuda(device)
+        else nullcontext()
+    )
+
+
 def _collect_close_resources(
     decoders,
     speculative_rounds,
@@ -2589,7 +2615,7 @@ def prepare_rank(
             else None
         )
 
-        with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+        with phase(progress, "Load model weights"):
             weights = Mistral5Weights.load(
                 manifest,
                 device,
@@ -2603,26 +2629,34 @@ def prepare_rank(
                 host_allocator=host_weight_allocator,
                 mtp_overlay=config.mtp_overlay,
                 load_mtp_indexer=(config.mtp_local_window is None),
+                core_storage=core_storage,
                 progress=progress,
             )
             if config.language_model_only:
                 vision_weights = None
             else:
                 vision_spec = PixtralVisionSpec.from_config(model_cfg)
-                with DirectWeightLoader(
-                    manifest,
-                    device,
-                    prefixes=VISION_WEIGHT_PREFIXES,
-                    progress=progress,
-                ) as vision_loader:
-                    vision_weights = PixtralVisionWeights.load(
-                        vision_loader,
-                        spec=vision_spec,
-                        shard=shard,
-                        host_allocator=host_weight_allocator,
-                    )
+                with transient_storage_context(core_storage):
+                    with DirectWeightLoader(
+                        manifest,
+                        device,
+                        prefixes=VISION_WEIGHT_PREFIXES,
+                        progress=progress,
+                    ) as vision_loader:
+                        vision_weights = PixtralVisionWeights.load(
+                            vision_loader,
+                            spec=vision_spec,
+                            shard=shard,
+                            host_allocator=host_weight_allocator,
+                        )
+        if _is_integrated_cuda(device):
+            paths_to_evict = list(manifest.shard_paths)
+            if config.mtp_overlay is not None:
+                paths_to_evict.append(Path(config.mtp_overlay))
+            release_page_cache(paths_to_evict)
         if tiered.enabled or tiered.shares_resident_slabs:
             tiered.bind_weights(weights, device=device, core_storage=core_storage)
+        release_unused()
         torch.cuda.empty_cache()
 
         return _prepare_rank_body(
@@ -3299,7 +3333,9 @@ def _prepare_rank_body(
     vision_storage = None
     torch.cuda.empty_cache()
 
-    with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
+    growth_scope = _tuning_growth_scope(device)
+    compile_scope = _compile_worker_scope(device)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage), growth_scope:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
 
     stream = torch.cuda.Stream(device=device)
@@ -3313,24 +3349,25 @@ def _prepare_rank_body(
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-    graphs, compiled = capture_forwards(
-        forwards,
-        signatures,
-        session=session,
-        device=device,
-        stream=stream,
-        pool=graph_pool,
-        collective=collective,
-        coordinator=coordinator,
-        compile_decoder=config.compile_decoder,
-        progress=progress,
-        cache_root=config.kernel_cache,
-        retain_graphs=config.retain_graphs,
-        materialize=materialize,
-        warmup_storage=core_storage,
-        compile_options=pdl_compile_options(device),
-        compile_kinds=_COMPILED_KINDS,
-    )
+    with compile_scope:
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=stream,
+            pool=graph_pool,
+            collective=collective,
+            coordinator=coordinator,
+            compile_decoder=config.compile_decoder,
+            progress=progress,
+            cache_root=config.kernel_cache,
+            retain_graphs=config.retain_graphs,
+            materialize=materialize,
+            warmup_storage=core_storage,
+            compile_options=pdl_compile_options(device),
+            compile_kinds=_COMPILED_KINDS,
+        )
     cleanup.graphs = graphs
     tiered_export = tiered.export_kwargs(
         stream=stream,
