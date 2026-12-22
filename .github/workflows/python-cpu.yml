@@ -254,6 +254,7 @@ jobs:
             tests/recipes/test_deepseek4_hosts.py \
             tests/recipes/test_deepseek41_hosts.py \
             tests/recipes/test_steering_sidecar.py \
+            tests/recipes/test_glp_steering.py \
             tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_ergo_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \

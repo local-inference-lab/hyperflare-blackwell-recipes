@@ -25,7 +25,7 @@ from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
-from .steering import SteeringSidecar
+from .steering import GlpSidecar, SteeringSidecar
 from ignition.preparation.rebuild_manifest import (
     CONTAINER_FIELDS,
     Opaque,
@@ -199,14 +199,17 @@ class ModelWeights:
     vision: dict | None = None
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
+    glp: GlpSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+             steering_sidecar=None, glp=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None):
+        if steering_sidecar is not None and glp is not None:
+            raise ValueError("steering_sidecar and glp are mutually exclusive")
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -291,8 +294,18 @@ class ModelWeights:
                 layer_count=len(layers),
             )
         )
+        glp_sidecar = (
+            None
+            if glp is None
+            else GlpSidecar.load(
+                glp,
+                device,
+                hidden_size=int(config.text["hidden_size"]),
+                layer_count=len(layers),
+            )
+        )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering, glp_sidecar)
         annotate_deepseek41_weights(
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
@@ -1494,3 +1507,5 @@ def annotate_deepseek41_weights(
         _annotate_tree(weights.replicated_attention, replicated)
     if weights.steering is not None:
         _annotate_tree(weights.steering, replicated)
+    if weights.glp is not None:
+        _annotate_tree(weights.glp, replicated)
