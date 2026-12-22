@@ -44,7 +44,9 @@ Decomposes all four DeepSeek-V4.1 graph catalog families into reusable
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+import enum
 import hashlib
 
 import torch
@@ -815,12 +817,150 @@ def _mhc_sig(mhc) -> tuple:
     )
 
 
+def _freeze_plan_structure(value):
+    """Return a deterministic, hashable snapshot of nested plan/layout metadata."""
+    if value is None:
+        return ("none",)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, float):
+        return ("float", repr(value))
+    if isinstance(value, str):
+        return ("str", value)
+    if isinstance(value, bytes):
+        return ("bytes", value)
+    if isinstance(value, torch.Size):
+        return ("size", tuple(int(dimension) for dimension in value))
+    if isinstance(value, torch.dtype):
+        return ("dtype", str(value))
+    if isinstance(value, torch.device):
+        return ("device", value.type, value.index)
+    if isinstance(value, enum.Enum):
+        return (
+            "enum",
+            type(value).__module__,
+            type(value).__qualname__,
+            _freeze_plan_structure(value.value),
+        )
+    if isinstance(value, Mapping):
+        items = tuple(
+            (_freeze_plan_structure(key), _freeze_plan_structure(item))
+            for key, item in value.items()
+        )
+        return ("mapping", tuple(sorted(items, key=repr)))
+    if isinstance(value, (list, tuple)):
+        return (
+            "list" if isinstance(value, list) else "tuple",
+            tuple(_freeze_plan_structure(item) for item in value),
+        )
+    if isinstance(value, (set, frozenset)):
+        return (
+            "set" if isinstance(value, set) else "frozenset",
+            tuple(sorted((_freeze_plan_structure(item) for item in value), key=repr)),
+        )
+    if isinstance(value, Sequence):
+        return (
+            "sequence",
+            type(value).__module__,
+            type(value).__qualname__,
+            tuple(_freeze_plan_structure(item) for item in value),
+        )
+    if callable(value):
+        return ("callable",)
+    return ("object", type(value).__module__, type(value).__qualname__)
+
+
+def _tensor_layout_sig(value):
+    """Return a deterministic layout snapshot for a tensor attribute, or a marker."""
+    if not isinstance(value, torch.Tensor):
+        return ("none",)
+    return (
+        tuple(int(dimension) for dimension in value.shape),
+        tuple(int(stride) for stride in value.stride()),
+        str(value.dtype),
+    )
+
+
+def _plan_component_sig(component):
+    """Return static layout, scratch, and plan-presence metadata for a prepared component."""
+    if component is None:
+        return ("none",)
+    return (
+        type(component).__module__,
+        type(component).__qualname__,
+        _freeze_plan_structure(getattr(component, "workspace_nbytes", None)),
+        _freeze_plan_structure(getattr(component, "scratch_layout", None)),
+        _freeze_plan_structure(getattr(component, "output_layout", None)),
+        _freeze_plan_structure(getattr(component, "output_layouts", None)),
+        _freeze_plan_structure(getattr(component, "layouts", None)),
+        _freeze_plan_structure(getattr(component, "encoded_layout", None)),
+        _freeze_plan_structure(getattr(component, "encoded_layouts", None)),
+        _freeze_plan_structure(getattr(component, "fused_down_layout", None)),
+        _freeze_plan_structure(getattr(component, "mxfp8_bases_layout", None)),
+        _freeze_plan_structure(getattr(component, "_functional_layout", None)),
+        _freeze_plan_structure(getattr(component, "intermediate_layout", None)),
+        _freeze_plan_structure(getattr(component, "streamk_nbytes", None)),
+        _freeze_plan_structure(getattr(component, "streamk_offset", None)),
+        _freeze_plan_structure(getattr(component, "_bases_nbytes", None)),
+        _freeze_plan_structure(getattr(component, "activation_mode", None)),
+        _freeze_plan_structure(getattr(component, "eps", None)),
+        _freeze_plan_structure(getattr(component, "mxfp8_inv_rope_heads_per_group", None)),
+        bool(getattr(component, "quantizer_plan", None) is not None),
+        bool(getattr(component, "plan", None) is not None),
+        bool(getattr(component, "strided_a", False)),
+        bool(getattr(component, "supports_residual", False)),
+        bool(getattr(component, "fused_mxfp8_wo", False)),
+        bool(getattr(component, "swa_history_present", False)),
+        bool(getattr(component, "zero_centered", False)),
+        bool(getattr(component, "add_residual", False)),
+        bool(getattr(component, "stage_source", False)),
+    )
+
+
+def _selector_plan_sig(selector):
+    """Return static layout and branch metadata for a prepared selector."""
+    return (
+        _plan_component_sig(selector),
+        _freeze_plan_structure(getattr(selector, "outputs", None)),
+        bool(getattr(selector, "uses_multiquery", False)),
+        bool(getattr(selector, "has_request_ids", False)),
+        bool(getattr(selector, "has_request_mapping", False)),
+        bool(getattr(selector, "has_output_scores", False)),
+        bool(getattr(selector, "emit_block_outputs", False)),
+        bool(getattr(selector, "dynamic_force_newest", False)),
+        getattr(selector, "merge_state", None) is not None,
+    )
+
+
 def _attention_sig(attn) -> tuple:
     if attn is None:
         return ("none",)
     global_kv = getattr(attn, "global_kv", None)
     comp = None if global_kv is None else getattr(global_kv, "compressor", None)
     selectors = getattr(attn, "selectors", ()) or ()
+    concurrent_query = getattr(attn, "concurrent_query", None)
+    index_side = getattr(attn, "index_side", None)
+    output_projection = getattr(attn, "output_projection", None)
+    projections = getattr(attn, "projections", None)
+    if isinstance(projections, dict):
+        projection_sig = tuple(
+            (str(key), _plan_component_sig(projection))
+            for key, projection in sorted(projections.items(), key=lambda item: str(item[0]))
+        )
+    else:
+        projection_sig = _freeze_plan_structure(projections)
+    index_query = getattr(attn, "index_query", None)
+    index_weight = getattr(attn, "index_weight", None)
+    inner_mla = getattr(attn, "mla", None)
+    inner_attention = getattr(attn, "attention", None)
+    window = getattr(attn, "window", None)
+    window_cache = getattr(attn, "window_cache", None)
+    window_writer = getattr(attn, "window_writer", None)
+    window_norm = getattr(attn, "window_norm", None)
+    window_gather = getattr(attn, "window_gather", None)
+    cr_window_gather = getattr(attn, "cr_window_gather", None)
     supports_split_wo = bool(
         callable(getattr(attn, "supports_split_wo_wait", None)) and attn.supports_split_wo_wait()
     )
@@ -841,14 +981,80 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "mla_uses_request_page_table", False)),
         bool(getattr(attn, "mla_fuses_mxfp8_wo", False)),
         bool(getattr(attn, "mla_fused_q_rope", False)),
+        bool(getattr(attn, "fused_mxfp8_wo", False)),
+        bool(getattr(attn, "_want_mxfp8_wo", False)),
+        bool(getattr(attn, "glue_pass2", False)),
+        bool(getattr(attn, "split_k_norm", False)),
+        bool(getattr(attn, "fuse_window_writer", False)),
+        bool(getattr(attn, "pinned_qproj", False)),
+        bool(getattr(attn, "pinned_mid_qkv", False)),
+        bool(getattr(attn, "use_request_page_table", False)),
+        bool(getattr(attn, "index_query_uses_norm_quant", False)),
+        bool(getattr(attn, "fused_qkv_norm_rope", False)),
+        bool(getattr(attn, "q_b_fused_rope", False)),
+        bool(getattr(attn, "q_b_dense_rope", False)),
+        bool(getattr(attn, "index_query_fused_rope", False)),
+        bool(getattr(attn, "index_query_dense_rope", False)),
+        bool(getattr(attn, "dfly_indexed", False)),
+        bool(getattr(attn, "use_compressed_rope", False)),
         bool(getattr(attn, "external_tail", False)),
         bool(getattr(attn, "split_swa_h24", False)),
-        getattr(attn, "concurrent_query", None) is not None,
+        concurrent_query is not None,
+        None if concurrent_query is None else type(concurrent_query).__name__,
+        bool(getattr(concurrent_query, "has_indexer", False)),
+        bool(getattr(concurrent_query, "q_preencoded", False)),
+        int(getattr(concurrent_query, "workspace_nbytes", 0) or 0),
+        len(getattr(concurrent_query, "selector_handles", ()) or ()),
+        _freeze_plan_structure(getattr(concurrent_query, "selector_starts", None)),
+        _freeze_plan_structure(getattr(concurrent_query, "selector_ends", None)),
+        _freeze_plan_structure(getattr(concurrent_query, "selector_slices", None)),
+        int(getattr(concurrent_query, "selector_rows", 0) or 0),
+        _freeze_plan_structure(getattr(concurrent_query, "q_layout", None)),
+        _freeze_plan_structure(getattr(concurrent_query, "iq_layout", None)),
+        _freeze_plan_structure(getattr(concurrent_query, "iw_layout", None)),
+        _freeze_plan_structure(getattr(concurrent_query, "quant_layouts", None)),
+        int(getattr(concurrent_query, "q_head_dim", 0) or 0),
+        int(getattr(concurrent_query, "iq_head_dim", 0) or 0),
+        int(getattr(concurrent_query, "rope_dim", 0) or 0),
+        int(getattr(concurrent_query, "q_scale_kind", 0) or 0),
+        int(getattr(concurrent_query, "iq_scale_kind", 0) or 0),
+        bool(getattr(concurrent_query, "flag_tensors", None)),
+        _freeze_plan_structure(getattr(concurrent_query, "flag_indices", None)),
+        getattr(concurrent_query, "q_flags", None) is not None,
+        index_side is not None,
+        None if index_side is None else type(index_side).__name__,
+        bool(getattr(index_side, "runs_selector", False)),
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
-        getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
+        output_projection is None,
+        None if output_projection is None else type(output_projection).__name__,
+        getattr(output_projection, "scratch", None) is None,
+        int(getattr(output_projection, "workspace_nbytes", 0) or 0),
+        _freeze_plan_structure(getattr(output_projection, "scratch_layout", None)),
+        _freeze_plan_structure(getattr(output_projection, "output_layout", None)),
+        bool(getattr(output_projection, "prequantized", False)),
+        bool(getattr(output_projection, "prequantized_input", False)),
+        bool(getattr(output_projection, "inv_rope", False)),
+        bool(getattr(output_projection, "_fused_inv_rope", False)),
+        _plan_component_sig(output_projection),
+        projection_sig,
         0 if comp is None else (getattr(comp, "_dual_proj", None) is not None),
         len(getattr(getattr(attn, "wo_l2_prefetch", None), "tensors", ())),
+        _plan_component_sig(index_query),
+        _plan_component_sig(index_weight),
+        _tensor_layout_sig(window),
+        _plan_component_sig(window),
+        _tensor_layout_sig(window_cache),
+        _plan_component_sig(window_cache),
+        _plan_component_sig(window_writer),
+        getattr(window_writer, "history", None) is not None,
+        _plan_component_sig(window_norm),
+        _plan_component_sig(window_gather),
+        _plan_component_sig(cr_window_gather),
+        _plan_component_sig(getattr(cr_window_gather, "gather", None)),
+        _plan_component_sig(inner_mla),
+        _plan_component_sig(inner_attention),
+        tuple(_selector_plan_sig(selector) for selector in selectors),
     )
 
 
@@ -902,13 +1108,77 @@ def _layer_structural_signature(
     """Return an exhaustive hashable tuple covering every Dynamo-traced Python attribute of ``layer``."""
     experts = getattr(layer, "experts", None)
     shared = getattr(layer, "shared", None)
+    concurrent_shared = getattr(layer, "concurrent_shared", None)
     experts_sig = (
         None if experts is None else type(experts).__name__,
+        int(getattr(experts, "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(experts, "staged", None), "workspace_nbytes", 0) or 0),
+        _freeze_plan_structure(getattr(experts, "scale_layouts", None)),
+        len(getattr(experts, "scale_inputs", ()) or ()),
+        bool(getattr(experts, "supports_preinit_scatter", False)),
+        bool(getattr(experts, "supports_w1_scale_reuse", False)),
+        bool(getattr(experts, "supports_async_csf_decode", False)),
         bool(getattr(experts, "async_csf_reuses_across_halves", False)),
+        bool(getattr(experts, "integrated_routing", False)),
+        bool(getattr(experts, "prequantized_input", False)),
+        bool(getattr(experts, "accepts_prequant_mxfp8", False)),
+        bool(getattr(experts, "accepts_prequant_a4", False)),
+        bool(getattr(experts, "supports_a4_prequant", False)),
+        bool(getattr(experts, "grouped_output", False)),
+        _freeze_plan_structure(getattr(experts, "precision", None)),
+        int(getattr(experts, "num_experts", 0) or 0),
+        int(getattr(experts, "top_k", 0) or 0),
+        int(getattr(experts, "reserve_sms", 0) or 0),
+        bool(getattr(experts, "_op_accepts_preinit_kwargs", False)),
+        bool(getattr(experts, "_op_accepts_skip_w1_csf", False)),
+        bool(getattr(experts, "_capacity_skip_zero_scatter", False)),
+        bool(getattr(experts, "p8_reserve_sms_active", False)),
+        getattr(experts, "_async_csf_task", None) is not None,
+        _freeze_plan_structure(getattr(experts, "output_layout", None)),
+        _plan_component_sig(getattr(experts, "staged", None)),
+        _plan_component_sig(experts),
         bool(getattr(experts, "has_parked_experts", False)),
         None if shared is None else type(shared).__name__,
+        _plan_component_sig(shared),
+        _plan_component_sig(getattr(shared, "up_projection", None)),
+        _plan_component_sig(getattr(shared, "down_projection", None)),
+        int(getattr(shared, "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(shared, "up_projection", None), "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(shared, "up_projection", None), "streamk_nbytes", 0) or 0),
+        int(getattr(getattr(shared, "down_projection", None), "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(shared, "down_projection", None), "streamk_nbytes", 0) or 0),
+        bool(getattr(shared, "activation_plan", None) is not None),
+        getattr(shared, "fused_swiglu_down", None) is not None,
+        getattr(shared, "fused_act_down", None) is not None,
+        getattr(shared, "activation", None),
+        getattr(shared, "swiglu_limit", None),
+        bool(getattr(shared, "round_silu", False)),
         bool(getattr(shared, "supports_residual", False)),
-        getattr(layer, "concurrent_shared", None) is not None,
+        concurrent_shared is not None,
+        None if concurrent_shared is None else type(concurrent_shared).__name__,
+        int(getattr(concurrent_shared, "workspace_nbytes", 0) or 0),
+        int(getattr(concurrent_shared, "streamk_nbytes", 0) or 0),
+        int(getattr(concurrent_shared, "streamk_offset", 0) or 0),
+        getattr(concurrent_shared, "activation", None),
+        getattr(concurrent_shared, "limit", None),
+        bool(getattr(concurrent_shared, "round_silu", False)),
+        getattr(concurrent_shared, "swiglu_alpha", 1.0),
+        getattr(concurrent_shared, "swiglu_beta", 0.0),
+        bool(getattr(concurrent_shared, "defer_launch", False)),
+        bool(getattr(concurrent_shared, "accept_external_encoded", False)),
+        bool(getattr(concurrent_shared, "stage_strided_external_a", False)),
+        _plan_component_sig(concurrent_shared),
+        tuple(
+            _plan_component_sig(projection)
+            for projection in (getattr(concurrent_shared, "projections", ()) or ())
+        ),
+        _freeze_plan_structure(getattr(concurrent_shared, "output_layouts", None)),
+        _freeze_plan_structure(getattr(concurrent_shared, "encoded_layouts", None)),
+        _freeze_plan_structure(getattr(concurrent_shared, "fused_down_layout", None)),
+        len(getattr(concurrent_shared, "flag_tensors", ()) or ()),
+        _freeze_plan_structure(getattr(concurrent_shared, "flag_indices", None)),
+        _freeze_plan_structure(getattr(concurrent_shared, "encoding_offsets", None)),
+        _freeze_plan_structure(getattr(concurrent_shared, "scale_kinds", None)),
         bool(getattr(layer, "shared_joins_before_experts", False)),
         bool(getattr(layer, "prefill_shared_preinit_scatter", False)),
         bool(getattr(layer, "prefill_reuse_w1_scales", False)),

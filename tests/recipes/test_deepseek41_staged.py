@@ -82,6 +82,7 @@ from hyperflare_recipes.recipes.deepseek41.staged import (
     StagedParallelDraftForward,
     StagedRowShardPrefillForward,
     StagedVisionForward,
+    _layer_structural_signature,
     wrap_staged_forward,
 )
 from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
@@ -2389,3 +2390,518 @@ def test_typed_policy_controls_and_clean_fallbacks():
         setattr(dec_fb, attr, val)
         gen_fb = _FakePreparedGeneration(dec_fb, _FakeBatch(8, 8))
         assert wrap_staged_forward(gen_fb, kind="decode", name="decode8") is gen_fb
+
+
+def test_layer_signature_tracks_routed_expert_and_shared_plan_scratch():
+    def layer(
+        *,
+        experts_ws=0,
+        staged_ws=0,
+        scale_layouts=(),
+        scale_inputs=(),
+        preinit_scatter=False,
+        w1_scale_reuse=False,
+        async_csf_decode=False,
+        integrated_routing=False,
+        prequantized_input=False,
+        accepts_prequant_mxfp8=False,
+        accepts_prequant_a4=False,
+        grouped_output=False,
+        precision=None,
+        shared_ws=0,
+        shared_functional_layout=None,
+        shared_intermediate_layout=None,
+        up_ws=0,
+        up_streamk=0,
+        up_scratch_layout=None,
+        up_encoded_layout=None,
+        up_output_layout=None,
+        down_ws=0,
+        down_streamk=0,
+        down_scratch_layout=None,
+        down_encoded_layout=None,
+        down_output_layout=None,
+        down_bases_nbytes=0,
+        concurrent_shared=False,
+        cshared_ws=0,
+        cshared_streamk=0,
+        cshared_offset=0,
+        cshared_projection_scratch_layout=None,
+    ):
+        experts = SimpleNamespace(
+            workspace_nbytes=experts_ws,
+            staged=SimpleNamespace(workspace_nbytes=staged_ws),
+            scale_layouts=tuple(scale_layouts),
+            scale_inputs=tuple(scale_inputs),
+            supports_preinit_scatter=preinit_scatter,
+            supports_w1_scale_reuse=w1_scale_reuse,
+            supports_async_csf_decode=async_csf_decode,
+            integrated_routing=integrated_routing,
+            prequantized_input=prequantized_input,
+            accepts_prequant_mxfp8=accepts_prequant_mxfp8,
+            accepts_prequant_a4=accepts_prequant_a4,
+            grouped_output=grouped_output,
+            precision={} if precision is None else precision,
+        )
+        shared = SimpleNamespace(
+            workspace_nbytes=shared_ws,
+            supports_residual=True,
+            _functional_layout=shared_functional_layout,
+            intermediate_layout=shared_intermediate_layout,
+            up_projection=SimpleNamespace(
+                workspace_nbytes=up_ws,
+                streamk_nbytes=up_streamk,
+                scratch_layout=up_scratch_layout,
+                encoded_layout=up_encoded_layout,
+                output_layout=up_output_layout,
+                quantizer_plan=None,
+            ),
+            down_projection=SimpleNamespace(
+                workspace_nbytes=down_ws,
+                streamk_nbytes=down_streamk,
+                scratch_layout=down_scratch_layout,
+                encoded_layout=down_encoded_layout,
+                output_layout=down_output_layout,
+                _bases_nbytes=down_bases_nbytes,
+                supports_residual=True,
+            ),
+        )
+        concurrent_shared = (
+            SimpleNamespace(
+                workspace_nbytes=cshared_ws,
+                streamk_nbytes=cshared_streamk,
+                streamk_offset=cshared_offset,
+                projections=(
+                    SimpleNamespace(
+                        scratch_layout=cshared_projection_scratch_layout,
+                        workspace_nbytes=0,
+                    ),
+                ),
+            )
+            if concurrent_shared
+            else None
+        )
+        return SimpleNamespace(
+            experts=experts,
+            shared=shared,
+            concurrent_shared=concurrent_shared,
+            attention=SimpleNamespace(
+                output_projection=SimpleNamespace(scratch=None),
+                concurrent_query=None,
+            ),
+        )
+
+    def sig(candidate):
+        return _layer_structural_signature(candidate, in_mode="single", out_mode="single")
+
+    baseline = layer()
+    assert sig(baseline) == sig(layer())
+    variants = (
+        layer(experts_ws=4096),
+        layer(staged_ws=2048),
+        layer(scale_layouts=(((16,), (1,), torch.uint8),)),
+        layer(scale_inputs=(1,)),
+        layer(preinit_scatter=True),
+        layer(w1_scale_reuse=True),
+        layer(async_csf_decode=True),
+        layer(integrated_routing=True),
+        layer(prequantized_input=True),
+        layer(accepts_prequant_mxfp8=True),
+        layer(accepts_prequant_a4=True),
+        layer(grouped_output=True),
+        layer(precision={"a4_prefill": True}),
+        layer(shared_ws=1024),
+        layer(up_ws=512),
+        layer(up_streamk=256),
+        layer(up_scratch_layout=(((16,), torch.uint8),)),
+        layer(up_encoded_layout=(((16, 64), torch.float8_e4m3fn), ((16, 2), torch.uint8))),
+        layer(up_output_layout=((16, 1024), (1024, 1), torch.bfloat16)),
+        layer(down_ws=768),
+        layer(down_streamk=128),
+        layer(down_scratch_layout=(((16,), torch.uint8),)),
+        layer(down_encoded_layout=(((16, 64), torch.float8_e4m3fn),)),
+        layer(down_output_layout=((16, 1024), (1024, 1), torch.bfloat16)),
+        layer(down_bases_nbytes=128),
+        layer(shared_functional_layout=((16, 1024), (1024, 1), torch.bfloat16)),
+        layer(shared_intermediate_layout=((16, 512), (512, 1), torch.bfloat16)),
+    )
+    for index, variant in enumerate(variants):
+        assert sig(variant) != sig(baseline), f"expert/shared variant {index} collided with baseline"
+
+    concurrent_baseline = layer(concurrent_shared=True)
+    assert sig(concurrent_baseline) == sig(layer(concurrent_shared=True))
+    for index, variant in enumerate(
+        (
+            layer(concurrent_shared=True, cshared_ws=512),
+            layer(concurrent_shared=True, cshared_streamk=256),
+            layer(concurrent_shared=True, cshared_offset=128),
+            layer(
+                concurrent_shared=True,
+                cshared_projection_scratch_layout=(((16,), torch.uint8),),
+            ),
+        )
+    ):
+        assert sig(variant) != sig(concurrent_baseline), (
+            f"concurrent shared variant {index} collided with baseline"
+        )
+
+
+def test_attention_signature_tracks_concurrent_query_selectors_and_plan_scratch():
+    def layer(
+        *,
+        selector_handles=(11, 12),
+        selector_starts=(0, 256),
+        selector_ends=(256, 512),
+        selector_scratch_layout=None,
+        selector_layouts=None,
+        selector_multiquery=False,
+        selector_emit_block_outputs=False,
+        selector_merge_state=False,
+        workspace_nbytes=4096,
+        has_indexer=True,
+        q_preencoded=False,
+        q_b_fused_rope=False,
+        q_b_dense_rope=False,
+        index_query_fused_rope=False,
+        index_query_dense_rope=False,
+        index_side=False,
+        runs_selector=True,
+        index_query_ws=128,
+        index_query_scratch_layout=None,
+        index_query_output_layout=None,
+        index_query_encoded_layout=None,
+        index_query_quantizer_plan=False,
+        index_query_strided_a=False,
+        inner_name="attention",
+        mla_ws=0,
+        mla_scratch_layout=None,
+        mla_output_layout=None,
+        mla_mxfp8_bases_layout=None,
+        window_shape=(8, 16),
+        window_writer_ws=0,
+        window_writer_history=False,
+        window_norm_ws=0,
+        window_norm_scratch_layout=None,
+        window_norm_eps=1e-6,
+        window_gather_ws=0,
+        window_gather_output_layout=None,
+        output_ws=0,
+        output_scratch_layout=None,
+        projection_output_layout=((16, 1024), (1024, 1), torch.bfloat16),
+    ):
+        cq = SimpleNamespace(
+            has_indexer=has_indexer,
+            q_preencoded=q_preencoded,
+            workspace_nbytes=workspace_nbytes,
+            selector_handles=list(selector_handles),
+            selector_starts=list(selector_starts),
+            selector_ends=list(selector_ends),
+            q_layout=((16, 1024), (1024, 1), torch.bfloat16),
+            iq_layout=((16, 512), (512, 1), torch.bfloat16),
+            iw_layout=((16, 128), (128, 1), torch.bfloat16),
+            quant_layouts=(),
+            flag_tensors=[],
+            flag_indices=[],
+            q_flags=None,
+            q_head_dim=512,
+            iq_head_dim=128,
+            rope_dim=64,
+            q_scale_kind=0,
+            iq_scale_kind=0,
+        )
+        selectors = tuple(
+            SimpleNamespace(
+                plan=SimpleNamespace(handle=handle),
+                scratch_layout=selector_scratch_layout,
+                layouts=selector_layouts,
+                uses_multiquery=selector_multiquery,
+                emit_block_outputs=selector_emit_block_outputs,
+                merge_state=SimpleNamespace() if selector_merge_state else None,
+            )
+            for handle in selector_handles
+        )
+        inner_mla = SimpleNamespace(
+            workspace_nbytes=mla_ws,
+            scratch_layout=mla_scratch_layout,
+            output_layout=mla_output_layout,
+            mxfp8_bases_layout=mla_mxfp8_bases_layout,
+        )
+        attn = SimpleNamespace(
+            mode="decode",
+            ratio=2,
+            window_page_size=128,
+            global_kv=None,
+            selectors=selectors,
+            is_candidate_producer=False,
+            uses_candidates=False,
+            indexer_query_rows=64,
+            dedup_map_indexed=False,
+            mla_uses_request_page_table=False,
+            mla_fuses_mxfp8_wo=False,
+            mla_fused_q_rope=False,
+            external_tail=False,
+            split_swa_h24=False,
+            concurrent_query=cq,
+            use_attn_micro_tiling=False,
+            index_side=SimpleNamespace(runs_selector=runs_selector) if index_side else None,
+            q_b_fused_rope=q_b_fused_rope,
+            q_b_dense_rope=q_b_dense_rope,
+            index_query_fused_rope=index_query_fused_rope,
+            index_query_dense_rope=index_query_dense_rope,
+            index_query=SimpleNamespace(
+                workspace_nbytes=index_query_ws,
+                scratch_layout=index_query_scratch_layout,
+                output_layout=index_query_output_layout,
+                encoded_layout=index_query_encoded_layout,
+                quantizer_plan=SimpleNamespace() if index_query_quantizer_plan else None,
+                strided_a=index_query_strided_a,
+                plan=SimpleNamespace(),
+            ),
+            window=torch.empty(window_shape, dtype=torch.uint8),
+            window_cache=torch.empty(window_shape, dtype=torch.uint8),
+            window_writer=SimpleNamespace(
+                workspace_nbytes=window_writer_ws,
+                history=object() if window_writer_history else None,
+                plan=SimpleNamespace(),
+            ),
+            window_norm=SimpleNamespace(
+                workspace_nbytes=window_norm_ws,
+                scratch_layout=window_norm_scratch_layout,
+                eps=window_norm_eps,
+                plan=SimpleNamespace(),
+            ),
+            window_gather=SimpleNamespace(
+                workspace_nbytes=window_gather_ws,
+                output_layout=window_gather_output_layout,
+            ),
+            **{inner_name: inner_mla},
+            projections={
+                "q_b": SimpleNamespace(
+                    workspace_nbytes=0,
+                    scratch_layout=None,
+                    output_layout=projection_output_layout,
+                    output_layouts=None,
+                )
+            },
+            output_projection=SimpleNamespace(
+                scratch=None,
+                workspace_nbytes=output_ws,
+                scratch_layout=output_scratch_layout,
+            ),
+        )
+        return SimpleNamespace(
+            attention=attn,
+            experts=None,
+            shared=None,
+            concurrent_shared=None,
+        )
+
+    def sig(candidate):
+        return _layer_structural_signature(candidate, in_mode="single", out_mode="single")
+
+    baseline = layer()
+    assert sig(baseline) == sig(layer())
+    for handles in ((11, 13), (12, 11), (99, 4)):
+        assert sig(layer(selector_handles=handles)) == sig(baseline), (
+            f"selector handle values {handles} split the structural signature"
+        )
+    variants = (
+        layer(
+            selector_handles=(11, 12, 13),
+            selector_starts=(0, 256, 512),
+            selector_ends=(256, 512, 768),
+        ),
+        layer(selector_starts=(0, 512)),
+        layer(selector_ends=(128, 512)),
+        layer(selector_scratch_layout=(((16,), torch.uint8),)),
+        layer(selector_layouts={"output_indices": ((16, 8), (8, 1), torch.int32)}),
+        layer(selector_multiquery=True),
+        layer(selector_emit_block_outputs=True),
+        layer(selector_merge_state=True),
+        layer(workspace_nbytes=8192),
+        layer(has_indexer=False),
+        layer(q_preencoded=True),
+        layer(q_b_fused_rope=True),
+        layer(q_b_dense_rope=True),
+        layer(index_query_fused_rope=True),
+        layer(index_query_dense_rope=True),
+        layer(index_query_ws=1024),
+        layer(index_query_scratch_layout=(((16,), torch.uint8),)),
+        layer(index_query_output_layout=((16, 1024), (1024, 1), torch.bfloat16)),
+        layer(index_query_encoded_layout=(((16, 64), torch.float8_e4m3fn),)),
+        layer(index_query_quantizer_plan=True),
+        layer(index_query_strided_a=True),
+        layer(mla_ws=256),
+        layer(mla_scratch_layout=(((16,), torch.uint8),)),
+        layer(mla_output_layout=((16, 1024), (1024, 1), torch.bfloat16)),
+        layer(mla_mxfp8_bases_layout=(((16, 128), torch.uint8),)),
+        layer(window_shape=(8, 32)),
+        layer(window_writer_ws=64),
+        layer(window_writer_history=True),
+        layer(window_norm_ws=96),
+        layer(window_norm_scratch_layout=(((8,), torch.float32),)),
+        layer(window_norm_eps=1e-5),
+        layer(window_gather_ws=128),
+        layer(window_gather_output_layout=((8, 16), (16, 1), torch.bfloat16)),
+        layer(index_side=True),
+        layer(output_ws=1024),
+        layer(output_scratch_layout=(((16,), torch.uint8),)),
+        layer(projection_output_layout=((16, 512), (512, 1), torch.bfloat16)),
+    )
+    for index, variant in enumerate(variants):
+        assert sig(variant) != sig(baseline), f"attention variant {index} collided with baseline"
+
+    for inner_name in ("attention", "mla"):
+        inner_baseline = layer(inner_name=inner_name)
+        assert sig(inner_baseline) == sig(layer(inner_name=inner_name))
+        for index, variant in enumerate(
+            (
+                layer(inner_name=inner_name, mla_ws=512),
+                layer(inner_name=inner_name, mla_scratch_layout=(((16,), torch.uint8),)),
+                layer(inner_name=inner_name, mla_output_layout=((16, 1024), (1024, 1), torch.bfloat16)),
+                layer(inner_name=inner_name, mla_mxfp8_bases_layout=(((16, 128), torch.uint8),)),
+            )
+        ):
+            assert sig(variant) != sig(inner_baseline), (
+                f"{inner_name} MLA variant {index} collided with baseline"
+            )
+
+    side_baseline = layer(index_side=True)
+    assert sig(side_baseline) == sig(layer(index_side=True))
+    assert sig(layer(index_side=True, runs_selector=False)) != sig(side_baseline)
+
+
+def test_staged_decode_collapses_selector_handles_and_splits_tuned_scratch():
+    def attach_attention_plan(layer, *, handle_base):
+        attn = layer.attention
+        attn.concurrent_query = SimpleNamespace(
+            has_indexer=True,
+            q_preencoded=False,
+            workspace_nbytes=1024,
+            selector_handles=[
+                handle_base + index for index in range(len(attn.selectors))
+            ],
+            selector_starts=[index * 64 for index in range(len(attn.selectors))],
+            selector_ends=[(index + 1) * 64 for index in range(len(attn.selectors))],
+            selector_slices=[
+                (index * 64, (index + 1) * 64) for index in range(len(attn.selectors))
+            ],
+            selector_rows=64,
+            q_layout=((8, 1024), (1024, 1), torch.bfloat16),
+            iq_layout=((8, 512), (512, 1), torch.bfloat16),
+            iw_layout=((8, 128), (128, 1), torch.bfloat16),
+            quant_layouts=(),
+            flag_tensors=[],
+            flag_indices=[],
+            q_flags=None,
+            q_head_dim=512,
+            iq_head_dim=128,
+            rope_dim=64,
+            q_scale_kind=0,
+            iq_scale_kind=0,
+        )
+        attn.index_query = SimpleNamespace(
+            workspace_nbytes=128,
+            output_layout=((8, 1024), (1024, 1), torch.bfloat16),
+            encoded_layout=None,
+            scratch_layout=None,
+            quantizer_plan=None,
+            strided_a=False,
+            plan=SimpleNamespace(),
+        )
+        attn.attention = SimpleNamespace(
+            workspace_nbytes=0,
+            scratch_layout=((((8, 16), torch.float32),)),
+            output_layout=((8, 1024), (1024, 1), torch.bfloat16),
+            mxfp8_bases_layout=None,
+        )
+        attn.window = torch.empty((4, 16), dtype=torch.uint8)
+        attn.window_cache = torch.empty((4, 16), dtype=torch.uint8)
+        attn.window_norm = SimpleNamespace(
+            workspace_nbytes=0,
+            scratch_layout=((((8, 16), torch.float32),)),
+            eps=1e-6,
+        )
+        attn.window_writer = SimpleNamespace(
+            workspace_nbytes=0,
+            history=None,
+            plan=SimpleNamespace(),
+        )
+        for selector in attn.selectors:
+            selector.scratch_layout = (((16,), torch.uint8),)
+            selector.layouts = {
+                "output_indices": ((8, 8), (8, 1), torch.int32),
+            }
+
+    def build(handle_bases, *, tuned_layer=None):
+        decoder = _build_ds41_40layer_standard_decoder(
+            mode="decode",
+            tokens=8,
+            rows=8,
+            hidden=64,
+        )
+        for layer, handle_base in zip(decoder.layers, handle_bases, strict=True):
+            attach_attention_plan(layer, handle_base=handle_base)
+        if tuned_layer is not None:
+            decoder.layers[tuned_layer].attention.index_query.workspace_nbytes = 256
+        return decoder
+
+    uniform_handles = build((7,) * 40)
+    varying_handles = build(tuple(1000 + layer_index * 37 for layer_index in range(40)))
+    tuned = build((7,) * 40, tuned_layer=3)
+
+    staged_uniform = wrap_staged_forward(
+        _FakePreparedGeneration(uniform_handles, _FakeBatch(8, 8, steering=False)),
+        kind="decode",
+        name="decode8-handles-uniform",
+    )
+    staged_varying = wrap_staged_forward(
+        _FakePreparedGeneration(varying_handles, _FakeBatch(8, 8, steering=False)),
+        kind="decode",
+        name="decode8-handles-varying",
+    )
+    staged_tuned = wrap_staged_forward(
+        _FakePreparedGeneration(tuned, _FakeBatch(8, 8, steering=False)),
+        kind="decode",
+        name="decode8-scratch-split",
+    )
+
+    stages_uniform = staged_uniform.compiled_stages()
+    stages_varying = staged_varying.compiled_stages()
+    stages_tuned = staged_tuned.compiled_stages()
+    assert stages_uniform is not None
+    assert stages_varying is not None
+    assert stages_tuned is not None
+    assert len(stages_uniform) == len(stages_varying) == len(stages_tuned) == 40
+    assert [stage.key for stage in stages_uniform] == [stage.key for stage in stages_varying]
+
+    changed_indices = [
+        index
+        for index, (plain, variant) in enumerate(zip(stages_uniform, stages_tuned, strict=True))
+        if plain.key != variant.key
+    ]
+    assert changed_indices == [3]
+    assert len({stage.template_key for stage in stages_tuned}) == (
+        len({stage.template_key for stage in stages_varying}) + 1
+    )
+
+    reference = _FakePreparedGeneration(
+        _build_ds41_40layer_standard_decoder(mode="decode", tokens=8, rows=8, hidden=64),
+        _FakeBatch(8, 8, steering=False),
+    )
+    templates = _compile_templates_cpu((*stages_varying, *stages_tuned))
+    _run_composite_with_aliasing_audit(stages_varying, templates, owner=staged_varying)
+    _run_composite_with_aliasing_audit(stages_tuned, templates, owner=staged_tuned)
+    reference()
+    torch.testing.assert_close(
+        staged_varying.completion.last_logits,
+        reference.completion.last_logits,
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        staged_tuned.completion.last_logits,
+        reference.completion.last_logits,
+        atol=0,
+        rtol=0,
+    )
