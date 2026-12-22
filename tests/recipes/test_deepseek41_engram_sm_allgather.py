@@ -944,3 +944,212 @@ def test_prepared_engram_sm_p2p_chunked_lowered_storage_dag_serializes_chunks(mo
     assert len(nc_handles) == 4
     for idx in range(len(nc_handles) - 1):
         assert not _has_dep_path(adj_nc, nc_handles[idx], nc_handles[idx + 1])
+
+
+def test_verify_512_tokens_keeps_sharded_reduce_and_configure_engram_side_under_trellismx_offload(
+    monkeypatch, tmp_path
+):
+    """Verify graphs at 512 tokens stay on sharded reduce so TrellisMX offload engram_side succeeds."""
+    from hyperflare_recipes.components import side_streams as side_streams_mod
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder
+
+    world, tokens = 2, 512
+    _install_engram_cpu_stubs(monkeypatch, world=world)
+    geometry = b12x_engram.build_geometry(layer_ids=(1, 14), base_table_size=101, compressed_vocab_size=32)
+
+    # Build a 2-layer Tables fixture (layers 1 and 14) matching DeepSeek V4.1 Engram placement.
+    staged_heads = 24 // world
+    timings = SimpleNamespace(
+        timestamps=torch.zeros((2, 3), dtype=torch.int64),
+        frame=torch.zeros((1,), dtype=torch.int32),
+    )
+    inputs_map, mailboxes_map, sources_map, row_mapping_map = {}, {}, {}, {}
+    for ordinal, layer in enumerate((1, 14)):
+        rows = geometry.num_embeddings[ordinal]
+        w_file = tmp_path / f"w_{layer}.bin"
+        s_file = tmp_path / f"s_{layer}.bin"
+        w_file.write_bytes(bytes(rows * 256))
+        s_file.write_bytes(bytes(rows * 8))
+        partition = EmbeddingHeadPartition.for_rank(geometry.offsets[ordinal], rows, 0, world)
+        inputs_map[layer] = EngramInputs(
+            weights=torch.zeros((tokens * staged_heads, 256), dtype=torch.uint8),
+            scales=torch.zeros((tokens * staged_heads, 8), dtype=torch.uint8),
+            hashes=torch.full((tokens, staged_heads), -1, dtype=torch.int64),
+            ready=SimpleNamespace(cuda_event=777 + ordinal),
+            timings=timings,
+            interval=ordinal,
+        )
+        mb = torch.zeros((tokens * staged_heads + 1,), dtype=torch.int64)
+        mailboxes_map[layer] = SimpleNamespace(host_view=mb, device_view=mb)
+        sources_map[layer] = (
+            FileSource(w_file, 0, rows * 256),
+            FileSource(s_file, 0, rows * 8),
+        )
+        row_mapping_map[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64)
+    columns = torch.tensor(
+        [head * 256 + col for head in range(0, 24, world) for col in range(256)],
+        dtype=torch.int64,
+    )
+    tables = ds_engram.Tables(
+        geometry,
+        tuple(range(32)),
+        sources_map,
+        inputs_map,
+        mailboxes_map,
+        torch.tensor([9], dtype=torch.int64),
+        TensorParallelShard(0, world),
+        row_mapping_map,
+        columns,
+        no_readiness_barrier=True,
+    )
+
+    monkeypatch.setattr(
+        ds_engram,
+        "QuantizedProjection",
+        lambda *a, **kw: SimpleNamespace(functional=lambda **fkw: SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        ds_engram,
+        "PreparedChunkedAllReduce",
+        lambda src, dst, *, runtime, **kw: SimpleNamespace(
+            runtime=runtime, functional=lambda **fkw: SimpleNamespace(runtime=runtime)
+        ),
+    )
+    registered_tasks: list[tuple[object, str, bool]] = []
+    monkeypatch.setattr(
+        side_streams_mod,
+        "register",
+        lambda fn, purpose, device, *, low_priority=True: registered_tasks.append((fn, purpose, low_priority))
+        or SimpleNamespace(fn=fn, purpose=purpose, low_priority=low_priority),
+    )
+
+    policy = DeepSeek41TP3Policy.resolve(
+        world_size=world,
+        prefill_chunk_size=8192,
+        trellismx=True,
+        tiered_offload=True,
+    )
+    assert policy.decode.engram_side_layers == frozenset({1, 14})
+    assert policy.decode.engram_side_split is True
+
+    sm_rt = _cpu_sm_allgather(rank=0, world_size=world)
+    oneshot_rt = object()
+
+    # _layer_engram_gather_runtime keeps SM-P2P prefill-only while preserving prefill dispatch.
+    assert ds_decoder._layer_engram_gather_runtime(sm_rt, mode="prefill", layer_runtime=oneshot_rt) is sm_rt
+    assert ds_decoder._layer_engram_gather_runtime(sm_rt, mode="decode", layer_runtime=oneshot_rt) is None
+    assert ds_decoder._layer_engram_gather_runtime(sm_rt, mode="verify", layer_runtime=oneshot_rt) is None
+
+    meta = Metadata.allocate(tokens, 1, 2, "cpu", max_query_tokens=tokens)
+    pool = SimpleNamespace(config=SimpleNamespace(text={"rms_norm_eps": 1e-6}))
+    scratch = ds_engram.EngramScratch.allocate(tokens, "cpu", world=world, full_projection=False)
+    source = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+    output = torch.zeros_like(source)
+    weights = {
+        "projection": object(),
+        "projection_full": object(),
+        "weight": torch.ones(5120, dtype=torch.float32),
+    }
+
+    verify_gather_rt = ds_decoder._layer_engram_gather_runtime(sm_rt, mode="verify", layer_runtime=oneshot_rt)
+    eng1 = ds_engram.PreparedEngram(
+        1,
+        weights,
+        tables,
+        source,
+        output,
+        meta,
+        pool,
+        scratch=scratch,
+        session=object(),
+        name="verify512.layer1.engram",
+        workspace=None,
+        runtime=oneshot_rt,
+        gather_runtime=verify_gather_rt,
+        policy=policy,
+    )
+    eng14 = ds_engram.PreparedEngram(
+        14,
+        weights,
+        tables,
+        source,
+        output,
+        meta,
+        pool,
+        scratch=scratch,
+        session=object(),
+        name="verify512.layer14.engram",
+        workspace=None,
+        runtime=oneshot_rt,
+        gather_runtime=verify_gather_rt,
+        policy=policy,
+    )
+    assert eng1.use_all_gather is False and eng1.reduce is not None
+    assert eng14.use_all_gather is False and eng14.reduce is not None
+
+    def _stub_layer(engram=None):
+        return SimpleNamespace(
+            boundary=None,
+            engram=engram,
+            engram_side=None,
+            engram_side_consumer=None,
+            engram_side_stage1=None,
+            engram_side_stage1_consumer=None,
+            engram_side_stage2=None,
+            engram_side_stage2_consumer=None,
+            attention=None,
+            tokens=tokens,
+        )
+
+    layers = [_stub_layer() for _ in range(16)]
+    layers[1].engram = eng1
+    layers[14].engram = eng14
+
+    ds_decoder.configure_engram_side(
+        layers,
+        policy.decode.engram_side_layers,
+        "verify",
+        split=policy.decode.engram_side_split,
+        dsa_overlap=policy.decode.engram2_dsa_overlap,
+        tokens=tokens,
+        stage1_layer=policy.decode.engram2_stage1_layer,
+        stage2_layer=policy.decode.engram2_stage2_layer,
+        runtime=oneshot_rt,
+    )
+    assert layers[0].engram_side is eng1
+    assert layers[0].engram_side_consumer == 1
+    assert layers[12].engram_side_stage1 is eng14
+    assert layers[12].engram_side_stage1_consumer == 14
+    assert layers[13].engram_side_stage2 is eng14
+    assert layers[13].engram_side_stage2_consumer == 14
+    assert len(registered_tasks) == 3
+
+    # Backstop check: bypassing the prefill-only filter still fails closed in enable_side.
+    bad_eng1 = ds_engram.PreparedEngram(
+        1,
+        weights,
+        tables,
+        source,
+        output,
+        meta,
+        pool,
+        scratch=scratch,
+        session=object(),
+        name="verify512.bad.layer1.engram",
+        workspace=None,
+        runtime=oneshot_rt,
+        gather_runtime=sm_rt,
+        policy=policy,
+    )
+    assert bad_eng1.use_all_gather is True and bad_eng1.reduce is None
+    bad_layers = [_stub_layer() for _ in range(2)]
+    bad_layers[1].engram = bad_eng1
+    with pytest.raises(ValueError, match="sharded reduce path, not all-gather"):
+        ds_decoder.configure_engram_side(
+            bad_layers,
+            frozenset({1}),
+            "verify",
+            split=True,
+            tokens=tokens,
+            runtime=oneshot_rt,
+        )
