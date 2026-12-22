@@ -405,11 +405,14 @@ def test_load_experts_promotes_calibrated_w4a16_nvfp4_and_enforces_contracts():
     assert captured["kwargs"]["scale_vectors"] is None
 
     # MTPWeightLoader shares the exact same promotion and partial-scale rejection contract.
-    mtp_full = make_sources(mtp_prefix, include_input_scales=True)
-    mtp_loader, mtp_cap = make_loader(MTPWeightLoader, target_prefix=mtp_prefix, sources=mtp_full)
-    assert mtp_loader.load_experts(expert_ids=(0, 1)) == "experts"
-    assert mtp_cap["kwargs"]["activation_mode"] == "a4"
-    assert mtp_cap["kwargs"]["scale_vectors"] is not None
+    for scale_shape in ((), (1,)):
+        mtp_full = make_sources(
+            mtp_prefix, include_input_scales=True, scale_shape=scale_shape
+        )
+        mtp_loader, mtp_cap = make_loader(MTPWeightLoader, target_prefix=mtp_prefix, sources=mtp_full)
+        assert mtp_loader.load_experts(expert_ids=(0, 1)) == "experts"
+        assert mtp_cap["kwargs"]["activation_mode"] == "a4"
+        assert mtp_cap["kwargs"]["scale_vectors"] is not None
     mtp_partial = dict(mtp_full)
     del mtp_partial[f"{mtp_prefix}.1.down_proj.input_scale"]
     mtp_loader, _ = make_loader(MTPWeightLoader, target_prefix=mtp_prefix, sources=mtp_partial)

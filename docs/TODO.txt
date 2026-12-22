@@ -624,13 +624,16 @@
     `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
     TP4 SM120 export and serving runs, and SM121 qualification pass.
 
-[ ] Complete Layer-3 exported-core `ignition export` + live `flare run`
-    qualification and SM103 / MTP-expert GPU parity for ModelOpt `W4A16_NVFP4`
-    `qwen38` / `qwen4-35b-a3b` checkpoints whose routed experts carry calibrated
+[ ] Complete Layer-3 live `flare run` serving qualification, compiled replay
+    (`qualify/gpu_replay.py`, blocked on pre-existing `PreparationConfig` drift),
+    and SM103 / MTP-expert GPU parity for ModelOpt `W4A16_NVFP4` `qwen38` /
+    `qwen4-35b-a3b` checkpoints whose routed experts carry calibrated
     `.input_scale` tensors and promote to W4A4 (`a4`) by default (Layer-1 CPU
-    contracts and SM120 RTX 5090 Layer-2 CUDA weight-loading, decode reference
-    parity, and `qualify/gpu_replay.py` verification are complete). Close once
-    exported-core serving, SM103, and MTP-expert CUDA parity pass.
+    contracts and SM120 RTX 5090 Layer-2 CUDA weight-loading, multi-layer decode
+    reference parity, full-model `prepare_model` graph capture, and
+    `ignition export` + `flare inspect` verification are complete). Close once
+    compiled replay, live `flare run` serving parity, SM103, and MTP-expert CUDA
+    parity pass.
 
 [ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
     serving on `qwen38` and `qwen4_35b` (for example
