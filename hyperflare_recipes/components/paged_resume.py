@@ -9,6 +9,10 @@ import torch
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
 from hyperflare_recipes.components.resume import PreparedResumeState
+from hyperflare_recipes.components.think_close_guard import (
+    THINK_CLOSE_STATE_REGION,
+    apply_think_close_guard_slots,
+)
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -16,6 +20,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 
 class PreparedResume:
     compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+    _think_close_guard = None
 
     def __init__(
         self,
@@ -41,6 +46,10 @@ class PreparedResume:
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
         self.requests, self.inputs, self.sequence, self._rows = requests, inputs, sequence, rows
+        self._pool = pool
+        self._think_close_guard = getattr(weights, "think_close_guard", None)
+        if self._think_close_guard is not None:
+            pool.layout.region(THINK_CLOSE_STATE_REGION)
         self.grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
         self.state = PreparedResumeState(
             requests,
@@ -118,5 +127,19 @@ class PreparedResume:
                 grammar_delivery=self.grammar_delivery,
             )
         logits = self.projection(hidden)
+        if self._think_close_guard is not None:
+            apply_think_close_guard_slots(
+                logits,
+                self._pool.region(THINK_CLOSE_STATE_REGION),
+                self._pool.memory_capacity,
+                self._think_close_guard,
+                self.requests,
+                self.inputs.request_state_rows,
+                self.inputs.row_slot_ids[:self._rows],
+                self.inputs.row_generations[:self._rows],
+                self.inputs.live_rows,
+                sample_enabled=None,
+                index_state_by_slot=True,
+            )
         self.completion.run(logits)
         return hidden, logits

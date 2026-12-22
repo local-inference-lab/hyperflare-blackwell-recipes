@@ -28,7 +28,8 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
   checkpoint precision for batched K/V, routers, dense layer 0, embeddings,
   vocab head, and MoonViT). Also accepts `--enable-offload`,
   `--row-shard-prefill`, `--expert-scale-compression`, `--no-context-parallel`,
-  `--no-stream-overlap`, and `--native-dense-activations`.
+  `--no-stream-overlap`, `--native-dense-activations`, and `--think-close-guard`
+  (with optional `--think-close-min-tokens N` and `--think-close-penalty DELTA`).
 
 ## `kimi31` (`kimi-k3.1-pro`)
 
@@ -81,4 +82,12 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
     [docs/TODO.txt](../TODO.txt).
 - **Other flags:** `--enable-offload`, `--row-shard-prefill`,
   `--expert-scale-compression`, `--no-stream-overlap`,
-  `--native-dense-activations`.
+  `--native-dense-activations`, and `--think-close-guard`
+  (`--think-close-min-tokens N`, default `192`; `--think-close-penalty DELTA`,
+  default `-10.0`). When `--think-close-guard` is enabled, each continuation
+  row adds one 256-byte-aligned `think_close_state` integer (`+256` bytes per
+  state row) and a persistent `uint8[163840]` syntactic boundary and UTF-8 LUT
+  to penalize premature mid-sentence `<|close|>` (`163588`) emissions inside
+  `<|open|>think<|sep|>` without modifying other tokens, response/tool channels,
+  or Helios contracts. When omitted, export layout, weights, graphs, and
+  serving behavior are unchanged.
