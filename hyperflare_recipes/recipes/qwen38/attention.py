@@ -353,6 +353,9 @@ def _can_fuse_output_gate(
 _UNSHARDED_SCORE_MIN_TOKENS = 1024
 _SM121_SCORE_CHUNK_GROUPS_CAP = 65536
 _SM121_SCORE_WORKSPACE_MAX_ROWS = 4096
+# 28 GiB tolerates firmware/ECC carveout on 32 GiB RTX 5090s (and covers 48-96 GiB SM120
+# workstation GPUs) while excluding 16-24 GiB cards; 256 MiB halves 1M-context QSA tiling
+# chunks for +128.5 MiB shared prefill graph_pool vs 520 MiB on TP2/TP4 sharded QSA.
 _SM120_LARGE_VRAM_MIN_BYTES = 28 << 30
 _SM120_UNSHARDED_SCORE_WORKSPACE_BYTES = 256 << 20
 
