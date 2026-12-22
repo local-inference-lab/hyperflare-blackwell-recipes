@@ -39,7 +39,7 @@ def _device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device())
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def core_storage():
     from ignition.preparation.core_storage import CoreStorage
 
@@ -438,6 +438,82 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
     return final @ ref["head"].to(device).float().T
 
 
+def test_prepared_ungated_mlp_relu2_overflow_matches_fp32_reference() -> None:
+    from hyperflare_recipes.components.mlp import PreparedUngatedMLP
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = _device()
+    gen = torch.Generator(device="cpu").manual_seed(2027)
+    m, k, inter, bits = 16, 256, 512, 5
+    tile_w = 8 * _exl3_half_bits(bits)
+
+    up_trellis = torch.randint(-32768, 32767, (k // 16, inter // 16, tile_w), generator=gen, dtype=torch.int16)
+    up_suh = torch.full((k,), 0.05, dtype=torch.float16)
+    up_svh = torch.full((inter,), 1.0, dtype=torch.float16)
+    dn_trellis = torch.randint(-32768, 32767, (inter // 16, k // 16, tile_w), generator=gen, dtype=torch.int16)
+    dn_suh = torch.full((inter,), 0.0065, dtype=torch.float16)
+    dn_suh[1] = 0.0
+    dn_svh = (torch.randn((k,), generator=gen) * 0.1 + 1.0).half()
+    mul1_cpu = torch.tensor(EXL3_MUL1_SENTINEL - (1 << 32), dtype=torch.int32)
+
+    up_w = prepare_trellis_linear_weight(
+        up_trellis.to(device),
+        up_suh.to(device),
+        up_svh.to(device),
+        mul1=mul1_cpu,
+    )
+    dn_w = prepare_trellis_linear_weight(
+        dn_trellis.to(device),
+        dn_suh.to(device),
+        dn_svh.to(device),
+        mul1=mul1_cpu,
+    )
+
+    # Large positive rows push relu2(up) well past FP16 max (65504) while remaining finite in BF16.
+    x = (torch.randn((m, k), generator=gen) * 10.0).to(device=device, dtype=torch.bfloat16)
+    proj_ex = torch.empty((m, inter), dtype=torch.bfloat16, device=device)
+    inter_ex = torch.empty((m, inter), dtype=torch.bfloat16, device=device)
+    out_ex = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+
+    w_up_ref = dequantize_mul1_linear(up_trellis.to(device), up_suh.to(device), up_svh.to(device))
+    w_dn_ref = dequantize_mul1_linear(dn_trellis.to(device), dn_suh.to(device), dn_svh.to(device))
+    up_ref = (x.float() @ w_up_ref.float().transpose(0, 1)).to(torch.bfloat16)
+    # Guarantee at least some channels exceed FP16 max (65504).
+    scale_boost = 400.0 / up_ref.float().abs().max().clamp_min(1e-6)
+    x = (x.float() * scale_boost).to(torch.bfloat16)
+    up_ref = (x.float() @ w_up_ref.float().transpose(0, 1)).to(torch.bfloat16)
+    act_ref = torch.relu(up_ref).square()
+    assert float(act_ref.float().max()) > 65_504.0
+    y_ref = act_ref.float() @ w_dn_ref.float().transpose(0, 1)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="test-ergo-exl3-relu2-overflow",
+        workload_schema="test.v1",
+        numerical_policy="fp16",
+        autotune_effort="off",
+    ) as session:
+        mlp = PreparedUngatedMLP(
+            x,
+            up_w,
+            dn_w,
+            proj_ex,
+            inter_ex,
+            out_ex,
+            activation="relu2",
+            session=session,
+            name="ergo.relu2_overflow",
+            workspace=None,
+        ).functional(session=session)
+        session.tune()
+        y_got = mlp(x)
+        torch.cuda.synchronize(device)
+
+    assert torch.isfinite(y_got).all()
+    rel = (y_got.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
+    assert float(rel) < 5e-2, f"rel_err={float(rel)}"
+
+
 def test_ergo_exl3_end_to_end_prefill_decode_parity(core_storage, monkeypatch, tmp_path) -> None:
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
@@ -547,79 +623,3 @@ def test_ergo_exl3_compiled_forwards_end_to_end_parity(tmp_path) -> None:
                 prepared.close()
     finally:
         monkeypatch.undo()
-
-
-def test_prepared_ungated_mlp_relu2_overflow_matches_fp32_reference() -> None:
-    from hyperflare_recipes.components.mlp import PreparedUngatedMLP
-    from ignition.preparation.tuning import RecordedPreparationSession
-
-    device = _device()
-    gen = torch.Generator(device="cpu").manual_seed(2027)
-    m, k, inter, bits = 16, 256, 512, 5
-    tile_w = 8 * _exl3_half_bits(bits)
-
-    up_trellis = torch.randint(-32768, 32767, (k // 16, inter // 16, tile_w), generator=gen, dtype=torch.int16)
-    up_suh = torch.full((k,), 0.05, dtype=torch.float16)
-    up_svh = torch.full((inter,), 1.0, dtype=torch.float16)
-    dn_trellis = torch.randint(-32768, 32767, (inter // 16, k // 16, tile_w), generator=gen, dtype=torch.int16)
-    dn_suh = torch.full((inter,), 0.0065, dtype=torch.float16)
-    dn_suh[1] = 0.0
-    dn_svh = (torch.randn((k,), generator=gen) * 0.1 + 1.0).half()
-    mul1_cpu = torch.tensor(EXL3_MUL1_SENTINEL - (1 << 32), dtype=torch.int32)
-
-    up_w = prepare_trellis_linear_weight(
-        up_trellis.to(device),
-        up_suh.to(device),
-        up_svh.to(device),
-        mul1=mul1_cpu,
-    )
-    dn_w = prepare_trellis_linear_weight(
-        dn_trellis.to(device),
-        dn_suh.to(device),
-        dn_svh.to(device),
-        mul1=mul1_cpu,
-    )
-
-    # Large positive rows push relu2(up) well past FP16 max (65504) while remaining finite in BF16.
-    x = (torch.randn((m, k), generator=gen) * 10.0).to(device=device, dtype=torch.bfloat16)
-    proj_ex = torch.empty((m, inter), dtype=torch.bfloat16, device=device)
-    inter_ex = torch.empty((m, inter), dtype=torch.bfloat16, device=device)
-    out_ex = torch.empty((m, k), dtype=torch.bfloat16, device=device)
-
-    w_up_ref = dequantize_mul1_linear(up_trellis.to(device), up_suh.to(device), up_svh.to(device))
-    w_dn_ref = dequantize_mul1_linear(dn_trellis.to(device), dn_suh.to(device), dn_svh.to(device))
-    up_ref = (x.float() @ w_up_ref.float().transpose(0, 1)).to(torch.bfloat16)
-    # Guarantee at least some channels exceed FP16 max (65504).
-    scale_boost = 400.0 / up_ref.float().abs().max().clamp_min(1e-6)
-    x = (x.float() * scale_boost).to(torch.bfloat16)
-    up_ref = (x.float() @ w_up_ref.float().transpose(0, 1)).to(torch.bfloat16)
-    act_ref = torch.relu(up_ref).square()
-    assert float(act_ref.float().max()) > 65_504.0
-    y_ref = act_ref.float() @ w_dn_ref.float().transpose(0, 1)
-
-    with RecordedPreparationSession(
-        device=device,
-        checkpoint="test-ergo-exl3-relu2-overflow",
-        workload_schema="test.v1",
-        numerical_policy="fp16",
-        autotune_effort="off",
-    ) as session:
-        mlp = PreparedUngatedMLP(
-            x,
-            up_w,
-            dn_w,
-            proj_ex,
-            inter_ex,
-            out_ex,
-            activation="relu2",
-            session=session,
-            name="ergo.relu2_overflow",
-            workspace=None,
-        ).functional(session=session)
-        session.tune()
-        y_got = mlp(x)
-        torch.cuda.synchronize(device)
-
-    assert torch.isfinite(y_got).all()
-    rel = (y_got.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
-    assert float(rel) < 5e-2, f"rel_err={float(rel)}"
