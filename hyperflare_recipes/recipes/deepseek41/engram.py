@@ -4840,6 +4840,8 @@ class PreparedEngram:
             raise ValueError("the Engram side stream needs a graph that projects in one chunk (decode/verify)")
         if not self.sharded:
             raise ValueError("the Engram side stream is for tensor-parallel ranks")
+        if self.use_all_gather or self.reduce is None:
+            raise ValueError("the Engram side stream requires the sharded reduce path, not all-gather")
         if stage1_only:
             self.side_stage1_task = register(
                 self._run_side_stage1, self.SIDE_PURPOSE, self.columns.device, low_priority=low_priority

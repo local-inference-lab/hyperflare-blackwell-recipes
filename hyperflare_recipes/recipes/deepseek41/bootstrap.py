@@ -1775,32 +1775,43 @@ _capture_collective_target = capture_collective_target
 ENGRAM_SM_ALL_GATHER_MAX_ROWS = 2048
 
 
+def _max_prefill_tokens(config) -> int:
+    """Return the largest prepared prefill token capacity across regular and packed graphs."""
+    return max(
+        max(config.prefill_capacities, default=0),
+        config.packed_prefill_max_tokens,
+    )
+
+
 def _sm_all_gather_supported_world_sizes() -> tuple[int, ...]:
-    """Return TP world sizes supported by zero-DMA SM-P2P all-gather."""
+    """Return TP world sizes supported by zero-DMA SM-P2P all-gather, or () if unavailable."""
     try:
+        from b12x.comm.pcie import SmP2PAllGather
         from b12x.comm.pcie.pcie_sm_allgather import SUPPORTED_WORLD_SIZES
 
+        if SmP2PAllGather is None:
+            return ()
         return tuple(int(w) for w in SUPPORTED_WORLD_SIZES)
-    except Exception:
-        return (2, 3, 4, 6, 8, 16)
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return ()
 
 
 def _should_load_engram_full(config, *, world_size: int, coordinator) -> bool:
     """Return True when prefill Engram can gather local embeddings for full-K projection."""
-    if world_size <= 1:
+    if world_size <= 1 or 24 % world_size != 0:
         return False
-    max_prefill_tokens = max(
-        max(config.prefill_capacities, default=0),
-        config.packed_prefill_max_tokens,
-    )
-    if max_prefill_tokens < 512:
+    if _max_prefill_tokens(config) < 512:
         return False
     policy = getattr(config, "policy", None)
     if policy is not None and not policy.memory.engram_full_projection:
         return False
     spans_hosts = coordinator is not None and coordinator.spans_hosts
     if config.tiered_moe_offload.enabled:
-        return (not spans_hosts) and (world_size in _sm_all_gather_supported_world_sizes())
+        if coordinator is None or spans_hosts:
+            return False
+        if policy is not None and policy.memory.engram_projection_gather:
+            return False
+        return world_size in _sm_all_gather_supported_world_sizes()
     return (not spans_hosts) or bool(config.row_shard_prefill)
 
 
@@ -1821,19 +1832,11 @@ def _engram_gather_runtime(
     if (
         not config.tiered_moe_offload.enabled
         or not load_engram_full
-        or world < 2
-        or world not in _sm_all_gather_supported_world_sizes()
-        or coordinator is None
-        or coordinator.spans_hosts
+        or group is None
+        or not _should_load_engram_full(config, world_size=world, coordinator=coordinator)
     ):
         return None
-    max_prefill_tokens = max(
-        max(config.prefill_capacities, default=0),
-        config.packed_prefill_max_tokens,
-    )
-    gather_rows = min(max_prefill_tokens, ENGRAM_SM_ALL_GATHER_MAX_ROWS)
-    if gather_rows < 1:
-        return None
+    gather_rows = min(_max_prefill_tokens(config), ENGRAM_SM_ALL_GATHER_MAX_ROWS)
     return create_sm_all_gather_runtime(
         group,
         device,

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 from dataclasses import replace
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -156,7 +157,19 @@ def test_should_load_engram_full_offloaded_and_unchanged_paths():
 
     cfg_tp2_offload = _offload_config(devices=(0, 1), prefill_chunk=8192, offload_enabled=True)
     assert ds_bootstrap._should_load_engram_full(cfg_tp2_offload, world_size=12, coordinator=local) is False
+    assert ds_bootstrap._should_load_engram_full(cfg_tp2_offload, world_size=16, coordinator=local) is False
     assert ds_bootstrap._should_load_engram_full(cfg_tp2_offload, world_size=2, coordinator=roce) is False
+    assert ds_bootstrap._should_load_engram_full(cfg_tp2_offload, world_size=2, coordinator=None) is False
+
+    # Offload policies requesting DMA-only projection_gather must not enable SM-P2P projection_full.
+    cfg_proj_gather = replace(
+        cfg_tp2_offload,
+        policy=replace(
+            cfg_tp2_offload.policy,
+            memory=replace(cfg_tp2_offload.policy.memory, engram_projection_gather=True),
+        ),
+    )
+    assert ds_bootstrap._should_load_engram_full(cfg_proj_gather, world_size=2, coordinator=local) is False
 
     # Non-offloaded PCIe and RoCE paths keep prior behavior.
     cfg_res_pcie = _offload_config(devices=(0, 1, 2, 3), prefill_chunk=8192, offload_enabled=False)
@@ -263,7 +276,41 @@ def test_offloaded_bootstrap_creates_zero_dma_sm_all_gather_without_dma_all_redu
         cfg_tp1, "grp", "cuda:0", coordinator=local, core_storage=storage,
         prefill_collective=None, load_engram_full=True,
     ) is None
+    assert ds_bootstrap._engram_gather_runtime(
+        cfg_8k, None, "cuda:0", coordinator=local, core_storage=storage,
+        prefill_collective=None, load_engram_full=True,
+    ) is None
+    cfg_small = _offload_config(devices=(0, 1), prefill_chunk=256, offload_enabled=True)
+    assert ds_bootstrap._engram_gather_runtime(
+        cfg_small, "grp", "cuda:0", coordinator=local, core_storage=storage,
+        prefill_collective=None, load_engram_full=True,
+    ) is None
+    cfg_proj_gather = replace(
+        cfg_8k,
+        policy=replace(
+            cfg_8k.policy,
+            memory=replace(cfg_8k.policy.memory, engram_projection_gather=True),
+        ),
+    )
+    assert ds_bootstrap._engram_gather_runtime(
+        cfg_proj_gather, "grp", "cuda:0", coordinator=local, core_storage=storage,
+        prefill_collective=None, load_engram_full=True,
+    ) is None
     assert sm_calls == []
+
+
+def test_sm_all_gather_supported_world_sizes_fails_closed_when_b12x_module_missing(monkeypatch):
+    local = SimpleNamespace(spans_hosts=False)
+    storage = SimpleNamespace(peer_storage=object())
+    cfg_8k = _offload_config(devices=(0, 1), prefill_chunk=8192, offload_enabled=True)
+
+    monkeypatch.setitem(sys.modules, "b12x.comm.pcie.pcie_sm_allgather", None)
+    assert ds_bootstrap._sm_all_gather_supported_world_sizes() == ()
+    assert ds_bootstrap._should_load_engram_full(cfg_8k, world_size=2, coordinator=local) is False
+    assert ds_bootstrap._engram_gather_runtime(
+        cfg_8k, "grp", "cuda:0", coordinator=local, core_storage=storage,
+        prefill_collective=None, load_engram_full=True,
+    ) is None
 
 
 def test_capture_collective_target_wraps_and_deduplicates_three_collectives():
@@ -302,6 +349,7 @@ def test_capture_collective_target_wraps_and_deduplicates_three_collectives():
     assert isinstance(wrapped_dma, ds_bootstrap._CaptureCollectives)
     assert wrapped_dma._items == (ar, dma)
     assert ds_bootstrap._capture_collective_target(ar, ar, ar) is ar
+    assert ds_bootstrap._capture_collective_target(None, None) is None
 
 
 def _install_engram_cpu_stubs(monkeypatch, *, world: int):
@@ -437,6 +485,8 @@ def test_prepared_engram_prefill_uses_chunked_sm_p2p_all_gather(
     assert op.use_projection_gather is False
     assert op.use_all_to_all is False
     assert op.reduce is None
+    with pytest.raises(ValueError, match="sharded reduce path, not all-gather"):
+        op.enable_side()
     assert len(op.gather_bounds) == expected_chunks
     assert len(op.gather_parts) == expected_chunks
     assert len(declared) == expected_chunks
