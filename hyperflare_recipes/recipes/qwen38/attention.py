@@ -350,9 +350,11 @@ def _can_fuse_output_gate(
     )
 
 
-_SM121_UNSHARDED_SCORE_MIN_TOKENS = 1024
+_UNSHARDED_SCORE_MIN_TOKENS = 1024
 _SM121_SCORE_CHUNK_GROUPS_CAP = 65536
 _SM121_SCORE_WORKSPACE_MAX_ROWS = 4096
+_SM120_LARGE_VRAM_MIN_BYTES = 28 << 30
+_SM120_UNSHARDED_SCORE_WORKSPACE_BYTES = 256 << 20
 
 
 def _unsharded_score_workspace_bytes(
@@ -367,22 +369,27 @@ def _unsharded_score_workspace_bytes(
     b12x's 65,536-group per-chunk ceiling bounded at 4,096 rows (~1.008 GiB in
     the shared CUDA graph_pool across serialized prefill variants), reducing
     1M-context QSA selection from 35 chunks to 4 chunks (and <=256k context to
-    1 chunk). SM120 keeps b12x's default 128 MiB workspace.
+    1 chunk). SM120 GPUs with at least 28 GiB total memory raise the large
+    unsharded prefill cap to 256 MiB (bounded by full context size and floored
+    at 128 MiB); smaller SM120 GPUs keep b12x's default 128 MiB workspace.
     """
+    full_bytes = tokens * (context // COMPRESS_RATIO) * 4
     if sm103.is_sm103(device):
-        return max(tokens * (context // COMPRESS_RATIO) * 4, DEFAULT_SCORE_WORKSPACE_BYTES)
-    if (
-        device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 1)
-        and tokens >= _SM121_UNSHARDED_SCORE_MIN_TOKENS
-    ):
-        full_bytes = tokens * (context // COMPRESS_RATIO) * 4
-        cap_bytes = (
-            min(tokens, _SM121_SCORE_WORKSPACE_MAX_ROWS)
-            * (_SM121_SCORE_CHUNK_GROUPS_CAP + GROUP_BUDGET)
-            * 4
-        )
-        return max(min(full_bytes, cap_bytes), DEFAULT_SCORE_WORKSPACE_BYTES)
+        return max(full_bytes, DEFAULT_SCORE_WORKSPACE_BYTES)
+    if device.type == "cuda" and tokens >= _UNSHARDED_SCORE_MIN_TOKENS:
+        cap = torch.cuda.get_device_capability(device)
+        if cap == (12, 1):
+            cap_bytes = (
+                min(tokens, _SM121_SCORE_WORKSPACE_MAX_ROWS)
+                * (_SM121_SCORE_CHUNK_GROUPS_CAP + GROUP_BUDGET)
+                * 4
+            )
+            return max(min(full_bytes, cap_bytes), DEFAULT_SCORE_WORKSPACE_BYTES)
+        if (
+            cap == (12, 0)
+            and torch.cuda.get_device_properties(device).total_memory >= _SM120_LARGE_VRAM_MIN_BYTES
+        ):
+            return max(min(full_bytes, _SM120_UNSHARDED_SCORE_WORKSPACE_BYTES), DEFAULT_SCORE_WORKSPACE_BYTES)
     return None
 
 
