@@ -342,7 +342,9 @@ class PreparedHyperconnection:
                              priming_state: torch.Tensor, session: PreparationSession,
                              name: str, fuse_mlp: bool = False,
                              allow_triton_combine_norm: bool = False,
-                             allow_combine_mix: bool = False) -> None:
+                             allow_combine_mix: bool = False,
+                             steer_rank: int = 0,
+                             steer_oblique: bool = False) -> None:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
@@ -358,6 +360,9 @@ class PreparedHyperconnection:
         self._triton_tiled_combine_down_no_norm_mlp = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
+        self._fused_steering_rank = 0
+        eff_steer_rank = int(steer_rank) if (not fuse_mlp and steer_rank in (1, 2, 3)) else 0
+        eff_steer_oblique = bool(steer_oblique) if eff_steer_rank > 0 else False
         if (
             allow_combine_mix
             and isinstance(following.gate, PreparedHyperconnectionGate)
@@ -380,11 +385,14 @@ class PreparedHyperconnection:
                 fuse_mlp=fuse_mlp,
                 eps=following.eps,
                 device=device,
+                steer_rank=eff_steer_rank,
+                steer_oblique=eff_steer_oblique,
             )
             if fuse_mlp:
                 self._pdl_decode_combine_mix_mlp = spec
             else:
                 self._pdl_decode_combine_mix = spec
+                self._fused_steering_rank = eff_steer_rank
             return
         autotune_active = self._session_autotunes(session)
         state_arg = priming_state[:combine_tokens]
@@ -937,9 +945,16 @@ class PreparedHyperconnection:
         )
         return combined, mixed, next_injection
 
-    def combine_mix_runtime(self, residual, block_output, injection):
+    @property
+    def has_fused_steering(self) -> bool:
+        return bool(getattr(self, "_fused_steering_rank", 0))
+
+    def combine_mix_runtime(self, residual, block_output, injection, *, steering_tensors=None):
         pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
         if pdl_spec is not None:
+            sb, srb, svec, ts = (
+                steering_tensors if steering_tensors is not None else (None, None, None, None)
+            )
             return launch_decode_combine_mix_pdl(
                 residual,
                 block_output,
@@ -948,7 +963,13 @@ class PreparedHyperconnection:
                 self.following.down.weight,
                 self.following.gate.weight,
                 spec=pdl_spec,
+                steer_basis=sb,
+                steer_read_basis=srb,
+                steer_strength=svec,
+                steer_token_scale=ts,
             )
+        if steering_tensors is not None:
+            raise ValueError("inline steering requires prepared PDL decode combine_mix")
         nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
         if nn_spec is not None:
             return self._launch_no_norm_combine_mix(residual, block_output, injection, spec=nn_spec)

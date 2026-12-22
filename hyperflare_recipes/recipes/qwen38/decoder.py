@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import weakref
 
 import torch
 
@@ -550,6 +551,36 @@ def _split_prefill_metadata(gdn, qsa, half: int):
         qsa.slot_mapping[half:],
     )
     return gdn_a, gdn_b, qsa_a, qsa_b
+
+
+_FUSED_STEERING_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] = {}
+
+
+def _cached_fused_steering_tensors(steering, index: int, rank: int):
+    """Return cached persistent contiguous FP32 ``(basis, read_basis, strength_vec)``."""
+    layer_st = steering.layers[index]
+    key = id(layer_st)
+    cached = _FUSED_STEERING_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from ignition.preparation.persistent import persistent_copy
+    b2d = layer_st.basis.unsqueeze(0) if layer_st.basis.ndim == 1 else layer_st.basis
+    sb = b2d if (b2d.dtype == torch.float32 and b2d.is_contiguous()) else persistent_copy(b2d.float().contiguous())
+    if layer_st.read_basis is None:
+        srb = None
+    else:
+        rb2d = layer_st.read_basis.unsqueeze(0) if layer_st.read_basis.ndim == 1 else layer_st.read_basis
+        srb = rb2d if (rb2d.dtype == torch.float32 and rb2d.is_contiguous()) else persistent_copy(rb2d.float().contiguous())
+    strength = layer_st.strength
+    if isinstance(strength, torch.Tensor) and strength.ndim == 1 and strength.shape == (rank,):
+        svec = strength if (strength.dtype == torch.float32 and strength.is_contiguous()) else persistent_copy(strength.float().contiguous())
+    else:
+        val = float(strength.item()) if isinstance(strength, torch.Tensor) else float(strength)
+        svec = persistent_copy(torch.full((rank,), val, dtype=torch.float32, device=sb.device))
+    result = (sb, srb, svec)
+    _FUSED_STEERING_CACHE[key] = result
+    weakref.finalize(layer_st, _FUSED_STEERING_CACHE.pop, key, None)
+    return result
 
 
 class PreparedDecoder:
@@ -1399,6 +1430,8 @@ class PreparedDecoder:
             and not self.pipelined_prefill
             and not self.row_shard_dma
         )
+        self._fused_steering_tensors = {}
+        steering_sidecar = getattr(weights, "steering", None)
         for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
@@ -1408,10 +1441,23 @@ class PreparedDecoder:
                 if self.last_layer_single_row_tail and index == last_index
                 else hc_scratch.residual
             )
+            layer_st = None if steering_sidecar is None else steering_sidecar.layers.get(index)
+            st_rank = 0
+            st_oblique = False
+            if layer_st is not None:
+                b2d = layer_st.basis.unsqueeze(0) if layer_st.basis.ndim == 1 else layer_st.basis
+                if b2d.shape[0] in (1, 2, 3) and b2d.shape[1] == g.hidden_size:
+                    st_rank = int(b2d.shape[0])
+                    st_oblique = layer_st.read_basis is not None
             attn_hc.prepare_combine_norm(mlp_hc, priming_state=attn_priming,
                 session=session, name=f"{name}.layer{index}.attn_combine_norm",
                 allow_triton_combine_norm=allow_triton_combine_norm,
-                allow_combine_mix=allow_combine_mix)
+                allow_combine_mix=allow_combine_mix,
+                steer_rank=st_rank, steer_oblique=st_oblique)
+            if layer_st is not None and getattr(attn_hc, "has_fused_steering", False):
+                self._fused_steering_tensors[index] = _cached_fused_steering_tensors(
+                    steering_sidecar, index, st_rank
+                )
             mlp_uses_combine_only = self._mlp_uses_combine_only(index)
             fuse_mlp = (
                 (allow_triton_combine_norm or allow_decode_combine_mix)
@@ -2637,16 +2683,31 @@ class PreparedDecoder:
                 if self.reductions:
                     block = self.reductions[index][0](block)
                 layer_steering = None if steering is None else steering.layers.get(index)
+                fused_st_tensors = None
                 if layer_steering is not None:
                     block_scale = torch.index_select(token_scale, 0, last_idx) if is_single_row_tail else token_scale
-                    block = steer_attention(block, layer_steering, block_scale)
+                    if (
+                        not getattr(attn_hc, "produces_mxfp8_mix", False)
+                        and attn_hc.has_combine_mix
+                        and getattr(attn_hc, "has_fused_steering", False)
+                        and index in getattr(self, "_fused_steering_tensors", ())
+                    ):
+                        sb, srb, svec = self._fused_steering_tensors[index]
+                        fused_st_tensors = (sb, srb, svec, block_scale)
+                    else:
+                        block = steer_attention(block, layer_steering, block_scale)
                 if getattr(attn_hc, "produces_mxfp8_mix", False):
                     residual, mixed, mixed_encoded, injection = attn_hc.combine_mix_mxfp8_runtime(
                         residual, block, injection
                     )
                     normalized = None
                 elif attn_hc.has_combine_mix:
-                    residual, mixed, injection = attn_hc.combine_mix_runtime(residual, block, injection)
+                    if fused_st_tensors is not None:
+                        residual, mixed, injection = attn_hc.combine_mix_runtime(
+                            residual, block, injection, steering_tensors=fused_st_tensors
+                        )
+                    else:
+                        residual, mixed, injection = attn_hc.combine_mix_runtime(residual, block, injection)
                     mixed_encoded = None
                     normalized = None
                 else:

@@ -1034,3 +1034,208 @@ def test_device_identity_and_warmup_fail_closed_on_zero_sm_and_non_sm120(monkeyp
             tokens=16, hidden_size=2560, lowrank=320, has_next_injection=True,
             fuse_mlp=False, eps=1e-6, device=cuda_dev,
         )
+
+
+
+def test_combine_norm_steer_pdl_smem_and_cache_keys_on_cpu():
+    for warps in (4, 8, 10):
+        for rank in (1, 2, 3):
+            kernel = pdl.CombineNormSteerPdl(2560, 4, steer_rank=rank, steer_oblique=True, warps=warps)
+            assert kernel._warp_slots == max(8, warps)
+            assert kernel._red_slots == rank * max(8, warps)
+            smem_cls = kernel._smem_cls()
+            assert smem_cls is not None
+    keys = {
+        pdl._cn_steer_cache_key(0, 2048, r, ob, True, w)
+        for r in (1, 2, 3)
+        for ob in (False, True)
+        for w in (8, 10)
+    }
+    assert len(keys) == 12
+
+
+def test_decode_combine_mix_pdl_steering_validation(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    dev = torch.device("cuda:0")
+    for bad_rank in (-1, 4):
+        with pytest.raises(ValueError, match="steer_rank"):
+            pdl.warmup_decode_combine_mix_pdl(
+                tokens=8, hidden_size=2048, lowrank=256, has_next_injection=True,
+                fuse_mlp=False, eps=1e-6, device=dev, steer_rank=bad_rank,
+            )
+    with pytest.raises(ValueError, match="fuse_mlp"):
+        pdl.warmup_decode_combine_mix_pdl(
+            tokens=8, hidden_size=2048, lowrank=256, has_next_injection=True,
+            fuse_mlp=True, eps=1e-6, device=dev, steer_rank=2,
+        )
+
+    tokens, hidden_size, lowrank = 4, 2048, 256
+    res = torch.zeros((tokens, 4 * hidden_size), dtype=torch.bfloat16)
+    blk = torch.zeros((tokens, hidden_size), dtype=torch.bfloat16)
+    inj = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+    gain = torch.ones((4 * hidden_size,), dtype=torch.float32)
+    w_down = torch.zeros((lowrank + 4, 4 * hidden_size), dtype=torch.bfloat16)
+    w_up = torch.zeros((4 * hidden_size, lowrank), dtype=torch.bfloat16)
+    basis = torch.zeros((2, hidden_size), dtype=torch.float32)
+    other_basis = torch.zeros((2, hidden_size), dtype=torch.float32)
+    strength = torch.ones((2,), dtype=torch.float32)
+    tscale = torch.zeros((tokens, 1), dtype=torch.float32)
+
+    # Unsteered spec rejects stray steering tensors.
+    unsteered_spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=False,
+    )
+    with pytest.raises(ValueError, match="does not accept steering tensors"):
+        pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=unsteered_spec,
+            steer_basis=basis, steer_strength=strength, steer_token_scale=tscale,
+        )
+
+    # Direct spec with invalid steer_rank or fuse_mlp=True fails closed.
+    bad_rank_spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=False,
+        steer_rank=4,
+    )
+    with pytest.raises(ValueError, match="steer_rank"):
+        pdl.launch_decode_combine_mix_pdl(res, blk, inj, gain, w_down, w_up, spec=bad_rank_spec)
+
+    bad_fuse_spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=False,
+        steer_rank=2,
+    )
+    with pytest.raises(ValueError, match="fuse_mlp"):
+        pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=bad_fuse_spec,
+            shared_projected=blk, shared_gate=torch.zeros((tokens, 1), dtype=torch.bfloat16),
+            steer_basis=basis, steer_strength=strength, steer_token_scale=tscale,
+        )
+
+    # Orthogonal spec rejects a distinct steer_read_basis; oblique requires steer_read_basis.
+    ortho_spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=False,
+        steer_rank=2, steer_oblique=False,
+    )
+    with pytest.raises(ValueError, match="distinct steer_read_basis"):
+        pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=ortho_spec,
+            steer_basis=basis, steer_read_basis=other_basis, steer_strength=strength, steer_token_scale=tscale,
+        )
+
+    steered_spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=False,
+        steer_rank=2, steer_oblique=True,
+    )
+    with pytest.raises(ValueError, match="requires steer_basis"):
+        pdl.launch_decode_combine_mix_pdl(res, blk, inj, gain, w_down, w_up, spec=steered_spec)
+    with pytest.raises(ValueError, match="requires steer_read_basis"):
+        pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=steered_spec,
+            steer_basis=basis, steer_strength=strength, steer_token_scale=tscale,
+        )
+    # Wrong-rank or non-contiguous steer_token_scale fails closed.
+    with pytest.raises(ValueError, match="steer_token_scale"):
+        pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=steered_spec,
+            steer_basis=basis, steer_read_basis=other_basis, steer_strength=strength,
+            steer_token_scale=torch.zeros((2, 2), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="steer_token_scale"):
+        pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=steered_spec,
+            steer_basis=basis, steer_read_basis=other_basis, steer_strength=strength,
+            steer_token_scale=torch.zeros((tokens * 2,), dtype=torch.float32)[::2],
+        )
+
+
+def test_decode_steer_pdl_fake_tensor_and_make_fx_tracing_avoids_data_ptr():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    tokens, hidden_size, lowrank = 4, 2048, 256
+    spec = pdl.DecodeCombineMixPdlSpec(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=True,
+        steer_rank=2, steer_oblique=True,
+    )
+
+    def fn(res, blk, inj, gain, w_down, w_up, sb, srb, svec, ts):
+        return pdl.launch_decode_combine_mix_pdl(
+            res, blk, inj, gain, w_down, w_up, spec=spec,
+            steer_basis=sb, steer_read_basis=srb, steer_strength=svec, steer_token_scale=ts,
+        )
+
+    with FakeTensorMode():
+        res = torch.empty((tokens, 4 * hidden_size), dtype=torch.bfloat16)
+        blk = torch.empty((tokens, hidden_size), dtype=torch.bfloat16)
+        inj = torch.empty((tokens, 4), dtype=torch.bfloat16)
+        gain = torch.empty((4 * hidden_size,), dtype=torch.float32)
+        w_down = torch.empty((lowrank + 4, 4 * hidden_size), dtype=torch.bfloat16)
+        w_up = torch.empty((4 * hidden_size, lowrank), dtype=torch.bfloat16)
+        sb = torch.empty((2, hidden_size), dtype=torch.float32)
+        srb = torch.empty((2, hidden_size), dtype=torch.float32)
+        svec = torch.empty((2,), dtype=torch.float32)
+        ts = torch.empty((tokens, 1), dtype=torch.float32)
+        gm = make_fx(fn)(res, blk, inj, gain, w_down, w_up, sb, srb, svec, ts)
+    targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+    assert torch.ops.flare.mhc_decode_combine_mix_steer_pdl.default in targets
+
+
+def test_prepared_hyperconnection_combine_mix_runtime_rejects_steering_without_pdl():
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import PreparedHyperconnection
+
+    hc = object.__new__(PreparedHyperconnection)
+    hc._pdl_decode_combine_mix = None
+    hc._fused_steering_rank = 0
+    assert hc.has_fused_steering is False
+    with pytest.raises(ValueError, match="requires prepared PDL decode combine_mix"):
+        hc.combine_mix_runtime(None, None, None, steering_tensors=(None, None, None, None))
+
+
+def test_qwen38_decoder_dispatches_fused_steering_and_skips_steer_attention(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38 import decoder as qwen_decoder
+    from hyperflare_recipes.recipes.qwen38.steering import LayerSteering, SteeringSidecar
+    from tests.recipes.test_steering_sidecar import _make_qwen38_decoder_stub, _make_qwen38_runtime
+
+    dec = _make_qwen38_decoder_stub(steered_layers=(0,), has_combine_mix=True, last_layer_single_row_tail=False)
+    hidden_size = dec.geometry.hidden_size
+    layer_st = dec.weights.steering.layers[0]
+    sb = layer_st.basis.float().contiguous()
+    svec = torch.full((sb.shape[0],), float(layer_st.strength), dtype=torch.float32)
+    dec._fused_steering_tensors = {0: (sb, None, svec)}
+
+    attn_hc0 = dec.layers[0][0]
+    attn_hc0.has_fused_steering = True
+    seen_fused = []
+    orig_combine = attn_hc0.combine_mix_runtime
+
+    def spy_combine(residual, block, injection, *, steering_tensors=None):
+        seen_fused.append(steering_tensors)
+        return orig_combine(residual, block, injection)
+
+    attn_hc0.combine_mix_runtime = spy_combine
+    called_standalone = []
+    monkeypatch.setattr(qwen_decoder, "steer_attention", lambda *a, **kw: called_standalone.append(a))
+
+    rt = _make_qwen38_runtime(live_tokens=5, steering_scales=[0.2, 0.4, 0.6, 0.8])
+    dec(rt)
+    assert called_standalone == []
+    assert len(seen_fused) == 1 and seen_fused[0] is not None
+    assert seen_fused[0][0] is sb and seen_fused[0][1] is None and seen_fused[0][2] is svec
+    assert seen_fused[0][3].shape == (dec.tokens, 1)
+
+    # _cached_fused_steering_tensors caches per (sidecar, layer) across decoders.
+    from ignition.preparation import persistent as persistent_mod
+    monkeypatch.setattr(persistent_mod, "persistent_copy", lambda t: t.clone())
+    sidecar = SteeringSidecar(
+        layers={0: LayerSteering(strength=torch.tensor([1.0, 0.5], dtype=torch.bfloat16), basis=torch.ones((2, hidden_size), dtype=torch.float32))},
+        sha256=b"0" * 32,
+    )
+    first = qwen_decoder._cached_fused_steering_tensors(sidecar, 0, 2)
+    second = qwen_decoder._cached_fused_steering_tensors(sidecar, 0, 2)
+    assert first is second
+    assert first[2].dtype == torch.float32 and first[2].tolist() == [1.0, 0.5]
