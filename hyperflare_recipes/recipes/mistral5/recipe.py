@@ -628,6 +628,15 @@ class Mistral5Parameters(RecipeParameters):
             except OSError as exc:
                 raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
             entries.append(("mistral5.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if context.world_size is not None and context.world_size > 1:
+            from .weights import sharded_embedding_columns
+
+            hidden_size = _FLASH_HIDDEN_SIZE if _is_flash_checkpoint(context.checkpoint) else _NANO_HIDDEN_SIZE
+            if sharded_embedding_columns(hidden_size, context.world_size) is not None:
+                # Guard --reuse-weights against pre-#619 caches with replicated [vocab, dim] embeddings.
+                entries.append(
+                    ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, f"col_shard_tp{context.world_size}")
+                )
         return entries
 
     def uses_low_vram_host_mapped_weights(self, context: ParameterContext) -> bool:

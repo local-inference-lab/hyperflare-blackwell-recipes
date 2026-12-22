@@ -558,6 +558,7 @@ def _tp2_live_worker(
                     dec_pre = None
                     dec_dec = None
                     dec_ver = None
+                    emb_rt = None
                     emb_rt = create_all_gather_runtime(
                         dist.group.WORLD,
                         device,

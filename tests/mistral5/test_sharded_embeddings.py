@@ -204,3 +204,224 @@ def test_mtp_cache_write_lane_fail_closed_and_close_resources() -> None:
     shared = object()
     assert bootstrap._collect_close_resources((), (), emb, shared) == (emb, shared)
     assert bootstrap._collect_close_resources((), (), shared, shared) == (shared,)
+
+
+def test_load_embeddings_on_disk_safetensors_get_slice_and_provenance(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    vocab, dim = 8, 256
+    full = torch.arange(vocab * dim, dtype=torch.bfloat16).reshape(vocab, dim)
+    shard_file = tmp_path / "model-00001.safetensors"
+    save_file({"tok_embeddings.weight": full}, str(shard_file))
+    entry = SimpleNamespace(shard=shard_file.name, shape=(vocab, dim), dtype="BF16")
+    manifest = SimpleNamespace(
+        snapshot=tmp_path,
+        tensors={"tok_embeddings.weight": entry},
+        config=SimpleNamespace(dim=dim),
+    )
+    for rank in (0, 1):
+        loader = object.__new__(m5_weights.Mistral5WeightLoader)
+        loader.config = manifest.config
+        loader.manifest = manifest
+        loader.shard = TensorParallelShard(rank, 2)
+        loader.device = torch.device("cpu")
+        loader._open = True
+        loader._overlay_keys = frozenset()
+        loader._sources = {}
+        loader._session = SimpleNamespace(flush=lambda: None)
+        loader._copy = lambda dst, src, numeric=True: dst.copy_(src)
+        loader._require_open = lambda: None
+        loader.mapped_host_bytes = 0
+
+        def _alloc(name, shape, dtype):
+            buf = torch.empty(shape, dtype=dtype)
+            return SimpleNamespace(host_view=buf, device_view=buf, nbytes=buf.numel() * buf.element_size())
+
+        loader.host_allocator = _alloc
+        out = loader.load_embeddings(temporary=False)
+        c0, c1 = rank * 128, (rank + 1) * 128
+        assert tuple(out.shape) == (vocab, 128)
+        assert torch.equal(out, full[:, c0:c1])
+        assert loader.mapped_host_bytes == vocab * 128 * 2
+        rec = provenance.lookup(out)
+        assert rec is not None
+        assert rec["sources"][0]["tensor"] == "tok_embeddings.weight"
+        assert rec["sources"][0]["ranges"] == ((0, vocab), (c0, c1))
+
+
+def test_sharded_embedding_positive_dispatch_and_mtp_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    class _FakeShardedEmbed:
+        def __init__(self, weight, token_ids, local_out, full_out, *, runtime, coordinator=None, session=None, name="", num_rows=None):
+            calls.append(
+                {
+                    "name": name,
+                    "weight_shape": tuple(weight.shape),
+                    "local_shape": tuple(local_out.shape),
+                    "full_shape": tuple(full_out.shape),
+                    "runtime": runtime,
+                    "coordinator": coordinator,
+                }
+            )
+
+    monkeypatch.setattr(m5_decoder, "PreparedShardedEmbedding", _FakeShardedEmbed)
+    monkeypatch.setattr(m5_mtp, "PreparedShardedEmbedding", _FakeShardedEmbed)
+    class _StopAfterEmbed(RuntimeError):
+        pass
+    monkeypatch.setattr(m5_decoder, "prepare_triton", lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterEmbed()))
+    monkeypatch.setattr(m5_mtp, "prepare_projection", lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterEmbed()))
+
+    cfg = SimpleNamespace(
+        dim=256,
+        head_dim=64,
+        n_heads=4,
+        n_kv_heads=1,
+        hidden_dim=512,
+        vocab_size=32,
+        norm_eps=1e-5,
+        wide_residual=SimpleNamespace(num_residuals=3, max_forget=0.1),
+        gdp=SimpleNamespace(
+            n_qk_heads=2, n_v_heads=2, qk_head_dim=64, v_head_dim=64, num_householder=3,
+            conv_kernel_size=4, q_dim=128, k_dim=384, v_dim=384, output_dim=128, beta_dim=6,
+            conv_dim=128 + 384 + 384,
+        ),
+        dsa=SimpleNamespace(n_heads=2, head_dim=64, topk=4),
+        moe=SimpleNamespace(num_experts=4, num_experts_per_tok=2, expert_latent_dim=64, shared_intermediate_dim=64),
+        squared_relu_tanh_clamp_scale=16.0,
+        unemb_logits_in_fp32=False,
+        blocks=(),
+    )
+    emb_rt = object()
+    coord = object()
+    weights = m5_weights.Mistral5Weights(
+        config=cfg,
+        shard=TensorParallelShard(0, 2),
+        embedding=torch.zeros((32, 128), dtype=torch.bfloat16),
+        readout_logit=torch.zeros((3,), dtype=torch.float32),
+        norm=torch.ones((256,), dtype=torch.bfloat16),
+        lm_head=torch.zeros((16, 256), dtype=torch.bfloat16),
+        blocks=(),
+        mtp=None,
+        allocated_bytes=0,
+    )
+    pool = SimpleNamespace(include_donor_indices=False)
+    meta = m5_decoder.Mistral5Metadata.allocate(4, 1, 1, "cpu", steering=False)
+    with pytest.raises(_StopAfterEmbed):
+        m5_decoder.PreparedMistral5Decoder(
+            weights,
+            pool,
+            meta,
+            mode="decode",
+            compute_logits=False,
+            session=SimpleNamespace(),
+            workspace=ScratchArena("cpu"),
+            moe_workspace=ScratchArena("cpu"),
+            runtime=SimpleNamespace(world_size=2),
+            embedding_runtime=emb_rt,
+            coordinator=coord,
+            name="dec.sharded_ok",
+        )
+    assert len(calls) == 1
+    assert calls[0]["name"] == "dec.sharded_ok.embedding"
+    assert calls[0]["weight_shape"] == (32, 128)
+    assert calls[0]["local_shape"] == (4, 128)
+    assert calls[0]["full_shape"] == (4, 256)
+    assert calls[0]["runtime"] is emb_rt
+    assert calls[0]["coordinator"] is coord
+
+    # _MTPCacheWriteBuffers.rows() keeps local_embedded prefix-aligned and MTP fails closed without embedding_runtime.
+    mtp_bufs = m5_mtp._MTPCacheWriteBuffers(
+        token_ids=torch.zeros((4,), dtype=torch.int64),
+        input_hidden=torch.zeros((4, 256), dtype=torch.bfloat16),
+        embedded=torch.zeros((4, 256), dtype=torch.bfloat16),
+        local_embedded=torch.zeros((4, 128), dtype=torch.bfloat16),
+        fused_in=torch.zeros((4, 512), dtype=torch.bfloat16),
+        local_residual=torch.zeros((4, 256), dtype=torch.bfloat16),
+        residual=torch.zeros((4, 256), dtype=torch.bfloat16),
+        normed=torch.zeros((4, 256), dtype=torch.bfloat16),
+        qkv=torch.zeros((4, 768), dtype=torch.bfloat16),
+        kw_idx=torch.zeros((4, 64), dtype=torch.bfloat16),
+        slot_mapping=torch.zeros((4,), dtype=torch.int64),
+        local_state_rows=torch.zeros((4,), dtype=torch.int64),
+        local_positions=torch.zeros((4,), dtype=torch.int64),
+    )
+    mtp_sub = mtp_bufs.rows(2)
+    assert mtp_sub.local_embedded is not None
+    assert tuple(mtp_sub.local_embedded.shape) == (2, 128)
+
+    mtp_pool = SimpleNamespace(
+        device=torch.device("cpu"),
+        index_k_cache=torch.zeros((16,), dtype=torch.uint8),
+    )
+    mtp_weights = SimpleNamespace(
+        linear=torch.zeros((256, 512)),
+        attention=SimpleNamespace(local_q_heads=2, q_size=128, kv_size=64, indexer=object()),
+    )
+    mtp_cfg = SimpleNamespace(norm_strategy="standard")
+    dsa_cfg = cfg.dsa
+    monkeypatch.setattr(m5_mtp, "MTPPool", type(mtp_pool))
+    with pytest.raises(ValueError, match="embedding_runtime"):
+        m5_mtp._MTPCacheWriteLane(
+            rows=2,
+            weights=mtp_weights,
+            tok_embeddings=torch.zeros((32, 128), dtype=torch.bfloat16),
+            pool=mtp_pool,
+            buffers=mtp_sub,
+            config=cfg,
+            mtp_cfg=mtp_cfg,
+            dsa_cfg=dsa_cfg,
+            shard=TensorParallelShard(0, 2),
+            session=SimpleNamespace(),
+            workspace=ScratchArena("cpu"),
+            all_reduce=lambda x: x,
+            activation_mode="bf16",
+            embedding_runtime=None,
+            name="mtp.missing_emb_rt",
+        )
+
+    with pytest.raises(_StopAfterEmbed):
+        m5_mtp._MTPCacheWriteLane(
+            rows=2,
+            weights=mtp_weights,
+            tok_embeddings=torch.zeros((32, 128), dtype=torch.bfloat16),
+            pool=mtp_pool,
+            buffers=mtp_sub,
+            config=cfg,
+            mtp_cfg=mtp_cfg,
+            dsa_cfg=dsa_cfg,
+            shard=TensorParallelShard(0, 2),
+            session=SimpleNamespace(),
+            workspace=ScratchArena("cpu"),
+            all_reduce=lambda x: x,
+            activation_mode="bf16",
+            embedding_runtime=emb_rt,
+            coordinator=coord,
+            name="mtp.sharded_ok",
+        )
+    assert len(calls) == 2
+    assert calls[1]["name"] == "mtp.sharded_ok.embed"
+    assert calls[1]["weight_shape"] == (32, 128)
+    assert calls[1]["local_shape"] == (2, 128)
+    assert calls[1]["full_shape"] == (2, 256)
+    assert calls[1]["runtime"] is emb_rt
+    assert calls[1]["coordinator"] is coord
+
+
+def test_manifest_parameters_emit_embedding_layout_for_aligned_tp() -> None:
+    from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
+    from ignition.parameters import ParameterContext, ParameterScope
+
+    ckpt = {c.alias: c for c in RECIPE.checkpoints}["nemochonk-nano"]
+    gpu = SimpleNamespace(name="NVIDIA RTX", total_bytes=96 << 30, capability=(12, 0), integrated=False)
+    entries_tp1 = RECIPE.parameters.manifest_parameters(
+        ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=1, gpus=(gpu,))
+    )
+    entries_tp2 = RECIPE.parameters.manifest_parameters(
+        ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=2, gpus=(gpu, gpu))
+    )
+    assert not any(k == "mistral5.embedding_layout" for k, _, _ in entries_tp1)
+    assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard_tp2") in entries_tp2
+    assert m5_weights.sharded_embedding_columns(5632, 2) == 2816
+    assert m5_weights.sharded_embedding_columns(5632, 1) is None
+    assert m5_weights.sharded_embedding_columns(100, 2) is None

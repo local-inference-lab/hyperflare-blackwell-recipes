@@ -534,6 +534,13 @@ class Mistral5Weights:
         )
 
 
+def sharded_embedding_columns(dim: int, world_size: int) -> int | None:
+    """Return local column width for 64-aligned TP-sharded embeddings, or ``None`` if replicated."""
+    if world_size > 1 and dim % (world_size * 64) == 0:
+        return dim // world_size
+    return None
+
+
 def planned_shard_shapes(
     config: Mistral5Config,
     shard: TensorParallelShard,
@@ -557,8 +564,9 @@ def planned_shard_shapes(
     shared_inter = moe.shared_intermediate_dim // world
     expert_inter = moe.expert_hidden_dim // world
 
+    local_embed_cols = sharded_embedding_columns(config.dim, world)
     return {
-        "embedding": (config.vocab_size, config.dim // world if config.dim % (world * 64) == 0 else config.dim),
+        "embedding": (config.vocab_size, config.dim if local_embed_cols is None else local_embed_cols),
         "lm_head": (config.vocab_size // world, config.dim),
         "norm": (config.dim,),
         "readout_logit": (config.wide_residual.num_residuals,),
@@ -930,7 +938,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
     def load_embeddings(self, *, temporary: bool = False) -> torch.Tensor:
         name = "tok_embeddings.weight"
         shard_cols: tuple[int, int] | None = None
-        if self.shard.world_size > 1 and self.config.dim % (self.shard.world_size * 64) == 0:
+        if sharded_embedding_columns(self.config.dim, self.shard.world_size) is not None:
             shard_cols = self.shard.partition(self.config.dim, alignment=64)
         extent = None if shard_cols is None else (slice(None), slice(*shard_cols))
         if self.host_allocator is not None and not temporary:

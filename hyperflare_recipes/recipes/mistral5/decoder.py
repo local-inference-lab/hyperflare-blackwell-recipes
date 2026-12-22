@@ -38,7 +38,7 @@ from .gdp import (
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
-from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
+from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights, sharded_embedding_columns
 from .wide_residual import (
     MXFP8Activation,
     PreparedWideWriteDualRead,
@@ -435,8 +435,8 @@ class DecoderScratch:
             ),
             overlay_slab=slab,
             local_embed_out=(
-                torch.zeros((tokens, dim // world_size), dtype=torch.bfloat16, device=device)
-                if world_size > 1 and dim % (world_size * 64) == 0
+                torch.zeros((tokens, local_cols), dtype=torch.bfloat16, device=device)
+                if (local_cols := sharded_embedding_columns(dim, world_size)) is not None
                 else None
             ),
         )

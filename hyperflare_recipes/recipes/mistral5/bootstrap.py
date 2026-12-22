@@ -130,7 +130,12 @@ from .vision import (
     build_pixtral_rotary_cache,
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
-from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+from .weights import (
+    Mistral5Weights,
+    inspect_mistral5_checkpoint,
+    sharded_embedding_columns,
+    validate_checkpoint_inventory,
+)
 
 if TYPE_CHECKING:
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
@@ -2783,7 +2788,7 @@ def _prepare_rank_body(
             cleanup=cleanup,
         )
         embedding_collective = None
-        if group is not None and model_cfg.dim % (shard.world_size * 64) == 0:
+        if group is not None and sharded_embedding_columns(model_cfg.dim, shard.world_size) is not None:
             if coordinator is not None and coordinator.spans_hosts:
                 embedding_collective = collective
             else:
