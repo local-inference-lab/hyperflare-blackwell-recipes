@@ -141,7 +141,7 @@ def test_should_load_engram_full_offloaded_and_unchanged_paths():
     roce = SimpleNamespace(spans_hosts=True)
 
     # Offloaded single-host PCIe TP>1 enables load_engram_full when policy allows it.
-    for devices in ((0, 1), (0, 1, 2, 3), (0, 1, 2, 3, 4, 5)):
+    for devices in ((0, 1), (0, 1, 2), (0, 1, 2, 3), (0, 1, 2, 3, 4, 5)):
         cfg = _offload_config(devices=devices, prefill_chunk=8192, offload_enabled=True)
         assert ds_bootstrap._should_load_engram_full(cfg, world_size=len(devices), coordinator=local) is True
 
@@ -351,6 +351,55 @@ def test_capture_collective_target_wraps_and_deduplicates_three_collectives():
     assert ds_bootstrap._capture_collective_target(ar, ar, ar) is ar
     assert ds_bootstrap._capture_collective_target(None, None) is None
 
+    # _CaptureCollectives.capture routes through enter_runtime_capture, supporting runtimes
+    # whose capture() takes no stream argument and tracking _runtime_in_capture_context depth
+    # alongside a real PCIeSmP2PAllGather instance across both normal exit and exceptions.
+    no_stream_events: list[str] = []
+
+    class _NoStreamCollective:
+        @contextlib.contextmanager
+        def capture(self):
+            no_stream_events.append("enter")
+            try:
+                yield
+            finally:
+                no_stream_events.append("exit")
+
+    no_stream_rt = _NoStreamCollective()
+    sm_rt = _cpu_sm_allgather(rank=0, world_size=2)
+    stream_token = object()
+    wrapped_real = ds_bootstrap._capture_collective_target(no_stream_rt, None, sm_rt)
+    assert isinstance(wrapped_real, ds_bootstrap._CaptureCollectives)
+    assert wrapped_real._items == (no_stream_rt, sm_rt)
+    assert col_mod._runtime_in_capture_context(no_stream_rt) is False
+    assert col_mod._runtime_in_capture_context(sm_rt) is False
+
+    with wrapped_real.capture(stream=stream_token):
+        assert col_mod._ACTIVE_CAPTURE_DEPTH.get(id(no_stream_rt), 0) == 1
+        assert col_mod._ACTIVE_CAPTURE_DEPTH.get(id(sm_rt), 0) == 1
+        assert col_mod._runtime_in_capture_context(no_stream_rt) is True
+        assert col_mod._runtime_in_capture_context(sm_rt) is True
+        assert sm_rt._capture_context_depth == 1
+        assert sm_rt._capture_stream is stream_token
+    assert no_stream_events == ["enter", "exit"]
+    assert col_mod._ACTIVE_CAPTURE_DEPTH.get(id(no_stream_rt), 0) == 0
+    assert col_mod._ACTIVE_CAPTURE_DEPTH.get(id(sm_rt), 0) == 0
+    assert col_mod._runtime_in_capture_context(no_stream_rt) is False
+    assert col_mod._runtime_in_capture_context(sm_rt) is False
+    assert sm_rt._capture_context_depth == 0
+    assert sm_rt._capture_stream is None
+
+    no_stream_events.clear()
+    with pytest.raises(RuntimeError, match="capture boom"):
+        with wrapped_real.capture(stream=stream_token):
+            assert col_mod._runtime_in_capture_context(sm_rt) is True
+            raise RuntimeError("capture boom")
+    assert no_stream_events == ["enter", "exit"]
+    assert col_mod._ACTIVE_CAPTURE_DEPTH.get(id(no_stream_rt), 0) == 0
+    assert col_mod._ACTIVE_CAPTURE_DEPTH.get(id(sm_rt), 0) == 0
+    assert col_mod._runtime_in_capture_context(sm_rt) is False
+    assert sm_rt._capture_context_depth == 0
+
 
 def _install_engram_cpu_stubs(monkeypatch, *, world: int):
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda _grp: list(range(world)))
@@ -386,7 +435,7 @@ def _install_engram_cpu_stubs(monkeypatch, *, world: int):
     return declared
 
 
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world", [2, 3, 4, 6])
 @pytest.mark.parametrize("tokens,expected_chunks", [(512, 1), (2048, 1), (4096, 2), (8192, 4)])
 def test_prepared_engram_prefill_uses_chunked_sm_p2p_all_gather(
     monkeypatch, tmp_path, world: int, tokens: int, expected_chunks: int
