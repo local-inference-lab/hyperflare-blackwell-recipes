@@ -39,7 +39,7 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compres
     """Load one layer's routed experts in its checkpoint precision and layout."""
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts
-        return load_mini_experts(loader, layer_index, shard=shard)
+        return load_mini_experts(loader, layer_index, shard=shard, scale_compression=scale_compression)
     if type(layer_index) is not int or not 0 <= layer_index < 48:
         raise ValueError("Inkling2 expert layer index must be in [0, 48)")
     prefixes = tuple(f"model.language_model.layers.{layer_index}.mlp.experts.{expert}" for expert in range(384))

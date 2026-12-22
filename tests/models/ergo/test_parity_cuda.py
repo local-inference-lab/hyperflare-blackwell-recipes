@@ -635,6 +635,116 @@ def test_ergo_dspark_single_rank_parity(monkeypatch, tmp_path):
         prepared.close()
 
 
+def _replay_steering(prepared, prompt, scale, generation):
+    from ignition.components.sampling import RequestAdmission
+
+    forwards = next(r for r in prepared.resources if isinstance(r, dict) and "prefill128" in r)
+    decoder = forwards["decode2"].decoder
+    requests = forwards["decode2"].batch.requests
+    buffers = prepared.buffers
+    device = buffers["page_tables"].device
+    buffers["page_tables"].copy_(torch.arange(8, device=device).view(2, 4))
+    buffers["request_state_rows"].zero_()
+    buffers["request_state_rows"][:, 0] = torch.tensor([1, 2], device=device)
+    buffers["token_ids"][:128].copy_(prompt)
+    buffers["sample_enabled"].fill_(1)
+
+    def committed_logits():
+        # Replay retains normalized hidden rows, not the forward-local vocabulary projection.
+        logits = decoder.head(decoder.pool.last_hidden[1:3].contiguous())
+        assert torch.equal(logits.argmax(dim=1), requests.pending_token)
+        return logits.cpu()
+
+    results = {}
+    for prefill, step, width in (("prefill128-no-mtp", "decode2", 1), ("prefill128", "speculative2x5-tokens10", 5)):
+        decoder.pool.clear_for_preparation()
+        # Leave one output token after prefill so verification commits the same input
+        # position regardless of how many of the four draft tokens were accepted.
+        req = RequestAdmission(generation, seed=0, max_new_tokens=2, top_k=1, top_p=1.0)
+        buffers["row_generations"].fill_(generation)
+        buffers["live_rows"].fill_(1)
+        buffers["query_lengths"].fill_(128)
+        for slot, row_scale in enumerate((0.0, scale)):
+            requests.admit(slot, req, prompt)
+            buffers["row_slot_ids"][0] = slot
+            if "steering_scales" in buffers:
+                buffers["steering_scales"][0] = row_scale
+            prepared.graphs[prefill].replay()
+        assert requests.consumed_tokens.tolist() == [128, 128]
+        results[prefill] = committed_logits()
+
+        buffers["row_slot_ids"].copy_(torch.arange(2, device=device))
+        buffers["live_rows"].fill_(2)
+        buffers["query_lengths"].fill_(width)
+        buffers["request_pending_token"].fill_(42)
+        if "steering_scales" in buffers:
+            buffers["steering_scales"][0] = 0.0
+            buffers["steering_scales"][1] = scale
+        prepared.graphs[step].replay()
+        assert requests.consumed_tokens.tolist() == [129, 129]
+        results[step] = committed_logits()
+        generation += 1
+    cosine = torch.nn.functional.cosine_similarity(results["decode2"], results["speculative2x5-tokens10"])
+    assert (cosine > 0.99).all(), cosine
+    return results
+
+
+def test_ergo_compiled_steering_prefill_decode_and_dspark_parity(monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from ignition import runtime_patches
+    from ignition.parameters import SpeculationParameters
+
+    runtime_patches.apply()
+    _stub_frontend(monkeypatch)
+    snapshot = tmp_path / "ergo-mxfp4"
+    _build_parity_checkpoint(snapshot, "mxfp4")
+    draft = create_synthetic_dspark_checkpoint(tmp_path / "dspark", snapshot)
+    generator = torch.Generator().manual_seed(7)
+    prompt = torch.randint(12, 1000, (128,), generator=generator)
+    hidden = _synthetic_ergo_kwargs("mxfp4")["hidden"]
+    path = tmp_path / "steering.safetensors"
+    # Steering the last layer leaves target KV unchanged across teacher-forced steps.
+    save_file({
+        "layers.3.basis": torch.eye(3, hidden),
+        "layers.3.read_basis": torch.randn((3, hidden), generator=generator) * 0.15,
+        "layers.3.strength": torch.tensor([0.5, 1.0, 1.5]),
+        "layers.3.shared_basis": torch.eye(3, hidden).roll(3, dims=1),
+        "layers.3.shared_read_basis": torch.randn((3, hidden), generator=generator) * 0.15,
+        "layers.3.shared_strength": torch.tensor([1.5, 1.0, 0.5]),
+    }, path, metadata={"schema_version": "2", "read_site": "post_o_proj"})
+
+    def config(sidecar):
+        params = ErgoParameters(
+            max_concurrency=2, max_concurrency_limit=2, prefill_chunk=128,
+            speculation=SpeculationParameters(
+                draft_tokens=4, max_draft_tokens=4, token_capacity=32,
+                packed_verification=True, graph_budget=16, mtp_only=False,
+            ),
+            steering_sidecar=sidecar, compiled_forwards=True, autotune_effort="off",
+        )
+        return PreparationConfig(
+            parameters=params, device=0, context=512, kernel_cache=tmp_path / "kernels",
+            snapshot_budget_bytes=16 << 20, draft_checkpoint=str(draft),
+        )
+
+    with prepare(snapshot, config(None)) as plain:
+        baseline = _replay_steering(plain, prompt, 0.0, 1)
+    with prepare(snapshot, config(str(path))) as steered:
+        zero, half, full = [
+            _replay_steering(steered, prompt, scale, 2 * i + 1)
+            for i, scale in enumerate((0.0, 0.5, 1.0))
+        ]
+    for name, reference in baseline.items():
+        assert torch.equal(zero[name].view(torch.int32), reference.view(torch.int32)), name
+        for result in (half, full):
+            assert torch.isfinite(result[name]).all(), name
+            assert torch.equal(result[name][0].view(torch.int32), reference[0].view(torch.int32)), name
+        # The decoder is nonlinear. Compare displacement from the unsteered logits.
+        assert 0 < (half[name][1] - reference[1]).norm() < (full[name][1] - reference[1]).norm(), name
+
+
 def _tp2_dspark_worker(
     rank: int,
     snapshot_str: str,

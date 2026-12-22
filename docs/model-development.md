@@ -91,12 +91,16 @@ independently without a shared model framework:
   - `expert_overlap.py` (`ConcurrentSharedExpert`) and `projection_overlap.py`
     (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
     explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
-    defer_launch=True)` records routed kernels before shared kernels; measure
-    both orderings in the complete model graph (DeepSeek V4.1 completes the
-    router projection on the main stream before forking the shared expert,
-    recording routed kernels ahead of shared kernels at 1–4 and 65–128 rows and
-    shared kernels ahead of routed kernels at 5–64 rows; crossovers are
-    geometry-dependent).
+    defer_launch=True)` records routed kernels before shared kernels;
+    `select_shared_expert_schedule` and `tune_shared_expert_schedules` race
+    `serial`, `overlap_immediate`, and `overlap_deferred` (plus
+    `split_down_pre_route` and `split_down_post_route` when `split_down=True`)
+    via cold-L2 `race_compositions` once per unique `(hidden, sh_intermediate,
+    routed_signature, rows, active_sms)` and materialized child-plan cohort
+    when autotuning is enabled (`nemotron_h` and `glm53` wire this after
+    `session.tune()`, while `--autotune-effort off` keeps conservative defaults
+    with zero extra compilation; DeepSeek V4.1 retains its static split-down
+    and 1–4 / 5–64 / 65–128 row crossovers pending follow-up wiring).
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
     vocabulary partitions across TP ranks before designated-rank sampling.
@@ -118,10 +122,20 @@ independently without a shared model framework:
   `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
   orthonormal write bases with scalar or per-direction vector `strength` and an
   optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
-  Projection-input reads through `pre_o_proj` are designed, not implemented.
+  GLM-5.3 also accepts `pre_o_proj` with a required input-width `read_basis`.
+  For each head partition, read the BF16 projection input with the matching
+  columns of `read_basis` and subtract the FP32 correction from the partial
+  output before reduction. The write basis stays replicated. Row-sharded
+  attention uses all read columns and only its own token scales. Neither
+  layout requires a scale collective. See [GLM-5.3](models/glm53.md) for
+  checkpoint dimensions and qualification limits.
   [Qwen3.8 Flash Next and Qwen4-35B-A3B](models/qwen38.md#attention-output-steering)
   bound both scalar and vector strengths to `[0, 2]` for v2 and retain the
-  uncapped scalar for rank-2 v1 files. Declare the sidecar tensors as weights
+  uncapped scalar for rank-2 v1 files.
+  [Mistral 5](models/mistral.md#runtime-steering) applies schema-v2
+  `post_o_proj` steering across all post-reduction dense residual writers in
+  each selected fused backbone block (`0..len(blocks)-1`). Declare the sidecar
+  tensors as weights
   and include the file digest in target weight identity so a rebuild cannot
   reuse different directions from the same path.
   `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
@@ -150,6 +164,28 @@ independently without a shared model framework:
   before active metadata and prefill target residuals through feedback
   absorption; recurrent correction/compressor records through accepted-state
   commit; DeepSeek bounded decoder suffix disjoint from full prefill).
+- **Cooperative kernels and SM-count portability:** Cores exported on a larger
+  GPU SKU (for example, a 48-SM GB10) must load on smaller-SM SKUs of the same
+  architecture (for example, 40-SM SM121 parts) and under Helios CUDA Green
+  Context SM partitions (persistent workers and GPU KV compression). Any kernel
+  launched with `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` must:
+  1. Derive persistent worker or producer-consumer role splits at runtime from
+     `gridDim` / `tl.num_programs(0)` rather than compiling export-device CTA or
+     SM counts as `tl.constexpr` constants.
+  2. Cap or size the captured grid from `active_sms * blocks_per_sm` (launching
+     fewer CTAs when a bounded-work kernel has fewer tasks than resident slots,
+     and keeping lockstep or non-cooperative fallback prewarmed when residency
+     drops below the kernel's minimum floor).
+  3. Register `policy="clamp_largest_axis"` and only the kernel's true minimum
+     SM floor in `min_compute_sms` via `declare_cooperative_grid_policy` or
+     `record_cooperative_kernel_capture` from
+     `ignition.runtime_patches.static_triton` (never pinning `min_compute_sms`
+     to the export device's full SM count unless the algorithm is provably
+     non-clampable).
+  4. Verify CUDA parity on the **same compiled kernel specialization** across
+     reduced launch grids (including smaller-SM SKU CTA counts, Green Context
+     partition sizes, and the kernel's minimum CTA floor) alongside CPU contract
+     tests asserting the recorded policy and `min_compute_sms`.
 
 ## Sampling and frontend assets
 
@@ -199,7 +235,7 @@ FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates \
 Comparative serving benchmarks against other runtimes must use exported cores
 through `flare run` (never `ignition debug-serve`). Within this repository, use:
 
-- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-4b` and
+- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-2b`, `qwen3.5-4b`, and
   `qwen3.5-9b` (`--prefill` only), `kimi-k3.1-pro`, and `nemotron-bolt-24gb`
   (`benchmark_world_sizes` on `Recipe`); times complete speculative rounds or
   `--prefill --prefill-chunk-size N` chunks with CUDA events without export or

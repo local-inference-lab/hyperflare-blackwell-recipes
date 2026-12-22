@@ -24,7 +24,11 @@ from hyperflare_recipes.components.collectives import (
     row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import (
+    UnquantizedProjection,
+    ensure_persistent_flags,
+    pack_persistent_flags,
+)
 from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
 from hyperflare_recipes.components.column_pair_gather import PreparedColumnPairGather
@@ -93,19 +97,21 @@ def _runtime_accepts_chunk(runtime, tensor):
     return runtime.should_allreduce(tensor)
 
 
-# A concurrent shared-expert MLP forks onto the auxiliary stream after its input is written and joins before its
-# output is added; the explicit mutated outputs order both against the routed branch through compilation.
-@torch.library.custom_op("flare::kimi3_start_shared_expert", mutates_args=("outputs", "workspace"))
-def _start_shared_expert(source: torch.Tensor, weights: list[torch.Tensor], scales: list[torch.Tensor | None],
-                         outputs: list[torch.Tensor], workspace: torch.Tensor, plans: list[int], auxiliary_stream: int) -> None:
+def _run_kimi3_shared_expert(
+    source, weights, scales, outputs, workspace, plans, auxiliary_stream,
+    flags=(), flag_indices=None,
+) -> None:
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
     def project(value, index, output):
+        step_flags = None if not flag_indices or flag_indices[index] < 0 else flags[flag_indices[index]]
         if scales[index] is None:
-            bf16_out(value, weights[index], output, plans[index])
+            bf16_extra = {} if step_flags is None else {"flags": step_flags, "workspace": workspace}
+            bf16_out(value, weights[index], output, plans[index], **bf16_extra)
         else:
+            packed_extra = {} if step_flags is None else {"flags": step_flags}
             packed_out_workspace(value, weights[index], scales[index], None, None, output,
-                                 workspace, "none", None, plans[index], "any")
+                                 workspace, "none", None, plans[index], "any", **packed_extra)
 
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -117,8 +123,35 @@ def _start_shared_expert(source: torch.Tensor, weights: list[torch.Tensor], scal
         project(intermediate, 1, projected)
 
 
+# A concurrent shared-expert MLP forks onto the auxiliary stream after its input is written and joins before its
+# output is added; the explicit mutated outputs order both against the routed branch through compilation.
+@torch.library.custom_op("flare::kimi3_start_shared_expert", mutates_args=("outputs", "workspace"))
+def _start_shared_expert(source: torch.Tensor, weights: list[torch.Tensor], scales: list[torch.Tensor | None],
+                         outputs: list[torch.Tensor], workspace: torch.Tensor, plans: list[int], auxiliary_stream: int) -> None:
+    _run_kimi3_shared_expert(source, weights, scales, outputs, workspace, plans, auxiliary_stream)
+
+
 @_start_shared_expert.register_fake
 def _fake_start_shared_expert(source, weights, scales, outputs, workspace, plans, auxiliary_stream) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::kimi3_start_shared_expert_flags", mutates_args=("outputs", "workspace", "flags"))
+def _start_shared_expert_flags(
+    source: torch.Tensor, weights: list[torch.Tensor], scales: list[torch.Tensor | None],
+    outputs: list[torch.Tensor], workspace: torch.Tensor, flags: list[torch.Tensor],
+    flag_indices: list[int], plans: list[int], auxiliary_stream: int,
+) -> None:
+    _run_kimi3_shared_expert(
+        source, weights, scales, outputs, workspace, plans, auxiliary_stream,
+        flags=flags, flag_indices=flag_indices,
+    )
+
+
+@_start_shared_expert_flags.register_fake
+def _fake_start_shared_expert_flags(
+    source, weights, scales, outputs, workspace, flags, flag_indices, plans, auxiliary_stream
+) -> None:
     pass
 
 
@@ -131,6 +164,20 @@ def _join_shared_expert(source: torch.Tensor, routed: torch.Tensor, outputs: lis
 
 @_join_shared_expert.register_fake
 def _fake_join_shared_expert(source, routed, outputs, workspace, auxiliary_stream) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::kimi3_join_shared_expert_flags", mutates_args=("outputs", "workspace", "flags"))
+def _join_shared_expert_flags(
+    source: torch.Tensor, routed: torch.Tensor, outputs: list[torch.Tensor],
+    workspace: torch.Tensor, flags: list[torch.Tensor], auxiliary_stream: int,
+) -> None:
+    main = torch.cuda.current_stream(source.device)
+    main.wait_stream(torch.cuda.ExternalStream(auxiliary_stream, device=source.device))
+
+
+@_join_shared_expert_flags.register_fake
+def _fake_join_shared_expert_flags(source, routed, outputs, workspace, flags, auxiliary_stream) -> None:
     pass
 
 
@@ -246,6 +293,8 @@ class PreparedMLP:
                     self.scales.append(scales.view(torch.uint8))
                 for main in parallel_plans:
                     workspace.register_parallel(main, projection.plan)
+            self.flag_tensors: list[torch.Tensor] = []
+            self.flag_indices: list[int] = []
             register_finalizer(session, self.refresh)
         self.gate_up.functional(session=session)
         self.down.functional(session=session)
@@ -254,6 +303,9 @@ class PreparedMLP:
     def refresh(self):
         self.workspace_nbytes = max(p.plan.memory_requirements().scratch_nbytes
                                    for p in (self.gate_up, self.down))
+        self.flag_tensors, self.flag_indices = pack_persistent_flags(
+            [ensure_persistent_flags(self.gate_up), ensure_persistent_flags(self.down)]
+        )
 
     def __call__(self, source):
         gate_up = self.gate_up(source)
@@ -265,15 +317,25 @@ class PreparedMLP:
         outputs = [torch.empty((source.shape[0], width), dtype=source.dtype, device=source.device)
                    for width in (2 * self.intermediate_width, self.intermediate_width, source.shape[1])]
         workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
-        _start_shared_expert(source, self.weights, self.scales, outputs, workspace,
-            [self.gate_up.plan.handle, self.down.plan.handle], self.stream_handle)
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _start_shared_expert_flags(source, self.weights, self.scales, outputs, workspace,
+                flag_tensors, self.flag_indices,
+                [self.gate_up.plan.handle, self.down.plan.handle], self.stream_handle)
+        else:
+            _start_shared_expert(source, self.weights, self.scales, outputs, workspace,
+                [self.gate_up.plan.handle, self.down.plan.handle], self.stream_handle)
         for anchor in anchors:
             order_barrier(anchor, [outputs[-1]])
         return source, outputs, workspace
 
     def finish(self, pending, routed):
         source, outputs, workspace = pending
-        _join_shared_expert(source, routed, outputs, workspace, self.stream_handle)
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _join_shared_expert_flags(source, routed, outputs, workspace, flag_tensors, self.stream_handle)
+        else:
+            _join_shared_expert(source, routed, outputs, workspace, self.stream_handle)
         return outputs[-1]
 
 

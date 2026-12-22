@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from b12x._lib.utils.device import get_active_sm_count
 
 from ignition.components.sampling import RUNNING
 from ignition.preparation.persistent import persistent_copy
@@ -77,8 +78,39 @@ def bounded_vocabulary_top_k(sampling_defaults, *, capacity: int = DEFAULT_TOP_K
     return capacity
 
 
-def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[int, int, int, int]:
+# Single-warp Stage 1 CTAs saturate ~16 CTAs/SM per resident wave. On GPUs or
+# Green Context partitions below 160 active SMs, coalesce chunks down to a
+# 10 CTAs/SM floor when the resulting grid fits inside one resident wave
+# (<= 16 CTAs/SM), avoiding both ~40-CTA/SM serialization and partial-2nd-wave
+# tails. Devices with >= 160 active SMs (SM103/SM120) retain the 1920-CTA floor.
+_STAGE1_CTAS_PER_SM = 10
+_STAGE1_WAVE_CTAS_PER_SM = 16
+_STAGE1_MAX_TARGET_CTAS = 1920
+_STAGE1_LARGE_SM_FLOOR = 160
+
+
+def _resolve_stage1_active_sms(device: torch.device, session=None) -> int | None:
+    if device.type == "cuda":
+        return int(get_active_sm_count(device))
+    identity = getattr(session, "device_identity", None)
+    sm_count = getattr(identity, "sm_count", None)
+    if sm_count is not None and not isinstance(sm_count, bool) and int(sm_count) > 0:
+        return int(sm_count)
+    return None
+
+
+def _plan_stage1(
+    rows: int,
+    local_vocab: int,
+    top_k: int,
+    *,
+    active_sms: int | None = None,
+) -> tuple[int, int, int, int]:
     """Choose Stage 1 tiling: ``(tile, tiles_per_chunk, num_chunks, num_warps)``."""
+    if active_sms is not None and (
+        isinstance(active_sms, bool) or not isinstance(active_sms, int) or active_sms <= 0
+    ):
+        raise ValueError(f"active_sms must be a positive integer, got {active_sms!r}")
     if local_vocab <= 512:
         return max(64, triton.next_power_of_2(local_vocab)), 1, 1, 1
     tile = 512
@@ -87,9 +119,20 @@ def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[int, int, int
         tpc *= 2
     while tpc < 64:
         next_chunks = triton.cdiv(local_vocab, tile * (tpc * 2))
-        if next_chunks < 1 or rows * next_chunks < 1920:
+        if next_chunks < 1 or rows * next_chunks < _STAGE1_MAX_TARGET_CTAS:
             break
         tpc *= 2
+    if active_sms is not None and active_sms < _STAGE1_LARGE_SM_FLOOR:
+        target_ctas = active_sms * _STAGE1_CTAS_PER_SM
+        compact_tpc = tpc
+        while compact_tpc < 64:
+            next_chunks = triton.cdiv(local_vocab, tile * (compact_tpc * 2))
+            if next_chunks < 1 or rows * next_chunks < target_ctas:
+                break
+            compact_tpc *= 2
+        compact_chunks = triton.cdiv(local_vocab, tile * compact_tpc)
+        if rows * compact_chunks <= active_sms * _STAGE1_WAVE_CTAS_PER_SM:
+            tpc = compact_tpc
     return tile, tpc, triton.cdiv(local_vocab, tile * tpc), 1
 
 
@@ -827,7 +870,10 @@ class PreparedVocabularyTopKDistributions:
         self.vocabulary_offset = persistent_copy(torch.tensor([start], dtype=torch.int32, device=device))
 
         rows = batch * width
-        self._tile, self._tpc, self._num_chunks, self._stage1_warps = _plan_stage1(rows, local_vocab, max_top_k)
+        active_sms = _resolve_stage1_active_sms(device, session)
+        self._tile, self._tpc, self._num_chunks, self._stage1_warps = _plan_stage1(
+            rows, local_vocab, max_top_k, active_sms=active_sms,
+        )
         self._total_cands = self._num_chunks * max_top_k
         self._k_pad = max(2, triton.next_power_of_2(max_top_k))
         self._is_bf16 = logits.dtype == torch.bfloat16

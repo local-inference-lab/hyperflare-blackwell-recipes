@@ -334,6 +334,13 @@ class PreparedMTP:
                 self.mlp_reduce = PreparedAllReduce(scratch.moe.routed, self.mlp_output,
                     runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce",
                     has_addend=True)
+            if hasattr(self.moe, "set_schedule_combine_output"):
+                self.moe.set_schedule_combine_output(
+                    session,
+                    combine_output=not (
+                        self.fused_mlp_reduce or getattr(self.mlp_reduce, "fused_addend", False)
+                    ),
+                )
             self.local_logits = buffer(rows, 154880 // weights.shard.world_size)
             self.logits = self.local_logits if vocabulary_parallel else buffer(rows, 154880)
             head = weights.mtp.draft_head if weights.mtp.draft_head is not None else weights.head

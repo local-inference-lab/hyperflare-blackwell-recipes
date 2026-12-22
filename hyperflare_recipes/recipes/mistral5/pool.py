@@ -124,10 +124,16 @@ def continuation_layout(
     speculative_tokens: int = 0,
     include_mtp: bool = False,
     mtp_trailing_pages: bool = False,
+    include_donor_indices: bool = False,
+    mtp_local_window: int | None = None,
 ) -> StateLayout:
     """Build the 256-byte-aligned continuation row layout for GDP state and boundary pages."""
     if type(speculative_tokens) is not int or speculative_tokens < 0:
         raise ValueError(f"speculative_tokens must be a nonnegative integer, got {speculative_tokens!r}")
+    if mtp_local_window is not None and (type(mtp_local_window) is not int or mtp_local_window <= 0):
+        raise ValueError(f"mtp_local_window must be a positive integer or None, got {mtp_local_window!r}")
+    if mtp_local_window is not None and not include_mtp:
+        raise ValueError("mtp_local_window requires include_mtp=True")
     if shard is not None:
         config.validate_shard(shard)
     if include_mtp and config.mtp is None:
@@ -138,6 +144,7 @@ def continuation_layout(
     conv_channels = config.gdp.conv_dim // world
     conv_width = config.gdp.conv_kernel_size - 1 + speculative_tokens
 
+    include_mtp_pages = bool(include_mtp and mtp_local_window is None)
     regions: list[tuple[str, tuple[int, ...], torch.dtype]] = []
     for block in config.blocks:
         if block.is_gdp:
@@ -151,9 +158,14 @@ def continuation_layout(
                     torch.float32,
                 )
             )
-    for name, shape in page_specs(config, shard, include_mtp=include_mtp):
+    for name, shape in page_specs(config, shard, include_mtp=include_mtp_pages):
         region_shape = (2, *shape) if (mtp_trailing_pages and name.startswith("mtp.")) else shape
         regions.append((name, region_shape, torch.uint8))
+    if include_donor_indices:
+        regions.append(("donor_selected_positions", (config.dsa.topk,), torch.int32))
+    if mtp_local_window is not None:
+        regions.append(("local_mtp_k", (mtp_local_window, config.head_dim), torch.bfloat16))
+        regions.append(("local_mtp_v", (mtp_local_window, config.head_dim), torch.bfloat16))
     regions.append(("last_hidden", (config.dim,), torch.bfloat16))
     regions.append(("consumed_tokens", (1,), torch.int64))
     return StateLayout.from_specs(regions)
@@ -188,8 +200,11 @@ class Mistral5StatePool(PagedStateStorage):
     config: Mistral5Config
     shard: TensorParallelShard | None
     speculative_tokens: int
-    include_mtp: bool
+    include_mtp_pages: bool
     mtp_trailing_pages: bool = False
+    page_tokens: int = PAGE_TOKENS
+    include_donor_indices: bool = False
+    mtp_local_window: int | None = None
 
     @classmethod
     def for_model(
@@ -203,17 +218,25 @@ class Mistral5StatePool(PagedStateStorage):
         speculative_tokens: int = 0,
         include_mtp: bool = False,
         mtp_trailing_pages: bool = False,
+        page_tokens: int = PAGE_TOKENS,
+        include_donor_indices: bool = False,
+        mtp_local_window: int | None = None,
         **kwargs,
     ) -> Mistral5StatePool:
-        """Allocate continuation rows and 64-token KV/indexer pages for ``config``."""
+        """Allocate continuation rows and KV/indexer pages for ``config``."""
+        if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_TOKENS != 0:
+            raise ValueError(f"Mistral5StatePool page_tokens must be a positive multiple of {PAGE_TOKENS}, got {page_tokens!r}")
+        include_mtp_pages = bool(include_mtp and mtp_local_window is None)
         layout = continuation_layout(
             config,
             shard,
             speculative_tokens=speculative_tokens,
             include_mtp=include_mtp,
-            mtp_trailing_pages=mtp_trailing_pages,
+            mtp_trailing_pages=mtp_trailing_pages and include_mtp_pages,
+            include_donor_indices=include_donor_indices,
+            mtp_local_window=mtp_local_window,
         )
-        specs = tuple(page_specs(config, shard, include_mtp=include_mtp))
+        specs = tuple(page_specs(config, shard, include_mtp=include_mtp_pages))
         backing = PagedStateStorage.allocate(layout, specs, slots, pages, device, **kwargs)
         return cls(
             backing=backing.backing,
@@ -224,8 +247,11 @@ class Mistral5StatePool(PagedStateStorage):
             config=config,
             shard=shard,
             speculative_tokens=speculative_tokens,
-            include_mtp=include_mtp,
-            mtp_trailing_pages=bool(mtp_trailing_pages),
+            include_mtp_pages=include_mtp_pages,
+            mtp_trailing_pages=bool(mtp_trailing_pages and include_mtp_pages),
+            page_tokens=page_tokens,
+            include_donor_indices=bool(include_donor_indices),
+            mtp_local_window=mtp_local_window,
         )
 
     def target_partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
@@ -252,6 +278,24 @@ class Mistral5StatePool(PagedStateStorage):
     @property
     def consumed_tokens(self) -> torch.Tensor:
         return self.region("consumed_tokens")
+
+    @property
+    def donor_selected_positions(self) -> torch.Tensor:
+        if not self.include_donor_indices:
+            raise ValueError(
+                "donor_selected_positions requires a Mistral5StatePool allocated with include_donor_indices=True"
+            )
+        return self.region("donor_selected_positions")
+
+    @property
+    def has_local_mtp(self) -> bool:
+        """Return True when MTP KV is stored in fixed per-slot local ring buffers."""
+        return self.mtp_local_window is not None
+
+    def local_mtp_kv(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.mtp_local_window is None:
+            raise ValueError("local_mtp_kv requires a Mistral5StatePool allocated with mtp_local_window")
+        return self.region("local_mtp_k"), self.region("local_mtp_v")
 
     def gdp(self, block_idx: int) -> GDPState:
         """Return convolution and recurrent state views for GDP block ``block_idx``."""
@@ -338,7 +382,7 @@ class Mistral5StatePool(PagedStateStorage):
 
     def mtp(self) -> SparseMQACacheView:
         """Return typed paged KV and DSA cache views for the MTP speculative drafter."""
-        if not self.include_mtp or self.config.mtp is None:
+        if not self.include_mtp_pages or self.config.mtp is None:
             raise ValueError("MTP storage was not allocated in this Mistral5StatePool")
         mtp_dsa = self.config.mtp.dsa if self.config.mtp.dsa is not None else self.config.dsa
         return self._sparse_view(
@@ -371,8 +415,9 @@ class Mistral5StatePool(PagedStateStorage):
         draft_page_tables: torch.Tensor | None,
         snapshot: bool,
     ) -> None:
-        if consumed > 0 and consumed % PAGE_TOKENS != 0:
-            logical_page = consumed // PAGE_TOKENS
+        pt = self.page_tokens
+        if consumed > 0 and consumed % pt != 0:
+            logical_page = consumed // pt
             physical_page = self._lookup_physical_page(page_tables, idx, logical_page, "target")
             for name, page_plane in self.target_partial_pages():
                 if snapshot:
@@ -384,8 +429,8 @@ class Mistral5StatePool(PagedStateStorage):
         if self.mtp_trailing_pages:
             # Match PreparedStateTransfer's shifted two-page trailing draft contract.
             for part in (0, 1):
-                logical = consumed // PAGE_TOKENS + part - 1
-                active = consumed > 1 and logical >= 0 and (part == 0 or consumed % PAGE_TOKENS >= 2)
+                logical = consumed // pt + part - 1
+                active = consumed > 1 and logical >= 0 and (part == 0 or consumed % pt >= 2)
                 if not active:
                     continue
                 physical_page = self._lookup_physical_page(draft_page_tables, idx, logical, "draft")
@@ -396,8 +441,8 @@ class Mistral5StatePool(PagedStateStorage):
                         page_plane[physical_page].copy_(self.region(name)[saved_slot, part])
         else:
             draft_consumed = consumed - 1
-            if draft_consumed > 0 and draft_consumed % PAGE_TOKENS != 0:
-                logical = draft_consumed // PAGE_TOKENS
+            if draft_consumed > 0 and draft_consumed % pt != 0:
+                logical = draft_consumed // pt
                 physical_page = self._lookup_physical_page(draft_page_tables, idx, logical, "draft")
                 for name, page_plane in self.draft_pages():
                     if snapshot:
@@ -441,7 +486,7 @@ class Mistral5StatePool(PagedStateStorage):
         if (page_tables is None) != (consumed_list is None):
             raise ValueError("page_tables and consumed_tokens must be provided together")
         if draft_page_tables is not None:
-            if not self.include_mtp:
+            if not self.include_mtp_pages:
                 raise ValueError("draft_page_tables requires a Mistral5StatePool allocated with include_mtp=True")
             if page_tables is None or consumed_list is None:
                 raise ValueError("draft_page_tables requires page_tables and consumed_tokens")
@@ -499,7 +544,7 @@ class Mistral5StatePool(PagedStateStorage):
         if (page_tables is None) != (consumed_list is None):
             raise ValueError("page_tables and consumed_tokens must be provided together")
         if draft_page_tables is not None:
-            if not self.include_mtp:
+            if not self.include_mtp_pages:
                 raise ValueError("draft_page_tables requires a Mistral5StatePool allocated with include_mtp=True")
             if page_tables is None or consumed_list is None:
                 raise ValueError("draft_page_tables requires page_tables and consumed_tokens")

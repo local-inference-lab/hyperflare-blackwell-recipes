@@ -55,7 +55,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
-from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
+from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC, QWEN_VIDEO_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.declaration import SamplingDefaults
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
@@ -78,7 +78,7 @@ from .decoder import PreparedDecoder, Scratch
 from .frontend import chat_template_asset, chat_template_patch
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .vision_state import (
-    FEATURES, IMAGE_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
+    FEATURES, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
 )
 from .weights import ModelWeights
 from .dflash import SpeculativePreparation
@@ -439,7 +439,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                 max(config.prefill_chunk_size, config.mixed_max_tokens), device
             )
             vision_state = VisionState(inputs, vision_prefill, requests, image_token=IMAGE_TOKEN_ID,
-                features=FEATURES, hidden=weights.config.hidden, image_slots=config.image_concurrency)
+                video_token=VIDEO_TOKEN_ID, features=FEATURES, hidden=weights.config.hidden,
+                image_slots=config.image_concurrency)
         buffers = dict(inputs.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -710,10 +711,13 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
         stream=stream, pool=graph_pool, collective=None, coordinator=coordinator,
         compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
         retain_graphs=config.retain_graphs, materialize=pool.clear_for_preparation, warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
         compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot", "vision"))
     for study in studies.values():
         study.capture(session=session, device=device, stream=stream, pool=graph_pool,
@@ -743,7 +747,12 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     from tokenizers import Tokenizer
     tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
     eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
-    frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None)
+    frontend = prepare_frontend(
+        snapshot,
+        eos_token_ids=eos_ids,
+        image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None,
+        video_spec=QWEN_VIDEO_SPEC if patches else None,
+    )
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,

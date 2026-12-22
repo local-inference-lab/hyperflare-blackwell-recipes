@@ -1004,6 +1004,24 @@ def _model_page_tokens(prepared: Any) -> int:
     return 64
 
 
+def _is_nemotron_parse_vision_layout(prepared: Any) -> bool:
+    """Return True when ``model_contract.frontend.image_layout`` is ``NEMOTRON_PARSE_IMAGE_LAYOUT``."""
+    server_config = getattr(prepared, "server_config", None)
+    if not isinstance(server_config, Mapping):
+        return False
+    mc = server_config.get("model_contract")
+    if not isinstance(mc, Mapping):
+        return False
+    frontend = mc.get("frontend")
+    if not isinstance(frontend, Mapping):
+        return False
+    layout = frontend.get("image_layout")
+    from ignition.preparation import runtime_core_pb2 as p
+
+    np_layout = getattr(p, "NEMOTRON_PARSE_IMAGE_LAYOUT", None)
+    return (np_layout is not None and layout == np_layout) or layout == "NEMOTRON_PARSE_IMAGE_LAYOUT"
+
+
 def _init_contract_inputs(
     prepared: Any,
     init_graph_name: str | None,
@@ -1222,11 +1240,20 @@ def _stage_active_graph_workload(
                 submission_sequence=2,
             )
             _run_bootstrap(prefill_graph)
+        packed_cap = int(getattr(sig, "packed_token_capacity", 0) or 0)
+        spec_limit = max(int(getattr(sig, "token_capacity", 1)), 1)
+        if packed_cap > 0:
+            spec_limit = min(spec_limit, packed_cap)
+        spec_query_length = (
+            spec_limit
+            if kind == "speculative" and "query_lengths" in (getattr(sig, "inputs", ()) or ())
+            else 0
+        )
         _stage_sequence_rows(
             buffers,
             slot=0,
             generation=1,
-            query_length=0,
+            query_length=spec_query_length,
             sample_enabled=True,
             num_pages=2,
             submission_sequence=3,
@@ -1362,6 +1389,7 @@ def _stage_active_graph_workload(
             if pixels is not None and pixels.ndim >= 1:
                 patch_cap = min(patch_cap, pixels.shape[0])
             active_patches = max(4, min(16, (patch_cap // 4) * 4))
+            is_nemotron_parse_vision = _is_nemotron_parse_vision_layout(prepared)
             _set_scalar(buffers, "frame_index", 0)
             _set_scalar(buffers, "submission_sequence", 2)
             _set_scalar(buffers, "vision_slot", 0)
@@ -1369,17 +1397,28 @@ def _stage_active_graph_workload(
             _set_scalar(buffers, "vision_feature_slot", 0)
             _set_scalar(buffers, "vision_feature_offset", 0)
             _set_scalar(buffers, "vision_num_patches", active_patches)
-            _set_scalar(buffers, "vision_num_features", active_patches // 4)
+            _set_scalar(
+                buffers,
+                "vision_num_features",
+                active_patches // 4 + (1 if is_nemotron_parse_vision else 0),
+            )
             cu = buffers.get("vision_cu_seqlens")
             if cu is not None and cu.numel() >= 2:
                 cu.zero_()
-                cu[1] = active_patches
+                cu[1] = active_patches + (10 if is_nemotron_parse_vision else 0)
             if pixels is not None and pixels.shape[0] >= active_patches:
                 pixels.zero_()
                 pixels[:active_patches].fill_(0.25)
             pos_ids = buffers.get("vision_position_ids")
             if pos_ids is not None:
                 pos_ids.zero_()
+                if is_nemotron_parse_vision and pos_ids.shape == (2, 2):
+                    w_pad = 64
+                    h_pad = (active_patches // 4) * 16
+                    pos_ids[0, 0] = h_pad
+                    pos_ids[0, 1] = w_pad
+                    pos_ids[1, 0] = h_pad
+                    pos_ids[1, 1] = w_pad
             interp_idx = buffers.get("vision_interpolation_indices")
             if interp_idx is not None:
                 interp_idx.zero_()

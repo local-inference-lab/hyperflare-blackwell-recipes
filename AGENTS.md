@@ -6,11 +6,13 @@ fixtures, numerical references, qualification drivers, and model test suites for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 Repository layout:
 
-- `hyperflare_recipes/recipes/`: 21 official model recipes across 18 packages
-  (`deepseek4`, `deepseek41`, `ergo`, `ergo_parallax`, `gemma4`, `glm53`,
-  `inkling2` including `inkling2_mini`, `inkling2_parallax`, `kimi3`, `kimi31`,
-  `mimo_v2`, `minimax_m3`, `mistral5`, `muse_spark`, `nemotron_h`, `qwen38`
-  including `qwen4_35b`, `qwen38_dense` including `qwen35_dense` and `qwen35_08b`, `step5`).
+- `hyperflare_recipes/recipes/`: 26 official model recipes across 22 packages
+  (`deepseek4`, `deepseek41`, `dots_ocr`, `ergo`, `ergo_parallax`, `gemma4`,
+  `glm53`, `inkling2` including `inkling2_mini`, `inkling2_parallax`, `kimi3`,
+  `kimi31`, `mimo_v2`, `minimax_m3`, `mistral5`, `muse_glimmer`, `muse_spark`,
+  `nemotron_h`, `nemotron_parse`, `ovis_ocr3`,
+  `qwen38` including `qwen4_35b`, `qwen38_dense` including `qwen35_dense` and
+  `qwen35_08b`, `step5`).
 - `hyperflare_recipes/components/`: reusable b12x, Triton, and CUDA model blocks
   and collective wrappers (independent of any rigid model framework).
 - `hyperflare_recipes/parameters.py`, `hyperflare_recipes/cli.py`: shared
@@ -115,6 +117,16 @@ documentation.
     CLI flags ([CLI design](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md)).
     Test variables (such as `FLARE_RUN_CUDA_TESTS`) must not alter code under
     test.
+  - Cooperative kernels must tolerate Helios runtime grid clamping
+    (`COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`), deriving worker or
+    producer-consumer splits from `gridDim`/`tl.num_programs` and recording only
+    their true minimum SM floor in `min_compute_sms` so cores exported on larger
+    SKUs load on smaller-SM SKUs and CUDA Green Context partitions. Reserve
+    `COOPERATIVE_GRID_POLICY_FIXED` strictly for algorithms that cannot tolerate
+    grid reduction; see
+    [cooperative kernels and SM-count portability](docs/model-development.md#reusable-model-components)
+    for the `ignition.runtime_patches.static_triton` registration helpers and
+    clamped-grid verification requirements.
 
 ## CUDA kernel and model optimization authorship
 

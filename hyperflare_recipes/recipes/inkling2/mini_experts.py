@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
 def expert_format(precision, layer):
@@ -31,7 +32,7 @@ def expert_format(precision, layer):
     return formats[0]
 
 
-@weight_container(("w13", "s13", "g13", "w2", "s2", "g2"))
+@weight_container(("w13", "s13", "g13", "w2", "s2", "g2", "s13_exc", "s13_slab_offsets", "s2_exc", "s2_slab_offsets"))
 @dataclass(frozen=True)
 class MiniExperts:
     w13: torch.Tensor
@@ -41,29 +42,67 @@ class MiniExperts:
     s2: torch.Tensor
     g2: torch.Tensor
     nvfp4: bool
+    s13_exc: torch.Tensor | None = None
+    s13_slab_offsets: torch.Tensor | None = None
+    s2_exc: torch.Tensor | None = None
+    s2_slab_offsets: torch.Tensor | None = None
+    s13_prepared: object | None = None
+    s2_prepared: object | None = None
 
 
-def load_experts(loader, layer, *, shard):
+def load_experts(loader, layer, *, shard, scale_compression=None):
     from ignition.preparation.persistent import persistent_copy
 
     # Per-token maxima cover the complete intermediate vector. Partitioning
     # intermediate channels would change the quantizer without a global maximum.
     if shard.world_size != 1:
         raise ValueError("Mini expert loading requires one rank to preserve per-token activation scales")
+    if scale_compression not in (None, "csf"):
+        raise ValueError(f"unsupported Inkling-2-Mini expert scale compression: {scale_compression!r}")
     fmt = expert_format(loader.config.quantization, layer)
     c = loader.config.text
     prefix = f"model.llm.layers.{layer}.mlp.experts."
     pack, block = (2, 16) if fmt == "nvfp4" else (1, 32)
+    use_csf = fmt == "nvfp4" and scale_compression == "csf"
     values = []
+    csf_extras = []
+    prepared_scales = []
     for projection, n, k in (("w13", 2 * c.intermediate, c.hidden), ("w2", c.hidden, c.intermediate)):
         weight = loader.load_tensor(prefix + projection + "_weight")
-        scale = loader.load_tensor(prefix + projection + "_weight_scale")
+        scale = loader.load_tensor(prefix + projection + "_weight_scale", temporary=use_csf)
         if weight.shape != (c.experts, n, k // pack) or scale.shape != (c.experts, n, k // block):
             raise ValueError(f"{prefix}{projection} has invalid expert storage geometry")
         if weight.dtype != (torch.uint8 if fmt == "nvfp4" else torch.float8_e4m3fn):
             raise ValueError(f"{prefix}{projection} has invalid weight storage dtype")
         if scale.dtype != (torch.float8_e4m3fn if fmt == "nvfp4" else torch.uint8):
             raise ValueError(f"{prefix}{projection} has invalid scale storage dtype")
+        prepared_scale = None
+        if use_csf:
+            from b12x.moe import situ_moe
+            from b12x.quantization import encode_csf_source
+
+            csf = encode_csf_source(scale.view(torch.uint8), quantization="nvfp4")
+            prepared = situ_moe.prepare_csf_scales(csf)
+            scale = persistent_copy(prepared.fixed)
+            exc = persistent_copy(prepared.exceptions)
+            slab_offsets = persistent_copy(prepared.slab_offsets)
+            # Compressed fixed planes and exception records hold numeric payloads/offsets, not device pointers.
+            record_numeric_tensor(scale)
+            record_numeric_tensor(exc)
+            record_numeric_tensor(slab_offsets)
+            prepared_scale = situ_moe.PreparedCsfScales(
+                fixed=scale,
+                exceptions=exc,
+                slab_offsets=slab_offsets,
+                num_experts=c.experts,
+                rows=n,
+                cols=k // block,
+            )
+            csf_extras.extend((exc, slab_offsets))
+        elif fmt == "mxfp8":
+            from b12x.moe import situ_moe
+
+            prepared_scale = situ_moe.prepare_mxfp8_scale(scale, num_experts=c.experts, rows=n, k=k)
         if fmt == "nvfp4":
             amax = loader.load_tensor(prefix + projection + "_weight_amax", temporary=True)
             denominator = loader.load_tensor(prefix + projection + "_weight_outer_scale_denominator", temporary=True)
@@ -78,4 +117,11 @@ def load_experts(loader, layer, *, shard):
         else:
             gain = persistent_copy(torch.ones(c.experts, device=loader.device, dtype=torch.float32))
         values.extend((weight, scale, gain))
-    return MiniExperts(*values, nvfp4=fmt == "nvfp4")
+        prepared_scales.append(prepared_scale)
+    if use_csf:
+        return MiniExperts(*values, nvfp4=True,
+                           s13_exc=csf_extras[0], s13_slab_offsets=csf_extras[1],
+                           s2_exc=csf_extras[2], s2_slab_offsets=csf_extras[3],
+                           s13_prepared=prepared_scales[0], s2_prepared=prepared_scales[1])
+    return MiniExperts(*values, nvfp4=fmt == "nvfp4",
+                       s13_prepared=prepared_scales[0], s2_prepared=prepared_scales[1])

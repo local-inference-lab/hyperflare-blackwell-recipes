@@ -32,6 +32,35 @@ def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
     return scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
 
 
+def ensure_persistent_flags(projection) -> torch.Tensor | None:
+    """Return a projection's dedicated persistent split-K flags buffer, finalizing if its plan is prepared."""
+    flags = getattr(projection, "persistent_flags", None)
+    if flags is not None:
+        return flags
+    plan = getattr(projection, "plan", None)
+    if getattr(plan, "prepared", None) is None and getattr(plan, "_prepared", None) is None:
+        return None
+    finalize = getattr(projection, "_finalize_persistent_flags", None)
+    if callable(finalize):
+        finalize()
+    return getattr(projection, "persistent_flags", None)
+
+
+def pack_persistent_flags(
+    flags: list[torch.Tensor | None] | tuple[torch.Tensor | None, ...],
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Pack optional per-step persistent flag tensors into a dense tensor list and index map (-1 for None)."""
+    tensors: list[torch.Tensor] = []
+    indices: list[int] = []
+    for item in flags:
+        if item is None:
+            indices.append(-1)
+        else:
+            indices.append(len(tensors))
+            tensors.append(item)
+    return tensors, indices
+
+
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
                        bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""
@@ -229,6 +258,7 @@ class UnquantizedProjection:
         self.alpha = float(alpha)
         self._device = source.device
         self.persistent_flags: torch.Tensor | None = None
+        self._persistent_flags_finalized: bool = False
         # FlashInfer's GEMMs read and write contiguous rows; column slices of wider rows keep b12x's GEMV.
         rows = source.numel() // source.shape[-1]
         self.dense = (sm103_projection.is_sm103(source.device) and bias is None and self.alpha == 1.0
@@ -250,23 +280,59 @@ class UnquantizedProjection:
             return
         # One launch for the bounded wide-output/short-inner route: the
         # vocabulary correction of the proposal step streams the folded head
-        # once per launch, where b12x's one-column-per-CTA plan leaves each CTA
-        # nearly empty; see `decode_gemv` for the measured comparison. Every
-        # other projection stays on b12x's plan.
+        # once per launch, where b12x's default one-column-per-CTA plan leaves
+        # each CTA nearly empty; see `decode_gemv` for the measured comparison.
+        # SM120 always enters this route (preserving its fixed default under
+        # `--autotune-effort off`); SM121 enters only when autotuning is active
+        # so `--autotune-effort off` stays on b12x's plan unchanged.
         self.fused = (
             self.alpha == 1.0
             and plan_override is None
             and decode_gemv.decode_gemv_supported(source, weight, output, bias)
+            and decode_gemv.decode_gemv_route_enabled(source.device, session)
         )
         if self.fused:
-            self.weight, self.bias, self.output, self.plan = weight, bias, output, None
-            self.grid = decode_gemv.decode_gemv_grid(output.shape[1])
-            self.options = decode_gemv.decode_gemv_options(source.shape[0], source.shape[1],
-                                                           output.shape[1], bias)
-            self._program = prepare_triton(
-                decode_gemv._decode_gemv,
-                (source, weight, output, output if bias is None else bias),
-                self.grid, **self.options).compiled
+            self.weight, self.bias, self.output = weight, bias, output
+            self.query = decode_gemv.DecodeGemvQuery(
+                rows=int(source.shape[0]),
+                in_features=int(source.shape[1]),
+                out_features=int(output.shape[1]),
+                has_bias=bias is not None,
+            )
+            self.plan = decode_gemv.decode_gemv_plan(self.query, source.device)
+            self._apply_decode_gemv_tactic(decode_gemv.DEFAULT_TRITON_TACTIC, program=None)
+
+            def _prepare_decode_call(state):
+                return PreparedCall(run=lambda: state.run(source, weight, output, bias))
+
+            def _benchmark_decode_call(state, *, inputs):
+                operands = inputs()
+                return PreparedCall(
+                    run=lambda: state.run(operands.source, weight, operands.output, bias),
+                    produce=operands.produce,
+                    output=operands.output,
+                    owners=(operands, weight, bias),
+                )
+
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=_prepare_decode_call,
+                        benchmark_call=partial(
+                            _benchmark_decode_call,
+                            inputs=input_factory(
+                                source,
+                                output,
+                                storage=getattr(session, "benchmark_storage", None),
+                                session=session,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            register_finalizer(session, self._finalize_decode_gemv)
             return
         query_extra = {"alpha": self.alpha} if self.alpha != 1.0 else {}
         query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias, **query_extra)
@@ -297,22 +363,27 @@ class UnquantizedProjection:
     def _finalize_persistent_flags(self) -> None:
         """Allocate a dedicated per-instance pre-zeroed persistent flags buffer for split-K TC-GEMV."""
         if (
-            self.dense
+            getattr(self, "_persistent_flags_finalized", False)
+            or self.dense
             or self.fused
-            or self.persistent_flags is not None
-            or self._device.type != "cuda"
+            or getattr(self, "persistent_flags", None) is not None
         ):
+            return
+        device = getattr(self, "_device", None)
+        if device is None or device.type != "cuda":
             return
         from b12x.preparation.types import require_prepared
         from ignition.preparation.persistent import persistent_zeros
 
-        state = require_prepared(self.plan, "gemm.bf16_gemv", self._device)
-        nbytes = int(getattr(state, "persistent_flags_bytes", 0))
+        state = require_prepared(self.plan, "gemm.bf16_gemv", device)
+        nbytes = int(getattr(state, "persistent_flags_bytes", 0) or 0)
         if nbytes <= 0:
+            self._persistent_flags_finalized = True
             return
         if nbytes % 4 != 0:
             raise ValueError(f"persistent_flags_bytes must be a multiple of 4, got {nbytes}")
-        self.persistent_flags = persistent_zeros((nbytes // 4,), torch.uint32, self._device)
+        self.persistent_flags = persistent_zeros((nbytes // 4,), torch.uint32, device)
+        self._persistent_flags_finalized = True
 
     def functional(self, *, session, release_weight=False):
         """Allocate the selected projection's output inside each forward."""
@@ -323,9 +394,34 @@ class UnquantizedProjection:
             register_finalizer(session, lambda: setattr(self, "weight", None))
         return self
 
+    def _apply_decode_gemv_tactic(self, tactic: tuple, *, program=None) -> None:
+        self.tactic = tactic
+        kernel, grid, options = decode_gemv.decode_gemv_kernel_and_schedule(self.query, tactic)
+        if kernel is None:
+            self.grid = None
+            self.options = None
+            self._program = None
+            return
+        self.grid = grid
+        self.options = options
+        self._program = program
+
+    def _finalize_decode_gemv(self) -> None:
+        if not self.fused or self.plan is None:
+            return
+        prepared = getattr(self.plan, "prepared", None) or getattr(self.plan, "_prepared", None)
+        if prepared is None:
+            return
+        state = getattr(prepared, "state", None)
+        if state is None:
+            return
+        self._apply_decode_gemv_tactic(state.tactic, program=state.program)
+
     def __getstate__(self):
         state = dict(self.__dict__)
         state.pop("_program", None)
+        if state.get("fused"):
+            state["plan"] = None
         return state
 
     def allocate(self, device):
@@ -340,33 +436,70 @@ class UnquantizedProjection:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
             return output
         if self.fused:
-            expected_source = (self.options["ROWS"], self.options["K"])
+            tracing = torch.compiler.is_compiling() or get_proxy_mode() is not None
+            align = decode_gemv.POINTER_ALIGNMENT
+            expected_source = (self.query.rows, self.query.in_features)
+            expected_output = (self.query.rows, self.query.out_features)
+            expected_weight = (self.query.out_features, self.query.in_features)
             if (source.shape != expected_source or source.dtype is not torch.bfloat16
-                    or source.device != output.device or not source.is_contiguous()):
+                    or source.device != output.device or not source.is_contiguous()
+                    or (not tracing and source.data_ptr() % align != 0)):
                 raise ValueError(
-                    f"decode_gemv expected contiguous bf16 source of shape {expected_source} "
-                    f"on {output.device}, got {tuple(source.shape)} {source.dtype} on {source.device}"
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 source of shape "
+                    f"{expected_source} on {output.device}, got {tuple(source.shape)} "
+                    f"{source.dtype} on {source.device}"
+                )
+            if (output.shape != expected_output or output.dtype is not torch.bfloat16
+                    or not output.is_contiguous()
+                    or (not tracing and output.data_ptr() % align != 0)):
+                raise ValueError(
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 output of shape "
+                    f"{expected_output} on {output.device}, got {tuple(output.shape)} "
+                    f"{output.dtype} on {output.device}"
+                )
+            if (self.bias is None or self.bias.shape != (self.query.out_features,)
+                    or self.bias.dtype is not torch.bfloat16
+                    or self.bias.device != output.device or not self.bias.is_contiguous()
+                    or (not tracing and self.bias.data_ptr() % align != 0)):
+                raise ValueError(
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 bias of shape "
+                    f"{(self.query.out_features,)} on {output.device}"
                 )
             if weight is not None:
-                expected_weight = (self.options["N"], self.options["K"])
                 if (rhs.shape != expected_weight or rhs.dtype is not torch.bfloat16
-                        or rhs.device != output.device or not rhs.is_contiguous()):
+                        or rhs.device != output.device or not rhs.is_contiguous()
+                        or (not tracing and rhs.data_ptr() % align != 0)):
                     raise ValueError(
-                        f"decode_gemv expected contiguous bf16 weight of shape {expected_weight} "
-                        f"on {output.device}, got {tuple(rhs.shape)} {rhs.dtype} on {rhs.device}"
+                        f"decode_gemv expected contiguous {align}-byte aligned bf16 weight of shape "
+                        f"{expected_weight} on {output.device}, got {tuple(rhs.shape)} "
+                        f"{rhs.dtype} on {rhs.device}"
                     )
-            args = (source, rhs, output, output if self.bias is None else self.bias)
+            backend = str(self.tactic[0])
+            if backend == "torch":
+                torch.addmm(self.bias, source, rhs.T, beta=1.0, alpha=1.0, out=output)
+                return output
+            kernel = (
+                decode_gemv._decode_gemv_vec
+                if backend == "triton_vec"
+                else decode_gemv._decode_gemv
+            )
+            args = (source, rhs, output, self.bias)
             # Compiled forwards trace the kernel, never the process-local handle.
-            if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-                launch_triton(decode_gemv._decode_gemv, None, args, self.grid, **self.options)
+            if tracing:
+                launch_triton(kernel, None, args, self.grid, **self.options)
             else:
                 program = getattr(self, "_program", None)
                 if program is None:
+                    if source.is_cuda and torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "decode_gemv cannot lazily compile during CUDA graph capture; "
+                            "tune and finalize the preparation session before capture"
+                        )
                     program = prepare_triton(
-                        decode_gemv._decode_gemv, args, self.grid, **self.options
+                        kernel, args, self.grid, **self.options
                     ).compiled
                     self._program = program
-                launch_triton(decode_gemv._decode_gemv, program, args, self.grid, **self.options)
+                launch_triton(kernel, program, args, self.grid, **self.options)
             return output
         extra = {}
         if getattr(self, "persistent_flags", None) is not None:
@@ -470,6 +603,9 @@ class QuantizedProjection:
 
         self.weight = weight
         self.output = output
+        self._device = source.device
+        self.persistent_flags: torch.Tensor | None = None
+        self._persistent_flags_finalized: bool = False
         self.activation_scale = (
             getattr(weight, "activation_global_scale", None)
             if activation_scale is None
@@ -643,7 +779,7 @@ class QuantizedProjection:
         self.parts = values, scales, gain
         # Packing can replace the checkpoint storage, including integer payloads
         # and byte-encoded scales. Their bits must not become export dependencies.
-        planes = (*self.parts, self.activation_scale)
+        planes = (*self.parts, self.activation_scale, self.bias)
         if isinstance(weight, MXFP8LinearWeight):
             planes += (weight.weight.scale_rows, weight.weight.values_tiled)
         for tensor in planes:
@@ -657,9 +793,20 @@ class QuantizedProjection:
 
         def prepare(state):
             storage = selected_workspace(state.required_workspace)
-            return PreparedCall(run=lambda: state.run(source, values, scales, gain,
-                                                       out=output, workspace=storage, activation_scale=self.activation_scale),
-                                owners=prime_owners(workspace, storage) if storage is not None else ())
+            owners = prime_owners(workspace, storage) if storage is not None else ()
+
+            def _run():
+                call_extra = {}
+                flags = gemm_fixtures.candidate_flags(state, source.device)
+                if flags is not None:
+                    call_extra["flags"] = flags
+                return state.run(
+                    source, values, scales, gain,
+                    out=output, workspace=storage,
+                    activation_scale=self.activation_scale, **call_extra,
+                )
+
+            return PreparedCall(run=_run, owners=owners)
 
         declare(session, (self.plan.request(
             name=name,
@@ -671,6 +818,37 @@ class QuantizedProjection:
                 selected_workspace=selected_workspace),
         ),))
         register_finalizer(session, lambda: setattr(self, "workspace", selected_workspace()), workspace=workspace)
+        if not self.sm103:
+            register_finalizer(session, self._finalize_persistent_flags)
+
+    def _finalize_persistent_flags(self) -> None:
+        """Allocate a dedicated per-instance pre-zeroed persistent flags buffer for split-K TC-GEMV."""
+        if (
+            getattr(self, "_persistent_flags_finalized", False)
+            or getattr(self, "sm103", False)
+            or getattr(self, "encoded", None) is not None
+            or getattr(self, "encoded_layout", None) is not None
+            or getattr(self, "persistent_flags", None) is not None
+        ):
+            return
+        device = getattr(self, "_device", None)
+        if device is None or device.type != "cuda":
+            return
+        if not hasattr(blockscaled, "allocate_persistent_flags"):
+            self._persistent_flags_finalized = True
+            return
+        from b12x.preparation.types import require_prepared
+        from ignition.preparation.persistent import persistent_zeros
+
+        state = require_prepared(self.plan, "gemm.blockscaled_precision", device)
+        nbytes = int(getattr(state, "persistent_flags_bytes", 0) or 0)
+        if nbytes <= 0:
+            self._persistent_flags_finalized = True
+            return
+        if nbytes % 4 != 0:
+            raise ValueError(f"persistent_flags_bytes must be a multiple of 4, got {nbytes}")
+        self.persistent_flags = persistent_zeros((nbytes // 4,), torch.uint32, device)
+        self._persistent_flags_finalized = True
 
     def functional(self, *, session, release_weight=False):
         """Keep selected plans while moving private storage into the forward.
@@ -779,10 +957,15 @@ class QuantizedProjection:
             torch.ops.flare.sm103_packed_out(source, values, scales, gain, output, workspace,
                                              self.plan.handle)
         else:
+            extra = {}
             activation_scale = getattr(self, "activation_scale", None)
+            if activation_scale is not None:
+                extra["activation_global_scale"] = activation_scale
+            persistent_flags = getattr(self, "persistent_flags", None)
+            if persistent_flags is not None:
+                extra["flags"] = persistent_flags
             blockscaled.mm(source, self.weight if weight is None else weight,
-                           out=output, plan=self.plan, workspace=workspace,
-                           **({} if activation_scale is None else {"activation_global_scale": activation_scale}))
+                           out=output, plan=self.plan, workspace=workspace, **extra)
         if self.bias is not None:
             output.add_(self.bias)
         return output
@@ -907,20 +1090,20 @@ def _fake_sm103_bmm_out(source, weight, out):
     pass
 
 
-@torch.library.custom_op("flare::parallel_mx_projections", mutates_args=("outputs", "workspaces"))
-def _parallel_mx_projections(
-    source: torch.Tensor, values: list[torch.Tensor], scales: list[torch.Tensor],
-    outputs: list[torch.Tensor], workspaces: list[torch.Tensor],
-    plans: list[int], auxiliary_stream: int, join: bool = True,
+def _run_parallel_mx_projections(
+    source, values, scales, outputs, workspaces, plans, auxiliary_stream, join=True,
+    flags=(), flag_indices=None,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
 
     def project(index):
+        step_flags = None if not flag_indices or flag_indices[index] < 0 else flags[flag_indices[index]]
+        packed_extra = {} if step_flags is None else {"flags": step_flags}
         sm103_projection.packed_out_workspace(
             source, values[index], scales[index], None, None, outputs[index],
-            workspaces[index], "none", None, plans[index], "any")
+            workspaces[index], "none", None, plans[index], "any", **packed_extra)
 
     with torch.cuda.stream(auxiliary):
         project(1)
@@ -929,8 +1112,38 @@ def _parallel_mx_projections(
         main.wait_stream(auxiliary)
 
 
+@torch.library.custom_op("flare::parallel_mx_projections", mutates_args=("outputs", "workspaces"))
+def _parallel_mx_projections(
+    source: torch.Tensor, values: list[torch.Tensor], scales: list[torch.Tensor],
+    outputs: list[torch.Tensor], workspaces: list[torch.Tensor],
+    plans: list[int], auxiliary_stream: int, join: bool = True,
+) -> None:
+    _run_parallel_mx_projections(
+        source, values, scales, outputs, workspaces, plans, auxiliary_stream, join=join,
+    )
+
+
 @_parallel_mx_projections.register_fake
 def _fake_parallel_mx_projections(source, values, scales, outputs, workspaces, plans, auxiliary_stream, join=True):
+    pass
+
+
+@torch.library.custom_op("flare::parallel_mx_projections_flags", mutates_args=("outputs", "workspaces", "flags"))
+def _parallel_mx_projections_flags(
+    source: torch.Tensor, values: list[torch.Tensor], scales: list[torch.Tensor],
+    outputs: list[torch.Tensor], workspaces: list[torch.Tensor], flags: list[torch.Tensor],
+    flag_indices: list[int], plans: list[int], auxiliary_stream: int, join: bool = True,
+) -> None:
+    _run_parallel_mx_projections(
+        source, values, scales, outputs, workspaces, plans, auxiliary_stream, join=join,
+        flags=flags, flag_indices=flag_indices,
+    )
+
+
+@_parallel_mx_projections_flags.register_fake
+def _fake_parallel_mx_projections_flags(
+    source, values, scales, outputs, workspaces, flags, flag_indices, plans, auxiliary_stream, join=True
+):
     pass
 
 
@@ -968,6 +1181,8 @@ class ParallelProjections:
         workspace.register_parallel(*(projection.plan for projection in self.projections))
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        self.flag_tensors: list[torch.Tensor] = []
+        self.flag_indices: list[int] = []
         register_finalizer(session, self.refresh, workspace=workspace)
 
     def refresh(self):
@@ -977,6 +1192,9 @@ class ParallelProjections:
         self.workspaces = list(self.arena.views(*(
             ((projection.plan.memory_requirements().scratch_nbytes,), torch.uint8)
             for projection in self.projections)))
+        self.flag_tensors, self.flag_indices = pack_persistent_flags(
+            [ensure_persistent_flags(projection) for projection in self.projections]
+        )
 
     def __call__(self, source):
         outputs, workspaces = self.outputs, self.workspaces
@@ -985,8 +1203,15 @@ class ParallelProjections:
                        for shape, stride, dtype in self.output_layouts]
             workspaces = [torch.empty(size, dtype=torch.uint8, device=source.device)
                           for size in self.workspace_sizes]
-        _parallel_mx_projections(source, self.values, self.scales, outputs,
-                                workspaces, self.plans, self.stream_handle)
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _parallel_mx_projections_flags(
+                source, self.values, self.scales, outputs, workspaces,
+                flag_tensors, self.flag_indices, self.plans, self.stream_handle,
+            )
+        else:
+            _parallel_mx_projections(source, self.values, self.scales, outputs,
+                                    workspaces, self.plans, self.stream_handle)
         if self.outputs is None:
             return tuple(outputs)
 
@@ -1015,5 +1240,8 @@ class ParallelProjections:
         self.workspace_sizes = tuple(projection.plan.memory_requirements().scratch_nbytes
                                      for projection in self.projections)
         self.plans = [projection.plan.handle for projection in self.projections]
+        self.flag_tensors, self.flag_indices = pack_persistent_flags(
+            [ensure_persistent_flags(projection) for projection in self.projections]
+        )
         self.workspaces = None
         self.arena = None

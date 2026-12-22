@@ -9,7 +9,7 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(
-    not (os.environ.get("FLARE_RUN_CUDA_TESTS") and torch.cuda.is_available()),
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="set FLARE_RUN_CUDA_TESTS=1 on a CUDA host",
 )
 
@@ -346,5 +346,184 @@ def test_shortlist_topk_logprobs_matches_pytorch_and_captures(rows, local_vocab,
             compiled,
             outputs=(out_u, out_i, out_lp),
             reset=lambda: (out_u.zero_(), out_i.zero_(), out_lp.zero_()),
+            check_determinism=True,
+        )
+
+
+class _ShortlistTopKRunner:
+    def __init__(self, x, vo, ou, oi, *, top_k, vocab):
+        self.x, self.vo, self.ou, self.oi = x, vo, ou, oi
+        self.top_k, self.vocab = top_k, vocab
+
+    def __call__(self):
+        from hyperflare_recipes.components.shortlist_topk import shortlist_topk
+
+        u, i = shortlist_topk(
+            self.x, self.vo, top_k=self.top_k, vocabulary_size=self.vocab,
+            multiplier=1.0, softcap=None, padded=False,
+        )
+        self.ou.copy_(u)
+        self.oi.copy_(i)
+
+
+@torch.no_grad()
+def test_shortlist_topk_sm_relative_stage1_parity_aot_and_cuda_graph(monkeypatch):
+    """Verify SM-relative Stage 1 schedules match FP32 reference, 170-SM baseline, AOT compile, and CUDAGraph replay."""
+    from b12x._lib.utils.device import get_active_sm_count, limit_active_sm_count
+    from hyperflare_recipes.components import shortlist_topk as stk
+    from hyperflare_recipes.components.shortlist_topk import (
+        _plan_stage1,
+        shortlist_topk,
+        shortlist_topk_logprobs,
+    )
+    from ignition.preparation.compilation import compile_forward
+    from tests.components._triton_test_support import (
+        assert_cuda_graph_zero_alloc_replay,
+        compile_and_check_aot_guards,
+    )
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    active_sms = int(get_active_sm_count(device))
+    voff = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    # 1. shortlist_topk: verify single-tile (rows=1), small-batch (rows=7), and streaming (rows=56) schedules
+    # match FP32 reference and are bit-exact across default active SMs, 170-SM baseline, 40-SM, and 32-SM budgets.
+    for rows, vocab, top_k in ((1, 248320, 16), (7, 248320, 16), (56, 248320, 16)):
+        gen = torch.Generator(device=device).manual_seed(20261221 + rows)
+        logits = torch.randn((rows, vocab), generator=gen, dtype=torch.bfloat16, device=device) * 4.0
+        # Inject cross-chunk ties and extremes across 4096 / 16384 / 65536 chunk boundaries.
+        logits[:, 17] = torch.tensor(12.5, dtype=torch.bfloat16, device=device)
+        logits[:, 16384 + 17] = torch.tensor(12.5, dtype=torch.bfloat16, device=device)
+        logits[:, 131072 + 17] = torch.tensor(12.5, dtype=torch.bfloat16, device=device)
+
+        u_def, i_def = shortlist_topk(
+            logits, voff, top_k=top_k, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False,
+        )
+        ref_u, ref_i = _reference_shortlist(
+            logits, voff, top_k=top_k, vocabulary_size=vocab, world_size=1, multiplier=1.0, softcap=None,
+        )
+        expected_scores = _transformed_scores(logits, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False)
+        _assert_shortlist_equivalent(u_def, i_def, ref_u, ref_i, expected_scores=expected_scores)
+
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(stk, "get_active_sm_count", lambda _dev: 170)
+            u_170, i_170 = shortlist_topk(
+                logits, voff, top_k=top_k, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False,
+            )
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(stk, "get_active_sm_count", lambda _dev: 40)
+            u_40, i_40 = shortlist_topk(
+                logits, voff, top_k=top_k, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False,
+            )
+        with limit_active_sm_count(32, device=device):
+            u_32, i_32 = shortlist_topk(
+                logits, voff, top_k=top_k, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False,
+            )
+        torch.cuda.synchronize(device)
+        assert torch.equal(u_def, u_170) and torch.equal(i_def, i_170)
+        assert torch.equal(u_40, u_170) and torch.equal(i_40, i_170)
+        assert torch.equal(u_32, u_170) and torch.equal(i_32, i_170)
+
+    # 2. shortlist_topk_logprobs: bit-exact unary/IDs and tight log-prob parity across 170-SM, default, and 32-SM.
+    for rows, vocab, top_k in ((7, 131072, 20), (56, 131072, 8)):
+        gen = torch.Generator(device=device).manual_seed(20261222 + rows)
+        logits = torch.randn((rows, vocab), generator=gen, dtype=torch.bfloat16, device=device) * 4.0
+        logits[:, 23] = torch.tensor(11.0, dtype=torch.bfloat16, device=device)
+        logits[:, 32768 + 23] = torch.tensor(11.0, dtype=torch.bfloat16, device=device)
+        u_def, i_def, lp_def = shortlist_topk_logprobs(
+            logits, voff, top_k=top_k, vocabulary_size=vocab, padded=False,
+        )
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(stk, "get_active_sm_count", lambda _dev: 170)
+            u_170, i_170, lp_170 = shortlist_topk_logprobs(
+                logits, voff, top_k=top_k, vocabulary_size=vocab, padded=False,
+            )
+        with limit_active_sm_count(32, device=device):
+            u_32, i_32, lp_32 = shortlist_topk_logprobs(
+                logits, voff, top_k=top_k, vocabulary_size=vocab, padded=False,
+            )
+        torch.cuda.synchronize(device)
+        assert torch.equal(u_def, u_170) and torch.equal(i_def, i_170)
+        assert torch.equal(u_32, u_170) and torch.equal(i_32, i_170)
+        torch.testing.assert_close(lp_def, lp_170, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(lp_32, lp_170, atol=1e-5, rtol=1e-5)
+
+    # 3. Fullgraph AOT compile + CUDAGraph zero-alloc replay with NaN/sentinel-prefilled outputs and fresh logits.
+    rows, vocab, top_k = 56, 248320, 16
+    assert _plan_stage1(rows, vocab, top_k, active_sms=active_sms) == _plan_stage1(
+        rows, vocab, top_k, active_sms=stk._resolve_stage1_active_sms(device),
+    )
+    gen = torch.Generator(device=device).manual_seed(20261223)
+    logits = torch.randn((rows, vocab), generator=gen, dtype=torch.bfloat16, device=device) * 4.0
+    out_u = torch.full((rows, top_k), float("nan"), dtype=torch.float32, device=device)
+    out_i = torch.full((rows, top_k), -1, dtype=torch.int64, device=device)
+
+    r0 = _ShortlistTopKRunner(logits, voff, out_u, out_i, top_k=top_k, vocab=vocab)
+    r1 = _ShortlistTopKRunner(
+        logits.clone(), voff.clone(), torch.empty_like(out_u), torch.empty_like(out_i),
+        top_k=top_k, vocab=vocab,
+    )
+    aot = compile_and_check_aot_guards(r0, r1)
+    aot(r0)
+    aot(r1)
+    assert torch.equal(r0.ou, r1.ou) and torch.equal(r0.oi, r1.oi)
+
+    def run_unmocked():
+        u, i = shortlist_topk(
+            logits, voff, top_k=top_k, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False,
+        )
+        out_u.copy_(u)
+        out_i.copy_(i)
+
+    compiled = compile_forward(run_unmocked)
+    compiled()
+    assert_cuda_graph_zero_alloc_replay(
+        compiled,
+        outputs=(out_u, out_i),
+        reset=lambda: (out_u.fill_(float("nan")), out_i.fill_(-1)),
+        check_determinism=True,
+    )
+
+    # Replay captured graph on fresh logits with cross-chunk ties and compare against FP32 reference.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    fresh = torch.randn((rows, vocab), generator=gen, dtype=torch.bfloat16, device=device) * 4.0
+    fresh[:, 99] = torch.tensor(15.0, dtype=torch.bfloat16, device=device)
+    fresh[:, 65536 + 99] = torch.tensor(15.0, dtype=torch.bfloat16, device=device)
+    logits.copy_(fresh)
+    out_u.fill_(float("nan"))
+    out_i.fill_(-1)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    fresh_u, fresh_i = _reference_shortlist(
+        logits, voff, top_k=top_k, vocabulary_size=vocab, world_size=1, multiplier=1.0, softcap=None,
+    )
+    fresh_scores = _transformed_scores(logits, vocabulary_size=vocab, multiplier=1.0, softcap=None, padded=False)
+    _assert_shortlist_equivalent(out_u, out_i, fresh_u, fresh_i, expected_scores=fresh_scores)
+
+    # Also verify compile_forward + CUDAGraph zero-alloc replay under a 32-SM active budget for shortlist_topk_logprobs.
+    lp_rows, lp_vocab, lp_k = 56, 131072, 8
+    lp_logits = torch.randn((lp_rows, lp_vocab), generator=gen, dtype=torch.bfloat16, device=device) * 4.0
+    lp_u = torch.full((lp_rows, lp_k), float("nan"), dtype=torch.float32, device=device)
+    lp_i = torch.full((lp_rows, lp_k), -1, dtype=torch.int64, device=device)
+    lp_p = torch.full((lp_rows, lp_k), float("nan"), dtype=torch.float32, device=device)
+
+    def run_lp():
+        u, i, p = shortlist_topk_logprobs(
+            lp_logits, voff, top_k=lp_k, vocabulary_size=lp_vocab, padded=False,
+        )
+        lp_u.copy_(u)
+        lp_i.copy_(i)
+        lp_p.copy_(p)
+
+    with limit_active_sm_count(32, device=device):
+        compiled_lp = compile_forward(run_lp)
+        compiled_lp()
+        assert_cuda_graph_zero_alloc_replay(
+            compiled_lp,
+            outputs=(lp_u, lp_i, lp_p),
+            reset=lambda: (lp_u.fill_(float("nan")), lp_i.fill_(-1), lp_p.fill_(float("nan"))),
             check_determinism=True,
         )

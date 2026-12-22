@@ -1,0 +1,13 @@
+{
+  "source": {
+    "repository": "ATH-MaaS/OvisOCR3",
+    "revision": "5836ee09721235682afe7229595b688e7ba750bb",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
+  "result_sha256": "aabae22c54a58eba324a1fddb3e9070434bf29fff76ff773a1e805394d944ef7",
+  "insertions": [
+    3598,
+    7490
+  ]
+}

@@ -96,7 +96,7 @@ def _wo_weights_from_parts(
     )
 
 
-@torch.library.custom_op("flare::wo_projection_inv_rope_padded_out", mutates_args=("out", "scratch"))
+@torch.library.custom_op("flare::wo_projection_inv_rope_padded_out", mutates_args=("out", "scratch", "flags"))
 def _wo_inv_rope_padded_out(
     o: torch.Tensor,
     positions: torch.Tensor,
@@ -108,11 +108,24 @@ def _wo_inv_rope_padded_out(
     tiled_b: torch.Tensor | None,
     out: torch.Tensor,
     scratch: torch.Tensor,
+    flags: list[torch.Tensor],
+    has_woa_flags: bool,
+    has_wob_flags: bool,
     handle: int,
 ) -> None:
     plan = plan_from_handle(handle)
     packed = _wo_weights_from_parts(weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, plan)
     rows = o.shape[0]
+    flag_kwargs = {}
+    idx = 0
+    if has_woa_flags:
+        flag_kwargs["woa_flags"] = flags[idx]
+        idx += 1
+    if has_wob_flags:
+        flag_kwargs["wob_flags"] = flags[idx]
+        idx += 1
+    if idx != len(flags):
+        raise ValueError("WO persistent flags list length differs from flag indicators")
     wo_projection.run_inv_rope_out(
         o,
         positions,
@@ -121,17 +134,21 @@ def _wo_inv_rope_padded_out(
         out=out[:rows],
         scratch=scratch,
         plan=plan,
+        **flag_kwargs,
     )
 
 
 @_wo_inv_rope_padded_out.register_fake
 def _wo_inv_rope_padded_out_fake(
-    o, positions, cos_sin_cache, weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, out, scratch, handle
+    o, positions, cos_sin_cache, weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, out, scratch,
+    flags, has_woa_flags, has_wob_flags, handle,
 ) -> None:
     pass
 
 
-def _run_inv_rope_padded_out(o, positions, cos_sin_cache, weights, *, out, scratch, plan):
+def _run_inv_rope_padded_out(
+    o, positions, cos_sin_cache, weights, *, out, scratch, plan, woa_flags=None, wob_flags=None
+):
     operands = [
         tensor
         for packed in (weights.wo_a, weights.wo_b)
@@ -139,6 +156,13 @@ def _run_inv_rope_padded_out(o, positions, cos_sin_cache, weights, *, out, scrat
     ]
     scale_rows_a = None if weights.wo_a.scale_rows is None else weights.wo_a.scale_rows.view(torch.uint8)
     scale_rows_b = None if weights.wo_b.scale_rows is None else weights.wo_b.scale_rows.view(torch.uint8)
+    flags: list[torch.Tensor] = []
+    has_woa_flags = woa_flags is not None
+    has_wob_flags = wob_flags is not None
+    if has_woa_flags:
+        flags.append(woa_flags)
+    if has_wob_flags:
+        flags.append(wob_flags)
     _wo_inv_rope_padded_out(
         o,
         positions,
@@ -150,6 +174,9 @@ def _run_inv_rope_padded_out(o, positions, cos_sin_cache, weights, *, out, scrat
         weights.wo_b.values_tiled,
         out,
         scratch,
+        flags,
+        has_woa_flags,
+        has_wob_flags,
         plan.handle,
     )
     return out
@@ -385,6 +412,9 @@ class PreparedGroupedOutputProjection:
             tokens, device = source.shape[0], source.device
             invocation = {}
         self.device = device
+        self.woa_persistent_flags: torch.Tensor | None = None
+        self.wob_persistent_flags: torch.Tensor | None = None
+        self._persistent_flags_finalized: bool = False
         self.micro_chunks = (
             2
             if (
@@ -458,8 +488,13 @@ class PreparedGroupedOutputProjection:
                 prepare_call=lambda state: call(state, x_q, output, prime=(x_q,)),
                 benchmark_call=benchmark),))
         elif self._fused_inv_rope:
-            def call(state, values, pos, cs, out, *, produce=None, owners=()):
+            def call(state, values, pos, cs, out, *, produce=None, owners=(), persistent_flags=True):
                 scratch = planned_scratch(state.scratch_specs(), workspace)
+                bind_extra = (
+                    {"persistent_flags": persistent_flags}
+                    if hasattr(wo_projection, "allocate_persistent_flags")
+                    else {}
+                )
                 binding = state.bind_inv_rope(
                     o=values,
                     positions=pos,
@@ -470,6 +505,7 @@ class PreparedGroupedOutputProjection:
                     rope_dim=self.rope_dim,
                     scratch=scratch,
                     out=out,
+                    **bind_extra,
                 )
                 return PreparedCall(
                     run=lambda: state.run_inv_rope(binding),
@@ -498,7 +534,10 @@ class PreparedGroupedOutputProjection:
                 (
                     self.plan.request(
                         name=name,
-                        prepare_call=lambda state: call(state, plan_source, plan_positions, cos_sin_cache, plan_output),
+                        prepare_call=lambda state: call(
+                            state, plan_source, plan_positions, cos_sin_cache, plan_output,
+                            persistent_flags=False,
+                        ),
                         benchmark_call=benchmark,
                     ),
                 ),
@@ -510,9 +549,16 @@ class PreparedGroupedOutputProjection:
                 else plan_source
             )
 
-            def call(state, values, out, *, produce=None, owners=()):
+            def call(state, values, out, *, produce=None, owners=(), persistent_flags=True):
                 scratch = planned_scratch(state.scratch_specs(), workspace)
-                binding = state.bind(source_tgd=values, weights=weights, scratch=scratch, out=out)
+                bind_extra = (
+                    {"persistent_flags": persistent_flags}
+                    if hasattr(wo_projection, "allocate_persistent_flags")
+                    else {}
+                )
+                binding = state.bind(
+                    source_tgd=values, weights=weights, scratch=scratch, out=out, **bind_extra
+                )
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=out,
@@ -537,12 +583,38 @@ class PreparedGroupedOutputProjection:
                 (
                     self.plan.request(
                         name=name,
-                        prepare_call=lambda state: call(state, plain_source, plan_output),
+                        prepare_call=lambda state: call(state, plain_source, plan_output, persistent_flags=False),
                         benchmark_call=benchmark,
                     ),
                 ),
             )
         register_finalizer(session, self.rebind, workspace=workspace)
+        register_finalizer(session, self._finalize_persistent_flags)
+
+    def _finalize_persistent_flags(self) -> None:
+        """Allocate dedicated per-instance pre-zeroed persistent flags for split-K A16 WO TC-GEMV."""
+        if (
+            getattr(self, "_persistent_flags_finalized", False)
+            or getattr(self, "prequantized", False)
+            or getattr(self, "woa_persistent_flags", None) is not None
+            or getattr(self, "wob_persistent_flags", None) is not None
+        ):
+            return
+        device = getattr(self, "device", None)
+        if device is None or device.type != "cuda":
+            return
+        if not hasattr(wo_projection, "allocate_persistent_flags"):
+            self._persistent_flags_finalized = True
+            return
+        from ignition.preparation.persistent import persistent_zeros
+
+        woa_probe, wob_probe = wo_projection.allocate_persistent_flags(self.plan, device=device)
+        if woa_probe is not None:
+            self.woa_persistent_flags = persistent_zeros(woa_probe.shape, woa_probe.dtype, device)
+        if wob_probe is not None:
+            self.wob_persistent_flags = persistent_zeros(wob_probe.shape, wob_probe.dtype, device)
+        del woa_probe, wob_probe
+        self._persistent_flags_finalized = True
 
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
@@ -605,12 +677,18 @@ class PreparedGroupedOutputProjection:
         output, scratch = self.output, self.scratch
         if scratch is None:
             scratch, = (torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.scratch_layout)
+        woa_flags = getattr(self, "woa_persistent_flags", None)
+        wob_flags = getattr(self, "wob_persistent_flags", None)
+        woa_extra = {} if woa_flags is None else {"flags": woa_flags}
+        wob_extra = {} if wob_flags is None else {"flags": wob_flags}
         if self._fused_inv_rope:
             pos = self.positions if positions is None else positions
             cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
-            wo_a_dep = wo_projection.run_inv_rope_wo_a(source, pos, cs, wo_a, scratch=scratch, plan=self.plan)
+            wo_a_dep = wo_projection.run_inv_rope_wo_a(
+                source, pos, cs, wo_a, scratch=scratch, plan=self.plan, **woa_extra
+            )
         else:
-            wo_a_dep = wo_projection.run_wo_a(source, wo_a, scratch=scratch, plan=self.plan)
+            wo_a_dep = wo_projection.run_wo_a(source, wo_a, scratch=scratch, plan=self.plan, **woa_extra)
         wo_b = finish_wo_b_fn(wo_a_dep)
         if output is None:
             shape, stride, dtype = self.output_layout
@@ -622,7 +700,7 @@ class PreparedGroupedOutputProjection:
         else:
             rows = int(output.shape[0])
         dst = output[:rows] if output.shape[0] > rows else output
-        wo_projection.run_wo_b(wo_a_dep, wo_b, out=dst, scratch=scratch, plan=self.plan)
+        wo_projection.run_wo_b(wo_a_dep, wo_b, out=dst, scratch=scratch, plan=self.plan, **wob_extra)
         return output
 
     def run_prequantized(self, scratch, *, pad_rows=None, weights=None):
@@ -679,6 +757,13 @@ class PreparedGroupedOutputProjection:
         if self.prequantized:
             wo_projection.run_prequantized_out(source, w, out=output, scratch=scratch, plan=self.plan)
             return output
+        flag_kwargs = {}
+        woa_flags = getattr(self, "woa_persistent_flags", None)
+        wob_flags = getattr(self, "wob_persistent_flags", None)
+        if woa_flags is not None:
+            flag_kwargs["woa_flags"] = woa_flags
+        if wob_flags is not None:
+            flag_kwargs["wob_flags"] = wob_flags
         chunks = getattr(self, "micro_chunks", 1)
         if chunks > 1:
             if source.shape[0] % chunks == 0:
@@ -701,6 +786,7 @@ class PreparedGroupedOutputProjection:
                             out=output[begin:end],
                             scratch=scratch,
                             plan=self.plan,
+                            **flag_kwargs,
                         )
                 else:
                     for chunk_idx in range(chunks):
@@ -712,6 +798,7 @@ class PreparedGroupedOutputProjection:
                             out=output[begin:end],
                             scratch=scratch,
                             plan=self.plan,
+                            **flag_kwargs,
                         )
                 return output
             if source.shape[0] > self.micro_rows:
@@ -723,9 +810,13 @@ class PreparedGroupedOutputProjection:
             pos = self.positions if positions is None else positions
             cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
             if padded:
-                _run_inv_rope_padded_out(source, pos, cs, w, out=output, scratch=scratch, plan=self.plan)
+                _run_inv_rope_padded_out(
+                    source, pos, cs, w, out=output, scratch=scratch, plan=self.plan, **flag_kwargs
+                )
             else:
-                wo_projection.run_inv_rope_out(source, pos, cs, w, out=output, scratch=scratch, plan=self.plan)
+                wo_projection.run_inv_rope_out(
+                    source, pos, cs, w, out=output, scratch=scratch, plan=self.plan, **flag_kwargs
+                )
         elif self.inv_rope:
             from hyperflare_recipes.components.rotary import _rotate_grouped
 
@@ -753,7 +844,10 @@ class PreparedGroupedOutputProjection:
                 out=output,
                 scratch=scratch,
                 plan=self.plan,
+                **flag_kwargs,
             )
         else:
-            wo_projection.run_out(source, w, out=output, scratch=scratch, plan=self.plan)
+            wo_projection.run_out(
+                source, w, out=output, scratch=scratch, plan=self.plan, **flag_kwargs
+            )
         return output

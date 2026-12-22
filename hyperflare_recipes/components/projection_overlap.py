@@ -16,7 +16,12 @@ from hyperflare_recipes.components.dense_epilogues import (
     run_quantized_dense_rope,
 )
 from hyperflare_recipes.components.collectives import order_barrier
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import (
+    QuantizedProjection,
+    UnquantizedProjection,
+    ensure_persistent_flags,
+    pack_persistent_flags,
+)
 from hyperflare_recipes.components.rotary import _rotate_grouped
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
@@ -26,7 +31,7 @@ _TC_GEMV_ROPE_RUNNERS: dict[tuple[int, int, int], blockscaled.TcGemvRopeRunner] 
 
 
 def register_tc_gemv_rope(plan, *, head_dim: int, rope_dim: int = 64) -> bool:
-    """Precompile a fused-RoPE MXFP8 TC-GEMV runner if `plan` selected tc_gemv."""
+    """Precompile a flagless fused-RoPE MXFP8 TC-GEMV runner if `plan` selected tc_gemv."""
     runner = blockscaled.prepare_tc_gemv_rope(
         plan, head_dim=int(head_dim), rope_dim=int(rope_dim)
     )
@@ -37,12 +42,15 @@ def register_tc_gemv_rope(plan, *, head_dim: int, rope_dim: int = 64) -> bool:
 
 
 def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_kind,
-                         output, workspace, plan_handle, angles, head_dim, rope_dim, stream):
+                         output, workspace, plan_handle, angles, head_dim, rope_dim, stream,
+                         flags=None):
     if angles is None:
         from hyperflare_recipes.components.sm103_projection import packed_out_workspace
 
+        packed_extra = {} if flags is None else {"flags": flags}
         packed_out_workspace(source, values, scales, gain, activation_scale, output, workspace,
-                             ("none", "multiplier", "reciprocal")[scale_kind], None, plan_handle, "any")
+                             ("none", "multiplier", "reciprocal")[scale_kind], None, plan_handle, "any",
+                             **packed_extra)
         return
     entry = _TC_GEMV_ROPE_RUNNERS.get((plan_handle, head_dim, rope_dim))
     if entry is None:
@@ -52,12 +60,19 @@ def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_k
             plan = plan_from_handle(plan_handle)
         except Exception:
             plan = None
-        if plan is not None and register_tc_gemv_rope(plan, head_dim=head_dim, rope_dim=rope_dim):
+        if plan is not None and register_tc_gemv_rope(
+            plan, head_dim=head_dim, rope_dim=rope_dim
+        ):
             entry = _TC_GEMV_ROPE_RUNNERS.get((plan_handle, head_dim, rope_dim))
     if (entry is not None and source.stride(-1) == 1 and output.is_contiguous()
             and angles.dtype == torch.float32 and angles.is_contiguous() and angles.shape[-1] == 64):
+        rope_extra = (
+            {"flags": flags}
+            if flags is not None and hasattr(blockscaled, "allocate_persistent_flags")
+            else {}
+        )
         blockscaled.run_tc_gemv_rope(
-            entry, source, values, scales, output, angles, workspace, stream=stream
+            entry, source, values, scales, output, angles, workspace, stream=stream, **rope_extra
         )
         return
     if run_quantized_dense_rope(
@@ -67,8 +82,10 @@ def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_k
         return
     from hyperflare_recipes.components.sm103_projection import packed_out_workspace
 
+    packed_extra = {} if flags is None else {"flags": flags}
     packed_out_workspace(source, values, scales, gain, activation_scale, output, workspace,
-                         ("none", "multiplier", "reciprocal")[scale_kind], None, plan_handle, "any")
+                         ("none", "multiplier", "reciprocal")[scale_kind], None, plan_handle, "any",
+                         **packed_extra)
     heads = output.shape[-1] // head_dim
     view = output.view(output.shape[0], heads, head_dim)
     per_cta = 8 if heads % 8 == 0 else 4
@@ -93,6 +110,26 @@ def _fake_mxfp8_projection_rope(source, values, scales, gain, activation_scale, 
     pass
 
 
+@torch.library.custom_op("flare::mxfp8_projection_rope_flags", mutates_args=("output", "workspace", "flags"))
+def _mxfp8_projection_rope_flags(
+    source: torch.Tensor, values: torch.Tensor, scales: torch.Tensor,
+    gain: torch.Tensor | None, activation_scale: torch.Tensor | None,
+    scale_kind: int, output: torch.Tensor, workspace: torch.Tensor, flags: torch.Tensor,
+    plan_handle: int, angles: torch.Tensor | None, head_dim: int, rope_dim: int,
+) -> None:
+    _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_kind,
+                         output, workspace, plan_handle, angles, head_dim, rope_dim,
+                         torch.cuda.current_stream(source.device), flags=flags)
+
+
+@_mxfp8_projection_rope_flags.register_fake
+def _fake_mxfp8_projection_rope_flags(
+    source, values, scales, gain, activation_scale, scale_kind,
+    output, workspace, flags, plan_handle, angles, head_dim, rope_dim,
+):
+    pass
+
+
 def run_mxfp8_projection_rope(projection: QuantizedProjection, source: torch.Tensor,
                               angles: torch.Tensor, *, head_dim: int, rope_dim: int = 64,
                               weight=None) -> torch.Tensor:
@@ -111,9 +148,46 @@ def run_mxfp8_projection_rope(projection: QuantizedProjection, source: torch.Ten
     shape, stride, dtype = projection.output_layout
     output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
     workspace = torch.empty(projection.workspace_nbytes, dtype=torch.uint8, device=source.device)
-    _mxfp8_projection_rope(source, values, scales, gain, projection.activation_scale, kind,
-                           output, workspace, projection.plan.handle, angles, head_dim, rope_dim)
+    flags = getattr(projection, "persistent_flags", None)
+    if flags is not None:
+        _mxfp8_projection_rope_flags(
+            source, values, scales, gain, projection.activation_scale, kind,
+            output, workspace, flags, projection.plan.handle, angles, head_dim, rope_dim,
+        )
+    else:
+        _mxfp8_projection_rope(source, values, scales, gain, projection.activation_scale, kind,
+                               output, workspace, projection.plan.handle, angles, head_dim, rope_dim)
     return output
+
+
+def _run_projection_chain(
+    source, weights, scales, gains, activation_scales, scale_kinds,
+    input_indices, slice_starts, outputs, workspace, plans, stream,
+    flags=(), flag_indices=None,
+) -> None:
+    from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
+
+    auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(source.device))
+    with torch.cuda.stream(auxiliary):
+        for step_idx, (weight, scale, gain, activation_scale, kind, input_idx, slice_start, output, plan) in enumerate(
+            zip(
+                weights, scales, gains, activation_scales, scale_kinds,
+                input_indices, slice_starts, outputs, plans, strict=True,
+            )
+        ):
+            value = source if input_idx < 0 else (
+                outputs[input_idx] if slice_start == 0 else outputs[input_idx][:, slice_start:].contiguous()
+            )
+            step_flags = None if not flag_indices or flag_indices[step_idx] < 0 else flags[flag_indices[step_idx]]
+            if scale is None:
+                bf16_extra = {} if step_flags is None else {"flags": step_flags, "workspace": workspace}
+                bf16_out(value, weight, output, plan, **bf16_extra)
+            else:
+                packed_extra = {} if step_flags is None else {"flags": step_flags}
+                packed_out_workspace(value, weight, scale, gain, activation_scale, output, workspace,
+                                      ("none", "multiplier", "reciprocal")[kind], None, plan, "any",
+                                      **packed_extra)
 
 
 @torch.library.custom_op("flare::start_projection_chain", mutates_args=("outputs", "workspace"))
@@ -121,27 +195,38 @@ def _start(source: torch.Tensor, weights: list[torch.Tensor], scales: list[torch
            gains: list[torch.Tensor | None], activation_scales: list[torch.Tensor | None], scale_kinds: list[int],
            input_indices: list[int], slice_starts: list[int],
            outputs: list[torch.Tensor], workspace: torch.Tensor, plans: list[int], stream: int) -> None:
-    from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
-
-    auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
-    auxiliary.wait_stream(torch.cuda.current_stream(source.device))
-    with torch.cuda.stream(auxiliary):
-        for weight, scale, gain, activation_scale, kind, input_idx, slice_start, output, plan in zip(
-                weights, scales, gains, activation_scales, scale_kinds,
-                input_indices, slice_starts, outputs, plans, strict=True):
-            value = source if input_idx < 0 else (
-                outputs[input_idx] if slice_start == 0 else outputs[input_idx][:, slice_start:].contiguous()
-            )
-            if scale is None:
-                bf16_out(value, weight, output, plan)
-            else:
-                packed_out_workspace(value, weight, scale, gain, activation_scale, output, workspace,
-                                      ("none", "multiplier", "reciprocal")[kind], None, plan, "any")
+    _run_projection_chain(
+        source, weights, scales, gains, activation_scales, scale_kinds,
+        input_indices, slice_starts, outputs, workspace, plans, stream,
+    )
 
 
 @_start.register_fake
 def _fake_start(source, weights, scales, gains, activation_scales, scale_kinds,
                 input_indices, slice_starts, outputs, workspace, plans, stream):
+    pass
+
+
+@torch.library.custom_op("flare::start_projection_chain_flags", mutates_args=("outputs", "workspace", "flags"))
+def _start_flags(
+    source: torch.Tensor, weights: list[torch.Tensor], scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None], activation_scales: list[torch.Tensor | None], scale_kinds: list[int],
+    input_indices: list[int], slice_starts: list[int],
+    outputs: list[torch.Tensor], workspace: torch.Tensor, flags: list[torch.Tensor],
+    flag_indices: list[int], plans: list[int], stream: int,
+) -> None:
+    _run_projection_chain(
+        source, weights, scales, gains, activation_scales, scale_kinds,
+        input_indices, slice_starts, outputs, workspace, plans, stream,
+        flags=flags, flag_indices=flag_indices,
+    )
+
+
+@_start_flags.register_fake
+def _fake_start_flags(
+    source, weights, scales, gains, activation_scales, scale_kinds,
+    input_indices, slice_starts, outputs, workspace, flags, flag_indices, plans, stream,
+):
     pass
 
 
@@ -153,6 +238,19 @@ def _join(source: torch.Tensor, dependency: torch.Tensor, outputs: list[torch.Te
 
 @_join.register_fake
 def _fake_join(source, dependency, outputs, workspace, stream):
+    pass
+
+
+@torch.library.custom_op("flare::join_projection_chain_flags", mutates_args=("outputs", "workspace", "flags"))
+def _join_flags(
+    source: torch.Tensor, dependency: torch.Tensor, outputs: list[torch.Tensor],
+    workspace: torch.Tensor, flags: list[torch.Tensor], stream: int,
+) -> None:
+    torch.cuda.current_stream(source.device).wait_stream(torch.cuda.ExternalStream(stream, device=source.device))
+
+
+@_join_flags.register_fake
+def _fake_join_flags(source, dependency, outputs, workspace, flags, stream):
     pass
 
 
@@ -295,6 +393,8 @@ class ConcurrentProjectionChain:
                 workspace.register_parallel(main, projection.plan)
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        self.flag_tensors: list[torch.Tensor] = []
+        self.flag_indices: list[int] = []
         register_finalizer(session, self.refresh, workspace=workspace)
 
     def refresh(self):
@@ -308,6 +408,9 @@ class ConcurrentProjectionChain:
             side_bytes = max(plan.memory_requirements().scratch_nbytes for plan in side_plans)
         else:
             side_bytes = max(p.plan.memory_requirements().scratch_nbytes for p in self.projections)
+            self.flag_tensors, self.flag_indices = pack_persistent_flags(
+                [ensure_persistent_flags(p) for p in self.projections]
+            )
         _, self.workspace = self.arena.views(((main_bytes,), torch.uint8), ((side_bytes,), torch.uint8))
 
     def functional(self, *, session):
@@ -337,6 +440,9 @@ class ConcurrentProjectionChain:
                 self.side_plans += (projection.quantizer_plan,)
         else:
             self.plans = [p.plan.handle for p in self.plan_owners]
+            self.flag_tensors, self.flag_indices = pack_persistent_flags(
+                [ensure_persistent_flags(p) for p in self.plan_owners]
+            )
             if not hasattr(self, "input_indices"):
                 self.input_indices = list(range(-1, len(self.plan_owners) - 1))
                 self.slice_starts = [0] * len(self.plan_owners)
@@ -361,9 +467,16 @@ class ConcurrentProjectionChain:
                     _start_encoded(source, *self.encoded_weights, outputs[0], *encoded_bases, workspace,
                                    self.quantizer_handle, self.dense_handle, self.stream_handle)
             else:
-                _start(source, self.weights, self.scales, self.gains, self.activation_scales,
-                       self.scale_kinds, self.input_indices, self.slice_starts,
-                       outputs, workspace, self.plans, self.stream_handle)
+                flag_tensors = getattr(self, "flag_tensors", None)
+                if flag_tensors:
+                    _start_flags(source, self.weights, self.scales, self.gains, self.activation_scales,
+                                 self.scale_kinds, self.input_indices, self.slice_starts,
+                                 outputs, workspace, flag_tensors, self.flag_indices,
+                                 self.plans, self.stream_handle)
+                else:
+                    _start(source, self.weights, self.scales, self.gains, self.activation_scales,
+                           self.scale_kinds, self.input_indices, self.slice_starts,
+                           outputs, workspace, self.plans, self.stream_handle)
             order_barrier(source, [outputs[-1]])
             for anchor in anchors:
                 order_barrier(anchor, [outputs[-1]])
@@ -381,27 +494,42 @@ class ConcurrentProjectionChain:
             for anchor in anchors:
                 order_barrier(anchor, [projection.output])
             return source
-        _start(source, self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds,
-               self.input_indices, self.slice_starts, self.outputs, self.workspace, self.plans, self.stream_handle)
+        flag_tensors = getattr(self, "flag_tensors", None)
+        if flag_tensors:
+            _start_flags(source, self.weights, self.scales, self.gains, self.activation_scales,
+                         self.scale_kinds, self.input_indices, self.slice_starts,
+                         self.outputs, self.workspace, flag_tensors, self.flag_indices,
+                         self.plans, self.stream_handle)
+        else:
+            _start(source, self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds,
+                   self.input_indices, self.slice_starts, self.outputs, self.workspace, self.plans, self.stream_handle)
         order_barrier(source, [self.outputs[-1]])
         for anchor in anchors:
             order_barrier(anchor, [self.outputs[-1]])
         return source
 
     def finish(self, source, dependency):
+        flag_tensors = getattr(self, "flag_tensors", None)
         if self.projections is None:
             source, outputs, workspace, bases = source
             if bases is not None:
                 _join_encoded(source, dependency, outputs[0], *bases, workspace, self.stream_handle)
                 return outputs[0]
-            _join(source, dependency, outputs, workspace, self.stream_handle)
+            if flag_tensors:
+                _join_flags(source, dependency, outputs, workspace, flag_tensors, self.stream_handle)
+            else:
+                _join(source, dependency, outputs, workspace, self.stream_handle)
             return tuple(outputs) if self.return_all else outputs[-1]
         if self.encoded_projection is not None:
             projection = self.encoded_projection
             _join_encoded(source, dependency, projection.output, *projection.encoded_bases,
                           self.workspace, self.stream_handle)
             return projection.output
-        _join(dependency if source is None else source, dependency, self.outputs, self.workspace, self.stream_handle)
+        if flag_tensors:
+            _join_flags(dependency if source is None else source, dependency,
+                        self.outputs, self.workspace, flag_tensors, self.stream_handle)
+        else:
+            _join(dependency if source is None else source, dependency, self.outputs, self.workspace, self.stream_handle)
         return tuple(self.outputs) if self.return_all else self.outputs[-1]
 
 
@@ -446,6 +574,30 @@ def _fake_start_attn_q_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_ki
     pass
 
 
+@torch.library.custom_op("flare::start_attention_query_rope_flags", mutates_args=("q_out", "workspace", "q_flags"))
+def _start_attn_q_rope_flags(
+    query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Tensor,
+    q_gain: torch.Tensor | None, q_act_scale: torch.Tensor | None,
+    q_scale_kind: int, q_out: torch.Tensor, layer_angles: torch.Tensor | None,
+    workspace: torch.Tensor, q_flags: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
+    stream: int,
+) -> None:
+    auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
+    with torch.cuda.stream(auxiliary):
+        _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
+                             q_out, workspace, q_plan, layer_angles, head_dim, rope_dim, auxiliary,
+                             flags=q_flags)
+
+
+@_start_attn_q_rope_flags.register_fake
+def _fake_start_attn_q_rope_flags(
+    query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
+    q_out, layer_angles, workspace, q_flags, q_plan, head_dim, rope_dim, stream,
+):
+    pass
+
+
 @torch.library.custom_op("flare::start_attention_preencoded_rope", mutates_args=("q_out", "workspace"))
 def _start_attn_preencoded_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Tensor,
                                 q_out: torch.Tensor, values_base: torch.Tensor, row_base: torch.Tensor,
@@ -478,6 +630,21 @@ def _fake_join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace
     pass
 
 
+@torch.library.custom_op("flare::join_attention_query_rope_flags", mutates_args=("q_out", "workspace", "q_flags"))
+def _join_attn_q_rope_flags(
+    query_low: torch.Tensor, layer_angles: torch.Tensor | None,
+    dependency: torch.Tensor, q_out: torch.Tensor,
+    workspace: torch.Tensor, q_flags: torch.Tensor, stream: int,
+) -> None:
+    torch.cuda.current_stream(query_low.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=query_low.device))
+
+
+@_join_attn_q_rope_flags.register_fake
+def _fake_join_attn_q_rope_flags(query_low, layer_angles, dependency, q_out, workspace, q_flags, stream):
+    pass
+
+
 @torch.library.custom_op("flare::join_attention_preencoded_rope", mutates_args=("q_out", "workspace"))
 def _join_attn_preencoded_rope(query_low: torch.Tensor, layer_angles: torch.Tensor | None,
                                dependency: torch.Tensor, q_out: torch.Tensor,
@@ -500,29 +667,22 @@ _AUX_INDEXED_HANDLES = itertools.count(1)
 _PENDING_INDEX_EVENTS: dict[int, object] = {}
 
 
-@torch.library.custom_op(
-    "flare::start_attention_aux_indexed",
-    mutates_args=("q_out", "iq_out", "iw_out", "packed_list", "scales_list", "workspace"),
-)
-def _start_attn_aux_indexed(
-    query_low: torch.Tensor, source: torch.Tensor,
-    layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
-    q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
-    q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
-    q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
-    iq_w: torch.Tensor, iq_s: torch.Tensor, iq_gain: torch.Tensor | None,
-    iq_act_scale: torch.Tensor | None, iq_scale_kind: int, iq_plan: int,
-    iw_w: torch.Tensor, iw_plan: int,
-    q_out: torch.Tensor, iq_out: torch.Tensor, iw_out: torch.Tensor,
-    packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
-    selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
-    workspace: torch.Tensor, q_head_dim: int, iq_head_dim: int, rope_dim: int,
-    iw_scale: float, stream: int, handle: int,
+def _run_attn_aux_indexed(
+    query_low, source, layer_angles, index_angles,
+    q_w, q_s, q_gain, q_act_scale, q_scale_kind, q_plan, q_values_base, q_mma_base,
+    iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
+    q_out, iq_out, iw_out, packed_list, scales_list,
+    selector_handles, selector_starts, selector_ends,
+    workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    flags=(), flag_indices=None,
 ) -> None:
     from b12x.attention import dsa_indexer as dsa
     from b12x.preparation.types import plan_from_handle
     from hyperflare_recipes.components.sm103_projection import bf16_out
 
+    q_flags = None if not flag_indices or flag_indices[0] < 0 else flags[flag_indices[0]]
+    iq_flags = None if not flag_indices or flag_indices[1] < 0 else flags[flag_indices[1]]
+    iw_flags = None if not flag_indices or flag_indices[2] < 0 else flags[flag_indices[2]]
     _PENDING_INDEX_EVENTS.pop(handle, None)
     auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
     auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
@@ -530,8 +690,10 @@ def _start_attn_aux_indexed(
         # Run indexer preparation first and record an internal event before q_b so the
         # main stream can overlap MXFP4 selection with q_b (+ RoPE) on the auxiliary stream.
         _run_mxfp8_with_rope(query_low, iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind,
-                             iq_out, workspace, iq_plan, index_angles, iq_head_dim, rope_dim, auxiliary)
-        bf16_out(source, iw_w, iw_out, iw_plan)
+                             iq_out, workspace, iq_plan, index_angles, iq_head_dim, rope_dim, auxiliary,
+                             flags=iq_flags)
+        bf16_extra = {} if iw_flags is None else {"flags": iw_flags, "workspace": workspace}
+        bf16_out(source, iw_w, iw_out, iw_plan, **bf16_extra)
         iw_out.mul_(iw_scale)
         iq_view = iq_out.view(query_low.shape[0], 32, iq_head_dim)
         for sel_handle, first, last, packed, scales in zip(
@@ -552,10 +714,40 @@ def _start_attn_aux_indexed(
                                        q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary)
             else:
                 _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
-                                     q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary)
+                                     q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary,
+                                     flags=q_flags)
         except Exception:
             _PENDING_INDEX_EVENTS.pop(handle, None)
             raise
+
+
+@torch.library.custom_op(
+    "flare::start_attention_aux_indexed",
+    mutates_args=("q_out", "iq_out", "iw_out", "packed_list", "scales_list", "workspace"),
+)
+def _start_attn_aux_indexed(
+    query_low: torch.Tensor, source: torch.Tensor,
+    layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
+    q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
+    q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
+    q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
+    iq_w: torch.Tensor, iq_s: torch.Tensor, iq_gain: torch.Tensor | None,
+    iq_act_scale: torch.Tensor | None, iq_scale_kind: int, iq_plan: int,
+    iw_w: torch.Tensor, iw_plan: int,
+    q_out: torch.Tensor, iq_out: torch.Tensor, iw_out: torch.Tensor,
+    packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
+    selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
+    workspace: torch.Tensor, q_head_dim: int, iq_head_dim: int, rope_dim: int,
+    iw_scale: float, stream: int, handle: int,
+) -> None:
+    _run_attn_aux_indexed(
+        query_low, source, layer_angles, index_angles,
+        q_w, q_s, q_gain, q_act_scale, q_scale_kind, q_plan, q_values_base, q_mma_base,
+        iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
+        q_out, iq_out, iw_out, packed_list, scales_list,
+        selector_handles, selector_starts, selector_ends,
+        workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    )
 
 
 @_start_attn_aux_indexed.register_fake
@@ -565,6 +757,49 @@ def _fake_start_attn_aux_indexed(
     iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends, workspace,
+    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_attention_aux_indexed_flags",
+    mutates_args=("q_out", "iq_out", "iw_out", "packed_list", "scales_list", "workspace", "flags"),
+)
+def _start_attn_aux_indexed_flags(
+    query_low: torch.Tensor, source: torch.Tensor,
+    layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
+    q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
+    q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
+    q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
+    iq_w: torch.Tensor, iq_s: torch.Tensor, iq_gain: torch.Tensor | None,
+    iq_act_scale: torch.Tensor | None, iq_scale_kind: int, iq_plan: int,
+    iw_w: torch.Tensor, iw_plan: int,
+    q_out: torch.Tensor, iq_out: torch.Tensor, iw_out: torch.Tensor,
+    packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
+    selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
+    workspace: torch.Tensor, flags: list[torch.Tensor], flag_indices: list[int],
+    q_head_dim: int, iq_head_dim: int, rope_dim: int,
+    iw_scale: float, stream: int, handle: int,
+) -> None:
+    _run_attn_aux_indexed(
+        query_low, source, layer_angles, index_angles,
+        q_w, q_s, q_gain, q_act_scale, q_scale_kind, q_plan, q_values_base, q_mma_base,
+        iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
+        q_out, iq_out, iw_out, packed_list, scales_list,
+        selector_handles, selector_starts, selector_ends,
+        workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+        flags=flags, flag_indices=flag_indices,
+    )
+
+
+@_start_attn_aux_indexed_flags.register_fake
+def _fake_start_attn_aux_indexed_flags(
+    query_low, source, layer_angles, index_angles,
+    q_w, q_s, q_gain, q_act_scale, q_scale_kind, q_plan, q_values_base, q_mma_base,
+    iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
+    q_out, iq_out, iw_out, packed_list, scales_list,
+    selector_handles, selector_starts, selector_ends, workspace, flags, flag_indices,
     q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
 ):
     pass
@@ -620,6 +855,29 @@ def _fake_join_attn_aux_indexed(
     pass
 
 
+@torch.library.custom_op(
+    "flare::join_attention_aux_indexed_flags",
+    mutates_args=("q_out", "workspace", "flags"),
+)
+def _join_attn_aux_indexed_flags(
+    query_low: torch.Tensor, layer_angles: torch.Tensor | None,
+    dependency: torch.Tensor,
+    q_values_base: torch.Tensor | None, q_row_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
+    q_out: torch.Tensor, workspace: torch.Tensor, flags: list[torch.Tensor], stream: int, handle: int,
+) -> None:
+    _PENDING_INDEX_EVENTS.pop(handle, None)
+    torch.cuda.current_stream(query_low.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=query_low.device))
+
+
+@_join_attn_aux_indexed_flags.register_fake
+def _fake_join_attn_aux_indexed_flags(
+    query_low, layer_angles, dependency,
+    q_values_base, q_row_base, q_mma_base, q_out, workspace, flags, stream, handle,
+):
+    pass
+
+
 class ConcurrentAttentionAux:
     """Overlap indexer preparation and q_b (+ fused RoPE) on an auxiliary stream."""
 
@@ -671,6 +929,9 @@ class ConcurrentAttentionAux:
         self._functional = False
         self.workspace = None
         self.q_workspace = None
+        self.q_flags: torch.Tensor | None = None
+        self.flag_tensors: list[torch.Tensor] = []
+        self.flag_indices: list[int] = []
         side_plans = [q_b.plan]
         if self.has_indexer:
             if index_query.encoded is not None or index_query.bias is not None or index_weight.bias is not None:
@@ -735,19 +996,27 @@ class ConcurrentAttentionAux:
 
     def _finalize_functional(self):
         self.q_handle = self.q_owner.plan.handle
+        self.q_flags = ensure_persistent_flags(self.q_owner)
         side_plans = [self.q_owner.plan]
         if self.q_preencoded:
             register_dense_gemm_rope(
                 self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim, rope_split=True
             )
-        elif not register_tc_gemv_rope(self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim):
+        elif not register_tc_gemv_rope(
+            self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim
+        ):
             register_dense_gemm_rope(
                 self.q_owner.plan, head_dim=self.q_head_dim, rope_dim=self.rope_dim, rope_split=True
             )
         if self.has_indexer:
             self.iq_handle = self.iq_owner.plan.handle
             self.iw_handle = self.iw_owner.plan.handle
-            if not register_tc_gemv_rope(self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim):
+            iq_flags = ensure_persistent_flags(self.iq_owner)
+            iw_flags = ensure_persistent_flags(self.iw_owner)
+            self.flag_tensors, self.flag_indices = pack_persistent_flags((self.q_flags, iq_flags, iw_flags))
+            if not register_tc_gemv_rope(
+                self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim
+            ):
                 register_dense_gemm_rope(
                     self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim, rope_split=True
                 )
@@ -773,17 +1042,32 @@ class ConcurrentAttentionAux:
             scales_list = [torch.empty_strided(sl[0], sl[1], dtype=sl[2], device=device) for _, sl in self.quant_layouts]
             q_vb = None if encoded_bases is None else encoded_bases[0]
             q_mb = None if encoded_bases is None else encoded_bases[2]
-            _start_attn_aux_indexed(
-                query_low, source, layer_angles, index_angles,
-                self.q_weights[0], self.q_weights[1], self.q_gain, self.q_act_scale,
-                self.q_scale_kind, self.q_handle, q_vb, q_mb,
-                self.iq_weights[0], self.iq_weights[1], self.iq_gain, self.iq_act_scale,
-                self.iq_scale_kind, self.iq_handle,
-                self.iw_weight, self.iw_handle,
-                q_out, iq_out, iw_out, packed_list, scales_list,
-                self.selector_handles, self.selector_starts, self.selector_ends,
-                workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
-                float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+            flag_tensors = getattr(self, "flag_tensors", None)
+            if flag_tensors:
+                _start_attn_aux_indexed_flags(
+                    query_low, source, layer_angles, index_angles,
+                    self.q_weights[0], self.q_weights[1], self.q_gain, self.q_act_scale,
+                    self.q_scale_kind, self.q_handle, q_vb, q_mb,
+                    self.iq_weights[0], self.iq_weights[1], self.iq_gain, self.iq_act_scale,
+                    self.iq_scale_kind, self.iq_handle,
+                    self.iw_weight, self.iw_handle,
+                    q_out, iq_out, iw_out, packed_list, scales_list,
+                    self.selector_handles, self.selector_starts, self.selector_ends,
+                    workspace, flag_tensors, self.flag_indices,
+                    self.q_head_dim, self.iq_head_dim, self.rope_dim,
+                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+            else:
+                _start_attn_aux_indexed(
+                    query_low, source, layer_angles, index_angles,
+                    self.q_weights[0], self.q_weights[1], self.q_gain, self.q_act_scale,
+                    self.q_scale_kind, self.q_handle, q_vb, q_mb,
+                    self.iq_weights[0], self.iq_weights[1], self.iq_gain, self.iq_act_scale,
+                    self.iq_scale_kind, self.iq_handle,
+                    self.iw_weight, self.iw_handle,
+                    q_out, iq_out, iw_out, packed_list, scales_list,
+                    self.selector_handles, self.selector_starts, self.selector_ends,
+                    workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
+                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
             order_barrier(query_low, [q_out])
             if source is not None:
                 order_barrier(source, [q_out])
@@ -798,9 +1082,16 @@ class ConcurrentAttentionAux:
                                         *encoded_bases, layer_angles, workspace, self.q_handle,
                                         self.q_head_dim, self.rope_dim, self.stream_handle)
         else:
-            _start_attn_q_rope(query_low, self.q_weights[0], self.q_weights[1], self.q_gain,
-                               self.q_act_scale, self.q_scale_kind, q_out, layer_angles,
-                               workspace, self.q_handle, self.q_head_dim, self.rope_dim, self.stream_handle)
+            q_flags = getattr(self, "q_flags", None)
+            if q_flags is not None:
+                _start_attn_q_rope_flags(
+                    query_low, self.q_weights[0], self.q_weights[1], self.q_gain,
+                    self.q_act_scale, self.q_scale_kind, q_out, layer_angles,
+                    workspace, q_flags, self.q_handle, self.q_head_dim, self.rope_dim, self.stream_handle)
+            else:
+                _start_attn_q_rope(query_low, self.q_weights[0], self.q_weights[1], self.q_gain,
+                                   self.q_act_scale, self.q_scale_kind, q_out, layer_angles,
+                                   workspace, self.q_handle, self.q_head_dim, self.rope_dim, self.stream_handle)
         order_barrier(query_low, [q_out])
         if source is not None:
             order_barrier(source, [q_out])
@@ -827,14 +1118,25 @@ class ConcurrentAttentionAux:
             q_vb = None if encoded_bases is None else encoded_bases[0]
             q_rb = None if encoded_bases is None else encoded_bases[1]
             q_mb = None if encoded_bases is None else encoded_bases[2]
-            _join_attn_aux_indexed(
-                query_low, layer_angles, dependency,
-                q_vb, q_rb, q_mb, q_out, workspace, self.stream_handle, self.handle)
+            flag_tensors = getattr(self, "flag_tensors", None)
+            if flag_tensors:
+                _join_attn_aux_indexed_flags(
+                    query_low, layer_angles, dependency,
+                    q_vb, q_rb, q_mb, q_out, workspace, flag_tensors, self.stream_handle, self.handle)
+            else:
+                _join_attn_aux_indexed(
+                    query_low, layer_angles, dependency,
+                    q_vb, q_rb, q_mb, q_out, workspace, self.stream_handle, self.handle)
             return q_out
         query_low, layer_angles, encoded_bases, q_out, workspace = pending
         if self.q_preencoded:
             _join_attn_preencoded_rope(query_low, layer_angles, dependency, q_out,
                                        *encoded_bases, workspace, self.stream_handle)
         else:
-            _join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace, self.stream_handle)
+            q_flags = getattr(self, "q_flags", None)
+            if q_flags is not None:
+                _join_attn_q_rope_flags(
+                    query_low, layer_angles, dependency, q_out, workspace, q_flags, self.stream_handle)
+            else:
+                _join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace, self.stream_handle)
         return q_out

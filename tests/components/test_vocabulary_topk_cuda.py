@@ -1094,3 +1094,100 @@ def test_vocabulary_topk_and_sparse_verify_bind_workspace(monkeypatch):
             ref_ids[:, :1].contiguous(), ref_probs[:, :1].contiguous(),
             state, slots, gens, live, rng=rng, workspace=cpu_pool.cursor(),
         )
+
+
+def test_vocabulary_topk_sm_relative_stage1_parity_and_cuda_graph(monkeypatch):
+    from b12x._lib.utils.device import get_active_sm_count
+    from hyperflare_recipes.components import vocabulary_topk as vtk
+    from hyperflare_recipes.components.vocabulary_topk import (
+        PreparedVocabularyTopKDistributions,
+        _plan_stage1,
+    )
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    batch, width, vocab, max_top_k = 8, 4, 248320, 32
+    rows = batch * width
+    gen = torch.Generator(device=device).manual_seed(20261221)
+    logits = torch.randn((batch, width, vocab), generator=gen, dtype=torch.bfloat16, device=device)
+    # Inject cross-chunk ties and extremes so Stage 1 -> Stage 2 tie-breaking is exercised across chunk boundaries.
+    logits[:, :, 17] = torch.tensor(6.5, dtype=torch.bfloat16, device=device)
+    logits[:, :, 16384 + 17] = torch.tensor(6.5, dtype=torch.bfloat16, device=device)
+    logits[:, :, 131072 + 17] = torch.tensor(6.5, dtype=torch.bfloat16, device=device)
+    state, slots, gens, live = _make_state(device, vocab, batch, gen_id=11, top_k=20)
+    drafts = torch.randint(0, vocab, (batch, width - 1), generator=gen, dtype=torch.int64, device=device)
+
+    # 1. Default unmocked path matches _plan_stage1(active_sms=get_active_sm_count(device)) and FP32 reference.
+    active_sms = int(get_active_sm_count(device))
+    op = PreparedVocabularyTopKDistributions(
+        logits, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="topk.default",
+        max_top_k=max_top_k,
+    )
+    assert (op._tile, op._tpc, op._num_chunks, op._stage1_warps) == _plan_stage1(
+        rows, vocab, max_top_k, active_sms=active_sms,
+    )
+    op.prepare()
+    op.ids.fill_(-1)
+    op.probabilities.fill_(float("nan"))
+    op.valid.fill_(False)
+    ids, probs, valid = op()
+    torch.cuda.synchronize(device)
+
+    ref_ids, ref_probs, ref_valid = _reference_topk_distributions(
+        logits, state, slots, gens, live, drafts, max_top_k=max_top_k,
+    )
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(probs, ref_probs, atol=1e-6, rtol=1e-6)
+    assert torch.equal(valid, ref_valid)
+
+    # 2. Compare bit-exact outputs across 170-SM (1920-CTA floor) and 32-SM Green Context schedules.
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(vtk, "get_active_sm_count", lambda _dev: 170)
+        op_170 = PreparedVocabularyTopKDistributions(
+            logits, state, slots, gens, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None, name="topk.sm170",
+            max_top_k=max_top_k,
+        )
+    assert (op_170._tpc, op_170._num_chunks) == (8, 61)
+    op_170.prepare()
+    ids_170, probs_170, valid_170 = op_170()
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(vtk, "get_active_sm_count", lambda _dev: 32)
+        op_32 = PreparedVocabularyTopKDistributions(
+            logits, state, slots, gens, live, drafts,
+            start=0, runtime=None, session=None, coordinator=None, name="topk.sm32",
+            max_top_k=max_top_k,
+        )
+    assert (op_32._tpc, op_32._num_chunks) == (32, 16)
+    op_32.prepare()
+    op_32.ids.fill_(-1)
+    op_32.probabilities.fill_(float("nan"))
+    op_32.valid.fill_(False)
+    ids_32, probs_32, valid_32 = op_32()
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(ids, ids_170) and torch.equal(probs, probs_170) and torch.equal(valid, valid_170)
+    assert torch.equal(ids_32, ids_170) and torch.equal(probs_32, probs_170) and torch.equal(valid_32, valid_170)
+
+    # 3. CUDAGraph capture and replay of the default unmocked path with fresh logits.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op()
+    fresh = torch.randn((batch, width, vocab), generator=gen, dtype=torch.bfloat16, device=device)
+    fresh[:, :, 99] = torch.tensor(7.0, dtype=torch.bfloat16, device=device)
+    fresh[:, :, 65536 + 99] = torch.tensor(7.0, dtype=torch.bfloat16, device=device)
+    logits.copy_(fresh)
+    op.ids.fill_(-1)
+    op.probabilities.fill_(float("nan"))
+    op.valid.fill_(False)
+    graph.replay()
+    torch.cuda.synchronize(device)
+
+    fresh_ref_ids, fresh_ref_probs, fresh_ref_valid = _reference_topk_distributions(
+        logits, state, slots, gens, live, drafts, max_top_k=max_top_k,
+    )
+    assert torch.equal(op.ids, fresh_ref_ids)
+    torch.testing.assert_close(op.probabilities, fresh_ref_probs, atol=1e-6, rtol=1e-6)
+    assert torch.equal(op.valid, fresh_ref_valid)

@@ -308,11 +308,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     vision_names = tuple(f"vision{capacity}" for capacity in reversed(PATCH_CAPACITIES))
     catalog = {name: forwards[name] for name in (*vision_names, *(name for name in forwards if name not in vision_names))}
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     try:
         graphs, compiled = capture_forwards(catalog, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs, materialize=materialize,
-            warmup_storage=core_storage, compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+            warmup_storage=core_storage, compile_options=pdl_compile_options(device),
+            compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
     finally:
         scratch_pool.materialize()
     session.freeze()

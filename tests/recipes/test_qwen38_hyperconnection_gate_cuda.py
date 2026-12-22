@@ -113,8 +113,10 @@ def test_prepared_hyperconnection_gate_prefill_matches_reference(rows: int):
         if cap in ((12, 0), (12, 1)) and rows >= 64:
             expected_bm = 64 if cap == (12, 1) else (128 if rows >= 512 else 64)
             expected_evict = True if cap == (12, 1) else (rows >= 4096)
+            from hyperflare_recipes.components.hyperconnection_gate import HYPERCONNECTION_GATE_CONTRACT
+
             assert gate.implementation == "triton_bptr_4acc"
-            assert gate.plan is None
+            assert gate.plan is not None and gate.plan.contract is HYPERCONNECTION_GATE_CONTRACT
             assert gate._options["BM"] == expected_bm
             assert gate._options["CHECK_M"] is (rows % expected_bm != 0)
             assert gate._options["EVICT_NORM"] is expected_evict

@@ -32,7 +32,7 @@
   exceeds either bound; passing `0` enforces strictly lossless packing.
 - **Flags:**
   - `ergo`: `--kv-cache-dtype fp8|nvfp4`, `--no-stream-overlap`,
-    `--native-dense-activations`.
+    `--native-dense-activations`, `--steering-sidecar PATH`.
   - `ergo_parallax`: `--sm103-split-tier`, `--sm103-config`,
     `--sm103-split-scale-max-clamp-delta`,
     `--sm103-split-scale-max-clamped-scales`, `--sm103-hbm-experts`,
@@ -41,3 +41,32 @@
     `--sm103-host-embed-tokens`, `--sm103-online-mxfp8`, `--sm103-nvfp4-shared`,
     `--sm103-nvfp4-dspark-mlp`, `--sm103-stream-overlap`, `--draft-checkpoint`,
     `--native-dense-activations`.
+
+## Per-request steering (`ergo`)
+
+For either checkpoint, `--steering-sidecar PATH` loads a safetensors file
+at export. Set `core_parameters.steering_scale` per request in `[0, 1]`.
+The default of zero preserves the output bits of both branches. Without a
+sidecar the core declares no steering parameter. Sidecar contents determine
+weight reuse and the tuning and forward cache identities.
+
+Schema v1 uses a scalar strength. Schema v2 also accepts per-direction
+strengths and separate read directions. Use zero-based layer indices:
+
+- Attention: `layers.L.basis`, `layers.L.strength`, optional `layers.L.read_basis`.
+- Shared expert (MoE layers only): `layers.L.shared_basis`,
+  `layers.L.shared_strength`, optional `layers.L.shared_read_basis`.
+
+Each layer can specify either branch or both, with independent ranks from
+1 to 3. Write bases are FP32 or BF16 `[rank, hidden]` whose nonzero rows
+are unit-norm and mutually orthogonal.
+Read bases have the same shape and allowed dtypes but need not be normalized.
+They default to the write basis. Strengths are finite, nonnegative FP32
+scalars or `[rank]` vectors, bounded by 2.0 for vectors and schema v2.
+At least one positive strength must pair with a nonzero read direction.
+
+Each projection reads the reduced branch output and subtracts the scaled
+write directions before the residual join. It leaves routed experts alone.
+Only `post_o_proj` reads are implemented. DSpark verification uses the
+same target projections as ordinary decode. GPU replay and native serving
+with steering remain unqualified.

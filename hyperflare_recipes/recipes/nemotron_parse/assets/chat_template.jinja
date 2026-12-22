@@ -1,0 +1,23 @@
+{%- set ns = namespace(segments=[]) -%}
+{%- for message in messages -%}
+  {%- if message['content'] is string -%}
+    {%- set ns.segments = ns.segments + [{"text": message['content'], "allow_special": true}] -%}
+  {%- else -%}
+    {%- for part in message['content'] -%}
+      {%- if part['type'] in ['image', 'image_url'] -%}
+        {%- if part['image_index'] is defined -%}
+          {%- set ns.segments = ns.segments + [{"text": "<pad>", "allow_special": true, "image_index": part['image_index']}] -%}
+        {%- else -%}
+          {%- set ns.segments = ns.segments + [{"text": "<pad>", "allow_special": true}] -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- for part in message['content'] -%}
+      {%- if part['type'] == 'text' -%}
+        {%- set ns.segments = ns.segments + [{"text": part['text'], "allow_special": true}] -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {%- mark ns.segments | length -%}
+{%- endfor -%}
+{{- ns.segments | tojson -}}

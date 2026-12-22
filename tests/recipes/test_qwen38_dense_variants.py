@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen3.5 dense 4B and 9B declarations, geometry, tied embeddings, vision, and replacements."""
+"""Qwen3.5 dense 2B, 4B, and 9B declarations, geometry, tied embeddings, vision, and replacements."""
 
 from __future__ import annotations
 
@@ -40,9 +40,11 @@ from hyperflare_recipes.recipes.qwen38_dense.recipe import (
     QWEN35_DENSE_RECIPE,
     RECIPE as QWEN38_DENSE_RECIPE,
     VISION_INPUT_BYTES,
+    VISION_SLOT_BYTES_2B,
     VISION_SLOT_BYTES_4B,
     VISION_SLOT_BYTES_9B,
     VISION_TOWER_BYTES,
+    VISION_TOWER_BYTES_2B,
     VISION_TOWER_BYTES_4B,
     VISION_TOWER_BYTES_9B,
 )
@@ -50,6 +52,63 @@ from hyperflare_recipes.recipes.qwen38_dense.recipe import (
 
 def _layer_types(num_layers: int) -> list[str]:
     return ["full_attention" if index % 4 == 3 else "linear_attention" for index in range(num_layers)]
+
+
+def _qwen35_2b_raw(*, vision: bool = True, quantization_config=None) -> dict:
+    raw = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "tie_word_embeddings": True,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "vocab_size": 248320,
+            "num_hidden_layers": 24,
+            "layer_types": _layer_types(24),
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 16,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "tie_word_embeddings": True,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "eos_token_id": 248044,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+            },
+        },
+    }
+    if vision:
+        raw["vision_config"] = {
+            "model_type": "qwen3_5",
+            "depth": 24,
+            "hidden_size": 1024,
+            "num_heads": 16,
+            "intermediate_size": 4096,
+            "out_hidden_size": 2048,
+            "num_position_embeddings": 2304,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "in_channels": 3,
+            "hidden_act": "gelu_pytorch_tanh",
+        }
+    if quantization_config is not None:
+        raw["quantization_config"] = quantization_config
+    return raw
 
 
 def _qwen35_4b_raw(*, vision: bool = True, quantization_config=None) -> dict:
@@ -237,9 +296,10 @@ def _gpu(vram_gib: int = 72) -> planning.Gpu:
 
 
 def test_qwen35_dense_declaration_and_layout_bytes():
-    for alias, repository, served_name, raw_fn, tower_bytes, slot_bytes in (
-        ("qwen3.5-4b", "Qwen/Qwen3.5-4B", "Qwen3.5-4B", _qwen35_4b_raw, VISION_TOWER_BYTES_4B, VISION_SLOT_BYTES_4B),
-        ("qwen3.5-9b", "Qwen/Qwen3.5-9B", "Qwen3.5-9B", _qwen35_9b_raw, VISION_TOWER_BYTES_9B, VISION_SLOT_BYTES_9B),
+    for alias, repository, served_name, raw_fn, tower_bytes, slot_bytes, expected_page_bytes in (
+        ("qwen3.5-2b", "Qwen/Qwen3.5-2B", "Qwen3.5-2B", _qwen35_2b_raw, VISION_TOWER_BYTES_2B, VISION_SLOT_BYTES_2B, 786_432),
+        ("qwen3.5-4b", "Qwen/Qwen3.5-4B", "Qwen3.5-4B", _qwen35_4b_raw, VISION_TOWER_BYTES_4B, VISION_SLOT_BYTES_4B, 2_097_152),
+        ("qwen3.5-9b", "Qwen/Qwen3.5-9B", "Qwen3.5-9B", _qwen35_9b_raw, VISION_TOWER_BYTES_9B, VISION_SLOT_BYTES_9B, 2_097_152),
     ):
         model = resolve(alias)
         assert model.recipe is QWEN35_DENSE_RECIPE
@@ -257,7 +317,7 @@ def test_qwen35_dense_declaration_and_layout_bytes():
         costs = model.recipe.costs(1, None, model.checkpoint)
         assert costs.state_row_bytes == plain_layout.row_bytes == state_row_bytes(config, mtp=False, rotary_offset=False)
         assert costs.image_state_row_bytes == image_layout.row_bytes == state_row_bytes(config, mtp=False, rotary_offset=True)
-        assert costs.page_bytes == page_bytes(config) == kv_page_bytes(config) == 2_097_152
+        assert costs.page_bytes == page_bytes(config) == kv_page_bytes(config) == expected_page_bytes
         assert costs.vision_bytes == tower_bytes + VISION_INPUT_BYTES
         assert costs.vision_slot_bytes == slot_bytes
 
@@ -671,7 +731,11 @@ def test_qwen35_dense_adapter_forwards_recipe_sampling_defaults(monkeypatch, tmp
         "hyperflare_recipes.recipes.qwen38_dense.bootstrap.prepare",
         lambda snapshot, config, **kwargs: captured.append(config) or "prepared",
     )
-    for alias, expected_recipe in (("qwen3.5-4b", QWEN35_DENSE_RECIPE), ("qwen3.5-9b", QWEN35_DENSE_RECIPE)):
+    for alias, expected_recipe in (
+        ("qwen3.5-2b", QWEN35_DENSE_RECIPE),
+        ("qwen3.5-4b", QWEN35_DENSE_RECIPE),
+        ("qwen3.5-9b", QWEN35_DENSE_RECIPE),
+    ):
         model = resolve(alias)
         plan = planning.plan(
             model.recipe, model.checkpoint, (_gpu(72),), selected=(0,),
@@ -685,10 +749,13 @@ def test_qwen35_dense_adapter_forwards_recipe_sampling_defaults(monkeypatch, tmp
 
 
 def test_hub_repository_and_revision_routing(monkeypatch, tmp_path):
+    pinned_2b = resolve("qwen3.5-2b").checkpoint.revision
     pinned_4b = resolve("qwen3.5-4b").checkpoint.revision
     pinned_9b = resolve("qwen3.5-9b").checkpoint.revision
 
     for spec, expected_alias in (
+        ("Qwen/Qwen3.5-2B", "qwen3.5-2b"),
+        (f"Qwen/Qwen3.5-2B@{pinned_2b}", "qwen3.5-2b"),
         ("Qwen/Qwen3.5-4B", "qwen3.5-4b"),
         (f"Qwen/Qwen3.5-4B@{pinned_4b}", "qwen3.5-4b"),
         ("Qwen/Qwen3.5-9B", "qwen3.5-9b"),
@@ -803,3 +870,56 @@ def test_qwen35_dense_bench_requires_prefill_and_builds_prefill_config(tmp_path)
         command="bench",
     )
     repl_prefill_params.validate_for_benchmark(repl_prefill_settings, repl_prefill_ctx)
+
+
+def test_qwen35_2b_geometry_vision_scratch_replacement_and_prefill_bench(tmp_path):
+    from ignition.cli.bench import Settings
+    from ignition.parameters import explicit_flags_from_args
+
+    cfg_2b = ModelConfig.from_dict(_qwen35_2b_raw(), vision=True)
+    assert cfg_2b.tie_word_embeddings is True
+    assert (cfg_2b.hidden, cfg_2b.gdn_key_heads, cfg_2b.gdn_value_heads, cfg_2b.gdn_conv_dim, cfg_2b.gdn_value_dim) == (
+        2048, 16, 16, 6144, 2048,
+    )
+    scratch_2b = VisionScratch.allocate(
+        256, torch.device("cpu"), 2048, hidden_size=1024, num_heads=16, intermediate_size=4096,
+    )
+    assert scratch_2b.hidden.shape == (256, 1024)
+    assert scratch_2b.query.shape == (256, 16, 64)
+    assert scratch_2b.merger_intermediate.shape == (64, 4096)
+    assert scratch_2b.output.shape == (64, 2048)
+
+    dir_2b = _write_local_checkpoint(tmp_path / "local-2b", _qwen35_2b_raw(), 4_548_144_832)
+    repl = resolve(str(dir_2b))
+    assert repl.recipe is QWEN38_DENSE_RECIPE
+    assert repl.checkpoint.draft_bytes == 0
+    assert repl.checkpoint.expansion_bytes == 0
+    assert repl.checkpoint.device_bytes == 4_548_144_832 - VISION_TOWER_BYTES_2B
+    assert repl.checkpoint.ranks[1].state_row_bytes == 20_328_704
+    assert repl.checkpoint.ranks[1].image_state_row_bytes == 20_328_960
+    assert repl.checkpoint.ranks[1].page_bytes == 786_432
+    assert repl.checkpoint.ranks[1].vision_bytes == VISION_TOWER_BYTES_2B + VISION_INPUT_BYTES
+    assert repl.checkpoint.ranks[1].vision_slot_bytes == VISION_SLOT_BYTES_2B
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    model_2b = resolve("qwen3.5-2b")
+    for argv, should_fail in ((["bench", "qwen3.5-2b"], True), (["bench", "qwen3.5-2b", "--prefill"], False)):
+        args = parse_args(argv, recipes=recipes())
+        settings = Settings.from_args(args)
+        params = preparation.resolve_parameters(model_2b, args, configuration)
+        ctx = ParameterContext(
+            recipe=model_2b.recipe,
+            checkpoint=model_2b.checkpoint,
+            root=params,
+            defaults=model_2b.recipe.parameters,
+            explicit_flags=explicit_flags_from_args(args),
+            command="bench",
+        )
+        if should_fail:
+            with pytest.raises(UsageError, match="requires speculative decoding; pass --prefill"):
+                params.validate_for_benchmark(settings, ctx)
+        else:
+            params.validate_for_benchmark(settings, ctx)
+

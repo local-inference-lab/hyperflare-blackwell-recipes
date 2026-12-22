@@ -231,10 +231,70 @@ class PreparedVocabularyProjection:
 
 
 _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+_E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+# Candidate multipliers applied to the amax / 6.0 E4M3 block scale. Evaluating
+# 1.0 first guarantees every 16-element block achieves weighted MSE <= RTN.
+_NVFP4_SCALE_MULTIPLIERS = (
+    1.0,
+    0.65, 0.6875, 0.725, 0.7625, 0.80, 0.8375, 0.875, 0.9125, 0.95, 0.9875,
+    1.025, 1.0625, 1.10, 1.1375, 1.175, 1.2125, 1.25, 1.2875, 1.325, 1.3625,
+    1.40, 1.4375, 1.475, 1.5125, 1.55,
+)
 
 
-def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
-    """Pack chunk-dequantized FP32 [chunk, columns] rows into an uncalibrated NVFP4LinearWeight."""
+@torch.no_grad()
+def norm_channel_importance(norm_weight: torch.Tensor) -> torch.Tensor:
+    """Build a data-free per-channel MSE importance vector from a pre-head RMSNorm weight.
+
+    Magnitudes are clamped at their median floor and normalized before squaring so
+    channels with near-zero norm weights retain baseline precision while outlier
+    channels receive proportional MSE priority during NVFP4 block-scale selection.
+    """
+    if not isinstance(norm_weight, torch.Tensor) or norm_weight.ndim != 1 or norm_weight.numel() == 0:
+        raise ValueError("norm_channel_importance requires a non-empty 1D RMSNorm weight tensor")
+    mag = norm_weight.float().abs()
+    if not bool(torch.isfinite(mag).all()):
+        raise ValueError("norm_channel_importance requires finite RMSNorm weights")
+    floor = mag.median().clamp_min(1e-6)
+    return (mag.clamp_min(floor) / floor).pow(2)
+
+
+def _validate_channel_importance(channel_importance: torch.Tensor | None, columns: int, device) -> torch.Tensor | None:
+    if channel_importance is None:
+        return None
+    if not isinstance(channel_importance, torch.Tensor) or channel_importance.ndim != 1:
+        raise ValueError("NVFP4 channel_importance must be a 1D tensor")
+    if channel_importance.shape[0] != columns:
+        raise ValueError(
+            f"NVFP4 channel_importance length {channel_importance.shape[0]} does not match columns {columns}"
+        )
+    weights = channel_importance.to(device=device, dtype=torch.float32)
+    if not bool((torch.isfinite(weights) & (weights > 0)).all()):
+        raise ValueError("NVFP4 channel_importance must contain finite strictly positive values")
+    return weights.reshape(1, columns // 16, 16)
+
+
+def _quantize_nvfp4_blocks(
+    rows: int,
+    columns: int,
+    *,
+    device,
+    rows_per_chunk: int,
+    max_abs: torch.Tensor,
+    read_chunk,
+    channel_importance: torch.Tensor | None = None,
+    _col_weights: torch.Tensor | None = None,
+):
+    """Pack chunk-dequantized FP32 [chunk, columns] rows into an NVFP4LinearWeight.
+
+    Selects each 16-element block scale by searching candidate multipliers around
+    amax / 6.0 and keeping the E4M3 scale with minimal (optionally channel-weighted) MSE.
+    """
+    col_weights = (
+        _col_weights
+        if _col_weights is not None
+        else _validate_channel_importance(channel_importance, columns, device)
+    )
     from b12x.gemm.blockscaled import pack_weight
     from b12x.quantization import swizzle_block_scale
 
@@ -242,19 +302,40 @@ def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: i
     values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
     scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
     bounds = torch.tensor(_E2M1_BOUNDS, device=device)
+    levels = torch.tensor(_E2M1_LEVELS, device=device)
     for start in range(0, rows, rows_per_chunk):
         end = min(start + rows_per_chunk, rows)
         block = read_chunk(start, end).view(-1, columns // 16, 16)
-        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
-        effective = scale.float() / global_scale
-        quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
-        codes = (
-            torch.bucketize(quantized.abs(), bounds, out_int32=True).to(torch.uint8)
-            | ((quantized < 0).to(torch.uint8) << 3)
-        )
-        codes = codes.view(-1, columns)
+        abs_block = block.abs()
+        base_scale = (abs_block.amax(-1) / 6.0) * global_scale
+        neg_bit = (block < 0).to(torch.uint8) << 3
+        best_err: torch.Tensor | None = None
+        best_scale: torch.Tensor | None = None
+        best_mag: torch.Tensor | None = None
+        for mult in _NVFP4_SCALE_MULTIPLIERS:
+            scale = (base_scale * mult).clamp(max=448.0).to(torch.float8_e4m3fn)
+            effective = scale.float() / global_scale
+            safe_eff = torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
+            mag_codes = torch.bucketize(abs_block / safe_eff, bounds, out_int32=True)
+            # Dequantized sign matches block sign, so (deq - block)^2 == (deq_abs - abs_block)^2.
+            diff_sq = (levels[mag_codes] * effective.unsqueeze(-1) - abs_block).pow(2)
+            if col_weights is not None:
+                diff_sq = diff_sq * col_weights
+            err = diff_sq.sum(dim=-1)
+            mag_u8 = mag_codes.to(torch.uint8)
+            if best_err is None:
+                best_err = err
+                best_scale = scale
+                best_mag = mag_u8
+            else:
+                better = err < best_err
+                best_err = torch.where(better, err, best_err)
+                best_scale = torch.where(better, scale, best_scale)
+                best_mag = torch.where(better.unsqueeze(-1), mag_u8, best_mag)
+        assert best_scale is not None and best_mag is not None
+        codes = (best_mag | neg_bit).view(-1, columns)
         values[start:end] = codes[:, 0::2] | (codes[:, 1::2] << 4)
-        scales[start:end] = scale.view(-1, columns // 16)
+        scales[start:end] = best_scale.view(-1, columns // 16)
     gain = persistent_empty((1,), dtype=torch.float32, device=device)
     gain.copy_((1.0 / global_scale).reshape(1).float())
     return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
@@ -262,30 +343,44 @@ def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: i
 
 
 @torch.no_grad()
-def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
+def nvfp4_draft_head(
+    weight: torch.Tensor,
+    *,
+    rows_per_chunk: int = 1024,
+    channel_importance: torch.Tensor | None = None,
+):
     """Quantize a BF16 [vocab, hidden] head or vocabulary shard to NVFP4 for draft proposals.
 
-    E4M3 scales cover 16 values and one amax-derived FP32 gain covers the shard. A
-    proposal distribution only has to be the q that generated it, so verification
-    keeps the BF16 head and stays exact.
+    E4M3 scales cover 16 values (selected per block to minimize weighted MSE) and one
+    amax-derived FP32 gain covers the shard. A proposal distribution only has to be
+    the q that generated it, so verification keeps the BF16 head and stays exact.
     """
     if rows_per_chunk < 1:
         raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
+    if weight.ndim != 2:
+        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
     rows, columns = weight.shape
     # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
     if weight.dtype != torch.bfloat16 or columns % 128 or rows % 64 or not weight.is_contiguous():
         raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
+    col_weights = _validate_channel_importance(channel_importance, columns, weight.device)
     max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
     for start in range(0, rows, rows_per_chunk):
         max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
     return _quantize_nvfp4_blocks(
         rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
         read_chunk=lambda start, end: weight[start:end].float(),
+        _col_weights=col_weights,
     )
 
 
 @torch.no_grad()
-def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+def nvfp4_draft_projection(
+    weight,
+    *,
+    rows_per_chunk: int = 1024,
+    channel_importance: torch.Tensor | None = None,
+):
     """Quantize a BF16, MXFP8, or block-FP8 draft projection weight to NVFP4 without full BF16 materialization."""
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from .block_fp8 import BlockFP8Weight
@@ -299,12 +394,14 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
                 "NVFP4 draft projection requires a contiguous BF16 matrix with 64-aligned rows and 128-aligned columns"
             )
         rows, columns = weight.shape
+        col_weights = _validate_channel_importance(channel_importance, columns, weight.device)
         max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
         for start in range(0, rows, rows_per_chunk):
             max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
         return _quantize_nvfp4_blocks(
             rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
             read_chunk=lambda start, end: weight[start:end].float(),
+            _col_weights=col_weights,
         )
     if isinstance(weight, MXFP8LinearWeight):
         vals_fp8 = weight.weight.values
@@ -320,6 +417,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
             )
         if weight.weight.scale_rows is None:
             raise ValueError("NVFP4 draft projection requires MXFP8 weights with retained scale_rows")
+        col_weights = _validate_channel_importance(channel_importance, columns, device)
         scales_e8m0 = weight.weight.scale_rows.view(torch.uint8).reshape(rows, columns // 32)
         max_abs = torch.zeros((), dtype=torch.float32, device=device)
         for start in range(0, rows, rows_per_chunk):
@@ -333,6 +431,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
                 vals_fp8[start:end].float().view(-1, columns // 32, 32)
                 * torch.exp2(scales_e8m0[start:end].to(torch.float32) - 127.0).unsqueeze(-1)
             ),
+            _col_weights=col_weights,
         )
     if isinstance(weight, BlockFP8Weight):
         vals_fp8 = weight.values
@@ -349,6 +448,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
             raise ValueError(
                 "NVFP4 draft projection requires contiguous block-FP8 storage with 128-aligned dimensions and FP32 scales"
             )
+        col_weights = _validate_channel_importance(channel_importance, columns, device)
         max_abs = torch.zeros((), dtype=torch.float32, device=device)
         for start in range(0, rows, rows_per_chunk):
             end = min(start + rows_per_chunk, rows)
@@ -362,6 +462,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
                 vals_fp8[start:end].float().view(-1, columns // 128, 128)
                 * scales_fp32[torch.arange(start, end, device=device) // 128].unsqueeze(-1)
             ),
+            _col_weights=col_weights,
         )
     raise ValueError(
         f"NVFP4 draft projection requires BF16, MXFP8LinearWeight, or BlockFP8Weight; got {type(weight).__name__}"

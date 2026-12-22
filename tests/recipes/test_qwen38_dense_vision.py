@@ -43,7 +43,7 @@ def test_dense_contract_declares_the_qwen_image_frontend():
     assert contract.VISION == dict(features_per_request=16384, max_images=4,
         patches_per_feature=4, patch_capacities=[256, 1024, 4096, 16384])
     frontend = contract.frontend()
-    assert frontend["image_tokens"] == dict(feature_token=248056, span=None)
+    assert frontend["image_tokens"] == dict(feature_token=248056, video_feature_token=248057, span=None)
     assert frontend["image_preparation"] == p.QWEN_IMAGE_PREPARATION
     assert frontend["image_layout"] == p.QWEN_IMAGE_LAYOUT
     assert frontend["position_dimensions"] == 3
@@ -349,7 +349,7 @@ def test_dense_image_catalog_declares_qwen_layout_and_passes_native_contract_val
     assert contract["vision"] == dict(feature_slots=4, patch_features=0, features_per_request=16384,
         max_images=4, patches_per_feature=4, patch_capacities=[256, 1024, 4096, 16384])
     frontend = contract["frontend"]
-    assert frontend["image_tokens"] == dict(feature_token=248056, span=None)
+    assert frontend["image_tokens"] == dict(feature_token=248056, video_feature_token=248057, span=None)
     assert frontend["image_preparation"] == p.QWEN_IMAGE_PREPARATION
     assert frontend["image_layout"] == p.QWEN_IMAGE_LAYOUT
     assert frontend["position_dimensions"] == 3
@@ -392,13 +392,15 @@ def test_dense_vision_state_arena_geometry_and_injection():
     from hyperflare_recipes.components.paged_batch import RotaryBatchInputs
     from ignition.components.sampling import DeviceRequestState
     from ignition.components.vision_state import PrefillVisionInputs, VisionState
-    from hyperflare_recipes.recipes.qwen38_dense.vision_state import FEATURES, IMAGE_TOKEN_ID
+    from hyperflare_recipes.recipes.qwen38_dense.vision_state import (
+        FEATURES, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID,
+    )
 
     requests = DeviceRequestState.allocate("cpu", vocab_size=248320, capacity=4)
     batch = RotaryBatchInputs.allocate(4, 1, "cpu", capacity=4)
     prefill = PrefillVisionInputs.allocate(4, "cpu")
     state = VisionState(batch, prefill, requests, image_token=IMAGE_TOKEN_ID,
-        features=FEATURES, hidden=WIDTH, image_slots=4)
+        video_token=VIDEO_TOKEN_ID, features=FEATURES, hidden=WIDTH, image_slots=4)
     assert state.arena.shape == (4, FEATURES, WIDTH)
     assert state.arena.numel() * state.arena.element_size() == 4 * 167_772_160
     requests.generation[1], requests.status[1] = 9, 1
@@ -407,7 +409,7 @@ def test_dense_vision_state_arena_geometry_and_injection():
     state.arena[2, 0].fill_(3.0)
     state.arena[2, 1].fill_(5.0)
     batch.row_slot_ids[0], batch.row_generations[0] = 1, 9
-    tokens = torch.tensor([11, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 12], dtype=torch.int64)
+    tokens = torch.tensor([11, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, 12], dtype=torch.int64)
     prefill.vision_token_indices.copy_(torch.tensor([-1, 1, 0, -1], dtype=torch.int32))
     lengths = torch.tensor([4], dtype=torch.int32)
     assert state.validate_prefill(tokens, lengths).item()
@@ -415,7 +417,9 @@ def test_dense_vision_state_arena_geometry_and_injection():
     state.inject(SimpleNamespace(token_ids=tokens), hidden)
     assert torch.all(hidden[[0, 3]] == 7.0)
     assert torch.all(hidden[1] == 5.0) and torch.all(hidden[2] == 3.0)
-    # Out-of-range index or mismatched generation is rejected before injection.
+    # Non-visual token ID at a visual slot, out-of-range index, or mismatched generation is rejected before injection.
+    bad_tokens = torch.tensor([11, 11, VIDEO_TOKEN_ID, 12], dtype=torch.int64)
+    assert not state.validate_prefill(bad_tokens, lengths).item()
     prefill.vision_token_indices[1] = 2
     assert not state.validate_prefill(tokens, lengths).item()
     prefill.vision_token_indices[1] = 1
@@ -522,12 +526,27 @@ def test_dense_vision_generation_validates_sanitizes_and_reports_errors():
 
 
 def test_dense_frontend_declares_the_qwen_image_profile():
-    from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
-    from ignition.preparation.frontend import prepare_frontend
+    from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC, QWEN_VIDEO_SPEC
+    from ignition.preparation.frontend import VideoFraming, prepare_frontend
 
-    frontend = prepare_frontend(_snapshot(), eos_token_ids=[248046, 248044], image_spec=QWEN38_DENSE_IMAGE_SPEC)
+    frontend = prepare_frontend(
+        _snapshot(),
+        eos_token_ids=[248046, 248044],
+        image_spec=QWEN38_DENSE_IMAGE_SPEC,
+        video_spec=QWEN_VIDEO_SPEC,
+    )
     assert frontend["image"]["qwen"] == dict(min_pixels=65536, max_pixels=16777216,
         position_side=48, image_token_id=248056, video_token_id=248057)
+    assert frontend["video"] == dict(
+        temporal_patch_size=2,
+        chunk_frames=2,
+        fps=2.0,
+        min_frames=4,
+        max_frames=768,
+        min_pixels=65536,
+        max_pixels=786432,
+        framing=int(VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING),
+    )
 
 
 def _dense_weights(path, device):

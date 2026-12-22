@@ -492,3 +492,72 @@ def test_mini_vision_memory_accounting_and_planning():
     assert dflash_one.graph_bytes == (4 << 30) + MINI_VISION_BYTES + MINI_VISION_SLOT_BYTES
     assert dflash_vis.graph_bytes == (4 << 30) + MINI_VISION_BYTES + 4 * MINI_VISION_SLOT_BYTES
     assert dflash_lm.pages > dflash_one.pages > dflash_vis.pages
+
+
+def test_mini_expert_scale_compression_csf_plans_and_prepares(monkeypatch, tmp_path):
+    from hyperflare_recipes.recipes.inkling2 import bootstrap
+
+    model = ResolvedModel(MINI_RECIPE, MINI_RECIPE.checkpoints[0])
+    native_args = parse_args(["export", model.checkpoint.alias, "--no-mtp"], recipes=recipes())
+    csf_args = parse_args(["export", model.checkpoint.alias, "--no-mtp", "--expert-scale-compression", "csf"], recipes=recipes())
+    native_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+                         parameters=preparation.resolve_parameters(model, native_args))
+    csf_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+                      parameters=preparation.resolve_parameters(model, csf_args))
+    assert csf_plan.weights_bytes < native_plan.weights_bytes
+    assert native_plan.weights_bytes - csf_plan.weights_bytes == 19_678_212_096 - 19_068_838_224
+    assert csf_plan.pages > native_plan.pages
+
+    captured = []
+    configuration = bootstrap.PreparationConfig
+    class ConfigurationCaptured(Exception):
+        pass
+    def capture_config(**kwargs):
+        captured.append(configuration(**kwargs))
+        raise ConfigurationCaptured
+    monkeypatch.setattr(bootstrap, "PreparationConfig", capture_config)
+    with pytest.raises(ConfigurationCaptured):
+        MINI_RECIPE.prepare(tmp_path, csf_plan, compile_forwards=False, kernel_cache=None, progress=None)
+    assert captured.pop().expert_scale_compression == "csf"
+
+
+def test_mini_expert_scale_compression_csf_validation_gates(monkeypatch):
+    from b12x.moe import situ_moe
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    csf_params = replace(
+        MINI_RECIPE.parameters,
+        expert_scale_compression=replace(MINI_RECIPE.parameters.expert_scale_compression, encoding="csf"),
+    )
+
+    # Reject non-SM120/SM121 devices.
+    with pytest.raises(UsageError, match="SM120/121"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95, capability=(10, 3)),), selected=(0,), parameters=csf_params)
+
+    # Record every max_tokens capacity probed during Mini CSF validation.
+    seen_tokens = []
+    real_supports = situ_moe.supports
+
+    def tracking_supports(**kwargs):
+        seen_tokens.append(kwargs["max_tokens"])
+        return real_supports(**kwargs)
+
+    monkeypatch.setattr(situ_moe, "supports", tracking_supports)
+    derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=csf_params)
+    assert 1 in seen_tokens and csf_params.prefill_chunk in seen_tokens
+
+    # Also dispatch to Mini CSF validation when checkpoint is None but recipe is MINI_RECIPE.
+    seen_tokens.clear()
+    csf_params.validate(ParameterContext(recipe=MINI_RECIPE, gpus=(gpu(0, 31),)))
+    assert 1 in seen_tokens and csf_params.prefill_chunk in seen_tokens
+
+    # Reject when decode capacity is unsupported.
+    monkeypatch.setattr(situ_moe, "supports", lambda **kwargs: False)
+    with pytest.raises(UsageError, match="Inkling 2 Mini inline NVFP4 SiTU CSF"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=csf_params)
+
+    # Reject when decode is supported but the planned prefill chunk capacity is not.
+    monkeypatch.setattr(situ_moe, "supports", lambda **kwargs: kwargs["max_tokens"] <= 1)
+    with pytest.raises(UsageError, match=f"max_tokens={csf_params.prefill_chunk}"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=csf_params)

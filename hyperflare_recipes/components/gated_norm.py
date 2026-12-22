@@ -64,13 +64,22 @@ def _gated_rms_norm(Hidden, Gate, Weight, Output, Live, gate_row_stride, EPS: tl
 def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, Values, ScaleRows, ScaleMma,
                          EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
                          ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr):
+                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr, ROWS: tl.constexpr):
+    row = tl.program_id(0)
+    groups: tl.constexpr = HEADS * DIM // 32
+    local_groups: tl.constexpr = HEAD_BLOCK * DIM // 32
+    group = tl.program_id(1) * local_groups + tl.arange(0, local_groups)
+    if row >= ROWS:
+        tl.store(
+            ScaleMma + _scale_offset(row, group, groups),
+            tl.full((local_groups,), 127, dtype=tl.uint8),
+            group < groups,
+        )
+        return
     offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
         DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
     if Output is not None:
         tl.store(Output + offset, value, mask=mask)
-    groups: tl.constexpr = HEADS * DIM // 32
-    local_groups: tl.constexpr = HEAD_BLOCK * DIM // 32
     x = tl.reshape(value.to(tl.float32), (local_groups, 32))
     amax = tl.max(tl.abs(x), 1)
     ratio = tl.where(amax > 0, amax / 448.0, 1.0)
@@ -78,8 +87,6 @@ def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, V
     scale = tl.exp2(exponent)
     quantized = (x / scale[:, None]).to(tl.float8e4nv)
     tl.store(Values + offset, tl.reshape(quantized, (HEAD_BLOCK, DIM)), mask=mask)
-    row = tl.program_id(0)
-    group = tl.program_id(1) * local_groups + tl.arange(0, local_groups)
     byte = (exponent + 127).to(tl.uint8)
     tl.store(ScaleRows + row * groups + group, byte, group < groups)
     tl.store(ScaleMma + _scale_offset(row, group, groups), byte, group < groups)
@@ -133,6 +140,8 @@ class PreparedGatedRMSNorm:
                     or encoded.values.shape != (rows, heads * dim) or encoded.values.device != hidden.device):
                 raise ValueError("encoded gated norm requires prepared MXFP8 rows and 32-aligned head dimensions")
             self.kernel = _gated_rms_norm_mxfp8
+            self.grid = (((rows + 127) // 128) * 128, triton.cdiv(heads, self.head_block), 1)
+            self.options["ROWS"] = rows
             self.args += (encoded.values, encoded.scale_rows.view(torch.uint8),
                           mxfp8.dense_scale_storage(encoded.scale_mma))
         self.plan = None

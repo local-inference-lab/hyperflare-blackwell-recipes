@@ -951,7 +951,7 @@ def test_cp1_mla_pipelined_forwards_metadata_and_avoids_snapshot_on_lower_storag
             return ((torch.zeros((r, 2051), dtype=torch.int32), torch.zeros(r, dtype=torch.int32)),
                     (torch.zeros((r, 2051), dtype=torch.int32), torch.zeros(r, dtype=torch.int32)))
 
-        def attend_prepared_shard(self, ab, phys, sel, pos, slab, weights=None):
+        def attend_prepared_shard(self, ab, phys, sel, pos, slab, weights=None, token_scale=None):
             return torch.zeros((ab.shape[0], 4096), dtype=torch.bfloat16)
 
     layer.attention = FakePipelinedAttn()
@@ -1202,7 +1202,7 @@ def test_forward_pipelined_row_shard_mla_matches_real_finish_select_shards_signa
                 (torch.zeros((n, 2051), dtype=torch.int32), torch.zeros(n, dtype=torch.int32)),
             )
 
-        def attend_prepared_shard(self, absorbed, phys, sel, pos, slab, *, weights=None):
+        def attend_prepared_shard(self, absorbed, phys, sel, pos, slab, *, weights=None, token_scale=None):
             return torch.zeros((absorbed.shape[0], 4096), dtype=torch.bfloat16)
 
     class _StubAsync:
@@ -1400,9 +1400,9 @@ def test_call_pipelined_prefetches_weights_across_head_parallel_transition(seque
             layer.attention_hc = lambda src: (src[:, 0, :], src[:, 0, :], src[:, 0, :], src[:, 0, :])
         layer.mlp_hc = lambda att, r, p, c: (r, p, c, att)
         layer.attention = (
-            (lambda x, meta, records=None: x.clone())
+            (lambda x, meta, *, records=None, token_scale=None: x.clone())
             if block_type == "linear_attention"
-            else (lambda x, meta: x.clone())
+            else (lambda x, meta, *, token_scale=None: x.clone())
         )
         layer.mlp = lambda x: x.clone()
         layer.mlp_reduce_a = SimpleNamespace(fused_addend=False)

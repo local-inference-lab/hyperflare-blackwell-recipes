@@ -24,6 +24,7 @@ from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.paged_state import NVFP4_HEAD_DIM, validate_kv_cache_dtype
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.steering import STEERING_BUFFER
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
     PromptScoring,
@@ -91,6 +92,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
+
+    @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
 
     @property
     def drafting(self) -> bool:
@@ -166,6 +171,31 @@ class PreparationConfig(BasePreparationConfig):
         _ = self.speculative_round_shapes
 
 
+def _checkpoint_identity(weights: ModelWeights, headers, kv_dtype: str) -> str:
+    payload = dict(
+        config=weights.config.text,
+        headers=headers,
+        kv_dtype=kv_dtype,
+        world_size=weights.shard.world_size,
+        contract="ergo.text.v1",
+    )
+    if weights.draft is not None:
+        payload["draft"] = weights.config.draft.text
+    if weights.steering is not None:
+        payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+_ROW_INPUTS = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+
+
+def _forward_inputs(inputs: BatchInputs, *, resume=False):
+    if not resume:
+        return (*inputs.buffers(), "sampling_grammar_mask")
+    scales = (STEERING_BUFFER,) if inputs.steering_scales is not None else ()
+    return (*_ROW_INPUTS, *scales, "sampling_grammar_mask")
+
+
 @with_autotune_effort
 @torch.no_grad()
 def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, progress=None, core_storage=None):
@@ -205,6 +235,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         progress=progress,
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
+        steering_sidecar=config.steering_sidecar,
     )
     del manifest
     release_unused()
@@ -249,7 +280,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        steering_enabled = weights.steering is not None
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, steering=steering_enabled)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -321,16 +353,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 )
 
         kv_dtype_label = "nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn"
-        identity_payload = dict(
-            config=weights.config.text,
-            headers=headers,
-            kv_dtype=kv_dtype_label,
-            world_size=shard.world_size,
-            contract="ergo.text.v1",
-        )
-        if config.drafting:
-            identity_payload["draft"] = weights.config.draft.text
-        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+        identity = _checkpoint_identity(weights, headers, kv_dtype_label)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort,
@@ -433,7 +456,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 packed_token_capacity=packed,
             )
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = _forward_inputs(inputs)
         terminal_capacities = set(
             terminal_prefill_capacities(prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
         )
@@ -445,7 +468,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     rows = 1 if mode == "prefill" else capacity
                     for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        m = Metadata.allocate(capacity, rows, blocks, device)
+                        m = Metadata.allocate(capacity, rows, blocks, device, steering=steering_enabled)
                         scratch = Scratch.allocate(weights.config, shard, capacity, rows, device, examples=examples)
                         decoder = PreparedDecoder(
                             mode_weights,
@@ -505,7 +528,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 forward.prepare()
                 add(name, forward, "speculative", batch_cap, width, forward_inputs, enabled=True, packed=packed)
 
-        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        resume_inputs = _forward_inputs(inputs, resume=True)
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
             suffix = "-no-mtp" if config.drafting and not enabled else ""
@@ -528,7 +551,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     logits_dtype=torch.float32,
                     workspace=arena,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(
@@ -548,7 +571,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                         admission_buffers=admission,
                         draft_state=enabled,
                     )
-                    fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
+                    fields = _ROW_INPUTS if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(
                         name,
                         forward,
@@ -574,6 +597,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     def materialize():
         pool.clear_for_preparation()
 
+    from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
     graphs, compiled = capture_forwards(
         forwards,
         signatures,
@@ -589,6 +614,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
         compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
     )
     session.freeze()
@@ -611,7 +637,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
         model_contract=prepare_contract(
-            signatures, buffers, pool, vocabulary=vocabulary, drafting=config.drafting
+            signatures, buffers, pool, vocabulary=vocabulary, drafting=config.drafting, steering_enabled=steering_enabled
         ),
     )
     if config.drafting:
@@ -674,6 +700,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     weight_components = ("embedding", "norm", "head")
     if weights.draft is not None:
         weight_components = (*weight_components, "draft")
+    if steering_enabled:
+        weight_components = (*weight_components, "steering")
 
     return PreparedModel(
         rebuild_weights=declare_weights(weights, components=weight_components),

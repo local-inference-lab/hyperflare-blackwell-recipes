@@ -67,6 +67,8 @@ def test_sm120_capability_gating_rejects_non_sm120(monkeypatch):
     src = FakeTensor((4, 2304), torch.bfloat16, stride=(2304, 1))
     w = FakeTensor((128, 2304), torch.bfloat16, stride=(2304, 1))
     b = FakeTensor((128,), torch.float32, stride=(1,))
+    # Split-K router and vectorized residual mix support both SM120 and SM121; verify non-SM12x rejection.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (10, 3))
     assert not router_ops.splitk_router_eligible(src, w, b, top_k=8)
     assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 2, torch.device("cuda:0"))
 
@@ -1062,7 +1064,7 @@ def test_vec_residual_mix_via_prepared_residual_mix_matches_triton(monkeypatch, 
         session.tune()
         actual = sm120_op(inputs, addend=add)
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (9, 0))
     ref_op = PreparedResidualMix(
         inputs[0], queries, norms, sources=sources, eps=eps,
         session=None, name="triton_mix", addend=addend,
@@ -1586,7 +1588,7 @@ def test_sm120_fallback_preserves_sm121_declarations_and_examples(monkeypatch, l
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("mode", ["decode", "verify", "prefill"])
 def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch, local, mode):
-    """Monkeypatched SM121 (12, 1) must bypass every SM120 path with zero extra examples or scratch."""
+    """Monkeypatched SM121 (12, 1) bypasses SM120-only relative attention while activating eligible split-K router and two-source vectorized residual mix paths."""
     _require_sm120_cuda()
     from hyperflare_recipes.components.moe import RouterScratch
     from hyperflare_recipes.components.paged_batch import Metadata
@@ -1639,15 +1641,18 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
         if "sm121_attn.cache_write" in recorded_names:
             assert gate_idx < recorded_names.index("sm121_attn.cache_write") < attn_idx
 
-        # Residual mix bypasses VecResidualMixKernel on SM121.
+        # Residual mix uses VecResidualMixKernel for eligible 2-source SM121 shapes and falls back for 3 sources.
         src = torch.zeros((min(tokens, 8), text.hidden), dtype=torch.bfloat16, device=device)
         queries = torch.zeros((1, text.hidden), dtype=torch.float32, device=device)
         norms = (torch.ones((text.hidden,), dtype=torch.bfloat16, device=device),)
         mix = PreparedResidualMix(src, queries, norms, sources=2, eps=1e-6, session=session, name="sm121_mix")
-        assert mix._vec_mix is None
-        assert mix.fused_compiled is not None
+        assert mix._vec_mix is not None
+        assert mix.fused_compiled is None
+        mix_3src = PreparedResidualMix(src, queries, norms, sources=3, eps=1e-6, session=session, name="sm121_mix_3src")
+        assert mix_3src._vec_mix is None
+        assert mix_3src.fused_compiled is not None
 
-        # PreparedLoopLayer._build_router allocates exactly one RouterScratch on SM121.
+        # PreparedLoopLayer._build_router selects split-K router on SM121 for tokens <= 8 without RouterScratch.
         alloc_calls = 0
         orig_allocate = RouterScratch.allocate
 
@@ -1672,7 +1677,19 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
             src, router_weights, router_text, meta,
             tokens=src.shape[0], session=session, name="sm121_layer", example=router_example,
         )
-        assert dummy_layer.splitk_router is None
-        assert dummy_layer.router is not None
-        assert dummy_layer.router_projection is not None
+        assert dummy_layer.splitk_router is not None
+        assert dummy_layer.router is None
+        assert dummy_layer.router_projection is None
+        assert alloc_calls == 0
+
+        # Above the 8-token split-K ceiling, PreparedLoopLayer falls back to RouterScratch.
+        wide_src = torch.zeros((16, text.hidden), dtype=torch.bfloat16, device=device)
+        wide_layer = object.__new__(PreparedLoopLayer)
+        wide_layer._build_router(
+            wide_src, router_weights, router_text, meta,
+            tokens=wide_src.shape[0], session=session, name="sm121_layer_wide", example=router_example,
+        )
+        assert wide_layer.splitk_router is None
+        assert wide_layer.router is not None
+        assert wide_layer.router_projection is not None
         assert alloc_calls == 1

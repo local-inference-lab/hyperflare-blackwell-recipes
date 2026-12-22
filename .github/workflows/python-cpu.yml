@@ -165,36 +165,52 @@ jobs:
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_megamoe_contracts.py \
             tests/components/test_sm103_decode_components_contracts.py \
+            tests/components/test_active_sm_awareness.py \
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_collective_plan_choice.py \
+            tests/components/test_roce_reduce_scatter_addend.py \
+            tests/components/test_global_kv_tap_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
+            tests/components/test_vocabulary_nvfp4_scale_search.py \
+            tests/components/test_shortlist_topk.py \
+            tests/components/test_vocabulary_sampling_contracts.py \
+            tests/components/test_vocabulary_topk.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
+            tests/components/test_packed_and_mixed_batch.py \
             tests/components/test_paged_batch_verify_pack.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_pin_sparse_index_planes.py \
             tests/components/test_dual_stream_overlap_ordering.py \
+            tests/components/test_shared_expert_schedule_tuning.py \
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_side_streams.py \
             tests/components/test_host_embedding.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_pdl_fusion_wave.py \
+            tests/components/test_pdl_compile.py \
             tests/components/test_vram_diet_main_allocs.py \
             tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_inkling2_router_vec_residual_sm121.py \
+            tests/components/test_hyperconnection_tuning_contracts.py \
             tests/components/test_image_sliding_attention.py \
+            tests/components/test_tether.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
             tests/components/test_owner_topk_fused.py \
             tests/components/test_sm_p2p_allgather_collectives.py \
             tests/components/test_tiered_moe_canonical_atoms.py \
+            tests/components/test_tiered_moe_offload_contracts.py \
             tests/recipes/test_deepseek41_dspark.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
             tests/recipes/test_qwen38_bootstrap.py \
@@ -215,16 +231,17 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Four parametrizations require canonical template bytes that are not available offline:
+          # Five parametrizations require canonical template bytes that are not available offline:
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
-          # - Qwen3.5 dense and Qwen3.5-0.8B patches are absent from the pinned fixture generator.
+          # - Qwen3.5 dense, Qwen3.5-0.8B, and OvisOCR3 patches are absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35_08b.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ovis_ocr3/chat_template.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -238,7 +255,11 @@ jobs:
             tests/recipes/test_deepseek41_hosts.py \
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glp_steering.py \
+            tests/recipes/test_published_sidecar_compat.py \
+            tests/recipes/test_ergo_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_glm53_weights.py \
+            tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
@@ -253,8 +274,11 @@ jobs:
             tests/recipes/test_ergo_sm103.py \
             tests/recipes/test_replicated_kv_contracts.py \
             tests/mistral5/ \
+            tests/recipes/test_dots_ocr.py \
             tests/recipes/test_qwen38_binding_finalization.py \
-            tests/recipes/test_qwen38_moe.py
+            tests/recipes/test_qwen38_moe.py \
+            tests/recipes/test_ovis_ocr3.py \
+            tests/recipes/test_nemotron_parse.py
       - name: Run CPU Kimi draft KV layout contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -273,11 +297,13 @@ jobs:
             tests/frontend/test_gemma4_images.py \
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/nemotron_h/test_litetree_contracts.py \
+            tests/recipes/nemotron_h/test_overlap_tuning.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py \
             tests/recipes/test_qwen38_dense_variants.py \
+            tests/recipes/test_qwen38_dense_vision.py \
             tests/recipes/test_qwen38_dense_weights.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
+from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -46,10 +48,17 @@ def prepare(
     draft_lag: int | None = None,
     include_vision: bool | None = None,
     page_tokens: int = PAGE_TOKENS,
+    replicated: bool | None = None,
+    steering: bool = False,
 ):
     """Build the version-3 Helios ModelContract for a prepared Mistral 5 rank."""
+    if replicated is not None and type(replicated) is not bool:
+        raise ValueError("Mistral 5 history region replicated flag must be a bool or None")
+    allow_replicated = (page_tokens == PAGE_TOKENS) if replicated is None else replicated
     kinds = {sig.kind for sig in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
+    mixed_contract_inputs(inputs, world_size=1)
+    core_parameters = bind_steering_contract(inputs, enabled=steering)
     has_vision_graphs = "vision" in kinds
     vision_enabled = has_vision_graphs if include_vision is None else bool(include_vision)
     if vision_enabled and has_vision_graphs:
@@ -87,7 +96,7 @@ def prepare(
             f"cache.{name}",
             tensor,
             p.PAGED_KEY_VALUE,
-            replicated=(name.endswith(".index_k") or config is None or config.n_kv_heads == 1),
+            replicated=(allow_replicated and (name.endswith(".index_k") or config is None or config.n_kv_heads == 1)),
         )
         for name, tensor in pool.pages.items()
     ]
@@ -112,6 +121,7 @@ def prepare(
         graphs=graphs,
         vision=vision,
         frontend=frontend,
+        core_parameters=core_parameters,
     )
 
 

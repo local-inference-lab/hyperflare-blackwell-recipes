@@ -37,7 +37,21 @@ from hyperflare_recipes.components.shortlist_topk import (
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.weights import GroupedLinearWeights
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
+
+
+def _projection_activation_mode(weight) -> str:
+    """Use A16 activations for W4A16 NVFP4 projections that lack an activation global scale."""
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+
+    if isinstance(weight, GroupedLinearWeights):
+        if any(isinstance(part, NVFP4LinearWeight) and part.activation_global_scale is None for part in weight.parts):
+            return "a16"
+        return "auto"
+    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
+        return "a16"
+    return "auto"
 
 PAGE_TOKENS = 128
 
@@ -146,15 +160,23 @@ class PreparedContext:
             (tokens, hidden // weights.shard.world_size), torch.bfloat16, auxiliary.device)
         projected = declaration_tensor(examples, "dflash.context.projected", (tokens, hidden), torch.bfloat16, auxiliary.device)
         self.project = prepare_projection(auxiliary, weights.draft.projection, local,
-            session=session, name=name + ".project", workspace=workspace).functional(session=session)
+            session=session, name=name + ".project", workspace=workspace,
+            activation_mode=_projection_activation_mode(weights.draft.projection)).functional(session=session)
         self.gather = PreparedChunkedAllGather(local, projected, runtime=runtime,
             coordinator=coordinator, session=session, name=name + ".gather")
         self.gather.functional(session=session)
         self.norm = _norm(weights.draft.hidden_norm, c.text["rms_norm_eps"])
         kv_shape = (tokens, c.layers * kv_heads * (a.key_dim + a.value_dim))
         kv = declaration_tensor(examples, "dflash.context.kv", kv_shape, torch.bfloat16, auxiliary.device)
-        self.project_kv = prepare_projection(projected, weights.draft.context_kv, kv,
-            session=session, name=name + ".kv", workspace=workspace).functional(session=session)
+        context_kv = weights.draft.context_kv
+        staging = None
+        if isinstance(context_kv, GroupedLinearWeights):
+            # Each packed projection requires a contiguous example before functional tracing.
+            staging = declaration_tensor(examples, "dflash.context.kv_part",
+                (tokens, max(context_kv.widths)), kv.dtype, auxiliary.device)
+        self.project_kv = prepare_projection(projected, context_kv, kv, staging=staging,
+            session=session, name=name + ".kv", workspace=workspace,
+            activation_mode=_projection_activation_mode(context_kv)).functional(session=session)
         self.layers = []
         for index, layer in enumerate(weights.draft.layers):
             norm = _norm(layer.key_norm, c.text["rms_norm_eps"])
@@ -378,7 +400,8 @@ class DraftAttention:
         a, self.window = config.attention, config.attention.window
         self.block_size = scratch.block_size
         self.qkv = prepare_projection(source, weights.qkv, scratch.qkv,
-            session=session, name=name + ".qkv", workspace=workspace).functional(session=session)
+            session=session, name=name + ".qkv", workspace=workspace,
+            activation_mode=_projection_activation_mode(weights.qkv)).functional(session=session)
         self.q_norm = _norm(weights.query_norm, config.text["rms_norm_eps"])
         self.k_norm = _norm(weights.key_norm, config.text["rms_norm_eps"])
         self.inverse = _inverse(a, source.device) if inverse is None else inverse
@@ -400,7 +423,8 @@ class DraftAttention:
             caller_owned_placeholders=True).functional(session=session,
                 k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None)
         self.output = prepare_projection(scratch.attended.flatten(1), weights.output, scratch.partial,
-            session=session, name=name + ".output", workspace=workspace).functional(session=session)
+            session=session, name=name + ".output", workspace=workspace,
+            activation_mode=_projection_activation_mode(weights.output)).functional(session=session)
         self.reduce = PreparedAllReduce(scratch.partial, scratch.output, runtime=runtime, coordinator=coordinator,
             session=session, name=name + ".reduce").functional(session=session)
         self.hidden_size = config.text["hidden_size"]
@@ -524,8 +548,15 @@ class PreparedDraft:
             attention = attention_factory(index, layer, attention_source, c, weights.shard, s, metadata, pool,
                 runtime=runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
                 workspace=workspace, **attention_kwargs)
+            mlp_mode = (
+                "a16"
+                if _projection_activation_mode(layer.mlp.gate_up) == "a16"
+                or _projection_activation_mode(layer.mlp.down) == "a16"
+                else "auto"
+            )
             mlp = PreparedMLP(mlp_source, layer.mlp, s.mlp.gate_up, s.mlp.intermediate, s.mlp.output,
-                session=session, name=prefix + ".mlp", workspace=workspace).functional(session=session)
+                session=session, name=prefix + ".mlp", workspace=workspace,
+                activation_mode=mlp_mode).functional(session=session)
             reduction = PreparedAllReduce(s.mlp.output, s.output, runtime=runtime, coordinator=coordinator,
                 session=session, name=prefix + ".mlp.reduce").functional(session=session)
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,

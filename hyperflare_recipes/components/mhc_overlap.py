@@ -254,6 +254,7 @@ def _roce_mhc_launcher_args(
     release_dependents: bool,
     use_pdl: bool | None,
     wait_sinkhorn_flag: bool = False,
+    has_l2_prefetch: bool = False,
 ) -> tuple[tuple[object, ...], dict[str, bool]]:
     """Build normalized positional and keyword arguments for fused RoCE mHC launchers."""
     norm_eps_f = float(norm_eps)
@@ -282,6 +283,8 @@ def _roce_mhc_launcher_args(
         "use_pdl": use_pdl_b,
         "wait_sinkhorn_flag": bool(wait_sinkhorn_flag),
     }
+    if has_l2_prefetch:
+        kwargs["has_l2_prefetch"] = True
     return positional, kwargs
 
 
@@ -436,6 +439,7 @@ def roce_prepare_mhc_post_y_norm(
     release_dependents: bool = False,
     use_pdl: bool | None = None,
     wait_sinkhorn_flag: bool = False,
+    has_l2_prefetch: bool = False,
 ):
     """Compile and return the fused RoCE one-shot + mHC post-Y RMSNorm launcher."""
     if not _is_roce_allreduce_instance(runtime):
@@ -456,6 +460,7 @@ def roce_prepare_mhc_post_y_norm(
         release_dependents=release_dependents,
         use_pdl=use_pdl,
         wait_sinkhorn_flag=wait_sinkhorn_flag,
+        has_l2_prefetch=has_l2_prefetch,
     )
     with torch.cuda.device(runtime.device):
         return _roce_mhc_post_y_norm_cute.get_launcher(*pos, **kw)
@@ -644,6 +649,10 @@ def _roce_all_reduce_mhc_post_y_norm_core(
     release_dependents: bool = False,
     use_pdl: bool | None = None,
     sinkhorn_done_flag: torch.Tensor | None = None,
+    pf0: torch.Tensor | None = None,
+    pf1: torch.Tensor | None = None,
+    pf2: torch.Tensor | None = None,
+    has_l2_prefetch: bool | None = None,
     stream: object = None,
     launcher=None,
     validate_operands: bool = True,
@@ -664,6 +673,20 @@ def _roce_all_reduce_mhc_post_y_norm_core(
         emit_mxfp8_b = bool(emit_mxfp8)
         has_addend = input_addend is not None
         wait_sinkhorn_flag = sinkhorn_done_flag is not None
+        has_any_pf = pf0 is not None or pf1 is not None or pf2 is not None
+        has_l2_prefetch_b = (
+            has_any_pf if has_l2_prefetch is None else bool(has_l2_prefetch)
+        )
+        if not has_l2_prefetch_b and has_any_pf:
+            raise ValueError(
+                "RoCE fused mHC with has_l2_prefetch=False does not accept prefetch tensors"
+            )
+        for pf_idx, pf_t in enumerate((pf0, pf1, pf2)):
+            if pf_t is not None:
+                if pf_t.device != device or not pf_t.is_contiguous():
+                    raise ValueError(
+                        f"RoCE fused mHC prefetch tensor pf{pf_idx} must be contiguous on {device}"
+                    )
         if validate_operands:
             if residual.ndim != 3 or residual.shape[1] != 4:
                 raise ValueError(
@@ -713,6 +736,7 @@ def _roce_all_reduce_mhc_post_y_norm_core(
                 release_dependents=release_dependents,
                 use_pdl=use_pdl,
                 wait_sinkhorn_flag=wait_sinkhorn_flag,
+                has_l2_prefetch=has_l2_prefetch_b,
             )
             expected_key = _roce_mhc_post_y_norm_cute.launcher_process_key(*pos, **kw)
         else:
@@ -764,10 +788,28 @@ def _roce_all_reduce_mhc_post_y_norm_core(
                 )
                 if active_sms >= 2 and max_blocks >= active_sms:
                     max_blocks = 1 << ((active_sms - 1).bit_length() - 1)
+            any_l2_prefetch = bool(
+                has_l2_prefetch_b
+                and (pf0 is not None or pf1 is not None or pf2 is not None)
+            )
             grid_blocks = _roce_mhc_post_y_norm_cute._mhc_grid_blocks(
-                tokens, max_blocks
+                tokens,
+                max_blocks,
+                has_l2_prefetch=any_l2_prefetch,
             )
             stage_counter, tail_counter = runtime._counter_addresses(grid_blocks)
+            prefetch_launch_kwargs = (
+                {
+                    "pf0_address": 0 if pf0 is None else int(pf0.data_ptr()),
+                    "pf0_nbytes": 0 if pf0 is None else int(pf0.nbytes),
+                    "pf1_address": 0 if pf1 is None else int(pf1.data_ptr()),
+                    "pf1_nbytes": 0 if pf1 is None else int(pf1.nbytes),
+                    "pf2_address": 0 if pf2 is None else int(pf2.data_ptr()),
+                    "pf2_nbytes": 0 if pf2 is None else int(pf2.nbytes),
+                }
+                if has_l2_prefetch_b
+                else {}
+            )
             launcher(
                 x.data_ptr(),
                 residual.data_ptr(),
@@ -797,6 +839,7 @@ def _roce_all_reduce_mhc_post_y_norm_core(
                 sinkhorn_done_flag_address=(
                     0 if sinkhorn_done_flag is None else sinkhorn_done_flag.data_ptr()
                 ),
+                **prefetch_launch_kwargs,
             )
             runtime._mark_stream(capturing)
     if not capturing:
@@ -823,6 +866,10 @@ def roce_all_reduce_mhc_post_y_norm(
     release_dependents: bool = False,
     use_pdl: bool | None = None,
     sinkhorn_done_flag: torch.Tensor | None = None,
+    pf0: torch.Tensor | None = None,
+    pf1: torch.Tensor | None = None,
+    pf2: torch.Tensor | None = None,
+    has_l2_prefetch: bool | None = None,
     stream: object = None,
     launcher=None,
 ) -> tuple[
@@ -850,6 +897,10 @@ def roce_all_reduce_mhc_post_y_norm(
         release_dependents=release_dependents,
         use_pdl=use_pdl,
         sinkhorn_done_flag=sinkhorn_done_flag,
+        pf0=pf0,
+        pf1=pf1,
+        pf2=pf2,
+        has_l2_prefetch=has_l2_prefetch,
         stream=stream,
         launcher=launcher,
         validate_operands=True,
@@ -1328,6 +1379,9 @@ def _cluster_mhc_allreduce_post_y_norm(
     dependencies: list[torch.Tensor],
     handle: int,
     sinkhorn_done_flag: torch.Tensor | None = None,
+    pf0: torch.Tensor | None = None,
+    pf1: torch.Tensor | None = None,
+    pf2: torch.Tensor | None = None,
 ) -> None:
     owner = _FUSED_MHC_AR_OWNERS[handle]
     owner._launch(
@@ -1343,6 +1397,9 @@ def _cluster_mhc_allreduce_post_y_norm(
         a_values,
         a_scales,
         sinkhorn_done_flag=sinkhorn_done_flag,
+        pf0=pf0,
+        pf1=pf1,
+        pf2=pf2,
     )
 
 
@@ -1362,6 +1419,9 @@ def _fake_cluster_mhc_allreduce_post_y_norm(
     dependencies,
     handle,
     sinkhorn_done_flag=None,
+    pf0=None,
+    pf1=None,
+    pf2=None,
 ):
     pass
 
@@ -1894,6 +1954,8 @@ class PreparedFusedMhcAllReducePostYNorm:
             if self.wait_sinkhorn_flag
             else None
         )
+        self.prefetch_tensors: tuple[torch.Tensor, ...] = ()
+        self.has_l2_prefetch = False
         self._roce_runner = None
         self._roce_expected_key = None
         self._runners: dict[tuple[bool, int], object] = {}
@@ -1902,7 +1964,12 @@ class PreparedFusedMhcAllReducePostYNorm:
         _FUSED_MHC_AR_OWNERS[self.handle] = self
         register_finalizer(session, self._finalize)
 
-    def _prepare_roce_runner(self, *, wait_sinkhorn_flag: bool | None = None):
+    def _prepare_roce_runner(
+        self,
+        *,
+        wait_sinkhorn_flag: bool | None = None,
+        has_l2_prefetch: bool | None = None,
+    ):
         from b12x.preparation import load_programs
 
         wait_b = (
@@ -1910,7 +1977,16 @@ class PreparedFusedMhcAllReducePostYNorm:
             if wait_sinkhorn_flag is None
             else bool(wait_sinkhorn_flag)
         )
-        extra_kwargs = {"wait_sinkhorn_flag": True} if wait_b else {}
+        prefetch_b = (
+            self.has_l2_prefetch
+            if has_l2_prefetch is None
+            else bool(has_l2_prefetch)
+        )
+        extra_kwargs: dict[str, bool] = {}
+        if wait_b:
+            extra_kwargs["wait_sinkhorn_flag"] = True
+        if prefetch_b:
+            extra_kwargs["has_l2_prefetch"] = True
         runner = roce_prepare_mhc_post_y_norm(
             self.runtime,
             self.hidden,
@@ -1923,6 +1999,27 @@ class PreparedFusedMhcAllReducePostYNorm:
         )
         load_programs(runner)
         return runner
+
+    def set_l2_prefetch_tensors(self, tensors) -> bool:
+        """Bind up to three persistent weight tensors for RoCE poll-RTT TMA L2 prefetch."""
+        if not self._is_roce:
+            return False
+        from hyperflare_recipes.components._l2_prefetch_cute import (
+            collect_prefetch_tensors,
+        )
+
+        valid = collect_prefetch_tensors(tensors, device=self.device, max_count=3)
+        if not valid:
+            return False
+        already_enabled = self.has_l2_prefetch
+        runner = self._roce_runner
+        if self._finalized and not already_enabled:
+            runner = self._prepare_roce_runner(has_l2_prefetch=True)
+        self._roce_runner = runner
+        self._roce_expected_key = getattr(runner, "_process_key", None)
+        self.prefetch_tensors = valid
+        self.has_l2_prefetch = True
+        return True
 
     def enable_wait_sinkhorn_flag(self) -> None:
         """Enable GPU-L2 Sinkhorn done-flag synchronization on this RoCE fused mHC boundary."""
@@ -2210,6 +2307,9 @@ class PreparedFusedMhcAllReducePostYNorm:
         a_scales: torch.Tensor | None,
         *,
         sinkhorn_done_flag: torch.Tensor | None = None,
+        pf0: torch.Tensor | None = None,
+        pf1: torch.Tensor | None = None,
+        pf2: torch.Tensor | None = None,
     ) -> None:
         if self._is_roce:
             self._validate_roce_launch(
@@ -2226,11 +2326,18 @@ class PreparedFusedMhcAllReducePostYNorm:
                 a_scales,
                 sinkhorn_done_flag=sinkhorn_done_flag,
             )
-            extra_roce_kwargs = (
-                {"sinkhorn_done_flag": sinkhorn_done_flag}
-                if self.wait_sinkhorn_flag
-                else {}
-            )
+            extra_roce_kwargs: dict[str, object] = {}
+            if self.wait_sinkhorn_flag:
+                extra_roce_kwargs["sinkhorn_done_flag"] = sinkhorn_done_flag
+            if self.has_l2_prefetch:
+                extra_roce_kwargs["pf0"] = pf0
+                extra_roce_kwargs["pf1"] = pf1
+                extra_roce_kwargs["pf2"] = pf2
+                extra_roce_kwargs["has_l2_prefetch"] = True
+            elif pf0 is not None or pf1 is not None or pf2 is not None:
+                raise ValueError(
+                    "PreparedFusedMhcAllReducePostYNorm with has_l2_prefetch=False does not accept prefetch tensors"
+                )
             if roce_all_reduce_mhc_post_y_norm is _DEFAULT_ROCE_ALL_REDUCE:
                 _roce_all_reduce_mhc_post_y_norm_core(
                     self.runtime,
@@ -2377,22 +2484,47 @@ class PreparedFusedMhcAllReducePostYNorm:
         else:
             a_values = None
             a_scales = None
-        _cluster_mhc_allreduce_post_y_norm(
-            x,
-            input_addend,
-            residual,
-            prev_post,
-            prev_comb,
-            pre_mix,
-            self.weights.norm,
-            out,
-            y,
-            a_values,
-            a_scales,
-            list(dependencies),
-            self.handle,
-            sinkhorn_done_flag,
-        )
+        if self.has_l2_prefetch and self.prefetch_tensors:
+            pfs = self.prefetch_tensors
+            pf0 = pfs[0] if len(pfs) > 0 else None
+            pf1 = pfs[1] if len(pfs) > 1 else None
+            pf2 = pfs[2] if len(pfs) > 2 else None
+            _cluster_mhc_allreduce_post_y_norm(
+                x,
+                input_addend,
+                residual,
+                prev_post,
+                prev_comb,
+                pre_mix,
+                self.weights.norm,
+                out,
+                y,
+                a_values,
+                a_scales,
+                list(dependencies),
+                self.handle,
+                sinkhorn_done_flag,
+                pf0,
+                pf1,
+                pf2,
+            )
+        else:
+            _cluster_mhc_allreduce_post_y_norm(
+                x,
+                input_addend,
+                residual,
+                prev_post,
+                prev_comb,
+                pre_mix,
+                self.weights.norm,
+                out,
+                y,
+                a_values,
+                a_scales,
+                list(dependencies),
+                self.handle,
+                sinkhorn_done_flag,
+            )
         return out, y, a_values, a_scales
 
 
@@ -2429,26 +2561,19 @@ def link_fused_mhc_layers(layers) -> None:
     NIC poll RTT rather than overlapping with ``prev_layer``'s MoE FFN.
     """
     for prev_layer, next_layer in zip(layers, layers[1:]):
-        prev_mega = (
-            getattr(prev_layer, "cute_megakernel", None) is not None
-            and not getattr(prev_layer, "cute_megakernel_full_layer", False)
-        ) or getattr(prev_layer, "ffn_megakernel", None) is not None
         next_attn = getattr(next_layer, "attn_fused_mhc", None)
         if (
             getattr(prev_layer, "split_mhc", False)
             and prev_layer.post is None
-            and not getattr(prev_layer, "cute_megakernel_full_layer", False)
             and getattr(next_layer, "split_mhc", False)
             and next_layer.carry
             and next_layer.engram is None
             and next_attn is not None
             and getattr(prev_layer, "fused_mhc_runtime", None) is next_attn.runtime
-            and (prev_mega == (not getattr(next_attn, "has_addend", True)))
+            and getattr(next_attn, "has_addend", True)
         ):
             prev_layer.defer_mlp_reduce = True
-            if prev_mega:
-                next_layer.attn_fused_mhc_deferred_mega = True
-            elif link_fused_mhc_sublayer(
+            if link_fused_mhc_sublayer(
                 getattr(prev_layer, "ffn_hc", None), next_attn
             ):
                 prev_layer.defer_ffn_sinkhorn = True

@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", r
 @torch.no_grad()
 def test_qad_proposal_head_captured_arithmetic(format):
     from b12x.moe._shared.kernels.w4a16.host import unswizzle_block_scale
-    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection, mxfp8_draft_head, nvfp4_draft_head
+    from hyperflare_recipes.components.vocabulary import _E2M1_BOUNDS, _E2M1_LEVELS, PreparedVocabularyProjection, mxfp8_draft_head, nvfp4_draft_head
     from hyperflare_recipes.components.weights import DirectWeightLoader
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from ignition.preparation.compilation import compile_forward
@@ -59,12 +59,28 @@ def test_qad_proposal_head_captured_arithmetic(format):
             for start in range(0, vocabulary, 4096):
                 stop = min(start + 4096, vocabulary)
                 if format == "nvfp4":
-                    scale_reference = (target[start:stop].float().reshape(-1, hidden // 16, 16).abs().amax(-1)
-                                       / 6.0 * quantization_gain).clamp(max=448).to(torch.float8_e4m3fn).float()
-                    assert torch.equal(scales[start:stop], scale_reference)
+                    chunk_target = target[start:stop].float()
+                    chunk_scales = scales[start:stop]
+                    assert torch.isfinite(chunk_scales).all()
+                    assert bool(((chunk_scales >= 0.0) & (chunk_scales <= 448.0)).all())
                     packed = weight.values[start:stop]
                     values = lut[torch.stack((packed & 15, packed >> 4), -1).long()].flatten(-2)
-                    restored = values * scales[start:stop].repeat_interleave(16, -1) * weight.global_scale
+                    restored = values * chunk_scales.repeat_interleave(16, -1) * weight.global_scale
+                    # Per-block MSE scale search must never exceed single-scale RTN MSE on any block.
+                    blk_target = chunk_target.reshape(-1, hidden // 16, 16)
+                    rtn_scales = (blk_target.abs().amax(-1) / 6.0 * quantization_gain).clamp(max=448).to(torch.float8_e4m3fn).float()
+                    rtn_eff = rtn_scales * weight.global_scale
+                    rtn_q = blk_target / torch.where(rtn_eff > 0, rtn_eff, torch.ones_like(rtn_eff)).unsqueeze(-1)
+                    e2m1_bounds = torch.tensor(_E2M1_BOUNDS, device="cuda")
+                    e2m1_levels = torch.tensor(_E2M1_LEVELS, device="cuda")
+                    rtn_restored = (
+                        e2m1_levels[torch.bucketize(rtn_q.abs(), e2m1_bounds)]
+                        * torch.where(rtn_q < 0, -1.0, 1.0)
+                        * rtn_eff.unsqueeze(-1)
+                    )
+                    stored_blk_mse = (restored.reshape(-1, hidden // 16, 16) - blk_target).pow(2).sum(-1)
+                    rtn_blk_mse = (rtn_restored - blk_target).pow(2).sum(-1)
+                    assert bool((stored_blk_mse <= rtn_blk_mse + 1e-9).all())
                 else:
                     restored = (weight.weight.values[start:stop].float().reshape(-1, hidden // 32, 32)
                                 * scales[start:stop, :, None]).reshape(-1, hidden)

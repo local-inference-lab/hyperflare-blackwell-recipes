@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
+
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
@@ -13,6 +15,25 @@ import triton
 import triton.language as tl
 
 from b12x._lib.utils.device import get_active_sm_count
+from b12x.preparation import (
+    CandidateResourceIneligibleError,
+    CompileJob,
+    Knob,
+    MemoryRequirements,
+    Plan,
+    PreparedCall,
+    TuningContract,
+    align_up,
+    attach_programs,
+    compile_only_launches,
+    custom_plan,
+    launch_triton,
+    load_programs,
+    program_cache,
+    scratch_buffer_spec,
+)
+from b12x.preparation.types import DeviceIdentity, plan_from_handle, require_prepared
+from hyperflare_recipes.components.native_operator import NativeConfig
 from ignition.preparation.triton import warmup_triton
 
 # Bind fixed SM120 launch configurations to each kernel via single-Config autotune decorators
@@ -712,15 +733,22 @@ def _combine_norm_down_tiled_split4_no_norm(
         tl.store(PARTIAL + pbase + (col0 + cols)[None, :], acc, mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS))
 
 
-# SM121 (GB10, 48 SMs, 2 CTAs/SM -> 96 concurrent CTAs) producer-consumer schedules for
-# no-norm combine-down, keyed by (hidden, lowrank) -> (n_prod, n_cons_groups, n_split, window).
-# Each entry launches cooperatively with N_PROD + N_CONS_GROUPS * N_SPLIT == 96 CTAs only when
-# active SM count >= 48 and cuOccupancyMaxActiveBlocksPerMultiprocessor confirms full residency.
+# SM121 (GB10) producer-consumer schedules for no-norm combine-down, keyed by
+# (hidden, lowrank) -> (prod_num, prod_den, n_split, window).
+# Cooperative launches size grid.x to active_sms * blocks_per_sm and partition producer
+# vs consumer CTAs at runtime from tl.num_programs(0). Recording cooperative_grid_policy
+# as "clamp_largest_axis" with min_compute_sms = 1 + n_split lets Helios resize exported
+# graphs down to any SM121 variant or Green Context partition with >= 1 + n_split SMs.
 _SM121_PC_SCHEDULE: dict[tuple[int, int], tuple[int, int, int, int]] = {
-    (2560, 320): (18, 26, 3, 36),
-    (2048, 256): (24, 36, 2, 48),
+    (2560, 320): (3, 16, 3, 36),
+    (2048, 256): (1, 4, 2, 48),
 }
-for (_sched_hidden, _sched_lowrank), (_n_prod, _n_cons_groups, _n_split, _window) in _SM121_PC_SCHEDULE.items():
+for (_sched_hidden, _sched_lowrank), (_prod_num, _prod_den, _n_split, _window) in _SM121_PC_SCHEDULE.items():
+    if not (0 < _prod_num < _prod_den) or _n_split < 1 or _window < 1:
+        raise ValueError(
+            f"SM121 PC schedule ({_sched_hidden}, {_sched_lowrank}) has invalid parameters "
+            f"({_prod_num}, {_prod_den}, {_n_split}, {_window})"
+        )
     if _sched_lowrank + 4 > 512:
         raise ValueError(
             f"SM121 PC schedule ({_sched_hidden}, {_sched_lowrank}) exceeds _reduce_down_partial_silu_row1 BN=512 limit"
@@ -731,7 +759,6 @@ for (_sched_hidden, _sched_lowrank), (_n_prod, _n_cons_groups, _n_split, _window
         )
 _SM121_PC_MIN_TOKENS = 1024
 _SM121_PC_MAX_TOKENS = 16384
-_SM121_PC_MIN_SMS = 48
 _PC_SPIN_TIMEOUT_NS = tl.constexpr(5_000_000_000)
 
 
@@ -750,8 +777,9 @@ def _sm121_pc_combine_down_config(
     cfg = _SM121_PC_SCHEDULE.get((hidden, lowrank))
     if cfg is None:
         return None
+    _prod_num, _prod_den, n_split, _window = cfg
     active_sms = int(get_active_sm_count(device))
-    if active_sms < _SM121_PC_MIN_SMS:
+    if active_sms < 1 + n_split:
         return None
     return (*cfg, active_sms)
 
@@ -790,9 +818,10 @@ def _record_pc_cooperative_capture(
     compiled: object,
     total_ctas: int,
     *,
+    n_split: int,
     blocks_per_sm: int | None = None,
 ) -> None:
-    """Record fixed cooperative grid policy and min_compute_sms during graph capture."""
+    """Record cooperative grid policy and minimum SM floor during graph capture."""
     from b12x._lib.utils import device as b12x_device
 
     min_sms_local = getattr(b12x_device, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
@@ -807,12 +836,24 @@ def _record_pc_cooperative_capture(
         record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
     except ImportError:
         pass
-    if not min_sms_active and not (policy_active and callable(record_policy)):
+    can_record_policy = policy_active and callable(record_policy)
+    if not min_sms_active and not can_record_policy:
         return
     init_handles = getattr(compiled, "_init_handles", None)
     if callable(init_handles):
         init_handles()
-    if min_sms_active:
+    if can_record_policy:
+        function = int(getattr(compiled, "function", 0) or 0)
+        if function <= 0:
+            raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+        record_policy(function, "clamp_largest_axis")
+        if min_sms_active:
+            # 1 + n_split guarantees blocks_per_sm * avail_sms >= 1 + n_split even at 1 block/SM,
+            # so runtime clamping can never shrink grid.x below 1 producer + 1 consumer group.
+            b12x_device.record_min_compute_sms(1 + int(n_split))
+    elif min_sms_active:
+        # Without cooperative policy tracking, keep the conservative grid-derived SM floor so
+        # consumers that do not clamp unannotated cooperative grids cannot understate SM needs.
         if blocks_per_sm is None:
             blocks_per_sm = _pc_compiled_blocks_per_sm(compiled)
         if blocks_per_sm <= 0:
@@ -821,11 +862,6 @@ def _record_pc_cooperative_capture(
             )
         required_sms = (int(total_ctas) + blocks_per_sm - 1) // blocks_per_sm
         b12x_device.record_min_compute_sms(required_sms)
-    if policy_active and callable(record_policy):
-        function = int(getattr(compiled, "function", 0) or 0)
-        if function <= 0:
-            raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
-        record_policy(function, "fixed")
 
 
 @triton.jit
@@ -901,26 +937,38 @@ def _combine_norm_down_pc_splitn_no_norm(
     BK_P1: tl.constexpr,
     CHECK_M: tl.constexpr,
     BN0: tl.constexpr,
-    N_PROD: tl.constexpr,
-    N_CONS_GROUPS: tl.constexpr,
+    PROD_NUM: tl.constexpr,
+    PROD_DEN: tl.constexpr,
     N_SPLIT: tl.constexpr,
     WINDOW: tl.constexpr,
 ):
     """Producer-consumer SM-partitioned no-norm combine_norm + down projection for SM121.
 
-    N_PROD producer CTAs run Pass 1 (residual combine + RMS) into L2-hot COMBINED while
-    N_CONS_GROUPS * N_SPLIT consumer CTAs run Pass 2 (down projection) concurrently across
-    disjoint BN0-column slices of each tile. A bounded WINDOW-slot monotonic counter ring
-    in FLAGS prevents producers from evicting unconsumed COMBINED tiles from L2 while
-    preserving bit-exact Pass 1/Pass 2 rounding and FP32 partial accumulation order.
+    Partitions the launched cooperative grid (total_ctas = tl.num_programs(0) >= 1 + N_SPLIT)
+    into n_prod producer CTAs and n_cons_groups * N_SPLIT consumer CTAs with zero idle CTAs.
+    Producer CTAs run Pass 1 (residual combine + RMS) into L2-hot COMBINED while consumer
+    CTAs run Pass 2 (down projection) concurrently across disjoint BN0-column slices of each
+    tile. A bounded WINDOW-slot monotonic counter ring in FLAGS prevents producers from
+    evicting unconsumed COMBINED tiles from L2 while preserving bit-exact Pass 1/Pass 2
+    rounding and FP32 partial accumulation order for any total_ctas >= 1 + N_SPLIT.
     """
     raw_pid = tl.program_id(0)
+    total_ctas = tl.num_programs(0)
+    target_prod = tl.maximum(1, (total_ctas * PROD_NUM) // PROD_DEN)
+    n_cons_groups = tl.maximum(
+        1,
+        tl.minimum(
+            (total_ctas - target_prod + N_SPLIT // 2) // N_SPLIT,
+            (total_ctas - 1) // N_SPLIT,
+        ),
+    )
+    n_prod = total_ctas - n_cons_groups * N_SPLIT
     num_m = tl.cdiv(ROWS, BM)
     total_tiles = num_m * S
     STRIDE_GEN: tl.constexpr = N_SPLIT + 1
 
-    if raw_pid < N_PROD:
-        for t in range(raw_pid, total_tiles, N_PROD):
+    if raw_pid < n_prod:
+        for t in range(raw_pid, total_tiles, n_prod):
             slot = t % WINDOW
             base = (t // WINDOW) * STRIDE_GEN
             if t >= WINDOW:
@@ -990,13 +1038,13 @@ def _combine_norm_down_pc_splitn_no_norm(
             tl.debug_barrier()
             tl.atomic_add(FLAGS + slot, 1, sem="release")
     else:
-        cid = raw_pid - N_PROD
+        cid = raw_pid - n_prod
         group_id = cid // N_SPLIT
         col_slice = cid % N_SPLIT
         col0 = col_slice * BN0
         k = tl.arange(0, BK)
         cols = tl.arange(0, BN0)
-        for t in range(group_id, total_tiles, N_CONS_GROUPS):
+        for t in range(group_id, total_tiles, n_cons_groups):
             slot = t % WINDOW
             base = (t // WINDOW) * STRIDE_GEN
             want_min = base + 1
@@ -1344,14 +1392,14 @@ def _hc_combine_down_pc_splitn(
     bk: int,
     bk_p1: int,
     check_m: bool,
-    n_prod: int,
-    n_cons_groups: int,
+    prod_num: int,
+    prod_den: int,
     n_split: int,
     window: int,
 ) -> None:
     if fuse_mlp:
         _check_shared_projected_alignment(shared_projected)
-    total_ctas = n_prod + n_cons_groups * n_split
+    min_ctas = 1 + n_split
     active_sms = int(get_active_sm_count(state.device))
     pc_args = (
         state,
@@ -1371,12 +1419,12 @@ def _hc_combine_down_pc_splitn(
     )
     compiled = None
     blocks_per_sm = 0
-    if active_sms >= _SM121_PC_MIN_SMS:
+    if active_sms >= min_ctas:
         try:
             compiled = warmup_triton(
                 _combine_norm_down_pc_splitn_no_norm.fn,
                 pc_args,
-                (total_ctas, 1, 1),
+                (min_ctas, 1, 1),
                 num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
                 num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
                 EPS=eps,
@@ -1391,8 +1439,8 @@ def _hc_combine_down_pc_splitn(
                 BK_P1=bk_p1,
                 CHECK_M=check_m,
                 enable_fp_fusion=False,
-                N_PROD=n_prod,
-                N_CONS_GROUPS=n_cons_groups,
+                PROD_NUM=prod_num,
+                PROD_DEN=prod_den,
                 N_SPLIT=n_split,
                 WINDOW=window,
                 launch_cooperative_grid=True,
@@ -1401,9 +1449,10 @@ def _hc_combine_down_pc_splitn(
         except (_TritonOutOfResources, RuntimeError, KeyError):
             compiled = None
             blocks_per_sm = 0
-    if compiled is not None and blocks_per_sm * active_sms >= total_ctas:
+    total_ctas = active_sms * blocks_per_sm
+    if compiled is not None and blocks_per_sm > 0 and total_ctas >= min_ctas:
         compiled[(total_ctas, 1, 1)](*pc_args)
-        _record_pc_cooperative_capture(compiled, total_ctas, blocks_per_sm=blocks_per_sm)
+        _record_pc_cooperative_capture(compiled, total_ctas, n_split=n_split, blocks_per_sm=blocks_per_sm)
         return
     # Active SM count on the current stream/context or compiled occupancy of this
     # specialization cannot hold all cooperative CTAs concurrently; fall back to
@@ -1475,7 +1524,7 @@ def launch_tiled_combine_down_no_norm(
     next_injection = torch.empty((tokens, streams), dtype=torch.bfloat16, device=device) if out_rows > lowrank else None
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
-    use_pc = "N_PROD" in cn_options
+    use_pc = "PROD_NUM" in cn_options
     red_kernel = _reduce_down_partial_silu_row1 if use_pc else _reduce_down_partial_silu
     cn_head_args = (
         state,
@@ -1507,8 +1556,8 @@ def launch_tiled_combine_down_no_norm(
             int(cn_options["BK"]),
             int(cn_options["BK_P1"]),
             bool(cn_options["CHECK_M"]),
-            int(cn_options["N_PROD"]),
-            int(cn_options["N_CONS_GROUPS"]),
+            int(cn_options["PROD_NUM"]),
+            int(cn_options["PROD_DEN"]),
             int(cn_options["N_SPLIT"]),
             int(cn_options["WINDOW"]),
         )
@@ -1602,7 +1651,7 @@ def warmup_tiled_combine_down(
     pc_cfg = None if write_normalized else _sm121_pc_combine_down_config(tokens, hidden, lowrank, state.device)
     if not write_normalized and lowrank >= 128:
         # BN0=128 keeps register usage within the 2-CTA/SM SM121 occupancy budget
-        # (<=45.6 KB SMEM -> 96 concurrent CTAs across 48 SMs for R=256 and R=320).
+        # (<=45.6 KB SMEM -> 2 * active_sms resident CTAs for R=256 and R=320).
         bn0 = 128
     else:
         bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
@@ -1651,12 +1700,12 @@ def warmup_tiled_combine_down(
     lockstep_options = cn_options
     use_pc = False
     if pc_cfg is not None:
-        n_prod, n_cons_groups, n_split, window, active_sms = pc_cfg
-        pc_grid = (n_prod + n_cons_groups * n_split, 1, 1)
+        prod_num, prod_den, n_split, window, active_sms = pc_cfg
+        min_ctas = 1 + n_split
         pc_options = {
             **cn_options,
-            "N_PROD": n_prod,
-            "N_CONS_GROUPS": n_cons_groups,
+            "PROD_NUM": prod_num,
+            "PROD_DEN": prod_den,
             "N_SPLIT": n_split,
             "WINDOW": window,
             "launch_cooperative_grid": True,
@@ -1666,7 +1715,7 @@ def warmup_tiled_combine_down(
             compiled_pc = warmup_triton(
                 _combine_norm_down_pc_splitn_no_norm.fn,
                 (*cn_head_args, flags, *cn_tail_args),
-                pc_grid,
+                (min_ctas, 1, 1),
                 num_warps=cn_cfg.num_warps,
                 num_stages=cn_cfg.num_stages,
                 **pc_options,
@@ -1674,8 +1723,9 @@ def warmup_tiled_combine_down(
             pc_bps = _pc_compiled_blocks_per_sm(compiled_pc)
         except (_TritonOutOfResources, RuntimeError, KeyError):
             pc_bps = 0
-        if pc_bps * active_sms >= pc_grid[0]:
-            cn_grid = pc_grid
+        pc_total_ctas = pc_bps * active_sms
+        if pc_bps > 0 and pc_total_ctas >= min_ctas:
+            cn_grid = (pc_total_ctas, 1, 1)
             cn_options = pc_options
             red_bm = 1
             red_kernel = _reduce_down_partial_silu_row1
@@ -2303,3 +2353,1442 @@ def launch_ple_combine_down_no_norm(
         partial, bottleneck, next_inj, expected_tokens, **red_options,
     )
     return out, inv_rms, bottleneck, next_inj
+
+
+# ---------------------------------------------------------------------------
+# Preparation-time TuningContracts for combine_norm and tiled combine-down
+# ---------------------------------------------------------------------------
+
+_SCRATCH_ALIGN = 256
+
+
+def _device_identity_for_combine(device: torch.device) -> DeviceIdentity | None:
+    if device.type != "cuda":
+        return None
+    cap = tuple(int(v) for v in torch.cuda.get_device_capability(device))
+    try:
+        sm_count = max(1, int(get_active_sm_count(device)))
+    except Exception:
+        sm_count = 1
+    return DeviceIdentity("nvidia", cap, sm_count, "cuda")
+
+
+def supports_tunable_combine_norm(
+    tokens: int,
+    device: torch.device,
+    *,
+    hidden: int = 2560,
+    streams: int = 4,
+) -> bool:
+    if device.type != "cuda":
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    if cap not in ((12, 0), (12, 1)):
+        return False
+    return hidden > 0 and hidden % 512 == 0 and streams == 4 and tokens >= 64
+
+
+@dataclass(frozen=True)
+class CombineNormQuery:
+    """Problem geometry for preparation-time hyperconnection combine-norm selection."""
+
+    tokens: int
+    hidden: int
+    streams: int = 4
+    fuse_mlp: bool = False
+    eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if isinstance(self.eps, (int, float)) and not isinstance(self.eps, bool):
+            object.__setattr__(self, "eps", float(self.eps))
+
+
+def _validate_combine_norm_query(query, device) -> None:
+    del device
+    if not isinstance(query, CombineNormQuery):
+        raise TypeError("flare.hyperconnection_combine_norm queries must be CombineNormQuery")
+    for field_name in ("tokens", "hidden", "streams"):
+        value = getattr(query, field_name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"combine_norm {field_name} must be a positive integer")
+    if query.streams != 4:
+        raise ValueError("flare.hyperconnection_combine_norm requires streams == 4")
+    if query.hidden % 512 != 0:
+        raise ValueError("flare.hyperconnection_combine_norm requires hidden divisible by 512")
+    if type(query.fuse_mlp) is not bool:
+        raise TypeError("flare.hyperconnection_combine_norm fuse_mlp must be a bool")
+    if type(query.eps) is not float or not (0.0 < query.eps < float("inf")):
+        raise ValueError("flare.hyperconnection_combine_norm eps must be a positive finite float")
+
+
+_COMBINE_NORM_LEGAL_TACTICS: tuple[tuple, ...] = (
+    ("triton", False),
+    ("triton", True),
+    ("b12x",),
+)
+
+
+def _combine_norm_default_tactic(query: CombineNormQuery, device: DeviceIdentity | None) -> tuple:
+    cap = None if device is None else device.compute_capability
+    if cap == (12, 0):
+        min_tokens = 64 if query.fuse_mlp else 1024
+        if query.tokens >= min_tokens:
+            return ("triton", 2048 < query.tokens <= 4096)
+        return ("b12x",)
+    if cap == (12, 1):
+        min_tokens = 1024 if (query.fuse_mlp and query.hidden >= 2560) else 2048
+        if query.hidden in (2048, 2560) and query.tokens >= min_tokens:
+            return ("triton", 2048 < query.tokens <= 4096)
+        return ("b12x",)
+    return ("b12x",)
+
+
+def _combine_norm_tactics(query: CombineNormQuery, device: DeviceIdentity | None) -> tuple[tuple, ...]:
+    default = _combine_norm_default_tactic(query, device)
+    return (default, *(tactic for tactic in _COMBINE_NORM_LEGAL_TACTICS if tactic != default))
+
+
+def _validate_combine_norm_config(query, config, device) -> None:
+    del query, device
+    if not isinstance(config, NativeConfig):
+        raise TypeError("flare.hyperconnection_combine_norm configs must be NativeConfig")
+    if config.tactic not in _COMBINE_NORM_LEGAL_TACTICS:
+        raise ValueError(f"{config.tactic!r} is not a legal flare.hyperconnection_combine_norm tactic")
+
+
+_COMBINE_NORM_QUERY_FIELDS = frozenset(field.name for field in fields(CombineNormQuery))
+
+COMBINE_NORM_CONTRACT = TuningContract(
+    component_id="flare.hyperconnection_combine_norm",
+    query_schema_version=1,
+    config_schema_version=1,
+    query_fields=_COMBINE_NORM_QUERY_FIELDS,
+    config_fields=frozenset({"tactic"}),
+    encode_query=lambda query: {name: getattr(query, name) for name in _COMBINE_NORM_QUERY_FIELDS},
+    encode_config=NativeConfig.to_dict,
+    decode_config=NativeConfig.from_config,
+    validate_query=_validate_combine_norm_query,
+    validate_config=_validate_combine_norm_config,
+    default_config=lambda query, device: NativeConfig(_combine_norm_default_tactic(query, device)),
+    knobs=(Knob(name="tactic", values=None),),
+    parameters=lambda query, device: {"tactic": _combine_norm_tactics(query, device)},
+    semantic_version=1,
+)
+
+
+def _mlp_fold_scratch_layout(tokens: int, hidden: int) -> tuple[int, int, int, int]:
+    blk_bytes = tokens * hidden * 2
+    sg_f32_off = align_up(blk_bytes, _SCRATCH_ALIGN)
+    sg_bf16_off = align_up(sg_f32_off + tokens * 4, _SCRATCH_ALIGN)
+    total = align_up(sg_bf16_off + tokens * 2, _SCRATCH_ALIGN)
+    return 0, sg_f32_off, sg_bf16_off, total
+
+
+def _mlp_fold_scratch_views(
+    scratch: torch.Tensor, tokens: int, hidden: int, base_offset: int = 0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    blk_off, sg_f32_off, sg_bf16_off, _ = _mlp_fold_scratch_layout(tokens, hidden)
+    b0 = base_offset + blk_off
+    b1 = base_offset + sg_f32_off
+    b2 = base_offset + sg_bf16_off
+    blk = scratch[b0 : b0 + tokens * hidden * 2].view(torch.bfloat16).view(tokens, hidden)
+    sg_f32 = scratch[b1 : b1 + tokens * 4].view(torch.float32).view(tokens, 1)
+    sg_bf16 = scratch[b2 : b2 + tokens * 2].view(torch.bfloat16).view(tokens, 1)
+    return blk, sg_f32, sg_bf16
+
+
+def _fold_mlp_into_scratch(
+    block_output: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    scratch: torch.Tensor,
+    *,
+    tokens: int,
+    hidden: int,
+    base_offset: int = 0,
+) -> torch.Tensor:
+    blk, sg_f32, sg_bf16 = _mlp_fold_scratch_views(scratch, tokens, hidden, base_offset=base_offset)
+    sg_f32.copy_(shared_gate)
+    torch.sigmoid(sg_f32, out=sg_f32)
+    sg_bf16.copy_(sg_f32)
+    torch.mul(shared_projected, sg_bf16, out=blk)
+    torch.add(blk, block_output, out=blk)
+    return blk
+
+
+def _combine_norm_scratch_bytes(query: CombineNormQuery, tactic: tuple) -> int:
+    if tactic[0] == "b12x" and query.fuse_mlp:
+        return _mlp_fold_scratch_layout(query.tokens, query.hidden)[3]
+    return 0
+
+
+def _b12x_combine_norm_query_and_config(query: CombineNormQuery, device: DeviceIdentity | None):
+    from b12x.norm.hyperconnection._preparation import _program_query_payload
+    from b12x.norm.hyperconnection._tuning import HyperConnectionQuery
+    from b12x.norm.hyperconnection._tuning import TUNING as HC_TUNING
+
+    hc_query = HyperConnectionQuery(
+        operation="combine_norm",
+        dtype="bfloat16",
+        max_tokens=query.tokens,
+        hidden_size=query.hidden,
+        streams=query.streams,
+        lowrank=256,
+        eps=query.eps,
+        zero_centered=False,
+        weight_dtype="float32",
+        output_mode="provided",
+    )
+    hc_config = HC_TUNING.default_config(hc_query, device)
+    program_query = _program_query_payload(HC_TUNING.encode_query(hc_query))
+    return hc_query, hc_config, program_query
+
+
+def _triton_combine_norm_spec(query: CombineNormQuery, evict_res: bool) -> tuple[tuple[int, int, int], dict]:
+    grid = (query.tokens * query.streams, 1, 1)
+    options = {
+        "EPS": float(query.eps),
+        "H": query.hidden,
+        "S": query.streams,
+        "EVICT_RES": bool(evict_res),
+        "FUSE_MLP": bool(query.fuse_mlp),
+        "enable_fp_fusion": False,
+    }
+    return grid, options
+
+
+@program_cache(scope="preparation")
+def compile_combine_norm_triton(payload, tactic, ordinal):
+    query = CombineNormQuery(**dict(payload))
+    _, evict_res = tactic
+    grid, options = _triton_combine_norm_spec(query, bool(evict_res))
+    state = torch.empty((query.tokens, query.streams * query.hidden), dtype=torch.bfloat16, device="meta")
+    block = torch.empty((query.tokens, query.hidden), dtype=torch.bfloat16, device="meta")
+    shared_gate = torch.empty((query.tokens, 1), dtype=torch.bfloat16, device="meta")
+    inj = torch.empty((query.tokens, query.streams), dtype=torch.bfloat16, device="meta")
+    gain = torch.empty((query.streams * query.hidden,), dtype=torch.float32, device="meta")
+    combined = torch.empty_like(state)
+    normalized = torch.empty_like(state)
+    with torch.cuda.device(ordinal), compile_only_launches():
+        prog = launch_triton(
+            _combine_norm_512.fn,
+            grid,
+            state,
+            block,
+            block,
+            shared_gate,
+            inj,
+            gain,
+            combined,
+            normalized,
+            query.streams,
+            1,
+            num_warps=_COMBINE_NORM_CONFIG.num_warps,
+            num_stages=_COMBINE_NORM_CONFIG.num_stages,
+            **options,
+        )
+    return {"combine_norm": prog}
+
+
+@dataclass(frozen=True)
+class CombineNormState:
+    query: CombineNormQuery
+    tactic: tuple
+    grid: tuple[int, int, int] | None = None
+    programs: dict | None = None
+    b12x_launch: object | None = None
+
+    def run(
+        self,
+        state: torch.Tensor,
+        block_output: torch.Tensor,
+        shared_projected: torch.Tensor,
+        shared_gate: torch.Tensor,
+        injection_logits: torch.Tensor,
+        norm_gain: torch.Tensor,
+        combined: torch.Tensor,
+        normalized: torch.Tensor,
+        scratch: torch.Tensor,
+        apply_mlp_fuse: bool,
+    ) -> None:
+        if self.tactic[0] == "triton":
+            self.programs["combine_norm"][self.grid](
+                state,
+                block_output,
+                shared_projected,
+                shared_gate,
+                injection_logits,
+                norm_gain,
+                combined,
+                normalized,
+                injection_logits.stride(0),
+                shared_gate.stride(0),
+            )
+            return
+        if apply_mlp_fuse:
+            blk = _fold_mlp_into_scratch(
+                block_output,
+                shared_projected,
+                shared_gate,
+                scratch,
+                tokens=self.query.tokens,
+                hidden=self.query.hidden,
+            )
+        else:
+            blk = block_output
+        self.b12x_launch(state, blk, injection_logits, norm_gain, combined, normalized)
+
+
+def plan_combine_norm(query: CombineNormQuery, *, device: torch.device) -> Plan:
+    _validate_combine_norm_query(query, None)
+    payload = COMBINE_NORM_CONTRACT.encode_query(query)
+    device = torch.device(device)
+
+    def compile_jobs(config, detected):
+        tactic = config.tactic
+        if tactic[0] == "triton":
+            return (
+                CompileJob.create(
+                    f"{__name__}:compile_combine_norm_triton",
+                    payload,
+                    tactic,
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
+        _hc_query, hc_config, program_query = _b12x_combine_norm_query_and_config(query, detected.identity)
+        return (
+            CompileJob.create(
+                "b12x.norm.hyperconnection._preparation:_compile_hyperconnection",
+                program_query,
+                hc_config.to_dict(),
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def memory(config, detected):
+        nbytes = _combine_norm_scratch_bytes(query, config.tactic)
+        if nbytes <= 0:
+            return MemoryRequirements()
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    COMBINE_NORM_CONTRACT.component_id,
+                    nbytes=nbytes,
+                    device=torch.device("cuda", detected.ordinal),
+                ),
+            )
+        )
+
+    def materialize(selection, detected):
+        tactic = selection.config.tactic
+        if tactic[0] == "triton":
+            grid, _ = _triton_combine_norm_spec(query, bool(tactic[1]))
+            programs = compile_combine_norm_triton(payload, tactic, detected.ordinal)
+            load_programs(programs)
+            state = CombineNormState(query=query, tactic=tactic, grid=grid, programs=programs)
+            return attach_programs(state, *programs.values())
+        from b12x.norm.hyperconnection._preparation import _compile_hyperconnection, _launcher
+
+        hc_query, hc_config, program_query = _b12x_combine_norm_query_and_config(query, detected.identity)
+        compiled = _compile_hyperconnection(program_query, hc_config.to_dict(), detected.ordinal)
+        load_programs(compiled)
+        launch = _launcher(hc_query, hc_config, compiled)
+        state = CombineNormState(query=query, tactic=tactic, b12x_launch=launch)
+        return attach_programs(state, compiled)
+
+    return custom_plan(
+        contract=COMBINE_NORM_CONTRACT,
+        query=query,
+        compile_jobs=compile_jobs,
+        memory_requirements=memory,
+        materialize=materialize,
+        device=device,
+    )
+
+
+@torch.library.custom_op(
+    "flare::hc_combine_norm_tuned",
+    mutates_args=("combined", "normalized", "scratch"),
+)
+def _execute_combine_norm_tuned(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor,
+    scratch: torch.Tensor,
+    apply_mlp_fuse: bool,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    prepared_state = require_prepared(plan, plan.component_id, state.device)
+    prepared_state.run(
+        state,
+        block_output,
+        shared_projected,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        combined,
+        normalized,
+        scratch,
+        apply_mlp_fuse,
+    )
+
+
+@_execute_combine_norm_tuned.register_fake
+def _fake_combine_norm_tuned(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor,
+    scratch: torch.Tensor,
+    apply_mlp_fuse: bool,
+    handle: int,
+) -> None:
+    del (
+        state,
+        block_output,
+        shared_projected,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        combined,
+        normalized,
+        scratch,
+        apply_mlp_fuse,
+        handle,
+    )
+
+
+def launch_combine_norm_plan(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    *,
+    plan: Plan,
+    query: CombineNormQuery,
+    scratch_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    out_combined: torch.Tensor | None = None,
+    out_normalized: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    expected_tokens = query.tokens
+    hidden = query.hidden
+    streams = query.streams
+    residual_width = streams * hidden
+    if state.shape != (expected_tokens, residual_width) or state.dtype != torch.bfloat16 or not state.is_contiguous():
+        raise ValueError(
+            f"combine_norm requires contiguous BF16 [{expected_tokens}, {residual_width}] state, "
+            f"got {tuple(state.shape)} {state.dtype}"
+        )
+    if (
+        block_output.shape != (expected_tokens, hidden)
+        or block_output.dtype != torch.bfloat16
+        or not block_output.is_contiguous()
+    ):
+        raise ValueError(
+            f"combine_norm requires contiguous BF16 [{expected_tokens}, {hidden}] block_output, "
+            f"got {tuple(block_output.shape)} {block_output.dtype}"
+        )
+    if (
+        injection_logits.ndim != 2
+        or injection_logits.shape != (expected_tokens, streams)
+        or injection_logits.dtype != torch.bfloat16
+        or injection_logits.stride(1) != 1
+    ):
+        raise ValueError(
+            f"combine_norm requires row-contiguous BF16 [{expected_tokens}, {streams}] injection logits, "
+            f"got {tuple(injection_logits.shape)} {injection_logits.dtype}"
+        )
+    if norm_gain.shape != (residual_width,) or norm_gain.dtype != torch.float32 or not norm_gain.is_contiguous():
+        raise ValueError(
+            f"combine_norm requires contiguous FP32 [{residual_width}] norm_gain, "
+            f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
+        )
+    apply_mlp_fuse = shared_projected is not None or shared_gate is not None
+    if apply_mlp_fuse:
+        if shared_projected is None or shared_gate is None:
+            raise ValueError("fused MLP combine_norm requires shared_projected and shared_gate")
+        if (
+            shared_projected.shape != block_output.shape
+            or shared_projected.dtype != torch.bfloat16
+            or not shared_projected.is_contiguous()
+        ):
+            raise ValueError(
+                f"fused MLP combine_norm requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
+            )
+        if (
+            shared_gate.ndim != 2
+            or shared_gate.shape != (expected_tokens, 1)
+            or shared_gate.dtype != torch.bfloat16
+            or shared_gate.stride(1) != 1
+        ):
+            raise ValueError("fused MLP combine_norm requires row-contiguous BF16 [tokens, 1] shared_gate")
+    elif (
+        query.fuse_mlp
+        and getattr(plan, "prepared", None) is not None
+        and plan.prepared.selection.config.tactic[0] == "triton"
+    ):
+        raise ValueError("fused MLP combine_norm requires shared_projected and shared_gate")
+    combined = torch.empty_like(state) if out_combined is None else out_combined
+    normalized = torch.empty_like(state) if out_normalized is None else out_normalized
+    proj = block_output if shared_projected is None else shared_projected
+    gate = injection_logits if shared_gate is None else shared_gate
+    if apply_mlp_fuse and scratch_layout:
+        scratch_shape, scratch_dtype = scratch_layout[0]
+        scratch = torch.empty(scratch_shape, dtype=scratch_dtype, device=state.device)
+    else:
+        scratch = torch.empty((1,), dtype=torch.uint8, device=state.device)
+    _execute_combine_norm_tuned(
+        state,
+        block_output,
+        proj,
+        gate,
+        injection_logits,
+        norm_gain,
+        combined,
+        normalized,
+        scratch,
+        apply_mlp_fuse,
+        plan.handle,
+    )
+    return combined, normalized
+
+
+def _pc_n_split_for_out_rows(out_rows: int) -> int | None:
+    if out_rows <= 128:
+        return 1
+    if out_rows <= 272:
+        return 2
+    if out_rows <= 384:
+        return 3
+    if out_rows <= 512:
+        return 4
+    return None
+
+
+@dataclass(frozen=True)
+class TiledCombineDownQuery:
+    """Problem geometry for preparation-time tiled combine-down selection."""
+
+    tokens: int
+    hidden: int
+    lowrank: int
+    down_rows: int
+    streams: int = 4
+    has_next_injection: bool = False
+    fuse_mlp: bool = False
+    write_normalized: bool = False
+    eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if isinstance(self.eps, (int, float)) and not isinstance(self.eps, bool):
+            object.__setattr__(self, "eps", float(self.eps))
+
+    @property
+    def out_rows(self) -> int:
+        return self.lowrank + (self.streams if self.has_next_injection else 0)
+
+
+def _validate_tiled_combine_down_query(query, device) -> None:
+    del device
+    if not isinstance(query, TiledCombineDownQuery):
+        raise TypeError("flare.hyperconnection_tiled_combine_down queries must be TiledCombineDownQuery")
+    for field_name in ("tokens", "hidden", "lowrank", "down_rows", "streams"):
+        value = getattr(query, field_name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"tiled combine_down {field_name} must be a positive integer")
+    if query.streams != 4:
+        raise ValueError("flare.hyperconnection_tiled_combine_down requires streams == 4")
+    if query.hidden % 512 != 0:
+        raise ValueError("flare.hyperconnection_tiled_combine_down requires hidden divisible by 512")
+    if query.lowrank < 64 or query.lowrank % 64 != 0:
+        raise ValueError("flare.hyperconnection_tiled_combine_down requires lowrank >= 64 divisible by 64")
+    for flag_name in ("has_next_injection", "fuse_mlp", "write_normalized"):
+        if type(getattr(query, flag_name)) is not bool:
+            raise TypeError(f"flare.hyperconnection_tiled_combine_down {flag_name} must be a bool")
+    if query.down_rows < query.out_rows:
+        raise ValueError("flare.hyperconnection_tiled_combine_down down_rows must cover out_rows")
+    if type(query.eps) is not float or not (0.0 < query.eps < float("inf")):
+        raise ValueError("flare.hyperconnection_tiled_combine_down eps must be a positive finite float")
+
+
+def _tiled_combine_down_legal_tactics(
+    query: TiledCombineDownQuery, device: DeviceIdentity | None
+) -> tuple[tuple, ...]:
+    if not query.write_normalized:
+        bn0 = 128 if query.lowrank >= 128 else 64
+        tactics: list[tuple] = [("lockstep", 32, bn0)]
+        n_split = _pc_n_split_for_out_rows(query.out_rows) if query.lowrank >= 128 else None
+        if n_split is not None and (
+            device is None
+            or (device.compute_capability == (12, 1) and device.sm_count >= 1 + n_split)
+        ):
+            tactics.extend(
+                (
+                    ("pc", 3, 16, n_split, 36),
+                    ("pc", 1, 4, n_split, 48),
+                    ("pc", 1, 6, n_split, 32),
+                )
+            )
+        return tuple(tactics)
+    bn0_norm = 256 if query.lowrank >= 256 else (128 if query.lowrank >= 128 else 64)
+    bn0_small = 128 if query.lowrank >= 128 else 64
+    return (
+        ("lockstep", 64, bn0_norm),
+        ("lockstep", 32, bn0_small),
+        ("b12x",),
+    )
+
+
+def _tiled_combine_down_default_tactic(
+    query: TiledCombineDownQuery, device: DeviceIdentity | None
+) -> tuple:
+    cap = None if device is None else device.compute_capability
+    if not query.write_normalized:
+        bn0 = 128 if query.lowrank >= 128 else 64
+        if cap == (12, 1) and _SM121_PC_MIN_TOKENS <= query.tokens <= _SM121_PC_MAX_TOKENS:
+            sched = _SM121_PC_SCHEDULE.get((query.hidden, query.lowrank))
+            if sched is not None:
+                prod_num, prod_den, n_split, window = sched
+                max_cols = 272 if n_split == 2 else n_split * 128
+                if (
+                    device.sm_count >= 1 + n_split
+                    and query.out_rows <= 512
+                    and query.out_rows <= max_cols
+                ):
+                    return ("pc", prod_num, prod_den, n_split, window)
+        return ("lockstep", 32, bn0)
+    bn0_norm = 256 if query.lowrank >= 256 else (128 if query.lowrank >= 128 else 64)
+    if cap == (12, 0) and query.tokens >= 4097:
+        return ("lockstep", 64, bn0_norm)
+    if cap == (12, 1) and query.tokens >= 4096 and query.lowrank in SM121_NO_NORM_RANKS:
+        return ("lockstep", 64, bn0_norm)
+    return ("b12x",)
+
+
+def _tiled_combine_down_tactics(
+    query: TiledCombineDownQuery, device: DeviceIdentity | None
+) -> tuple[tuple, ...]:
+    legal = _tiled_combine_down_legal_tactics(query, device)
+    default = _tiled_combine_down_default_tactic(query, device)
+    return (default, *(tactic for tactic in legal if tactic != default))
+
+
+def _validate_tiled_combine_down_config(query, config, device) -> None:
+    if not isinstance(config, NativeConfig):
+        raise TypeError("flare.hyperconnection_tiled_combine_down configs must be NativeConfig")
+    if config.tactic not in _tiled_combine_down_legal_tactics(query, device):
+        raise ValueError(f"{config.tactic!r} is not a legal flare.hyperconnection_tiled_combine_down tactic")
+
+
+_TILED_COMBINE_DOWN_QUERY_FIELDS = frozenset(field.name for field in fields(TiledCombineDownQuery))
+
+TILED_COMBINE_DOWN_CONTRACT = TuningContract(
+    component_id="flare.hyperconnection_tiled_combine_down",
+    query_schema_version=1,
+    config_schema_version=1,
+    query_fields=_TILED_COMBINE_DOWN_QUERY_FIELDS,
+    config_fields=frozenset({"tactic"}),
+    encode_query=lambda query: {name: getattr(query, name) for name in _TILED_COMBINE_DOWN_QUERY_FIELDS},
+    encode_config=NativeConfig.to_dict,
+    decode_config=NativeConfig.from_config,
+    validate_query=_validate_tiled_combine_down_query,
+    validate_config=_validate_tiled_combine_down_config,
+    default_config=lambda query, device: NativeConfig(_tiled_combine_down_default_tactic(query, device)),
+    knobs=(Knob(name="tactic", values=None),),
+    parameters=lambda query, device: {"tactic": _tiled_combine_down_tactics(query, device)},
+    semantic_version=1,
+)
+
+
+def _tiled_combine_down_scratch_bytes(query: TiledCombineDownQuery, tactic: tuple) -> int:
+    if tactic[0] == "b12x":
+        proj_bytes = align_up(query.tokens * query.out_rows * 2, _SCRATCH_ALIGN)
+        if query.fuse_mlp:
+            return proj_bytes + _mlp_fold_scratch_layout(query.tokens, query.hidden)[3]
+        return proj_bytes
+    return align_up(query.tokens * query.streams * query.out_rows * 4, _SCRATCH_ALIGN)
+
+
+def _tiled_combine_down_triton_options(query: TiledCombineDownQuery, *, bm: int, bn0: int) -> dict:
+    return {
+        "EPS": float(query.eps),
+        "H": query.hidden,
+        "S": query.streams,
+        "DOWN_ROWS": query.down_rows,
+        "OUT_ROWS": query.out_rows,
+        "BN0": int(bn0),
+        "FUSE_MLP": bool(query.fuse_mlp),
+        "BM": int(bm),
+        "BK": 64,
+        "BK_P1": 128,
+        "CHECK_M": query.tokens % bm != 0,
+        "enable_fp_fusion": False,
+    }
+
+
+def _tiled_combine_down_reduce_options(query: TiledCombineDownQuery, *, red_bm: int) -> dict:
+    return {
+        "OUT_ROWS": query.out_rows,
+        "R": query.lowrank,
+        "S": query.streams,
+        "HAS_NEXT_INJ": bool(query.has_next_injection),
+        "BM": int(red_bm),
+        "enable_fp_fusion": False,
+    }
+
+
+def _b12x_tiled_queries_and_configs(query: TiledCombineDownQuery, device: DeviceIdentity | None):
+    from b12x.norm.hyperconnection._preparation import _program_query_payload
+    from b12x.norm.hyperconnection._tuning import HyperConnectionQuery
+    from b12x.norm.hyperconnection._tuning import TUNING as HC_TUNING
+
+    cn_query = HyperConnectionQuery(
+        operation="combine_norm",
+        dtype="bfloat16",
+        max_tokens=query.tokens,
+        hidden_size=query.hidden,
+        streams=query.streams,
+        lowrank=query.lowrank,
+        eps=query.eps,
+        zero_centered=False,
+        weight_dtype="float32",
+        output_mode="provided",
+    )
+    cn_config = HC_TUNING.default_config(cn_query, device)
+    cn_prog_query = _program_query_payload(HC_TUNING.encode_query(cn_query))
+
+    silu_query = HyperConnectionQuery(
+        operation="scaled_silu",
+        dtype="bfloat16",
+        max_tokens=query.tokens,
+        hidden_size=query.hidden,
+        streams=query.streams,
+        lowrank=query.lowrank,
+    )
+    silu_config = HC_TUNING.default_config(silu_query, device)
+    silu_prog_query = _program_query_payload(HC_TUNING.encode_query(silu_query))
+    return (cn_query, cn_config, cn_prog_query), (silu_query, silu_config, silu_prog_query)
+
+
+def _tiled_combine_down_meta_args(query: TiledCombineDownQuery):
+    state = torch.empty((query.tokens, query.streams * query.hidden), dtype=torch.bfloat16, device="meta")
+    block = torch.empty((query.tokens, query.hidden), dtype=torch.bfloat16, device="meta")
+    shared_gate = torch.empty((query.tokens, 1), dtype=torch.bfloat16, device="meta")
+    inj = torch.empty((query.tokens, query.streams), dtype=torch.bfloat16, device="meta")
+    gain = torch.empty((query.streams * query.hidden,), dtype=torch.float32, device="meta")
+    down_w = torch.empty((query.down_rows, query.streams * query.hidden), dtype=torch.bfloat16, device="meta")
+    combined = torch.empty_like(state)
+    aux_out = (
+        torch.empty_like(state)
+        if query.write_normalized
+        else torch.empty((query.tokens, query.streams), dtype=torch.float32, device="meta")
+    )
+    partial = torch.empty((query.tokens, query.streams, query.out_rows), dtype=torch.float32, device="meta")
+    bottleneck = torch.empty((query.tokens, query.lowrank), dtype=torch.bfloat16, device="meta")
+    inj_out = torch.empty((query.tokens, query.streams), dtype=torch.bfloat16, device="meta")
+    cn_head_args = (state, block, block, shared_gate, inj, gain, down_w, combined, aux_out, partial)
+    cn_tail_args = (query.tokens, query.streams, 1)
+    return cn_head_args, cn_tail_args, partial, bottleneck, inj_out
+
+
+@program_cache(scope="preparation")
+def compile_tiled_combine_down_triton(payload, tactic, ordinal):
+    query = TiledCombineDownQuery(**dict(payload))
+    cn_head_args, cn_tail_args, partial, bottleneck, inj_out = _tiled_combine_down_meta_args(query)
+    cn_cfg = _TILED_DOWN_CONFIG if query.write_normalized else _TILED_DOWN_NO_NORM_CONFIG
+    _, bm, bn0 = tactic
+    cn_options = _tiled_combine_down_triton_options(query, bm=int(bm), bn0=int(bn0))
+    cn_grid = (triton.cdiv(query.tokens, int(bm)) * query.streams, 1, 1)
+    kernel = (
+        _combine_norm_down_tiled_split4
+        if query.write_normalized
+        else _combine_norm_down_tiled_split4_no_norm
+    )
+    red_options = _tiled_combine_down_reduce_options(query, red_bm=8)
+    red_grid = (triton.cdiv(query.tokens, 8), 1, 1)
+
+    with torch.cuda.device(ordinal), compile_only_launches():
+        try:
+            cn_prog = launch_triton(
+                kernel.fn,
+                cn_grid,
+                *cn_head_args,
+                *cn_tail_args,
+                num_warps=cn_cfg.num_warps,
+                num_stages=cn_cfg.num_stages,
+                **cn_options,
+            )
+        except _TritonOutOfResources:
+            return {"combine_down": None, "reduce": None}
+        red_prog = launch_triton(
+            _reduce_down_partial_silu.fn,
+            red_grid,
+            partial,
+            bottleneck,
+            inj_out,
+            query.tokens,
+            num_warps=_TILED_REDUCE_CONFIG.num_warps,
+            num_stages=_TILED_REDUCE_CONFIG.num_stages,
+            **red_options,
+        )
+        return {"combine_down": cn_prog, "reduce": red_prog}
+
+
+@program_cache(scope="preparation")
+def compile_tiled_combine_down_pc_triton(payload, tactic, ordinal):
+    query = TiledCombineDownQuery(**dict(payload))
+    cn_head_args, cn_tail_args, _partial, _bottleneck, _inj_out = _tiled_combine_down_meta_args(query)
+    _, prod_num, prod_den, n_split, window = tactic
+    pc_options = {
+        **_tiled_combine_down_triton_options(query, bm=32, bn0=128),
+        "PROD_NUM": int(prod_num),
+        "PROD_DEN": int(prod_den),
+        "N_SPLIT": int(n_split),
+        "WINDOW": int(window),
+        "launch_cooperative_grid": True,
+    }
+    flags = torch.empty((int(window),), dtype=torch.int32, device="meta")
+    min_ctas = 1 + int(n_split)
+    with torch.cuda.device(ordinal), compile_only_launches():
+        try:
+            pc_prog = launch_triton(
+                _combine_norm_down_pc_splitn_no_norm.fn,
+                (min_ctas, 1, 1),
+                *cn_head_args,
+                flags,
+                *cn_tail_args,
+                num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
+                num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
+                **pc_options,
+            )
+        except (_TritonOutOfResources, RuntimeError, KeyError):
+            pc_prog = None
+    return {"pc": pc_prog}
+
+
+@program_cache(scope="preparation")
+def compile_tiled_combine_down_pc_shared_triton(payload, ordinal):
+    """Compile lockstep fallback and partial-reduction kernels shared by all PC tactics for one query."""
+    query = TiledCombineDownQuery(**dict(payload))
+    cn_head_args, cn_tail_args, partial, bottleneck, inj_out = _tiled_combine_down_meta_args(query)
+    lockstep_options = _tiled_combine_down_triton_options(query, bm=32, bn0=128)
+    lockstep_grid = (triton.cdiv(query.tokens, 32) * query.streams, 1, 1)
+    with torch.cuda.device(ordinal), compile_only_launches():
+        lockstep_prog = launch_triton(
+            _combine_norm_down_tiled_split4_no_norm.fn,
+            lockstep_grid,
+            *cn_head_args,
+            *cn_tail_args,
+            num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
+            num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
+            **lockstep_options,
+        )
+        red_pc_prog = launch_triton(
+            _reduce_down_partial_silu_row1.fn,
+            (query.tokens, 1, 1),
+            partial,
+            bottleneck,
+            inj_out,
+            query.tokens,
+            num_warps=_TILED_REDUCE_CONFIG.num_warps,
+            num_stages=_TILED_REDUCE_CONFIG.num_stages,
+            **_tiled_combine_down_reduce_options(query, red_bm=1),
+        )
+        red_fb_prog = launch_triton(
+            _reduce_down_partial_silu.fn,
+            (triton.cdiv(query.tokens, 8), 1, 1),
+            partial,
+            bottleneck,
+            inj_out,
+            query.tokens,
+            num_warps=_TILED_REDUCE_CONFIG.num_warps,
+            num_stages=_TILED_REDUCE_CONFIG.num_stages,
+            **_tiled_combine_down_reduce_options(query, red_bm=8),
+        )
+    return {
+        "lockstep": lockstep_prog,
+        "reduce": red_pc_prog,
+        "reduce_fallback": red_fb_prog,
+    }
+
+
+@dataclass(frozen=True)
+class TiledCombineDownState:
+    query: TiledCombineDownQuery
+    tactic: tuple
+    programs: dict | None = None
+    pc_blocks_per_sm: int = 0
+    b12x_combine_norm_launch: object | None = None
+    b12x_silu_launch: object | None = None
+
+    def run(
+        self,
+        state: torch.Tensor,
+        block_output: torch.Tensor,
+        shared_projected: torch.Tensor,
+        shared_gate: torch.Tensor,
+        injection_logits: torch.Tensor,
+        norm_gain: torch.Tensor,
+        down_weight: torch.Tensor,
+        combined: torch.Tensor,
+        aux_out: torch.Tensor,
+        bottleneck: torch.Tensor,
+        next_injection: torch.Tensor,
+        scratch: torch.Tensor,
+        flags: torch.Tensor,
+    ) -> None:
+        q = self.query
+        if self.tactic[0] == "b12x":
+            proj_bytes = align_up(q.tokens * q.out_rows * 2, _SCRATCH_ALIGN)
+            projected = scratch[: q.tokens * q.out_rows * 2].view(torch.bfloat16).view(q.tokens, q.out_rows)
+            if q.fuse_mlp:
+                blk = _fold_mlp_into_scratch(
+                    block_output,
+                    shared_projected,
+                    shared_gate,
+                    scratch,
+                    tokens=q.tokens,
+                    hidden=q.hidden,
+                    base_offset=proj_bytes,
+                )
+            else:
+                blk = block_output
+            self.b12x_combine_norm_launch(state, blk, injection_logits, norm_gain, combined, aux_out)
+            torch.mm(aux_out, down_weight[: q.out_rows].t(), out=projected)
+            self.b12x_silu_launch(projected[:, : q.lowrank], bottleneck)
+            if q.has_next_injection:
+                next_injection.copy_(projected[:, q.lowrank : q.lowrank + q.streams])
+            return
+
+        if q.fuse_mlp:
+            _check_shared_projected_alignment(shared_projected)
+        partial_bytes = q.tokens * q.streams * q.out_rows * 4
+        partial = scratch[:partial_bytes].view(torch.float32).view(q.tokens, q.streams, q.out_rows)
+        cn_head_args = (
+            state,
+            block_output,
+            shared_projected,
+            shared_gate,
+            injection_logits,
+            norm_gain,
+            down_weight,
+            combined,
+            aux_out,
+            partial,
+        )
+        cn_tail_args = (q.tokens, injection_logits.stride(0), shared_gate.stride(0))
+        inj_out_arg = next_injection if q.has_next_injection else bottleneck
+
+        if self.tactic[0] == "lockstep":
+            _, bm, _bn0 = self.tactic
+            cn_grid = (triton.cdiv(q.tokens, int(bm)) * q.streams, 1, 1)
+            red_grid = (triton.cdiv(q.tokens, 8), 1, 1)
+            self.programs["combine_down"][cn_grid](*cn_head_args, *cn_tail_args)
+            self.programs["reduce"][red_grid](partial, bottleneck, inj_out_arg, q.tokens)
+            return
+
+        _, _prod_num, _prod_den, n_split, _window = self.tactic
+        min_ctas = 1 + int(n_split)
+        active_sms = int(get_active_sm_count(state.device))
+        pc_prog = self.programs["pc"]
+        total_ctas = active_sms * self.pc_blocks_per_sm
+        if pc_prog is not None and self.pc_blocks_per_sm > 0 and total_ctas >= min_ctas:
+            pc_prog[(total_ctas, 1, 1)](*cn_head_args, flags, *cn_tail_args)
+            _record_pc_cooperative_capture(
+                pc_prog, total_ctas, n_split=int(n_split), blocks_per_sm=self.pc_blocks_per_sm
+            )
+            self.programs["reduce"][(q.tokens, 1, 1)](partial, bottleneck, inj_out_arg, q.tokens)
+            return
+        lockstep_grid = (triton.cdiv(q.tokens, 32) * q.streams, 1, 1)
+        red_fb_grid = (triton.cdiv(q.tokens, 8), 1, 1)
+        self.programs["lockstep"][lockstep_grid](*cn_head_args, *cn_tail_args)
+        self.programs["reduce_fallback"][red_fb_grid](partial, bottleneck, inj_out_arg, q.tokens)
+
+
+def plan_tiled_combine_down(query: TiledCombineDownQuery, *, device: torch.device) -> Plan:
+    _validate_tiled_combine_down_query(query, None)
+    payload = TILED_COMBINE_DOWN_CONTRACT.encode_query(query)
+    device = torch.device(device)
+
+    def compile_jobs(config, detected):
+        tactic = config.tactic
+        if tactic[0] == "b12x":
+            (_cn_q, cn_cfg, cn_prog_q), (_silu_q, silu_cfg, silu_prog_q) = _b12x_tiled_queries_and_configs(
+                query, detected.identity
+            )
+            return (
+                CompileJob.create(
+                    "b12x.norm.hyperconnection._preparation:_compile_hyperconnection",
+                    cn_prog_q,
+                    cn_cfg.to_dict(),
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+                CompileJob.create(
+                    "b12x.norm.hyperconnection._preparation:_compile_hyperconnection",
+                    silu_prog_q,
+                    silu_cfg.to_dict(),
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
+        if tactic[0] == "pc":
+            return (
+                CompileJob.create(
+                    f"{__name__}:compile_tiled_combine_down_pc_triton",
+                    payload,
+                    tactic,
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+                CompileJob.create(
+                    f"{__name__}:compile_tiled_combine_down_pc_shared_triton",
+                    payload,
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
+        return (
+            CompileJob.create(
+                f"{__name__}:compile_tiled_combine_down_triton",
+                payload,
+                tactic,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def memory(config, detected):
+        nbytes = _tiled_combine_down_scratch_bytes(query, config.tactic)
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    TILED_COMBINE_DOWN_CONTRACT.component_id,
+                    nbytes=nbytes,
+                    device=torch.device("cuda", detected.ordinal),
+                ),
+            )
+        )
+
+    def materialize(selection, detected):
+        tactic = selection.config.tactic
+        cuda_device = torch.device("cuda", detected.ordinal)
+        default_cfg = TILED_COMBINE_DOWN_CONTRACT.default_config(query, detected.identity)
+        if tactic[0] == "b12x":
+            from b12x.norm.hyperconnection._preparation import _compile_hyperconnection, _launcher
+
+            (cn_q, cn_cfg, cn_prog_q), (silu_q, silu_cfg, silu_prog_q) = _b12x_tiled_queries_and_configs(
+                query, detected.identity
+            )
+            cn_compiled = _compile_hyperconnection(cn_prog_q, cn_cfg.to_dict(), detected.ordinal)
+            silu_compiled = _compile_hyperconnection(silu_prog_q, silu_cfg.to_dict(), detected.ordinal)
+            load_programs(cn_compiled)
+            load_programs(silu_compiled)
+            state = TiledCombineDownState(
+                query=query,
+                tactic=tactic,
+                b12x_combine_norm_launch=_launcher(cn_q, cn_cfg, cn_compiled),
+                b12x_silu_launch=_launcher(silu_q, silu_cfg, silu_compiled),
+            )
+            return attach_programs(state, cn_compiled, silu_compiled)
+
+        if tactic[0] == "pc":
+            programs = {
+                **compile_tiled_combine_down_pc_triton(payload, tactic, detected.ordinal),
+                **compile_tiled_combine_down_pc_shared_triton(payload, detected.ordinal),
+            }
+        else:
+            programs = compile_tiled_combine_down_triton(payload, tactic, detected.ordinal)
+        live_programs = {k: v for k, v in programs.items() if v is not None}
+        if tactic[0] == "lockstep":
+            if programs.get("combine_down") is None:
+                raise CandidateResourceIneligibleError(
+                    f"tiled combine_down lockstep tactic {tactic!r} exceeded CUDA resources"
+                )
+            load_programs(live_programs)
+            state = TiledCombineDownState(query=query, tactic=tactic, programs=programs)
+            return attach_programs(state, *live_programs.values())
+
+        _, _prod_num, _prod_den, n_split, _window = tactic
+        load_programs(live_programs)
+        lockstep_prog = programs["lockstep"]
+        init_lockstep = getattr(lockstep_prog, "_init_handles", None)
+        if callable(init_lockstep):
+            init_lockstep()
+        pc_prog = programs["pc"]
+        pc_bps = _pc_compiled_blocks_per_sm(pc_prog) if pc_prog is not None else 0
+        active_sms = int(get_active_sm_count(cuda_device))
+        min_ctas = 1 + int(n_split)
+        if pc_bps <= 0 or active_sms * pc_bps < min_ctas:
+            if selection.config != default_cfg:
+                raise CandidateResourceIneligibleError(
+                    f"cooperative combine_down PC tactic {tactic!r} cannot achieve residency "
+                    f"(active_sms={active_sms}, blocks_per_sm={pc_bps}, min_ctas={min_ctas})"
+                )
+            pc_bps = 0
+        state = TiledCombineDownState(
+            query=query,
+            tactic=tactic,
+            programs=programs,
+            pc_blocks_per_sm=pc_bps,
+        )
+        return attach_programs(state, *live_programs.values())
+
+    return custom_plan(
+        contract=TILED_COMBINE_DOWN_CONTRACT,
+        query=query,
+        compile_jobs=compile_jobs,
+        memory_requirements=memory,
+        materialize=materialize,
+        device=device,
+    )
+
+
+@torch.library.custom_op(
+    "flare::hc_tiled_combine_down_tuned",
+    mutates_args=("combined", "aux_out", "bottleneck", "next_injection", "scratch", "flags"),
+)
+def _execute_tiled_combine_down_tuned(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    combined: torch.Tensor,
+    aux_out: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    scratch: torch.Tensor,
+    flags: torch.Tensor,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    prepared_state = require_prepared(plan, plan.component_id, state.device)
+    prepared_state.run(
+        state,
+        block_output,
+        shared_projected,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        aux_out,
+        bottleneck,
+        next_injection,
+        scratch,
+        flags,
+    )
+
+
+@_execute_tiled_combine_down_tuned.register_fake
+def _fake_tiled_combine_down_tuned(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    combined: torch.Tensor,
+    aux_out: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    scratch: torch.Tensor,
+    flags: torch.Tensor,
+    handle: int,
+) -> None:
+    del (
+        state,
+        block_output,
+        shared_projected,
+        shared_gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        aux_out,
+        bottleneck,
+        next_injection,
+        scratch,
+        flags,
+        handle,
+    )
+
+
+def launch_tiled_combine_down_plan(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    *,
+    plan: Plan,
+    query: TiledCombineDownQuery,
+    scratch_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...],
+    tactic: tuple,
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    cn_options = {
+        "H": query.hidden,
+        "S": query.streams,
+        "DOWN_ROWS": query.down_rows,
+        "FUSE_MLP": query.fuse_mlp,
+    }
+    red_options = {"R": query.lowrank}
+    tokens, _hidden, streams, lowrank = _validate_tiled_combine_down_launch(
+        state,
+        block_output,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        cn_options=cn_options,
+        red_options=red_options,
+        out_rows=query.out_rows,
+        expected_tokens=query.tokens,
+        shared_projected=shared_projected,
+        shared_gate=shared_gate,
+    )
+    device = state.device
+    combined = torch.empty_like(state)
+    aux_out = (
+        torch.empty_like(state)
+        if query.write_normalized
+        else torch.empty((tokens, streams), dtype=torch.float32, device=device)
+    )
+    bottleneck = torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=device)
+    next_injection = (
+        torch.empty((tokens, streams), dtype=torch.bfloat16, device=device)
+        if query.has_next_injection
+        else torch.empty((1,), dtype=torch.bfloat16, device=device)
+    )
+    proj = block_output if shared_projected is None else shared_projected
+    gate = injection_logits if shared_gate is None else shared_gate
+    if query.fuse_mlp and tactic[0] != "b12x":
+        _hc_assert_shared_projected_aligned(proj, combined)
+    if not scratch_layout:
+        raise RuntimeError("tiled combine_down requires finalized preparation")
+    scratch_shape, scratch_dtype = scratch_layout[0]
+    scratch = torch.empty(scratch_shape, dtype=scratch_dtype, device=device)
+    if tactic[0] == "pc":
+        flags = torch.zeros((int(tactic[4]),), dtype=torch.int32, device=device)
+    else:
+        flags = torch.empty((1,), dtype=torch.int32, device=device)
+    _execute_tiled_combine_down_tuned(
+        state,
+        block_output,
+        proj,
+        gate,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        combined,
+        aux_out,
+        bottleneck,
+        next_injection,
+        scratch,
+        flags,
+        plan.handle,
+    )
+    return combined, aux_out, bottleneck, (next_injection if query.has_next_injection else None)
+
+
+class CombineNormBenchmarkInputs:
+    """Private finite activations and outputs for combine_norm candidate races."""
+
+    def __init__(self, query: CombineNormQuery, device: torch.device) -> None:
+        self.query = query
+        device = torch.device(device)
+        gen = torch.Generator(device="cpu").manual_seed(65539)
+        res_shape = (query.tokens, query.streams * query.hidden)
+        blk_shape = (query.tokens, query.hidden)
+        inj_shape = (query.tokens, query.streams)
+        self.state_seed = (torch.randn(res_shape, generator=gen) * 0.2).bfloat16().to(device)
+        self.block_seed = (torch.randn(blk_shape, generator=gen) * 0.2).bfloat16().to(device)
+        self.inj_seed = (torch.randn(inj_shape, generator=gen) * 0.5).bfloat16().to(device)
+        self.state = torch.empty_like(self.state_seed)
+        self.block = torch.empty_like(self.block_seed)
+        self.inj = torch.empty_like(self.inj_seed)
+        if query.fuse_mlp:
+            self.shared_proj_seed = (torch.randn(blk_shape, generator=gen) * 0.2).bfloat16().to(device)
+            self.shared_gate_seed = (torch.randn((query.tokens, 1), generator=gen) * 0.5).bfloat16().to(device)
+            self.shared_proj = torch.empty_like(self.shared_proj_seed)
+            self.shared_gate = torch.empty_like(self.shared_gate_seed)
+        else:
+            self.shared_proj_seed = None
+            self.shared_gate_seed = None
+            self.shared_proj = self.block
+            self.shared_gate = self.inj
+        self.combined = torch.zeros_like(self.state)
+        self.normalized = torch.zeros_like(self.state)
+        max_scratch = max(1, _combine_norm_scratch_bytes(query, ("b12x",)))
+        self.scratch = torch.empty((max_scratch,), dtype=torch.uint8, device=device)
+        self.output = (self.combined, self.normalized)
+        tensors = [
+            self.state_seed,
+            self.block_seed,
+            self.inj_seed,
+            self.state,
+            self.block,
+            self.inj,
+            self.combined,
+            self.normalized,
+            self.scratch,
+        ]
+        if query.fuse_mlp:
+            tensors.extend([self.shared_proj_seed, self.shared_gate_seed, self.shared_proj, self.shared_gate])
+        self.nbytes = sum(t.nbytes for t in tensors)
+
+    def produce(self) -> None:
+        self.state.copy_(self.state_seed)
+        self.block.copy_(self.block_seed)
+        self.inj.copy_(self.inj_seed)
+        if self.query.fuse_mlp:
+            self.shared_proj.copy_(self.shared_proj_seed)
+            self.shared_gate.copy_(self.shared_gate_seed)
+
+    def call(self, state: CombineNormState, norm_gain: torch.Tensor) -> PreparedCall:
+        return PreparedCall(
+            run=lambda: state.run(
+                self.state,
+                self.block,
+                self.shared_proj,
+                self.shared_gate,
+                self.inj,
+                norm_gain,
+                self.combined,
+                self.normalized,
+                self.scratch,
+                self.query.fuse_mlp,
+            ),
+            produce=self.produce,
+            output=self.output,
+            owners=(self, norm_gain),
+        )
+
+
+class TiledCombineDownBenchmarkInputs:
+    """Private finite activations and outputs for tiled combine-down candidate races."""
+
+    def __init__(self, query: TiledCombineDownQuery, device: torch.device) -> None:
+        self.query = query
+        device = torch.device(device)
+        dev_id = _device_identity_for_combine(device)
+        legal_tactics = _tiled_combine_down_legal_tactics(query, dev_id)
+        max_scratch = max(
+            (_tiled_combine_down_scratch_bytes(query, tactic) for tactic in legal_tactics),
+            default=1,
+        )
+        max_window = max(
+            (int(tactic[4]) for tactic in legal_tactics if tactic[0] == "pc"),
+            default=1,
+        )
+        gen = torch.Generator(device="cpu").manual_seed(65543)
+        res_shape = (query.tokens, query.streams * query.hidden)
+        blk_shape = (query.tokens, query.hidden)
+        inj_shape = (query.tokens, query.streams)
+        self.state_seed = (torch.randn(res_shape, generator=gen) * 0.2).bfloat16().to(device)
+        self.block_seed = (torch.randn(blk_shape, generator=gen) * 0.2).bfloat16().to(device)
+        self.inj_seed = (torch.randn(inj_shape, generator=gen) * 0.5).bfloat16().to(device)
+        self.state = torch.empty_like(self.state_seed)
+        self.block = torch.empty_like(self.block_seed)
+        self.inj = torch.empty_like(self.inj_seed)
+        if query.fuse_mlp:
+            self.shared_proj_seed = (torch.randn(blk_shape, generator=gen) * 0.2).bfloat16().to(device)
+            self.shared_gate_seed = (torch.randn((query.tokens, 1), generator=gen) * 0.5).bfloat16().to(device)
+            self.shared_proj = torch.empty_like(self.shared_proj_seed)
+            self.shared_gate = torch.empty_like(self.shared_gate_seed)
+        else:
+            self.shared_proj_seed = None
+            self.shared_gate_seed = None
+            self.shared_proj = self.block
+            self.shared_gate = self.inj
+        self.combined = torch.zeros_like(self.state)
+        self.aux_out = (
+            torch.zeros_like(self.state)
+            if query.write_normalized
+            else torch.zeros((query.tokens, query.streams), dtype=torch.float32, device=device)
+        )
+        self.bottleneck = torch.zeros((query.tokens, query.lowrank), dtype=torch.bfloat16, device=device)
+        self.next_injection = (
+            torch.zeros(inj_shape, dtype=torch.bfloat16, device=device)
+            if query.has_next_injection
+            else torch.zeros((1,), dtype=torch.bfloat16, device=device)
+        )
+        self.scratch = torch.empty((max_scratch,), dtype=torch.uint8, device=device)
+        self.flags = torch.zeros((max_window,), dtype=torch.int32, device=device)
+        self.output = (
+            (self.combined, self.aux_out, self.bottleneck, self.next_injection)
+            if query.has_next_injection
+            else (self.combined, self.aux_out, self.bottleneck)
+        )
+        tensors = [
+            self.state_seed,
+            self.block_seed,
+            self.inj_seed,
+            self.state,
+            self.block,
+            self.inj,
+            self.combined,
+            self.aux_out,
+            self.bottleneck,
+            self.next_injection,
+            self.scratch,
+            self.flags,
+        ]
+        if query.fuse_mlp:
+            tensors.extend([self.shared_proj_seed, self.shared_gate_seed, self.shared_proj, self.shared_gate])
+        self.nbytes = sum(t.nbytes for t in tensors)
+
+    def produce(self) -> None:
+        self.state.copy_(self.state_seed)
+        self.block.copy_(self.block_seed)
+        self.inj.copy_(self.inj_seed)
+        if self.query.fuse_mlp:
+            self.shared_proj.copy_(self.shared_proj_seed)
+            self.shared_gate.copy_(self.shared_gate_seed)
+
+    def call(
+        self,
+        state: TiledCombineDownState,
+        norm_gain: torch.Tensor,
+        down_weight: torch.Tensor,
+    ) -> PreparedCall:
+        is_pc = state.tactic[0] == "pc"
+        flags_view = self.flags[: int(state.tactic[4])] if is_pc else self.flags[:1]
+
+        def run() -> None:
+            if is_pc:
+                flags_view.zero_()
+            state.run(
+                self.state,
+                self.block,
+                self.shared_proj,
+                self.shared_gate,
+                self.inj,
+                norm_gain,
+                down_weight,
+                self.combined,
+                self.aux_out,
+                self.bottleneck,
+                self.next_injection,
+                self.scratch,
+                flags_view,
+            )
+
+        return PreparedCall(
+            run=run,
+            produce=self.produce,
+            output=self.output,
+            owners=(self, norm_gain, down_weight),
+        )

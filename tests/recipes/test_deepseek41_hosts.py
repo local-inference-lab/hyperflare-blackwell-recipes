@@ -410,21 +410,41 @@ def test_deepseek41_tight_integrated_preparation_scopes(monkeypatch):
         default_min_worker
     )
 
-    for is_exl3, world_size, expected_tight in (
-        (False, 3, True),
-        (True, 2, True),
-        (True, 3, True),
-        (False, 4, False),
-        (False, 6, False),
+    assert bootstrap._is_resident_trellismx(object(), SimpleNamespace(enabled=False)) is True
+    assert bootstrap._is_resident_trellismx(object(), SimpleNamespace(enabled=True)) is False
+    assert bootstrap._is_resident_trellismx(None, SimpleNamespace(enabled=False)) is False
+
+    for is_exl3, is_trellismx, world_size, expected_tight in (
+        (False, False, 3, True),
+        (True, False, 2, True),
+        (True, False, 3, True),
+        (False, True, 2, True),
+        (False, True, 3, True),
+        (False, True, 1, False),
+        (False, True, 4, False),
+        (False, True, 6, False),
+        (False, False, 2, False),
+        (False, False, 4, False),
+        (False, False, 6, False),
     ):
-        with bootstrap._tuning_growth_scope(0, is_exl3=is_exl3, world_size=world_size):
+        assert (
+            bootstrap._is_tight_integrated_preparation(
+                0, is_exl3=is_exl3, is_trellismx=is_trellismx, world_size=world_size
+            )
+            is expected_tight
+        )
+        with bootstrap._tuning_growth_scope(
+            0, is_exl3=is_exl3, is_trellismx=is_trellismx, world_size=world_size
+        ):
             expected_scratch = tight_scratch if expected_tight else default_scratch
             assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == expected_scratch
             _, race = host_memory.tuning_limits(0, 4, headroom_bytes=1 << 30)
             assert race == expected_scratch // 4
         assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == default_scratch
 
-        with bootstrap._compile_worker_scope(0, is_exl3=is_exl3, world_size=world_size):
+        with bootstrap._compile_worker_scope(
+            0, is_exl3=is_exl3, is_trellismx=is_trellismx, world_size=world_size
+        ):
             resources = compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4)
             if expected_tight:
                 assert resources.min_worker_bytes == tight_min_worker
@@ -441,11 +461,126 @@ def test_deepseek41_tight_integrated_preparation_scopes(monkeypatch):
     monkeypatch.setattr(host_memory, "device_memory_info", lambda _device: (4 << 30, 96 << 30))
     monkeypatch.setattr(compile_pool, "device_memory_info", lambda _device: (4 << 30, 96 << 30))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
-    with bootstrap._tuning_growth_scope(0, is_exl3=True, world_size=3):
+    assert bootstrap._is_tight_integrated_preparation(0, is_exl3=False, is_trellismx=True, world_size=2) is False
+    with bootstrap._tuning_growth_scope(0, is_exl3=True, is_trellismx=True, world_size=3):
         assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == (2 << 30)
-    with bootstrap._compile_worker_scope(0, is_exl3=True, world_size=3):
+    with bootstrap._compile_worker_scope(0, is_exl3=False, is_trellismx=True, world_size=2):
         discrete_resources = compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4)
         assert discrete_resources.capacity == 3
+
+
+def test_deepseek41_prepare_rank_releases_checkpoint_page_cache(tmp_path, monkeypatch):
+    """prepare_rank drops checkpoint shard page cache after ModelWeights.load on integrated GPUs only."""
+    import contextlib
+    import json
+
+    import torch
+    from ignition.preparation import host_memory
+
+    from hyperflare_recipes.components import model as model_mod
+    from hyperflare_recipes.components import tiered_moe_offload
+
+    model_snapshot = tmp_path / "ds41_page_cache"
+    model_snapshot.mkdir()
+    (model_snapshot / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "mxfp4"}}))
+    shard_0 = model_snapshot / "model-00001-of-00002.safetensors"
+    shard_1 = model_snapshot / "model-00002-of-00002.safetensors"
+    shard_0.write_bytes(b"")
+    shard_1.write_bytes(b"")
+
+    class _StopAtBind(RuntimeError):
+        pass
+
+    events: list[tuple[str, object]] = []
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    monkeypatch.setattr(model_mod, "validate_max_position_embeddings", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(
+            snapshot=model_snapshot,
+            metadata_path=model_snapshot,
+            shards=(),
+            shard_paths=(shard_0, shard_1),
+        ),
+    )
+
+    def _fake_bind_weights(*_a, **_kw):
+        events.append(("bind_weights", None))
+        raise _StopAtBind()
+
+    monkeypatch.setattr(
+        tiered_moe_offload.TieredMoeAttachment,
+        "configure",
+        classmethod(
+            lambda cls, *a, **kw: SimpleNamespace(
+                enabled=False,
+                packer=None,
+                shares_resident_slabs=False,
+                bind_weights=_fake_bind_weights,
+                identity_fields=lambda: {},
+            )
+        ),
+    )
+
+    def _fake_load(*_a, **_kw):
+        events.append(("load_weights", None))
+        return SimpleNamespace(
+            config=SimpleNamespace(is_exl3=False, decoder_start=None),
+            head=object(),
+            allocated_bytes=0,
+        )
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(_fake_load))
+    monkeypatch.setattr(bootstrap, "release_unused", lambda: events.append(("release_unused", None)))
+    monkeypatch.setattr(
+        host_memory,
+        "release_page_cache",
+        lambda paths: events.append(("release_page_cache", tuple(paths))),
+    )
+
+    cfg = bootstrap.PreparationConfig(devices=(0, 1, 2), parameters=recipe.RECIPE.parameters)
+    storage = SimpleNamespace(
+        transient=lambda: contextlib.nullcontext(),
+        peer_storage=None,
+        host_allocate=lambda n: torch.zeros((n,), dtype=torch.uint8),
+    )
+
+    # Integrated GPU: drops manifest.shard_paths right after ModelWeights.load and before bind_weights.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
+    with pytest.raises(_StopAtBind):
+        bootstrap.prepare_rank(model_snapshot, cfg, rank=0, group=None, core_storage=storage)
+    assert events == [
+        ("load_weights", None),
+        ("release_unused", None),
+        ("release_page_cache", (shard_0, shard_1)),
+        ("bind_weights", None),
+    ]
+
+    # Discrete GPU: skips release_page_cache.
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
+    with pytest.raises(_StopAtBind):
+        bootstrap.prepare_rank(model_snapshot, cfg, rank=0, group=None, core_storage=storage)
+    assert events == [
+        ("load_weights", None),
+        ("release_unused", None),
+        ("bind_weights", None),
+    ]
+
+    # Empty paths helper guard skips device queries and release_page_cache even on integrated GPUs.
+    from hyperflare_recipes.recipes.deepseek41.trellismx import release_integrated_page_cache
+
+    events.clear()
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _d: (_ for _ in ()).throw(AssertionError("get_device_properties must not run on empty paths")),
+    )
+    release_integrated_page_cache((), device=torch.device("cuda", 0))
+    assert events == []
 
 
 
@@ -502,7 +637,12 @@ def test_roce_row_shard_and_packed_prefill_engram_scratch_geometry(tmp_path, mon
     monkeypatch.setattr(
         bootstrap,
         "inspect_indexed_checkpoint",
-        lambda _p: SimpleNamespace(snapshot=model_snapshot, metadata_path=model_snapshot, shards=()),
+        lambda _p: SimpleNamespace(
+            snapshot=model_snapshot,
+            metadata_path=model_snapshot,
+            shards=(),
+            shard_paths=(),
+        ),
     )
     monkeypatch.setattr(
         tiered_moe_offload.TieredMoeAttachment,
@@ -563,7 +703,6 @@ def test_roce_row_shard_and_packed_prefill_engram_scratch_geometry(tmp_path, mon
     monkeypatch.setattr(bootstrap, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "_kv_gather_runtime", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "_context_gather_runtime", lambda *a, **kw: None)
-    monkeypatch.setattr(bootstrap, "_allocate_push_v2_inbox", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "RecordedPreparationSession", _StubSession)
     monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: object())
 

@@ -2078,3 +2078,114 @@ def test_tether_ple_immutable_weights_and_active_tiered_moe_handling():
             query_allocation=query,
             memset_fn=memset_cpu,
         )
+
+
+def test_active_staging_nemotron_parse_vision_and_speculative_query_lengths():
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        off = addr - base_ptr
+        scratch[off : off + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    buffers = {
+        "frame_index": torch.zeros(1, dtype=torch.int32),
+        "submission_sequence": torch.zeros(1, dtype=torch.int64),
+        "live_rows": torch.zeros(1, dtype=torch.int32),
+        "row_slot_ids": torch.full((2,), -1, dtype=torch.int32),
+        "row_generations": torch.zeros(2, dtype=torch.int64),
+        "request_state_rows": torch.zeros((2, 4), dtype=torch.int32),
+        "query_lengths": torch.zeros(2, dtype=torch.int32),
+        "sample_enabled": torch.zeros(2, dtype=torch.int32),
+        "page_tables": torch.full((2, 4), -1, dtype=torch.int32),
+        "token_ids": torch.zeros(16, dtype=torch.int32),
+        "completion_records": torch.zeros((2, 2, 16), dtype=torch.int64),
+        "vision_slot": torch.full((1,), -1, dtype=torch.int32),
+        "vision_generation": torch.zeros(1, dtype=torch.int64),
+        "vision_feature_slot": torch.zeros(1, dtype=torch.int32),
+        "vision_feature_offset": torch.zeros(1, dtype=torch.int32),
+        "vision_num_patches": torch.zeros(1, dtype=torch.int32),
+        "vision_num_features": torch.zeros(1, dtype=torch.int32),
+        "vision_cu_seqlens": torch.zeros(2, dtype=torch.int32),
+        "vision_pixel_values": torch.zeros((16, 4), dtype=torch.float32),
+        "vision_position_ids": torch.zeros((2, 2), dtype=torch.int64),
+    }
+    seen_spec_qlens: list[int] = []
+    seen_packed_spec_qlens: list[int] = []
+    seen_vision: list[tuple[int, int, int, list[list[int]]]] = []
+
+    class _SpecGraph:
+        def replay(self) -> None:
+            seen_spec_qlens.append(int(buffers["query_lengths"][0].item()))
+
+    class _PackedSpecGraph:
+        def replay(self) -> None:
+            seen_packed_spec_qlens.append(int(buffers["query_lengths"][0].item()))
+
+    class _VisionGraph:
+        def replay(self) -> None:
+            seen_vision.append(
+                (
+                    int(buffers["vision_num_patches"][0].item()),
+                    int(buffers["vision_num_features"][0].item()),
+                    int(buffers["vision_cu_seqlens"][1].item()),
+                    buffers["vision_position_ids"].tolist(),
+                )
+            )
+
+    prepared = SimpleNamespace(
+        max_active=2,
+        serving_graphs={
+            "speculative2x2": _SpecGraph(),
+            "speculative2x8p4": _PackedSpecGraph(),
+            "vision1024": _VisionGraph(),
+        },
+        signatures={
+            "speculative2x2": SimpleNamespace(
+                kind="speculative",
+                batch_capacity=2,
+                token_capacity=2,
+                inputs=("live_rows", "row_slot_ids", "query_lengths", "sample_enabled"),
+            ),
+            "speculative2x8p4": SimpleNamespace(
+                kind="speculative",
+                batch_capacity=2,
+                token_capacity=8,
+                packed_token_capacity=4,
+                inputs=("live_rows", "row_slot_ids", "query_lengths", "sample_enabled"),
+            ),
+            "vision1024": SimpleNamespace(
+                kind="vision",
+                batch_capacity=1,
+                token_capacity=1024,
+                inputs=("vision_num_patches", "vision_cu_seqlens", "vision_position_ids"),
+            ),
+        },
+        buffers=buffers,
+        server_config={
+            "model_contract": {
+                "cache": {"page_tokens": 64},
+                "frontend": {
+                    "image_layout": "NEMOTRON_PARSE_IMAGE_LAYOUT",
+                },
+                "graphs": [],
+            }
+        },
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+    report = check_disposable_sentinel_replay(
+        prepared,
+        stage_active=True,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert len(report.graphs) == 3
+    assert seen_spec_qlens and all(q == 2 for q in seen_spec_qlens)
+    assert seen_packed_spec_qlens and all(q == 4 for q in seen_packed_spec_qlens)
+    assert seen_vision and all(
+        row == (16, 5, 26, [[64, 64], [64, 64]]) for row in seen_vision
+    )

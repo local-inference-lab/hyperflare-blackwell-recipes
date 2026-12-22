@@ -595,3 +595,442 @@ def test_prepared_ring_window_tracks_stage_prepared_boolean(monkeypatch):
     assert out_l.shape == staged_lengths.shape
     assert len(launched) == 1
     assert launched[0][0] is attention._stage_kv_kernel
+
+
+def test_prepared_situ_experts_validation_and_scale_registry(monkeypatch):
+    import gc
+    from types import SimpleNamespace
+    from b12x.moe import situ_moe
+    from hyperflare_recipes.components import situ_experts
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    dummy_weights = SimpleNamespace(
+        w13=torch.empty((2, 32, 16), dtype=torch.uint8),
+        s13=torch.empty((2, 1, 16 * (1 + 1)), dtype=torch.uint8),
+        g13=torch.ones((2, 2), dtype=torch.float32),
+        w2=torch.empty((2, 32, 8), dtype=torch.uint8),
+        s2=torch.empty((2, 1, 16 * (1 + 1)), dtype=torch.uint8),
+        g2=torch.ones((2, 2), dtype=torch.float32),
+        nvfp4=True,
+    )
+    with pytest.raises(ValueError, match="both session and workspace"):
+        situ_experts.PreparedSiTUExperts(dummy_weights, tokens=4, top_k=2, session=object(), workspace=None)
+    with pytest.raises(ValueError, match="both session and workspace"):
+        situ_experts.PreparedSiTUExperts(dummy_weights, tokens=4, top_k=2, session=None, workspace=object())
+
+    partial_csf = SimpleNamespace(
+        **vars(dummy_weights),
+        s13_exc=torch.empty((0,), dtype=torch.uint32),
+        s13_slab_offsets=torch.zeros((3,), dtype=torch.int32),
+        s2_exc=None,
+        s2_slab_offsets=None,
+    )
+    with pytest.raises(ValueError, match="s13 and s2 exception records and slab offsets"):
+        situ_experts.PreparedSiTUExperts(partial_csf, tokens=4, top_k=2)
+
+    # _prepare_scale_operand records fixed, exceptions, and slab_offsets as numeric tensors.
+    fixed = torch.zeros((2, 1, 16 * 2), dtype=torch.uint8)
+    exc = torch.empty((0,), dtype=torch.uint32)
+    slab_offsets = torch.zeros((3,), dtype=torch.int32)
+    with NumericStorage() as numeric:
+        prepared_csf = situ_experts._prepare_scale_operand(
+            None, fixed, exc, slab_offsets,
+            has_csf=True, is_mxfp8=False, num_experts=2, rows=16, k=32,
+        )
+    ranges = numeric.ranges()
+    assert any(lo <= fixed.data_ptr() and fixed.data_ptr() + fixed.nbytes <= hi for lo, hi in ranges)
+    assert any(lo <= slab_offsets.data_ptr() and slab_offsets.data_ptr() + slab_offsets.nbytes <= hi for lo, hi in ranges)
+
+    # _resolve_runtime_scale fails closed on missing or mismatched scale descriptors.
+    assert situ_experts._resolve_runtime_scale(
+        prepared_csf, fixed, exc, slab_offsets, has_csf=True, is_mxfp8=False
+    ) is prepared_csf
+    other_fixed = fixed.clone()
+    with pytest.raises(RuntimeError, match="PreparedCsfScales"):
+        situ_experts._resolve_runtime_scale(
+            prepared_csf, other_fixed, exc, slab_offsets, has_csf=True, is_mxfp8=False
+        )
+    with pytest.raises(RuntimeError, match="exception records and slab offsets"):
+        situ_experts._resolve_runtime_scale(
+            prepared_csf, fixed, None, slab_offsets, has_csf=True, is_mxfp8=False
+        )
+
+    mxfp8_grid = torch.full((2, 16, 1), 127, dtype=torch.uint8)
+    prepared_mx = situ_moe.prepare_mxfp8_scale(mxfp8_grid, num_experts=2, rows=16, k=32)
+    assert situ_experts._resolve_runtime_scale(
+        prepared_mx, mxfp8_grid, None, None, has_csf=False, is_mxfp8=True
+    ) is prepared_mx
+    with pytest.raises(RuntimeError, match="PreparedMxfp8Scale"):
+        situ_experts._resolve_runtime_scale(
+            prepared_mx, mxfp8_grid.clone(), None, None, has_csf=False, is_mxfp8=True
+        )
+    with pytest.raises(RuntimeError, match="PreparedMxfp8Scale"):
+        situ_experts._resolve_runtime_scale(
+            None, mxfp8_grid, None, None, has_csf=False, is_mxfp8=True
+        )
+
+    # _PREPARED_SCALES is keyed weakly by plan and separates layers by scale pointers.
+    class DummyPlan:
+        pass
+
+    plan = DummyPlan()
+    s13_a, s2_a = fixed, other_fixed
+    s13_b, s2_b = fixed.clone(), other_fixed.clone()
+    situ_experts._register_prepared_scales(plan, s13_a, s2_a, "a13", "a2")
+    situ_experts._register_prepared_scales(plan, s13_b, s2_b, "b13", "b2")
+    assert situ_experts._PREPARED_SCALES[plan][(s13_a.data_ptr(), s2_a.data_ptr())] == ("a13", "a2")
+    assert situ_experts._PREPARED_SCALES[plan][(s13_b.data_ptr(), s2_b.data_ptr())] == ("b13", "b2")
+    del plan
+    gc.collect()
+    assert not any(isinstance(k, DummyPlan) for k in situ_experts._PREPARED_SCALES)
+
+
+def test_prepared_situ_experts_standalone_csf_closes_session_on_error(monkeypatch):
+    from types import SimpleNamespace
+    from b12x.moe import situ_moe
+    from hyperflare_recipes.components import situ_experts
+
+    exc = torch.empty((0,), dtype=torch.uint32)
+    fixed13 = torch.zeros((2, 4, 16 * 3), dtype=torch.uint8)
+    slab13 = torch.zeros((9,), dtype=torch.int32)
+    fixed2 = torch.zeros((2, 4, 16 * 2), dtype=torch.uint8)
+    slab2 = torch.zeros((9,), dtype=torch.int32)
+    csf_weights = SimpleNamespace(
+        w13=torch.empty((2, 64, 32), dtype=torch.uint8),
+        s13=fixed13,
+        g13=torch.ones((2, 2), dtype=torch.float32),
+        w2=torch.empty((2, 64, 16), dtype=torch.uint8),
+        s2=fixed2,
+        g2=torch.ones((2, 2), dtype=torch.float32),
+        nvfp4=True,
+        s13_exc=exc,
+        s13_slab_offsets=slab13,
+        s2_exc=exc,
+        s2_slab_offsets=slab2,
+        s13_prepared=situ_moe.PreparedCsfScales(
+            fixed=fixed13, exceptions=exc, slab_offsets=slab13, num_experts=2, rows=64, cols=4
+        ),
+        s2_prepared=situ_moe.PreparedCsfScales(
+            fixed=fixed2, exceptions=exc, slab_offsets=slab2, num_experts=2, rows=64, cols=2
+        ),
+    )
+
+    events = {}
+
+    class DummyPlan:
+        def request(self, *, name, prepare_call, benchmark_call=None):
+            events["request_name"] = name
+            events["prepare_call"] = prepare_call
+            events["benchmark_call"] = benchmark_call
+            return ("req", name, prepare_call, benchmark_call)
+
+        def scratch_specs(self):
+            raise RuntimeError("boom in scratch_specs")
+
+    class DummySession:
+        def __init__(self, **kwargs):
+            events["session_kwargs"] = kwargs
+            events["closed"] = False
+
+        def __enter__(self):
+            events["entered"] = True
+            return self
+
+        def prepare(self, requests):
+            events["prepared_requests"] = requests
+
+        def close(self):
+            events["closed"] = True
+
+    monkeypatch.setattr(situ_moe, "is_supported", lambda device: True)
+    monkeypatch.setattr(situ_moe, "supports", lambda **kwargs: True)
+    monkeypatch.setattr(situ_moe, "plan", lambda caps: DummyPlan())
+    monkeypatch.setattr(situ_experts, "PreparationSession", DummySession)
+
+    with pytest.raises(RuntimeError, match="boom in scratch_specs"):
+        situ_experts.PreparedSiTUExperts(csf_weights, tokens=4, top_k=2)
+
+    assert events["session_kwargs"] == {"device": torch.device("cpu"), "autotune": False, "compile_workers": 0}
+    assert events["entered"] is True
+    assert events["closed"] is True
+    assert callable(events["prepare_call"])
+    assert callable(events["benchmark_call"])
+
+
+def test_prepared_situ_experts_supplies_benchmark_call_for_multicandidate_racing(monkeypatch):
+    from types import SimpleNamespace
+    from b12x.moe import situ_moe
+    from b12x.preparation import scratch_buffer_spec
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components import situ_experts
+
+    dummy_weights = SimpleNamespace(
+        w13=torch.empty((4, 64, 32), dtype=torch.uint8),
+        s13=torch.empty((4, 64, 4), dtype=torch.float8_e4m3fn),
+        g13=torch.ones((2, 4), dtype=torch.float32),
+        w2=torch.empty((4, 64, 16), dtype=torch.uint8),
+        s2=torch.empty((4, 64, 2), dtype=torch.float8_e4m3fn),
+        g2=torch.ones((2, 4), dtype=torch.float32),
+        nvfp4=True,
+    )
+
+    recorded_requests = []
+    cached_resources = {}
+    arena = ScratchArena(torch.device("cpu"), overlap=False)
+    session = object()
+
+    class DummyPlan:
+        def request(self, *, name, prepare_call, benchmark_call):
+            return SimpleNamespace(name=name, prepare_call=prepare_call, benchmark_call=benchmark_call)
+
+    monkeypatch.setattr(situ_moe, "is_supported", lambda device: True)
+    monkeypatch.setattr(situ_moe, "supports", lambda **kwargs: True)
+    monkeypatch.setattr(situ_moe, "plan", lambda caps: DummyPlan())
+    monkeypatch.setattr(situ_experts, "declare", lambda sess, reqs: recorded_requests.extend(reqs))
+    monkeypatch.setattr(situ_experts, "register_finalizer", lambda sess, cb: None)
+    monkeypatch.setattr(
+        situ_experts,
+        "benchmark_resource",
+        lambda sess, key, factory: cached_resources.setdefault(key, factory()),
+    )
+
+    situ_experts.PreparedSiTUExperts(
+        dummy_weights, tokens=4, top_k=2, session=session, workspace=arena, name="prefill.layer0.experts",
+    )
+    req, = recorded_requests
+    assert callable(req.benchmark_call)
+
+    observed = []
+    state = SimpleNamespace(
+        scratch_specs=lambda: (scratch_buffer_spec("work", nbytes=16, device=torch.device("cpu"), alignment=16),),
+        bind=lambda **kwargs: SimpleNamespace(**kwargs),
+        run=lambda binding: observed.append(binding),
+    )
+    call1 = req.benchmark_call(state)
+    call2 = req.benchmark_call(state)
+    assert call1.output.shape == (4, 64)
+    assert call1.output.dtype == torch.bfloat16
+    assert call1.output.data_ptr() == call2.output.data_ptr()
+    assert callable(call1.produce)
+    assert len(call1.benchmark_producers) >= 1
+    assert arena in call1.owners
+    assert any(hasattr(owner, "routes") for owner in call1.owners)
+
+    call1.produce()
+    call1.run()
+    assert len(observed) == 1
+    binding = observed[0]
+    assert binding.x.shape == (4, 64) and torch.isfinite(binding.x).all() and binding.x.std() > 0
+    assert binding.ids.shape == (4, 2) and binding.ids.dtype == torch.int32
+    assert (binding.ids >= 0).all() and (binding.ids < 4).all()
+    assert binding.weights.shape == (4, 2) and binding.weights.dtype == torch.float32
+    assert binding.output is call1.output
+    arena.finalize()
+    arena.freeze()
+    arena.release_preparation()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("layer,compression", [(0, None), (0, "csf"), (20, None)])
+@pytest.mark.parametrize("tokens", [1, 4, 64, 8192])
+@torch.no_grad()
+def test_b12x_situ_moe_checkpoint_accuracy_and_graph_replay(snapshot, layer, compression, tokens):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    from b12x.moe import situ_moe
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tensor_metadata import NumericStorage
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.inkling2.mini_weights import MiniWeightLoader
+    from hyperflare_recipes.recipes.inkling2.mini_experts import load_experts
+
+    device = torch.device("cuda:0")
+    with NumericStorage() as numeric:
+        with MiniWeightLoader(inspect_indexed_checkpoint(snapshot), "cuda:0", shard=TensorParallelShard(0, 1), vision=False) as loader:
+            dense_experts = load_experts(loader, layer, shard=loader.shard)
+            experts = (dense_experts if compression is None
+                       else load_experts(loader, layer, shard=loader.shard, scale_compression=compression))
+        if compression == "csf":
+            assert experts.s13_exc is not None and experts.s2_exc is not None
+            assert isinstance(experts.s13_prepared, situ_moe.PreparedCsfScales)
+            assert isinstance(experts.s2_prepared, situ_moe.PreparedCsfScales)
+            assert experts.s13.nbytes + experts.s13_exc.nbytes + experts.s13_slab_offsets.nbytes < dense_experts.s13.nbytes
+            ranges = numeric.ranges()
+            for tensor in (
+                experts.s13, experts.s13_exc, experts.s13_slab_offsets,
+                experts.s2, experts.s2_exc, experts.s2_slab_offsets,
+            ):
+                if tensor.nbytes:
+                    assert any(
+                        lo <= tensor.data_ptr() and tensor.data_ptr() + tensor.nbytes <= hi
+                        for lo, hi in ranges
+                    )
+        elif not experts.nvfp4:
+            assert isinstance(experts.s13_prepared, situ_moe.PreparedMxfp8Scale)
+            assert isinstance(experts.s2_prepared, situ_moe.PreparedMxfp8Scale)
+
+    triton_op = PreparedSiTUExperts(dense_experts, tokens=tokens, top_k=8)
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint="test", workload_schema="inkling2", numerical_policy="default", autotune_effort="off"
+    ) as session:
+        session.register_scratch(arena)
+        b12x_op = PreparedSiTUExperts(experts, tokens=tokens, top_k=8, session=session, workspace=arena,
+                                      name=f"test_situ_l{layer}_{compression}_{tokens}")
+        assert b12x_op.plan is not None
+        session.tune()
+        arena.release_preparation()
+
+        torch.manual_seed(917 + layer + tokens)
+        x = (torch.randn(tokens, 2304, device=device) * 0.25).to(torch.bfloat16)
+        ids = torch.stack([torch.randperm(128, device=device)[:8] for _ in range(tokens)]).to(torch.int32)
+        ids[-1] = -1
+        rw = torch.softmax(torch.randn(tokens, 8, device=device), -1) * 8
+
+        expected = triton_op(x, ids, rw)
+        actual = b12x_op(x, ids, rw)
+        assert torch.isfinite(actual).all()
+        assert torch.count_nonzero(actual[-1]) == 0
+        if tokens > 1:
+            cos = torch.nn.functional.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0).item()
+            assert cos > 0.999, f"layer={layer} compression={compression} tokens={tokens} cos={cos:.6f}"
+        else:
+            # All rows inactive at tokens=1 with ids[-1]=-1; also check an active single token.
+            ids_live = torch.arange(8, device=device, dtype=torch.int32).reshape(1, 8)
+            expected_live = triton_op(x, ids_live, rw)
+            actual_live = b12x_op(x, ids_live, rw)
+            assert torch.isfinite(actual_live).all()
+            cos = torch.nn.functional.cosine_similarity(
+                actual_live.float().flatten(), expected_live.float().flatten(), dim=0
+            ).item()
+            assert cos > 0.999, f"layer={layer} compression={compression} tokens=1 cos={cos:.6f}"
+            ids.copy_(ids_live)
+
+        # CUDA graph capture & replay check (bit-exact in decode; tight ULP tolerance for atomicAdd prefill).
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            _ = b12x_op(x, ids, rw)
+        torch.cuda.current_stream(device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graphed = b12x_op(x, ids, rw)
+        x.normal_(std=0.25)
+        eager = b12x_op(x, ids, rw)
+        graph.replay()
+        torch.cuda.synchronize()
+        if tokens <= 16:
+            torch.testing.assert_close(graphed, eager, rtol=0, atol=0)
+        else:
+            replay_cos = torch.nn.functional.cosine_similarity(
+                graphed.float().flatten(), eager.float().flatten(), dim=0
+            ).item()
+            assert replay_cos > 0.99999, f"replay cos={replay_cos:.6f}"
+            torch.testing.assert_close(graphed, eager, rtol=1e-2, atol=2e-2)
+        graph.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@torch.no_grad()
+def test_b12x_situ_moe_standalone_csf_replay(snapshot):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.recipes.inkling2.mini_weights import MiniWeightLoader
+    from hyperflare_recipes.recipes.inkling2.mini_experts import load_experts
+
+    device = torch.device("cuda:0")
+    with MiniWeightLoader(inspect_indexed_checkpoint(snapshot), "cuda:0", shard=TensorParallelShard(0, 1), vision=False) as loader:
+        dense_experts = load_experts(loader, 0, shard=loader.shard)
+        csf_experts = load_experts(loader, 0, shard=loader.shard, scale_compression="csf")
+
+    triton_op = PreparedSiTUExperts(dense_experts, tokens=4, top_k=8)
+    standalone_op = PreparedSiTUExperts(csf_experts, tokens=4, top_k=8)
+    assert standalone_op.plan is not None
+
+    torch.manual_seed(917)
+    x = (torch.randn(4, 2304, device=device) * 0.25).to(torch.bfloat16)
+    ids = torch.arange(32, device=device, dtype=torch.int32).reshape(4, 8)
+    ids[-1] = -1
+    rw = torch.softmax(torch.randn(4, 8, device=device), -1) * 8
+
+    expected = triton_op(x, ids, rw)
+    actual = standalone_op(x, ids, rw)
+    assert torch.isfinite(actual).all()
+    assert torch.count_nonzero(actual[-1]) == 0
+    cos = torch.nn.functional.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0).item()
+    assert cos > 0.999
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graphed = standalone_op(x, ids, rw)
+    x.normal_(std=0.25)
+    eager = standalone_op(x, ids, rw)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(graphed, eager, rtol=0, atol=0)
+    graph.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("layer,compression", [(0, None), (0, "csf"), (20, None)])
+@torch.no_grad()
+def test_b12x_situ_moe_compiled_catalog_restore(snapshot, tmp_path, layer, compression):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.execution import GraphSignature
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.inkling2.mini_weights import MiniWeightLoader
+    from hyperflare_recipes.recipes.inkling2.mini_experts import load_experts
+
+    device = torch.device("cuda:0")
+    with MiniWeightLoader(inspect_indexed_checkpoint(snapshot), "cuda:0", shard=TensorParallelShard(0, 1), vision=False) as loader:
+        weights = load_experts(loader, layer, shard=loader.shard, scale_compression=compression)
+
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint="test", workload_schema="inkling2", numerical_policy="default", autotune_effort="off"
+    ) as session:
+        session.register_scratch(arena)
+        operation = PreparedSiTUExperts(weights, tokens=4, top_k=8, session=session, workspace=arena,
+                                        name=f"aot_situ_l{layer}_{compression}")
+        assert operation.plan is not None
+        session.tune()
+        arena.release_preparation()
+
+        source = (torch.randn(4, 2304, dtype=torch.bfloat16, device=device) * 0.25)
+        ids = torch.arange(32, dtype=torch.int32, device=device).reshape(4, 8)
+        ids[-1] = -1
+        routes = torch.softmax(torch.randn(4, 8, device=device), -1) * 8
+        forward = ExpertForward(operation, source, ids, routes)
+        cache = ForwardCache(
+            namespace={"model": "mini-b12x-experts", "layer": layer, "compression": compression or "native"},
+            device="cuda:0", root=tmp_path, compile_workers=1,
+        )
+        signature = {"decode": GraphSignature("decode", 4, 1)}
+        for _ in range(2):
+            compiled = cache.prepare_many({"decode": forward}, signature, materialize=lambda: None)["decode"]
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                compiled()
+            torch.cuda.current_stream(device).wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                compiled()
+            source.normal_(std=0.25)
+            expected = operation(source, ids, routes)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(forward.output, expected, rtol=0, atol=0)
+            graph.reset()

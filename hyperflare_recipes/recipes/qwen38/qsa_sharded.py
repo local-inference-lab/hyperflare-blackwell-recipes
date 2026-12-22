@@ -418,6 +418,52 @@ def _fake_qsa_group_select_async(
 
 
 @torch.library.custom_op(
+    "flare::qsa_group_select_async_flags",
+    mutates_args=(
+        "cache_writes", "aux_workspace", "aux_buffers",
+        "selected_positions", "proj_outputs", "proj_workspaces", "proj_flags",
+    ),
+)
+def _qsa_group_select_async_flags_op(
+    source: torch.Tensor,
+    projected_index_read: torch.Tensor | None,
+    cache_reads: list[torch.Tensor],
+    cache_writes: list[torch.Tensor],
+    select_reads: list[torch.Tensor],
+    aux_workspace: torch.Tensor,
+    aux_buffers: list[torch.Tensor],
+    selected_positions: torch.Tensor,
+    proj_values: list[torch.Tensor],
+    proj_scales: list[torch.Tensor],
+    proj_outputs: list[torch.Tensor],
+    proj_workspaces: list[torch.Tensor],
+    proj_flags: list[torch.Tensor],
+    proj_flag_indices: list[int],
+    proj_plans: list[int],
+    cache_ws_bytes: int,
+    handle: int,
+    stream_handle: int,
+) -> None:
+    _SHARDED_CONTEXTS[handle].run_group_select_async(
+        source, projected_index_read, cache_reads, cache_writes, select_reads,
+        aux_workspace, aux_buffers, selected_positions,
+        proj_values, proj_scales, proj_outputs, proj_workspaces, proj_plans,
+        cache_ws_bytes, stream_handle,
+        proj_flags=proj_flags, proj_flag_indices=proj_flag_indices,
+    )
+
+
+@_qsa_group_select_async_flags_op.register_fake
+def _fake_qsa_group_select_async_flags(
+    source, projected_index_read, cache_reads, cache_writes, select_reads,
+    aux_workspace, aux_buffers, selected_positions,
+    proj_values, proj_scales, proj_outputs, proj_workspaces, proj_flags, proj_flag_indices, proj_plans,
+    cache_ws_bytes, handle, stream_handle,
+):
+    pass
+
+
+@torch.library.custom_op(
     "flare::qsa_attend_joined",
     mutates_args=("output", "selected_positions", "workspace"),
 )
@@ -439,6 +485,33 @@ def _qsa_attend_joined_op(
 @_qsa_attend_joined_op.register_fake
 def _fake_qsa_attend_joined(
     reads, keepalive, output, selected_positions, workspace, cache_ws_bytes, handle, stream_handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::qsa_attend_joined_flags",
+    mutates_args=("output", "selected_positions", "workspace", "proj_flags"),
+)
+def _qsa_attend_joined_flags_op(
+    reads: list[torch.Tensor],
+    keepalive: list[torch.Tensor],
+    output: torch.Tensor,
+    selected_positions: torch.Tensor,
+    workspace: torch.Tensor,
+    proj_flags: list[torch.Tensor],
+    cache_ws_bytes: int,
+    handle: int,
+    stream_handle: int,
+) -> None:
+    _SHARDED_CONTEXTS[handle].run_attend_joined(
+        reads, output, selected_positions, workspace, cache_ws_bytes, stream_handle,
+    )
+
+
+@_qsa_attend_joined_flags_op.register_fake
+def _fake_qsa_attend_joined_flags(
+    reads, keepalive, output, selected_positions, workspace, proj_flags, cache_ws_bytes, handle, stream_handle,
 ):
     pass
 
@@ -754,7 +827,7 @@ class PreparedShardedQSA:
         self, source, projected_index_read, cache_reads, cache_writes, select_reads,
         aux_workspace, aux_buffers, selected_positions,
         proj_values, proj_scales, proj_outputs, proj_workspaces, proj_plans,
-        cache_ws_bytes, stream_handle,
+        cache_ws_bytes, stream_handle, *, proj_flags=(), proj_flag_indices=None,
     ):
         from hyperflare_recipes.components import sm103_projection
 
@@ -789,9 +862,15 @@ class PreparedShardedQSA:
         ]
         with torch.cuda.stream(auxiliary):
             if proj_plans:
+                aux_flags = (
+                    None
+                    if not proj_flag_indices or proj_flag_indices[1] < 0
+                    else proj_flags[proj_flag_indices[1]]
+                )
+                aux_extra = {} if aux_flags is None else {"flags": aux_flags}
                 sm103_projection.packed_out_workspace(
                     source, proj_values[1], proj_scales[1], None, None, proj_outputs[1],
-                    proj_workspaces[1], "none", None, proj_plans[1], "any",
+                    proj_workspaces[1], "none", None, proj_plans[1], "any", **aux_extra,
                 )
             self.run_cache_only(full_cache_reads, cache_writes, aux_workspace[:cache_ws_bytes])
             _prepare_group_inputs_kernel[(self.batch * tiles + 1,)](
@@ -833,9 +912,15 @@ class PreparedShardedQSA:
                     num_warps=8,
                 )
         if proj_plans:
+            main_flags = (
+                None
+                if not proj_flag_indices or proj_flag_indices[0] < 0
+                else proj_flags[proj_flag_indices[0]]
+            )
+            main_extra = {} if main_flags is None else {"flags": main_flags}
             sm103_projection.packed_out_workspace(
                 source, proj_values[0], proj_scales[0], None, None, proj_outputs[0],
-                proj_workspaces[0], "none", None, proj_plans[0], "any",
+                proj_workspaces[0], "none", None, proj_plans[0], "any", **main_extra,
             )
 
     def run_attend_joined(self, reads, output, selected_positions, workspace, cache_ws_bytes, stream_handle):
@@ -859,6 +944,8 @@ class PreparedShardedQSA:
             proj_values = parallel_projections.values
             proj_scales = parallel_projections.scales
             proj_plans = parallel_projections.plans
+            proj_flags = list(getattr(parallel_projections, "flag_tensors", ()))
+            proj_flag_indices = list(getattr(parallel_projections, "flag_indices", ()))
             projected_qkv, projected_index_live = proj_outputs[0], proj_outputs[1]
             projected_index_read = None
         else:
@@ -867,6 +954,8 @@ class PreparedShardedQSA:
             proj_outputs = []
             proj_workspaces = []
             proj_plans = []
+            proj_flags = []
+            proj_flag_indices = []
             projected_qkv = None
             projected_index_live = projected_index
             projected_index_read = projected_index
@@ -917,12 +1006,20 @@ class PreparedShardedQSA:
         ]
         if self.world_size != 2:
             aux_buffers.append(torch.empty((self.tokens, GROUP_BUDGET), dtype=torch.int32, device=device))
-        _qsa_group_select_async_op(
-            source, projected_index_read, cache_reads, cache_writes, select_reads,
-            aux_workspace, aux_buffers, selected,
-            proj_values, proj_scales, proj_outputs, proj_workspaces, proj_plans,
-            full_workspace_bytes, self.handle, self.stream_handle,
-        )
+        if proj_flags:
+            _qsa_group_select_async_flags_op(
+                source, projected_index_read, cache_reads, cache_writes, select_reads,
+                aux_workspace, aux_buffers, selected,
+                proj_values, proj_scales, proj_outputs, proj_workspaces, proj_flags, proj_flag_indices, proj_plans,
+                full_workspace_bytes, self.handle, self.stream_handle,
+            )
+        else:
+            _qsa_group_select_async_op(
+                source, projected_index_read, cache_reads, cache_writes, select_reads,
+                aux_workspace, aux_buffers, selected,
+                proj_values, proj_scales, proj_outputs, proj_workspaces, proj_plans,
+                full_workspace_bytes, self.handle, self.stream_handle,
+            )
         keepalive = [
             source,
             projected_index_live,
@@ -935,19 +1032,25 @@ class PreparedShardedQSA:
             *proj_workspaces,
             *aux_buffers,
         ]
-        return projected_qkv, (attended, selected, aux_workspace, common_constants, keepalive)
+        return projected_qkv, (attended, selected, aux_workspace, common_constants, keepalive, proj_flags)
 
     def finish_group_selection(self, pending, query, metadata, full_workspace_bytes):
-        attended, selected, aux_workspace, common_constants, keepalive = pending
+        attended, selected, aux_workspace, common_constants, keepalive, proj_flags = pending
         attend_reads = common_constants + [
             metadata.main_block_table, metadata.compressed_block_table,
             metadata.raw_state_slot_ids,
             query, metadata.request_ids, metadata.query_positions,
         ]
-        _qsa_attend_joined_op(
-            attend_reads, keepalive, attended, selected, aux_workspace,
-            full_workspace_bytes, self.handle, self.stream_handle,
-        )
+        if proj_flags:
+            _qsa_attend_joined_flags_op(
+                attend_reads, keepalive, attended, selected, aux_workspace, proj_flags,
+                full_workspace_bytes, self.handle, self.stream_handle,
+            )
+        else:
+            _qsa_attend_joined_op(
+                attend_reads, keepalive, attended, selected, aux_workspace,
+                full_workspace_bytes, self.handle, self.stream_handle,
+            )
         return attended, selected
 
     def select_row_runtime(self, source, bindings, dynamic, full_workspace_bytes):

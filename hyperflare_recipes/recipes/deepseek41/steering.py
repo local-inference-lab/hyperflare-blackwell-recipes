@@ -228,7 +228,11 @@ def steer_attention(
 
 
 def steer_shared_expert(
-    output: torch.Tensor, steering: LayerSteering | GlpLayer, token_scale: torch.Tensor
+    output: torch.Tensor,
+    steering: LayerSteering | GlpLayer,
+    token_scale: torch.Tensor,
+    *,
+    addend: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply sidecar steering to shared-expert partials; GLP's site has no shared-expert writer."""
     if isinstance(steering, GlpLayer):
@@ -238,6 +242,7 @@ def steer_shared_expert(
         steering.direction,
         steering.alpha_tensor,
         token_scale,
+        addend=addend,
     )
 
 

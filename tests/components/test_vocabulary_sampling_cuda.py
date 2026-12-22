@@ -307,7 +307,7 @@ def _append_fixed_sequence(Tokens, Counts, Pending, Sequence, Proposed, Witness,
         p = tl.load(Selected + row * 32)
         q = tl.load(Selected + row * 32 + 8)
         prefix = tl.exp(tl.minimum(tl.log(p) - tl.log(q), 0.0))
-        weight = tl.load(Residual + (row * 3 + 1) * 32)
+        weight = tl.load(Residual + row * 32 + 1)
         denominator = weight + 1.0 - prefix
         h = tl.where(denominator > 0, weight / denominator, 1.0)
         seed = tl.load(Seeds + row).to(tl.int64) ^ DOMAIN

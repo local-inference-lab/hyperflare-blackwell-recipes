@@ -2059,3 +2059,90 @@ def test_resolve_draft_snapshot_repo_subdir(tmp_path, monkeypatch):
         == shared_subdir
     )
     assert len(calls) == 2
+
+
+def test_dflash2_selects_a16_for_w4a16_nvfp4_and_stages_grouped_context_kv(monkeypatch):
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from hyperflare_recipes.components import dflash2
+    from hyperflare_recipes.components.weights import GroupedLinearWeights
+
+    def make_nvfp4(out_features: int, *, activation_scale):
+        w = object.__new__(NVFP4LinearWeight)
+        object.__setattr__(w, "values", torch.empty((out_features, 64), dtype=torch.uint8))
+        object.__setattr__(w, "scale_mma", torch.empty((out_features, 8), dtype=torch.float8_e4m3fn))
+        object.__setattr__(w, "weight_global_scale", torch.tensor(1.0))
+        object.__setattr__(w, "activation_global_scale", activation_scale)
+        return w
+
+    w4a16 = make_nvfp4(64, activation_scale=None)
+    w4a4 = make_nvfp4(64, activation_scale=torch.tensor(1.0))
+    grouped_w4a16 = GroupedLinearWeights((w4a16, make_nvfp4(32, activation_scale=None)), (64, 32))
+    grouped_w4a4 = GroupedLinearWeights((w4a4, make_nvfp4(32, activation_scale=torch.tensor(1.0))), (64, 32))
+
+    assert dflash2._projection_activation_mode(w4a16) == "a16"
+    assert dflash2._projection_activation_mode(grouped_w4a16) == "a16"
+    assert dflash2._projection_activation_mode(w4a4) == "auto"
+    assert dflash2._projection_activation_mode(grouped_w4a4) == "auto"
+    assert dflash2._projection_activation_mode(torch.empty((64, 128), dtype=torch.bfloat16)) == "auto"
+
+    recorded = []
+
+    class FakeProjection:
+        def functional(self, **kwargs):
+            return lambda x: x
+
+    def fake_prepare_projection(source, weight, out, **kwargs):
+        recorded.append((kwargs["name"], kwargs.get("activation_mode"), kwargs.get("staging")))
+        return FakeProjection()
+
+    class FakeCollective:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dflash2, "prepare_projection", fake_prepare_projection)
+    monkeypatch.setattr(dflash2, "PreparedChunkedAllGather", FakeCollective)
+    monkeypatch.setattr(dflash2, "PreparedPagedKVWriter", FakeCollective)
+    monkeypatch.setattr(dflash2, "_norm", lambda weight, eps: lambda x: x)
+
+    geometry = DraftAttentionGeometry(4, 2, 16, 16, 16, 10000.0, 64)
+    weights = SimpleNamespace(
+        shard=TensorParallelShard(0, 1),
+        config=SimpleNamespace(
+            draft=SimpleNamespace(
+                attention=geometry,
+                layers=2,
+                text={"hidden_size": 128, "rms_norm_eps": 1e-5},
+            )
+        ),
+        draft=SimpleNamespace(
+            projection=w4a16,
+            hidden_norm=torch.ones(128, dtype=torch.bfloat16),
+            context_kv=grouped_w4a16,
+            layers=(
+                SimpleNamespace(key_norm=torch.ones(16, dtype=torch.bfloat16)),
+                SimpleNamespace(key_norm=torch.ones(16, dtype=torch.bfloat16)),
+            ),
+        ),
+    )
+    pool = SimpleNamespace(
+        reserved_region=lambda name: torch.zeros((4, 128, 2, 16), dtype=torch.bfloat16),
+        reserved_backing=None,
+        backing=None,
+    )
+    metadata = SimpleNamespace(starts=torch.zeros(1, dtype=torch.int32), positions=torch.arange(4, dtype=torch.int32))
+    dflash2.PreparedContext(
+        weights,
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        metadata,
+        pool,
+        session=SimpleNamespace(native_dense_activations=True),
+        name="ctx",
+        workspace=None,
+        runtime=None,
+        coordinator=None,
+    )
+    assert recorded[0][0] == "ctx.project" and recorded[0][1] == "a16" and recorded[0][2] is None
+    assert recorded[1][0] == "ctx.kv" and recorded[1][1] == "a16" and recorded[1][2].shape == (4, 64)

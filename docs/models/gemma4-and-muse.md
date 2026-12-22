@@ -1,4 +1,4 @@
-# Gemma 4 and Muse Spark recipes
+# Gemma 4 and Muse recipes
 
 ## `gemma4`
 
@@ -38,6 +38,47 @@
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.
+
+## `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`)
+
+- **Checkpoint and topology:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`
+  (16.2 GiB stored / 19.8 GiB resident with vision + DFlash2 + BF16 embeddings),
+  qualified at TP1 on SM120 with FP8 KV, vision, and DFlash2 on exported cores
+  via `flare run --verify-weights`; `--native-dense-activations` is verified
+  through live uncompiled SM120 preparation plus CPU tests and
+  `--language-model-only` through `qualify/glimmer_text.py` text parity plus CPU
+  planning tests (neither has been served through `flare run`), while two-host
+  TP2 (`ignition export --ranks 2` and `ignition join`) and
+  `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
+  GPU-qualified. Default context is 262,144 tokens (up to 1,048,576),
+  128-token pages, concurrency 4 (up to 32), 2,048-token prefill chunks, and
+  `--prompt-logprobs`. Sampling follows the model card (`temperature=1.0`,
+  `top_p=0.95`, `top_k=64`).
+- **Text precision and KV storage:** Target text layers use `W4A16_NVFP4`
+  attention/output projections, `NVFP4` (W4A4) SwiGLU MLPs, and BF16 embeddings
+  expanded on load. Each continuation stores 39 circular sliding windows of
+  2,048 tokens; the 13 global NoPE layers use 128-token paged KV storage.
+  `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default: 60 MiB/row with
+  DFlash2, 851,968 B/page at TP1) or BF16 (100 MiB/row with DFlash2,
+  1,703,936 B/page at TP1).
+- **Multimodal vision (`PATCH_MERGE_IMAGE_PREPARATION` + `BRACKETED_IMAGE_LAYOUT`):**
+  Prepares the 50-layer windowed/global vision tower (`MXFP8` attention and
+  `mlp.fc2`, `W4A16_NVFP4` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
+  column permutation, GELU adapter, text-space projection, and weightless
+  perception RMSNorm) with on-GPU 32×32 bilinear position-embedding
+  interpolation and 32×32-patch window partitioning across capacities
+  `1024`, `4096`, and `16384` (up to 4 images of 4,096 merged tokens per
+  request). Pass `--language-model-only` to omit the vision encoder and arena.
+- **Speculation (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`):**
+  5-layer `W4A16_NVFP4` DFlash2 draft (resolved from a co-located `assistant/`
+  directory when present, otherwise downloaded at its pinned revision) tapping
+  layers 1/13/25/37/49 with 2,048-token FP8 sliding windows; defaults to 7 draft
+  tokens (up to 15), 64 packed target rows, and 16 speculative graphs.
+- **Template and reasoning:** Applies
+  `hyperflare_recipes/recipes/muse_glimmer/assets/chat_template.patch.json`;
+  supports recipient headers (`self` reasoning, `commentary`/`user` content),
+  ATEM tool calls, and `low`, `medium`, `high`, or `xhigh` reasoning effort
+  (default `xhigh`).
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

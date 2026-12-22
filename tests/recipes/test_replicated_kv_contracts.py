@@ -181,6 +181,22 @@ def test_mistral5_mqa_and_dsa_planes_are_replicated():
     for name in ("cache.block0.key", "cache.block0.value", "cache.mtp.key"):
         assert gqa_regions[name].replicated is False
 
+    # DCP shards every KV, indexer, and MTP plane per rank (page_tokens > 64 or replicated=False).
+    dcp_regions = _roundtrip_regions(
+        mistral5_contract.prepare({}, {}, pool, include_vision=False, page_tokens=128)
+    )
+    for name in ("cache.block0.key", "cache.block0.value", "cache.block0.index_k", "cache.mtp.key"):
+        assert dcp_regions[name].replicated is False
+
+    explicit_false = _roundtrip_regions(
+        mistral5_contract.prepare({}, {}, pool, include_vision=False, replicated=False)
+    )
+    for name in ("cache.block0.key", "cache.block0.value", "cache.block0.index_k", "cache.mtp.key"):
+        assert explicit_false[name].replicated is False
+
+    with pytest.raises(ValueError, match="bool"):
+        mistral5_contract.prepare({}, {}, pool, include_vision=False, replicated=1)
+
 
 def test_gemma4_step5_and_minimax_m3_replicated_planes():
     g4_layout = StateLayout.from_specs([

@@ -143,7 +143,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
     "components.row_ownership": {
         "PreparedCandidateOwnerStage": 1,
-        "PreparedOwnedRowAllGather": 2,
+        "PreparedOwnedRowAllGather": 1,
     },
     "components.row_topk": {"PreparedRowTopK": 1},
     "components.sm103_mhc_overlap": {
@@ -157,7 +157,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     },
     "components.sparse_mla_sm103": {"_CakeAttention": 1},
     "components.tiered_moe.experts": {
-        "PreparedTieredRoutedExperts:dp_plan": 2,  # combine and dispatch DP collectives
+        "PreparedTieredRoutedExperts:dp_plan": 3,  # direct-pool NVFP4 decode, W4A8 decode, and prefill plans
     },
     "components.window_staging": {"PreparedWindowStaging": 1},
     "recipes.deepseek41.attention": {"PreparedCompressor": 1},

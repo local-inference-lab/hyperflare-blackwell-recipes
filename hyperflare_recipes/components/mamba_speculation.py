@@ -9,6 +9,7 @@ from functools import cache
 import torch
 import triton
 import triton.language as tl
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x.sequence import mamba_ssd
@@ -159,7 +160,7 @@ class PreparedMambaVerification:
         query = VerificationQuery(q.heads, q.groups, q.head_dim, q.dstate, q.max_seqs, q.max_tokens,
             width, ring_length, q.state_dtype, q.dt_dtype, q.index_dtype,
             q.state_stride, q.x_stride, q.dt_stride, q.b_stride, q.c_stride,
-            torch.cuda.get_device_properties(device).multi_processor_count,
+            int(get_active_sm_count(device)),
             has_tree_mask=bool(has_tree_mask))
         self.query = query
 

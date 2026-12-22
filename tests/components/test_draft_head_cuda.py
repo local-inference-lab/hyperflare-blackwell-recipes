@@ -208,3 +208,83 @@ def test_mxfp8_head_retains_the_actual_bounded_proposal_distribution():
         finally:
             worker.close()
             graph.reset()
+
+
+@torch.no_grad()
+def test_nvfp4_draft_head_scale_search_and_norm_importance_reduce_logit_error():
+    """Real b12x W4A16 execution: MSE scale search and norm-weight importance cut logit RMSE and KL."""
+    from b12x.gemm.blockscaled import mm as b12x_mm, pack_weight
+    from b12x.quantization import swizzle_block_scale
+    from hyperflare_recipes.components.vocabulary import (
+        _E2M1_BOUNDS,
+        norm_channel_importance,
+        nvfp4_draft_projection,
+    )
+    from ignition.preparation.persistent import persistent_empty
+
+    device = torch.device("cuda", 0)
+    gen = torch.Generator(device=device).manual_seed(202612)
+    vocab, hidden, tokens = 1024, 512, 32
+    weight = (torch.randn((vocab, hidden), generator=gen, device=device, dtype=torch.bfloat16) * 0.02).contiguous()
+    # Add sparse weight outliers adjacent to 8x RMS (64x squared importance) activation outliers aligned with norm_weight.
+    outlier_cols = torch.tensor([5, 37, 101, 211, 333, 449], device=device)
+    weight[:, outlier_cols + 1] *= 4.0
+
+    norm_weight = torch.full((hidden,), 2.0, device=device, dtype=torch.bfloat16)
+    norm_weight[outlier_cols] = 16.0
+    x_pre = torch.randn((tokens, hidden), generator=gen, device=device, dtype=torch.bfloat16)
+    x = (x_pre.float() * norm_weight.float()).to(torch.bfloat16)
+    ref_logits = torch.nn.functional.linear(x.float(), weight.float())
+    ref_probs = torch.softmax(ref_logits, dim=-1)
+
+    # Reference single-scale RTN NVFP4 (previous behavior).
+    max_abs = weight.abs().amax().float()
+    global_scale = (6.0 * 448.0) / max_abs.clamp_min(1e-8)
+    bounds = torch.tensor(_E2M1_BOUNDS, device=device)
+    blk = weight.float().view(vocab, hidden // 16, 16)
+    rtn_scales = (blk.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
+    eff = rtn_scales.float() / global_scale
+    q = blk / torch.where(eff > 0, eff, torch.ones_like(eff)).unsqueeze(-1)
+    codes = (
+        torch.bucketize(q.abs(), bounds, out_int32=True).to(torch.uint8)
+        | ((q < 0).to(torch.uint8) << 3)
+    ).view(vocab, hidden)
+    rtn_values = persistent_empty((vocab, hidden // 2), dtype=torch.uint8, device=device)
+    rtn_values.copy_(codes[:, 0::2] | (codes[:, 1::2] << 4))
+    rtn_gain = persistent_empty((1,), dtype=torch.float32, device=device)
+    rtn_gain.copy_((1.0 / global_scale).reshape(1))
+    rtn_weight = pack_weight(
+        rtn_values,
+        swizzle_block_scale(rtn_scales, allocate=persistent_empty),
+        recipe="nvfp4",
+        global_scale=rtn_gain,
+        global_scale_kind="multiplier",
+        allocate=persistent_empty,
+    )
+
+    imp = norm_channel_importance(norm_weight)
+    opt_uniform = nvfp4_draft_head(weight, rows_per_chunk=128)
+    opt_weighted = nvfp4_draft_head(weight, rows_per_chunk=128, channel_importance=imp)
+    opt_proj = nvfp4_draft_projection(weight, rows_per_chunk=96, channel_importance=imp)
+    assert torch.equal(opt_weighted.values, opt_proj.values)
+    assert torch.equal(opt_weighted.scale_mma.view(torch.uint8), opt_proj.scale_mma.view(torch.uint8))
+    assert torch.equal(opt_weighted.global_scale, opt_proj.global_scale)
+
+    def _run_metrics(packed_w):
+        out = torch.full((tokens, vocab), float("nan"), device=device, dtype=torch.bfloat16)
+        b12x_mm(x, packed_w, out=out)
+        assert torch.isfinite(out).all()
+        logits = out.float()
+        rmse = (logits - ref_logits).pow(2).mean().sqrt().item()
+        kl = (ref_probs * (ref_probs.clamp_min(1e-12).log() - torch.log_softmax(logits, dim=-1))).sum(-1).mean().item()
+        return rmse, kl
+
+    rtn_rmse, rtn_kl = _run_metrics(rtn_weight)
+    uni_rmse, uni_kl = _run_metrics(opt_uniform)
+    imp_rmse, imp_kl = _run_metrics(opt_weighted)
+
+    assert uni_rmse < rtn_rmse, f"Uniform MSE search should beat RTN RMSE: {uni_rmse:.4f} vs {rtn_rmse:.4f}"
+    assert imp_rmse < uni_rmse * 0.85, (
+        f"Norm-weighted MSE search should cut RMSE >=15% vs uniform: {imp_rmse:.4f} vs {uni_rmse:.4f}"
+    )
+    assert imp_kl < uni_kl and imp_kl < rtn_kl * 0.6, f"Norm-weighted MSE search should beat uniform and cut KL >=40% vs RTN: imp={imp_kl:.4f}, uni={uni_kl:.4f}, rtn={rtn_kl:.4f}"

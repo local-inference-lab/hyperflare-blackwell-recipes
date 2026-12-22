@@ -36,17 +36,20 @@ from hyperflare_recipes.parameters import (
 
 # Image feature slot: 16,384 BF16 vectors at each language-model hidden width.
 VISION_SLOT_BYTES = 16_384 * 5_120 * 2  # 167,772,160 (27B)
+VISION_SLOT_BYTES_2B = 16_384 * 2_048 * 2  # 67,108,864 (2B)
 VISION_SLOT_BYTES_4B = 16_384 * 2_560 * 2  # 83,886,080 (4B)
 VISION_SLOT_BYTES_9B = 16_384 * 4_096 * 2  # 134,217,728 (9B)
 # Float32 patch upload and its interpolation, position, and counter metadata.
 VISION_INPUT_BYTES = 101_711_900
 # BF16 vision tower weights under `model.visual.*`.
 VISION_TOWER_BYTES = 921_460_192
+VISION_TOWER_BYTES_2B = 662_833_152
 VISION_TOWER_BYTES_4B = 667_028_480
 VISION_TOWER_BYTES_9B = 912_020_960
 # Fixed persistent vision storage (weights and upload buffers); per-slot feature
 # arenas scale with `vision_slot_bytes` via `RankCosts.with_image_slots`.
 VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
+VISION_BYTES_2B = VISION_TOWER_BYTES_2B + VISION_INPUT_BYTES
 VISION_BYTES_4B = VISION_TOWER_BYTES_4B + VISION_INPUT_BYTES
 VISION_BYTES_9B = VISION_TOWER_BYTES_9B + VISION_INPUT_BYTES
 
@@ -55,6 +58,11 @@ _DRAFT_BYTES_27B = 3_953_666_560
 # Five DFlash2 layers each store key and value FP8 KV rings of [2048, 8, 128].
 _DRAFT_CONTEXT_REGION_BYTES_27B = (2048 * 8 * 128,) * 10
 
+_2B_RANKS = MappingProxyType({1: RankCosts(
+    20_328_704, 786_432, _GRAPH_BYTES,
+    vision_bytes=VISION_BYTES_2B, vision_slot_bytes=VISION_SLOT_BYTES_2B,
+    image_state_row_bytes=20_328_960,
+)})
 _4B_RANKS = MappingProxyType({1: RankCosts(
     53_613_824, 2_097_152, _GRAPH_BYTES,
     vision_bytes=VISION_BYTES_4B, vision_slot_bytes=VISION_SLOT_BYTES_4B,
@@ -517,7 +525,8 @@ QWEN35_DENSE_RECIPE = Recipe(
     usage=usage,
     inspect_replacement=_inspect_replacement,
     # Thinking-general defaults; bounds span thinking and instruct presets:
-    # https://huggingface.co/Qwen/Qwen3.5-4B#best-practices and
+    # https://huggingface.co/Qwen/Qwen3.5-2B#best-practices,
+    # https://huggingface.co/Qwen/Qwen3.5-4B#best-practices, and
     # https://huggingface.co/Qwen/Qwen3.5-9B#best-practices.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=.95, top_k=20, min_p=0.,
@@ -547,6 +556,15 @@ QWEN35_DENSE_RECIPE = Recipe(
             draft_bytes=0, expansion_bytes=0,
             ranks=_9B_RANKS, plain_ranks=_9B_RANKS,
             served_model_name="Qwen3.5-9B",
+        ),
+        Checkpoint(
+            alias="qwen3.5-2b", repository="Qwen/Qwen3.5-2B",
+            revision="15852e8c16360a2fea060d615a32b45270f8a8fc",
+            architecture="Qwen3_5ForConditionalGeneration",
+            stored_bytes=4_548_144_832, device_bytes=3_763_655_360,
+            draft_bytes=0, expansion_bytes=0,
+            ranks=_2B_RANKS, plain_ranks=_2B_RANKS,
+            served_model_name="Qwen3.5-2B",
         ),
     ),
     context=262144,

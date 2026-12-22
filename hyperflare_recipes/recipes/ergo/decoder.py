@@ -20,6 +20,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .attention import PreparedAttention, rotary_inv_freq
 from .moe import PreparedDenseMLP, PreparedMoE
 from .residual import PreparedInitialRMSNorm, PreparedResidualBoundary
+from .steering import LayerSteering, steer_attention, steer_shared_expert
 
 
 @dataclass(frozen=True)
@@ -65,9 +66,11 @@ class PreparedLayer(torch.nn.Module):
         inv_freq: torch.Tensor,
         unit_scale: torch.Tensor,
         overlap: bool = True,
+        steering: LayerSteering | None = None,
     ):
         super().__init__()
         self.index = index
+        self.steering = steering
         self.is_moe = config.is_moe_layer(index)
         self.attention = PreparedAttention(
             index,
@@ -145,11 +148,18 @@ class PreparedLayer(torch.nn.Module):
         residual: torch.Tensor,
         hidden: torch.Tensor,
         metadata,
+        token_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        if self.steering is not None and token_scale is None:
+            raise ValueError("steering-enabled Ergo layer requires per-token scales")
         attn_out, retained = self.attention(hidden, metadata)
+        if self.steering is not None:
+            attn_out = steer_attention(attn_out, self.steering, token_scale)
         residual, ffn_input = self.post_attention(attn_out, residual)
         if self.is_moe:
             routed, shared = self.feed_forward(ffn_input, metadata)
+            if self.steering is not None:
+                shared = steer_shared_expert(shared, self.steering, token_scale)
             residual, next_input = self.post_ffn(routed, residual, shared=shared)
         else:
             dense_out = self.feed_forward(ffn_input)
@@ -279,6 +289,7 @@ class PreparedDecoder:
                     inv_freq=inv_freq,
                     unit_scale=unit_scale,
                     overlap=overlap,
+                    steering=None if weights.steering is None else weights.steering.layers.get(index),
                 )
             )
 
@@ -320,12 +331,17 @@ class PreparedDecoder:
         self.scratch = self.local_logits = self.auxiliary = None
 
     def __call__(self, metadata):
+        token_scale = None
+        if getattr(getattr(self, "weights", None), "steering", None) is not None:
+            token_scale = getattr(metadata, "steering_scale", None)
+            if token_scale is None:
+                raise ValueError("steering-enabled Ergo decoder requires steering scales")
         residual = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         hidden = self.initial_norm(residual)
         records = []
         auxiliary_accum = None
         for index, layer in enumerate(self.layers):
-            residual, hidden, retained = layer(residual, hidden, metadata)
+            residual, hidden, retained = layer(residual, hidden, metadata, token_scale)
             if self.mode == "verify":
                 records.append(retained)
             proj = self.auxiliary_projections.get(index)

@@ -173,7 +173,6 @@ def _has_w4a8_canonical_presplit_constant() -> bool:
     for module_name in (
         "b12x.moe._shared.kernels.w4a8",
         "b12x.moe.fused_moe",
-        "b12x.moe.persistent",
     ):
         try:
             module = import_module(module_name)
@@ -1161,7 +1160,9 @@ class DirectWeightLoader:
             values.append(float(scalar.item()))
         return algorithm, tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
+    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, row_alignment=1):
+        if type(row_alignment) is not int or row_alignment <= 0:
+            raise ValueError("row_alignment must be a positive integer")
         import torch
         from b12x.quantization import swizzle_block_scale
         from b12x.gemm.blockscaled import pack_weight
@@ -1190,6 +1191,7 @@ class DirectWeightLoader:
             raise ValueError("packed projections must share input width")
         stored_k = (logical_k + 127) // 128 * 128
         total_rows = sum(part.shape[0] for part, _ in parts)
+        total_rows = (total_rows + row_alignment - 1) // row_alignment * row_alignment
         empty = torch.empty if temporary else persistent_empty
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
@@ -1615,8 +1617,8 @@ class DirectWeightLoader:
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
-        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4"):
-            raise ValueError("row_alignment is only supported for MXFP8 and MXFP4 linear groups")
+        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "nvfp4"):
+            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, and NVFP4 linear groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1674,7 +1676,13 @@ class DirectWeightLoader:
             return self._load_tensor_fp8_group(prefixes, row_ranges=tuple(row_ranges), columns=column_range,
                                                temporary=temporary)
         if fmt == "nvfp4":
-            return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
+            return self._load_nvfp4_group(
+                prefixes,
+                row_ranges=row_ranges,
+                columns=column_range,
+                temporary=temporary,
+                row_alignment=row_alignment,
+            )
         if fmt.startswith(("nrv2_", "nrv3_")):
             return self._load_nrv_group(prefixes, fmt=fmt, row_ranges=row_ranges, columns=column_range,
                                         temporary=temporary)

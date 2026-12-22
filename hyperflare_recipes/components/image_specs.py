@@ -7,7 +7,7 @@
 import json
 from pathlib import Path
 
-from ignition.preparation.frontend import ImageProcessorSpec
+from ignition.preparation.frontend import ImageProcessorSpec, VideoInputSpec
 
 _QWEN_OPTIONAL_PROCESSOR_FIELDS = {
     "resample": 3,
@@ -172,6 +172,20 @@ def _extract_qwen(_image, model):
         "image_token_id": model["image_token_id"],
         "video_token_id": model["video_token_id"],
     }
+
+
+# Qwen3-VL / Qwen3.5 video preprocessing defaults (2 fps, 4..768 frames, 64*32^2..768*32^2 pixels,
+# temporal_patch_size=2, 2-frame chunks with timestamped `<|vision_start|>`/`<|vision_end|>` framing).
+QWEN_VIDEO_SPEC = VideoInputSpec(
+    temporal_patch_size=2,
+    chunk_frames=2,
+    fps=2.0,
+    min_frames=4,
+    max_frames=768,
+    min_pixels=65536,
+    max_pixels=786432,
+    framing="timestamped_bracketed",
+)
 
 
 def qwen_image_spec(

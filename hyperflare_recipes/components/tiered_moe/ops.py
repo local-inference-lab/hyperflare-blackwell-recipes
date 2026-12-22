@@ -762,13 +762,14 @@ def _fake_wait_and_gather(
 
 @torch.library.custom_op(
     "flare::tiered_moe_wait_only",
-    mutates_args=("dir_meta", "local_ids_dep"),
+    mutates_args=("dir_meta", "gather_src_slots", "local_ids_dep"),
 )
 def _op_wait_only(
     dir_meta: torch.Tensor,
     state_reads: list[torch.Tensor],
     active_count: torch.Tensor,
-    active_reads: list[torch.Tensor],
+    wait_reads: list[torch.Tensor],
+    gather_src_slots: torch.Tensor,
     local_ids_dep: torch.Tensor,
     pred_order_dep: torch.Tensor,
     layer: int,
@@ -777,20 +778,22 @@ def _op_wait_only(
 ) -> None:
     del local_ids_dep, pred_order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, _comp_expected = _canonical_state_reads(state_reads)
+    wait_n_cmds = wait_reads[3] if len(wait_reads) >= 4 else None
     _kernel_mod(cache_dir).tiered_moe_wait_only(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3], state_reads[4], state_reads[5],
         state_reads[8], state_reads[9],
         state_reads[12], state_reads[15], state_reads[17], state_reads[19],
-        active_count, active_reads[0], active_reads[2], active_reads[3],
+        active_count, wait_reads[0], wait_reads[1], wait_reads[2],
         layer, num_experts,
-        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _wait_n_cmds_read(active_reads),
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, wait_n_cmds,
+        gather_src_slots,
     )
 
 
 @_op_wait_only.register_fake
 def _fake_wait_only(
-    dir_meta, state_reads, active_count, active_reads, local_ids_dep, pred_order_dep,
+    dir_meta, state_reads, active_count, wait_reads, gather_src_slots, local_ids_dep, pred_order_dep,
     layer, num_experts, cache_dir,
 ) -> None:
     pass
@@ -1419,7 +1422,7 @@ class _RetainedProgramHandle:
         return {"_retained": None}
 
 
-_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
+_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2", "clamped_relu2"})
 _GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
 
 

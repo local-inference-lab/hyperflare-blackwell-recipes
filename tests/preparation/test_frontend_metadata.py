@@ -10,7 +10,7 @@ import json
 from google.protobuf.json_format import MessageToDict, ParseError
 import pytest
 
-from ignition.preparation.frontend import image_settings, prepare_frontend, tokenizer_settings
+from ignition.preparation.frontend import VideoFraming, image_settings, prepare_frontend, tokenizer_settings
 from ignition.preparation.core_file import combine, read_index, write_sources
 from ignition.preparation.core_proto import serving
 from ignition.preparation.runtime_core_pb2 import BundleIndex, ModelIndex
@@ -22,6 +22,7 @@ from hyperflare_recipes.components.image_specs import (
     MIMO_V2_IMAGE_SPEC,
     QWEN38_DENSE_IMAGE_SPEC,
     QWEN38_IMAGE_SPEC,
+    QWEN_VIDEO_SPEC,
     qwen_image_spec,
 )
 from hyperflare_recipes.recipes import recipes
@@ -33,15 +34,17 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     qwen35 = recipe.name == "qwen35_dense"
     qwen35_08b = recipe.name == "qwen35_08b"
+    nemotron_parse = recipe.name == "nemotron_parse"
+    ovis_ocr3 = recipe.name == "ovis_ocr3"
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b") else
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr", "ovis_ocr3", "nemotron_parse") else
         .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
     expected = dict(
-        seed=0, temperature=1., top_p=top_p,
-        top_k=20 if (qwen or qwen35 or qwen35_08b) else 64 if recipe.name == "gemma4" else -1,
+        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else 1., top_p=top_p,
+        top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b) else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
-        repetition_penalty=1.,
+        repetition_penalty=1.1 if nemotron_parse else 1.,
         presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,
     )
     if qwen:
@@ -118,6 +121,49 @@ def test_image_metadata_is_a_tight_consumed_contract():
         changed = {**processor, key: value}
         with pytest.raises(ValueError, match="unsupported"):
             image_settings(changed, model, QWEN38_IMAGE_SPEC)
+
+
+def test_qwen_video_spec_round_trips_through_native_serving_encoder(tmp_path):
+    processor, model = qwen_source()
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<eos>"}))
+    (tmp_path / "config.json").write_text(json.dumps(model))
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
+    frontend = prepare_frontend(
+        tmp_path,
+        eos_token_ids=[248046, 248044],
+        image_spec=QWEN38_IMAGE_SPEC,
+        video_spec=QWEN_VIDEO_SPEC,
+    )
+    assert frontend["image"]["qwen"] == dict(
+        min_pixels=65536,
+        max_pixels=16777216,
+        position_side=48,
+        image_token_id=248056,
+        video_token_id=248057,
+    )
+    assert frontend["video"] == dict(
+        temporal_patch_size=2,
+        chunk_frames=2,
+        fps=2.0,
+        min_frames=4,
+        max_frames=768,
+        min_pixels=65536,
+        max_pixels=786432,
+        framing=int(VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING),
+    )
+    index = ModelIndex()
+    source = server()
+    source["frontend"] = frontend
+    serving(index, source)
+    assert index.frontend.HasField("video")
+    assert index.frontend.video.temporal_patch_size == 2
+    assert index.frontend.video.chunk_frames == 2
+    assert index.frontend.video.fps == 2.0
+    assert index.frontend.video.min_frames == 4
+    assert index.frontend.video.max_frames == 768
+    assert index.frontend.video.min_pixels == 65536
+    assert index.frontend.video.max_pixels == 786432
+    assert index.frontend.video.framing == int(VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING)
 
 
 def test_qwen_frontend_checks_the_recipes_model_type(tmp_path):
@@ -380,7 +426,13 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
         token_source = snapshot / "config.json"
     token_config = json.loads(token_source.read_text())
     eos = 1 if recipe.name == "deepseek41" else token_config.get("text_config", token_config)["eos_token_id"]
-    result = prepare_frontend(snapshot, eos_token_ids=eos, image_spec=specs.get(recipe.name), preprocessor=preprocessor)
+    result = prepare_frontend(
+        snapshot,
+        eos_token_ids=eos,
+        image_spec=specs.get(recipe.name),
+        video_spec=QWEN_VIDEO_SPEC if recipe.name == "qwen38" else None,
+        preprocessor=preprocessor,
+    )
     index = ModelIndex()
     source = server()
     source["frontend"] = result
@@ -391,6 +443,10 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
         assert index.frontend.image.WhichOneof("profile") == specs[recipe.name].profile
     else:
         assert not index.frontend.HasField("image")
+    if recipe.name == "qwen38":
+        assert index.frontend.HasField("video")
+    else:
+        assert not index.frontend.HasField("video")
 
 
 def test_kimi3_agentic_sampling_defaults():

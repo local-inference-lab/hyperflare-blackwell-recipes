@@ -35,7 +35,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-import inspect
 import itertools
 import weakref
 
@@ -44,7 +43,7 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import declare
 
 from hyperflare_recipes.components.collectives import (
     _capture_accepts_stream,
@@ -218,30 +217,6 @@ _KV_GATHER_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _KV_GATHER_HANDLES = itertools.count()
 _DYNAMIC_RECON_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _DYNAMIC_RECON_HANDLES = itertools.count()
-_SESSION_PREPARED_VARIANTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
-def _register_runtime_finalizer_once(session, runtime, variant_key, callback) -> bool:
-    """Register ``callback`` on ``session`` at most once per ``(session, runtime, variant_key)``."""
-    if session is None:
-        register_finalizer(None, callback)
-        return True
-    try:
-        by_runtime = _SESSION_PREPARED_VARIANTS.get(session)
-        if by_runtime is None:
-            by_runtime = weakref.WeakKeyDictionary()
-            _SESSION_PREPARED_VARIANTS[session] = by_runtime
-        variants = by_runtime.get(runtime)
-        if variants is None:
-            variants = set()
-            by_runtime[runtime] = variants
-        if variant_key in variants:
-            return False
-        variants.add(variant_key)
-    except TypeError:
-        pass
-    register_finalizer(session, callback)
-    return True
 
 
 def _require_b12x_kv_gather():
@@ -1029,65 +1004,58 @@ class PreparedDCPKVGather:
         self.handle = next(_KV_GATHER_HANDLES)
         _KV_GATHER_OWNERS[self.handle] = self
         has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
-        if session is not None and _dcp_kv_gather(runtime) and has_group:
-            from b12x.comm import pcie
-
-            buffers = _DeclarationBuffers(rt_device, examples=examples, prefix="dcp_kv_gather.")
-            g_idx = buffers.zeros((self.rows, self.topk), torch.int32)
-            g_idx.fill_(-1)
-            cache = buffers.zeros((1, self.local_page_records * self.record_bytes), torch.uint8)
-            pt = buffers.zeros((1, 1), torch.int32)
-            s_idx = buffers.zeros((self.rows, self.topk), torch.int32)
-            req_ids = buffers.zeros((self.rows,), torch.int32)
-            base_name = name or f"dcp_kv_gather.r{self.rows}.s{self.slot}"
-            common = dict(
-                global_indices=g_idx,
-                latent_cache=cache,
-                page_table=pt,
-                group_records=self.group_records,
-                local_page_records=self.local_page_records,
-                scratch_indices=s_idx,
-                slot=self.slot,
-                write_scratch_indices=True,
-            )
-            q_no_req = pcie.owner_query_from_runtime(
-                runtime, surface="DcpKvGather.gather", call=common
-            )
-            self.plan_no_req = pcie.owner_plan(q_no_req, runtime=runtime)
-            call_req = {**common, "request_ids": req_ids}
-            q_req = pcie.owner_query_from_runtime(
-                runtime, surface="DcpKvGather.gather", call=call_req
-            )
-            self.plan_req = pcie.owner_plan(q_req, runtime=runtime)
-            declare(
-                session,
-                (
-                    self.plan_no_req.request(
-                        name=f"{base_name}.no_req",
-                        prepare_call=lambda state, c=common: pcie.owner_prepared_call(state, **c),
-                        collective=pcie.owner_collective(runtime, key=f"{base_name}.no_req"),
-                    ),
-                    self.plan_req.request(
-                        name=f"{base_name}.req",
-                        prepare_call=lambda state, c=call_req: pcie.owner_prepared_call(state, **c),
-                        collective=pcie.owner_collective(runtime, key=f"{base_name}.req"),
-                    ),
-                ),
-                coordinator=coordinator,
-            )
-        elif rt_device.type == "cuda":
-            prepare_kernel = getattr(runtime, "prepare_kernel", None)
-            if callable(prepare_kernel):
-                _register_runtime_finalizer_once(
-                    session, runtime, ("kv_gather",), self._prepare_kernels
+        if _dcp_kv_gather(runtime):
+            if rt_device.type == "cuda" and (session is None or not has_group):
+                raise ValueError(
+                    "CUDA PreparedDCPKVGather requires a PreparationSession and an "
+                    "established process group on the runtime"
                 )
+            if session is not None and has_group:
+                from b12x.comm import pcie
 
-    def _prepare_kernels(self) -> None:
-        prepare_kernel = getattr(self.runtime, "prepare_kernel", None)
-        if not callable(prepare_kernel):
-            return
-        prepare_kernel(has_request_ids=False, write_scratch_indices=True)
-        prepare_kernel(has_request_ids=True, write_scratch_indices=True)
+                buffers = _DeclarationBuffers(rt_device, examples=examples, prefix="dcp_kv_gather.")
+                g_idx = buffers.zeros((self.rows, self.topk), torch.int32)
+                g_idx.fill_(-1)
+                cache = buffers.zeros((1, self.local_page_records * self.record_bytes), torch.uint8)
+                pt = buffers.zeros((1, 1), torch.int32)
+                s_idx = buffers.zeros((self.rows, self.topk), torch.int32)
+                req_ids = buffers.zeros((self.rows,), torch.int32)
+                base_name = name or f"dcp_kv_gather.r{self.rows}.s{self.slot}"
+                common = dict(
+                    global_indices=g_idx,
+                    latent_cache=cache,
+                    page_table=pt,
+                    group_records=self.group_records,
+                    local_page_records=self.local_page_records,
+                    scratch_indices=s_idx,
+                    slot=self.slot,
+                    write_scratch_indices=True,
+                )
+                q_no_req = pcie.owner_query_from_runtime(
+                    runtime, surface="DcpKvGather.gather", call=common
+                )
+                self.plan_no_req = pcie.owner_plan(q_no_req, runtime=runtime)
+                call_req = {**common, "request_ids": req_ids}
+                q_req = pcie.owner_query_from_runtime(
+                    runtime, surface="DcpKvGather.gather", call=call_req
+                )
+                self.plan_req = pcie.owner_plan(q_req, runtime=runtime)
+                declare(
+                    session,
+                    (
+                        self.plan_no_req.request(
+                            name=f"{base_name}.no_req",
+                            prepare_call=lambda state, c=common: pcie.owner_prepared_call(state, **c),
+                            collective=pcie.owner_collective(runtime, key=f"{base_name}.no_req"),
+                        ),
+                        self.plan_req.request(
+                            name=f"{base_name}.req",
+                            prepare_call=lambda state, c=call_req: pcie.owner_prepared_call(state, **c),
+                            collective=pcie.owner_collective(runtime, key=f"{base_name}.req"),
+                        ),
+                    ),
+                    coordinator=coordinator,
+                )
 
     def __call__(
         self,
@@ -1483,71 +1451,50 @@ class _DynamicReconOp:
         self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
         dev = torch.device(device)
         has_group = (getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)) is not None
-        if (
-            session is not None
-            and _dcp_kv_reconstruct(runtime)
-            and has_group
-            and dst_shape is not None
-        ):
-            from b12x.comm import pcie
+        if _dcp_kv_reconstruct(runtime):
+            if dev.type == "cuda" and (session is None or not has_group or dst_shape is None):
+                raise ValueError(
+                    "CUDA PreparedDCPKVReconstruct requires a PreparationSession, dst_shape, "
+                    "and an established process group on the runtime"
+                )
+            if session is not None and has_group and dst_shape is not None:
+                from b12x.comm import pcie
 
-            buffers = _DeclarationBuffers(dev, examples=examples, prefix="dcp_kv_recon.")
-            cache = buffers.zeros((1, self.local_page_bytes), torch.uint8)
-            pt = buffers.zeros((1, self.max_superpages), torch.int32)
-            dst = buffers.zeros(dst_shape, torch.uint8)
-            start_sp = buffers.zeros((1,), torch.int32)
-            end_sp = buffers.zeros((1,), torch.int32)
-            call = dict(
-                cache=cache,
-                page_table=pt,
-                dst=dst,
-                start_sp=start_sp,
-                end_sp=end_sp,
-                max_superpages=self.max_superpages,
-                local_page_bytes=self.local_page_bytes,
-                group_bytes=self.group_bytes,
-                planar_index=self.planar_index,
-            )
-            query = pcie.owner_query_from_runtime(
-                runtime, surface="DcpKvReconstruct.reconstruct", call=call
-            )
-            self.plan = pcie.owner_plan(query, runtime=runtime)
-            req_name = name or f"dcp_kv_reconstruct.planar_{int(self.planar_index)}"
-            declare(
-                session,
-                (
-                    self.plan.request(
-                        name=req_name,
-                        prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
-                        collective=pcie.owner_collective(runtime, key=req_name),
+                buffers = _DeclarationBuffers(dev, examples=examples, prefix="dcp_kv_recon.")
+                cache = buffers.zeros((1, self.local_page_bytes), torch.uint8)
+                pt = buffers.zeros((1, self.max_superpages), torch.int32)
+                dst = buffers.zeros(dst_shape, torch.uint8)
+                start_sp = buffers.zeros((1,), torch.int32)
+                end_sp = buffers.zeros((1,), torch.int32)
+                call = dict(
+                    cache=cache,
+                    page_table=pt,
+                    dst=dst,
+                    start_sp=start_sp,
+                    end_sp=end_sp,
+                    max_superpages=self.max_superpages,
+                    local_page_bytes=self.local_page_bytes,
+                    group_bytes=self.group_bytes,
+                    planar_index=self.planar_index,
+                )
+                query = pcie.owner_query_from_runtime(
+                    runtime, surface="DcpKvReconstruct.reconstruct", call=call
+                )
+                self.plan = pcie.owner_plan(query, runtime=runtime)
+                req_name = name or f"dcp_kv_reconstruct.planar_{int(self.planar_index)}"
+                declare(
+                    session,
+                    (
+                        self.plan.request(
+                            name=req_name,
+                            prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
+                            collective=pcie.owner_collective(runtime, key=req_name),
+                        ),
                     ),
-                ),
-                coordinator=coordinator,
-            )
-        elif dev.type == "cuda":
-            prepare_kernel = getattr(runtime, "prepare_kernel", None)
-            if callable(prepare_kernel):
-                _register_runtime_finalizer_once(
-                    session, runtime, ("dynamic_recon", self.planar_index), self._prepare_kernel
+                    coordinator=coordinator,
                 )
         self.handle = next(_DYNAMIC_RECON_HANDLES)
         _DYNAMIC_RECON_OWNERS[self.handle] = self
-
-    def _prepare_kernel(self) -> None:
-        prepare_kernel = getattr(self.runtime, "prepare_kernel", None)
-        if not callable(prepare_kernel):
-            return
-        try:
-            sig = inspect.signature(prepare_kernel)
-        except (TypeError, ValueError):
-            sig = None
-        if sig is not None and (
-            "planar_index" in sig.parameters
-            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        ):
-            prepare_kernel(planar_index=self.planar_index)
-        else:
-            prepare_kernel()
 
 
 class PreparedDCPKVReconstruct:

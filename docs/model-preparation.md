@@ -187,9 +187,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   retaining target checkpoint precision (`nvfp4`, `mxfp8`, or row-scaled `fp8`
   where supported).
 - **`--packed-prefill` (`PackedPrefillParameters`):** Opt-in text-only packed
-  multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048`) on
+  multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048` on
   `deepseek41`, `qwen38_dense`, `qwen35_dense`, `inkling2`, and
-  `inkling2_mini`.
+  `inkling2_mini`; `W_req` up to `512`, `P <= 4,096` on `mistral5`).
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
@@ -199,7 +199,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 21 recipes registered in
+All 26 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -209,7 +209,7 @@ architecture, quirks, and qualification status):
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
-| [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / Y (prefill) | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
+| [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-2b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / Y (prefill) | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_08b` (`qwen3.5-0.8b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / N | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
 | [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`) | 1*, 2*, 3, 4*, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
@@ -220,13 +220,17 @@ architecture, quirks, and qualification status):
 | [Inkling 2](models/inkling2.md) | `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`) | 1 | 1,048,576 (128) | 8 / 8192 / 7 packed (64, `dflash2`) | Y / N / N | `--packed-prefill`, `--expert-scale-compression`, `--online-mxfp8`, `--draft-*-quantization` |
 | [Inkling 2](models/inkling2.md) | `inkling2_parallax` (`inkling-2-small-parallax`) | 1 | 1,048,576 (64) | 32 / 8192 / 7 packed (256, b=32) | Y / N / N | SM103 GB300 single-GPU Parallax (`--draft-head-quantization`, `--markov-head-quantization`) |
 | [Nemotron](models/nemotron.md) | `nemotron_h` (`nemotron-bolt-24gb`, `nemotron-3.5-super-vl-nvfp4`) | 1 (Bolt), 1–2 (Super VL) | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--no-stream-overlap`, `--native-dense-activations` |
+| [Nemotron](models/nemotron.md) | `nemotron_parse` (`nemotron-3.5-parse`, `nemotron-parse`) | 1 | 16,384 (128) | 64 / 4096 / 1 rect (128) | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
 | [MiMo V2](models/mimo_v2.md) | `mimo_v2` (`mimo-v2.6-pro-mopd`, `mimo-v2.6-flash-mopd`, `mimo-v2.6-flash-rl`) | 2, 4, 8 (Pro); 2, 4 (Flash) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--native-dense-activations` |
 | [Step-5](models/step5.md) | `step5` (`step5-preview-nvfp4`) | 4, 8, 16 | 1,048,576 (128) | 32 / 4096 / 3 rect (128) | Y / Y / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [MiniMax M3](models/minimax_m3.md) | `minimax_m3` (`minimax-m3-1-flash`) | 4 | 1,048,576 (128) | 32 / 4096 / 5 packed (128, b=64) | Y / N / N | `--expert-scale-compression`, `--no-stream-overlap` |
-| [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations` |
+| [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations`, `--steering-sidecar` |
 | [Ergo](models/ergo.md) | `ergo_parallax` (`ergo-parallax`) | 1 | 1,048,576 (128) | 8 / 4096 / 7 packed (64, b=64) | N / Y / N | SM103 GB300 single-GPU Parallax (`--sm103-split-tier`, `--sm103-config`, `--sm103-split-scale-max-clamp-delta`, `--sm103-split-scale-max-clamped-scales`, `--native-dense-activations`) |
-| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | Y (26B/31B) / Y / N | `--native-dense-activations` |
-| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
-| [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`) | 1, 2, 4 | 1,048,576 (64) | 8 / 4096 / 3 rect (64) | Y / N / N | `--native-dense-activations`, `--no-stream-overlap` |
+| [Gemma 4 & Muse](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | Y (26B/31B) / Y / N | `--native-dense-activations` |
+| [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`) | 1, 2 | 262,144 (128; up to 1M) | 4 / 2048 / 7 packed (64, b=16, `dflash2`) | Y / Y / N | `--kv-cache-dtype`, `--language-model-only`, `--native-dense-activations` |
+| [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
+| [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash) | 1,048,576 (64; 128/256/512 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--packed-prefill`, `--mixed-prefill`, `--enable-offload`, `--gdp-quantization`, `--draft-head-quantization`, `--mtp-overlay`, `--mtp-local-window`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
+| [Dots.OCR](models/dots_ocr.md) | `dots_ocr` (`dots-ocr`) | 1 | 16,384 (128) | 32 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--language-model-only`, `--image-concurrency`, `--native-dense-activations` |
+| [OvisOCR3](models/ovis_ocr3.md) | `ovis_ocr3` (`ovis-ocr3`) | 1 | 32,768 (128) | 64 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
 
-`*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1); EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.
+`*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1), and `mistral5` (`nemochonk-flash`) TP1/TP2 require `--enable-offload`; EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

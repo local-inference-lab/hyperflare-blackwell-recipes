@@ -5,20 +5,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+import sys
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     _aligned_range,
     prepare_experts_weights,
     quantize_bf16_linear_as_mxfp8,
+    transient_storage_context,
 )
 from ignition.preparation.checkpoint import (
     CheckpointError,
@@ -37,11 +40,21 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import DSAConfig, FusedBlockSpec, Mistral5Config
+from .localspark import (
+    LOCALSPARK_HEAD_DIM,
+    LOCALSPARK_NUM_HEADS,
+    LOCALSPARK_RANK,
+    GlobalKVTapWeights,
+)
 from .mlp import UngatedMLPWeights
 
 if TYPE_CHECKING:
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from b12x.moe.fused_moe import PreparedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        OffloadedLayerScales,
+        TieredExpertExtentPacker,
+    )
 
 _VISION_PREFIXES = (
     "vision_encoder.",
@@ -319,10 +332,10 @@ class LatentMoEWeights:
     shortcut_norm: torch.Tensor | None
     gate: torch.Tensor
     router_biases: torch.Tensor | None
-    routed_expert_down_proj: torch.Tensor
+    routed_expert_down_proj: MXFP8LinearWeight | torch.Tensor
     routed_expert_norm: torch.Tensor
-    routed_expert_up_proj: torch.Tensor
-    experts: PreparedExperts | RoutedMXFP4Weights
+    routed_expert_up_proj: MXFP8LinearWeight | torch.Tensor
+    experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
 
 
@@ -350,6 +363,7 @@ class BlockWeights:
     "ffn_norm",
     "ffn",
     "draft_head",
+    "global_kv_tap",
 ))
 @dataclass(frozen=True)
 class MTPWeights:
@@ -365,19 +379,42 @@ class MTPWeights:
     ffn: LatentMoEWeights | UngatedMLPWeights
     # Optional quantized proposal vocabulary head; None reuses target BF16 lm_head.
     draft_head: object | None = None
+    # Optional LocalSpark GlobalKVTap 7-tensor read-only cross-attention bridge.
+    global_kv_tap: GlobalKVTapWeights | None = None
 
 
-def _quantize_draft_head(lm_head: torch.Tensor, fmt: str | None) -> object | None:
+def _quantize_draft_head(
+    lm_head: torch.Tensor,
+    fmt: str | None,
+    *,
+    norm_weight: torch.Tensor | None = None,
+) -> object | None:
     """Quantize a rank-local BF16 vocabulary head shard for MTP draft proposals."""
     if fmt is None:
         return None
-    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+    from hyperflare_recipes.components.vocabulary import (
+        mxfp8_draft_head,
+        norm_channel_importance,
+        nvfp4_draft_head,
+    )
 
     if fmt == "nvfp4":
-        return nvfp4_draft_head(lm_head)
+        importance = None if norm_weight is None else norm_channel_importance(norm_weight)
+        return nvfp4_draft_head(lm_head, channel_importance=importance)
     if fmt == "mxfp8":
         return mxfp8_draft_head(lm_head)
     raise ValueError(f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {fmt!r}")
+
+
+class HostWeightRegion(Protocol):
+    """Mapped host-memory allocation exposing paired CPU and CUDA views."""
+
+    host_view: torch.Tensor
+    device_view: torch.Tensor
+    nbytes: int
+
+
+HostWeightAllocator = Callable[[str, tuple[int, ...], torch.dtype], HostWeightRegion]
 
 
 @dataclass(frozen=True)
@@ -393,6 +430,8 @@ class Mistral5Weights:
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
+    steering: SteeringSidecarV2 | None = None
+    mapped_host_bytes: int = 0
 
     @classmethod
     def load(
@@ -405,6 +444,12 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        steering_sidecar: str | Path | None = None,
+        tiered_packer: TieredExpertExtentPacker | None = None,
+        host_allocator: HostWeightAllocator | None = None,
+        mtp_overlay: str | Path | None = None,
+        load_mtp_indexer: bool = True,
+        core_storage=None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -422,28 +467,77 @@ class Mistral5Weights:
             device,
             shard=shard,
             include_mtp=include_mtp,
+            host_allocator=host_allocator,
+            mtp_overlay=mtp_overlay,
+            load_mtp_indexer=load_mtp_indexer,
             progress=progress,
         ) as loader:
-            embedding = loader.load_embeddings()
-            readout_logit, norm = loader.load_readout()
-            lm_head = loader.load_lm_head()
-            blocks = tuple(
-                loader.load_block(
-                    block.block_idx,
-                    prepare_b12x=prepare_b12x_moe,
-                    gdp_quantization=gdp_quantization,
-                )
-                for block in manifest.config.blocks
+            with transient_storage_context(core_storage):
+                embedding = loader.load_embeddings()
+                readout_logit, norm = loader.load_readout()
+                lm_head = loader.load_lm_head()
+            # Group 4 MoE blocks per transient scope to bound repacking scratch without per-block MemPool churn.
+            block_groups: list[list[FusedBlockSpec]] = []
+            current_group: list[FusedBlockSpec] = []
+            moe_in_group = 0
+            for block in manifest.config.blocks:
+                current_group.append(block)
+                if block.is_moe:
+                    moe_in_group += 1
+                    if moe_in_group >= 4:
+                        block_groups.append(current_group)
+                        current_group = []
+                        moe_in_group = 0
+            if current_group:
+                block_groups.append(current_group)
+            loaded_blocks: list[BlockWeights] = []
+            moe_layer_idx = 0
+            for block_group in block_groups:
+                with transient_storage_context(core_storage):
+                    for block in block_group:
+                        loaded_blocks.append(
+                            loader.load_block(
+                                block.block_idx,
+                                prepare_b12x=prepare_b12x_moe,
+                                gdp_quantization=gdp_quantization,
+                                tiered_packer=tiered_packer if block.is_moe else None,
+                                moe_layer_idx=moe_layer_idx if block.is_moe else None,
+                            )
+                        )
+                        if block.is_moe:
+                            moe_layer_idx += 1
+            blocks = tuple(loaded_blocks)
+            if load_mtp:
+                with transient_storage_context(core_storage):
+                    mtp = loader.load_mtp(
+                        0,
+                        prepare_b12x=prepare_b12x_moe,
+                        tiered_packer=tiered_packer if (manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
+                        moe_layer_idx=moe_layer_idx if (tiered_packer is not None and manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
+                        load_indexer=load_mtp_indexer,
+                    )
+                    if draft_head_quantization is not None:
+                        mtp = replace(
+                            mtp,
+                            draft_head=_quantize_draft_head(
+                                lm_head,
+                                draft_head_quantization,
+                                norm_weight=mtp.norm,
+                            ),
+                        )
+            else:
+                mtp = None
+        steering = (
+            SteeringSidecarV2.load(
+                steering_sidecar,
+                torch.device(device),
+                hidden_size=manifest.config.dim,
+                layer_count=len(manifest.config.blocks),
+                label="Mistral 5",
             )
-            mtp = (
-                loader.load_mtp(
-                    0,
-                    prepare_b12x=prepare_b12x_moe,
-                    draft_head=_quantize_draft_head(lm_head, draft_head_quantization),
-                )
-                if load_mtp
-                else None
-            )
+            if steering_sidecar is not None
+            else None
+        )
         return cls(
             config=manifest.config,
             shard=shard,
@@ -454,6 +548,8 @@ class Mistral5Weights:
             blocks=blocks,
             mtp=mtp,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            steering=steering,
+            mapped_host_bytes=loader.mapped_host_bytes,
         )
 
 
@@ -513,6 +609,19 @@ def planned_shard_shapes(
     }
 
 
+_ALLOWED_EXTRA_MTP_OVERLAY_KEYS: frozenset[str] = frozenset(
+    (
+        "mtp_layers.0.global_kv_tap.in_norm.weight",
+        "mtp_layers.0.global_kv_tap.q_down.weight",
+        "mtp_layers.0.global_kv_tap.q_norm.weight",
+        "mtp_layers.0.global_kv_tap.q_up.weight",
+        "mtp_layers.0.global_kv_tap.attn_sink",
+        "mtp_layers.0.global_kv_tap.o_down.weight",
+        "mtp_layers.0.global_kv_tap.o_up.weight",
+    )
+)
+
+
 class Mistral5WeightLoader(DirectWeightLoader):
     """Streaming safetensors loader for Mistral 5 supporting TP1, TP2, and TP4.
 
@@ -533,6 +642,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
         include_mtp: bool = True,
         include_vision: bool = False,
         validate_scales: bool = True,
+        host_allocator: HostWeightAllocator | None = None,
+        mtp_overlay: str | Path | None = None,
+        load_mtp_indexer: bool = True,
         progress=None,
     ) -> None:
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
@@ -542,6 +654,139 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self.include_mtp = bool(include_mtp)
         self.include_vision = bool(include_vision)
         self.validate_scales = bool(validate_scales)
+        self.host_allocator: HostWeightAllocator | None = host_allocator
+        self.mapped_host_bytes: int = 0
+        if mtp_overlay is not None and not self.include_mtp:
+            raise ValueError("mtp_overlay requires include_mtp=True")
+        self.mtp_overlay = None if mtp_overlay is None else Path(mtp_overlay).expanduser().resolve()
+        self.load_mtp_indexer = bool(load_mtp_indexer)
+        self._overlay_keys: set[str] = set()
+        self._overlay_storage_ptrs: set[int] = set()
+        self._overlay_copied_bytes: int = 0
+
+    def __enter__(self):
+        super().__enter__()
+        self._overlay_keys.clear()
+        self._overlay_storage_ptrs.clear()
+        self._overlay_copied_bytes = 0
+        if self.mtp_overlay is not None:
+            try:
+                from safetensors import safe_open
+
+                with safe_open(str(self.mtp_overlay), framework="pt", device="cpu") as handle:
+                    overlay_keys = set(handle.keys())
+                    non_mtp = sorted(k for k in overlay_keys if not k.startswith("mtp_"))
+                    if non_mtp:
+                        raise ValueError(
+                            f"MTP overlay {self.mtp_overlay} contains non-MTP keys: {non_mtp[:5]}"
+                        )
+                    unknown = sorted(
+                        k
+                        for k in overlay_keys
+                        if k not in self._sources and k not in _ALLOWED_EXTRA_MTP_OVERLAY_KEYS
+                    )
+                    if unknown:
+                        raise ValueError(
+                            f"MTP overlay {self.mtp_overlay} contains unrecognized MTP keys: {unknown[:5]}"
+                        )
+                    scale_suffixes = (".qscale_weight", ".weight_scale")
+                    for k in sorted(overlay_keys):
+                        if k.endswith(".weight"):
+                            prefix = k[: -len(".weight")]
+                            for suf in scale_suffixes:
+                                scale_key = f"{prefix}{suf}"
+                                if scale_key in self._sources and scale_key not in overlay_keys:
+                                    raise ValueError(
+                                        f"MTP overlay {self.mtp_overlay} overrides {k!r} without matching "
+                                        f"{scale_key!r}; checkpoint block scales would be stale"
+                                    )
+                        else:
+                            for suf in scale_suffixes:
+                                if k.endswith(suf):
+                                    weight_key = f"{k[: -len(suf)]}.weight"
+                                    if weight_key in self._sources and weight_key not in overlay_keys:
+                                        raise ValueError(
+                                            f"MTP overlay {self.mtp_overlay} overrides {k!r} without matching "
+                                            f"{weight_key!r}; checkpoint weights and block scales would be mismatched"
+                                        )
+                    for k in sorted(overlay_keys):
+                        if not self.load_mtp_indexer and ".attention.indexer." in k:
+                            continue
+                        tensor = handle.get_tensor(k)
+                        if k in self._sources:
+                            base_src = self._sources[k]
+                            if tuple(tensor.shape) != tuple(base_src.shape):
+                                raise ValueError(
+                                    f"MTP overlay {self.mtp_overlay} key {k!r} has shape {tuple(tensor.shape)}, "
+                                    f"expected checkpoint shape {tuple(base_src.shape)}"
+                                )
+                            if tensor.dtype != base_src.dtype:
+                                raise ValueError(
+                                    f"MTP overlay {self.mtp_overlay} key {k!r} has dtype {tensor.dtype}, "
+                                    f"expected checkpoint dtype {base_src.dtype}"
+                                )
+                        tensor = tensor.contiguous()
+                        self._sources[k] = tensor
+                        self._overlay_keys.add(k)
+                        self._overlay_storage_ptrs.add(tensor.untyped_storage().data_ptr())
+            except BaseException:
+                self._overlay_keys.clear()
+                self._overlay_storage_ptrs.clear()
+                self._overlay_copied_bytes = 0
+                super().__exit__(*sys.exc_info())
+                raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self._overlay_keys.clear()
+            self._overlay_storage_ptrs.clear()
+            self._overlay_copied_bytes = 0
+
+    def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+        self._require_open()
+        source = self._sources[name]
+        if extent is not None:
+            source = source[extent]
+        empty = torch.empty if temporary else persistent_empty
+        target = empty(source.shape, dtype=source.dtype if dtype is None else dtype, device=self.device)
+        self._copy(target, source)
+        if name not in self._overlay_keys:
+            from ignition.preparation import provenance
+
+            provenance.record(
+                target,
+                tensor_name=name,
+                ranges=provenance.ranges_of(extent, self._sources[name].shape),
+                packing=str(target.dtype).removeprefix("torch."),
+            )
+        return target
+
+    def _copy(self, destination, source, *, numeric=True):
+        if (
+            self._overlay_keys
+            and isinstance(source, torch.Tensor)
+            and source.device.type == "cpu"
+            and source.untyped_storage().data_ptr() in self._overlay_storage_ptrs
+        ):
+            if tuple(source.shape) != tuple(destination.shape):
+                raise ValueError(
+                    f"Weight copy shape mismatch: source {tuple(source.shape)} != "
+                    f"destination {tuple(destination.shape)}"
+                )
+            src_cpu = source if source.dtype == destination.dtype else source.to(dtype=destination.dtype)
+            destination.copy_(src_cpu)
+            if numeric:
+                record_numeric_tensor(destination)
+            self._overlay_copied_bytes += destination.numel() * destination.element_size()
+            if self._display is not None:
+                self._display.update(self._session.payload_bytes + self._overlay_copied_bytes)
+            return
+        super()._copy(destination, source, numeric=numeric)
+        if self._display is not None and self._overlay_copied_bytes:
+            self._display.update(self._session.payload_bytes + self._overlay_copied_bytes)
 
     @property
     def quantization(self) -> Mapping[str, Any]:
@@ -702,6 +947,37 @@ class Mistral5WeightLoader(DirectWeightLoader):
         )
 
     def load_embeddings(self, *, temporary: bool = False) -> torch.Tensor:
+        if self.host_allocator is not None and not temporary:
+            from ignition.preparation import provenance
+
+            name = "tok_embeddings.weight"
+            entry = self.manifest.tensors[name]
+            shard_path = self.manifest.snapshot / entry.shard
+            if shard_path.is_file():
+                from safetensors import safe_open
+
+                with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+                    cpu_tensor = handle.get_tensor(name)
+                region = self.host_allocator(name, tuple(cpu_tensor.shape), cpu_tensor.dtype)
+                region.host_view.copy_(cpu_tensor)
+                del cpu_tensor
+                dest = region.device_view
+                record_numeric_tensor(dest)
+            else:
+                self._require_open()
+                source = self._sources[name]
+                region = self.host_allocator(name, tuple(source.shape), source.dtype)
+                dest = region.device_view
+                self._copy(dest, source)
+                self._session.flush()
+            provenance.record(
+                dest,
+                tensor_name=name,
+                ranges=provenance.ranges_of(None, tuple(dest.shape)),
+                packing=str(dest.dtype).removeprefix("torch."),
+            )
+            self.mapped_host_bytes += int(region.nbytes)
+            return dest
         return self.load_tensor("tok_embeddings.weight", temporary=temporary)
 
     def load_readout(self, *, temporary: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
@@ -724,7 +1000,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
         When ``quantize_mxfp8=True``, dynamically quantizes ``wqkv_gate`` and ``wo`` to
         packed MXFP8 while keeping ``w_decay_beta``, ``conv1d``, ``A_log``, ``dt_bias``,
-        and ``o_norm`` in native BF16/FP32.
+        and ``o_norm`` in native BF16/FP32. Requires 128-aligned rank-local dimensions.
         """
         gdp = self.config.gdp
         attn = f"{prefix}.attention"
@@ -736,6 +1012,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
         v_range = self.shard.partition(gdp.v_dim, alignment=gdp.num_householder * gdp.v_head_dim)
         o_range = self.shard.partition(gdp.output_dim, alignment=gdp.v_head_dim)
         beta_range = self.shard.partition(gdp.beta_dim, alignment=gdp.num_householder)
+
+        local_qkv_rows = (
+            (q_range[1] - q_range[0])
+            + (k_range[1] - k_range[0])
+            + (v_range[1] - v_range[0])
+            + (o_range[1] - o_range[0])
+        )
+        local_o_cols = o_range[1] - o_range[0]
+        if quantize_mxfp8 and (self.config.dim % 128 != 0 or local_qkv_rows % 128 != 0 or local_o_cols % 128 != 0):
+            raise ValueError(
+                "GDP MXFP8 quantization requires 128-aligned per-rank dimensions "
+                f"(dim={self.config.dim}, wqkv_gate_rows={local_qkv_rows}, wo_cols={local_o_cols} "
+                f"at TP{self.shard.world_size})"
+            )
 
         if quantize_mxfp8:
             alloc = None if temporary else persistent_empty
@@ -830,7 +1120,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         dsa: DSAConfig,
         temporary: bool = False,
     ) -> SparseMQAWeights:
-        """Load Sparse MQA weights (Q/O sharded by ``16/tp``, single KV head and DSA replicated)."""
+        """Load Sparse MQA weights (Q/O sharded by ``n_heads / tp``, single KV head and DSA replicated)."""
         attn = f"{prefix}.attention"
         head_dim = self.config.head_dim
         q_range = self.shard.partition(self.config.n_heads * head_dim, alignment=head_dim)
@@ -861,7 +1151,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         intermediate_size: int | None = None,
         temporary: bool = False,
     ) -> UngatedMLPWeights:
-        """Load rank-local MXFP8 weights for a dense FFN or shared expert."""
+        """Load rank-local MXFP8 or BF16 weights for a dense FFN or shared expert."""
         inter = self.config.hidden_dim if intermediate_size is None else intermediate_size
         inter_range = self.shard.partition(inter, alignment=32)
         base = f"{prefix}.{subpath}"
@@ -965,6 +1255,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
         with_shortcut: bool,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        tiered_packer: TieredExpertExtentPacker | None = None,
+        moe_layer_idx: int | None = None,
         temporary: bool = False,
     ) -> LatentMoEWeights:
         """Load one shortcut latent MoE layer (router, latent projs, MXFP4 experts, shared expert)."""
@@ -993,12 +1285,28 @@ class Mistral5WeightLoader(DirectWeightLoader):
             intermediate_size=self.config.moe.shared_intermediate_dim,
             temporary=temporary,
         )
-        experts = self.load_routed_experts(
-            prefix,
-            expert_ids=expert_ids,
-            prepare_b12x=prepare_b12x,
-            temporary=temporary,
-        )
+        if tiered_packer is not None:
+            if moe_layer_idx is None:
+                raise ValueError("tiered_packer requires moe_layer_idx")
+            if not prepare_b12x:
+                raise ValueError("tiered_packer requires prepare_b12x=True")
+            experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales = tiered_packer.load_or_ingest(
+                moe_layer_idx,
+                lambda: self.load_routed_experts(
+                    prefix,
+                    expert_ids=expert_ids,
+                    prepare_b12x=True,
+                    temporary=True,
+                ),
+                device=self.device,
+            )
+        else:
+            experts = self.load_routed_experts(
+                prefix,
+                expert_ids=expert_ids,
+                prepare_b12x=prepare_b12x,
+                temporary=temporary,
+            )
         return LatentMoEWeights(
             shortcut_read_logit=shortcut_read_logit,
             shortcut_norm=shortcut_norm,
@@ -1018,6 +1326,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
         gdp_quantization: str | None = None,
+        tiered_packer: TieredExpertExtentPacker | None = None,
+        moe_layer_idx: int | None = None,
         temporary: bool = False,
     ) -> BlockWeights:
         """Load one complete fused decoder block (mixer + optional dense FFN or shortcut MoE)."""
@@ -1055,6 +1365,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
                     with_shortcut=spec.has_shortcut_moe,
                     expert_ids=expert_ids,
                     prepare_b12x=prepare_b12x,
+                    tiered_packer=tiered_packer,
+                    moe_layer_idx=moe_layer_idx,
                     temporary=temporary,
                 )
         return BlockWeights(
@@ -1067,13 +1379,61 @@ class Mistral5WeightLoader(DirectWeightLoader):
             ffn=ffn,
         )
 
+    def load_global_kv_tap(
+        self,
+        prefix: str = "mtp_layers.0.global_kv_tap",
+        *,
+        temporary: bool = False,
+    ) -> GlobalKVTapWeights | None:
+        """Load optional replicated 7-tensor LocalSpark GlobalKVTap weights when present."""
+        dim = self.config.dim
+        q_dim = LOCALSPARK_NUM_HEADS * LOCALSPARK_HEAD_DIM
+        expected_shapes = {
+            f"{prefix}.in_norm.weight": (dim,),
+            f"{prefix}.q_down.weight": (LOCALSPARK_RANK, dim),
+            f"{prefix}.q_norm.weight": (LOCALSPARK_RANK,),
+            f"{prefix}.q_up.weight": (q_dim, LOCALSPARK_RANK),
+            f"{prefix}.attn_sink": (LOCALSPARK_NUM_HEADS,),
+            f"{prefix}.o_down.weight": (LOCALSPARK_RANK, q_dim),
+            f"{prefix}.o_up.weight": (dim, LOCALSPARK_RANK),
+        }
+        prefixed_keys = sorted(k for k in self._sources if k.startswith(f"{prefix}."))
+        if not prefixed_keys:
+            return None
+        unexpected = [k for k in prefixed_keys if k not in expected_shapes]
+        if unexpected:
+            raise ValueError(f"Unexpected GlobalKVTap keys under {prefix!r}: {unexpected}")
+        missing = [k for k in expected_shapes if k not in self._sources]
+        if missing:
+            raise ValueError(f"Incomplete GlobalKVTap tensor set under {prefix!r}; missing: {missing}")
+        for key, exp_shape in expected_shapes.items():
+            src = self._sources[key]
+            actual_shape = tuple(src.shape)
+            if actual_shape != exp_shape:
+                raise ValueError(f"{key}: expected shape {exp_shape}, got {actual_shape}")
+            if not src.is_floating_point():
+                raise ValueError(f"{key}: expected floating-point tensor, got {src.dtype}")
+
+        return GlobalKVTapWeights(
+            in_norm=self.load_tensor(f"{prefix}.in_norm.weight", dtype=torch.float32, temporary=temporary),
+            q_down=self.load_tensor(f"{prefix}.q_down.weight", dtype=torch.bfloat16, temporary=temporary),
+            q_norm=self.load_tensor(f"{prefix}.q_norm.weight", dtype=torch.float32, temporary=temporary),
+            q_up=self.load_tensor(f"{prefix}.q_up.weight", dtype=torch.bfloat16, temporary=temporary),
+            attn_sink=self.load_tensor(f"{prefix}.attn_sink", dtype=torch.float32, temporary=temporary),
+            o_down=self.load_tensor(f"{prefix}.o_down.weight", dtype=torch.bfloat16, temporary=temporary),
+            o_up=self.load_tensor(f"{prefix}.o_up.weight", dtype=torch.bfloat16, temporary=temporary),
+        )
+
     def load_mtp(
         self,
         layer_idx: int = 0,
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        tiered_packer: TieredExpertExtentPacker | None = None,
+        moe_layer_idx: int | None = None,
         draft_head: object | None = None,
+        load_indexer: bool = True,
         temporary: bool = False,
     ) -> MTPWeights:
         """Load the 1-layer Mistral 5 MTP drafter weights."""
@@ -1099,7 +1459,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         lp = f"mtp_layers.{layer_idx}"
         mtp_dsa = mtp.dsa if mtp.dsa is not None else self.config.dsa
         attention_norm = self.load_tensor(f"{lp}.attention_norm.weight", temporary=temporary)
-        attention = self.load_sparse_mqa(lp, has_indexer=True, dsa=mtp_dsa, temporary=temporary)
+        attention = self.load_sparse_mqa(lp, has_indexer=load_indexer, dsa=mtp_dsa, temporary=temporary)
         ffn_norm = self.load_tensor(f"{lp}.ffn_norm.weight", temporary=temporary)
         if mtp.is_moe:
             ffn: LatentMoEWeights | UngatedMLPWeights = self.load_latent_moe(
@@ -1108,10 +1468,13 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 with_shortcut=mtp.shortcut_moe,
                 expert_ids=expert_ids,
                 prepare_b12x=prepare_b12x,
+                tiered_packer=tiered_packer,
+                moe_layer_idx=moe_layer_idx,
                 temporary=temporary,
             )
         else:
             ffn = self.load_dense_ffn(lp, subpath="ffn.ffn", temporary=temporary)
+        global_kv_tap = self.load_global_kv_tap(f"{lp}.global_kv_tap", temporary=temporary)
         return MTPWeights(
             norm_e=norm_e,
             norm_h=norm_h,
@@ -1122,4 +1485,5 @@ class Mistral5WeightLoader(DirectWeightLoader):
             ffn_norm=ffn_norm,
             ffn=ffn,
             draft_head=draft_head,
+            global_kv_tap=global_kv_tap,
         )

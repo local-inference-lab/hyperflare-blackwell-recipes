@@ -45,6 +45,7 @@ from hyperflare_recipes.components.linear import (
     BatchedUnquantizedProjection,
     QuantizedProjection,
     UnquantizedProjection,
+    ensure_persistent_flags,
 )
 from hyperflare_recipes.components.mla_norm_quant import (
     PreparedMLANormQuant,
@@ -2475,6 +2476,7 @@ class IndexSideChain:
                 query_low, vals, sc, gain, attention.index_query.activation_scale, kind,
                 index_query, workspace, attention.index_query.plan.handle, angles,
                 128, 64, torch.cuda.current_stream(source.device),
+                flags=getattr(attention.index_query, "persistent_flags", None),
             )
         else:
             iq_bases = tuple(shared_bases) if shared_bases else (tuple(bases) if bases else None)
@@ -3422,7 +3424,8 @@ class PreparedAttention:
             )
         )
         mg_q_angles = bool(
-            mla_mode == "extend"
+            not self.fused_mxfp8_wo
+            and mla_mode == "extend"
             and query_buf.shape[1] == 64
             and self.angles is not None
             and supports_prefill_mg_q_angles()
@@ -3553,6 +3556,31 @@ class PreparedAttention:
             self.index_weight.functional(session=session)
             for selector in self.selectors:
                 selector.functional(session=session)
+        self.wo_l2_prefetch = None
+        if (
+            dec is not None
+            and getattr(dec, "roce_l2_prefetch", False)
+            and mode in ("decode", "verify", "draft")
+            and 1 <= tokens <= 16
+            and not sharded
+            and not self.row_shard_attention
+            and device.type == "cuda"
+        ):
+            from hyperflare_recipes.components._l2_prefetch_cute import (
+                PreparedL2Prefetch,
+                extract_wo_prefetch_tensors,
+            )
+
+            if self.output_projection is not None and not self.external_tail:
+                wo_pf = PreparedL2Prefetch(
+                    extract_wo_prefetch_tensors(output_weight),
+                    device=device,
+                    max_ns=10_000,
+                    purpose="ds41-l2-prefetch",
+                    session=session,
+                )
+                if wo_pf.active:
+                    self.wo_l2_prefetch = wo_pf
         if self.owns_window_metadata:
             self.window_metadata.functional()
         if (self.pinned_qproj or self.pinned_mid_qkv) and mode in ("decode", "verify", "draft"):
@@ -3609,7 +3637,10 @@ class PreparedAttention:
                 and self.concurrent_query is None and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)
                 and q_b.encoded is None and q_b.encoded_layout is None):
-            self.q_b_fused_rope = register_tc_gemv_rope(q_b.plan, head_dim=512, rope_dim=64)
+            ensure_persistent_flags(q_b)
+            self.q_b_fused_rope = register_tc_gemv_rope(
+                q_b.plan, head_dim=512, rope_dim=64
+            )
         if (not self.q_b_fused_rope and not self.mla_fused_q_rope
                 and self.concurrent_query is None and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)):
@@ -3620,8 +3651,11 @@ class PreparedAttention:
                 and (self.concurrent_query is None or not self.concurrent_query.has_indexer)
                 and self.index_angles is not None and self.index_angles.split
                 and self.index_query.encoded is None and self.index_query.encoded_layout is None):
+            ensure_persistent_flags(self.index_query)
             self.index_query_fused_rope = register_tc_gemv_rope(
-                self.index_query.plan, head_dim=128, rope_dim=64,
+                self.index_query.plan,
+                head_dim=128,
+                rope_dim=64,
             )
         if (not self.index_query_fused_rope and self.selectors
                 and (self.concurrent_query is None or not self.concurrent_query.has_indexer)
@@ -4998,7 +5032,9 @@ class PreparedAttention:
             if self.split_swa_h24
             else {}
         )
+        wo_pf = getattr(self, "wo_l2_prefetch", None)
         if self.dfly_indexed:
+            wo_pf_token = None if wo_pf is None else wo_pf.start(query)
             attended = self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected, indexed_lengths=candidates,
@@ -5006,6 +5042,8 @@ class PreparedAttention:
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 **split_swa_kw,
             )
+            if wo_pf_token is not None:
+                wo_pf.finish(wo_pf_token, query, (attended,))
             output = self.output_projection(
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
@@ -5022,6 +5060,7 @@ class PreparedAttention:
             )
         elif getattr(self, "mla_fuses_mxfp8_wo", False) and not self.external_tail:
             wo_scratch = self.output_projection.allocate_scratch(query.device)
+            wo_pf_token = None if wo_pf is None else wo_pf.start(query)
             self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected if self.ratio else None,
@@ -5034,9 +5073,12 @@ class PreparedAttention:
                 wo_handle=self.output_projection.plan.handle,
                 inv_rope_angles=layer_angles,
             )
+            if wo_pf_token is not None:
+                wo_pf.finish(wo_pf_token, query, (wo_scratch,))
             attended = None
             output = self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
         else:
+            wo_pf_token = None if (wo_pf is None or self.external_tail) else wo_pf.start(query)
             attended = self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected if self.ratio else None,
@@ -5057,6 +5099,8 @@ class PreparedAttention:
                     query_encoded_bases=encoded_bases, selected=obs_selected, attended=attended,
                 )
                 return attended, record, (selected, candidates, candidate_counts), observations
+            if wo_pf_token is not None:
+                wo_pf.finish(wo_pf_token, query, (attended,))
             output = self.output_projection(
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),

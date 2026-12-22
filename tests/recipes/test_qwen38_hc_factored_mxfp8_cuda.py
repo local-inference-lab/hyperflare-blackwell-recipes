@@ -91,10 +91,11 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
     assert len(nn_spec) == 6 and not callable(nn_spec[0])
     from b12x._lib.utils.device import get_active_sm_count
 
-    if rows < 1024 or get_active_sm_count(device) < 48:
-        assert "N_PROD" not in nn_spec[1]
+    min_pc_sms = 4 if rank == 320 else 3
+    if rows < 1024 or get_active_sm_count(device) < min_pc_sms:
+        assert "PROD_NUM" not in nn_spec[1]
         assert nn_spec[3]["BM"] == 8
-    elif "N_PROD" in nn_spec[1]:
+    elif "PROD_NUM" in nn_spec[1]:
         assert nn_spec[1].get("launch_cooperative_grid") is True
         assert nn_spec[3]["BM"] == 1
     else:
@@ -272,10 +273,11 @@ def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, ran
     )
     from b12x._lib.utils.device import get_active_sm_count
 
-    if get_active_sm_count(device) < 48:
-        assert "N_PROD" not in nn_spec[1]
+    min_pc_sms = 4 if rank == 320 else 3
+    if get_active_sm_count(device) < min_pc_sms:
+        assert "PROD_NUM" not in nn_spec[1]
         assert nn_spec[3]["BM"] == 8
-    elif "N_PROD" in nn_spec[1]:
+    elif "PROD_NUM" in nn_spec[1]:
         assert nn_spec[1].get("launch_cooperative_grid") is True
         assert nn_spec[3]["BM"] == 1
     else:
@@ -1241,8 +1243,9 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
     from ignition.preparation.compilation import compile_forward
 
     device = _require_sm121(rank)
-    if get_active_sm_count(device) < 48:
-        pytest.skip("SM121 cooperative producer-consumer combine-down requires >= 48 active SMs")
+    min_pc_sms = 4 if rank == 320 else 3
+    if get_active_sm_count(device) < min_pc_sms:
+        pytest.skip(f"SM121 cooperative producer-consumer combine-down requires >= {min_pc_sms} active SMs")
 
     torch.manual_seed(101 + hidden + rows + int(has_next_injection) + int(fuse_mlp))
     streams = 4
@@ -1274,7 +1277,7 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
         state, block, inj, gain, down_w, comb_d, bot_d,
         eps=eps, has_next_injection=has_next_injection, fuse_mlp=fuse_mlp,
     )
-    assert "N_PROD" in nn_spec[1], (
+    assert "PROD_NUM" in nn_spec[1], (
         f"expected cooperative PC path on SM121 with active_sms={get_active_sm_count(device)} "
         f"(rows={rows}, hidden={hidden}, rank={rank})"
     )
@@ -1349,10 +1352,11 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
         with torch.cuda.graph(graph):
             compiled()
     torch.cuda.synchronize(device)
-    assert sm_tracker["min_compute_sms"] >= 48
+    expected_min_sms = 1 + nn_spec[1]["N_SPLIT"]
+    assert sm_tracker["min_compute_sms"] == expected_min_sms
 
     # Verify the captured CUDA Graph preserves CU_LAUNCH_ATTRIBUTE_COOPERATIVE == 1 on the PC kernel node,
-    # registers cooperative_grid_policy == "fixed" on that exact CUfunction handle, and introduces no
+    # registers cooperative_grid_policy == "clamp_largest_axis" on that exact CUfunction handle, and introduces no
     # snapshot copy from Inductor mutation fallback.
     raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
     err, _empty, count = cuda_drv.cuGraphGetNodes(raw_graph)
@@ -1375,8 +1379,8 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
             if err_a == cuda_drv.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1:
                 coop_funcs.append(int(params.func))
     assert len(coop_funcs) == 1, f"expected 1 cooperative kernel node, got {len(coop_funcs)} ({kernel_names})"
-    assert policy_tracker.get(coop_funcs[0]) == "fixed", (
-        f"expected cooperative_grid_policy 'fixed' for handle {coop_funcs[0]:#x}, got {policy_tracker!r}"
+    assert policy_tracker.get(coop_funcs[0]) == "clamp_largest_axis", (
+        f"expected cooperative_grid_policy 'clamp_largest_axis' for handle {coop_funcs[0]:#x}, got {policy_tracker!r}"
     )
     assert not any(b"snapshot" in name for name in kernel_names), f"unexpected snapshot node: {kernel_names}"
 
@@ -1460,8 +1464,9 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     import hyperflare_recipes.components.hyperconnection_combine as hc_comb
 
     device = _require_sm121(rank)
-    if get_active_sm_count(device) < 48:
-        pytest.skip("SM121 cooperative producer-consumer combine-down requires >= 48 active SMs")
+    min_pc_sms = 4 if rank == 320 else 3
+    if get_active_sm_count(device) < min_pc_sms:
+        pytest.skip(f"SM121 cooperative producer-consumer combine-down requires >= {min_pc_sms} active SMs")
 
     torch.manual_seed(303 + hidden + rows + int(has_next_injection) + int(fuse_mlp) + gate_col)
     streams = 4
@@ -1520,7 +1525,7 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
         has_next_injection=has_next_injection,
         fuse_mlp=fuse_mlp,
     )
-    assert "N_PROD" in nn_spec[1]
+    assert "PROD_NUM" in nn_spec[1]
     assert nn_spec[1].get("launch_cooperative_grid") is True
     assert nn_spec[3]["BM"] == 1
 
@@ -1553,14 +1558,14 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
         else:
             assert ni is None
 
-    # Eagerly execute once while active_sms >= 48 (uses cooperative PC, leaving lockstep unexecuted).
+    # Eagerly execute once while active_sms >= 1 + n_split (uses cooperative PC, leaving lockstep unexecuted).
     compiled = compile_forward(pc_step)
     compiled()
     torch.cuda.synchronize(device)
 
-    # Simulate a late active-SM residency drop (e.g., green context stream) right before graph capture.
+    # Simulate a late active-SM residency drop below 1 + n_split right before graph capture.
     # Forbid both Triton compilation and lazy CUDA module loading during capture.
-    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 32)
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 2)
 
     def _forbid_compile(*_args, **_kwargs):
         raise AssertionError("lockstep fallback kernel compiled inside CUDA graph capture")
@@ -1724,7 +1729,7 @@ def test_sm121_pc_combine_down_rejects_unaligned_shared_projected():
             shared_gate=shared_gate,
         )
 
-    if "N_PROD" in nn_spec[1]:
+    if "PROD_NUM" in nn_spec[1]:
         # Intermediate aligned FakeTensor under compile_forward traces and runs cleanly.
         aligned_proj = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
         compiled_aligned = compile_forward(
@@ -1761,11 +1766,11 @@ def test_sm121_pc_combine_down_rejects_unaligned_shared_projected():
     import triton
     # Also exercise compiled lockstep path unconditionally (strip PC keys when present).
     cn_grid, cn_opts, red_grid, red_opts, out_rows, expected_tokens = nn_spec
-    if "N_PROD" in cn_opts:
+    if "PROD_NUM" in cn_opts:
         lockstep_opts = {
             k: v
             for k, v in cn_opts.items()
-            if k not in ("N_PROD", "N_CONS_GROUPS", "N_SPLIT", "WINDOW", "launch_cooperative_grid")
+            if k not in ("PROD_NUM", "PROD_DEN", "N_SPLIT", "WINDOW", "launch_cooperative_grid")
         }
         lockstep_grid = (triton.cdiv(rows, lockstep_opts["BM"]) * 4, 1, 1)
         lockstep_red_opts = {**red_opts, "BM": 8}
@@ -1887,12 +1892,12 @@ def test_qwen38_tiled_combine_down_offset1_block_warmup_matches_aligned_proj_sha
         has_next_injection=True,
         fuse_mlp=True,
     )
-    assert "N_PROD" in spec[1]
+    assert "PROD_NUM" in spec[1]
     assert len(lockstep_jit.device_caches[dev_idx][0]) == 1
 
-    # Force late residency drop so _hc_combine_down_pc_splitn falls back to lockstep,
+    # Force late residency drop below 1 + n_split so _hc_combine_down_pc_splitn falls back to lockstep,
     # and fail immediately if lockstep JIT recompiles or lazily loads a module.
-    monkeypatch.setattr(hc, "get_active_sm_count", lambda _dev: 32)
+    monkeypatch.setattr(hc, "get_active_sm_count", lambda _dev: 2)
     def _forbid_compile(*_args, **_kwargs):
         raise AssertionError("late lockstep fallback triggered an unprepared Triton compile")
     def _forbid_init_handles(self):
@@ -1913,3 +1918,117 @@ def test_qwen38_tiled_combine_down_offset1_block_warmup_matches_aligned_proj_sha
     torch.cuda.synchronize(device)
     assert len(lockstep_jit.device_caches[dev_idx][0]) == 1
     assert torch.isfinite(comb).all() and torch.isfinite(bot).all()
+
+
+@pytest.mark.parametrize(
+    "hidden,rank,n_split,clamped_grids",
+    [
+        (2560, 320, 3, (96, 88, 87, 80, 64, 44, 17, 4)),
+        (2048, 256, 2, (96, 88, 87, 80, 64, 44, 15, 3)),
+    ],
+)
+def test_sm121_pc_combine_down_runtime_clamped_grids_match_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    hidden: int,
+    rank: int,
+    n_split: int,
+    clamped_grids: tuple[int, ...],
+):
+    """Launching the same compiled SM121 PC cubin across clamped grid sizes down to 1 + n_split
+    preserves 2-block/SM occupancy and bit-exact parity without deadlock or recompilation."""
+    from b12x._lib.utils.device import get_active_sm_count
+    from hyperflare_recipes.components import hyperconnection_combine as hc
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_tiled_combine_down,
+        launch_tiled_combine_down_no_norm,
+        warmup_tiled_combine_down,
+        warmup_tiled_combine_down_no_norm,
+    )
+
+    device = _require_sm121(rank)
+    active_sms = int(get_active_sm_count(device))
+    if active_sms < 1 + n_split:
+        pytest.skip(f"SM121 cooperative PC combine-down requires >= {1 + n_split} active SMs")
+
+    rows, streams, eps = 4096, 4, 1e-6
+    torch.manual_seed(5640 + hidden + rank)
+    state = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    block = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    inj = torch.randn((rows, streams), dtype=torch.bfloat16, device=device) * 0.5
+    gain = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    down_w = torch.randn((rank + streams, streams * hidden), dtype=torch.bfloat16, device=device) * 0.1
+    comb_d = torch.empty_like(state)
+    norm_d = torch.empty_like(state)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+
+    ref_spec = warmup_tiled_combine_down(
+        state, block, inj, gain, down_w, comb_d, norm_d, bot_d, eps=eps, has_next_injection=True
+    )
+    ref_comb, _ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
+        state, block, inj, gain, down_w, spec=ref_spec
+    )
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb_d, bot_d, eps=eps, has_next_injection=True
+    )
+    assert "PROD_NUM" in nn_spec[1]
+    assert nn_spec[1]["N_SPLIT"] == n_split
+
+    cn_opts = nn_spec[1]
+    inv_rms = torch.empty((rows, streams), dtype=torch.float32, device=device)
+    partial = torch.empty((rows, streams, rank + streams), dtype=torch.float32, device=device)
+    flags = torch.zeros((cn_opts["WINDOW"],), dtype=torch.int32, device=device)
+    pc_args = (
+        state,
+        block,
+        block,
+        inj,
+        inj,
+        gain,
+        down_w,
+        comb_d,
+        inv_rms,
+        partial,
+        flags,
+        rows,
+        inj.stride(0),
+        inj.stride(0),
+    )
+    compiled = hc.warmup_triton(
+        hc._combine_norm_down_pc_splitn_no_norm.fn,
+        pc_args,
+        (1 + n_split, 1, 1),
+        num_warps=hc._TILED_DOWN_NO_NORM_CONFIG.num_warps,
+        num_stages=hc._TILED_DOWN_NO_NORM_CONFIG.num_stages,
+        **cn_opts,
+    )
+    bps = hc._pc_compiled_blocks_per_sm(compiled)
+    assert bps == 2, f"expected 2 blocks/SM occupancy for dynamic PC kernel, got {bps}"
+    max_resident = bps * active_sms
+
+    for g in clamped_grids:
+        if g > max_resident:
+            continue
+        comb_d.fill_(float("nan"))
+        inv_rms.fill_(float("nan"))
+        partial.fill_(float("nan"))
+        flags.zero_()
+        compiled[(g, 1, 1)](*pc_args)
+        bot_out = torch.full((rows, rank), float("nan"), dtype=torch.bfloat16, device=device)
+        inj_out = torch.full((rows, streams), float("nan"), dtype=torch.bfloat16, device=device)
+        hc._reduce_down_partial_silu_row1[nn_spec[2]](partial, bot_out, inj_out, rows, **nn_spec[3])
+        torch.cuda.synchronize(device)
+        assert torch.equal(comb_d, ref_comb), f"combined mismatch at clamped grid={g}"
+        assert torch.equal(bot_out, ref_bot), f"bottleneck mismatch at clamped grid={g}"
+        assert torch.equal(inj_out, ref_inj), f"next_injection mismatch at clamped grid={g}"
+
+    def _forbid_pc_compile(*_args, **_kwargs):
+        raise AssertionError("PC kernel recompiled when active_sms changed")
+
+    monkeypatch.setattr(hc._combine_norm_down_pc_splitn_no_norm.fn, "_do_compile", _forbid_pc_compile)
+    for sim_sms in dict.fromkeys((min(active_sms, 40), min(active_sms, 44), 1 + n_split)):
+        monkeypatch.setattr(hc, "get_active_sm_count", lambda _dev, s=sim_sms: s)
+        c, _ir, b, ni = launch_tiled_combine_down_no_norm(state, block, inj, gain, down_w, spec=nn_spec)
+        torch.cuda.synchronize(device)
+        assert torch.equal(c, ref_comb)
+        assert torch.equal(b, ref_bot)
+        assert ni is not None and torch.equal(ni, ref_inj)

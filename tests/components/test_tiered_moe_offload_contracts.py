@@ -1122,6 +1122,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         trellismx_sidecar_sha256: object = None
         trellismx_source: object = None
         policy: object = None
+        is_sm121: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None
@@ -1198,6 +1199,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert glm_plan.parameters.tiered_moe_offload.predictor_weights is None
 
     # Exercise deepseek41.recipe.prepare on standard MXFP4 (no TrellisMX sidecar): TP2 keeps learned.
+    from ignition import planning
     import ignition.preparation.rank_group as rank_group_mod
     import hyperflare_recipes.recipes.deepseek41.trellismx as ds41_trellismx
 
@@ -1206,11 +1208,15 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         ds41_recipe.RECIPE.parameters,
         tiered_moe_offload=replace(ds41_recipe.RECIPE.parameters.tiered_moe_offload, enabled=True),
     )
+    ds41_gpus = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i:04d}", 96 << 30, 96 << 30, (12, 0))
+        for i in range(2)
+    )
     ds41_plan = SimpleNamespace(
         parameters=ds41_params,
         speculation=None,
         world_size=2,
-        gpus=(0, 1),
+        gpus=ds41_gpus,
         hub_cache=tmp_path,
         checkpoint=ds41_recipe.RECIPE.checkpoints[0],
         minimum_pages=0,
@@ -3019,7 +3025,7 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
             router_weights=(),
             router_biases=(),
             direct_pool_nvfp4=direct_pool_nvfp4,
-            ensure_staging=lambda: object(),
+            ensure_staging=lambda *, min_slots=None: object(),
             staged_experts_weights=object(),
         )
 
@@ -3671,7 +3677,7 @@ def test_direct_pool_nvfp4_non_silu_activations_and_ungated_csf_contracts(monkey
             router_biases=(),
             direct_pool_nvfp4=True,
             device_pool=torch.zeros((16,), dtype=torch.uint8),
-            ensure_staging=lambda: object(),
+            ensure_staging=lambda *, min_slots=None: object(),
             staged_experts_weights=object(),
         )
         src = torch.zeros((2, H), dtype=torch.bfloat16)
@@ -4730,3 +4736,442 @@ def test_resident_csf_destination_metadata_and_direct_pool_guard(monkeypatch):
     with pytest.raises(ValueError, match="repacked expert representation must alias"):
         packer.ingest_layer(0, bad_prepared, device=torch.device("cpu"))
 
+
+
+def test_direct_pool_w4a8_slab_compatible_and_supports_fallback_cpu(monkeypatch, tmp_path) -> None:
+    """Verify W4A8 direct-pool slab hardening, symbol/max_decode_tokens fallback, and ensure_staging sizing."""
+    from dataclasses import replace as dc_replace
+    from b12x.moe import fused_moe
+    from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout, TieredMoeConfig, _RepresentationSpec
+    from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoutedExperts
+    from hyperflare_recipes.components.tiered_moe.runtime import (
+        TieredMoeRuntime,
+        direct_pool_w4a8_slab_compatible,
+        probe_direct_pool_w4a8_support,
+    )
+
+    hidden, inter = 768, 4096
+    kt13 = hidden // 128
+    nt13_ungated = -(-inter // 256)
+    kt2 = -(-inter // 128)
+    nt2 = hidden // 256
+    b_w1 = nt13_ungated * kt13 * 16384
+    b_w2 = nt2 * kt2 * 16384
+    b_w1s = nt13_ungated * kt13 * 1024
+    b_w2s = nt2 * kt2 * 1024
+    slab_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 4095) // 4096) * 4096
+
+    rep_spec = _RepresentationSpec(
+        rep_cls=object,
+        quant_mode="w4a8_mx",
+        layout=None,
+        val_cls=object,
+        field_names=("w13_rp", "w2_rp", "w13_sfb", "w2_sfb"),
+        has_global_scales=False,
+        workspace_spec=None,
+        scalar_meta={},
+    )
+    outer_plan = SimpleNamespace(activation=SimpleNamespace(nonlinearity="clamped_relu2", relu2_clamp_scale=16.0))
+    impl_plan = SimpleNamespace(activation="clamped_relu2", w13_layout="w31", relu2_clamp_scale=16.0)
+    base_layout = ExpertSlabLayout(
+        b_w1=b_w1,
+        b_w2=b_w2,
+        b_w1s=b_w1s,
+        b_w2s=b_w2s,
+        slab_bytes=slab_bytes,
+        w1_shape=(b_w1,),
+        w2_shape=(b_w2,),
+        w1s_shape=(b_w1s,),
+        w2s_shape=(b_w2s,),
+        w1_dtype=torch.uint8,
+        w2_dtype=torch.uint8,
+        w1s_dtype=torch.uint8,
+        w2s_dtype=torch.uint8,
+        template_outer_plan=outer_plan,
+        template_impl_plan=impl_plan,
+        template_impl_type=object,
+        template_rep_spec=rep_spec,
+        template_w13_normalized=False,
+        atoms_per_expert=0,
+        n64_repack=False,
+        weight_pack="standard",
+    )
+
+    # Positive ungated clamped_relu2 case (device=None skips CUDA probe on CPU-only test host).
+    assert direct_pool_w4a8_slab_compatible(base_layout, hidden=hidden, inter=inter, device=None) is True
+
+    # Negative: missing template_rep_spec or wrong quant_mode or wrong field_names.
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(base_layout, template_rep_spec=None), hidden=hidden, inter=inter, device=None
+    ) is False
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(base_layout, template_rep_spec=dc_replace(rep_spec, quant_mode="nvfp4")),
+        hidden=hidden, inter=inter, device=None,
+    ) is False
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(base_layout, template_rep_spec=dc_replace(rep_spec, field_names=("w1", "w2", "w1s", "w2s"))),
+        hidden=hidden, inter=inter, device=None,
+    ) is False
+
+    # Negative: n64_repack enabled.
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(base_layout, n64_repack=True), hidden=hidden, inter=inter, device=None
+    ) is False
+
+    # Negative: unaligned slab_bytes or unaligned offsets.
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(base_layout, slab_bytes=slab_bytes + 8), hidden=hidden, inter=inter, device=None
+    ) is False
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(base_layout, b_w1=b_w1 + 8), hidden=hidden, inter=inter, device=None
+    ) is False
+
+    # Gated silu requires w13_layout == "w31" (and not normalized to "w13").
+    nt13_gated = -(-(2 * inter) // 256)
+    gb_w1 = nt13_gated * kt13 * 16384
+    gb_w1s = nt13_gated * kt13 * 1024
+    g_slab = ((gb_w1 + b_w2 + gb_w1s + b_w2s + 4095) // 4096) * 4096
+    gated_w31 = dc_replace(
+        base_layout,
+        b_w1=gb_w1,
+        b_w1s=gb_w1s,
+        slab_bytes=g_slab,
+        template_outer_plan=SimpleNamespace(activation=SimpleNamespace(nonlinearity="silu", relu2_clamp_scale=None)),
+        template_impl_plan=SimpleNamespace(activation="silu", w13_layout="w31", relu2_clamp_scale=None),
+        template_w13_normalized=False,
+    )
+    assert direct_pool_w4a8_slab_compatible(gated_w31, hidden=hidden, inter=inter, device=None) is True
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(gated_w31, template_w13_normalized=True), hidden=hidden, inter=inter, device=None
+    ) is False
+    assert direct_pool_w4a8_slab_compatible(
+        dc_replace(gated_w31, template_impl_plan=SimpleNamespace(activation="silu", w13_layout="w13", relu2_clamp_scale=None)),
+        hidden=hidden, inter=inter, device=None,
+    ) is False
+
+    # probe_direct_pool_w4a8_support probes EVERY m in range(1, min(max_decode_tokens, 16) + 1)
+    # and distinguishes any_decode_supported (for m <= 16) from all_decode_supported.
+    cfg_ok = TieredMoeConfig(
+        num_layers=1, num_experts=512, hidden_size=hidden, intermediate_size=inter, top_k=10,
+        extents_dir=tmp_path / "ext_ok", predictor_mode="none",
+        s_active_decode=160, s_active_prefill=64, max_decode_tokens=16,
+    )
+    cfg_over = dc_replace(cfg_ok, max_decode_tokens=20)
+    assert probe_direct_pool_w4a8_support(cfg_ok, base_layout, None) == (True, True)
+
+    # (a) max_decode_tokens > 16 still enables direct_pool_w4a8_decode for m <= 16 while
+    # disabling all_decode_direct_pool_w4a8 so ensure_staging() keeps s_active_max.
+    assert probe_direct_pool_w4a8_support(cfg_over, base_layout, None) == (True, False)
+
+    # (b) Intermediate m failure (e.g. m=8 returns False while m=1 and m=16 pass) disables
+    # all_decode_direct_pool_w4a8 while keeping direct_pool_w4a8_decode enabled for passing m.
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    probed_ms: list[int] = []
+
+    def _fail_m8(**kwargs):
+        m = int(kwargs["m"])
+        probed_ms.append(m)
+        return m != 8
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime_mod.fused_moe, "w4a8_tiny_decode_direct_pool_supported", _fail_m8)
+        assert probe_direct_pool_w4a8_support(cfg_ok, base_layout, None) == (True, False)
+        assert probed_ms == list(range(1, 17))
+
+    # Fallback when fused_moe lacks w4a8_tiny_decode_direct_pool_supported.
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime_mod, "fused_moe", SimpleNamespace())
+        assert probe_direct_pool_w4a8_support(cfg_ok, base_layout, None) == (False, False)
+
+    # Confirm ensure_staging shrinks to s_active_prefill ONLY when all_decode_direct_pool_w4a8=True,
+    # max_decode_tokens<=16, and min_slots <= s_active_prefill.
+    from dataclasses import dataclass as dc_dataclass
+
+    @dc_dataclass(frozen=True)
+    class _FakePlan:
+        num_experts: int
+
+    @dc_dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakePlan
+        _impl: _FakePlan
+
+    def _make_probe_rt(
+        cfg: TieredMoeConfig,
+        *,
+        direct_pool_w4a8_decode: bool,
+        all_decode_direct_pool_w4a8: bool,
+    ) -> TieredMoeRuntime:
+        rt = object.__new__(TieredMoeRuntime)
+        rt.config = cfg
+        rt.device = torch.device("cpu")
+        rt.direct_pool_w4a8_decode = direct_pool_w4a8_decode
+        rt.all_decode_direct_pool_w4a8 = all_decode_direct_pool_w4a8
+        rt.staged_experts_weights = None
+        rt.stg_w1 = None
+        impl_p = _FakePlan(num_experts=cfg.num_experts)
+        rt.layout = dc_replace(
+            base_layout,
+            w1_shape=(4,), w2_shape=(4,), w1s_shape=(4,), w2s_shape=(4,),
+            template_rep_spec=None,
+            template_outer_plan=_FakeOuterPlan(geometry=impl_p, _impl=impl_p),
+            template_impl_plan=impl_p,
+            template_impl_type=lambda **kw: SimpleNamespace(**kw),
+        )
+        rt.is_trellis_p8 = False
+        rt.csf_resident = False
+        rt.layer_scales = ()
+        return rt
+
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.tiered_moe.runtime.persistent_empty",
+        lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device),
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.tiered_moe.runtime.persistent_copy",
+        lambda t: t.clone(),
+    )
+    monkeypatch.setattr(fused_moe, "PreparedExperts", lambda plan, _impl: SimpleNamespace(plan=plan, _impl=_impl))
+
+    rt_all = _make_probe_rt(cfg_ok, direct_pool_w4a8_decode=True, all_decode_direct_pool_w4a8=True)
+    rt_all.ensure_staging(min_slots=64)
+    assert rt_all.stg_w1 is not None and int(rt_all.stg_w1.shape[0]) == 64
+    # Re-calling ensure_staging with min_slots exceeding initialized staging raises a clear RuntimeError.
+    with pytest.raises(RuntimeError, match="smaller than required min_slots=160"):
+        rt_all.ensure_staging(min_slots=160)
+
+    # Intermediate-m failure / all_decode_direct_pool_w4a8=False keeps s_active_max even when direct_pool_w4a8_decode=True.
+    rt_partial = _make_probe_rt(cfg_ok, direct_pool_w4a8_decode=True, all_decode_direct_pool_w4a8=False)
+    rt_partial.ensure_staging(min_slots=64)
+    assert rt_partial.stg_w1 is not None and int(rt_partial.stg_w1.shape[0]) == 160
+
+    # max_decode_tokens > 16 keeps s_active_max even when direct_pool_w4a8_decode=True.
+    rt_over = _make_probe_rt(cfg_over, direct_pool_w4a8_decode=True, all_decode_direct_pool_w4a8=False)
+    rt_over.ensure_staging(min_slots=64)
+    assert rt_over.stg_w1 is not None and int(rt_over.stg_w1.shape[0]) == 160
+
+    # (c) Staged decode fallback requesting min_slots=160 before prefill sizes staging to s_active_max
+    # even when all_decode_direct_pool_w4a8=True, and subsequent prefill min_slots=64 reuses it cleanly.
+    rt_fallback = _make_probe_rt(cfg_ok, direct_pool_w4a8_decode=True, all_decode_direct_pool_w4a8=True)
+    rt_fallback.ensure_staging(min_slots=160)
+    assert rt_fallback.stg_w1 is not None and int(rt_fallback.stg_w1.shape[0]) == 160
+    rt_fallback.ensure_staging(min_slots=64)
+
+    # Verify PreparedTieredRoutedExperts staged decode fallback passes min_slots=self.s_active to ensure_staging().
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+
+    ensure_calls: list[int | None] = []
+    rt_exp = _make_probe_rt(cfg_ok, direct_pool_w4a8_decode=True, all_decode_direct_pool_w4a8=True)
+    rt_exp.direct_pool_nvfp4 = False
+    rt_exp.layer_scales = (
+        SimpleNamespace(
+            layer=0,
+            a1_gscale=torch.ones(1),
+            w1_alphas=torch.ones(1),
+            a2_gscale=torch.ones(1),
+            w2_alphas=torch.ones(1),
+            csf_resident_scales=False,
+            csf_w1s=None,
+            csf_w2s=None,
+        ),
+    )
+    rt_exp.horizons_for_layer = lambda _l: (-1, -1)
+    rt_exp.router_weights = ()
+    rt_exp.router_biases = ()
+    rt_exp.stream_handle = 0
+    orig_ensure = rt_exp.ensure_staging
+
+    def _spy_ensure_staging(*, min_slots: int | None = None):
+        ensure_calls.append(min_slots)
+        return orig_ensure(min_slots=min_slots)
+
+    rt_exp.ensure_staging = _spy_ensure_staging
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            experts_mod,
+            "PreparedRoutedExperts",
+            lambda *args, **kwargs: SimpleNamespace(plan=SimpleNamespace()),
+        )
+        # source.dtype == float16 fails the direct-pool W4A8 bf16 check and enters staged decode fallback.
+        src_f16 = torch.zeros((4, hidden), dtype=torch.float16)
+        ids_i32 = torch.zeros((4, 10), dtype=torch.int32)
+        wts_f32 = torch.full((4, 10), 0.1, dtype=torch.float32)
+        out_f16 = torch.zeros((4, hidden), dtype=torch.float16)
+        prep = PreparedTieredRoutedExperts(
+            src_f16, rt_exp, 0, ids_i32, wts_f32, out_f16, session=None, name="staged_fallback",
+        )
+        assert prep._use_direct_pool_w4a8_decode is False
+        assert ensure_calls == [160]
+        assert rt_exp.stg_w1 is not None and int(rt_exp.stg_w1.shape[0]) == 160
+
+    # Verify embed_prefetch skips single-token small-slab lookahead for direct_pool_w4a8_decode (S2 parity).
+    rt_pred = object.__new__(TieredMoeRuntime)
+    rt_pred.config = dc_replace(cfg_ok, predictor_mode="learned", predictor_weights_path=tmp_path / "pred.safetensors")
+    rt_pred.embed_pred_weights = {0: object()}
+    rt_pred.direct_pool_nvfp4 = False
+    rt_pred.direct_pool_w4a8_decode = True
+    rt_pred.slab_bytes = 4 << 20
+    # Would crash accessing missing attrs if it did not return early.
+    rt_pred.embed_prefetch(torch.zeros((1, hidden)), None)
+
+
+def test_iter_layer_children_gates_mtp_for_glm53_safety_cpu() -> None:
+    """_iter_layer_children must exclude weights.mtp by default so glm53 resident slab-sharing never sees MTP."""
+    from b12x.moe import fused_moe
+    from hyperflare_recipes.components.tiered_moe.runtime import (
+        TieredMoeAttachment,
+        _iter_layer_children,
+    )
+
+    backbone_exp = object.__new__(fused_moe.PreparedExperts)
+    mtp_exp = object.__new__(fused_moe.PreparedExperts)
+    weights = SimpleNamespace(
+        layers=(SimpleNamespace(mlp=SimpleNamespace(experts=backbone_exp)),),
+        mtp=SimpleNamespace(ffn=SimpleNamespace(experts=mtp_exp)),
+    )
+    children_default = list(_iter_layer_children(weights))
+    assert any(getattr(c, "experts", None) is backbone_exp for c in children_default)
+    assert not any(getattr(c, "experts", None) is mtp_exp for c in children_default)
+
+    children_with_mtp = list(_iter_layer_children(weights, include_mtp=True))
+    assert any(getattr(c, "experts", None) is backbone_exp for c in children_with_mtp)
+    assert any(getattr(c, "experts", None) is mtp_exp for c in children_with_mtp)
+
+    # Resident slab-sharing bind_weights with include_mtp=False sees only the 1 backbone layer (matching glm53).
+    attached: list[tuple[int, object]] = []
+    fake_slab_packer = SimpleNamespace(
+        lcm_shards=None,
+        attach_resident_layer=lambda idx, exp: attached.append((idx, exp)),
+        finalize=lambda: None,
+    )
+    att = TieredMoeAttachment(
+        params=SimpleNamespace(enabled=False),
+        config=SimpleNamespace(num_layers=1, include_mtp=False),
+        slab_packer=fake_slab_packer,
+    )
+    att.bind_weights(weights, device=torch.device("cpu"), core_storage=None)
+    assert attached == [(0, backbone_exp)]
+
+    # With include_mtp=True (Mistral 5 Cold MTP), both backbone and MTP layers are discovered.
+    attached_mtp: list[tuple[int, object]] = []
+    fake_slab_packer_mtp = SimpleNamespace(
+        lcm_shards=None,
+        attach_resident_layer=lambda idx, exp: attached_mtp.append((idx, exp)),
+        finalize=lambda: None,
+    )
+    att_mtp = TieredMoeAttachment(
+        params=SimpleNamespace(enabled=False),
+        config=SimpleNamespace(num_layers=2, include_mtp=True),
+        slab_packer=fake_slab_packer_mtp,
+    )
+    att_mtp.bind_weights(weights, device=torch.device("cpu"), core_storage=None)
+    assert attached_mtp == [(0, backbone_exp), (1, mtp_exp)]
+
+
+def test_direct_pool_w4a8_propagates_outer_plan_swiglu_limit_cpu(monkeypatch) -> None:
+    """PreparedTieredRoutedExperts must propagate outer_plan.activation.swiglu_limit to b12x direct-pool W4A8."""
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+
+    seen_supported = []
+    seen_inv = []
+
+    class _FakePlan:
+        handle = 7
+
+        def request(self, **_kw):
+            return SimpleNamespace()
+
+        def scratch_specs(self):
+            return (SimpleNamespace(dtype=torch.uint8, nbytes=64),)
+
+    monkeypatch.setattr(
+        experts_mod.fused_moe,
+        "w4a8_tiny_decode_direct_pool_supported",
+        lambda **kw: (seen_supported.append(kw), True)[1],
+    )
+    monkeypatch.setattr(
+        experts_mod.fused_moe,
+        "plan_w4a8_tiny_decode_direct_pool",
+        lambda inv, **_kw: (seen_inv.append(inv), _FakePlan())[1],
+    )
+    monkeypatch.setattr(experts_mod, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(experts_mod, "register_finalizer", lambda *_a, **_kw: None)
+
+    outer_plan = SimpleNamespace(
+        activation=SimpleNamespace(nonlinearity="silu", swiglu_limit=10.0, relu2_clamp_scale=None),
+    )
+    layout = SimpleNamespace(
+        template_outer_plan=outer_plan,
+        template_impl_plan=SimpleNamespace(
+            activation="silu",
+            swiglu_limit=None,
+            relu2_clamp_scale=None,
+            w13_layout="w31",
+        ),
+        template_rep_spec=SimpleNamespace(
+            quant_mode="w4a8_mx",
+            field_names=("w13_rp", "w2_rp", "w13_sfb", "w2_sfb"),
+        ),
+        slab_bytes=208896,
+        b_w1=131072,
+        b_w2=65536,
+        b_w1s=8192,
+        b_w2s=4096,
+        atoms_per_expert=0,
+        atom_bytes=0,
+        sfb_aligned_bytes=0,
+        n64_repack=False,
+        weight_pack="standard",
+        csf_resident_scales=False,
+        i_atom=0,
+    )
+    cfg = SimpleNamespace(
+        num_layers=2,
+        num_experts=16,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=4,
+        max_decode_tokens=4,
+        s_active_decode=16,
+        s_active_prefill=16,
+        s_active_max=16,
+        predictor_mode="none",
+        router_score_code=0,
+        max_bg_inflight=0,
+    )
+    layer_scale = SimpleNamespace(
+        layer=0,
+        a1_gscale=torch.ones(1),
+        w1_alphas=torch.ones(1),
+        a2_gscale=torch.ones(1),
+        w2_alphas=torch.ones(1),
+        csf_resident_scales=False,
+        w1_csf=None,
+        w2_csf=None,
+    )
+    rt = SimpleNamespace(
+        config=cfg,
+        layout=layout,
+        stream_handle=0,
+        layer_scales=(layer_scale,),
+        horizons_for_layer=lambda _l: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+        direct_pool_nvfp4=False,
+        direct_pool_w4a8_decode=True,
+        all_decode_direct_pool_w4a8=True,
+        device_pool=torch.empty((16 * 208896,), dtype=torch.uint8),
+        staged_experts_weights=None,
+        ensure_staging=lambda **_kw: (_ for _ in ()).throw(AssertionError("ensure_staging must not be called")),
+    )
+    x = torch.zeros((4, 512), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 4), dtype=torch.int32)
+    wts = torch.ones((4, 4), dtype=torch.float32)
+    out = torch.zeros((4, 512), dtype=torch.bfloat16)
+    op = experts_mod.PreparedTieredRoutedExperts(
+        x, rt, 0, ids, wts, out, session=None, name="dp_swiglu", workspace=None,
+    )
+    assert op._use_direct_pool_w4a8_decode is True
+    assert seen_supported and seen_supported[-1]["swiglu_limit"] == 10.0
+    assert seen_inv and seen_inv[-1].swiglu_limit == 10.0

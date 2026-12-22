@@ -46,22 +46,41 @@ reasoning effort is `max`.
   concurrency; exported-core Layer-3 qualification and A/B timing remain open
   in [docs/TODO.txt](../TODO.txt).
 - `--steering-sidecar PATH`: loads steering directions from a safetensors
-  sidecar. Schema v2 supports rank 1..3 orthonormal write bases, scalar or
-  per-direction vector `strength` with entries `<= 2.0`, and an optional unnormalized `read_basis`
-  for reduced-output reads (`post_o_proj`). Projections are scaled per request
-  by `core_parameters.steering_scale` in `[0, 1]`. Projection-input reads
-  (`pre_o_proj`) are designed, not implemented, and are rejected during sidecar
-  loading. Schema-v2 `post_o_proj` has CPU and component-level SM120 coverage.
+  sidecar. Schema v2 supports rank 1..3 orthonormal write bases and scalar or
+  per-direction vector `strength` (vector entries at most 2.0). Both read sites
+  use `core_parameters.steering_scale` in `[0, 1]`, defaulting to zero.
+  - `post_o_proj` (default) reads the reduced attention output using the write
+    basis or an optional unnormalized `read_basis` of the same shape.
+  - `pre_o_proj` requires `schema_version="2"` and a `read_basis` per steered
+    layer. The checkpoint's `block_type` determines the width. KDA reads
+    `linear_num_heads * linear_head_dim`
+    (8,192) gated BF16 values and MLA reads `num_attention_heads * v_head_dim`
+    (16,384) expanded BF16 values. When KDA prefill uses fused MXFP8 encoding,
+    the gated norm writes both the encoded projection input and the BF16 values
+    for steering. Each head partition subtracts its contribution before the
+    existing output reduction. At TP2 and TP4 each
+    rank stores its read columns once in a contiguous persistent tensor with
+    storage offset zero so all ranks can bind one compiled forward. Row-sharded
+    attention uses the full basis for its own rows. Both paths use replicated
+    scale metadata. Disabled rows retain the projection output bits. BF16
+    rounding before reduction can differ from a single full-width projection.
+
+    `pre_o_proj` is implemented but not qualified for serving. CPU tests check
+    rank bindings and projection results, offline tests compile SM120 cubins,
+    and single-GPU SM120 CUDA tests (`FLARE_RUN_CUDA_TESTS=1`) cover compiled
+    forward reuse, `CUDAGraph` rebinding, cross-rank `pre_o_proj` AOT
+    rebinding, and functional dual-emit MXFP8 KDA steering. Multi-GPU TP2/TP4
+    reduction checks (`FLARE_RUN_TP_CUDA_TESTS=1`) and Layer-3 qualification
+    (`ignition export` and live `flare run` with a full GLM-5.3 checkpoint at
+    TP1, TP2 and TP4) remain open in [docs/TODO.txt](../TODO.txt).
+
+  Schema-v2 `post_o_proj` has CPU and component-level SM120 coverage.
   Independent qualification by `@k3wio` on `f80dadc9` passed SM120 TP1 and TP2
   `ignition export` and SM120 TP1 `--enable-offload` native `flare run`;
   `9e13ea1511` changes no steering implementation or test lines relative to
   that revision. Non-offload native serving, TP2 native serving, TP4, SM103,
   SM121, and rebuilding a preparation cache with a second sidecar remain open
-  in [docs/TODO.txt](../TODO.txt). The unimplemented design assigns
-  8,192-wide reads to hybrid KDA layers and 16,384-wide reads to MLA layers;
-  an implementation must derive those widths from each
-  checkpoint layer's `block_type` and complete exported-core qualification
-  before admission.
+  in [docs/TODO.txt](../TODO.txt).
 - `--no-context-parallel`, `--no-stream-overlap`, `--native-dense-activations`.
 
 ## Prefill context transport race

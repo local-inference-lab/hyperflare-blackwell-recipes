@@ -1,0 +1,13 @@
+{
+  "source": {
+    "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "39a647ff26f1b69f225b4a15b2dbaff07f29bbc85af530d9a944cd6a387b3881",
+  "result_sha256": "1a33dcd7f96bb38d784360b0e66d4627c2ea949996a4519459372c5bf23a11ac",
+  "insertions": [
+    13307,
+    16928
+  ]
+}

@@ -28,16 +28,17 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.sequence.short_conv import (
     speculative_decode_short_conv_kernel as _speculative_decode_short_conv_kernel_export,
 )
+from ignition.preparation.triton import launch_triton, warmup_triton
+
 _speculative_decode_short_conv_kernel = (
     _speculative_decode_short_conv_kernel_export
     if isinstance(_speculative_decode_short_conv_kernel_export, triton.runtime.JITFunction)
     else _speculative_decode_short_conv_kernel_export()
 )
-
-from ignition.preparation.triton import launch_triton, warmup_triton
 
 # Verified tokens per round: the eight checkpoint columns of verification metadata.
 WINDOW = 8
@@ -301,7 +302,13 @@ def _commit_wave_ctas(compiled, device: torch.device, num_warps: int) -> int:
     smem = getattr(getattr(compiled, "metadata", None), "shared", 0) or 0
     if smem > 0:
         limit = min(limit, props.shared_memory_per_multiprocessor // smem)
-    return props.multi_processor_count * max(1, limit)
+    dev = torch.device(device)
+    active_sms = (
+        int(get_active_sm_count(dev))
+        if dev.type == "cuda"
+        else int(props.multi_processor_count)
+    )
+    return active_sms * max(1, limit)
 
 
 def _commit_wave_schedule(batch: int, req_lh: int, tiles: int, wave_ctas: int) -> tuple[tuple[int, int], ...]:

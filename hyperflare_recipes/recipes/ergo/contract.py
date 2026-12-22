@@ -8,6 +8,7 @@ from functools import partial
 import math
 
 from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
+from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -34,8 +35,9 @@ def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
     return c.default_field_encoding(name, dtype, shape)
 
 
-def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = False):
+def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = False, steering_enabled: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    core_parameters = bind_steering_contract(inputs, enabled=steering_enabled)
     if "decode" in inputs:
         inputs["decode"].pop("token_ids", None)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
@@ -80,4 +82,5 @@ def prepare(signatures, buffers, pool, *, vocabulary, drafting: bool = False):
             cursor=cursor,
         ),
         frontend=FRONTEND,
+        core_parameters=core_parameters,
     )

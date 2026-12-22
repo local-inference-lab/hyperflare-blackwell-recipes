@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 
 import torch
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -122,16 +123,17 @@ CONTRACT = native_contract(component_id="flare.mega_attention.decode",
 
 
 class _State:
-    def __init__(self, query, kernel_cache):
+    def __init__(self, query, kernel_cache, *, prepare_num_sms: int = 0):
         self.query = query
-        self.library = prepare(kernel_cache, num_sms=query.max_ctas)
+        self.library = prepare(kernel_cache, num_sms=prepare_num_sms)
 
     def run(self, operands, output, scales, state, prefetch_t0=None, prefetch_t1=None):
         query, positions, cos_sin, sink, window, indices, lengths, compressed, ci, cl = operands
         q = self.query
+        max_ctas = min(q.max_ctas, int(self.library.get_num_sms())) if q.max_ctas > 0 else 0
         self.library.w1_attn_decode(query, positions, cos_sin, sink, q.scale_log2,
             window, indices, lengths, compressed, ci, cl, output, scales, *state,
-            None, q.mode, q.nsub, True, q.max_ctas, None, q.token_interleaved,
+            None, q.mode, q.nsub, True, max_ctas, None, q.token_interleaved,
             prefetch_t0, prefetch_t1)
 
 
@@ -187,17 +189,21 @@ class PreparedMegaAttention:
         if type(compute_sm_count) is not int or compute_sm_count < 0:
             raise ValueError("attention compute_sm_count must be a non-negative integer")
         rows = query.shape[0]
-        device_sms = torch.cuda.get_device_properties(workspace.device).multi_processor_count
+        device_sms = int(get_active_sm_count(workspace.device))
         effective_sms = compute_sm_count if compute_sm_count > 0 else workspace.compute_sm_count
         sms = min(effective_sms, device_sms) if effective_sms > 0 else device_sms
         nsub = (1 if 8 * rows <= sms else (2 if 4 * rows <= sms else 4)) if mode == -2 else 0
         q = MegaAttentionQuery(rows, mode, nsub, _f32(_f32(scale) * _f32(math.log2(math.e))),
                                token_interleaved=token_interleaved,
-                               max_ctas=sms if effective_sms > 0 else 0)
+                               max_ctas=sms)
         self.specs = tuple(_spec(value) for value in operands)
         self.workspace = workspace
-        self.plan = native_plan(contract=CONTRACT, query=q, device=workspace.device,
-            scratch_bytes=lambda tactic: 0, materialize=lambda tactic: _State(q, kernel_cache))
+        prepare_num_sms = sms if effective_sms > 0 else 0
+        self.plan = native_plan(
+            contract=CONTRACT, query=q, device=workspace.device,
+            scratch_bytes=lambda tactic: 0,
+            materialize=lambda tactic: _State(q, kernel_cache, prepare_num_sms=prepare_num_sms),
+        )
         examples = list(operands)
 
         def prepare_call(state):
@@ -237,10 +243,11 @@ class MegaAttentionDecoder:
         self.token_interleaved = token_interleaved
         device = workspace.device
         scale_log2 = _f32(_f32(scale) * _f32(math.log2(math.e)))
-        device_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        device_sms = int(get_active_sm_count(device))
         effective_sms = compute_sm_count if compute_sm_count > 0 else workspace.compute_sm_count
         sms = min(effective_sms, device_sms) if effective_sms > 0 else device_sms
-        max_ctas = sms if effective_sms > 0 else 0
+        max_ctas = sms
+        prepare_num_sms = sms if effective_sms > 0 else 0
         self.compute_sm_count = max_ctas
         max_rows = min(workspace.capacity, MEGA_ATTENTION_MAX_ROWS)
         self._plans = {}
@@ -276,7 +283,7 @@ class MegaAttentionDecoder:
                 query=q,
                 device=device,
                 scratch_bytes=lambda tactic: 0,
-                materialize=lambda tactic, q=q: _State(q, kernel_cache),
+                materialize=lambda tactic, q=q: _State(q, kernel_cache, prepare_num_sms=prepare_num_sms),
             )
             self._plans[rows] = op_plan
             if compressed:

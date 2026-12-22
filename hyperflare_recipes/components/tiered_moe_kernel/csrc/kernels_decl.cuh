@@ -183,7 +183,8 @@ void tiered_moe_wait_only(
     c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
     c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
     c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
-    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt
+    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> gather_src_slots = c10::nullopt
 );
 
 void tiered_moe_wait_and_bind_p8(

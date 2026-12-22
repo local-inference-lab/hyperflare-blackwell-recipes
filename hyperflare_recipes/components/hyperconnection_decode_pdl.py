@@ -4,30 +4,36 @@
 
 """SM120/SM121 3-kernel PDL decode chain for hyperconnection combine-norm-down-silu-gate.
 
-For small decode capacities (1..32 tokens on SM120, 1..64 tokens on SM121),
-executes three PDL-overlapped CuTe DSL kernels with early HBM weight
-prefetching before ``griddepcontrol.wait``:
+For decode capacities up to 64 tokens (default heuristic caps: 1..32 on SM120,
+1..64 on SM121; preparation-time ``DECODE_COMBINE_MIX_PDL_CONTRACT`` supports
+1..64 on any SM120+ device), executes three PDL-overlapped CuTe DSL kernels
+with early HBM weight prefetching before ``griddepcontrol.wait``:
 
 1. ``CombineNormMlpPdl``: residual injection (optionally fused with MoE
-   ``routed + shared_proj * sigmoid(shared_gate)``) and grouped RMSNorm.
-2. ``DownM1Pdl`` (for ``M == 1``), ``DownDsmemPdl`` (for ``M in 2..32``), or
-   ``DownDsmem16Pdl`` (for ``M in 33..64`` on SM121, 16 output rows/CTA):
+   ``routed + shared_proj * sigmoid(shared_gate)``) and grouped RMSNorm, with
+   tunable CTA warp count (for example, 8 warps = 2 passes vs 10 warps = 1 pass
+   at ``hidden_size=2560``).
+2. ``DownM1Pdl`` (for ``M == 1``), ``DownDsmemPdl`` (8 output rows/CTA,
+   ``M in 2..32``), or ``DownDsmem16Pdl`` (16 output rows/CTA, ``M in 2..64``):
    down projection fused with scaled SiLU into bottleneck and next-layer
-   injection logits, prefetching the first two ``w_down`` vectors before PDL
-   wait.
+   injection logits, prefetching initial ``w_down`` vectors before PDL wait,
+   with active-SM-safe ``split_k in (1, 2, 4)`` (``split_k=1`` omits CTA
+   clusters and DSMEM barriers) and tunable warp counts.
 3. ``GateNoSyncPdl``: BF16 tensor-core up projection, sigmoid stream gating,
    and 4-stream mean into the next block input, prefetching the first two
-   ``w_up`` vectors before PDL wait.
+   ``w_up`` vectors before PDL wait, with tunable CTA warp counts.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -49,17 +55,77 @@ from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import _ld_global_nc_evict_v8_u32
+from b12x.preparation import (
+    AutotuneEffort,
+    CompileJob,
+    DeviceIdentity,
+    FrozenMapping,
+    Knob,
+    MemoryRequirements,
+    ParameterBinding,
+    ParameterSpace,
+    Plan,
+    PreparedCall,
+    TuningContract,
+    attach_programs,
+    custom_plan,
+    load_programs,
+    plan_from_handle,
+    program_cache,
+    require_prepared,
+)
+
 
 _LANES = 32
 _MAX_DECODE_TOKENS = 32
 _MAX_DECODE_TOKENS_SM121 = 64
+_MAX_DECODE_TOKENS_TUNABLE = 64
+_MIN_TUNABLE_HIDDEN_SIZE = 1024
+_MAX_TUNABLE_HIDDEN_SIZE = 4096
 
 
 def decode_combine_mix_pdl_max_tokens(device: torch.device) -> int:
-    """Maximum decode token count eligible for the 3-stage PDL combine+mix path."""
+    """Default heuristic token cap for the 3-stage PDL combine+mix path.
+
+    Preserves the qualified SM121 cap (64) and conservative SM120 cap (32) for
+    untuned / ``--autotune-effort off`` callers. Preparation-time tuning via
+    ``DECODE_COMBINE_MIX_PDL_CONTRACT`` supports up to 64 tokens on any SM120+
+    device.
+    """
     if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
         return _MAX_DECODE_TOKENS_SM121
     return _MAX_DECODE_TOKENS
+
+
+def _default_down_split_k(active_sms: int) -> int:
+    """Largest default cluster ``split_k`` in ``(4, 2, 1)`` fitting ``active_sms``."""
+    sms = int(active_sms)
+    if sms >= 4:
+        return 4
+    if sms >= 2:
+        return 2
+    return 1
+
+
+def _default_m1_warps(k: int) -> int:
+    return 5 if (k // 512) % 5 == 0 else 4
+
+
+def _device_identity_for_decode_pdl(device: torch.device | None) -> DeviceIdentity | None:
+    if device is None:
+        return None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return None
+    try:
+        cap = tuple(int(v) for v in torch.cuda.get_device_capability(dev))
+    except (RuntimeError, AssertionError, ValueError):
+        return None
+    try:
+        sm_count = int(get_active_sm_count(dev))
+    except (RuntimeError, AssertionError, ValueError):
+        return None
+    return DeviceIdentity("nvidia", cap, sm_count, "cuda")
 
 
 @dsl_user_op
@@ -113,11 +179,22 @@ def _flat(p: cute.Pointer):
 
 
 class CombineNormMlpPdl:
-    def __init__(self, hidden_size: int = 2560, streams: int = 4, fuse_mlp: bool = False, use_pdl: bool = True):
+    def __init__(
+        self,
+        hidden_size: int = 2560,
+        streams: int = 4,
+        fuse_mlp: bool = False,
+        use_pdl: bool = True,
+        warps: int = 8,
+    ):
         assert hidden_size % 8 == 0 and hidden_size // 8 <= 512
+        assert 1 <= warps <= 16
         self.hidden_size = int(hidden_size)
         self.packs = self.hidden_size // 8
-        self.iters = (self.packs + 255) // 256
+        self.warps = int(warps)
+        self.threads = self.warps * _LANES
+        self.iters = (self.packs + self.threads - 1) // self.threads
+        self._red_slots = max(8, self.warps)
         self.streams = int(streams)
         self.fuse_mlp = bool(fuse_mlp)
         self.use_pdl = bool(use_pdl)
@@ -126,7 +203,9 @@ class CombineNormMlpPdl:
         class S:
             pass
 
-        S.__annotations__ = {"red": cute.struct.Align[cute.struct.MemRange[Float32, 8], 16]}
+        S.__annotations__ = {
+            "red": cute.struct.Align[cute.struct.MemRange[Float32, self._red_slots], 16]
+        }
         return cute.struct(S)
 
     @cute.jit
@@ -151,7 +230,7 @@ class CombineNormMlpPdl:
             combined, normalized, eps, inj_stride, sg_stride,
         ).launch(
             grid=(rows, self.streams, 1),
-            block=(256, 1, 1),
+            block=(self.threads, 1, 1),
             use_pdl=self.use_pdl,
             stream=stream,
         )
@@ -184,7 +263,7 @@ class CombineNormMlpPdl:
         lane = tid % _LANES
 
         storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
-        smem_red = storage.red.get_tensor(cute.make_layout((8,)))
+        smem_red = storage.red.get_tensor(cute.make_layout((self._red_slots,)))
 
         inj_t = _flat(inj_logits)
         sg_t = _flat(shared_gate)
@@ -205,7 +284,7 @@ class CombineNormMlpPdl:
         vals = cute.make_rmem_tensor((self.iters, 8), Float32)
         sq = Float32(0.0)
         for it in cutlass.range_constexpr(self.iters):
-            pack = tid + Int32(it * 256)
+            pack = tid + Int32(it * self.threads)
             if pack < Int32(self.packs):
                 boff = Int64(pack) * Int64(16)
                 st_w = ld_global_v4_u32(Int64(state.toint()) + row_off + boff)
@@ -233,12 +312,12 @@ class CombineNormMlpPdl:
             smem_red[warp] = wsq
         cute.arch.sync_threads()
         total = Float32(0.0)
-        for ww in cutlass.range_constexpr(8):
+        for ww in cutlass.range_constexpr(self.warps):
             total += smem_red[ww]
         inv_rms = cute.math.rsqrt(total / Float32(self.hidden_size) + eps, fastmath=True)
 
         for it in cutlass.range_constexpr(self.iters):
-            pack = tid + Int32(it * 256)
+            pack = tid + Int32(it * self.threads)
             if pack < Int32(self.packs):
                 boff = Int64(pack) * Int64(16)
                 g0 = ld_global_nc_v4_u32(Int64(norm_gain.toint()) + wt_off + boff * Int64(2))
@@ -259,23 +338,36 @@ class CombineNormMlpPdl:
 class DownM1Pdl:
     """M=1 down projection + fused ScaledSilu with 2-step w_down prefetch before PDL wait."""
 
-    def __init__(self, k: int = 10240, lowrank: int = 320, has_next_inj: bool = True, use_pdl: bool = True):
-        warps = 5 if (k // 512) % 5 == 0 else 4
-        assert k % (warps * 512) == 0
+    def __init__(
+        self,
+        k: int = 10240,
+        lowrank: int = 320,
+        has_next_inj: bool = True,
+        use_pdl: bool = True,
+        warps: int | None = None,
+    ):
+        resolved_warps = _default_m1_warps(int(k)) if warps is None else int(warps)
+        assert 1 <= resolved_warps <= 16
+        assert k % (resolved_warps * 512) == 0
+        steps = (int(k) // 512) // resolved_warps
+        assert steps >= 2
         self.k = int(k)
         self.lowrank = int(lowrank)
         self.has_next_inj = bool(has_next_inj)
         self.n_down = self.lowrank + (4 if self.has_next_inj else 0)
-        self.warps = int(warps)
+        self.warps = resolved_warps
         self.threads = self.warps * _LANES
-        self.steps = (self.k // 512) // self.warps
+        self.steps = steps
+        self._red_slots = max(8, self.warps)
         self.use_pdl = bool(use_pdl)
 
     def _smem_cls(self):
         class S:
             pass
 
-        S.__annotations__ = {"red": cute.struct.Align[cute.struct.MemRange[Float32, 8], 16]}
+        S.__annotations__ = {
+            "red": cute.struct.Align[cute.struct.MemRange[Float32, self._red_slots], 16]
+        }
         return cute.struct(S)
 
     @cute.jit
@@ -342,7 +434,7 @@ class DownM1Pdl:
 
         wsum = warp_reduce(acc, _add)
         storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
-        smem_red = storage.red.get_tensor(cute.make_layout((8,)))
+        smem_red = storage.red.get_tensor(cute.make_layout((self._red_slots,)))
         if lane == Int32(0):
             smem_red[warp] = wsum
         cute.arch.sync_threads()
@@ -359,7 +451,7 @@ class DownM1Pdl:
 
 
 class DownDsmemPdl:
-    """M=2..32 split-K DSMEM down projection + fused ScaledSilu with early w_down prefetch."""
+    """M=2..32 split-K down projection (8 output rows/CTA) + fused ScaledSilu."""
 
     def __init__(
         self,
@@ -372,6 +464,10 @@ class DownDsmemPdl:
         use_pdl: bool = True,
     ):
         assert 1 <= max_rows <= _MAX_DECODE_TOKENS
+        assert split_k in (1, 2, 4)
+        assert warps in (4, 8)
+        assert k % (split_k * warps * 64) == 0
+        assert (k // (split_k * warps * 64)) >= 2
         self.k = int(k)
         self.lowrank = int(lowrank)
         self.has_next_inj = bool(has_next_inj)
@@ -389,10 +485,12 @@ class DownDsmemPdl:
         class S:
             pass
 
-        S.__annotations__ = {
+        annotations = {
             "red": cute.struct.Align[cute.struct.MemRange[Float32, self.warps * self.max_m_tiles * 64], 16],
-            "part": cute.struct.Align[cute.struct.MemRange[Float32, self.max_m_tiles * 64], 16],
         }
+        if self.split_k > 1:
+            annotations["part"] = cute.struct.Align[cute.struct.MemRange[Float32, self.max_m_tiles * 64], 16]
+        S.__annotations__ = annotations
         return cute.struct(S)
 
     @cute.jit
@@ -406,13 +504,21 @@ class DownDsmemPdl:
         w_down_stride: Int64,
         stream: cuda.CUstream,
     ):
-        self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
-            grid=(self.split_k, self.n_tiles, 1),
-            block=(self.threads, 1, 1),
-            cluster=(self.split_k, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        if cutlass.const_expr(self.split_k > 1):
+            self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
+                grid=(self.split_k, self.n_tiles, 1),
+                block=(self.threads, 1, 1),
+                cluster=(self.split_k, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
+                grid=(1, self.n_tiles, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -436,7 +542,6 @@ class DownDsmemPdl:
 
         storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
         smem_red = storage.red.get_tensor(cute.make_layout((self.warps * self.max_m_tiles * 64,)))
-        smem_part = storage.part.get_tensor(cute.make_layout((self.max_m_tiles * 64,)))
 
         w_row = cutlass.min(n_tile * Int32(8) + group, Int32(self.n_down - 1))
         w_row_addr = Int64(w_down.toint()) + Int64(w_row) * w_down_stride * Int64(2)
@@ -488,42 +593,62 @@ class DownDsmemPdl:
         cute.arch.sync_threads()
 
         n_vals = self.max_m_tiles * 64
-        if tid < Int32(n_vals):
-            s_sum = Float32(0.0)
-            for ww in cutlass.range_constexpr(self.warps):
-                s_sum += smem_red[Int32(ww * n_vals) + tid]
-            smem_part[tid] = s_sum
-
-        part_addr = shared_ptr_to_u32(storage.part.data_ptr())
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
-        if sk == Int32(0) and tid < Int32(n_vals):
-            mt = tid // Int32(64)
-            rem = tid % Int32(64)
-            n_loc = rem // Int32(8)
-            m_loc = rem % Int32(8)
-            m_idx = mt * Int32(8) + m_loc
-            feat = n_tile * Int32(8) + n_loc
-            if m_idx < rows and feat < Int32(self.n_down):
-                aligned_tid = tid & Int32(-4)
-                sub = tid & Int32(3)
-                dsm_off = part_addr + aligned_tid * Int32(4)
+        if cutlass.const_expr(self.split_k == 1):
+            if tid < Int32(n_vals):
                 tot = Float32(0.0)
-                for peer in cutlass.range_constexpr(self.split_k):
-                    v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(peer))
-                    tot += v0 if sub == Int32(0) else (v1 if sub == Int32(1) else (v2 if sub == Int32(2) else v3))
-                rb = BFloat16(tot)
-                if feat < Int32(self.lowrank):
-                    sc = Float32(BFloat16(Float32(rb) * Float32(0.25)))
-                    _flat(bottleneck)[Int64(m_idx) * Int64(self.lowrank) + Int64(feat)] = BFloat16(sc * _sigmoid(sc))
-                elif cutlass.const_expr(self.has_next_inj):
-                    _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
+                for ww in cutlass.range_constexpr(self.warps):
+                    tot += smem_red[Int32(ww * n_vals) + tid]
+                mt = tid // Int32(64)
+                rem = tid % Int32(64)
+                n_loc = rem // Int32(8)
+                m_loc = rem % Int32(8)
+                m_idx = mt * Int32(8) + m_loc
+                feat = n_tile * Int32(8) + n_loc
+                if m_idx < rows and feat < Int32(self.n_down):
+                    rb = BFloat16(tot)
+                    if feat < Int32(self.lowrank):
+                        sc = Float32(BFloat16(Float32(rb) * Float32(0.25)))
+                        _flat(bottleneck)[Int64(m_idx) * Int64(self.lowrank) + Int64(feat)] = BFloat16(sc * _sigmoid(sc))
+                    elif cutlass.const_expr(self.has_next_inj):
+                        _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
+        else:
+            smem_part = storage.part.get_tensor(cute.make_layout((self.max_m_tiles * 64,)))
+            if tid < Int32(n_vals):
+                s_sum = Float32(0.0)
+                for ww in cutlass.range_constexpr(self.warps):
+                    s_sum += smem_red[Int32(ww * n_vals) + tid]
+                smem_part[tid] = s_sum
+
+            part_addr = shared_ptr_to_u32(storage.part.data_ptr())
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if sk == Int32(0) and tid < Int32(n_vals):
+                mt = tid // Int32(64)
+                rem = tid % Int32(64)
+                n_loc = rem // Int32(8)
+                m_loc = rem % Int32(8)
+                m_idx = mt * Int32(8) + m_loc
+                feat = n_tile * Int32(8) + n_loc
+                if m_idx < rows and feat < Int32(self.n_down):
+                    aligned_tid = tid & Int32(-4)
+                    sub = tid & Int32(3)
+                    dsm_off = part_addr + aligned_tid * Int32(4)
+                    tot = Float32(0.0)
+                    for peer in cutlass.range_constexpr(self.split_k):
+                        v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(peer))
+                        tot += v0 if sub == Int32(0) else (v1 if sub == Int32(1) else (v2 if sub == Int32(2) else v3))
+                    rb = BFloat16(tot)
+                    if feat < Int32(self.lowrank):
+                        sc = Float32(BFloat16(Float32(rb) * Float32(0.25)))
+                        _flat(bottleneck)[Int64(m_idx) * Int64(self.lowrank) + Int64(feat)] = BFloat16(sc * _sigmoid(sc))
+                    elif cutlass.const_expr(self.has_next_inj):
+                        _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
 
 
 class DownDsmem16Pdl:
-    """M=33..64 split-K DSMEM down projection (16 output rows/CTA) + fused ScaledSilu."""
+    """M=2..64 split-K down projection (16 output rows/CTA) + fused ScaledSilu."""
 
     def __init__(
         self,
@@ -535,8 +660,11 @@ class DownDsmem16Pdl:
         warps: int = 8,
         use_pdl: bool = True,
     ):
-        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM121
+        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_TUNABLE
+        assert split_k in (1, 2, 4)
+        assert warps in (4, 8)
         assert k % (split_k * warps * 64) == 0
+        assert (k // (split_k * warps * 64)) >= 1
         self.k = int(k)
         self.lowrank = int(lowrank)
         self.has_next_inj = bool(has_next_inj)
@@ -553,10 +681,12 @@ class DownDsmem16Pdl:
         class S:
             pass
 
-        S.__annotations__ = {
+        annotations = {
             "red": cute.struct.Align[cute.struct.MemRange[Float32, self.warps * self.max_m_tiles * 128], 16],
-            "part": cute.struct.Align[cute.struct.MemRange[Float32, self.max_m_tiles * 128], 16],
         }
+        if self.split_k > 1:
+            annotations["part"] = cute.struct.Align[cute.struct.MemRange[Float32, self.max_m_tiles * 128], 16]
+        S.__annotations__ = annotations
         return cute.struct(S)
 
     @cute.jit
@@ -570,13 +700,21 @@ class DownDsmem16Pdl:
         w_down_stride: Int64,
         stream: cuda.CUstream,
     ):
-        self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
-            grid=(self.split_k, self.n_tiles, 1),
-            block=(self.threads, 1, 1),
-            cluster=(self.split_k, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
+        if cutlass.const_expr(self.split_k > 1):
+            self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
+                grid=(self.split_k, self.n_tiles, 1),
+                block=(self.threads, 1, 1),
+                cluster=(self.split_k, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
+        else:
+            self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
+                grid=(1, self.n_tiles, 1),
+                block=(self.threads, 1, 1),
+                use_pdl=self.use_pdl,
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -600,7 +738,6 @@ class DownDsmem16Pdl:
 
         storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
         smem_red = storage.red.get_tensor(cute.make_layout((self.warps * self.max_m_tiles * 128,)))
-        smem_part = storage.part.get_tensor(cute.make_layout((self.max_m_tiles * 128,)))
 
         w_row_a = cutlass.min(n_tile * Int32(16) + group, Int32(self.n_down - 1))
         w_row_b = cutlass.min(n_tile * Int32(16) + Int32(8) + group, Int32(self.n_down - 1))
@@ -655,21 +792,13 @@ class DownDsmem16Pdl:
 
         n_vals = self.max_m_tiles * 128
         iters = (n_vals + self.threads - 1) // self.threads
-        for it in cutlass.range_constexpr(iters):
-            idx = tid + Int32(it * self.threads)
-            if idx < Int32(n_vals):
-                s_sum = Float32(0.0)
-                for ww in cutlass.range_constexpr(self.warps):
-                    s_sum += smem_red[Int32(ww * n_vals) + idx]
-                smem_part[idx] = s_sum
-
-        part_addr = shared_ptr_to_u32(storage.part.data_ptr())
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
-        if sk == Int32(0):
+        if cutlass.const_expr(self.split_k == 1):
             for it in cutlass.range_constexpr(iters):
                 idx = tid + Int32(it * self.threads)
                 if idx < Int32(n_vals):
+                    tot = Float32(0.0)
+                    for ww in cutlass.range_constexpr(self.warps):
+                        tot += smem_red[Int32(ww * n_vals) + idx]
                     mt = idx // Int32(128)
                     rem = idx % Int32(128)
                     n_loc = rem // Int32(8)
@@ -677,21 +806,51 @@ class DownDsmem16Pdl:
                     m_idx = mt * Int32(8) + m_loc
                     feat = n_tile * Int32(16) + n_loc
                     if m_idx < rows and feat < Int32(self.n_down):
-                        aligned_idx = idx & Int32(-4)
-                        sub = idx & Int32(3)
-                        dsm_off = part_addr + aligned_idx * Int32(4)
-                        tot = Float32(0.0)
-                        for peer in cutlass.range_constexpr(self.split_k):
-                            v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(peer))
-                            tot += v0 if sub == Int32(0) else (v1 if sub == Int32(1) else (v2 if sub == Int32(2) else v3))
                         rb = BFloat16(tot)
                         if feat < Int32(self.lowrank):
                             sc = Float32(BFloat16(Float32(rb) * Float32(0.25)))
                             _flat(bottleneck)[Int64(m_idx) * Int64(self.lowrank) + Int64(feat)] = BFloat16(sc * _sigmoid(sc))
                         elif cutlass.const_expr(self.has_next_inj):
                             _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
+        else:
+            smem_part = storage.part.get_tensor(cute.make_layout((self.max_m_tiles * 128,)))
+            for it in cutlass.range_constexpr(iters):
+                idx = tid + Int32(it * self.threads)
+                if idx < Int32(n_vals):
+                    s_sum = Float32(0.0)
+                    for ww in cutlass.range_constexpr(self.warps):
+                        s_sum += smem_red[Int32(ww * n_vals) + idx]
+                    smem_part[idx] = s_sum
+
+            part_addr = shared_ptr_to_u32(storage.part.data_ptr())
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if sk == Int32(0):
+                for it in cutlass.range_constexpr(iters):
+                    idx = tid + Int32(it * self.threads)
+                    if idx < Int32(n_vals):
+                        mt = idx // Int32(128)
+                        rem = idx % Int32(128)
+                        n_loc = rem // Int32(8)
+                        m_loc = rem % Int32(8)
+                        m_idx = mt * Int32(8) + m_loc
+                        feat = n_tile * Int32(16) + n_loc
+                        if m_idx < rows and feat < Int32(self.n_down):
+                            aligned_idx = idx & Int32(-4)
+                            sub = idx & Int32(3)
+                            dsm_off = part_addr + aligned_idx * Int32(4)
+                            tot = Float32(0.0)
+                            for peer in cutlass.range_constexpr(self.split_k):
+                                v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(peer))
+                                tot += v0 if sub == Int32(0) else (v1 if sub == Int32(1) else (v2 if sub == Int32(2) else v3))
+                            rb = BFloat16(tot)
+                            if feat < Int32(self.lowrank):
+                                sc = Float32(BFloat16(Float32(rb) * Float32(0.25)))
+                                _flat(bottleneck)[Int64(m_idx) * Int64(self.lowrank) + Int64(feat)] = BFloat16(sc * _sigmoid(sc))
+                            elif cutlass.const_expr(self.has_next_inj):
+                                _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
 
 
 class GateNoSyncPdl:
@@ -707,7 +866,9 @@ class GateNoSyncPdl:
         use_pdl: bool = True,
     ):
         assert lowrank % 64 == 0 and lowrank >= 128 and streams == 4
-        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM121
+        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_TUNABLE
+        assert warps in (2, 4, 8)
+        assert (hidden_size // 4) % warps == 0
         self.hidden_size = int(hidden_size)
         self.streams = int(streams)
         self.residual_width = self.streams * self.hidden_size
@@ -822,6 +983,330 @@ class GateNoSyncPdl:
                     out_t[Int64(r1) * Int64(self.hidden_size) + Int64(col)] = BFloat16(s1 * Float32(0.25))
 
 
+@dataclass(frozen=True, kw_only=True)
+class DecodeCombineMixPdlQuery:
+    """Problem geometry for preparation-time 3-stage PDL decode hyperconnection tuning."""
+
+    tokens: int
+    hidden_size: int
+    lowrank: int
+    has_next_injection: bool = True
+    fuse_mlp: bool = False
+    use_pdl: bool = True
+    autotune_effort: str = "default"
+
+
+@dataclass(frozen=True, kw_only=True)
+class DecodeCombineMixPdlConfig:
+    """Schedule selection for the 3-stage PDL decode hyperconnection chain."""
+
+    cn_warps: int
+    down_variant: str
+    down_split_k: int
+    down_warps: int
+    gate_warps: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cn_warps": int(self.cn_warps),
+            "down_variant": str(self.down_variant),
+            "down_split_k": int(self.down_split_k),
+            "down_warps": int(self.down_warps),
+            "gate_warps": int(self.gate_warps),
+        }
+
+    @classmethod
+    def from_config(cls, payload: FrozenMapping) -> DecodeCombineMixPdlConfig:
+        expected = {
+            "cn_warps",
+            "down_variant",
+            "down_split_k",
+            "down_warps",
+            "gate_warps",
+        }
+        if set(payload) != expected:
+            raise ValueError(f"decode PDL config fields must be {expected}")
+        for key in ("cn_warps", "down_split_k", "down_warps", "gate_warps"):
+            if type(payload[key]) is not int:
+                raise TypeError(f"decode PDL config {key} must be an int, got {payload[key]!r}")
+        if type(payload["down_variant"]) is not str:
+            raise TypeError(f"decode PDL config down_variant must be a str, got {payload["down_variant"]!r}")
+        return cls(
+            cn_warps=payload["cn_warps"],
+            down_variant=payload["down_variant"],
+            down_split_k=payload["down_split_k"],
+            down_warps=payload["down_warps"],
+            gate_warps=payload["gate_warps"],
+        )
+
+
+def make_decode_combine_mix_pdl_query(
+    *,
+    tokens: int,
+    hidden_size: int,
+    lowrank: int,
+    has_next_injection: bool = True,
+    fuse_mlp: bool = False,
+    device: torch.device | None = None,
+    use_pdl: bool | None = None,
+    autotune_effort: AutotuneEffort | str = "default",
+) -> DecodeCombineMixPdlQuery:
+    """Build a ``DecodeCombineMixPdlQuery`` resolving PDL override and effort."""
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(device, default=True)
+        if use_pdl is None and device is not None
+        else bool(True if use_pdl is None else use_pdl)
+    )
+    resolved_effort = AutotuneEffort(autotune_effort).value
+    return DecodeCombineMixPdlQuery(
+        tokens=int(tokens),
+        hidden_size=int(hidden_size),
+        lowrank=int(lowrank),
+        has_next_injection=bool(has_next_injection),
+        fuse_mlp=bool(fuse_mlp),
+        use_pdl=resolved_pdl,
+        autotune_effort=resolved_effort,
+    )
+
+
+def _max_rows_for_tokens(tokens: int) -> int:
+    return 1 if tokens == 1 else ((tokens + 7) // 8) * 8
+
+
+def _validate_decode_pdl_query(query: object, device: DeviceIdentity | None) -> None:
+    if not isinstance(query, DecodeCombineMixPdlQuery):
+        raise TypeError("flare.hyperconnection_decode_pdl queries must be DecodeCombineMixPdlQuery")
+    if type(query.tokens) is not int or not 1 <= query.tokens <= _MAX_DECODE_TOKENS_TUNABLE:
+        raise ValueError(f"decode PDL tokens must be an int in 1..{_MAX_DECODE_TOKENS_TUNABLE}, got {query.tokens!r}")
+    if (
+        type(query.hidden_size) is not int
+        or not _MIN_TUNABLE_HIDDEN_SIZE <= query.hidden_size <= _MAX_TUNABLE_HIDDEN_SIZE
+        or query.hidden_size % 512 != 0
+    ):
+        raise ValueError(
+            f"decode PDL hidden_size must be a multiple of 512 in "
+            f"{_MIN_TUNABLE_HIDDEN_SIZE}..{_MAX_TUNABLE_HIDDEN_SIZE}, got {query.hidden_size!r}"
+        )
+    if type(query.lowrank) is not int or query.lowrank < 128 or query.lowrank % 64 != 0:
+        raise ValueError(f"decode PDL lowrank must be a multiple of 64 >= 128, got {query.lowrank!r}")
+    for flag_name in ("has_next_injection", "fuse_mlp", "use_pdl"):
+        if type(getattr(query, flag_name)) is not bool:
+            raise TypeError(f"decode PDL {flag_name} must be a bool")
+    if type(query.autotune_effort) is not str or query.autotune_effort not in ("off", "default", "audit"):
+        raise ValueError(
+            f"decode PDL autotune_effort must be one of 'off', 'default', 'audit', got {query.autotune_effort!r}"
+        )
+    if device is not None:
+        if device.compute_capability[0] < 12:
+            raise ValueError(
+                f"flare.hyperconnection_decode_pdl requires SM120+, got {device.compute_capability}"
+            )
+        if device.sm_count < 1:
+            raise ValueError(f"decode PDL requires active sm_count >= 1, got {device.sm_count}")
+
+
+def _cn_warps_values(hidden_size: int) -> tuple[int, ...]:
+    packs = hidden_size // 8
+    one_pass = packs // _LANES
+    if one_pass > 8 and one_pass <= 16:
+        return (4, 8, one_pass)
+    return (4, 8)
+
+
+def _m1_down_warps_values(k: int) -> tuple[int, ...]:
+    blocks = k // 512
+    return tuple(w for w in (2, 4, 5, 8, 10) if blocks % w == 0 and (blocks // w) >= 2)
+
+
+def _default_decode_pdl_config(
+    query: DecodeCombineMixPdlQuery,
+    device: DeviceIdentity | None,
+) -> DecodeCombineMixPdlConfig:
+    k = 4 * query.hidden_size
+    max_rows = _max_rows_for_tokens(query.tokens)
+    active_sms = 48 if device is None else int(device.sm_count)
+    if query.tokens == 1:
+        return DecodeCombineMixPdlConfig(
+            cn_warps=8,
+            down_variant="m1",
+            down_split_k=1,
+            down_warps=_default_m1_warps(k),
+            gate_warps=4,
+        )
+    return DecodeCombineMixPdlConfig(
+        cn_warps=8,
+        down_variant="dsmem16" if max_rows > _MAX_DECODE_TOKENS else "dsmem8",
+        down_split_k=_default_down_split_k(active_sms),
+        down_warps=8,
+        gate_warps=4,
+    )
+
+
+def _decode_pdl_parameter_space(
+    query: DecodeCombineMixPdlQuery,
+    device: DeviceIdentity | None,
+) -> ParameterSpace:
+    k = 4 * query.hidden_size
+    max_rows = _max_rows_for_tokens(query.tokens)
+    max_m_tiles = (max_rows + 7) // 8
+    active_sms = None if device is None else int(device.sm_count)
+    default_sk = _default_down_split_k(48 if active_sms is None else active_sms)
+    default_m1_w = _default_m1_warps(k)
+    alt_m1_w = 4 if default_m1_w == 5 else 8
+
+    if query.tokens == 1:
+        down_variants: tuple[str, ...] = ("m1",)
+        split_k_values: tuple[int, ...] = (1,)
+        down_warps_values = _m1_down_warps_values(k)
+    else:
+        down_variants = ("dsmem8", "dsmem16") if max_rows <= _MAX_DECODE_TOKENS else ("dsmem16",)
+        split_k_values = tuple(sk for sk in (1, 2, 4) if active_sms is None or sk <= active_sms)
+        down_warps_values = (4, 8)
+
+    gate_warps_values = tuple(w for w in (2, 4, 8) if (query.hidden_size // 4) % w == 0)
+
+    def _is_legal(assignment) -> bool:
+        dv = assignment["down_variant"]
+        sk = int(assignment["down_split_k"])
+        dw = int(assignment["down_warps"])
+        if active_sms is not None and sk > active_sms:
+            return False
+        if dv == "m1":
+            return sk == 1 and k % (dw * 512) == 0 and (k // 512) // dw >= 2
+        if dv == "dsmem8":
+            return (
+                max_rows <= _MAX_DECODE_TOKENS
+                and max_m_tiles * 64 <= dw * _LANES
+                and k % (sk * dw * 64) == 0
+                and (k // (sk * dw * 64)) >= 2
+            )
+        if dv == "dsmem16":
+            return (
+                max_rows <= _MAX_DECODE_TOKENS_TUNABLE
+                and k % (sk * dw * 64) == 0
+                and (k // (sk * dw * 64)) >= 1
+            )
+        return False
+
+    def _is_default_efficient(assignment) -> bool:
+        if int(assignment["cn_warps"]) < 8:
+            return False
+        if int(assignment["gate_warps"]) < 4:
+            return False
+        dv = assignment["down_variant"]
+        sk = int(assignment["down_split_k"])
+        dw = int(assignment["down_warps"])
+        if dv == "m1":
+            return dw in (default_m1_w, alt_m1_w)
+        if dv == "dsmem8":
+            return dw == 8 and sk == default_sk
+        return dw == 8 and sk in (default_sk, 1)
+
+    return ParameterSpace.create(
+        _DECODE_PDL_KNOBS,
+        values={
+            "cn_warps": _cn_warps_values(query.hidden_size),
+            "down_variant": down_variants,
+            "down_split_k": split_k_values,
+            "down_warps": down_warps_values,
+            "gate_warps": gate_warps_values,
+        },
+        predicates=(_is_legal,),
+        efficiency_predicates=(_is_default_efficient,),
+        autotune_effort=query.autotune_effort,
+    )
+
+
+def _validate_decode_pdl_config(
+    query: object,
+    config: object,
+    device: DeviceIdentity | None,
+) -> None:
+    if not isinstance(config, DecodeCombineMixPdlConfig):
+        raise TypeError("flare.hyperconnection_decode_pdl configs must be DecodeCombineMixPdlConfig")
+    for key in ("cn_warps", "down_split_k", "down_warps", "gate_warps"):
+        if type(getattr(config, key)) is not int:
+            raise TypeError(f"decode PDL config {key} must be an int, got {getattr(config, key)!r}")
+    if type(config.down_variant) is not str:
+        raise TypeError(f"decode PDL config down_variant must be a str, got {config.down_variant!r}")
+    # Validate against the full legal space (ignoring efficiency predicates) so
+    # explicit pins and audit selections always pass.
+    audit_query = DecodeCombineMixPdlQuery(
+        tokens=query.tokens,
+        hidden_size=query.hidden_size,
+        lowrank=query.lowrank,
+        has_next_injection=query.has_next_injection,
+        fuse_mlp=query.fuse_mlp,
+        use_pdl=query.use_pdl,
+        autotune_effort=AutotuneEffort.AUDIT.value,
+    )
+    space = _decode_pdl_parameter_space(audit_query, device)
+    space.validate(config.to_dict())
+
+
+_DECODE_PDL_KNOBS = (
+    Knob(name="cn_warps", values=None, binding=ParameterBinding.COMPILE),
+    Knob(name="down_variant", values=None, binding=ParameterBinding.COMPILE),
+    Knob(name="down_split_k", values=None, binding=ParameterBinding.COMPILE),
+    Knob(name="down_warps", values=None, binding=ParameterBinding.COMPILE),
+    Knob(name="gate_warps", values=None, binding=ParameterBinding.COMPILE),
+)
+_DECODE_PDL_QUERY_FIELDS = frozenset(field.name for field in fields(DecodeCombineMixPdlQuery))
+_DECODE_PDL_CONFIG_FIELDS = frozenset(
+    ("cn_warps", "down_variant", "down_split_k", "down_warps", "gate_warps")
+)
+
+DECODE_COMBINE_MIX_PDL_CONTRACT = TuningContract(
+    component_id="flare.hyperconnection_decode_pdl",
+    query_schema_version=1,
+    config_schema_version=1,
+    query_fields=_DECODE_PDL_QUERY_FIELDS,
+    config_fields=_DECODE_PDL_CONFIG_FIELDS,
+    encode_query=lambda query: {name: getattr(query, name) for name in _DECODE_PDL_QUERY_FIELDS},
+    encode_config=DecodeCombineMixPdlConfig.to_dict,
+    decode_config=DecodeCombineMixPdlConfig.from_config,
+    validate_query=_validate_decode_pdl_query,
+    validate_config=_validate_decode_pdl_config,
+    default_config=_default_decode_pdl_config,
+    knobs=_DECODE_PDL_KNOBS,
+    parameters=_decode_pdl_parameter_space,
+    materialize=lambda _query, _device, assignment: DecodeCombineMixPdlConfig.from_config(assignment),
+    semantic_version=1,
+)
+
+
+def _resolve_down_schedule(
+    *,
+    tokens: int,
+    k: int,
+    use_m1: bool,
+    down_variant: str | None,
+    down_split_k: int,
+    down_warps: int | None,
+) -> tuple[str, int, int]:
+    use_m1_b = bool(use_m1)
+    if use_m1_b and int(tokens) != 1:
+        raise ValueError(f"decode PDL use_m1=True requires tokens == 1, got {tokens}")
+    if use_m1_b:
+        resolved_variant = "m1" if down_variant is None else str(down_variant)
+        resolved_split_k = 1
+        resolved_down_warps = _default_m1_warps(k) if down_warps is None else int(down_warps)
+    else:
+        max_rows = _max_rows_for_tokens(int(tokens))
+        resolved_variant = (
+            ("dsmem16" if max_rows > _MAX_DECODE_TOKENS else "dsmem8")
+            if down_variant is None
+            else str(down_variant)
+        )
+        resolved_split_k = int(down_split_k)
+        resolved_down_warps = 8 if down_warps is None else int(down_warps)
+    if (resolved_variant == "m1") != use_m1_b:
+        raise ValueError(
+            f"decode PDL down_variant={resolved_variant!r} is inconsistent with use_m1={use_m1_b}"
+        )
+    return resolved_variant, resolved_split_k, resolved_down_warps
+
+
 @dataclass(frozen=True)
 class DecodeCombineMixPdlSpec:
     tokens: int
@@ -832,10 +1317,200 @@ class DecodeCombineMixPdlSpec:
     eps: float
     use_m1: bool
     use_pdl: bool
+    cn_warps: int = 8
+    down_variant: str | None = None
+    down_split_k: int = 4
+    down_warps: int | None = None
+    gate_warps: int = 4
+
+    def resolved_config(self) -> DecodeCombineMixPdlConfig:
+        dv, sk, dw = _resolve_down_schedule(
+            tokens=int(self.tokens),
+            k=4 * int(self.hidden_size),
+            use_m1=bool(self.use_m1),
+            down_variant=self.down_variant,
+            down_split_k=int(self.down_split_k),
+            down_warps=self.down_warps,
+        )
+        return DecodeCombineMixPdlConfig(
+            cn_warps=int(self.cn_warps),
+            down_variant=dv,
+            down_split_k=sk,
+            down_warps=dw,
+            gate_warps=int(self.gate_warps),
+        )
+
+
+@dataclass(frozen=True)
+class DecodeCombineMixPdlState:
+    """Materialized 3-stage PDL decode hyperconnection state bound to a ``Plan``."""
+
+    query: DecodeCombineMixPdlQuery
+    config: DecodeCombineMixPdlConfig
+    spec: DecodeCombineMixPdlSpec
+    k_cn: object
+    k_dn: object
+    k_gt: object
 
 
 _CACHE: dict[tuple[object, ...], object] = {}
 register_program_cache(_CACHE)
+
+
+def _cn_cache_key(ordinal: int, hidden_size: int, fuse_mlp: bool, use_pdl: bool, cn_warps: int) -> tuple[object, ...]:
+    return ("cn", int(ordinal), int(hidden_size), bool(fuse_mlp), bool(use_pdl), int(cn_warps))
+
+
+def _dn_cache_key(
+    ordinal: int,
+    k: int,
+    lowrank: int,
+    has_next_injection: bool,
+    down_variant: str,
+    max_rows: int,
+    down_split_k: int,
+    down_warps: int,
+    use_pdl: bool,
+) -> tuple[object, ...]:
+    return (
+        "dn",
+        int(ordinal),
+        int(k),
+        int(lowrank),
+        bool(has_next_injection),
+        str(down_variant),
+        int(max_rows),
+        int(down_split_k),
+        int(down_warps),
+        bool(use_pdl),
+    )
+
+
+def _gt_cache_key(
+    ordinal: int,
+    hidden_size: int,
+    lowrank: int,
+    max_rows: int,
+    gate_warps: int,
+    use_pdl: bool,
+) -> tuple[object, ...]:
+    return ("gt", int(ordinal), int(hidden_size), int(lowrank), int(max_rows), int(gate_warps), bool(use_pdl))
+
+
+@program_cache(scope="preparation")
+def compile_decode_combine_norm_pdl(
+    hidden_size: int,
+    fuse_mlp: bool,
+    use_pdl: bool,
+    cn_warps: int,
+    ordinal: int,
+):
+    """Compile or load Stage 1 (``CombineNormMlpPdl``) without allocating tensors."""
+    dev_idx = int(ordinal)
+    key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps)
+    G = cute.AddressSpace.gmem
+    p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
+    p_f32 = make_ptr(Float32, 16, G, assumed_align=16)
+    with torch.cuda.device(dev_idx):
+        return b12x_compile(
+            CombineNormMlpPdl(hidden_size, 4, fuse_mlp, use_pdl, warps=cn_warps),
+            p_bf, p_bf, p_bf, p_bf, p_bf, p_f32, p_bf, p_bf,
+            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 4, key_cn),
+        )
+
+
+@program_cache(scope="preparation")
+def compile_decode_down_pdl(
+    k: int,
+    lowrank: int,
+    has_next_injection: bool,
+    down_variant: str,
+    max_rows: int,
+    down_split_k: int,
+    down_warps: int,
+    use_pdl: bool,
+    ordinal: int,
+):
+    """Compile or load Stage 2 (``DownM1Pdl`` / ``DownDsmemPdl`` / ``DownDsmem16Pdl``)."""
+    dev_idx = int(ordinal)
+    key_dn = _dn_cache_key(
+        dev_idx, k, lowrank, has_next_injection, down_variant, max_rows, down_split_k, down_warps, use_pdl
+    )
+    G = cute.AddressSpace.gmem
+    p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
+    with torch.cuda.device(dev_idx):
+        if down_variant == "m1":
+            return b12x_compile(
+                DownM1Pdl(k, lowrank, has_next_injection, use_pdl, warps=down_warps),
+                p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 3, key_dn),
+            )
+        if down_variant == "dsmem16":
+            return b12x_compile(
+                DownDsmem16Pdl(
+                    k, lowrank, has_next_injection,
+                    max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
+                ),
+                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 2, key_dn),
+            )
+        if down_variant == "dsmem8":
+            return b12x_compile(
+                DownDsmemPdl(
+                    k, lowrank, has_next_injection,
+                    max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
+                ),
+                p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem", 3, key_dn),
+            )
+        raise ValueError(f"unknown decode PDL down_variant {down_variant!r}")
+
+
+@program_cache(scope="preparation")
+def compile_decode_gate_pdl(
+    hidden_size: int,
+    lowrank: int,
+    max_rows: int,
+    gate_warps: int,
+    use_pdl: bool,
+    ordinal: int,
+):
+    """Compile or load Stage 3 (``GateNoSyncPdl``) without allocating tensors."""
+    dev_idx = int(ordinal)
+    key_gt = _gt_cache_key(dev_idx, hidden_size, lowrank, max_rows, gate_warps, use_pdl)
+    G = cute.AddressSpace.gmem
+    p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
+    with torch.cuda.device(dev_idx):
+        return b12x_compile(
+            GateNoSyncPdl(hidden_size, 4, lowrank, max_rows=max_rows, warps=gate_warps, use_pdl=use_pdl),
+            p_bf, p_bf, p_bf, p_bf, Int32(max_rows), current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 3, key_gt),
+        )
+
+
+def _supports_decode_combine_mix_pdl_weights_and_device(
+    hidden_size: int,
+    lowrank: int,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    device: torch.device,
+    *,
+    has_next_injection: bool,
+) -> bool:
+    required_down_rows = lowrank + (4 if has_next_injection else 0)
+    if w_down.dtype != torch.bfloat16 or w_up.dtype != torch.bfloat16:
+        return False
+    if (
+        w_down.ndim != 2
+        or w_down.shape[0] < required_down_rows
+        or w_down.shape[1] != 4 * hidden_size
+        or not w_down.is_contiguous()
+    ):
+        return False
+    if w_up.ndim != 2 or tuple(w_up.shape) != (4 * hidden_size, lowrank) or not w_up.is_contiguous():
+        return False
+    return get_active_sm_count(device) >= 1
 
 
 def supports_decode_combine_mix_pdl(
@@ -849,6 +1524,7 @@ def supports_decode_combine_mix_pdl(
     *,
     has_next_injection: bool = True,
 ) -> bool:
+    """Default heuristic eligibility for the 3-stage PDL decode combine+mix path."""
     if device.type != "cuda":
         return False
     major, _ = torch.cuda.get_device_capability(device)
@@ -858,21 +1534,40 @@ def supports_decode_combine_mix_pdl(
         return False
     if hidden_size not in (2048, 2560) or lowrank not in (256, 320):
         return False
-    required_down_rows = lowrank + (4 if has_next_injection else 0)
-    if w_down.dtype != torch.bfloat16 or w_up.dtype != torch.bfloat16:
+    return _supports_decode_combine_mix_pdl_weights_and_device(
+        hidden_size, lowrank, w_down, w_up, device, has_next_injection=has_next_injection
+    )
+
+
+def supports_tunable_decode_combine_mix_pdl(
+    tokens: int,
+    following_tokens: int,
+    hidden_size: int,
+    lowrank: int,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    device: torch.device,
+    *,
+    has_next_injection: bool = True,
+) -> bool:
+    """Structural eligibility for preparation-time ``DECODE_COMBINE_MIX_PDL_CONTRACT`` tuning."""
+    if device.type != "cuda":
+        return False
+    major, _ = torch.cuda.get_device_capability(device)
+    if major < 12:
+        return False
+    if tokens != following_tokens or not 1 <= tokens <= _MAX_DECODE_TOKENS_TUNABLE:
         return False
     if (
-        w_down.ndim != 2
-        or w_down.shape[0] < required_down_rows
-        or w_down.shape[1] != 4 * hidden_size
-        or not w_down.is_contiguous()
+        not _MIN_TUNABLE_HIDDEN_SIZE <= hidden_size <= _MAX_TUNABLE_HIDDEN_SIZE
+        or hidden_size % 512 != 0
+        or lowrank < 128
+        or lowrank % 64 != 0
     ):
         return False
-    if w_up.ndim != 2 or tuple(w_up.shape) != (4 * hidden_size, lowrank) or not w_up.is_contiguous():
-        return False
-    if tokens > 1 and get_active_sm_count(device) < 4:
-        return False
-    return True
+    return _supports_decode_combine_mix_pdl_weights_and_device(
+        hidden_size, lowrank, w_down, w_up, device, has_next_injection=has_next_injection
+    )
 
 
 def _get_compiled(
@@ -886,81 +1581,65 @@ def _get_compiled(
     eps: float,
     use_m1: bool,
     use_pdl: bool,
+    cn_warps: int = 8,
+    down_variant: str | None = None,
+    down_split_k: int = 4,
+    down_warps: int | None = None,
+    gate_warps: int = 4,
+    enforce_arch_cap: bool = True,
 ):
+    del eps
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     k = 4 * hidden_size
-    max_rows = 1 if use_m1 else ((tokens + 7) // 8) * 8
-    G = cute.AddressSpace.gmem
-    p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
-    p_f32 = make_ptr(Float32, 16, G, assumed_align=16)
+    max_rows = 1 if use_m1 else _max_rows_for_tokens(tokens)
+    if enforce_arch_cap and not use_m1 and max_rows > _MAX_DECODE_TOKENS:
+        max_cap = decode_combine_mix_pdl_max_tokens(device)
+        if max_rows > max_cap:
+            raise ValueError(
+                f"decode_combine_mix_pdl supports at most {max_cap} tokens "
+                f"on cuda:{dev_idx}, got {tokens}"
+            )
+    resolved_variant, resolved_split_k, resolved_down_warps = _resolve_down_schedule(
+        tokens=tokens,
+        k=k,
+        use_m1=use_m1,
+        down_variant=down_variant,
+        down_split_k=down_split_k,
+        down_warps=down_warps,
+    )
 
-    key_cn = ("cn", dev_idx, hidden_size, fuse_mlp, use_pdl)
+    key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps)
     k_cn = _CACHE.get(key_cn)
     if k_cn is None:
-        with torch.cuda.device(dev_idx):
-            k_cn = b12x_compile(
-                CombineNormMlpPdl(hidden_size, 4, fuse_mlp, use_pdl),
-                p_bf, p_bf, p_bf, p_bf, p_bf, p_f32, p_bf, p_bf,
-                Float32(eps), Int32(tokens), Int64(4), Int64(1), current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 3, key_cn),
-            )
+        k_cn = compile_decode_combine_norm_pdl(hidden_size, fuse_mlp, use_pdl, cn_warps, dev_idx)
         _CACHE[key_cn] = k_cn
 
-    key_dn = ("dn", dev_idx, k, lowrank, has_next_injection, use_m1, max_rows, use_pdl)
+    key_dn = _dn_cache_key(
+        dev_idx, k, lowrank, has_next_injection, resolved_variant,
+        max_rows, resolved_split_k, resolved_down_warps, use_pdl,
+    )
     k_dn = _CACHE.get(key_dn)
     if k_dn is None:
-        with torch.cuda.device(dev_idx):
-            if use_m1:
-                k_dn = b12x_compile(
-                    DownM1Pdl(k, lowrank, has_next_injection, use_pdl),
-                    p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 2, key_dn),
-                )
-            elif max_rows > _MAX_DECODE_TOKENS:
-                max_cap = decode_combine_mix_pdl_max_tokens(device)
-                if max_rows > max_cap:
-                    raise ValueError(
-                        f"decode_combine_mix_pdl supports at most {max_cap} tokens "
-                        f"on cuda:{dev_idx}, got {tokens}"
-                    )
-                k_dn = b12x_compile(
-                    DownDsmem16Pdl(
-                        k, lowrank, has_next_injection,
-                        max_rows=max_rows, split_k=4, warps=8, use_pdl=use_pdl,
-                    ),
-                    p_bf, p_bf, p_bf, p_bf, Int32(tokens), Int64(k), current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 1, key_dn),
-                )
-            else:
-                k_dn = b12x_compile(
-                    DownDsmemPdl(
-                        k, lowrank, has_next_injection,
-                        max_rows=max_rows, split_k=4, warps=8, use_pdl=use_pdl,
-                    ),
-                    p_bf, p_bf, p_bf, p_bf, Int32(tokens), Int64(k), current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem", 2, key_dn),
-                )
+        k_dn = compile_decode_down_pdl(
+            k, lowrank, has_next_injection, resolved_variant,
+            max_rows, resolved_split_k, resolved_down_warps, use_pdl, dev_idx,
+        )
         _CACHE[key_dn] = k_dn
 
-    key_gt = ("gt", dev_idx, hidden_size, lowrank, max_rows, use_pdl)
+    key_gt = _gt_cache_key(dev_idx, hidden_size, lowrank, max_rows, gate_warps, use_pdl)
     k_gt = _CACHE.get(key_gt)
     if k_gt is None:
-        with torch.cuda.device(dev_idx):
-            k_gt = b12x_compile(
-                GateNoSyncPdl(hidden_size, 4, lowrank, max_rows=max_rows, warps=4, use_pdl=use_pdl),
-                p_bf, p_bf, p_bf, p_bf, Int32(tokens), current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 2, key_gt),
-            )
+        k_gt = compile_decode_gate_pdl(hidden_size, lowrank, max_rows, gate_warps, use_pdl, dev_idx)
         _CACHE[key_gt] = k_gt
 
     return k_cn, k_dn, k_gt
 
 
-@torch.library.custom_op(
-    "flare::mhc_decode_combine_mix_pdl",
-    mutates_args=("combined", "normalized", "bottleneck", "next_injection", "block_input"),
-)
-def _mhc_decode_combine_mix_pdl(
+def _launch_compiled_trio(
+    k_cn,
+    k_dn,
+    k_gt,
+    *,
     residual: torch.Tensor,
     block_out: torch.Tensor,
     shared_projected: torch.Tensor,
@@ -974,26 +1653,10 @@ def _mhc_decode_combine_mix_pdl(
     bottleneck: torch.Tensor,
     next_injection: torch.Tensor,
     block_input: torch.Tensor,
-    hidden_size: int,
-    lowrank: int,
-    has_next_injection: bool,
-    fuse_mlp: bool,
     eps: float,
     use_m1: bool,
-    use_pdl: bool,
 ) -> None:
     rows = int(residual.shape[0])
-    k_cn, k_dn, k_gt = _get_compiled(
-        device=residual.device,
-        tokens=rows,
-        hidden_size=hidden_size,
-        lowrank=lowrank,
-        has_next_injection=has_next_injection,
-        fuse_mlp=fuse_mlp,
-        eps=eps,
-        use_m1=use_m1,
-        use_pdl=use_pdl,
-    )
     G = cute.AddressSpace.gmem
     st = current_cuda_stream()
     run_compiled(
@@ -1052,6 +1715,330 @@ def _mhc_decode_combine_mix_pdl(
     )
 
 
+def plan_decode_combine_mix_pdl(
+    query: DecodeCombineMixPdlQuery,
+    *,
+    device: torch.device | int | str,
+    eps: float = 1e-6,
+    override: DecodeCombineMixPdlConfig | None = None,
+) -> Plan:
+    """Declare a session-managed ``Plan`` for the 3-stage PDL decode hyperconnection."""
+    dev = torch.device(device)
+    max_rows = _max_rows_for_tokens(query.tokens)
+    k = 4 * query.hidden_size
+    eps_f = float(eps)
+
+    def compile_jobs(config: DecodeCombineMixPdlConfig, _detected) -> tuple[CompileJob, ...]:
+        return (
+            CompileJob.create(
+                "hyperflare_recipes.components.hyperconnection_decode_pdl:compile_decode_combine_norm_pdl",
+                query.hidden_size,
+                query.fuse_mlp,
+                query.use_pdl,
+                config.cn_warps,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+            CompileJob.create(
+                "hyperflare_recipes.components.hyperconnection_decode_pdl:compile_decode_down_pdl",
+                k,
+                query.lowrank,
+                query.has_next_injection,
+                config.down_variant,
+                max_rows,
+                config.down_split_k,
+                config.down_warps,
+                query.use_pdl,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+            CompileJob.create(
+                "hyperflare_recipes.components.hyperconnection_decode_pdl:compile_decode_gate_pdl",
+                query.hidden_size,
+                query.lowrank,
+                max_rows,
+                config.gate_warps,
+                query.use_pdl,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def materialize(selection, detected) -> DecodeCombineMixPdlState:
+        cfg: DecodeCombineMixPdlConfig = selection.config
+        ordinal = 0 if detected.ordinal is None else int(detected.ordinal)
+        k_cn = compile_decode_combine_norm_pdl(
+            query.hidden_size, query.fuse_mlp, query.use_pdl, cfg.cn_warps, ordinal
+        )
+        k_dn = compile_decode_down_pdl(
+            k, query.lowrank, query.has_next_injection, cfg.down_variant,
+            max_rows, cfg.down_split_k, cfg.down_warps, query.use_pdl, ordinal,
+        )
+        k_gt = compile_decode_gate_pdl(
+            query.hidden_size, query.lowrank, max_rows, cfg.gate_warps, query.use_pdl, ordinal
+        )
+        load_programs((k_cn, k_dn, k_gt))
+        spec = DecodeCombineMixPdlSpec(
+            tokens=query.tokens,
+            hidden_size=query.hidden_size,
+            lowrank=query.lowrank,
+            has_next_injection=query.has_next_injection,
+            fuse_mlp=query.fuse_mlp,
+            eps=eps_f,
+            use_m1=(query.tokens == 1),
+            use_pdl=query.use_pdl,
+            cn_warps=cfg.cn_warps,
+            down_variant=cfg.down_variant,
+            down_split_k=cfg.down_split_k,
+            down_warps=cfg.down_warps,
+            gate_warps=cfg.gate_warps,
+        )
+        state = DecodeCombineMixPdlState(
+            query=query,
+            config=cfg,
+            spec=spec,
+            k_cn=k_cn,
+            k_dn=k_dn,
+            k_gt=k_gt,
+        )
+        return attach_programs(state, k_cn, k_dn, k_gt)
+
+    return custom_plan(
+        contract=DECODE_COMBINE_MIX_PDL_CONTRACT,
+        query=query,
+        compile_jobs=compile_jobs,
+        memory_requirements=lambda _config, _detected: MemoryRequirements(),
+        materialize=materialize,
+        override=override,
+        device=dev,
+    )
+
+
+def prepare_decode_combine_mix_pdl_call(
+    state: DecodeCombineMixPdlState,
+    *,
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> PreparedCall:
+    """Build an owner-free priming ``PreparedCall`` over caller-owned scratch tensors."""
+    sp = block_out if shared_projected is None else shared_projected
+    sg = injection if shared_gate is None else shared_gate
+    spec = state.spec
+
+    def run() -> None:
+        device = residual.device
+        rows = int(residual.shape[0])
+        combined = torch.empty_like(residual)
+        normalized = torch.empty_like(residual)
+        bottleneck = torch.empty((rows, spec.lowrank), dtype=torch.bfloat16, device=device)
+        next_inj = (
+            torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
+            if spec.has_next_injection
+            else torch.empty((1,), dtype=torch.bfloat16, device=device)
+        )
+        block_input = torch.empty((rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
+        _launch_compiled_trio(
+            state.k_cn,
+            state.k_dn,
+            state.k_gt,
+            residual=residual,
+            block_out=block_out,
+            shared_projected=sp,
+            shared_gate=sg,
+            injection=injection,
+            norm_gain=norm_gain,
+            w_down=w_down,
+            w_up=w_up,
+            combined=combined,
+            normalized=normalized,
+            bottleneck=bottleneck,
+            next_injection=next_inj,
+            block_input=block_input,
+            eps=spec.eps,
+            use_m1=spec.use_m1,
+        )
+
+    return PreparedCall(run=run, owners=())
+
+
+class DecodeCombineMixPdlBenchmarkInputs:
+    """Transient GPU tensors used strictly during ``PreparationSession`` candidate racing."""
+
+    def __init__(
+        self,
+        query: DecodeCombineMixPdlQuery,
+        device: torch.device,
+        *,
+        norm_gain: torch.Tensor | None = None,
+        w_down: torch.Tensor | None = None,
+        w_up: torch.Tensor | None = None,
+    ) -> None:
+        dev = torch.device(device)
+        rows = query.tokens
+        k = 4 * query.hidden_size
+        n_down = query.lowrank + (4 if query.has_next_injection else 0)
+        w_down_rows = ((n_down + 15) // 16 * 16) if query.has_next_injection else query.lowrank
+        g = torch.Generator(device=dev).manual_seed(1701 + rows * 31 + query.hidden_size)
+        self.residual = torch.randn((rows, k), dtype=torch.bfloat16, device=dev, generator=g) * 0.5
+        self.block_out = torch.randn((rows, query.hidden_size), dtype=torch.bfloat16, device=dev, generator=g) * 0.5
+        self.injection = torch.randn((rows, 4), dtype=torch.bfloat16, device=dev, generator=g) * 0.5
+        if query.fuse_mlp:
+            self.shared_projected = (
+                torch.randn((rows, query.hidden_size), dtype=torch.bfloat16, device=dev, generator=g) * 0.5
+            )
+            self.shared_gate = torch.randn((rows, 1), dtype=torch.bfloat16, device=dev, generator=g) * 0.5
+        else:
+            self.shared_projected = self.block_out
+            self.shared_gate = self.injection
+        self.norm_gain = (
+            (1.0 + torch.randn((k,), dtype=torch.float32, device=dev, generator=g) * 0.1).contiguous()
+            if norm_gain is None
+            else norm_gain
+        )
+        self.w_down = (
+            torch.randn((w_down_rows, k), dtype=torch.bfloat16, device=dev, generator=g) * 0.05
+            if w_down is None
+            else w_down
+        )
+        self.w_up = (
+            torch.randn((k, query.lowrank), dtype=torch.bfloat16, device=dev, generator=g) * 0.05
+            if w_up is None
+            else w_up
+        )
+        self.combined = torch.empty_like(self.residual)
+        self.normalized = torch.empty_like(self.residual)
+        self.bottleneck = torch.empty((rows, query.lowrank), dtype=torch.bfloat16, device=dev)
+        self.next_injection = (
+            torch.empty((rows, 4), dtype=torch.bfloat16, device=dev)
+            if query.has_next_injection
+            else torch.empty((1,), dtype=torch.bfloat16, device=dev)
+        )
+        self.block_input = torch.empty((rows, query.hidden_size), dtype=torch.bfloat16, device=dev)
+
+    def call(
+        self,
+        state: DecodeCombineMixPdlState,
+        *,
+        norm_gain: torch.Tensor | None = None,
+        w_down: torch.Tensor | None = None,
+        w_up: torch.Tensor | None = None,
+    ) -> PreparedCall:
+        ng = self.norm_gain if norm_gain is None else norm_gain
+        wd = self.w_down if w_down is None else w_down
+        wu = self.w_up if w_up is None else w_up
+        spec = state.spec
+
+        def run() -> None:
+            _launch_compiled_trio(
+                state.k_cn,
+                state.k_dn,
+                state.k_gt,
+                residual=self.residual,
+                block_out=self.block_out,
+                shared_projected=self.shared_projected,
+                shared_gate=self.shared_gate,
+                injection=self.injection,
+                norm_gain=ng,
+                w_down=wd,
+                w_up=wu,
+                combined=self.combined,
+                normalized=self.normalized,
+                bottleneck=self.bottleneck,
+                next_injection=self.next_injection,
+                block_input=self.block_input,
+                eps=spec.eps,
+                use_m1=spec.use_m1,
+            )
+
+        output = (
+            (self.combined, self.block_input, self.next_injection)
+            if spec.has_next_injection
+            else (self.combined, self.block_input)
+        )
+        return PreparedCall(run=run, output=output, produce=self._produce, owners=(self,))
+
+    def _produce(self) -> None:
+        self.combined.zero_()
+        self.block_input.zero_()
+        self.next_injection.zero_()
+
+
+@torch.library.custom_op(
+    "flare::mhc_decode_combine_mix_pdl",
+    mutates_args=("combined", "normalized", "bottleneck", "next_injection", "block_input"),
+)
+def _mhc_decode_combine_mix_pdl(
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    block_input: torch.Tensor,
+    hidden_size: int,
+    lowrank: int,
+    has_next_injection: bool,
+    fuse_mlp: bool,
+    eps: float,
+    use_m1: bool,
+    use_pdl: bool,
+    cn_warps: int,
+    down_variant: str,
+    down_split_k: int,
+    down_warps: int,
+    gate_warps: int,
+) -> None:
+    _check_cuda_operands_aligned(
+        (residual, block_out, norm_gain, w_down, w_up, *((shared_projected,) if fuse_mlp else ()))
+    )
+    rows = int(residual.shape[0])
+    k_cn, k_dn, k_gt = _get_compiled(
+        device=residual.device,
+        tokens=rows,
+        hidden_size=hidden_size,
+        lowrank=lowrank,
+        has_next_injection=has_next_injection,
+        fuse_mlp=fuse_mlp,
+        eps=eps,
+        use_m1=use_m1,
+        use_pdl=use_pdl,
+        cn_warps=cn_warps,
+        down_variant=down_variant,
+        down_split_k=down_split_k,
+        down_warps=down_warps,
+        gate_warps=gate_warps,
+    )
+    _launch_compiled_trio(
+        k_cn,
+        k_dn,
+        k_gt,
+        residual=residual,
+        block_out=block_out,
+        shared_projected=shared_projected,
+        shared_gate=shared_gate,
+        injection=injection,
+        norm_gain=norm_gain,
+        w_down=w_down,
+        w_up=w_up,
+        combined=combined,
+        normalized=normalized,
+        bottleneck=bottleneck,
+        next_injection=next_injection,
+        block_input=block_input,
+        eps=eps,
+        use_m1=use_m1,
+    )
+
+
 @_mhc_decode_combine_mix_pdl.register_fake
 def _fake_mhc_decode_combine_mix_pdl(
     residual,
@@ -1074,6 +2061,81 @@ def _fake_mhc_decode_combine_mix_pdl(
     eps,
     use_m1,
     use_pdl,
+    cn_warps,
+    down_variant,
+    down_split_k,
+    down_warps,
+    gate_warps,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::mhc_decode_combine_mix_pdl_plan",
+    mutates_args=("combined", "normalized", "bottleneck", "next_injection", "block_input"),
+)
+def _mhc_decode_combine_mix_pdl_plan(
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    block_input: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    state: DecodeCombineMixPdlState = require_prepared(
+        plan_from_handle(plan_handle),
+        DECODE_COMBINE_MIX_PDL_CONTRACT.component_id,
+        residual.device,
+    )
+    _check_cuda_operands_aligned(
+        (residual, block_out, norm_gain, w_down, w_up, *((shared_projected,) if state.spec.fuse_mlp else ()))
+    )
+    _launch_compiled_trio(
+        state.k_cn,
+        state.k_dn,
+        state.k_gt,
+        residual=residual,
+        block_out=block_out,
+        shared_projected=shared_projected,
+        shared_gate=shared_gate,
+        injection=injection,
+        norm_gain=norm_gain,
+        w_down=w_down,
+        w_up=w_up,
+        combined=combined,
+        normalized=normalized,
+        bottleneck=bottleneck,
+        next_injection=next_injection,
+        block_input=block_input,
+        eps=state.spec.eps,
+        use_m1=state.spec.use_m1,
+    )
+
+
+@_mhc_decode_combine_mix_pdl_plan.register_fake
+def _fake_mhc_decode_combine_mix_pdl_plan(
+    residual,
+    block_out,
+    shared_projected,
+    shared_gate,
+    injection,
+    norm_gain,
+    w_down,
+    w_up,
+    combined,
+    normalized,
+    bottleneck,
+    next_injection,
+    block_input,
+    plan_handle,
 ) -> None:
     pass
 
@@ -1087,12 +2149,30 @@ def warmup_decode_combine_mix_pdl(
     fuse_mlp: bool,
     eps: float,
     device: torch.device,
+    config: DecodeCombineMixPdlConfig | None = None,
 ) -> DecodeCombineMixPdlSpec:
     max_tokens = decode_combine_mix_pdl_max_tokens(device)
     if not 1 <= int(tokens) <= max_tokens:
         raise ValueError(
             f"decode PDL combine_mix supports 1..{max_tokens} tokens on {device}, got {tokens}"
         )
+    use_pdl = sm120_consumer_pdl_enabled(device, default=True)
+    query = DecodeCombineMixPdlQuery(
+        tokens=int(tokens),
+        hidden_size=int(hidden_size),
+        lowrank=int(lowrank),
+        has_next_injection=bool(has_next_injection),
+        fuse_mlp=bool(fuse_mlp),
+        use_pdl=use_pdl,
+        autotune_effort=AutotuneEffort.OFF.value,
+    )
+    identity = _device_identity_for_decode_pdl(device)
+    DECODE_COMBINE_MIX_PDL_CONTRACT.validate_query(query, identity)
+    if config is None:
+        cfg = DECODE_COMBINE_MIX_PDL_CONTRACT.default_config(query, identity)
+    else:
+        DECODE_COMBINE_MIX_PDL_CONTRACT.validate_config(query, config, identity)
+        cfg = config
     spec = DecodeCombineMixPdlSpec(
         tokens=int(tokens),
         hidden_size=int(hidden_size),
@@ -1101,7 +2181,12 @@ def warmup_decode_combine_mix_pdl(
         fuse_mlp=bool(fuse_mlp),
         eps=float(eps),
         use_m1=(int(tokens) == 1),
-        use_pdl=sm120_consumer_pdl_enabled(device, default=True),
+        use_pdl=use_pdl,
+        cn_warps=cfg.cn_warps,
+        down_variant=cfg.down_variant,
+        down_split_k=cfg.down_split_k,
+        down_warps=cfg.down_warps,
+        gate_warps=cfg.gate_warps,
     )
     _get_compiled(
         device=device,
@@ -1113,8 +2198,104 @@ def warmup_decode_combine_mix_pdl(
         eps=spec.eps,
         use_m1=spec.use_m1,
         use_pdl=spec.use_pdl,
+        cn_warps=cfg.cn_warps,
+        down_variant=cfg.down_variant,
+        down_split_k=cfg.down_split_k,
+        down_warps=cfg.down_warps,
+        gate_warps=cfg.gate_warps,
     )
     return spec
+
+
+def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
+    """Return True when ``tensor`` is concrete (not compiling, proxied, fake, or meta)."""
+    return (
+        not torch.compiler.is_compiling()
+        and get_proxy_mode() is None
+        and not isinstance(tensor, FakeTensor)
+        and not getattr(tensor, "is_meta", False)
+    )
+
+
+def _check_cuda_operands_aligned(tensors: tuple[torch.Tensor, ...]) -> None:
+    for tensor in tensors:
+        if _is_concrete_tensor(tensor) and tensor.device.type == "cuda" and (tensor.data_ptr() % 16) != 0:
+            raise ValueError("decode PDL combine_mix requires 16-byte aligned CUDA operands")
+
+
+def _validate_launch_tensors(
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    *,
+    tokens: int,
+    hidden_size: int,
+    fuse_mlp: bool,
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> None:
+    rows = int(residual.shape[0])
+    residual_width = 4 * hidden_size
+    if residual.shape != (tokens, residual_width) or residual.dtype != torch.bfloat16 or not residual.is_contiguous():
+        raise ValueError(
+            f"decode PDL combine_mix requires contiguous BF16 [{tokens}, {residual_width}] residual, "
+            f"got {tuple(residual.shape)} {residual.dtype}"
+        )
+    if block_out.shape != (tokens, hidden_size) or block_out.dtype != torch.bfloat16 or not block_out.is_contiguous():
+        raise ValueError(
+            f"decode PDL combine_mix requires contiguous BF16 [{tokens}, {hidden_size}] block_out, "
+            f"got {tuple(block_out.shape)} {block_out.dtype}"
+        )
+    if injection.ndim != 2 or injection.shape != (tokens, 4) or injection.dtype != torch.bfloat16 or injection.stride(1) != 1:
+        raise ValueError(
+            f"decode PDL combine_mix requires row-contiguous BF16 [{tokens}, 4] injection, "
+            f"got {tuple(injection.shape)} {injection.dtype}"
+        )
+    if norm_gain.shape != (residual_width,) or norm_gain.dtype != torch.float32 or not norm_gain.is_contiguous():
+        raise ValueError(
+            f"decode PDL combine_mix requires contiguous FP32 [{residual_width}] norm_gain, "
+            f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
+        )
+    if fuse_mlp:
+        if shared_projected is None or shared_gate is None:
+            raise ValueError("fused MLP decode PDL combine_mix requires shared_projected and shared_gate")
+        if shared_projected.shape != block_out.shape or shared_projected.dtype != torch.bfloat16 or not shared_projected.is_contiguous():
+            raise ValueError("fused MLP decode PDL combine_mix requires contiguous BF16 shared_projected")
+        if shared_gate.ndim != 2 or shared_gate.shape != (rows, 1) or shared_gate.dtype != torch.bfloat16:
+            raise ValueError("fused MLP decode PDL combine_mix requires BF16 [tokens, 1] shared_gate")
+    aligned = (
+        residual,
+        block_out,
+        norm_gain,
+        w_down,
+        w_up,
+        *((shared_projected,) if fuse_mlp and shared_projected is not None else ()),
+    )
+    _check_cuda_operands_aligned(aligned)
+
+
+def _allocate_launch_outputs(
+    residual: torch.Tensor,
+    *,
+    hidden_size: int,
+    lowrank: int,
+    has_next_injection: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = int(residual.shape[0])
+    device = residual.device
+    combined = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    bottleneck = torch.empty((rows, lowrank), dtype=torch.bfloat16, device=device)
+    next_inj = (
+        torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
+        if has_next_injection
+        else torch.empty((1,), dtype=torch.bfloat16, device=device)
+    )
+    block_input = torch.empty((rows, hidden_size), dtype=torch.bfloat16, device=device)
+    return combined, normalized, bottleneck, next_inj, block_input
 
 
 def launch_decode_combine_mix_pdl(
@@ -1129,68 +2310,72 @@ def launch_decode_combine_mix_pdl(
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    rows = int(residual.shape[0])
-    residual_width = 4 * spec.hidden_size
-    if residual.shape != (spec.tokens, residual_width) or residual.dtype != torch.bfloat16 or not residual.is_contiguous():
-        raise ValueError(
-            f"decode PDL combine_mix requires contiguous BF16 [{spec.tokens}, {residual_width}] residual, "
-            f"got {tuple(residual.shape)} {residual.dtype}"
-        )
-    if block_out.shape != (spec.tokens, spec.hidden_size) or block_out.dtype != torch.bfloat16 or not block_out.is_contiguous():
-        raise ValueError(
-            f"decode PDL combine_mix requires contiguous BF16 [{spec.tokens}, {spec.hidden_size}] block_out, "
-            f"got {tuple(block_out.shape)} {block_out.dtype}"
-        )
-    if injection.ndim != 2 or injection.shape != (spec.tokens, 4) or injection.dtype != torch.bfloat16 or injection.stride(1) != 1:
-        raise ValueError(
-            f"decode PDL combine_mix requires row-contiguous BF16 [{spec.tokens}, 4] injection, "
-            f"got {tuple(injection.shape)} {injection.dtype}"
-        )
-    if norm_gain.shape != (residual_width,) or norm_gain.dtype != torch.float32 or not norm_gain.is_contiguous():
-        raise ValueError(
-            f"decode PDL combine_mix requires contiguous FP32 [{residual_width}] norm_gain, "
-            f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
-        )
-    if spec.fuse_mlp:
-        if shared_projected is None or shared_gate is None:
-            raise ValueError("fused MLP decode PDL combine_mix requires shared_projected and shared_gate")
-        if shared_projected.shape != block_out.shape or shared_projected.dtype != torch.bfloat16 or not shared_projected.is_contiguous():
-            raise ValueError("fused MLP decode PDL combine_mix requires contiguous BF16 shared_projected")
-        if shared_gate.ndim != 2 or shared_gate.shape != (rows, 1) or shared_gate.dtype != torch.bfloat16:
-            raise ValueError("fused MLP decode PDL combine_mix requires BF16 [tokens, 1] shared_gate")
-
-    device = residual.device
-    combined = torch.empty_like(residual)
-    normalized = torch.empty_like(residual)
-    bottleneck = torch.empty((rows, spec.lowrank), dtype=torch.bfloat16, device=device)
-    next_inj = (
-        torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
-        if spec.has_next_injection
-        else torch.empty((1,), dtype=torch.bfloat16, device=device)
+    _validate_launch_tensors(
+        residual, block_out, injection, norm_gain, w_down, w_up,
+        tokens=spec.tokens, hidden_size=spec.hidden_size, fuse_mlp=spec.fuse_mlp,
+        shared_projected=shared_projected, shared_gate=shared_gate,
     )
-    block_input = torch.empty((rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
+    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
+        residual,
+        hidden_size=spec.hidden_size,
+        lowrank=spec.lowrank,
+        has_next_injection=spec.has_next_injection,
+    )
     sp = block_out if shared_projected is None else shared_projected
     sg = injection if shared_gate is None else shared_gate
+    cfg = spec.resolved_config()
     _mhc_decode_combine_mix_pdl(
-        residual,
-        block_out,
-        sp,
-        sg,
-        injection,
-        norm_gain,
-        w_down,
-        w_up,
-        combined,
-        normalized,
-        bottleneck,
-        next_inj,
-        block_input,
-        spec.hidden_size,
-        spec.lowrank,
-        spec.has_next_injection,
-        spec.fuse_mlp,
-        spec.eps,
-        spec.use_m1,
-        spec.use_pdl,
+        residual, block_out, sp, sg, injection, norm_gain, w_down, w_up,
+        combined, normalized, bottleneck, next_inj, block_input,
+        spec.hidden_size, spec.lowrank, spec.has_next_injection, spec.fuse_mlp,
+        spec.eps, spec.use_m1, spec.use_pdl,
+        cfg.cn_warps, cfg.down_variant, cfg.down_split_k, cfg.down_warps, cfg.gate_warps,
     )
     return combined, block_input, (next_inj if spec.has_next_injection else None)
+
+
+def launch_decode_combine_mix_pdl_plan(
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    *,
+    plan: Plan,
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Launch a session-prepared ``plan_decode_combine_mix_pdl`` plan (CUDA-graph & Inductor safe)."""
+    if not isinstance(plan, Plan):
+        raise TypeError(
+            f"{DECODE_COMBINE_MIX_PDL_CONTRACT.component_id} requires a Plan, got {type(plan).__name__}"
+        )
+    if plan.component_id != DECODE_COMBINE_MIX_PDL_CONTRACT.component_id:
+        raise ValueError(
+            f"plan belongs to {plan.component_id}, not {DECODE_COMBINE_MIX_PDL_CONTRACT.component_id}"
+        )
+    query = plan.query
+    if not isinstance(query, DecodeCombineMixPdlQuery):
+        raise TypeError(
+            f"{DECODE_COMBINE_MIX_PDL_CONTRACT.component_id} plan query must be DecodeCombineMixPdlQuery"
+        )
+    _validate_launch_tensors(
+        residual, block_out, injection, norm_gain, w_down, w_up,
+        tokens=query.tokens, hidden_size=query.hidden_size, fuse_mlp=query.fuse_mlp,
+        shared_projected=shared_projected, shared_gate=shared_gate,
+    )
+    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
+        residual,
+        hidden_size=query.hidden_size,
+        lowrank=query.lowrank,
+        has_next_injection=query.has_next_injection,
+    )
+    sp = block_out if shared_projected is None else shared_projected
+    sg = injection if shared_gate is None else shared_gate
+    _mhc_decode_combine_mix_pdl_plan(
+        residual, block_out, sp, sg, injection, norm_gain, w_down, w_up,
+        combined, normalized, bottleneck, next_inj, block_input,
+        plan.handle,
+    )
+    return combined, block_input, (next_inj if query.has_next_injection else None)

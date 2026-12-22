@@ -776,20 +776,6 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         wo_kw = {"pad": True}
         if isinstance(self, BlockFP8WeightLoader):
             wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
-            policy = getattr(self, "policy", None)
-            dec = None if policy is None else policy.decode
-            is_offload = bool(
-                getattr(policy, "tiered_offload", False)
-                or getattr(self, "tiered_packer", None) is not None
-            )
-            if (
-                shard.world_size == 2
-                and dec is not None
-                and dec.use_cute_megakernel
-                and not is_offload
-                and (dec.cute_megakernel_draft if draft else True)
-            ):
-                wo_kw["tiled"] = False
             if prepack_attn:
                 qb_kw["contiguous_pair"] = True
                 wo_kw["contiguous_pair"] = True
@@ -819,7 +805,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
             if self.trellismx_source is not None:
-                from .trellismx import ds41_inline_csf_options, load_trellismx_layer_payload
+                from .trellismx import (
+                    ds41_inline_csf_options,
+                    load_trellismx_layer_payload,
+                    release_trellismx_layer_page_cache,
+                )
 
                 experts = self.tiered_packer.ingest_trellismx_layer(
                     layer,
@@ -829,6 +819,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     device=self.device,
                     manifest_sha256=self.trellismx_source.manifest_sha256,
                     options=ds41_inline_csf_options(),
+                )
+                # Unmap any safe_open mmap VMAs retained by consumed payload tensors before POSIX_FADV_DONTNEED.
+                release_trellismx_layer_page_cache(
+                    self.trellismx_source,
+                    layer=layer,
+                    rank=shard.rank,
+                    device=self.device,
+                    collect_gc=True,
                 )
             else:
                 expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]

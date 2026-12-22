@@ -890,12 +890,27 @@ def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cac
                 u = int(rt.active_count.item())
                 eids = rt.active_expert_ids[:u].cpu().tolist()
                 impl = ref_experts[l]._impl
-                # Verify bit-exact 3-tier slab gathering across VRAM, RAM, and Disk tiers.
-                for i, e in enumerate(eids):
-                    assert torch.equal(rt.stg_w1[i], impl.w1_fp4[e])
-                    assert torch.equal(rt.stg_w2[i], impl.w2_fp4[e])
-                    assert torch.equal(rt.stg_w1s[i], impl.w1_blockscale[e])
-                    assert torch.equal(rt.stg_w2s[i], impl.w2_blockscale[e])
+                # Verify bit-exact 3-tier slab contents across VRAM, RAM, and Disk tiers.
+                if rt.stg_w1 is not None:
+                    for i, e in enumerate(eids):
+                        assert torch.equal(rt.stg_w1[i], impl.w1_fp4[e])
+                        assert torch.equal(rt.stg_w2[i], impl.w2_fp4[e])
+                        assert torch.equal(rt.stg_w1s[i], impl.w1_blockscale[e])
+                        assert torch.equal(rt.stg_w2s[i], impl.w2_blockscale[e])
+                else:
+                    # Direct-pool W4A8 decode skips staging allocation; verify slabs directly in device_pool.
+                    slots = rt.gather_src_slots[:u].cpu().tolist()
+                    b_w1 = impl.w1_fp4[0].numel() * impl.w1_fp4.element_size()
+                    b_w2 = impl.w2_fp4[0].numel() * impl.w2_fp4.element_size()
+                    b_w1s = impl.w1_blockscale[0].numel() * impl.w1_blockscale.element_size()
+                    b_w2s = impl.w2_blockscale[0].numel() * impl.w2_blockscale.element_size()
+                    pool_2d = rt.device_pool.view(-1, rt.slab_bytes)
+                    for slot, e in zip(slots, eids):
+                        slab = pool_2d[slot]
+                        assert torch.equal(slab[:b_w1].view(impl.w1_fp4[e].dtype).view_as(impl.w1_fp4[e]), impl.w1_fp4[e])
+                        assert torch.equal(slab[b_w1:b_w1 + b_w2].view(impl.w2_fp4[e].dtype).view_as(impl.w2_fp4[e]), impl.w2_fp4[e])
+                        assert torch.equal(slab[b_w1 + b_w2:b_w1 + b_w2 + b_w1s].view(impl.w1_blockscale[e].dtype).view_as(impl.w1_blockscale[e]), impl.w1_blockscale[e])
+                        assert torch.equal(slab[b_w1 + b_w2 + b_w1s:b_w1 + b_w2 + b_w1s + b_w2s].view(impl.w2_blockscale[e].dtype).view_as(impl.w2_blockscale[e]), impl.w2_blockscale[e])
                 # Single-slot routing isolates cross-expert atomicAdd order -> exact 0.0 bit-parity on all 4 slots.
                 for k in range(top_k):
                     wts_single = torch.zeros_like(wts)
@@ -1153,7 +1168,8 @@ def test_tiered_moe_cuda_exclusive_disjoint_ram_and_bypass_prefetch(kernel_mod):
         vram_lu = state[14].cpu().tolist()
         ram_lu = state[19].cpu().tolist()
         # Clean-ring init: layer 0 reserves 4 free slots (v_warm=28 -> [0..27]), RAM=[28..43], disk=[44..63].
-        assert vram_lu[0] == 28 and vram_lu[27] == 1 and vram_lu[28] == 0
+        # Preloaded knapsack timestamps use 2 + (v_warm - i) so the coldest preloaded slot stays above lu <= 1.
+        assert vram_lu[0] == 30 and vram_lu[27] == 3 and vram_lu[28] == 0
         assert ram_lu[0] == 16 and ram_lu[15] == 1
         assert all(s >= 0 for s in state[3][:28].cpu().tolist())
         assert all(s == -1 for s in state[3][28:E].cpu().tolist())

@@ -6,8 +6,8 @@
 
 Decomposes all four DeepSeek-V4.1 graph catalog families into reusable
 :class:`ignition.preparation.aot.CompiledStage` pipelines driven cleanly by
-:class:`DeepSeek41TP3Policy` (zero environment-variable sprawl, zero ``brrr/`` or
-``exl3`` dependencies, full native ``b12x`` CuTe megakernel support):
+:class:`DeepSeek41TP3Policy` (zero environment-variable sprawl or
+``exl3`` dependencies):
 
 1. **Decode / Verify / Packed-Speculative** (``decode{b}``, ``speculative{b}x1``,
    ``packed-speculative{b}x6-drafts{d}-tokens{p}``):
@@ -95,7 +95,7 @@ from .tp3_policy import DeepSeek41TP3Policy
 
 
 DEFAULT_ROW_SHARD_MAX_TOKENS = 6144
-_ALL_NS_EXCLUDE = ("cute_megakernel", "steering", "tiered_moe_offload", "tiered_moe_weights")
+_ALL_NS_EXCLUDE = ("steering", "tiered_moe_offload", "tiered_moe_weights")
 
 
 def _short_sig_tag(signature_tuple) -> str:
@@ -607,7 +607,6 @@ class _CarryLayout:
     hidden: int
     has_mhc4: bool
     has_deferred5: bool
-    has_mega_pn: bool
     qkv_dense_layout: tuple | None
     device: torch.device
 
@@ -618,10 +617,6 @@ class _CarryLayout:
             count += 3  # mlp_out, post, comb
         if self.has_deferred5:
             count += 1  # shared_out
-        if self.has_mega_pn:
-            count += 1  # normalized
-            if self.qkv_dense_layout is not None:
-                count += 3  # qkv_vals, qkv_srows, qkv_smma
         return count
 
     def specs(self) -> tuple[StageTensorSpec, ...]:
@@ -640,16 +635,9 @@ class _CarryLayout:
             )
         if self.has_deferred5:
             out.append(StageTensorSpec((t, h), torch.bfloat16, d))
-        if self.has_mega_pn:
-            out.append(StageTensorSpec((t, h), torch.bfloat16, d))
-            if self.qkv_dense_layout is not None:
-                for shape, dtype in self.qkv_dense_layout:
-                    out.append(StageTensorSpec(tuple(shape), dtype, d))
         return tuple(out)
 
     def allocate(self, device: torch.device | None = None) -> tuple[torch.Tensor, ...]:
-        from hyperflare_recipes.components.linear import mxfp8_dense_bases
-
         d = self.device if device is None else device
         t, h = self.tokens, self.hidden
         out = [
@@ -666,10 +654,6 @@ class _CarryLayout:
             )
         if self.has_deferred5:
             out.append(torch.empty((t, h), dtype=torch.bfloat16, device=d))
-        if self.has_mega_pn:
-            out.append(torch.empty((t, h), dtype=torch.bfloat16, device=d))
-            if self.qkv_dense_layout is not None:
-                out.extend(mxfp8_dense_bases(self.qkv_dense_layout, d))
         return tuple(out)
 
 
@@ -684,14 +668,6 @@ def _carry_fields(bundle: tuple[torch.Tensor, ...], layout: _CarryLayout) -> dic
     if layout.has_deferred5:
         fields["shared_out"] = bundle[cur]
         cur += 1
-    if layout.has_mega_pn:
-        fields["normalized"] = bundle[cur]
-        cur += 1
-        if layout.qkv_dense_layout is not None:
-            fields["qkv_bases"] = (bundle[cur], bundle[cur + 1], bundle[cur + 2])
-            cur += 3
-        else:
-            fields["qkv_bases"] = None
     return fields
 
 
@@ -707,8 +683,6 @@ def _unpack_incoming_from_carry(
         return (f["mlp_out"], f["shared_out"], f["residual"], f["post"], f["comb"]), f["pre_mix"]
     if mode == "deferred3":
         return (f["mlp_out"], f["shared_out"], f["residual"]), f["pre_mix"]
-    if mode == "mega_pn":
-        return (f["residual"], f["normalized"], f["qkv_bases"]), f["pre_mix"]
     raise ValueError(f"unsupported carry incoming mode: {mode!r}")
 
 
@@ -764,34 +738,13 @@ def _store_outgoing_to_carry(
         if res is not f["residual"]:
             f["residual"].copy_(res)
         return
-    if mode == "mega_pn":
-        res, norm, qkv_bases = incoming
-        if res is not f["residual"]:
-            f["residual"].copy_(res)
-        if norm is not f["normalized"]:
-            f["normalized"].copy_(norm)
-        if qkv_bases is not None and f["qkv_bases"] is not None:
-            for src_t, dst_t in zip(qkv_bases, f["qkv_bases"], strict=True):
-                if src_t is not dst_t:
-                    dst_t.copy_(src_t)
-        if next_mix is not f["pre_mix"]:
-            f["pre_mix"].copy_(next_mix)
-        return
     raise ValueError(f"unsupported carry outgoing mode: {mode!r}")
 
 
 def _layer_out_mode(layer) -> str:
     """Return static carry output mode emitted by a non-row-shard ``PreparedLayer``."""
-    if (
-        getattr(layer, "cute_megakernel", None) is not None
-        and getattr(layer, "cute_megakernel_full_layer", False)
-        and getattr(layer, "mega_post_norm_hc", None) is not None
-    ):
-        return "mega_pn"
     if getattr(layer, "defer_mlp_reduce", False):
-        if getattr(layer, "cute_megakernel", None) is not None and not getattr(layer, "cute_megakernel_full_layer", False):
-            return "mhc4"
-        if getattr(layer, "ffn_fused_mhc", None) is not None and getattr(layer, "cute_megakernel", None) is None:
+        if getattr(layer, "ffn_fused_mhc", None) is not None:
             if getattr(layer, "defer_ffn_sinkhorn", False):
                 return "deferred3"
             return "deferred5"
@@ -834,15 +787,12 @@ def _stage_namespace_exclude(
     layers: tuple,
     *,
     base_exclude: tuple[str, ...] = (),
-    allow_cute_megakernel: bool = True,
     allow_moe_offload: bool = True,
     allow_steering: bool = True,
     glp_post_loop=None,
 ) -> tuple[str, ...]:
     """Compute per-stage ``namespace_exclude`` from the layers executed in this stage."""
     excluded = set(base_exclude)
-    if not allow_cute_megakernel or not any(getattr(layer, "cute_megakernel", None) is not None for layer in layers):
-        excluded.add("cute_megakernel")
     uses_steering = allow_steering and (
         glp_post_loop is not None
         or any(
@@ -909,6 +859,8 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
         getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
+        0 if comp is None else (getattr(comp, "_dual_proj", None) is not None),
+        len(getattr(getattr(attn, "wo_l2_prefetch", None), "tensors", ())),
     )
 
 
@@ -931,39 +883,6 @@ def _engram_obj_sig(eng) -> tuple:
         bool(getattr(eng, "use_engram_quad_quant", False)),
         bool(getattr(eng, "supports_fused_post_mix_half", False)),
         int(getattr(eng, "proj_stream_k", 1)),
-    )
-
-
-def _cute_megakernel_sig(layer) -> tuple:
-    mega = getattr(layer, "cute_megakernel", None)
-    if mega is None:
-        return ("none",)
-    next_hc = getattr(layer, "mega_post_norm_hc", None)
-    return (
-        type(mega).__name__,
-        bool(getattr(layer, "cute_megakernel_full_layer", False)),
-        bool(getattr(layer, "mega_post_norm_fused", False)),
-        "post_norm" if next_hc is not None else "tail",
-        bool(getattr(next_hc, "emit_mxfp8_dense", False)) if next_hc is not None else False,
-        float(getattr(next_hc, "mxfp8_min_amax", 0.0)) if next_hc is not None else 0.0,
-        int(getattr(mega, "tokens", 0)),
-        int(getattr(mega, "max_rows", 0)),
-        int(getattr(mega, "experts", 0)),
-        int(getattr(mega, "top_k", 0)),
-        int(getattr(mega, "intermediate", 0)),
-        int(getattr(mega, "oa", 0)),
-        bool(getattr(mega, "csf_inline", False)),
-        int(getattr(mega, "cps", 0)),
-        bool(getattr(mega, "has_image_mask", False)),
-        bool(getattr(mega, "uses_pool_workspace", False)),
-        bool(getattr(mega, "has_valid_tokens", False)),
-        int(getattr(mega, "sh_dn_k_stride", 0)),
-        int(getattr(mega, "world_size", 1)),
-        getattr(mega, "score_func", "sqrtsoftplus"),
-        bool(getattr(mega, "use_pdl", True)),
-        str(getattr(mega, "weight_pack", "standard")),
-        int(getattr(mega, "p8_scratch_nbytes", 0)),
-        bool(getattr(mega, "_p8_supports_prepacked", True)),
     )
 
 
@@ -1015,7 +934,6 @@ def _layer_structural_signature(
     )
     engram_side_sig = (
         _engram_obj_sig(getattr(layer, "engram_side", None)),
-        _engram_obj_sig(getattr(layer, "engram_side_post_megakernel", None)),
         _engram_obj_sig(getattr(layer, "engram_side_stage1", None)),
         _engram_obj_sig(getattr(layer, "engram_side_stage2", None)),
     )
@@ -1046,13 +964,13 @@ def _layer_structural_signature(
         bool(getattr(layer, "split_mhc", False)),
         getattr(layer, "attn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "attn_fused_mhc", None), "wait_sinkhorn_flag", False)),
-        bool(getattr(layer, "attn_fused_mhc_deferred_mega", False)),
+        len(getattr(getattr(layer, "attn_fused_mhc", None), "prefetch_tensors", ())),
         getattr(layer, "ffn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "ffn_fused_mhc", None), "wait_sinkhorn_flag", False)),
+        len(getattr(getattr(layer, "ffn_fused_mhc", None), "prefetch_tensors", ())),
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,
-        _cute_megakernel_sig(layer),
         getattr(layer, "steering", None) is not None,
         getattr(layer, "glp_fold", None) is not None,
         _engram_obj_sig(getattr(layer, "engram", None)),
@@ -1216,10 +1134,6 @@ def _engram_side_maps(decoder) -> tuple[dict[int, int], dict[int, int], dict[int
             s2_prod_to_cons[idx] = c
             proj_prod_to_cons[idx] = c
             consumer_engram.setdefault(c, layer.engram_side_stage2)
-        elif getattr(layer, "engram_side_post_megakernel", None) is not None:
-            c = int(getattr(layer, "engram_side_post_megakernel_consumer", idx + 1))
-            proj_prod_to_cons[idx] = c
-            consumer_engram.setdefault(c, layer.engram_side_post_megakernel)
         elif getattr(layer, "engram_side", None) is not None:
             c = int(getattr(layer, "engram_side_consumer", idx + 1))
             proj_prod_to_cons[idx] = c
@@ -1320,10 +1234,6 @@ def _run_decoder_prologue_and_l0(
             )
             if getattr(layer0, "engram_side", None) is not None:
                 hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
-            elif getattr(layer0, "engram_side_post_megakernel", None) is not None:
-                hoisted_l0_engram = layer0.engram_side_post_megakernel.start_stage1(
-                    engram_anchor, metadata, tokens=l0_tokens
-                )
             elif getattr(layer0, "engram_side_stage1", None) is not None:
                 hoisted_l0_engram = layer0.engram_side_stage1.start_stage1(
                     engram_anchor, metadata, tokens=l0_tokens
@@ -1385,7 +1295,6 @@ def _run_decoder_prologue_and_l0(
 
     l0_handoff = [] if (
         getattr(layer0, "engram_side", None) is not None
-        or getattr(layer0, "engram_side_post_megakernel", None) is not None
         or getattr(layer0, "engram_side_stage2", None) is not None
     ) else None
     l0_s1_handoff = [] if getattr(layer0, "engram_side_stage1", None) is not None else None
@@ -1394,11 +1303,6 @@ def _run_decoder_prologue_and_l0(
         l0_kw["prelaunched_engram_side"] = hoisted_l0_engram
     if mma_pads is not None:
         l0_kw["mma_pads"] = mma_pads
-    f_a = _carry_fields(carry_a, carry_layout)
-    if l0_out_mode == "mega_pn":
-        l0_kw["mega_post_norm_out"] = (f_a["residual"], f_a["normalized"], f_a["qkv_bases"], f_a["pre_mix"])
-    elif l0_out_mode == "mhc4" and getattr(layer0, "cute_megakernel_full_layer", False):
-        l0_kw["mega_out"] = (f_a["mlp_out"], f_a["residual"], f_a["post"], f_a["comb"], f_a["pre_mix"])
 
     incoming, pre_mix, _, _ = layer0(
         incoming,
@@ -1955,22 +1859,6 @@ class _StandardLayerStage:
             layer_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             layer_kw["mma_pads"] = mma_pads
-        f_dst = _carry_fields(dst_bundle, cl)
-        if self.out_mode == "mega_pn":
-            layer_kw["mega_post_norm_out"] = (
-                f_dst["residual"],
-                f_dst["normalized"],
-                f_dst["qkv_bases"],
-                f_dst["pre_mix"],
-            )
-        elif self.out_mode == "mhc4" and getattr(self.layer, "cute_megakernel_full_layer", False):
-            layer_kw["mega_out"] = (
-                f_dst["mlp_out"],
-                f_dst["residual"],
-                f_dst["post"],
-                f_dst["comb"],
-                f_dst["pre_mix"],
-            )
 
         out_incoming, out_mix, record, new_selection = self.layer(
             incoming,
@@ -2028,30 +1916,18 @@ def _infer_standard_carry_layout(
 ) -> _CarryLayout:
     has_mhc4 = False
     has_deferred5 = False
-    has_mega_pn = False
-    qkv_dense_layout = None
     for layer in layers[:-1]:
         mode = _layer_out_mode(layer)
         if mode == "mhc4":
             has_mhc4 = True
         elif mode in ("deferred5", "deferred3"):
             has_deferred5 = True
-        elif mode == "mega_pn":
-            has_mega_pn = True
-            next_hc = getattr(layer, "mega_post_norm_hc", None)
-            if (
-                qkv_dense_layout is None
-                and next_hc is not None
-                and getattr(next_hc, "emit_mxfp8_dense", False)
-            ):
-                qkv_dense_layout = getattr(next_hc, "dense_encoded_layout", None)
     return _CarryLayout(
         tokens=int(tokens),
         hidden=int(hidden),
         has_mhc4=has_mhc4,
         has_deferred5=has_deferred5,
-        has_mega_pn=has_mega_pn,
-        qkv_dense_layout=qkv_dense_layout,
+        qkv_dense_layout=None,
         device=device,
     )
 
@@ -3386,20 +3262,10 @@ def _build_verify_or_packed_stages(
 
     stages: list[CompiledStage] = []
     if packed is not None:
-        source = packed.source
-        draft = getattr(source, "draft", None)
-        draft_uses_cute = bool(
-            draft is not None
-            and (
-                any(getattr(layer, "cute_megakernel", None) is not None for layer in getattr(draft, "layers", ()))
-                or getattr(draft, "cute_megakernel", None) is not None
-            )
-        )
         prop_exclude = tuple(
             sorted(
                 set(base_exclude)
                 | {"steering", "tiered_moe_offload", "tiered_moe_weights"}
-                | (set() if draft_uses_cute else {"cute_megakernel"})
             )
         )
         prop_sig = (
@@ -4215,7 +4081,7 @@ def _suffix128_boundary_writes_and_stages(
         writes.append(("s_aux", 1))
 
     suffix_variant = "shared"
-    suffix_base_exclude = tuple(sorted(set(base_exclude) | {"cute_megakernel"}))
+    suffix_base_exclude = tuple(sorted(set(base_exclude)))
 
     body_stages, parity, last_in_mode = _build_standard_body_stages(
         decoder,
@@ -4419,7 +4285,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             enc_has_sel = _decoder_uses_selection(enc_layers)
             enc_has_cands = _decoder_uses_candidates(enc_layers)
             enc_cand_w = _candidate_width_for_decoder(decoder) if enc_has_cands else 0
-            enc_base_exclude = tuple(sorted(set(base_exclude) | {"cute_megakernel"}))
+            enc_base_exclude = tuple(sorted(set(base_exclude)))
 
             stem_writes: list[tuple[str, int]] = [
                 ("carry_a", enc_carry_layout.tensor_count),
@@ -6285,7 +6151,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             if getattr(decoder, "is_asym_row_shard", False)
             else "shared"
         )
-        enc_base_exclude = tuple(sorted(set(base_exclude) | {"cute_megakernel"}))
+        enc_base_exclude = tuple(sorted(set(base_exclude)))
 
         if tokens > max_tokens:
             # Keep >= 18432 terminal_prefill monolithic so its ~31 MiB isolated suffix carry

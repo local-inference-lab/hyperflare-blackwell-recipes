@@ -132,7 +132,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
-FORWARD_NAMESPACE_KEYS = ("cute_megakernel", "steering")
+FORWARD_NAMESPACE_KEYS = ("steering",)
 
 
 def _steering_weights(weights):
@@ -157,12 +157,6 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     steering = _steering_weights(weights)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
-    if policy is not None and policy.decode.use_cute_megakernel:
-        ns["cute_megakernel"] = (
-            int(policy.decode.cute_megakernel_max_rows),
-            bool(policy.decode.cute_megakernel_draft),
-            bool(policy.decode.cute_megakernel_full_layer),
-        )
     return ns
 
 
@@ -171,13 +165,12 @@ def forward_namespace_exclude_for(
     *,
     encoder_only: bool = False,
     weights=None,
-    uses_cute_megakernel: bool = False,
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
     if kind in ("vision", "resume", "init", "restore", "snapshot"):
         return FORWARD_NAMESPACE_KEYS
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
-        exclude = [] if uses_cute_megakernel else ["cute_megakernel"]
+        exclude: list[str] = []
         decoder_start = (
             None
             if weights is None
@@ -344,121 +337,6 @@ def _materialize_unbacked_pools(pools, *, primary_exc: BaseException | None = No
         raise first_error
 
 
-class _PushV2Inbox:
-    """IPC-shared Push-v2 P2P inbox for native CuTe ``W4A8PersistentLayerMegakernel``."""
-
-    def __init__(self, ipc, local_ptr: int, nbytes: int, remote_ptrs: tuple[int, ...], peer_ptrs: torch.Tensor):
-        self._ipc = ipc
-        self._local_ptr = local_ptr
-        self.nbytes = nbytes
-        self._remote_ptrs = remote_ptrs
-        self.peer_ptrs = peer_ptrs
-        self._closed = False
-
-    def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        for ptr in self._remote_ptrs:
-            try:
-                self._ipc.cudaIpcCloseMemHandle(ptr)
-            except Exception:
-                pass
-        try:
-            self._ipc.cudaFree(self._local_ptr)
-        except Exception:
-            pass
-
-
-def _push_v2_inbox_aligned_bytes(policy: DeepSeek41TP3Policy | None, world: int) -> int:
-    """Return 256-byte-aligned Push-v2 inbox byte size, or 0 when inactive/unsupported."""
-    if (
-        policy is None
-        or not policy.decode.use_cute_megakernel
-        or not policy.decode.cute_megakernel_full_layer
-        or world <= 1
-    ):
-        return 0
-    try:
-        from b12x.moe.persistent import PUSH_V2_SUPPORTED_WORLD_SIZES, persistent_layer_inbox_nbytes
-        from hyperflare_recipes.components.ds41_trellismx_megakernel import (
-            supported_trellismx_layer_world_sizes,
-        )
-    except ImportError:
-        return 0
-    supported_worlds = set(PUSH_V2_SUPPORTED_WORLD_SIZES) | set(supported_trellismx_layer_world_sizes())
-    if world not in supported_worlds:
-        return 0
-    max_rows = int(policy.decode.cute_megakernel_max_rows)
-    return ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
-
-
-def _allocate_push_v2_inbox(
-    policy: DeepSeek41TP3Policy | None,
-    *,
-    group,
-    coordinator,
-    device,
-    core_storage,
-    world: int,
-    small_ipc=None,
-):
-    """Allocate per-rank IPC-exchanged Push-v2 inboxes when full-layer CuTe megakernel is active."""
-    if (
-        policy is None
-        or not policy.decode.use_cute_megakernel
-        or not policy.decode.cute_megakernel_full_layer
-        or group is None
-        or coordinator is None
-        or coordinator.spans_hosts
-        or core_storage is None
-        or core_storage.peer_storage is None
-    ):
-        return None
-    from b12x.moe.persistent import (
-        PUSH_V2_SUPPORTED_WORLD_SIZES,
-        pack_peer_ptrs_tensor,
-        persistent_layer_inbox_nbytes,
-    )
-    from ignition.preparation.peer_storage import CudaByteBufferView
-    from hyperflare_recipes.components.ds41_trellismx_megakernel import (
-        supported_trellismx_layer_world_sizes,
-    )
-
-    supported_worlds = set(PUSH_V2_SUPPORTED_WORLD_SIZES) | set(supported_trellismx_layer_world_sizes())
-    if world not in supported_worlds or world <= 1:
-        return None
-    import torch.distributed as dist
-
-    ipc = core_storage.peer_storage if small_ipc is None else small_ipc
-    max_rows = int(policy.decode.cute_megakernel_max_rows)
-    nbytes = ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
-    local_ptr = int(ipc.cudaMalloc(nbytes))
-    try:
-        torch.as_tensor(CudaByteBufferView(local_ptr, nbytes), device=device).zero_()
-        local_handle = ipc.cudaIpcGetMemHandleBytes(local_ptr)
-        handles = [None] * world
-        dist.all_gather_object(handles, local_handle, group=group)
-        rank = dist.get_rank(group=group)
-        ptrs: list[int] = []
-        remote_ptrs: list[int] = []
-        for r, handle in enumerate(handles):
-            if r == rank:
-                ptrs.append(local_ptr)
-            else:
-                rptr = int(ipc.cudaIpcOpenMemHandleBytes(handle))
-                ptrs.append(rptr)
-                remote_ptrs.append(rptr)
-        peer_ptrs = persistent_copy(pack_peer_ptrs_tensor(ptrs, device))
-        return _PushV2Inbox(ipc, local_ptr, nbytes, tuple(remote_ptrs), peer_ptrs)
-    except Exception:
-        try:
-            ipc.cudaFree(local_ptr)
-        except Exception:
-            pass
-        raise
-
-
 def _default_parameters() -> DeepSeek41Parameters:
     return DeepSeek41Parameters(
         max_concurrency=32,
@@ -509,22 +387,35 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
-                       policy: DeepSeek41TP3Policy | None = None,
-                       push_v2_peer_ptrs=None):
+                       policy: DeepSeek41TP3Policy | None = None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
-                mla_compute_mode=mla_compute_mode, examples=examples, policy=policy,
-                push_v2_peer_ptrs=push_v2_peer_ptrs)
+                mla_compute_mode=mla_compute_mode, examples=examples, policy=policy)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, engram_gather_runtime=engram_gather_runtime,
                     examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention, policy=policy,
-                    push_v2_peer_ptrs=push_v2_peer_ptrs),
+                    row_shard_attention=row_shard_attention, policy=policy),
             draft_factory)
+
+
+def _devices_are_sm121(devices: tuple[int, ...]) -> bool:
+    """Return True when every local device ordinal in ``devices`` reports SM121 capability."""
+    if not devices or not torch.cuda.is_available():
+        return False
+    count = torch.cuda.device_count()
+    if count <= 0:
+        return False
+    try:
+        return all(
+            0 <= int(dev) < count and torch.cuda.get_device_capability(int(dev)) == (12, 1)
+            for dev in devices
+        )
+    except Exception:
+        return False
 
 
 @dataclass(frozen=True)
@@ -541,6 +432,7 @@ class PreparationConfig(BasePreparationConfig):
     draft_is_embedded: bool = False
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
+    is_sm121: bool | None = None
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
@@ -785,6 +677,11 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.planning import host_shape_error
 
         if self.policy is None:
+            resolved_sm121 = (
+                _devices_are_sm121(self.devices)
+                if self.is_sm121 is None
+                else bool(self.is_sm121)
+            )
             resolved = DeepSeek41TP3Policy.resolve(
                 world_size=len(self.devices),
                 prefill_chunk_size=self.prefill_chunk_size,
@@ -797,6 +694,7 @@ class PreparationConfig(BasePreparationConfig):
                 mtp_only=self.mtp_only,
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
+                is_sm121=resolved_sm121,
                 is_roce=spans_hosts,
                 tiered_offload=self.tiered_moe_offload.enabled,
                 trellismx=self.trellismx_sidecar_sha256 is not None,
@@ -1109,10 +1007,10 @@ def _prefill_dma_tokens(config) -> int:
 
 
 def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int:
-    """Compute exact 2 MiB-aligned PeerSlab capacity packing small collectives + Push-v2 inbox.
+    """Compute exact 2 MiB-aligned PeerSlab capacity packing small collectives.
 
     Uses ``b12x.comm.pcie.pcie_dcp_a2a._staging_layout`` (including WordExchange chunk banks and
-    per-entry 256-byte PeerSlab alignment) so ``push_v2_inbox`` never overflows the slab into an
+    per-entry 256-byte PeerSlab alignment) so small collectives never overflow the slab into an
     extra 16 MiB VMM chunk.
     """
     from .weights import main_projection_partition
@@ -1189,9 +1087,6 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         if max_kv_shard_rows > 0:
             shard_bytes = _align256(max_kv_shard_rows * 512 * 2)
             total += _align256((world - 1) * shard_bytes + 272 * 128 + 4096)
-    push_v2_bytes = _push_v2_inbox_aligned_bytes(policy, world)
-    if push_v2_bytes > 0:
-        total += _align256(push_v2_bytes)
     if total <= 0:
         return 2 << 20
     gran = 2 << 20
@@ -1400,9 +1295,10 @@ def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) ->
 # Side-stream purposes in DeepSeek-V4.1 that may invoke cuBLAS during warmup/capture:
 # - `ds41-index`: IndexSideChain runs `UnquantizedProjection` (`project_gates`, `index_weight`).
 # - `dspark-context`: PreparedContext side stream runs MXFP8 projections with `activation_mode="auto"`.
-# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `mhc`, `ds41-logprobs`,
-# `ds41-host-embed`, `ds41-csf-decode`, `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS;
-# excluding them avoids allocating dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
+# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `ds41-decode-shared`,
+# `ds41-l2-prefetch`, `mhc`, `ds41-logprobs`, `ds41-host-embed`, `ds41-csf-decode`,
+# `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS; excluding them avoids allocating
+# dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
 _CUBLAS_AUX_SIDE_STREAM_PURPOSES: tuple[str, ...] = ("ds41-index", "dspark-context")
 
 
@@ -1670,9 +1566,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
                                        compute_sm_count=0):
-    import inspect
     from hyperflare_recipes.components.speculation import SpeculativeRngState
-    from ignition.preparation.compilation import _OPTIONS as _COMPILE_OPTIONS
     from ignition.preparation.tensor_metadata import record_numeric_tensor
     from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
     from .reference_engram import ReferenceEngramHistory
@@ -1995,8 +1889,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         # Prefill cold-expert staging forks large staging planes onto auxiliary
         # streams; disabling Inductor peak-memory reordering keeps the fork ahead
         # of smaller main-stream work while retaining storage reuse.
-        compile_options = ({**_COMPILE_OPTIONS, "reorder_for_peak_memory": False}
-                           if expert_stagers else None)
+        from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
+        compile_options = pdl_compile_options(
+            device,
+            {"reorder_for_peak_memory": False} if expert_stagers else None,
+        )
         # DeepGEMM lazily allocates per-stream barrier/workspace tensors on first use and
         # asserts CaptureStatus::None. Because capture_forwards warms on a separate stream,
         # seed the capture stream once here in persistent storage before graph capture.
@@ -2075,15 +1973,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
              _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
         torch.cuda.empty_cache()
         release_dynamic_regions()
-        capture_kwargs = {}
-        if "compile_options" in inspect.signature(capture_forwards).parameters:
-            capture_kwargs["compile_options"] = compile_options
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=None, coordinator=None, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "speculative", "vision"),
-            **capture_kwargs)
+            compile_options=compile_options,
+            compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "speculative", "vision"))
         persistent_worker = None
         if experts.mover is not None:
             persistent_worker = experts.mover.capture_worker_graph(
@@ -2510,12 +2405,19 @@ def _capture_w4a8_resident_repack(
 _TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
 
 
-def _is_tight_integrated_preparation(device, *, is_exl3: bool, world_size: int) -> bool:
+def _is_tight_integrated_preparation(
+    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
+) -> bool:
     """True on unified-memory GPUs whose resident DeepSeek V4.1 shards need tight preparation budgets."""
     return bool(
         torch.cuda.get_device_properties(device).is_integrated
-        and (is_exl3 or world_size == 3)
+        and (is_exl3 or (is_trellismx and world_size == 2) or world_size == 3)
     )
+
+
+def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
+    """True when TrellisMX routed experts stay resident in unified or device memory."""
+    return tmx_source is not None and not tiered_moe_offload.enabled
 
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
@@ -2555,9 +2457,18 @@ def _defer_declaration_scratch(device, decoder_scratch_pools, vision_scratch_poo
         raise
 
 
-def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int,
-                         tight_tp3_resident=False, tuning_growth_mib=None):
-    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+def _tuning_growth_scope(
+    device,
+    *,
+    is_exl3: bool,
+    world_size: int,
+    is_trellismx: bool = False,
+    tight_tp3_resident=False,
+    tuning_growth_mib=None,
+):
+    if _is_tight_integrated_preparation(
+        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx
+    ):
         return tuning_growth_bytes_override(0)
     if tuning_growth_mib is not None:
         return tuning_growth_bytes_override(int(tuning_growth_mib) << 20)
@@ -2566,8 +2477,12 @@ def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int,
     return contextlib.nullcontext()
 
 
-def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
-    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+def _compile_worker_scope(
+    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
+):
+    if _is_tight_integrated_preparation(
+        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx
+    ):
         return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
     return contextlib.nullcontext()
 
@@ -2673,7 +2588,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from .exl3 import is_exl3_quantization
-    from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
+    from .trellismx import release_integrated_page_cache, resolve_trellismx_source, trellismx_predictor_model_tag
 
     is_exl3 = config.is_exl3
     if not is_exl3:
@@ -2744,6 +2659,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
         progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
     dfly_identity = None
+    dfly_shard_paths = ()
     with core_storage.transient():
         peers = (
             None
@@ -2789,6 +2705,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 expect_local_subdir=config.draft_is_embedded,
             ).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
+            dfly_shard_paths = dfly_manifest.shard_paths
             dfly_identity = {
                 "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
                 "headers": [s.header_sha256 for s in dfly_manifest.shards],
@@ -2816,6 +2733,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
             )
         release_unused()
+    release_integrated_page_cache((*manifest.shard_paths, *dfly_shard_paths), device=device)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
@@ -2825,7 +2743,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     unbacked_dynamic: list = []
     extra_host_regions: list = []
     small_peer_slab = None
-    push_v2_inbox = None
     tight_tp3_resident = bool(
         policy is not None
         and policy.memory.tight_vram_export
@@ -2962,10 +2879,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             logprob_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=small_ipc))
-        push_v2_inbox = _allocate_push_v2_inbox(
-            policy, group=group, coordinator=coordinator, device=device,
-            core_storage=core_storage, world=shard.world_size, small_ipc=small_ipc,
-        )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
         )
@@ -3131,8 +3044,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
-            policy=policy,
-            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs)
+            policy=policy)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -3231,13 +3143,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
-            inner_forward = getattr(forward, "forward", forward)
-            uses_cute = any(
-                getattr(layer, "cute_megakernel", None) is not None
-                for layer in getattr(getattr(inner_forward, "decoder", None), "layers", ())
-            )
             exclude = forward_namespace_exclude_for(
-                kind, encoder_only=encoder_only, weights=weights, uses_cute_megakernel=uses_cute,
+                kind, encoder_only=encoder_only, weights=weights,
             )
             if exclude:
                 forward.compilation_namespace_exclude = exclude
@@ -3493,8 +3400,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             release_unused()
             torch.cuda.empty_cache()
 
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
+            is_trellismx=is_trellismx,
             tight_tp3_resident=bool(decoder_scratch_pools),
             tuning_growth_mib=policy.memory.tuning_growth_mib if tight_tp3_resident else None,
         )
@@ -3502,7 +3411,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             compile_scope = worker_device_bytes_override(int(policy.memory.compiler_worker_device_bytes))
         else:
             compile_scope = _compile_worker_scope(
-                device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
+                device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
+                is_trellismx=is_trellismx,
             )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool):
             with (
@@ -3568,11 +3478,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     _gc.collect()
                     torch.cuda.empty_cache()
         capture_collectives = _capture_collective_target(collective, prefill_collective)
+        from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
         with compile_scope:
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
                 progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
                 materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
+                compile_options=pdl_compile_options(device),
                 compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
         if core_storage is not None and config.stream_overlap and config.retain_graphs:
             for g_name, graph in graphs.items():
@@ -3616,8 +3529,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if grammar_delivery is not None:
             grammar_delivery.close()
         tiered.close()
-        if push_v2_inbox is not None:
-            push_v2_inbox.close()
         raise
     finally:
         if unbacked_dynamic:
@@ -3721,10 +3632,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:

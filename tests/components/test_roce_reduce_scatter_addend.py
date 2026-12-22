@@ -673,6 +673,84 @@ def test_async_ordered_collective_addend_paths_guards_and_fullgraph_compile(monk
     torch.testing.assert_close(out_compiled, (source + addend)[:4], rtol=0, atol=0)
 
 
+def test_glm53_pre_projection_preserves_pipelined_mhc_and_reductions(monkeypatch, patched_roce):
+    from hyperflare_recipes.components import mhc
+    from hyperflare_recipes.recipes.glm53 import decoder
+    from hyperflare_recipes.recipes.glm53.steering import LayerSteering
+    from hyperflare_recipes.recipes.glm53.weights import MoEWeights
+
+    # Keep the layer, mHC, collective and overlap declarations. Only device plans are unavailable.
+    class Attention:
+        projections = {}
+        conv_plan, recurrent_plan = "conv", "kda"
+
+        def __init__(self, *args, steering, overlap_gate, **kwargs):
+            self.steering, self.overlap_gate = steering, overlap_gate
+
+    class Experts:
+        router_projection = shared = None
+        routing, experts = SimpleNamespace(plan="router"), SimpleNamespace(plan="experts")
+
+        def __init__(self, *args, reserve_sms, **kwargs):
+            self.reserve_sms = reserve_sms
+
+    rows, hidden = 4, 4096
+    runtime = _roce_runtime(supports_addend=True)
+    runtime.pipe_blocks = 4
+    _, plan = patched_roce
+    monkeypatch.setattr(decoder, "_roce", collectives._roce)
+    monkeypatch.setattr(decoder, "PreparedGlmKDA", Attention)
+    monkeypatch.setattr(decoder, "PreparedGlmMoe", Experts)
+    monkeypatch.setattr(mhc.mhc, "plan", lambda caps, invocation: plan)
+    monkeypatch.setattr(mhc, "declare", collectives.declare)
+    monkeypatch.setattr(mhc, "register_finalizer", lambda session, callback: session.append(callback))
+    weights = mhc.MHCWeights(torch.empty(24, 4 * hidden), torch.empty(3), torch.empty(24), torch.empty(hidden))
+    monkeypatch.setattr(decoder, "_install_mhc", lambda *args: weights)
+    module = SimpleNamespace(block_type="linear_attention", self_attn=None, mlp=None, ffn_hc=None,
+                             attn_hc=SimpleNamespace(input_norm=SimpleNamespace(eps=1e-6), hc_eps=1e-6,
+                                                     hc_sinkhorn_iters=20),
+                             input_layernorm=SimpleNamespace(variance_epsilon=1e-6), post_attention_layernorm=None)
+    full = torch.ones(2 * rows, hidden, dtype=torch.bfloat16)
+    scratch = decoder.LayerScratch(
+        mhc.MHCScratch.allocate(rows, hidden, "cpu"), mhc.MHCScratch.allocate(rows, hidden, "cpu"),
+        SimpleNamespace(output=full), torch.empty_like(full[:rows]),
+        SimpleNamespace(output=full.clone()), torch.empty_like(full[:rows]),
+    )
+    basis = torch.eye(1, hidden)
+    pre = LayerSteering(1.0, basis, torch.eye(1, 2048), "pre_o_proj")
+    post = LayerSteering(1.0, basis)
+    for steering in (None, pre, post):
+        parallel = []
+        workspace = SimpleNamespace(overlap=True, auxiliary_stream=SimpleNamespace(cuda_stream=99),
+                                    register_parallel=lambda op, other, reserve_sms: parallel.append((other, reserve_sms)))
+        layer = PreparedGlmLayer(
+            module, {}, MoEWeights(None, None, None, None), {}, full[:rows], scratch.mlp_hc.residual,
+            scratch, None, None, mode="prefill", runtime=runtime, coordinator=SimpleNamespace(hosts=()),
+            session=[], name="layer", workspace=workspace, gathered_input=full, pipelined=True,
+            carry=scratch.mlp_hc, defer_post=True, steering=steering,
+        )
+        assert layer.attention.steering is steering
+        assert layer.attention_hc.operation == layer.mlp_hc.operation == "post_pre"
+        assert layer.defer_post and layer.post is None
+        assert layer.mlp_reduce_a.fused_addend and layer.mlp_reduce_b.fused_addend
+        assert layer.mlp.reserve_sms == 4 and parallel
+        operations = (layer.cr_attention_gather_a, layer.cr_attention_gather_b, layer.cr_attention_reduce_a,
+                      layer.cr_attention_reduce_b, layer.cr_mlp_gather_a, layer.cr_mlp_gather_b,
+                      layer.cr_mlp_reduce_a, layer.cr_mlp_reduce_b)
+        layout = (type(layer.attention_hc), type(layer.mlp_hc), layer.attention.overlap_gate, parallel,
+                  [(type(op), type(op.op), op.kind, op.stream_handle) for op in operations])
+        if steering is None:
+            baseline = layout
+        else:
+            assert layout == baseline
+        reduced = layer.attention_reduce_a(full)
+        result = layer._apply_attention_steering(reduced, torch.ones(rows, 1))
+        if steering is post:
+            assert torch.equal(result, reduced - basis.bfloat16())
+        else:
+            assert result is reduced
+
+
 @pytest.mark.parametrize("fused_addend", [True, False])
 @pytest.mark.parametrize("mlp_quarters", [False, True])
 def test_glm53_pipelined_ffn_wires_moe_addend_and_quarter_ops(monkeypatch, patched_roce, fused_addend, mlp_quarters):

@@ -114,8 +114,11 @@ class Task:
         _TASKS[self.handle] = self
 
     def _require_open(self) -> None:
-        if getattr(self, "_closed", False) or self.handle not in _TASKS or self.run is None:
+        if getattr(self, "_closed", False):
             raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+        if not torch.compiler.is_compiling() and not isinstance(self.handle, torch.SymInt):
+            if self.handle not in _TASKS or self.run is None:
+                raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
 
     def launch(self, anchor, inputs, outputs):
         """Traced: fork after ``anchor`` (read only) and the inputs' producers; run the task on the side stream."""

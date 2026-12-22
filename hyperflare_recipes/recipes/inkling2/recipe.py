@@ -57,6 +57,31 @@ def _check_small_csf_support() -> None:
         ) from error
 
 
+def _check_mini_csf_support(prefill_chunk: int) -> None:
+    """Fail closed at planning time if the installed b12x lacks inline NVFP4 SiTU CSF."""
+    try:
+        from b12x.moe import situ_moe
+
+        for max_tokens in dict.fromkeys((1, int(prefill_chunk))):
+            if not situ_moe.supports(
+                weight_format="nvfp4",
+                hidden=2304,
+                intermediate=1152,
+                num_experts=128,
+                top_k=8,
+                max_tokens=max_tokens,
+                has_csf=True,
+            ):
+                raise RuntimeError(
+                    f"situ_moe.supports(..., max_tokens={max_tokens}, has_csf=True) returned False"
+                )
+    except Exception as error:
+        raise UsageError(
+            "--expert-scale-compression csf: installed flashinfer/b12x does not support"
+            f" Inkling 2 Mini inline NVFP4 SiTU CSF scale compression ({error})"
+        ) from error
+
+
 @dataclass(frozen=True)
 class Inkling2Parameters(RecipeParameters):
     """Preparation parameters for Inkling 2 checkpoints."""
@@ -121,7 +146,15 @@ class Inkling2Parameters(RecipeParameters):
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
             if self.expert_scale_compression.encoding == "csf":
-                _check_small_csf_support()
+                is_mini = (
+                    context.checkpoint.architecture == "Inkling2LoopForConditionalGeneration"
+                    if context.checkpoint is not None
+                    else getattr(context.recipe, "name", None) == "inkling2_mini"
+                )
+                if is_mini:
+                    _check_mini_csf_support(self.prefill_chunk)
+                else:
+                    _check_small_csf_support()
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -240,11 +273,13 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         )),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
-        stored_bytes=19_525_870_752, device_bytes=19_678_212_096, draft_bytes=742_661_120),
+        stored_bytes=19_525_870_752, device_bytes=19_678_212_096, draft_bytes=742_661_120,
+        scale_compressed_device_bytes={"csf": 19_068_838_224}),
         Checkpoint(alias="tml-d24-varloop-research", repository="thinkingmachines/TML-d24-varloop-research",
         revision="657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2", architecture="Inkling2LoopForConditionalGeneration",
         served_model_name="TML-d24-varloop-research",
-        stored_bytes=19_525_870_752, device_bytes=19_678_212_096, draft_bytes=742_661_120),),
+        stored_bytes=19_525_870_752, device_bytes=19_678_212_096, draft_bytes=742_661_120,
+        scale_compressed_device_bytes={"csf": 19_068_838_224}),),
     ranks=MappingProxyType({1: RankCosts(102_891_520, 2_359_296, 3 << 30,
         vision_bytes=MINI_VISION_BYTES, vision_slot_bytes=MINI_VISION_SLOT_BYTES)}),
     plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 2 << 30,

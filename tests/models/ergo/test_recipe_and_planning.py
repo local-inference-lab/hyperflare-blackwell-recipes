@@ -351,7 +351,8 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
     )
     seen_draft = []
 
-    def fake_load(manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+    def fake_load(manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None,
+                  steering_sidecar=None):
         seen_draft.append(draft_snapshot)
         raise _StopAfterLoad()
 

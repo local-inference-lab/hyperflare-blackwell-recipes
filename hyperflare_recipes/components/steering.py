@@ -173,25 +173,80 @@ def load_sidecar_layers(
     return MappingProxyType(layers), digest
 
 
-def _validate_values(condition: torch.Tensor, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
-
-
 def _finite_matrix(tensor, shape, name):
     if tensor.shape != shape or tensor.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(f"{name} must be FP32 or BF16 with shape {shape}")
-    _validate_values(torch.isfinite(tensor).all(), f"{name} must be finite")
+    if not torch.isfinite(tensor).all():
+        raise ValueError(f"{name} must be finite")
+    return tensor.float()
 
 
 @weight_container(("basis", "read_basis", "strength"))
 @dataclass(frozen=True)
 class LayerSteeringV2:
-    """Replicated write directions and optional reduced-output read directions for one layer."""
+    """Replicated write directions and optional read directions for one layer."""
 
     basis: torch.Tensor
     strength: float | torch.Tensor
     read_basis: torch.Tensor | None = None
+
+    def persist(self, device: torch.device) -> LayerSteeringV2:
+        """Copy validated directions directly into the persistent FP32 weight arena."""
+        def store(value):
+            if not isinstance(value, torch.Tensor):
+                return value
+            tensor = persistent_empty(value.shape, torch.float32, device).copy_(value)
+            record_numeric_tensor(tensor)
+            return tensor
+
+        return LayerSteeringV2(store(self.basis), store(self.strength), store(self.read_basis))
+
+
+def validate_steering_branch(
+    tensors: Mapping[str, torch.Tensor],
+    prefix: str,
+    *,
+    hidden_size: int,
+    read_width: int,
+    metadata: Mapping[str, str],
+    v1_legacy: bool | None = None,
+    read_site: str = "post_o_proj",
+) -> tuple[LayerSteeringV2, bool]:
+    """Validate one CPU branch and report whether any direction can affect the output."""
+    basis = tensors.get(prefix + "basis")
+    strength = tensors.get(prefix + "strength")
+    if basis is None or strength is None:
+        raise ValueError(f"steering requires both {prefix}basis and {prefix}strength")
+    if basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
+        raise ValueError(f"{prefix}basis requires [R,H] with 1 <= rank <= {MAX_SUBSPACE_RANK}")
+    rank = basis.shape[0]
+    basis = _finite_matrix(basis, (rank, hidden_size), prefix + "basis")
+    norms = basis.norm(dim=1)
+    nonzero = (basis != 0).any(dim=1)
+    if (nonzero & ((norms - 1).abs() >= 2e-3)).any():
+        raise ValueError(f"{prefix}basis rows must be zero or unit-norm")
+    gram = basis @ basis.t()
+    if (gram.fill_diagonal_(0).abs() >= 2e-3).any():
+        raise ValueError(f"{prefix}basis rows must be orthogonal")
+
+    if (strength.dtype != torch.float32 or strength.shape not in ((), (rank,))
+            or not torch.isfinite(strength).all() or (strength < 0).any()):
+        raise ValueError(f"{prefix}strength must be a finite nonnegative FP32 scalar or [R]; "
+                         "negative-strength directions are invalid")
+    read = tensors.get(prefix + "read_basis")
+    v2 = metadata.get("schema_version") == "2" or metadata.get("format") == "flare-runtime-steering-v2"
+    cap_strength = (strength.ndim or v1_legacy is False) if v1_legacy is not None else (v2 or strength.ndim or read is not None)
+    if cap_strength and (strength > 2.0).any():
+        raise ValueError(f"{prefix}strength must be at most 2.0 for vectors and schema v2")
+    if not nonzero.any() and (strength > 0).any():
+        raise ValueError(f"{prefix}basis has positive-strength directions with an all-zero basis")
+    effective = nonzero & (strength > 0)
+    if read_site == "pre_o_proj" or read is not None:
+        if read is None or read.ndim != 2 or read.shape[1] != read_width:
+            raise ValueError(f"{prefix}read_basis requires [R,{read_width}] for {read_site}")
+        read = _finite_matrix(read, (rank, read_width), prefix + "read_basis")
+        effective &= (read != 0).any(dim=1)
+    return LayerSteeringV2(basis, strength if strength.ndim else float(strength), read), bool(effective.any())
 
 
 def _is_v1_sidecar(metadata, tensors, rank):
@@ -217,63 +272,41 @@ def _is_v1_sidecar(metadata, tensors, rank):
 class SteeringSidecarV2:
     layers: Mapping[int, LayerSteeringV2]
     sha256: bytes
+    read_site: str = "post_o_proj"
 
     @classmethod
     def load(cls, path: str | Path, device: torch.device, *, hidden_size: int,
-             layer_count: int | None = None, label: str = "v2", v1_rank: int | None = None) -> SteeringSidecarV2:
+             layer_count: int | None = None, label: str = "v2", v1_rank: int | None = None,
+             pre_o_proj_widths: tuple[int, ...] | None = None) -> SteeringSidecarV2:
         """Validate full-width CPU weights before allocating their persistent device copies."""
         metadata = {}
         effective = False
-        legacy = None
+        legacy = False if v1_rank is None else None
+
+        if pre_o_proj_widths is not None:
+            if layer_count is not None and len(pre_o_proj_widths) != layer_count:
+                raise ValueError("pre_o_proj widths must cover every decoder layer")
+            layer_count = len(pre_o_proj_widths)
 
         def check_read_site(metadata):
-            if metadata.get("read_site") == "pre_o_proj":
-                raise ValueError("pre_o_proj steering is designed, not implemented; use post_o_proj")
-
-        def store(value):
-            tensor = persistent_empty(value.shape, torch.float32, device).copy_(value, non_blocking=False)
-            record_numeric_tensor(tensor)
-            return tensor
+            if metadata.setdefault("read_site", "post_o_proj") == "pre_o_proj":
+                if metadata.get("schema_version") != "2":
+                    raise ValueError("pre_o_proj steering requires schema v2")
+                if pre_o_proj_widths is None:
+                    raise ValueError("pre_o_proj steering requires checkpoint projection widths")
 
         def parse(layer, tensors):
             nonlocal effective, legacy
             if v1_rank is not None and legacy is None:
                 legacy = _is_v1_sidecar(metadata, tensors, v1_rank)
-            prefix = f"layers.{layer}."
-            basis = tensors[prefix + "basis"]
-            if basis.ndim != 2 or not 1 <= basis.shape[0] <= MAX_SUBSPACE_RANK:
-                raise ValueError(f"{prefix}basis requires [R,H] with 1 <= rank <= {MAX_SUBSPACE_RANK}")
-            rank = basis.shape[0]
-            _finite_matrix(basis, (rank, hidden_size), prefix + "basis")
-            basis = basis.float()
-            norms = basis.norm(dim=1)
-            nonzero = norms != 0
-            if (nonzero & ((norms - 1).abs() >= 2e-3)).any():
-                raise ValueError(f"{prefix}basis rows must be zero or unit-norm")
-            gram = basis @ basis.t()
-            if (gram.fill_diagonal_(0).abs() >= 2e-3).any():
-                raise ValueError(f"{prefix}basis rows must be orthogonal")
-
-            strength = tensors[prefix + "strength"]
-            if (strength.dtype != torch.float32 or strength.shape not in ((), (rank,))
-                    or not torch.isfinite(strength).all() or (strength < 0).any()):
-                raise ValueError(f"{prefix}strength must be a finite nonnegative FP32 scalar or [R]; "
-                                 "negative-strength directions are invalid")
-            if (strength.ndim or legacy is False) and (strength > 2.0).any():
-                raise ValueError(f"{prefix}strength must be at most 2.0 per direction")
-            if not nonzero.any() and (strength > 0).any():
-                raise ValueError(f"layer {layer} has positive-strength directions with an all-zero basis")
-            effective |= bool((nonzero & (strength > 0)).any())
-
-            read = tensors.get(prefix + "read_basis")
-            if read is not None:
-                if read.ndim != 2 or read.shape[1] != hidden_size:
-                    raise ValueError(f"{prefix}read_basis requires [R,{hidden_size}] for post_o_proj")
-                _finite_matrix(read, (rank, hidden_size), prefix + "read_basis")
-            return LayerSteeringV2(
-                basis=store(basis), strength=store(strength) if strength.ndim else float(strength),
-                read_basis=None if read is None else store(read),
+            site = metadata["read_site"]
+            read_width = pre_o_proj_widths[layer] if site == "pre_o_proj" else hidden_size
+            branch, active = validate_steering_branch(
+                tensors, f"layers.{layer}.", hidden_size=hidden_size, read_width=read_width, metadata=metadata,
+                v1_legacy=legacy, read_site=site,
             )
+            effective |= active
+            return branch
 
         layers, digest = load_sidecar_layers(
             path, re.compile(r"layers\.([0-9]+)\.([a-z_]+)\Z"), ("basis", "strength"), parse, label=label,
@@ -281,14 +314,17 @@ class SteeringSidecarV2:
             validate_metadata=check_read_site, allow_legacy_format=(v1_rank is not None),
         )
         if not effective:
-            raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer with a unit basis")
-        return cls(layers, digest)
+            raise ValueError(f"{label} steering sidecar requires at least one positive-strength layer "
+                             "with nonzero read and write directions")
+        return cls(MappingProxyType({i: branch.persist(device) for i, branch in layers.items()}), digest, metadata["read_site"])
 
 
 @triton.jit
 def _project_subspace_steering_kernel(
     InPtr,
+    ReadPtr,
     OutPtr,
+    AddendPtr,
     BasisPtr,
     ReadBasisPtr,
     GainPtr,
@@ -296,16 +332,20 @@ def _project_subspace_steering_kernel(
     StrengthPtr,
     strength,
     in_row_stride,
+    read_row_stride,
     out_row_stride,
+    addend_row_stride,
     basis_row_stride,
     read_basis_row_stride,
     scale_row_stride,
     strength_stride,
     HIDDEN: tl.constexpr,
+    READ_WIDTH: tl.constexpr,
     RANK: tl.constexpr,
     HAS_STRENGTH: tl.constexpr,
     STRENGTH_IS_TENSOR: tl.constexpr,
     HAS_GAIN: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -315,8 +355,23 @@ def _project_subspace_steering_kernel(
         in_base = out_base
     else:
         in_base = InPtr + row * in_row_stride
+    if HAS_ADDEND:
+        if AddendPtr is None:
+            add_base = in_base
+        else:
+            add_base = AddendPtr + row * addend_row_stride
+    if STRENGTH_IS_TENSOR and not HAS_GAIN:
+        if strength_stride == 0 and tl.load(StrengthPtr) == 0.0:
+            s = 0.0
     if s == 0.0:
-        if InPtr is not None:
+        if HAS_ADDEND:
+            for start in range(0, HIDDEN, BLOCK_D):
+                cols = start + tl.arange(0, BLOCK_D)
+                mask = cols < HIDDEN
+                x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
+                a = tl.load(add_base + cols, mask, other=0.0).to(tl.float32)
+                tl.store(out_base + cols, (x + a).to(OutPtr.dtype.element_ty), mask)
+        elif InPtr is not None:
             # Preserve disabled-row bits without converting NaN payloads or signed zeros.
             bits: tl.constexpr = tl.uint32 if OutPtr.dtype.element_ty == tl.float32 else tl.uint16
             src = in_base.to(tl.pointer_type(bits))
@@ -331,10 +386,14 @@ def _project_subspace_steering_kernel(
         c0 = tl.full((), 0.0, tl.float32)
         c1 = tl.full((), 0.0, tl.float32)
         c2 = tl.full((), 0.0, tl.float32)
-        for start in range(0, HIDDEN, BLOCK_D):
+        if ReadPtr is None:
+            read_base = in_base
+        else:
+            read_base = ReadPtr + row * read_row_stride
+        for start in range(0, READ_WIDTH, BLOCK_D):
             cols = start + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN
-            x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
+            mask = cols < READ_WIDTH
+            x = tl.load(read_base + cols, mask, other=0.0).to(tl.float32)
             c0 += tl.sum(x * tl.load(ReadBasisPtr + cols, mask, other=0.0).to(tl.float32), 0)
             if RANK >= 2:
                 b1 = tl.load(ReadBasisPtr + read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
@@ -366,7 +425,9 @@ def _project_subspace_steering_kernel(
                 x -= c2 * tl.load(BasisPtr + 2 * basis_row_stride + cols, mask, other=0.0).to(tl.float32)
         if HAS_GAIN:
             x *= 1.0 + s * tl.load(GainPtr + cols, mask, other=0.0).to(tl.float32)
-        tl.store(out_base + cols, x, mask)
+        if HAS_ADDEND:
+            x = x.to(OutPtr.dtype.element_ty).to(tl.float32) + tl.load(add_base + cols, mask, other=0.0).to(tl.float32)
+        tl.store(out_base + cols, x.to(OutPtr.dtype.element_ty), mask)
 
 
 def _fixed_rows(output: torch.Tensor) -> bool:
@@ -382,12 +443,12 @@ def check_projection_storage(output: torch.Tensor, inputs: tuple[torch.Tensor, .
 
 
 def _check_read_input(output, read_input, width, inplace):
-    if (read_input is None or read_input.shape != (output.shape[0], width) or width < 1
-            or read_input.device != output.device or not read_input.is_floating_point()):
-        raise ValueError("read_input must be floating point [M,D] matching read_basis on the output device")
+    if (read_input.shape != (output.shape[0], width) or width < 1 or read_input.device != output.device
+            or read_input.dtype not in (torch.bfloat16, torch.float16, torch.float32)):
+        raise ValueError("read_input must be BF16, FP16 or FP32 on the output device, "
+                         "with the output row count and read_basis width")
     if inplace and read_input is not output:
-        check_projection_storage(output, (read_input,),
-                                 "in-place steering requires read_input not to overlap output unless they are identical")
+        check_projection_storage(output, (read_input,), "in-place steering read_input must not overlap output")
 
 
 def _check_strength(strength, rank, device):
@@ -406,18 +467,24 @@ def _project_subspace_steering_torch(
     gain_delta: torch.Tensor | None = None,
     read_input: torch.Tensor | None = None,
     read_basis: torch.Tensor | None = None,
+    addend: torch.Tensor | None = None,
     inplace: bool = True,
 ) -> torch.Tensor:
+    if isinstance(strength, torch.Tensor) and strength.numel() == 1 and gain_delta is None:
+        token_scale = torch.where(strength == 0.0, 0.0, token_scale)
     fixed = _fixed_rows(output)
     if fixed:
         # Capture requires a fixed row count. Keep the original FP32 input intact until selection.
         scale = token_scale
         projected = output.float()
     else:
+        saved_addend = addend.clone() if (inplace and addend is output) else addend
         out = output if inplace else output.clone(memory_format=torch.contiguous_format)
         rows = torch.nonzero(token_scale[:, 0], as_tuple=True)[0]
         if not rows.numel():
-            return out
+            if saved_addend is None:
+                return out
+            return out.add_(saved_addend) if inplace else out + saved_addend
         scale = token_scale.index_select(0, rows)
         projected = output.index_select(0, rows).float()
     if isinstance(strength, torch.Tensor) or strength != 0.0:
@@ -432,8 +499,16 @@ def _project_subspace_steering_torch(
         projected = projected * (1.0 + scale * gain_delta.float())
     steered = projected.to(output.dtype)
     if fixed:
-        return torch.where(scale != 0.0, steered, output, out=output if inplace else None)
-    return out.index_copy_(0, rows, steered)
+        if addend is None:
+            return torch.where(scale != 0.0, steered, output, out=output if inplace else None)
+        if inplace and addend is not output:
+            return torch.where(scale != 0.0, steered, output, out=output).add_(addend)
+        result = torch.where(scale != 0.0, steered, output).add_(addend)
+        return output.copy_(result) if inplace else result
+    out = out.index_copy_(0, rows, steered)
+    if saved_addend is None:
+        return out
+    return out.add_(saved_addend) if inplace else out + saved_addend
 
 
 def project_subspace_steering(
@@ -445,14 +520,18 @@ def project_subspace_steering(
     gain_delta: torch.Tensor | None = None,
     read_input: torch.Tensor | None = None,
     read_basis: torch.Tensor | None = None,
+    addend: torch.Tensor | None = None,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Remove scaled projections from disposable activation rows, then apply optional gain.
+    """Remove scaled projections from disposable activation rows, then apply optional gain and addend.
 
     A layer strength can be bound as FP32[1] or FP32[R] to share a compiled forward
     across layers without specializing on its value. Use ``inplace=False`` if another
     consumer needs the original activations. Zero-scale rows retain their original bits,
-    including signed zeros and NaN payloads.
+    including signed zeros and NaN payloads, when ``addend`` is ``None``; when ``addend``
+    is supplied, every row returns ``addend + steer(output)`` in ``output.dtype``. A
+    separate ``read_input`` may be BF16, FP16 or FP32 regardless of the output dtype.
+    Read projections accumulate in FP32.
     """
     if (read_input is None) != (read_basis is None):
         raise ValueError("read_input and read_basis must be supplied together")
@@ -461,6 +540,10 @@ def project_subspace_steering(
             or token_scale.shape != (output.shape[0], 1) or token_scale.dtype != torch.float32
             or (gain_delta is not None and gain_delta.shape != (output.shape[1],))):
         raise ValueError("expected output [M,H], basis [R,H], FP32 scale [M,1] and optional gain [H]")
+    if addend is not None and (
+        addend.shape != output.shape or addend.dtype != output.dtype or addend.device != output.device
+    ):
+        raise ValueError("addend must match output shape, dtype, and device")
     if inplace and len(output) > 1 and output.stride(0) < output.shape[1] * output.stride(1):
         raise ValueError("in-place steering requires non-overlapping output rows")
     if basis_2d.device != output.device or token_scale.device != output.device or (
@@ -480,7 +563,7 @@ def project_subspace_steering(
         _check_strength(strength, rank, output.device)
     else:
         strength = float(strength)
-        if strength == 0.0 and gain_delta is None:
+        if strength == 0.0 and gain_delta is None and addend is None:
             return output
     if inplace:
         protected = [basis_2d, token_scale]
@@ -490,36 +573,48 @@ def project_subspace_steering(
             protected.append(strength)
         if gain_delta is not None:
             protected.append(gain_delta)
+        if addend is not None and addend is not output:
+            protected.append(addend)
         check_projection_storage(output, tuple(protected),
                                  "in-place steering output must not overlap steering operands")
+    if not tensor_strength and strength == 0.0 and gain_delta is None:
+        return output.add_(addend) if inplace else addend + output
 
     fused_read = read_input is None or (
-        read_input is output and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1
+        read_input.stride(1) == 1 and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1
     )
     if (output.device.type == "cuda" and output.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and output.stride(1) == 1 and basis_2d.dtype == torch.float32 and basis_2d.stride(1) == 1
             and rank in (1, 2, 3) and fused_read
+            and (addend is None or addend.stride(1) == 1)
             and (gain_delta is None or (gain_delta.dtype == torch.float32 and gain_delta.is_contiguous()))):
         tokens, hidden = output.shape
         out = output if inplace else torch.empty_like(output, memory_format=torch.contiguous_format)
         if tokens == 0 or hidden == 0:
             return out
-        block_d = min(1024, triton.next_power_of_2(hidden))
+        fused_read_basis = basis_2d if read_basis is None else read_basis
+        read_width = fused_read_basis.shape[1]
+        block_d = min(1024, triton.next_power_of_2(max(hidden, read_width)))
         num_warps = 8 if block_d >= 1024 else 4
         gain_ptr = basis_2d if gain_delta is None else gain_delta
         strength_ptr = strength if tensor_strength else basis_2d
-        fused_read_basis = basis_2d if read_basis is None else read_basis
+        read = None if read_input is output else read_input
+        add_ptr = None if (addend is None or addend is output) else addend
         torch.library.wrap_triton(_project_subspace_steering_kernel)[(tokens,)](
-            None if inplace else output, out, basis_2d, fused_read_basis, gain_ptr, token_scale,
+            None if inplace else output, read, out, add_ptr, basis_2d, fused_read_basis, gain_ptr, token_scale,
             strength_ptr, 0.0 if tensor_strength else strength,
-            output.stride(0), out.stride(0), basis_2d.stride(0), fused_read_basis.stride(0),
-            token_scale.stride(0), strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
-            HIDDEN=hidden, RANK=rank, HAS_STRENGTH=tensor_strength or strength != 0.0,
+            output.stride(0), 0 if read is None else read.stride(0), out.stride(0),
+            0 if add_ptr is None else add_ptr.stride(0),
+            basis_2d.stride(0), fused_read_basis.stride(0), token_scale.stride(0),
+            strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
+            HIDDEN=hidden, READ_WIDTH=read_width, RANK=rank,
+            HAS_STRENGTH=tensor_strength or strength != 0.0,
             STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=gain_delta is not None,
+            HAS_ADDEND=addend is not None,
             BLOCK_D=block_d, num_warps=num_warps,
         )
         return out
     return _project_subspace_steering_torch(
         output, basis_2d, strength, token_scale, gain_delta=gain_delta,
-        read_input=read_input, read_basis=read_basis, inplace=inplace,
+        read_input=read_input, read_basis=read_basis, addend=addend, inplace=inplace,
     )

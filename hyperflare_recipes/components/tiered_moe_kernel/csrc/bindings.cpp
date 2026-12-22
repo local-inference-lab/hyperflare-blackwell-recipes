@@ -300,7 +300,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_slot_n_cmds") = c10::nullopt,
         py::arg("inflight_n_cmds") = c10::nullopt,
         py::arg("ram_inflight_n_cmds") = c10::nullopt,
-        py::arg("wait_n_cmds") = c10::nullopt);
+        py::arg("wait_n_cmds") = c10::nullopt,
+        py::arg("gather_src_slots") = c10::nullopt);
 
     m.def(
         "tiered_moe_wait_and_bind_p8", &tiered_moe::tiered_moe_wait_and_bind_p8,

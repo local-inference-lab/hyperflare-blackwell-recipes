@@ -223,28 +223,23 @@ def test_fused_mxfp8_wo_components_compile_replay_0ulp(
         graph.reset()
 
 
-@pytest.mark.parametrize(
-    ("tokens", "pipelined_mode"),
-    [
-        (128, None),
-        (256, "full"),
-    ],
-)
-@torch.no_grad()
-def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
-    tmp_path, monkeypatch, tokens, pipelined_mode
-):
+def _assert_prepared_attention_fused_mxfp8_wo_parity(
+    tmp_path, monkeypatch, *, world: int, tokens: int, mla_compute_mode: str,
+    pipelined_mode: str | None = None, seed: int, wo_seed: int,
+    expect_want_mxfp8_wo: bool | None = None, expect_mla_q_rope_on_ref: bool = False,
+) -> None:
     device = torch.device("cuda:0")
     _require_fused_mxfp8_wo(device)
+    if expect_mla_q_rope_on_ref and not ds_attention.supports_prefill_mg_q_angles():
+        pytest.skip("installed b12x does not support prefill fused Q-RoPE")
     monkeypatch.setattr("ignition.preparation.compilation.DEFAULT_CACHE_ROOT", tmp_path)
 
     config = _qualified_model_config()
-    world = 4
     heads = 64 // world
     groups = 8 // world
     group_width = (heads // groups) * 512
 
-    gen = torch.Generator(device=device).manual_seed(9100 + tokens)
+    gen = torch.Generator(device=device).manual_seed(seed)
     weights = {
         "qkv_a": quantize_bf16_linear_as_mxfp8(
             (torch.randn((1792, 5120), device=device, generator=gen) * 0.02).bfloat16()
@@ -253,7 +248,7 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
             (torch.randn((heads * 512, 1280), device=device, generator=gen) * 0.02).bfloat16()
         ),
         "output": _pack_wo_weights(
-            groups=groups, group_width=group_width, rank=1024, hidden=5120, device=device, seed=9200 + tokens
+            groups=groups, group_width=group_width, rank=1024, hidden=5120, device=device, seed=wo_seed
         ),
         "q_norm": torch.ones((1280,), dtype=torch.bfloat16, device=device),
         "kv_norm": torch.ones((512,), dtype=torch.bfloat16, device=device),
@@ -289,8 +284,8 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
                 mp.setattr(ds_attention, "_supports_fused_mxfp8_wo", lambda **_kw: False)
             with RecordedPreparationSession(
                 device=device,
-                checkpoint=f"ds41-fused-wo-{tokens}-{pipelined_mode}-{enable_fused}",
-                workload_schema="prefill-fused-wo",
+                checkpoint=f"ds41-fused-wo-w{world}-{mla_compute_mode}-{tokens}-{pipelined_mode}-{enable_fused}",
+                workload_schema=f"prefill-fused-wo-w{world}-{mla_compute_mode}",
                 numerical_policy="checkpoint",
                 autotune_effort="off",
                 compile_workers=2,
@@ -299,13 +294,18 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
                 attn = ds_attention.PreparedAttention(
                     0, weights, source, scratch, metadata, pool, rotary,
                     mode="prefill", world=world, session=session,
-                    name=f"attn.{tokens}.{enable_fused}", workspace=arena,
-                    mla_compute_mode="bf16", pipelined_mode=pipelined_mode,
+                    name=f"attn.w{world}.{mla_compute_mode}.{tokens}.{enable_fused}",
+                    workspace=arena, mla_compute_mode=mla_compute_mode,
+                    pipelined_mode=pipelined_mode,
                 )
+                if expect_want_mxfp8_wo is not None:
+                    assert attn._want_mxfp8_wo is expect_want_mxfp8_wo
                 assert attn.fused_mxfp8_wo is enable_fused
                 assert attn.attention.fused_mxfp8_wo is enable_fused
                 assert attn.output_projection.prequantized is enable_fused
                 session.tune(show_progress=False)
+                if expect_mla_q_rope_on_ref:
+                    assert attn.mla_fused_q_rope is (not enable_fused)
 
                 if pipelined_mode is None:
                     def step():
@@ -351,8 +351,22 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
 
     ref_out = build_and_run(enable_fused=False)
     fused_out = build_and_run(enable_fused=True)
+    assert torch.isfinite(ref_out).all()
     assert torch.isfinite(fused_out).all()
+    assert fused_out.abs().max().item() > 0
     assert torch.equal(fused_out, ref_out)
+
+
+@pytest.mark.parametrize(("tokens", "pipelined_mode"), [(128, None), (256, "full")])
+@torch.no_grad()
+def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
+    tmp_path, monkeypatch, tokens, pipelined_mode
+):
+    _assert_prepared_attention_fused_mxfp8_wo_parity(
+        tmp_path, monkeypatch,
+        world=4, tokens=tokens, mla_compute_mode="bf16", pipelined_mode=pipelined_mode,
+        seed=9100 + tokens, wo_seed=9200 + tokens,
+    )
 
 
 @torch.no_grad()
@@ -386,3 +400,14 @@ def test_deepseek41_prepared_attention_decode_stays_unfused():
         assert not attn.fused_mxfp8_wo
         assert not attn.attention.fused_mxfp8_wo
         assert not attn.output_projection.prequantized
+
+
+@torch.no_grad()
+def test_deepseek41_prepared_attention_h64_auto_fused_mxfp8_wo_plans_without_q_angles(tmp_path, monkeypatch):
+    """64-head extend with mla_compute_mode="auto" plans and replays fused MXFP8 WO on SM120/SM121 without fused Q-RoPE."""
+    _assert_prepared_attention_fused_mxfp8_wo_parity(
+        tmp_path, monkeypatch,
+        world=1, tokens=64, mla_compute_mode="auto",
+        seed=9400, wo_seed=9401,
+        expect_want_mxfp8_wo=False, expect_mla_q_rope_on_ref=True,
+    )
