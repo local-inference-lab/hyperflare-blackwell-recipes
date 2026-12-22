@@ -205,30 +205,31 @@ def test_prepare_rank_releases_shard_paths_page_cache_on_integrated_cuda_only(
 
     from hyperflare_recipes.recipes.mistral5.recipe import LocalSparkParameters, RECIPE
 
+    monkeypatch.setenv("HOME", str(tmp_path))
     cfg = bootstrap.PreparationConfig(
         parameters=replace(
             RECIPE.parameters,
-            localspark=LocalSparkParameters(mtp_overlay=str(overlay_path)),
+            localspark=LocalSparkParameters(mtp_overlay=f"~/{overlay_path.name}"),
         )
     )
     monkeypatch.setattr(
         bootstrap.torch.cuda,
         "get_device_properties",
-        lambda _d: SimpleNamespace(is_integrated=True, multi_processor_count=48),
+        lambda _d: SimpleNamespace(is_integrated=True, multi_processor_count=48, major=12, minor=0),
     )
     with pytest.raises(RuntimeError, match="stop after weight load"):
         bootstrap.prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=fake_storage)
 
     assert vision_depths == [1]
     assert fake_storage.depth == 0
-    assert evicted == [[shard_a, shard_b, overlay_path]]
+    assert evicted == [[shard_a, shard_b, overlay_path.resolve()]]
     assert released_unused == [True]
 
     evicted.clear()
     monkeypatch.setattr(
         bootstrap.torch.cuda,
         "get_device_properties",
-        lambda _d: SimpleNamespace(is_integrated=False, multi_processor_count=110),
+        lambda _d: SimpleNamespace(is_integrated=False, multi_processor_count=110, major=12, minor=0),
     )
     with pytest.raises(RuntimeError, match="stop after weight load"):
         bootstrap.prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=fake_storage)

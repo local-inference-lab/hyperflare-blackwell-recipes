@@ -2652,7 +2652,7 @@ def prepare_rank(
         if _is_integrated_cuda(device):
             paths_to_evict = list(manifest.shard_paths)
             if config.mtp_overlay is not None:
-                paths_to_evict.append(Path(config.mtp_overlay))
+                paths_to_evict.append(Path(config.mtp_overlay).expanduser().resolve())
             release_page_cache(paths_to_evict)
         if tiered.enabled or tiered.shares_resident_slabs:
             tiered.bind_weights(weights, device=device, core_storage=core_storage)
