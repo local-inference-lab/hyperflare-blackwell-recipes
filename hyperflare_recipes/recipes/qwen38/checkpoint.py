@@ -619,8 +619,9 @@ def _validate_tensors(
                 and parts[1] in ("gate_proj", "up_proj", "down_proj")
             ):
                 expert_root = f"{expert_prefix}.mlp.experts"
-                entry = quantization.get(expert_root)
-                expected_algo = "W4A16_NVFP4"
+                if expert_root != geometry.excluded_quantization_alias:
+                    entry = quantization.get(expert_root)
+                    expected_algo = "W4A16_NVFP4"
         if (
             not entry
             or entry.get("quant_algo") != expected_algo

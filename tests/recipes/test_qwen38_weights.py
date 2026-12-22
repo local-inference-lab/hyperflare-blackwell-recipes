@@ -197,6 +197,22 @@ def test_validate_tensors_rejects_malformed_partial_or_non_expert_w4a16_input_sc
     with pytest.raises(CheckpointError, match="unmapped tensor"):
         _validate_tensors(bad_non_exp, quant, geometry)
 
+    # Orphaned .input_scale under excluded_quantization_alias must fail closed (both stray and full set)
+    bad_excluded_single = dict(base_tensors)
+    bad_excluded_single[f"{geometry.excluded_quantization_alias}.0.gate_proj.input_scale"] = SimpleNamespace(
+        dtype="F32", shape=(1,)
+    )
+    with pytest.raises(CheckpointError, match="unmapped tensor"):
+        _validate_tensors(bad_excluded_single, quant, geometry)
+    bad_excluded_full = dict(base_tensors)
+    for expert in range(geometry.num_experts):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            bad_excluded_full[f"{geometry.excluded_quantization_alias}.{expert}.{proj}.input_scale"] = SimpleNamespace(
+                dtype="F32", shape=(1,)
+            )
+    with pytest.raises(CheckpointError, match="unmapped tensor"):
+        _validate_tensors(bad_excluded_full, quant, geometry)
+
 
 def test_load_linear_group_nvfp4_row_alignment_modelopt_and_compressed_tensors(monkeypatch):
     from types import SimpleNamespace
@@ -228,6 +244,7 @@ def test_load_linear_group_nvfp4_row_alignment_modelopt_and_compressed_tensors(m
     assert loader.load_linear_group(("visual.blocks.0.mlp.linear_fc1",), row_ranges=((0, 10),), row_alignment=64) == "ok"
     assert seen == {"prefixes": ("visual.blocks.0.mlp.linear_fc1",), "row_alignment": 64}
 
+    monkeypatch.undo()
     for bad_align in (0, -16, True, 1.5):
         with pytest.raises(ValueError, match="row_alignment"):
             loader._load_nvfp4_group(
@@ -317,26 +334,33 @@ def test_load_experts_promotes_calibrated_w4a16_nvfp4_and_enforces_contracts():
         loader.load_fp4_experts = fake_load_fp4_experts
         return loader, captured
 
-    def make_sources(target_prefix, *, include_input_scales: bool, compressed: bool = False):
+    def make_sources(target_prefix, *, include_input_scales: bool, compressed: bool = False, scale_shape=()):
         sources = {}
         for expert in (0, 1):
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 if compressed:
-                    sources[f"{target_prefix}.{expert}.{proj}.weight_global_scale"] = torch.tensor(10.0)
+                    sources[f"{target_prefix}.{expert}.{proj}.weight_global_scale"] = torch.tensor(10.0).reshape(scale_shape)
                 else:
-                    sources[f"{target_prefix}.{expert}.{proj}.weight_scale_2"] = torch.tensor(0.01)
+                    sources[f"{target_prefix}.{expert}.{proj}.weight_scale_2"] = torch.tensor(0.01).reshape(scale_shape)
                 if include_input_scales:
-                    sources[f"{target_prefix}.{expert}.{proj}.input_scale"] = torch.tensor(0.25)
+                    sources[f"{target_prefix}.{expert}.{proj}.input_scale"] = torch.tensor(0.25).reshape(scale_shape)
         return sources
 
     full_sources = make_sources(prefix, include_input_scales=True)
     uncal_sources = make_sources(prefix, include_input_scales=False)
 
-    # Full calibrated input_scales promote W4A16_NVFP4 -> a4 with scale_vectors.
-    loader, captured = make_loader(QwenWeightLoader, target_prefix=prefix, sources=full_sources)
-    assert loader.load_experts(0, expert_ids=(0, 1)) == "experts"
-    assert captured["kwargs"]["activation_mode"] == "a4"
-    assert captured["kwargs"]["scale_vectors"] is not None
+    # Full calibrated input_scales promote W4A16_NVFP4 -> a4 with scale_vectors for both () and (1,) scalars.
+    for scale_shape in ((), (1,)):
+        shaped_sources = make_sources(prefix, include_input_scales=True, scale_shape=scale_shape)
+        loader, captured = make_loader(QwenWeightLoader, target_prefix=prefix, sources=shaped_sources)
+        assert loader.load_experts(0, expert_ids=(0, 1)) == "experts"
+        assert captured["kwargs"]["activation_mode"] == "a4"
+        assert [v.tolist() for v in captured["kwargs"]["scale_vectors"]] == [
+            [pytest.approx(0.01), pytest.approx(0.01)],
+            [pytest.approx(0.01), pytest.approx(0.01)],
+            [pytest.approx(4.0), pytest.approx(4.0)],
+            [pytest.approx(4.0), pytest.approx(4.0)],
+        ]
 
     # force_moe_decode_a16 with default prefill keeps a16 decode + a4_prefill.
     loader, captured = make_loader(QwenWeightLoader, target_prefix=prefix, sources=full_sources, force_moe_decode_a16=True)

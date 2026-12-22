@@ -62,6 +62,11 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
     decode/verification while keeping calibrated A4 prefill by default; requires
     SM120/SM121 and rank-local intermediate width divisible by 64 (TP1/2).
+    ModelOpt checkpoints declaring `W4A16_NVFP4` on routed or MTP experts while
+    shipping a complete set of calibrated `.input_scale` tensors promote to
+    W4A4 (`a4`) by default and therefore accept `--force-moe-decode-a16` (pass
+    `--moe-prefill-activation a16` to force full W4A16 across prefill and
+    decode).
   - `--moe-prefill-activation {a4,a4-2term,a16}`: selects the routed-expert
     prefill activation precision when `--force-moe-decode-a16` is enabled
     (`a4` = single-term NVFP4, `a4-2term` = two-term residual NVFP4,
