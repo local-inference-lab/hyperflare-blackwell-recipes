@@ -355,6 +355,7 @@ jobs:
             tests/recipes/test_deepseek41_engram_partition.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
+            tests/recipes/test_deepseek41_engram_sm_allgather.py \
             tests/recipes/test_deepseek41_exl3.py \
             tests/recipes/test_deepseek41_prefill_inplace_steering.py \
             tests/recipes/test_deepseek41_shared_expert_inplace_steering.py \
