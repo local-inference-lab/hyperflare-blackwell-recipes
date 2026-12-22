@@ -135,6 +135,25 @@ def _require_equal_fc1_global_scales(
             )
 
 
+
+def _resolve_calibrated_nvfp4_expert_mode(sources, quantization, prefix: str, ids: tuple[int, ...]) -> tuple[str, str, bool]:
+    """Return ``(fmt, mode, compressed)``, promoting calibrated ModelOpt W4A16_NVFP4 experts to W4A4."""
+    from ignition.preparation.quantization import expert_format
+
+    fmt, mode = expert_format(quantization, prefix)
+    compressed = quantization.get(prefix, {}).get("storage") == "compressed_tensors"
+    if fmt == "nvfp4" and mode == "a16" and not compressed:
+        present = [
+            f"{prefix}.{expert}.{proj}.input_scale" in sources
+            for expert in ids
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        ]
+        if any(present) and not all(present):
+            raise ValueError(f"{prefix}: partial calibrated expert input_scale across experts")
+        if all(present):
+            mode = "a4"
+    return fmt, mode, compressed
+
 def _expert_scale_vectors(
     sources: Mapping[str, torch.Tensor],
     layer: int,
@@ -271,10 +290,14 @@ class QwenWeightLoader(DirectWeightLoader):
             values.append(float(scalar.item()))
         return algorithm, "compressed_tensors", tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False):
+    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, row_alignment=1):
+        if type(row_alignment) is not int or row_alignment <= 0:
+            raise ValueError("row_alignment must be a positive integer")
         storages = {self.quantization[prefix].get("storage") for prefix in prefixes}
         if storages == {None}:
-            return super()._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=columns, temporary=temporary)
+            return super()._load_nvfp4_group(
+                prefixes, row_ranges=row_ranges, columns=columns, temporary=temporary, row_alignment=row_alignment
+            )
         if storages != {"compressed_tensors"}:
             raise ValueError("fused NVFP4 projections cannot mix compressed-tensors and ModelOpt storage")
         import torch
@@ -305,6 +328,7 @@ class QwenWeightLoader(DirectWeightLoader):
             raise ValueError("packed projections must share input width")
         stored_k = (logical_k + 127) // 128 * 128
         total_rows = sum(part.shape[0] for part, _ in parts)
+        total_rows = (total_rows + row_alignment - 1) // row_alignment * row_alignment
         empty = torch.empty if temporary else persistent_empty
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
@@ -466,12 +490,10 @@ class QwenWeightLoader(DirectWeightLoader):
         across layers requires serialized execution on one CUDA stream.
         """
         self._require_open()
-        from ignition.preparation.quantization import expert_format
-
         g = self.geometry
         ids = _expert_ids(layer, expert_ids, geometry=g)
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
-        fmt, mode = expert_format(self.quantization, prefix)
+        fmt, mode, compressed = _resolve_calibrated_nvfp4_expert_mode(self._sources, self.quantization, prefix, ids)
         activation_options = {}
         use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
         if self.force_moe_decode_a16:
@@ -488,7 +510,6 @@ class QwenWeightLoader(DirectWeightLoader):
             if scale_scratch is None:
                 raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
-            compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
             if compressed and mode == "a16":
                 _require_equal_fc1_global_scales(self._sources, prefix, ids)
             storage_options = (

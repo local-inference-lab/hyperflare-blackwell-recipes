@@ -599,12 +599,31 @@ def _validate_tensors(
                 if tensor.dtype != "F32" or tensor.shape not in ((), (1,)):
                     raise CheckpointError(f"{name}: expected one F32 KV cache scale")
                 unmatched.remove(name)
+    expert_input_scale_counts: dict[str, int] = {}
     for name in tuple(unmatched):
         if not name.endswith(".input_scale") or quantization is None:
             continue
-        entry = quantization.get(name.removesuffix(".input_scale"), {})
+        stem = name.removesuffix(".input_scale")
+        entry = quantization.get(stem)
+        expected_algo = "NVFP4"
+        expert_root = None
+        if entry is None and ".mlp.experts." in stem:
+            expert_prefix, tail = stem.split(".mlp.experts.", 1)
+            parts = tail.split(".")
+            if (
+                len(parts) == 2
+                and parts[0].isascii()
+                and parts[0].isdigit()
+                and (parts[0] == "0" or not parts[0].startswith("0"))
+                and int(parts[0]) < geometry.num_experts
+                and parts[1] in ("gate_proj", "up_proj", "down_proj")
+            ):
+                expert_root = f"{expert_prefix}.mlp.experts"
+                entry = quantization.get(expert_root)
+                expected_algo = "W4A16_NVFP4"
         if (
-            entry.get("quant_algo") != "NVFP4"
+            not entry
+            or entry.get("quant_algo") != expected_algo
             or entry.get("weight_scale_encoding") is not None
             or entry.get("storage") == "compressed_tensors"
         ):
@@ -612,7 +631,15 @@ def _validate_tensors(
         tensor = tensors[name]
         if tensor.dtype != "F32" or tensor.shape not in ((), (1,)):
             raise CheckpointError(f"{name}: expected one F32 activation scale")
+        if expert_root is not None:
+            expert_input_scale_counts[expert_root] = expert_input_scale_counts.get(expert_root, 0) + 1
         unmatched.remove(name)
+    expected_expert_scales = 3 * geometry.num_experts
+    for expert_root, count in sorted(expert_input_scale_counts.items()):
+        if count != expected_expert_scales:
+            raise CheckpointError(
+                f"{expert_root}: partial expert input_scale set ({count}/{expected_expert_scales})"
+            )
     if unmatched:
         raise CheckpointError(f"unmapped tensor: {min(unmatched)}")
 

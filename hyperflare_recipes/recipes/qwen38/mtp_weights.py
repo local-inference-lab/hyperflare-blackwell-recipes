@@ -21,7 +21,7 @@ from ignition.preparation.persistent import persistent_cat, allocated_tensor_byt
 
 from .moe import QwenMoeWeights, SharedExpertWeights
 from .hyperconnection import packed_down_projection, hyperconnection_extents
-from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors, _require_equal_fc1_global_scales
+from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors, _require_equal_fc1_global_scales, _resolve_calibrated_nvfp4_expert_mode
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -63,8 +63,6 @@ class MTPWeightLoader(QwenWeightLoader):
         Explicit expert subsets are component-test inputs. The executable MTP
         layer requires all experts in checkpoint order.
         """
-        from ignition.preparation.quantization import expert_format
-
         self._require_open()
         g = self.geometry
         ids = _expert_ids(0, expert_ids, geometry=g)
@@ -83,10 +81,9 @@ class MTPWeightLoader(QwenWeightLoader):
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=16),
                 expert_ids=ids,
             )
-        fmt, mode = expert_format(self.quantization, prefix)
+        fmt, mode, compressed = _resolve_calibrated_nvfp4_expert_mode(self._sources, self.quantization, prefix, ids)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
-        compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
         if compressed and mode == "a16":
             _require_equal_fc1_global_scales(self._sources, prefix, ids)
         storage_options = (
