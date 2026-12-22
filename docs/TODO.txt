@@ -741,13 +741,9 @@
 
 [ ] Complete DeepSeek-V4.1 grouped-superpage DCP runtime integration and
     exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`
-    and `#563`, with `#502` merged on `main`, companion
-    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586` merged on
-    `flashinfer@main`, and `local-inference-lab/flashinfer#622` unifying SM-P2P
-    owner preparation); retire the legacy `prepare_kernel()` fallback branches
-    in `hyperflare_recipes/components/row_ownership.py` and
-    `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
-    `flashinfer@main`, and close once wired DCP export and native serving pass
+    and `#563`, with `#502` merged on `main` and companion
+    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586/#622` merged on
+    `flashinfer@main`); close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
 
 [ ] Qualify default-on same-stream Triton PDL (`triton.enable_pdl=True` via

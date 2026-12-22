@@ -143,7 +143,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
     "components.row_ownership": {
         "PreparedCandidateOwnerStage": 1,
-        "PreparedOwnedRowAllGather": 2,
+        "PreparedOwnedRowAllGather": 1,
     },
     "components.row_topk": {"PreparedRowTopK": 1},
     "components.sm103_mhc_overlap": {

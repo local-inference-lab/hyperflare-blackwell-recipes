@@ -1261,8 +1261,7 @@ def test_ping_pong_slot_assignment_across_ds41_layers():
 @pytest.mark.parametrize("record_bytes", [68, 288])
 def test_prepared_dcp_kv_reconstruct_dynamic_p2p_forwards_planar_index(world, ratio, record_bytes):
     """Verify PreparedDCPKVReconstruct forwards planar_index=True for 68B MXFP4 index pages and
-    planar_index=False for 288B NVFP4 latent pages into PCIeDCPKVReconstruct (eager, Half B, make_fx,
-    and prepare_kernel finalizer)."""
+    planar_index=False for 288B NVFP4 latent pages into PCIeDCPKVReconstruct (eager, Half B, make_fx)."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
     from hyperflare_recipes.recipes.deepseek41.dcp import (
@@ -1305,16 +1304,11 @@ def test_prepared_dcp_kv_reconstruct_dynamic_p2p_forwards_planar_index(world, ra
                     rank_caches[r][phys, off * record_bytes : (off + 1) * record_bytes].copy_(global_records[grec])
 
     calls: list[dict] = []
-    prepared_planar_args: list[bool | None] = []
 
     class _FakeDynamicReconRuntime:
         DYNAMIC_DCP_KV_RECONSTRUCT = True
         USES_DMA_COPY = False
         shard_capacity = DCP_RECON_MAX_CHUNK_BYTES
-
-        def prepare_kernel(self, *, bounds_i64: bool = False, planar_index: bool = False):
-            del bounds_i64
-            prepared_planar_args.append(bool(planar_index))
 
         def reconstruct(
             self,
@@ -1376,23 +1370,7 @@ def test_prepared_dcp_kv_reconstruct_dynamic_p2p_forwards_planar_index(world, ra
     assert recon.planar_index is expected_planar
     assert recon._dynamic_op is not None
     assert recon._dynamic_op.planar_index is expected_planar
-
-    recon._dynamic_op._prepare_kernel()
-    assert prepared_planar_args == [expected_planar]
-
-    legacy_called = []
-
-    class _LegacyPrepareRt:
-        def prepare_kernel(self):
-            legacy_called.append(True)
-
-    orig_rt = recon._dynamic_op.runtime
-    try:
-        recon._dynamic_op.runtime = _LegacyPrepareRt()
-        recon._dynamic_op._prepare_kernel()
-        assert legacy_called == [True]
-    finally:
-        recon._dynamic_op.runtime = orig_rt
+    assert not hasattr(recon._dynamic_op, "_prepare_kernel")
 
     dst = torch.zeros(recon.dst_shape, dtype=torch.uint8)
     pos_a = torch.arange(0, 3 * page_tokens - 5, dtype=torch.int32)
@@ -1795,14 +1773,18 @@ def test_dcp_reconstruct_sparse_phys_holes_empty_positions_and_guards():
         )
 
 
-def test_dcp_prepare_kernel_finalizer_deduplication_and_runtime_guards(monkeypatch):
+def test_dcp_reconstruct_runtime_guards_and_retired_prepare_kernel_fallback(monkeypatch):
     """Verify PreparedDCPKVReconstruct fails fast on non-dynamic/invalid runtimes and
-    deduplicates prepare_kernel session finalizers per (session, runtime, variant_key)."""
+    requires PreparationSession + process group for real CUDA PCIeDCPKVReconstruct without
+    legacy prepare_kernel() finalizers."""
     from hyperflare_recipes.recipes.deepseek41 import dcp as dcp_mod
     from hyperflare_recipes.recipes.deepseek41.dcp import (
         INDEX_RECORD_BYTES,
         PreparedDCPKVReconstruct,
     )
+
+    assert not hasattr(dcp_mod, "_register_runtime_finalizer_once")
+    assert not hasattr(dcp_mod, "_SESSION_PREPARED_VARIANTS")
 
     with pytest.raises(ValueError, match="non-None transport runtime"):
         PreparedDCPKVReconstruct(
@@ -1822,52 +1804,29 @@ def test_dcp_prepare_kernel_finalizer_deduplication_and_runtime_guards(monkeypat
             session=None, coordinator=None, name="bad.dyn", device=torch.device("cpu"),
         )
 
-    registered: list[tuple[object, object]] = []
-    monkeypatch.setattr(
-        dcp_mod,
-        "register_finalizer",
-        lambda session, cb, **_kw: registered.append((session, cb)),
-    )
-
-    class _FakeSession:
-        pass
-
-    class _CudaDynRt:
+    class _CudaReconStub:
         DYNAMIC_DCP_KV_RECONSTRUCT = True
 
-        def __init__(self):
-            self.prepared: list[bool] = []
-
-        def prepare_kernel(self, *, planar_index: bool = False):
-            self.prepared.append(bool(planar_index))
+        def __init__(self, *, with_group: bool = True):
+            if with_group:
+                self.group = object()
 
         def reconstruct(self, *args, **kwargs):
             del args, kwargs
 
-    sess_a = _FakeSession()
-    sess_b = _FakeSession()
-    rt = _CudaDynRt()
-    # Two latent reconstructors + two index reconstructors sharing (sess_a, rt) register at most
-    # once per planar_index variant (2 total, not 4); a distinct session registers independently.
-    for tag in ("l2", "l8"):
+    monkeypatch.setattr(dcp_mod, "_dcp_kv_reconstruct", lambda rt: isinstance(rt, _CudaReconStub))
+    with pytest.raises(ValueError, match="requires a PreparationSession"):
         PreparedDCPKVReconstruct(
             max_superpages=4, ratio=2, record_bytes=NVFP4_LATENT_RECORD_BYTES, world_size=3,
-            runtime=rt, session=sess_a, coordinator=None, name=f"lat_{tag}", device="cuda",
+            runtime=_CudaReconStub(with_group=True), session=None, coordinator=None,
+            name="cuda_no_session", device="cuda",
         )
+    with pytest.raises(ValueError, match="established process group"):
         PreparedDCPKVReconstruct(
             max_superpages=4, ratio=1, record_bytes=INDEX_RECORD_BYTES, world_size=3,
-            runtime=rt, session=sess_a, coordinator=None, name=f"idx_{tag}", device="cuda",
+            runtime=_CudaReconStub(with_group=False), session=object(), coordinator=None,
+            name="cuda_no_group", device="cuda",
         )
-    assert len(registered) == 2
-    for _, cb in registered:
-        cb()
-    assert rt.prepared == [False, True]
-
-    PreparedDCPKVReconstruct(
-        max_superpages=4, ratio=2, record_bytes=NVFP4_LATENT_RECORD_BYTES, world_size=3,
-        runtime=rt, session=sess_b, coordinator=None, name="lat_sess_b", device="cuda",
-    )
-    assert len(registered) == 3
 
 
 def test_dcp_topk_context_and_recon_fake_tracing(monkeypatch):
@@ -2233,9 +2192,9 @@ def test_prepared_dcp_topk_input_validation():
 
 
 def test_prepared_dcp_kv_gather_finalizer_device_and_fake_tracing(monkeypatch):
-    """Verify PreparedDCPKVGather fail-closed import error, deduplicated CUDA register_finalizer
-    wiring, _KVGatherCaptureAdapter stream forwarding, caller tensor validation, and FakeTensor
-    tracing of op(...) when op.runtime is replaced by compile-worker _Unavailable."""
+    """Verify PreparedDCPKVGather fail-closed import error, CUDA PreparationSession/group
+    requirement (with no legacy prepare_kernel finalizer), _KVGatherCaptureAdapter stream
+    forwarding, caller tensor validation, and FakeTensor tracing with _Unavailable runtime."""
     from contextlib import contextmanager
 
     from ignition.preparation.forward_metadata import _Unavailable
@@ -2245,7 +2204,6 @@ def test_prepared_dcp_kv_gather_finalizer_device_and_fake_tracing(monkeypatch):
 
     seen_streams = []
     prep_calls = []
-    registered_finalizers = []
 
     class _FakeGatherRT:
         max_rows = 16
@@ -2300,26 +2258,16 @@ def test_prepared_dcp_kv_gather_finalizer_device_and_fake_tracing(monkeypatch):
         assert rt._next_slot == 0 and rt._last_slot is None
     assert seen_streams == ["s_cap"]
 
-    # 2. CUDA PreparedDCPKVGather deduplicates register_finalizer per (session, runtime).
-    monkeypatch.setattr(
-        dcp_mod,
-        "register_finalizer",
-        lambda session, cb, **_kw: registered_finalizers.append((session, cb)),
-    )
-
-    class _FakeSession:
-        pass
-
-    fake_session = _FakeSession()
+    # 2. CUDA PreparedDCPKVGather fails closed without PreparationSession/group and has no _prepare_kernels fallback.
+    assert not hasattr(dcp_mod.PreparedDCPKVGather, "_prepare_kernels")
     cuda_rt = _FakeGatherRT(fake_cuda_device=True)
-    cuda_op0 = dcp_mod.PreparedDCPKVGather(runtime=cuda_rt, rows=4, ratio=2, slot=0, session=fake_session)
-    cuda_op1 = dcp_mod.PreparedDCPKVGather(runtime=cuda_rt, rows=4, ratio=2, slot=1, session=fake_session)
-    assert len(registered_finalizers) == 1
-    assert registered_finalizers[0][0] is fake_session
-    registered_finalizers[0][1]()
-    assert prep_calls == [(False, True), (True, True)]
-    assert cuda_op0.runtime is cuda_rt and cuda_op1.runtime is cuda_rt
-    assert cuda_op0.record_bytes == 288
+    with monkeypatch.context() as mp:
+        mp.setattr(dcp_mod, "_dcp_kv_gather", lambda rt_obj: rt_obj is cuda_rt)
+        with pytest.raises(ValueError, match="requires a PreparationSession"):
+            dcp_mod.PreparedDCPKVGather(runtime=cuda_rt, rows=4, ratio=2, slot=0, session=None)
+        with pytest.raises(ValueError, match="established process group"):
+            dcp_mod.PreparedDCPKVGather(runtime=cuda_rt, rows=4, ratio=2, slot=0, session=object())
+    assert prep_calls == []
 
     # 3. Full caller tensor validation (global_indices, latent_cache, page_table, request_ids, scratch_indices).
     op = dcp_mod.PreparedDCPKVGather(runtime=rt, rows=4, ratio=2, slot=0, session=None)
@@ -2367,13 +2315,12 @@ def test_prepared_dcp_kv_gather_finalizer_device_and_fake_tracing(monkeypatch):
         assert scr_2d is fscr and scr_3d is fscr
 
 
-def test_owned_row_allgather_single_prepare_kernel_and_runtime_contract_guards(monkeypatch):
-    """Verify PreparedOwnedRowAllGather avoids double prepare_kernel() across materialize() and
-    session finalizers, and fails closed at declaration time on missing _capture_context_depth or
-    missing/incompatible CUDA compile entrypoint."""
-    import sys
-    import types
-
+def test_owned_row_allgather_runtime_contract_guards_without_prepare_kernel(monkeypatch):
+    """Verify PreparedOwnedRowAllGather fails closed at declaration time on missing
+    _capture_context_depth and routes real SmP2PAllGather through b12x owner preparation
+    without invoking prepare_kernel()."""
+    from b12x.comm import pcie
+    from b12x.preparation import CollectiveRequirement
     from hyperflare_recipes.components import row_ownership as ro_mod
     from hyperflare_recipes.components.row_ownership import (
         PreparedOwnedRowAllGather,
@@ -2381,17 +2328,15 @@ def test_owned_row_allgather_single_prepare_kernel_and_runtime_contract_guards(m
     )
 
     class _FakeSmP2P:
-        def __init__(self, *, device=None, with_capture_depth=True, threads=128):
+        def __init__(self, *, device=None, with_capture_depth=True):
             self.rank = 0
             self.world_size = 2
             self.shard_capacity = 4096 * 4
-            self.threads = threads
             self.group = object()
             if device is not None:
                 self.device = device
             if with_capture_depth:
                 self._capture_context_depth = 0
-            self._prepared_launcher = None
             self.prepare_calls = 0
 
         def all_gather_to_dst(self, source, *, plan=None, out=None):
@@ -2399,10 +2344,7 @@ def test_owned_row_allgather_single_prepare_kernel_and_runtime_contract_guards(m
             return out
 
         def prepare_kernel(self):
-            # Non-idempotent stub: creates a brand-new launcher object on every call so any
-            # double-invocation would diverge runtime._prepared_launcher from materialized state.
             self.prepare_calls += 1
-            self._prepared_launcher = SimpleNamespace(call_id=self.prepare_calls, __b12x_programs__=())
 
     class _FakeRecon:
         def __init__(self, *, with_capture_depth=False):
@@ -2415,9 +2357,6 @@ def test_owned_row_allgather_single_prepare_kernel_and_runtime_contract_guards(m
         def all_gather_to_dst(self, source, *, plan=None, out=None):
             del source, plan
             return out
-
-        def prepare_kernel(self):
-            pass
 
     monkeypatch.setattr(ro_mod, "_sm_p2p_allgather_cls", lambda: _FakeSmP2P)
     monkeypatch.setattr(ro_mod, "_dcp_kv_reconstruct_cls", lambda: _FakeRecon)
@@ -2444,124 +2383,42 @@ def test_owned_row_allgather_single_prepare_kernel_and_runtime_contract_guards(m
     err_rec, _ = _owned_row_allgather_runtime_error(missing_rec, shard_bytes=4 * 64 * 4)
     assert err_rec is not None and "_capture_context_depth" in err_rec
 
-    # 2. CUDA SmP2PAllGather validates b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather
-    #    at declaration time, while CPU SmP2PAllGather / fake CPU runtimes remain unaffected.
-    cuda_rt = _FakeSmP2P(device=torch.device("cuda:0"), with_capture_depth=True)
-    cpu_rt = _FakeSmP2P(device=torch.device("cpu"), with_capture_depth=True)
-    monkeypatch.setitem(sys.modules, "b12x.comm.pcie._sm_allgather_cute", None)
-
-    err_missing_mod, _ = _owned_row_allgather_runtime_error(cuda_rt, shard_bytes=4 * 64 * 4)
-    assert err_missing_mod is not None and "_get_compiled_sm_p2p_all_gather" in err_missing_mod
-    err_cpu_ok, cap_cpu = _owned_row_allgather_runtime_error(cpu_rt, shard_bytes=4 * 64 * 4)
-    assert err_cpu_ok is None and cap_cpu == cpu_rt.shard_capacity
-
-    bad_sig_mod = types.ModuleType("b12x.comm.pcie._sm_allgather_cute")
-    bad_sig_mod._get_compiled_sm_p2p_all_gather = lambda only_one_arg: only_one_arg
-    monkeypatch.setitem(sys.modules, "b12x.comm.pcie._sm_allgather_cute", bad_sig_mod)
-    err_bad_sig, _ = _owned_row_allgather_runtime_error(cuda_rt, shard_bytes=4 * 64 * 4)
-    assert err_bad_sig is not None and "_get_compiled_sm_p2p_all_gather" in err_bad_sig
-
-    good_mod = types.ModuleType("b12x.comm.pcie._sm_allgather_cute")
-    good_mod._get_compiled_sm_p2p_all_gather = (
-        lambda world_size, rank, threads=256, device_index=0: None
-    )
-    monkeypatch.setitem(sys.modules, "b12x.comm.pcie._sm_allgather_cute", good_mod)
-    err_good, cap_good = _owned_row_allgather_runtime_error(cuda_rt, shard_bytes=4 * 64 * 4)
-    assert err_good is None and cap_good == cuda_rt.shard_capacity
-
-    # 3. Single prepare_kernel() across plan.materialize() and registered session finalizer (both
-    #    orderings and multiple PreparedOwnedRowAllGather instances sharing a session/runtime).
-    class _FakeCudaTensor:
-        def __init__(self, shape):
-            self.shape = shape
-            self.ndim = len(shape)
-            self.dtype = torch.int32
-            self.device = SimpleNamespace(type="cuda")
-
-        def is_contiguous(self):
-            return True
-
-        def numel(self):
-            n = 1
-            for s in self.shape:
-                n *= s
-            return n
-
-        def element_size(self):
-            return 4
-
-        def data_ptr(self):
-            return 4096
-
-    class _FakeSession:
-        pass
-
-    real_torch_device = torch.device
-    monkeypatch.setattr(
-        torch,
-        "device",
-        lambda arg: SimpleNamespace(type="cuda") if getattr(arg, "type", None) == "cuda" else real_torch_device(arg),
-    )
+    # 2. Real SmP2PAllGather declares through pcie.owner_plan without registering finalizers or calling prepare_kernel().
+    monkeypatch.setattr(ro_mod, "_sm_p2p_all_gather", lambda rt: isinstance(rt, _FakeSmP2P))
     monkeypatch.setattr(ro_mod.dist, "get_process_group_ranks", lambda _g: [0, 1])
-    monkeypatch.setattr(ro_mod, "load_programs", lambda _obj: None)
+    owner_plan_calls: list[tuple[object, str]] = []
     declared: list[object] = []
-    registered: list[tuple[object, object]] = []
+    registered: list[object] = []
+
+    class _StubPlan:
+        def request(self, **kwargs):
+            return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(
+        pcie,
+        "owner_query_from_runtime",
+        lambda rt, *, surface=None, call=(): owner_plan_calls.append((rt, surface)) or SimpleNamespace(surface=surface),
+    )
+    monkeypatch.setattr(pcie, "owner_plan", lambda _q, *, runtime: _StubPlan())
     monkeypatch.setattr(ro_mod, "declare", lambda _sess, reqs, **_kw: declared.extend(reqs))
     monkeypatch.setattr(ro_mod, "register_finalizer", lambda sess, cb, **_kw: registered.append((sess, cb)))
-    fake_buffers = SimpleNamespace(zeros=lambda shape, _dtype: _FakeCudaTensor(shape))
 
-    # 3a. Materialize first, then session finalizer, then second plan materialize on same (session, rt).
-    sess_a = _FakeSession()
-    rt_a = _FakeSmP2P(device=torch.device("cuda:0"), with_capture_depth=True)
-    ag_a0 = PreparedOwnedRowAllGather(
-        _FakeCudaTensor((4, 512)),
-        _FakeCudaTensor((8, 512)),
-        runtime=rt_a,
-        session=sess_a,
+    sm_rt = _FakeSmP2P(device=torch.device("cpu"), with_capture_depth=True)
+    ag = PreparedOwnedRowAllGather(
+        cpu_src,
+        cpu_dst,
+        runtime=sm_rt,
+        session=object(),
         coordinator=None,
-        name="single_prep_a0",
-        buffers=fake_buffers,
+        name="native_owner_ag",
+        buffers=SimpleNamespace(zeros=lambda s, d: torch.zeros(s, dtype=d)),
     )
-    ag_a1 = PreparedOwnedRowAllGather(
-        _FakeCudaTensor((4, 512)),
-        _FakeCudaTensor((8, 512)),
-        runtime=rt_a,
-        session=sess_a,
-        coordinator=None,
-        name="single_prep_a1",
-        buffers=fake_buffers,
-    )
-    assert len(registered) == 1
-    state_a0 = ag_a0.plan._materialize(None, None)
-    assert rt_a.prepare_calls == 1
-    assert state_a0.launcher is rt_a._prepared_launcher
-    registered[0][1]()
-    assert rt_a.prepare_calls == 1
-    assert state_a0.launcher is rt_a._prepared_launcher
-    state_a1 = ag_a1.plan._materialize(None, None)
-    assert rt_a.prepare_calls == 1
-    assert state_a1.launcher is state_a0.launcher is rt_a._prepared_launcher
-
-    # 3b. Reverse order: finalizer runs before materialize() -> still 1 prepare_kernel() & same launcher.
-    registered.clear()
-    sess_b = _FakeSession()
-    rt_b = _FakeSmP2P(device=torch.device("cuda:0"), with_capture_depth=True)
-    ag_b = PreparedOwnedRowAllGather(
-        _FakeCudaTensor((4, 512)),
-        _FakeCudaTensor((8, 512)),
-        runtime=rt_b,
-        session=sess_b,
-        coordinator=None,
-        name="single_prep_b",
-        buffers=fake_buffers,
-    )
-    assert len(registered) == 1
-    registered[0][1]()
-    assert rt_b.prepare_calls == 1
-    first_launcher = rt_b._prepared_launcher
-    state_b = ag_b.plan._materialize(None, None)
-    assert rt_b.prepare_calls == 1
-    assert state_b.launcher is first_launcher is rt_b._prepared_launcher
+    assert ag._uses_owner_plan is True
+    assert owner_plan_calls == [(sm_rt, "SmP2PAllGather.all_gather_to_dst")]
+    assert len(declared) == 1
+    assert declared[0].collective == CollectiveRequirement(key="native_owner_ag", ranks=(0, 1))
+    assert registered == []
+    assert sm_rt.prepare_calls == 0
 
 
 @pytest.mark.skipif(

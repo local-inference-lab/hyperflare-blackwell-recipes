@@ -232,9 +232,8 @@ def test_owned_row_allgather_and_dcp_ops_use_native_b12x_preparation(monkeypatch
     assert ro_finalizers == []
 
     dcp_declared = []
-    dcp_finalizers = []
+    assert not hasattr(dcp_mod, "register_finalizer")
     monkeypatch.setattr(dcp_mod, "declare", lambda sess, reqs, **kw: dcp_declared.extend(reqs))
-    monkeypatch.setattr(dcp_mod, "register_finalizer", lambda sess, cb, **kw: dcp_finalizers.append(cb))
 
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda grp: [0, 1, 2])
     kvg_rt = _cpu_kv_gather(rank=0, world_size=3, max_rows=8)
@@ -246,7 +245,6 @@ def test_owned_row_allgather_and_dcp_ops_use_native_b12x_preparation(monkeypatch
     assert kvg.plan_no_req.query.call["has_request_ids"] is False
     assert kvg.plan_req.query.call["has_request_ids"] is True
     assert len(dcp_declared) == 2
-    assert dcp_finalizers == []
 
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda grp: [0, 1, 2, 3])
     kvr_rt = _cpu_kv_reconstruct(rank=0, world_size=4)
@@ -265,7 +263,6 @@ def test_owned_row_allgather_and_dcp_ops_use_native_b12x_preparation(monkeypatch
     assert kvr.plan.query.surface == "DcpKvReconstruct.reconstruct"
     assert len(dcp_declared) == 3
     assert dcp_declared[2].collective == CollectiveRequirement(key="kvr.test", ranks=(0, 1, 2, 3))
-    assert dcp_finalizers == []
 
 
 def test_sm_p2p_reserve_sms_subclass_isinstance_and_fail_closed_capture(monkeypatch):
@@ -362,7 +359,6 @@ def test_sm_p2p_reserve_sms_subclass_isinstance_and_fail_closed_capture(monkeypa
     monkeypatch.setattr(dcp_mod, "declare", lambda *_a, **_kw: None)
     finalizers = []
     monkeypatch.setattr(ro_mod, "register_finalizer", lambda _s, cb, **_kw: finalizers.append(cb))
-    monkeypatch.setattr(dcp_mod, "register_finalizer", lambda _s, cb, **_kw: finalizers.append(cb))
 
     sub_sm = _SubSmP2P(
         rank=0,

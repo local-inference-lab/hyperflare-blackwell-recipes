@@ -483,7 +483,21 @@ def test_create_all_reduce_runtime_uses_static_pcie_channel(monkeypatch):
     assert calls == [dict(exchange_group=group, device=device, single_channel=True,
                          max_size=32 * 2560 * 2, eager_buffer_bytes=32 * 2560 * 2,
                          ipc=ipc, algorithm_override=None,
-                         hierarchical_deferred_consumption=None, hierarchical_threads=None)]
+                         hierarchical_deferred_consumption=None, hierarchical_threads=None,
+                         include_tagged_storage=False)]
+    calls.clear()
+    for override in (True, None):
+        assert create_all_reduce_runtime(
+            group, device, max_tokens=32, hidden_size=2560, ipc=ipc,
+            include_tagged_storage=override,
+        ) is result
+    assert [call["include_tagged_storage"] for call in calls] == [True, None]
+    for bad in (1, 0, "false"):
+        with pytest.raises(TypeError, match="include_tagged_storage must be a bool or None"):
+            create_all_reduce_runtime(
+                group, device, max_tokens=32, hidden_size=2560, ipc=ipc,
+                include_tagged_storage=bad,
+            )
 
 
 @pytest.mark.parametrize("configured,widened", [(20_000_000, 600_000_000), (900_000_000, 900_000_000)])
