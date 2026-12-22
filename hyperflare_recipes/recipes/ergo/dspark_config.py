@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from hyperflare_recipes.components.exl3_mul1 import EXL3_DENSE_BITS, _normalize_exl3_bits
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
 PAGE_TOKENS = 128
@@ -23,6 +24,8 @@ DSPARK_ALLOW_PATTERNS = (
     "model-*.safetensors",
 )
 DSPARK_WEIGHT_BYTES = 6_476_228_114
+_EXL3_REQUIRED_CLASSES = ("qkv", "o", "gate", "up", "down", "fc")
+_EXL3_ALLOWED_CLASSES = frozenset((*_EXL3_REQUIRED_CLASSES, "head"))
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,25 @@ class DSparkConfig:
         if raw.get("tie_word_embeddings") is not False:
             raise ValueError("Ergo DSpark requires tie_word_embeddings=false")
         if raw.get("quantization_config") is not None:
-            raise ValueError("Ergo DSpark requires unquantized BF16 checkpoint weights")
+            raise ValueError("Ergo DSpark does not support quantization_config; use BF16 or EXL3 'exl3' metadata")
+        exl3_meta = raw.get("exl3")
+        if exl3_meta is not None:
+            if not isinstance(exl3_meta, dict):
+                raise ValueError("Ergo DSpark 'exl3' metadata must be a JSON object")
+            missing_cls = [k for k in _EXL3_REQUIRED_CLASSES if k not in exl3_meta]
+            extra_cls = sorted(k for k in exl3_meta if k not in _EXL3_ALLOWED_CLASSES)
+            if missing_cls or extra_cls:
+                raise ValueError(
+                    f"Ergo DSpark 'exl3' metadata invalid keys: missing={missing_cls}, unexpected={extra_cls}"
+                )
+            for cls_name, bits in exl3_meta.items():
+                try:
+                    _normalize_exl3_bits(bits, allowed=EXL3_DENSE_BITS)
+                except ValueError as exc:
+                    raise ValueError(f"Ergo DSpark invalid exl3.{cls_name}={bits!r}") from exc
+            input_shift = raw.get("exl3_input_shift")
+            if input_shift is not None and not isinstance(input_shift, dict):
+                raise ValueError("Ergo DSpark 'exl3_input_shift' metadata must be a JSON object")
         if raw.get("dtype") not in (None, "bfloat16") or raw.get("torch_dtype") not in (None, "bfloat16"):
             raise ValueError("Ergo DSpark requires BF16 checkpoint dtype")
 
@@ -76,8 +97,14 @@ class DSparkConfig:
             raise ValueError(
                 f"Ergo DSpark hidden_size ({raw['hidden_size']}) must match target hidden_size ({target.hidden})"
             )
-        if raw["vocab_size"] != target.vocabulary or raw["draft_vocab_size"] != target.vocabulary:
-            raise ValueError("Ergo DSpark vocabulary size must match target vocabulary size")
+        if raw["vocab_size"] != target.vocabulary:
+            raise ValueError("Ergo DSpark vocab_size must match target vocabulary size")
+        if not 0 < raw["draft_vocab_size"] <= target.vocabulary:
+            raise ValueError(
+                f"Ergo DSpark draft_vocab_size ({raw['draft_vocab_size']}) must be in [1, {target.vocabulary}]"
+            )
+        if raw["draft_vocab_size"] != raw["vocab_size"] and exl3_meta is None:
+            raise ValueError("Ergo DSpark pruned draft_vocab_size is supported only for EXL3 draft checkpoints")
         if raw["num_target_layers"] != target.layers:
             raise ValueError(
                 f"Ergo DSpark num_target_layers ({raw['num_target_layers']}) must match target layers ({target.layers})"
@@ -214,6 +241,21 @@ class DSparkConfig:
         dflash = self.raw["dflash_config"]
         return bool(self.raw.get("confidence_head_with_markov", dflash.get("confidence_head_with_markov", False)))
 
+    @property
+    def exl3_bits(self) -> dict[str, int | float] | None:
+        meta = self.raw.get("exl3")
+        if meta is None:
+            return None
+        return {k: _normalize_exl3_bits(v, allowed=EXL3_DENSE_BITS) for k, v in meta.items()}
+
+    @property
+    def draft_vocab_size(self) -> int:
+        return int(self.raw["draft_vocab_size"])
+
+    @property
+    def has_pruned_vocab(self) -> bool:
+        return self.draft_vocab_size != int(self.raw["vocab_size"])
+
     def local_heads(self, shard: TensorParallelShard) -> tuple[int, int]:
         """Return rank-local (query_heads, kv_heads), replicating KV heads when world_size > kv_heads."""
         if self.heads % shard.world_size != 0:
@@ -243,7 +285,17 @@ class DSparkConfig:
         return start, start + local_kv
 
     def validate_shard(self, shard: TensorParallelShard) -> None:
-        self.local_heads(shard)
+        local_q, local_kv = self.local_heads(shard)
         shard.partition(self.hidden, alignment=64)
         shard.partition(self.intermediate, alignment=32)
         shard.padded_partition(self.raw["vocab_size"], alignment=64)
+        if self.exl3_bits is not None:
+            shard.partition(self.hidden, alignment=128)
+            shard.partition(self.intermediate, alignment=128)
+            if (local_q * self.head_dim) % 128 or (local_kv * self.head_dim) % 128:
+                raise ValueError(
+                    f"Ergo EXL3 DSpark requires 128-aligned local Q ({local_q * self.head_dim}) "
+                    f"and KV ({local_kv * self.head_dim}) widths"
+                )
+            if self.has_pruned_vocab or "head" in self.exl3_bits:
+                shard.partition(self.draft_vocab_size, alignment=128)

@@ -22,6 +22,7 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 
+from .moe import prepare_ring_or_chunked_all_reduce
 from .pool import KV_DTYPE, PAGE_TOKENS
 
 
@@ -261,14 +262,17 @@ class PreparedAttention(torch.nn.Module):
             name=name + ".wo",
             workspace=workspace,
         ).functional(session=session)
-        self.reduce = PreparedChunkedAllReduce(
+        self.reduce = prepare_ring_or_chunked_all_reduce(
             partial_ex,
             reduced_ex,
+            shard=shard,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".reduce",
-        ).functional(session=session)
+            examples=examples,
+            role="ergo.attn.reduce",
+        )
 
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_empty
@@ -233,12 +233,13 @@ class PreparedDecoder:
         if self.auxiliary_layers:
             aux_part_ex = example("auxiliary_part", (tokens, local_hidden), torch.bfloat16)
             for slot, layer_index in enumerate(self.auxiliary_layers):
-                self.auxiliary_projections[layer_index] = UnquantizedProjection(
+                self.auxiliary_projections[layer_index] = prepare_projection(
                     hidden_ex,
                     weights.draft.projection[slot],
                     aux_part_ex,
                     session=session,
                     name=f"{name}.aux_fc{slot}",
+                    workspace=workspace,
                 ).functional(session=session)
 
         self.embedding = PreparedShardedEmbedding(

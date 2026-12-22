@@ -9,7 +9,8 @@ import torch
 from ignition.preparation.persistent import persistent_empty
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
-from .linear import QuantizedProjection, UnquantizedProjection
+from .linear import QuantizedProjection, TrellisLinearProjection, UnquantizedProjection
+from .weights import TrellisLinearWeight
 
 
 class WidenedQuantizedProjection:
@@ -85,6 +86,12 @@ class PreparedVocabularyProjection:
                 raise ValueError("vocabulary projection plan_override is not supported for TensorFP8Weight")
             self.projection = TensorFP8Projection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
+        elif isinstance(weight, TrellisLinearWeight):
+            if plan_override is not None:
+                raise ValueError("vocabulary projection plan_override is not supported for TrellisLinearWeight")
+            self.projection = TrellisLinearProjection(
+                source, weight, local_output, session=session, name=f"{name}.projection", workspace=workspace
+            )
         else:
             if local_output.dtype == torch.float32:
                 self.projection = WidenedQuantizedProjection(source, weight, local_output,

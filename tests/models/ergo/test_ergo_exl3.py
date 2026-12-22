@@ -325,3 +325,99 @@ def test_ergoq_w7_validation_fails_closed(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="invalid bitrate"):
         validate_ergoq2_quantization(cfg, snapshot=bad_rate_dir)
+
+
+def test_moe_chunk_sizes_and_tight_integrated_preparation(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from hyperflare_recipes.recipes.ergo.bootstrap import (
+        _TIGHT_INTEGRATED_HEADROOM_BYTES,
+        _is_tight_integrated_preparation,
+    )
+    from hyperflare_recipes.recipes.ergo.moe import (
+        MOE_EXPERT_CHUNK_TOKENS,
+        MOE_MAX_CHUNK_TOKENS,
+        MOE_REDUCE_CHUNK_TOKENS,
+        _moe_chunk_sizes,
+    )
+
+    assert MOE_EXPERT_CHUNK_TOKENS == 4096
+    assert MOE_REDUCE_CHUNK_TOKENS == 512
+    assert MOE_MAX_CHUNK_TOKENS == MOE_REDUCE_CHUNK_TOKENS
+    assert _moe_chunk_sizes(1) == (1, 1)
+    assert _moe_chunk_sizes(128) == (128, 128)
+    assert _moe_chunk_sizes(512) == (512, 512)
+    assert _moe_chunk_sizes(1024) == (1024, 512)
+    assert _moe_chunk_sizes(2048) == (2048, 512)
+    assert _moe_chunk_sizes(3072) == (3072, 512)
+    assert _moe_chunk_sizes(4096) == (4096, 512)
+
+    assert _TIGHT_INTEGRATED_HEADROOM_BYTES == 1 << 30
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
+    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is True
+    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=False) is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
+    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is False
+
+
+def test_dspark_config_accepts_exl3_pruned_vocab_and_validates_shards() -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
+
+    target = SimpleNamespace(hidden=8192, vocabulary=262144, layers=64)
+    raw = {
+        "architectures": ["DSparkDraftModel"],
+        "model_type": "qwen3",
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "hidden_size": 8192,
+        "intermediate_size": 16384,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 262144,
+        "draft_vocab_size": 152064,
+        "num_target_layers": 64,
+        "block_size": 8,
+        "sliding_window": 32768,
+        "use_sliding_window": True,
+        "layer_types": ["sliding_attention"] * 5,
+        "markov_rank": 256,
+        "markov_head_type": "vanilla",
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1000000,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000},
+        "enable_confidence_head": True,
+        "confidence_head_with_markov": True,
+        "dflash_config": {
+            "attention_mode": "gqa",
+            "projector_type": "dspark",
+            "markov_head_type": "vanilla",
+            "markov_rank": 256,
+            "mask_token_id": 4,
+            "target_layer_ids": [1, 16, 31, 46, 61],
+        },
+        "exl3": {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4},
+        "exl3_input_shift": {"layers.4.mlp.down_proj": 13},
+    }
+    cfg = DSparkConfig.from_dict(raw, target)
+    assert cfg.has_pruned_vocab is True
+    assert cfg.draft_vocab_size == 152064
+    assert cfg.exl3_bits == {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4}
+    for r in range(4):
+        cfg.validate_shard(TensorParallelShard(r, 4))
+
+    bf16_pruned = dict(raw)
+    bf16_pruned.pop("exl3")
+    with pytest.raises(ValueError, match="only for EXL3"):
+        DSparkConfig.from_dict(bf16_pruned, target)
+
+    bad_exl3 = dict(raw, exl3={"qkv": 4, "o": 4})
+    with pytest.raises(ValueError, match="missing"):
+        DSparkConfig.from_dict(bad_exl3, target)

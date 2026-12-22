@@ -46,6 +46,7 @@ __all__ = [
     "load_ergo_exl3_embedding",
     "load_ergo_exl3_experts",
     "load_ergo_exl3_head",
+    "load_ergo_exl3_kv_from_wqkv",
     "load_ergo_exl3_linear",
     "load_ergo_exl3_wqkv",
     "validate_ergoq2_quantization",
@@ -802,6 +803,46 @@ def load_ergo_exl3_wqkv(
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
+def load_ergo_exl3_kv_from_wqkv(
+    loader,
+    prefix: str,
+    *,
+    bits: int | float,
+    hidden: int,
+    q_total: int,
+    kv_total: int,
+    k0: int,
+    k1: int,
+    dim: int,
+):
+    """Extract TP-sliced K+V rows from a packed EXL3 QKV matrix into a TrellisLinearWeight."""
+    total_n = q_total + 2 * kv_total
+    tile_words = _validate_exl3_matrix_meta(
+        loader, prefix, bits=bits, in_features=hidden, out_features=total_n
+    )
+    local_kv = (k1 - k0) * dim
+    local_n = 2 * local_kv
+    if local_kv % 128:
+        raise ValueError(f"{prefix}: TP K/V slice ({local_kv}) must align to 128 channels")
+
+    trellis_src = loader._sources[f"{prefix}.trellis"]
+    svh_src = loader._sources[f"{prefix}.svh"]
+    trellis = persistent_empty((hidden // 16, local_n // 16, tile_words), dtype=torch.int16, device=loader.device)
+    svh = persistent_empty((local_n,), dtype=torch.float16, device=loader.device)
+
+    k_t0, k_t1 = (q_total + k0 * dim) // 16, (q_total + k1 * dim) // 16
+    v_t0, v_t1 = (q_total + kv_total + k0 * dim) // 16, (q_total + kv_total + k1 * dim) // 16
+    lkv_t = local_kv // 16
+
+    loader._copy(trellis[:, :lkv_t, :], trellis_src[:, k_t0:k_t1, :])
+    loader._copy(trellis[:, lkv_t:, :], trellis_src[:, v_t0:v_t1, :])
+    loader._copy(svh[:local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
+    loader._copy(svh[local_kv:], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
+    suh = loader.load_tensor(f"{prefix}.suh")
+    loader._session.flush()
+    return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
+
+
 def load_ergo_exl3_linear(
     loader,
     prefix: str,
@@ -813,30 +854,29 @@ def load_ergo_exl3_linear(
     out_slice: tuple[int, int] | None = None,
 ):
     """Load an optionally TP-sliced dense EXL3 linear natively with zero transpose or dequantization."""
-    if in_slice is not None and out_slice is not None:
-        raise ValueError(f"{prefix}: cannot slice both input and output axes simultaneously")
     tile_words = _validate_exl3_matrix_meta(
         loader, prefix, bits=bits, in_features=in_features, out_features=out_features
     )
     trellis_src = loader._sources[f"{prefix}.trellis"]
+    k_slice = slice(None)
+    n_slice = slice(None)
     if in_slice is not None:
         k0, k1 = in_slice
         if k0 % 128 or k1 % 128 or not 0 <= k0 < k1 <= in_features:
             raise ValueError(f"{prefix}: unaligned input slice ({k0}, {k1}) for K={in_features}")
-        trellis = loader.load_tensor(f"{prefix}.trellis", extent=(slice(k0 // 16, k1 // 16), slice(None), slice(None)))
+        k_slice = slice(k0 // 16, k1 // 16)
         suh = loader.load_tensor(f"{prefix}.suh", extent=(slice(k0, k1),))
-        svh = loader.load_tensor(f"{prefix}.svh")
-    elif out_slice is not None:
+    else:
+        suh = loader.load_tensor(f"{prefix}.suh")
+    if out_slice is not None:
         n0, n1 = out_slice
         if n0 % 128 or n1 % 128 or not 0 <= n0 < n1 <= out_features:
             raise ValueError(f"{prefix}: unaligned output slice ({n0}, {n1}) for N={out_features}")
-        trellis = loader.load_tensor(f"{prefix}.trellis", extent=(slice(None), slice(n0 // 16, n1 // 16), slice(None)))
-        suh = loader.load_tensor(f"{prefix}.suh")
+        n_slice = slice(n0 // 16, n1 // 16)
         svh = loader.load_tensor(f"{prefix}.svh", extent=(slice(n0, n1),))
     else:
-        trellis = loader.load_tensor(f"{prefix}.trellis")
-        suh = loader.load_tensor(f"{prefix}.suh")
         svh = loader.load_tensor(f"{prefix}.svh")
+    trellis = loader.load_tensor(f"{prefix}.trellis", extent=(k_slice, n_slice, slice(None)))
     del trellis_src, tile_words
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
