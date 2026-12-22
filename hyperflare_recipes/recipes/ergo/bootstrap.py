@@ -239,6 +239,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     )
     del manifest
     release_unused()
+    torch.cuda.empty_cache()
 
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
@@ -311,7 +312,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 group,
                 device,
                 max_tokens=decode_reduce_tokens,
-                pipe_tokens=tokens,
+                pipe_tokens=min(tokens, 512),
                 hidden_size=routed_width,
                 gather_bytes=gather_bytes,
                 ring=config.roce_ring,
@@ -584,12 +585,16 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
+    release_unused()
+    torch.cuda.empty_cache()
     transient_tune = transient_storage_context(core_storage)
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)
     arena.release_preparation()
     examples.clear()
+    release_unused()
+    torch.cuda.empty_cache()
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id

@@ -2117,7 +2117,15 @@ class PreparedChunkedAllGather:
 
     def __init__(self, source, output, *, runtime, session, coordinator, name):
         rows = source.shape[0]
-        step = rows if runtime is None or _roce(runtime) else max(1, min(rows, runtime.max_batch_size))
+        if runtime is None:
+            step = rows
+        elif _roce(runtime):
+            row_bytes = source.shape[1] * source.element_size()
+            step = min(rows, runtime.max_gather_bytes // row_bytes)
+            if step < 1:
+                raise ValueError("one gather row exceeds the RoCE channel capacity")
+        else:
+            step = max(1, min(rows, runtime.max_batch_size))
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
         self.parts = [PreparedAllGather(source[begin:end], output[begin:end], runtime=runtime, session=session,
                                         coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
