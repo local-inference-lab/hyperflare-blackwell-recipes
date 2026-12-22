@@ -287,6 +287,7 @@ def test_commit_wave_mode_matches_fp32_reference_when_forced(monkeypatch):
 
     commit()
     torch.cuda.synchronize()
-    assert getattr(commit.compiled, "n_spills", 0) == 0
+    commit.compiled._init_handles()
+    assert commit.compiled.n_spills == 0
     for layer in layers:
         torch.testing.assert_close(states[layer], expected[layer], rtol=0, atol=0)

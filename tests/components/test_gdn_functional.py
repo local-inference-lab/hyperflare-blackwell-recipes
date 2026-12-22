@@ -420,7 +420,6 @@ def test_fused_verify_wires_declared_q_norm_scratch_in_eager_and_functional_path
     assert seen_bindings[3][0] is None
 
 
-
 @pytest.mark.parametrize("capability,expect_waves", [((12, 0), False), ((12, 1), True), ((10, 3), True)])
 def test_prepared_gdn_commit_wave_policy_by_capability(monkeypatch, capability, expect_waves):
     from ignition.preparation import persistent as persistent_mod
