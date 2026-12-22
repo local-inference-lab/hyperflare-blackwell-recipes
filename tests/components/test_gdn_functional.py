@@ -418,3 +418,66 @@ def test_fused_verify_wires_declared_q_norm_scratch_in_eager_and_functional_path
     _run_functional(non_parallel)
     assert len(seen_bindings) == 4
     assert seen_bindings[3][0] is None
+
+
+
+@pytest.mark.parametrize("capability,expect_waves", [((12, 0), False), ((12, 1), True), ((10, 3), True)])
+def test_prepared_gdn_commit_wave_policy_by_capability(monkeypatch, capability, expect_waves):
+    from ignition.preparation import persistent as persistent_mod
+
+    layers = (0, 1)
+    batch, width, key_heads, value_heads = 2, 1, 1, 2
+    rows = batch + 1
+    layer_floats = value_heads * 128 * 128
+    backing_f32 = torch.zeros((rows, len(layers) * layer_floats), dtype=torch.float32)
+    backing = backing_f32.view(torch.uint8)
+    states = {
+        layer: backing_f32[:, idx * layer_floats:(idx + 1) * layer_floats].view(rows, value_heads, 128, 128)
+        for idx, layer in enumerate(layers)
+    }
+    records = gdn_recovery.GDNLayerRecords.allocate(
+        layers, batch, torch.device("cpu"), key_heads=key_heads, value_heads=value_heads, width=width
+    )
+    metadata = SimpleNamespace(
+        query_start_loc=torch.arange(batch + 1, dtype=torch.int32),
+        state_indices=torch.arange(batch * width, dtype=torch.int32).view(batch, width),
+        num_seqs=torch.tensor([batch], dtype=torch.int32),
+    )
+    counts = torch.zeros((batch,), dtype=torch.int32)
+
+    class _FakeCudaView:
+        def __init__(self, tensor):
+            self._t = tensor
+            self.device = torch.device("cuda:0")
+
+        def view(self, dtype):
+            return _FakeCudaView(self._t.view(dtype))
+
+        def __getattr__(self, name):
+            return getattr(self._t, name)
+
+    props = SimpleNamespace(
+        L2_cache_size=1,
+        max_threads_per_multi_processor=512,
+        regs_per_multiprocessor=65536,
+        shared_memory_per_multiprocessor=65536,
+        multi_processor_count=2,
+    )
+    monkeypatch.setattr(persistent_mod, "persistent_empty", lambda shape, dtype, _dev: torch.empty(shape, dtype=dtype))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: props)
+    monkeypatch.setattr(gdn_recovery, "get_active_sm_count", lambda _dev: 2)
+    monkeypatch.setattr(gdn_recovery, "warmup_triton", lambda *a, **kw: SimpleNamespace(n_regs=32, metadata=SimpleNamespace(shared=0)))
+
+    commit = gdn_recovery.PreparedGDNCommit(
+        _FakeCudaView(backing), states, records, metadata, counts, key_heads=key_heads, value_heads=value_heads
+    )
+    tiles = 128 // gdn_recovery._COMMIT_ROWS
+    if expect_waves:
+        assert commit.launches is not None and len(commit.launches) > 1
+        assert commit.options["NUM_LAYERS"] == len(layers)
+        assert commit.grid == (tiles, commit.launches[0][1], 1)
+    else:
+        assert commit.launches is None
+        assert commit.options["NUM_LAYERS"] == 0
+        assert commit.grid == (tiles, len(layers) * value_heads, batch)

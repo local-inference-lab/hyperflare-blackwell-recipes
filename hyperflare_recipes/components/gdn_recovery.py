@@ -575,7 +575,10 @@ class PreparedGDNCommit:
         tiles = 128 // _COMMIT_ROWS
         req_lh = len(records.layers) * value_heads
         state_bytes = counts.numel() * req_lh * (128 * 128 * 4)
+        # SM120 GPUs issue all (request, layer, head) tiles in one launch to avoid
+        # multi-wave graph-node overhead when state_bytes exceeds L2 capacity.
         use_waves = (backing.device.type == "cuda"
+                     and torch.cuda.get_device_capability(backing.device) != (12, 0)
                      and state_bytes > torch.cuda.get_device_properties(backing.device).L2_cache_size)
         self.options = {"ROWS_CAPACITY": records.delta.shape[1], "KEY_HEADS": key_heads, "VALUE_HEADS": value_heads,
                         "WINDOW": metadata.state_indices.shape[1], "RECORD_WIDTH": records.delta.shape[3],

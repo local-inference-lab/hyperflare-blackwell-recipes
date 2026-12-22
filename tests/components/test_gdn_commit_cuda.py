@@ -115,7 +115,8 @@ def test_commit_matches_fp32_reference_across_counts_null_slots_and_inactive_row
 
     state_bytes = batch * num_layers * VALUE_HEADS * 128 * 128 * 4
     l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
-    assert (commit.launches is not None and len(commit.launches) > 1) if state_bytes > l2_bytes else (commit.launches is None)
+    expect_waves = state_bytes > l2_bytes and torch.cuda.get_device_capability(device) != (12, 0)
+    assert (commit.launches is not None and len(commit.launches) > 1) if expect_waves else (commit.launches is None)
 
     commit()
     torch.cuda.synchronize()
@@ -257,3 +258,35 @@ def test_gdn_layer_records_allocate_emits_no_zero_fill_kernels():
     assert rec.keys.shape == (3, 4, KEY_HEADS, 8, 128)
     assert rec.decay.shape == (3, 4, VALUE_HEADS, 8)
     assert not [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+
+
+def test_commit_wave_mode_matches_fp32_reference_when_forced(monkeypatch):
+    """Wave-chunked commit (NUM_LAYERS > 0) stays bit-exact with zero spills even on SM120 hosts."""
+    device = torch.device("cuda")
+    batch, num_layers, width = 4, 24, 8
+    layers = tuple(range(num_layers))
+    backing, states = _allocate_backing(batch + 2, layers, device, seed=71)
+    records = _make_records(layers, batch, width, device, seed=171)
+    metadata = _make_metadata(batch, width, [1, 0, 3, 4], 3, device)
+    counts = torch.tensor([0, 3, 8, 5], dtype=torch.int32, device=device)
+    expected = _reference_commit(states, records, metadata.state_indices[:, 0], counts, 3, width)
+
+    real_props = torch.cuda.get_device_properties(device)
+
+    class _SmallL2Props:
+        L2_cache_size = 1
+
+        def __getattr__(self, name):
+            return getattr(real_props, name)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _SmallL2Props())
+    commit = PreparedGDNCommit(backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
+    assert commit.launches is not None and len(commit.launches) > 1
+    assert commit.options["NUM_LAYERS"] == num_layers
+
+    commit()
+    torch.cuda.synchronize()
+    assert getattr(commit.compiled, "n_spills", 0) == 0
+    for layer in layers:
+        torch.testing.assert_close(states[layer], expected[layer], rtol=0, atol=0)
