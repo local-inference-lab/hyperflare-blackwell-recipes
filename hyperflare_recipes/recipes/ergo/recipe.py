@@ -142,6 +142,23 @@ def prepare(
     )
 
 
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    from dataclasses import fields, replace
+
+    from .exl3 import estimate_ergo_exl3_bytes, load_ergo_exl3_config_dict
+
+    raw = load_ergo_exl3_config_dict(metadata)
+    if raw is None:
+        return None
+    estimate = estimate_ergo_exl3_bytes(raw, draft_bytes=DSPARK_WEIGHT_BYTES)
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    base_fields.update(
+        device_bytes=estimate.device_bytes,
+        draft_bytes=DSPARK_WEIGHT_BYTES,
+    )
+    return Checkpoint(**base_fields)
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -212,4 +229,5 @@ RECIPE = Recipe(
     ),
     ranks=_ERGO_DSPARK_RANKS,
     plain_ranks=_ERGO_PLAIN_RANKS,
+    inspect_replacement=_inspect_exl3_replacement,
 )

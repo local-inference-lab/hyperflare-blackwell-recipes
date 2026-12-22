@@ -184,9 +184,18 @@ class PreparedMoE(torch.nn.Module):
             name=name + ".shared",
             workspace=workspace,
         )
+        from hyperflare_recipes.components.weights import TrellisLinearWeight
+
         # Overlap shared and routed experts only at <= 256 rows; larger chunks already fill the GPU
         # and skipping parallel branch registration avoids reserving extra scratch beside MoE.
-        if overlap and tokens <= 256:
+        # EXL3 trellis shared experts run sequentially to avoid duplicating cooperative SM/scratch usage.
+        can_overlap = (
+            overlap
+            and tokens <= 256
+            and not isinstance(weights.shared_up, TrellisLinearWeight)
+            and not isinstance(weights.shared_down, TrellisLinearWeight)
+        )
+        if can_overlap:
             self.shared_overlap = ConcurrentSharedExpert(
                 shared_mlp,
                 parallel_plans=(self.router_proj.plan, self.experts.plan),

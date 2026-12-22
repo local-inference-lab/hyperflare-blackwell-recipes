@@ -208,12 +208,19 @@ class PreparedUngatedMLP:
         self.activation, self.intermediate = activation, intermediate
 
         def projection(x, weight, y, suffix, bias, scale):
+            from hyperflare_recipes.components.linear import TrellisLinearProjection
             from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+            from hyperflare_recipes.components.weights import TrellisLinearWeight
 
             if isinstance(weight, TensorFP8Weight):
                 if bias is not None:
                     raise ValueError("tensor-FP8 MLP projections do not support bias")
                 return TensorFP8Projection(x, weight, y, session=session, name=name + suffix)
+            if isinstance(weight, TrellisLinearWeight):
+                if bias is not None:
+                    raise ValueError("trellis EXL3 MLP projections do not support bias")
+                return TrellisLinearProjection(x, weight, y, session=session, name=name + suffix,
+                                               workspace=workspace)
             kwargs = dict(session=session, name=name + suffix, bias=bias)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(x, weight, y, **kwargs)

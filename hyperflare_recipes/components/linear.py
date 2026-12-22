@@ -66,13 +66,13 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
-    from .weights import GroupedLinearWeights
+    from .weights import GroupedLinearWeights, TrellisLinearWeight
 
-    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, TrellisLinearWeight)):
         raise ValueError(f"{name}: source_activation={source_activation!r} requires a blockscaled QuantizedProjection")
-    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
-        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
-    if encoded is not None and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight, TrellisLinearWeight)):
+        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, tensor-FP8, or trellis projections")
+    if encoded is not None and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, TrellisLinearWeight)):
         raise ValueError(f"{name}: encoded requires a blockscaled QuantizedProjection")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
@@ -83,6 +83,8 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    if isinstance(weight, TrellisLinearWeight):
+        return TrellisLinearProjection(source, weight, output, session=session, name=name, workspace=workspace)
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,
@@ -1147,3 +1149,246 @@ class ParallelProjections:
         )
         self.workspaces = None
         self.arena = None
+
+
+@torch.library.custom_op(
+    "flare::trellis_linear_out",
+    mutates_args=("barrier_ws", "output", "gemm_output", "input_f16", "rotated_f16", "output_f16", "c_tmp"),
+)
+def _trellis_linear_out(
+    source: torch.Tensor,
+    trellis: torch.Tensor,
+    suh: torch.Tensor,
+    svh: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    barrier_ws: torch.Tensor,
+    output: torch.Tensor,
+    gemm_output: torch.Tensor,
+    input_f16: torch.Tensor,
+    rotated_f16: torch.Tensor,
+    output_f16: torch.Tensor,
+    c_tmp: torch.Tensor,
+    handle: int,
+) -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import run_trellis256_dense
+    from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
+    from b12x.preparation.types import plan_from_handle, require_prepared
+
+    state = require_prepared(plan_from_handle(handle), "gemm.trellis_linear", source.device)
+    launch = _W4A16GemmLaunch(kernel=state.launch.kernel, c_tmp=c_tmp)
+    weight = replace(
+        state.weight,
+        trellis=trellis,
+        suh=suh,
+        svh=svh,
+        scale=scale,
+        global_scale=global_scale,
+        workspace=barrier_ws,
+    )
+    run_trellis256_dense(
+        source,
+        weight,
+        launch=launch,
+        execution_lut=state.execution_lut,
+        grid_cap=state.grid_cap,
+        output=output,
+        gemm_output=gemm_output,
+        input_f16=input_f16,
+        rotated_f16=rotated_f16,
+        output_f16=output_f16,
+        hadamard_128=state.hadamard_128,
+    )
+
+
+@_trellis_linear_out.register_fake
+def _fake_trellis_linear_out(
+    source,
+    trellis,
+    suh,
+    svh,
+    scale,
+    global_scale,
+    barrier_ws,
+    output,
+    gemm_output,
+    input_f16,
+    rotated_f16,
+    output_f16,
+    c_tmp,
+    handle,
+):
+    pass
+
+
+class TrellisLinearProjection:
+    """Prepared native EXL3 dense linear projection using in-tree Hadamard-128 transforms."""
+
+    def __init__(self, source, weight, output, *, session, name, workspace=None):
+        from b12x.gemm import trellis_linear
+        from b12x.preparation.types import require_prepared
+
+        packed = weight.packed
+        if (
+            source.ndim != 2
+            or source.dtype != torch.bfloat16
+            or not source.is_contiguous()
+            or source.shape[1] != packed.in_features
+            or output.shape != (source.shape[0], packed.out_features)
+            or output.dtype != torch.bfloat16
+            or not output.is_contiguous()
+            or output.device != source.device
+            or packed.params_dtype != torch.float16
+        ):
+            raise ValueError(
+                f"{name}: trellis linear projection requires contiguous BF16 [M, K] -> [M, N] "
+                "and FP16-compute prepared EXL3 weights"
+            )
+        for tensor in (packed.suh, packed.svh, packed.scale, packed.global_scale):
+            record_numeric_tensor(tensor)
+
+        self.weight = weight
+        self.output = output
+        self.bias = None
+        self.output_layout = None
+        self.rows = int(source.shape[0])
+        self.in_features = int(packed.in_features)
+        self.out_features = int(packed.out_features)
+        self.device = source.device
+        self.c_tmp_elements = 0
+        self._bound_scratch: tuple[torch.Tensor, ...] | None = None
+        self._arena = workspace if isinstance(workspace, ScratchArena) else None
+
+        query = trellis_linear.query_from_weight(
+            packed,
+            max_rows=self.rows,
+            input_dtype=torch.bfloat16,
+            output_mode="provided",
+            c_tmp_mode="internal",
+            hadamard_128=None,
+            gemm_output_provided=True,
+            input_f16_provided=True,
+            rotated_f16_provided=True,
+            output_f16_provided=True,
+        )
+        self.plan = trellis_linear.plan(query, weight=packed, hadamard_128=None)
+
+        rows, k, n, device = self.rows, self.in_features, self.out_features, self.device
+
+        def _make_call(state, *, random_inputs: bool):
+            def _make_inputs():
+                if random_inputs:
+                    return benchmark_resource(
+                        session,
+                        ("trellis_linear", name),
+                        lambda: torch.randn((rows, k), dtype=torch.bfloat16, device=device).mul_(0.25),
+                    )
+                return torch.zeros((rows, k), dtype=torch.bfloat16, device=device)
+
+            x = _make_inputs()
+            out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
+            gemm_out = torch.empty((rows, n), dtype=torch.float16, device=device)
+            in_f16 = torch.empty((rows, k), dtype=torch.float16, device=device)
+            rot_f16 = torch.empty((rows, k), dtype=torch.float16, device=device)
+            out_f16 = torch.empty((rows, n), dtype=torch.float16, device=device)
+            return PreparedCall(
+                run=lambda: state.run(
+                    x,
+                    output=out,
+                    gemm_output=gemm_out,
+                    input_f16=in_f16,
+                    rotated_f16=rot_f16,
+                    output_f16=out_f16,
+                ),
+                produce=lambda: None,
+                owners=(weight,),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: _make_call(state, random_inputs=False),
+                    benchmark_call=lambda state: _make_call(state, random_inputs=True),
+                ),
+            ),
+        )
+
+        def _finalize():
+            from b12x.gemm.trellis_linear import _preparation as trellis_prep
+            from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
+
+            state = require_prepared(self.plan, "gemm.trellis_linear", device)
+            if state.launch.c_tmp is not None:
+                self.c_tmp_elements = int(state.launch.c_tmp.numel())
+                object.__setattr__(state, "c_tmp_elements", self.c_tmp_elements)
+                object.__setattr__(
+                    state,
+                    "launch",
+                    _W4A16GemmLaunch(kernel=state.launch.kernel, c_tmp=None),
+                )
+            else:
+                self.c_tmp_elements = int(getattr(state, "c_tmp_elements", 0))
+            owner = getattr(state, "c_tmp_owner", None)
+            if owner is not None:
+                trellis_prep._INTERNAL_C_TMPS.pop(owner, None)
+            if self.output is not None:
+                if self._arena is not None:
+                    self._bound_scratch = self._arena.views(
+                        ((rows, n), torch.float16),
+                        ((rows, k), torch.float16),
+                        ((rows, k), torch.float16),
+                        ((rows, n), torch.float16),
+                        ((self.c_tmp_elements,), torch.float32),
+                    )
+                else:
+                    self._bound_scratch = (
+                        torch.empty((rows, n), dtype=torch.float16, device=device),
+                        torch.empty((rows, k), dtype=torch.float16, device=device),
+                        torch.empty((rows, k), dtype=torch.float16, device=device),
+                        torch.empty((rows, n), dtype=torch.float16, device=device),
+                        torch.empty((self.c_tmp_elements,), dtype=torch.float32, device=device),
+                    )
+            self._arena = None
+
+        register_finalizer(session, _finalize, workspace=self._arena)
+
+    def functional(self, *, session, release_weight=False):
+        """Expose projection outputs and scratch allocations to forward compilation."""
+        if self.output is not None:
+            self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+            self.output = None
+            self._bound_scratch = None
+        if release_weight:
+            register_finalizer(session, lambda: setattr(self, "weight", None))
+        return self
+
+    def __call__(self, source, output=None, *, weight=None):
+        rhs = (self.weight if weight is None else weight).packed
+        out = _resolve_projection_output(self.output, self.output_layout, output, source.device)
+        if self.output is None:
+            gemm_out = torch.empty((self.rows, self.out_features), dtype=torch.float16, device=source.device)
+            in_f16 = torch.empty((self.rows, self.in_features), dtype=torch.float16, device=source.device)
+            rot_f16 = torch.empty((self.rows, self.in_features), dtype=torch.float16, device=source.device)
+            out_f16 = torch.empty((self.rows, self.out_features), dtype=torch.float16, device=source.device)
+            c_tmp = torch.empty((self.c_tmp_elements,), dtype=torch.float32, device=source.device)
+        else:
+            gemm_out, in_f16, rot_f16, out_f16, c_tmp = self._bound_scratch
+        _trellis_linear_out(
+            source,
+            rhs.trellis,
+            rhs.suh,
+            rhs.svh,
+            rhs.scale,
+            rhs.global_scale,
+            rhs.workspace,
+            out,
+            gemm_out,
+            in_f16,
+            rot_f16,
+            out_f16,
+            c_tmp,
+            self.plan.handle,
+        )
+        return out

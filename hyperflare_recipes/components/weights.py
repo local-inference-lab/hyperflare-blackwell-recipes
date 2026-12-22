@@ -269,6 +269,8 @@ for _container, _fields in (
     ('b12x.gemm.blockscaled._a16.NVFP4LinearWeight',
      ('values', 'scale_mma', 'global_scale', 'activation_global_scale')),
     ('b12x.gemm.blockscaled._iq2_xs.BlockQuantLinearWeight', ('values', 'metadata', 'global_scale')),
+    ('b12x.moe._shared.kernels.w4a16.prepare.PreparedTrellis256DenseWeight',
+     ('trellis', 'suh', 'svh', 'scale', 'global_scale')),
     ('hyperflare_recipes.components.megamoe_tiers.MegaMoeLayerWeights',
      ('routed', 'shared', 'host_tier', 'csf_scales', 'split_down')),
     ('hyperflare_recipes.components.megamoe_tiers.MegaMoeHostTier', ('weights',)),
@@ -297,6 +299,74 @@ class GroupedLinearWeights:
 
     parts: tuple[object, ...]
     widths: tuple[int, ...]
+
+
+@weight_container(('packed',))
+@dataclass(frozen=True)
+class TrellisLinearWeight:
+    """Prepared native EXL3 trellis linear weight backed by zero-copy persistent tensors."""
+
+    packed: object
+
+    @property
+    def in_features(self) -> int:
+        return int(self.packed.in_features)
+
+    @property
+    def out_features(self) -> int:
+        return int(self.packed.out_features)
+
+    @property
+    def bits(self) -> int | float:
+        return self.packed.trellis_bits
+
+    @property
+    def codebook(self) -> str:
+        return str(self.packed.trellis_codebook)
+
+
+def prepare_trellis_linear_weight(
+    trellis,
+    suh,
+    svh,
+    *,
+    mul1=None,
+    codebook: str = "mul1",
+    params_dtype=None,
+) -> TrellisLinearWeight:
+    """Validate and wrap one native EXL3 dense linear weight for ``TrellisLinearProjection``."""
+    import torch
+    from b12x.gemm import trellis_linear
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    from .exl3_mul1 import validate_mul1_sentinel
+
+    if mul1 is not None:
+        validate_mul1_sentinel(mul1, name="trellis_linear.mul1")
+    if params_dtype is None:
+        params_dtype = torch.float16
+    if not trellis.is_cuda or not suh.is_cuda or not svh.is_cuda:
+        raise ValueError("prepare_trellis_linear_weight requires persistent CUDA tensors")
+    dummy_scale = persistent_zeros((4,), dtype=torch.uint8, device=trellis.device)
+    prepared = trellis_linear.prepare_weight(
+        trellis,
+        suh,
+        svh,
+        codebook=codebook,
+        params_dtype=params_dtype,
+        dummy_scale=dummy_scale,
+    )
+    global_scale = persistent_copy(prepared.global_scale)
+    with retained_storage_context():
+        workspace = torch.zeros_like(prepared.workspace)
+    prepared = replace(
+        prepared,
+        global_scale=global_scale,
+        workspace=workspace,
+    )
+    for tensor in (prepared.suh, prepared.svh, prepared.scale, prepared.global_scale):
+        record_numeric_tensor(tensor)
+    return TrellisLinearWeight(packed=prepared)
 
 
 class SharedColumnReads:

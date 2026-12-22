@@ -1,0 +1,207 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Layer-1 CPU unit tests for Ergo ``ergoq-2`` EXL3 MUL1 configuration, exponent coding, and byte estimates."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.recipes.ergo.config import ModelConfig
+from hyperflare_recipes.recipes.ergo.exl3 import (
+    decode_exact_exponents_cpu,
+    estimate_ergo_exl3_bytes,
+    validate_ergoq2_quantization,
+)
+
+
+def _encode_exact_exponents(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference encoder matching HawkBearPig ``exponent.cpp`` for roundtrip unit tests."""
+    assert values.ndim == 2 and values.shape[1] % 256 == 0
+    width = values.element_size()
+    assert width in (2, 4)
+    vocab, hidden = values.shape
+    raw_u8 = values.contiguous().view(torch.uint8).reshape(vocab, hidden, width)
+
+    # Extract exponent byte per element.
+    hi = raw_u8[..., width - 1].to(torch.int32)
+    lo = raw_u8[..., width - 2].to(torch.int32)
+    exps = ((hi << 1) | (lo >> 7)) & 0xFF
+
+    # Build a canonical LSB-first Huffman code from empirical frequencies (deterministic).
+    import heapq
+
+    freq: dict[int, int] = {}
+    for v in exps.flatten().tolist():
+        freq[v] = freq.get(v, 0) + 1
+    code = torch.zeros((256,), dtype=torch.int64)
+    length = torch.zeros((256,), dtype=torch.uint8)
+    if len(freq) == 1:
+        only = next(iter(freq))
+        code[only] = 0
+        length[only] = 1
+    else:
+        heap: list[tuple[int, int, object]] = []
+        uid = 0
+        for sym, cnt in sorted(freq.items()):
+            heapq.heappush(heap, (cnt, uid, sym))
+            uid += 1
+        while len(heap) > 1:
+            c0, _, n0 = heapq.heappop(heap)
+            c1, _, n1 = heapq.heappop(heap)
+            heapq.heappush(heap, (c0 + c1, uid, (n0, n1)))
+            uid += 1
+
+        def _walk(node, bits: int, depth: int) -> None:
+            if isinstance(node, int):
+                code[node] = bits
+                length[node] = depth
+            else:
+                _walk(node[0], bits, depth + 1)
+                _walk(node[1], bits | (1 << depth), depth + 1)
+
+        _walk(heap[0][2], 0, 0)
+
+    # Pack sign + fraction bytes.
+    raw = torch.empty((vocab, hidden, width - 1), dtype=torch.uint8)
+    if width == 4:
+        raw[..., 0] = raw_u8[..., 0]
+        raw[..., 1] = raw_u8[..., 1]
+    raw[..., width - 2] = (raw_u8[..., width - 2] & 0x7F) | (raw_u8[..., width - 1] & 0x80)
+
+    # Encode each 256-value block LSB-first.
+    row_blocks = hidden // 256
+    exps_list = exps.reshape(vocab * row_blocks, 256).tolist()
+    code_list = code.tolist()
+    len_list = length.tolist()
+    offsets = [0]
+    stream_buf = bytearray()
+    for blk in exps_list:
+        bits = 0
+        count = 0
+        for e in blk:
+            l = int(len_list[e])
+            bits |= int(code_list[e]) << count
+            count += l
+            while count >= 8:
+                stream_buf.append(bits & 0xFF)
+                bits >>= 8
+                count -= 8
+        if count:
+            stream_buf.append(bits & 0xFF)
+        offsets.append(len(stream_buf))
+
+    offset = torch.tensor(offsets, dtype=torch.int32)
+    stream = torch.frombuffer(stream_buf, dtype=torch.uint8).clone()
+    return code, length, offset, raw, stream
+
+
+def _real_ergo_exl3_config_dict() -> dict:
+    path = Path(
+        "/home/ricky/.gemini/antigravity/brain/5a27a12c-1979-42a9-8e1c-b8cbd17bbd31/scratch/ergo-exl3-config.json"
+    )
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    pytest.skip("scratch ergo-exl3-config.json not present")
+
+
+def test_ergoq2_model_config_accepts_real_config_and_validates_shards() -> None:
+    raw = _real_ergo_exl3_config_dict()
+    cfg = ModelConfig.from_dict(raw)
+    assert cfg.expert_quantization == "exl3"
+    assert cfg.layers == 64
+    assert cfg.hidden == 8192
+    for ws in (4, 8, 16):
+        for r in range(ws):
+            cfg.validate_shard(TensorParallelShard(r, ws))
+    bad_cfg = ModelConfig.from_dict(dict(raw, moe_intermediate_size=4096))
+    with pytest.raises(ValueError, match="128-channel"):
+        bad_cfg.validate_shard(TensorParallelShard(0, 64))
+
+
+def test_ergoq2_validation_rejects_bad_metadata() -> None:
+    raw = _real_ergo_exl3_config_dict()
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["codebook"] = "mcg"
+    with pytest.raises(ValueError, match="mul1"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["layout"] = "ergoq-1"
+    with pytest.raises(ValueError, match="ergoq-2"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["head_bits"] = 6
+    with pytest.raises(ValueError, match="head_bits"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["widths"]["expert_up"][1][0] = 7
+    with pytest.raises(ValueError, match="invalid bitrate"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["widths"]["expert_up"][0] = [3] * 256
+    with pytest.raises(ValueError, match="None"):
+        validate_ergoq2_quantization(bad)
+
+
+def test_exact_exponents_cpu_roundtrip_fp32_col_shard_and_bf16_row_shard() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(99)
+
+    emb = (torch.randn((32, 512), generator=gen) * 0.25).float()
+    emb[0, 0] = -0.0
+    emb[1, 7] = float("inf")
+    emb[2, 13] = float("nan")
+    code, length, offset, raw, stream = _encode_exact_exponents(emb)
+    for col_start, col_stop in ((0, 512), (0, 256), (128, 384), (256, 512)):
+        got = decode_exact_exponents_cpu(
+            4, code, length, offset, raw, stream, col_start=col_start, col_stop=col_stop
+        )
+        assert torch.equal(
+            got.view(torch.uint8), emb[:, col_start:col_stop].contiguous().view(torch.uint8)
+        )
+
+    head = (torch.randn((24, 512), generator=gen) * 0.5).bfloat16()
+    code, length, offset, raw, stream = _encode_exact_exponents(head)
+    for r0, r1 in ((0, 24), (5, 19)):
+        got = decode_exact_exponents_cpu(
+            2, code, length, offset, raw, stream, start_row=r0, stop_row=r1
+        )
+        assert torch.equal(
+            got.view(torch.uint8), head[r0:r1].contiguous().view(torch.uint8)
+        )
+
+
+def test_exact_exponents_rejects_corrupt_stream() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    head = torch.randn((4, 256), generator=gen).bfloat16()
+    code, length, offset, raw, stream = _encode_exact_exponents(head)
+    bad_offset = offset.clone()
+    bad_offset[-1] = bad_offset[-1] - 1
+    with pytest.raises(ValueError, match="endpoints"):
+        decode_exact_exponents_cpu(2, code, length, bad_offset, raw, stream)
+
+    bad_len = length.clone()
+    bad_len[0] = 56
+    with pytest.raises(ValueError, match="exceeds 55"):
+        decode_exact_exponents_cpu(2, code, bad_len, offset, raw, stream)
+
+
+def test_estimate_ergo_exl3_bytes_matches_tp4_budget() -> None:
+    raw = _real_ergo_exl3_config_dict()
+    est = estimate_ergo_exl3_bytes(raw, draft_bytes=6_476_228_114)
+    gib = float(1 << 30)
+    routed_per_rank = est.routed_bytes / 4 / gib
+    dense_per_rank = est.dense_bytes / 4 / gib
+    total_per_rank = est.device_bytes / 4 / gib
+    assert 94.0 < routed_per_rank < 99.0, f"routed/rank={routed_per_rank:.2f} GiB"
+    assert 2.0 < dense_per_rank < 4.0, f"dense/rank={dense_per_rank:.2f} GiB"
+    assert 100.0 < total_per_rank < 108.0, f"total/rank={total_per_rank:.2f} GiB"

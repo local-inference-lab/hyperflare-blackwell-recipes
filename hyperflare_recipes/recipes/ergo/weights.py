@@ -105,19 +105,27 @@ class ModelWeights:
             if steering_sidecar is not None:
                 steering = SteeringSidecar.load(steering_sidecar, device, config=config)
             h0, h1 = shard.partition(config.hidden)
-            embedding = loader.load_tensor("tok_embeddings.weight", extent=(slice(None), slice(h0, h1)))
-            if embedding.dtype != torch.float32:
-                raise ValueError(f"Ergo tok_embeddings.weight must be FP32, got {embedding.dtype}")
+            if config.expert_quantization == "exl3":
+                from .exl3 import load_ergo_exl3_embedding, load_ergo_exl3_head
+
+                embedding = load_ergo_exl3_embedding(loader, device, h0=h0, h1=h1)
+            else:
+                embedding = loader.load_tensor("tok_embeddings.weight", extent=(slice(None), slice(h0, h1)))
+                if embedding.dtype != torch.float32:
+                    raise ValueError(f"Ergo tok_embeddings.weight must be FP32, got {embedding.dtype}")
             norm = loader.load_tensor("norm.weight")
             if norm.dtype != torch.float32 or norm.shape != (config.hidden,):
                 raise ValueError("Ergo final norm.weight must be FP32 [hidden_size]")
             v0, v1, width = config.vocabulary_partition(shard)
-            head_src = loader._sources["output.weight"]
-            if head_src.dtype != torch.bfloat16 or head_src.shape != (config.vocabulary, config.hidden):
-                raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
-            head = persistent_zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
-            loader._copy(head[: v1 - v0], head_src[v0:v1])
-            loader._session.flush()
+            if config.expert_quantization == "exl3":
+                head = load_ergo_exl3_head(loader, device, v0=v0, v1=v1, width=width)
+            else:
+                head_src = loader._sources["output.weight"]
+                if head_src.dtype != torch.bfloat16 or head_src.shape != (config.vocabulary, config.hidden):
+                    raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
+                head = persistent_zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
+                loader._copy(head[: v1 - v0], head_src[v0:v1])
+                loader._session.flush()
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
         draft = None
         if draft_snapshot is not None:
@@ -178,6 +186,35 @@ class ErgoWeightLoader(DirectWeightLoader):
         local_q = (q1 - q0) * dim
         local_kv = (k1 - k0) * dim
 
+        if self.config.expert_quantization == "exl3":
+            from .exl3 import load_ergo_exl3_linear, load_ergo_exl3_wqkv
+
+            bits = self.config.quantization["widths"]["dense"][layer]
+            wqkv = load_ergo_exl3_wqkv(
+                self,
+                prefix + ".wqkv",
+                bits=bits,
+                hidden=hidden,
+                q_total=q_total,
+                kv_total=kv_total,
+                q0=q0,
+                q1=q1,
+                k0=k0,
+                k1=k1,
+                dim=dim,
+            )
+            wo = load_ergo_exl3_linear(
+                self,
+                prefix + ".wo",
+                bits=bits,
+                in_features=q_total,
+                out_features=hidden,
+                in_slice=(q0 * dim, q1 * dim),
+            )
+            q_norm = self._load_fp32_vector(prefix + ".q_norm.weight", dim)
+            k_norm = self._load_fp32_vector(prefix + ".k_norm.weight", dim)
+            return AttentionWeights(wqkv=wqkv, wo=wo, q_norm=q_norm, k_norm=k_norm)
+
         wqkv_src = self._sources[prefix + ".wqkv.weight"]
         if wqkv_src.dtype != torch.bfloat16 or wqkv_src.shape != (q_total + 2 * kv_total, hidden):
             raise ValueError(f"{prefix}.wqkv.weight: unexpected dtype/shape {wqkv_src.dtype} {tuple(wqkv_src.shape)}")
@@ -206,6 +243,28 @@ class ErgoWeightLoader(DirectWeightLoader):
         inter = self.config.first_dense_intermediate_size
         first, last = self.shard.partition(inter, alignment=64)
         local = last - first
+
+        if self.config.expert_quantization == "exl3":
+            from .exl3 import load_ergo_exl3_linear
+
+            bits = self.config.quantization["widths"]["dense"][layer]
+            up = load_ergo_exl3_linear(
+                self,
+                prefix + ".up",
+                bits=bits,
+                in_features=hidden,
+                out_features=inter,
+                out_slice=(first, last),
+            )
+            down = load_ergo_exl3_linear(
+                self,
+                prefix + ".down",
+                bits=bits,
+                in_features=inter,
+                out_features=hidden,
+                in_slice=(first, last),
+            )
+            return DenseFeedForwardWeights(up=up, down=down)
 
         up_src = self._sources[prefix + ".up.weight"]
         down_src = self._sources[prefix + ".down.weight"]
@@ -239,19 +298,40 @@ class ErgoWeightLoader(DirectWeightLoader):
         router_bias = self._load_fp32_vector(prefix + ".router_bias", num_experts)
 
         s0, s1 = self.shard.partition(shared_inter, alignment=64)
-        shared_up_raw = self.load_tensor(prefix + ".shared_up_proj", extent=(slice(None), slice(s0, s1)), temporary=True)
-        if shared_up_raw.dtype != torch.bfloat16 or shared_up_raw.shape != (hidden, s1 - s0):
-            raise ValueError(f"{prefix}.shared_up_proj: unexpected dtype/shape")
-        shared_up = persistent_copy(shared_up_raw.t().contiguous())
-        record_numeric_tensor(shared_up)
-        del shared_up_raw
+        if c.expert_quantization == "exl3":
+            from .exl3 import load_ergo_exl3_linear
 
-        shared_down_raw = self.load_tensor(prefix + ".shared_down_proj", extent=(slice(s0, s1), slice(None)), temporary=True)
-        if shared_down_raw.dtype != torch.bfloat16 or shared_down_raw.shape != (s1 - s0, hidden):
-            raise ValueError(f"{prefix}.shared_down_proj: unexpected dtype/shape")
-        shared_down = persistent_copy(shared_down_raw.t().contiguous())
-        record_numeric_tensor(shared_down)
-        del shared_down_raw
+            bits = c.quantization["widths"]["dense"][layer]
+            shared_up = load_ergo_exl3_linear(
+                self,
+                prefix + ".shared_up_proj",
+                bits=bits,
+                in_features=hidden,
+                out_features=shared_inter,
+                out_slice=(s0, s1),
+            )
+            shared_down = load_ergo_exl3_linear(
+                self,
+                prefix + ".shared_down_proj",
+                bits=bits,
+                in_features=shared_inter,
+                out_features=hidden,
+                in_slice=(s0, s1),
+            )
+        else:
+            shared_up_raw = self.load_tensor(prefix + ".shared_up_proj", extent=(slice(None), slice(s0, s1)), temporary=True)
+            if shared_up_raw.dtype != torch.bfloat16 or shared_up_raw.shape != (hidden, s1 - s0):
+                raise ValueError(f"{prefix}.shared_up_proj: unexpected dtype/shape")
+            shared_up = persistent_copy(shared_up_raw.t().contiguous())
+            record_numeric_tensor(shared_up)
+            del shared_up_raw
+
+            shared_down_raw = self.load_tensor(prefix + ".shared_down_proj", extent=(slice(s0, s1), slice(None)), temporary=True)
+            if shared_down_raw.dtype != torch.bfloat16 or shared_down_raw.shape != (s1 - s0, hidden):
+                raise ValueError(f"{prefix}.shared_down_proj: unexpected dtype/shape")
+            shared_down = persistent_copy(shared_down_raw.t().contiguous())
+            record_numeric_tensor(shared_down)
+            del shared_down_raw
 
         shared_output_norm = self._load_fp32_vector(prefix + ".shared_expert_output_norm.scale", hidden)
         expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
@@ -280,6 +360,21 @@ class ErgoWeightLoader(DirectWeightLoader):
         if fmt == "bf16":
             raise NotImplementedError(
                 "Ergo BF16 routed experts are not yet implemented; prepare Amazon-FMR/Ergo (MXFP4) or Amazon-FMR/Ergo-mxfp8 (MXFP8)"
+            )
+        if fmt == "exl3":
+            from .exl3 import load_ergo_exl3_experts
+
+            widths = c.quantization["widths"]
+            return load_ergo_exl3_experts(
+                self,
+                layer,
+                hidden=hidden,
+                inter=inter,
+                num_experts=count,
+                first=first,
+                last=last,
+                up_bits_list=widths["expert_up"][layer],
+                down_bits_list=widths["expert_down"][layer],
             )
 
         up_src = self._sources[prefix + ".up_proj"]

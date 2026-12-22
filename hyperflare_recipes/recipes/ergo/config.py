@@ -141,6 +141,11 @@ class ModelConfig:
                         "Ergo MXFP8 requires activation_scheme='dynamic' and weight_block_size=[1, 32]"
                     )
                 expert_quantization = "mxfp8"
+            elif method == "exl3":
+                from .exl3 import validate_ergoq2_quantization
+
+                validate_ergoq2_quantization(config)
+                expert_quantization = "exl3"
             else:
                 raise ValueError(f"unsupported Ergo quantization_config quant_method: {method!r}")
         else:
@@ -149,6 +154,19 @@ class ModelConfig:
         if expert_quantization in ("mxfp4", "mxfp8"):
             if config["hidden_size"] % 32 or config["moe_intermediate_size"] % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 require hidden_size and moe_intermediate_size divisible by 32")
+        elif expert_quantization == "exl3":
+            checked = [
+                config["hidden_size"],
+                config["shared_intermediate_size"],
+                config["moe_intermediate_size"],
+            ]
+            if config["num_dense_blocks"] > 0:
+                checked.append(config["first_dense_intermediate_size"])
+            if any(dim % 128 for dim in checked):
+                raise ValueError(
+                    "Ergo EXL3 requires hidden_size, first_dense_intermediate_size, "
+                    "shared_intermediate_size, and moe_intermediate_size divisible by 128"
+                )
 
         return cls(
             text=dict(config),
@@ -263,6 +281,22 @@ class ModelConfig:
             local_hidden = self.hidden // shard.world_size
             if local_moe % 32 or local_hidden % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 rank partitions must align to 32-element blocks")
+        elif self.expert_quantization == "exl3":
+            local_heads, local_kv_heads = self.attention(0).local(shard)
+            checks = {
+                "local_q": local_heads * self.head_dim,
+                "local_kv": local_kv_heads * self.head_dim,
+                "local_hidden": self.hidden // shard.world_size,
+                "local_shared": self.shared_intermediate_size // shard.world_size,
+                "local_moe": self.moe_intermediate_size // shard.world_size,
+            }
+            if self.num_dense_blocks > 0:
+                checks["local_dense"] = self.first_dense_intermediate_size // shard.world_size
+            bad = [k for k, v in checks.items() if v <= 0 or v % 128]
+            if bad:
+                raise ValueError(
+                    f"Ergo EXL3 rank partitions must align to 128-channel Hadamard blocks; invalid: {bad}"
+                )
         if self.draft is not None:
             self.draft.validate_shard(shard)
 
