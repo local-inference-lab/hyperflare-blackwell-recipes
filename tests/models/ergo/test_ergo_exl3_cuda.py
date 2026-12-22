@@ -475,3 +475,75 @@ def test_ergo_exl3_end_to_end_prefill_decode_parity(core_storage, monkeypatch, t
             assert cos_step > 0.985, f"ergoq-2 decode step {128 + offset} cosine {cos_step}"
     finally:
         prepared.close()
+
+
+def test_ergo_exl3_compiled_forwards_end_to_end_parity(tmp_path) -> None:
+    if os.environ.get("_ERGO_EXL3_AOT_SUBPROC") != "1":
+        import subprocess
+        import sys
+
+        # CoreStorage initializes a process-wide native allocator whose persistent
+        # arena is closed by prepared.close() in the eager end-to-end test.
+        env = dict(os.environ, _ERGO_EXL3_AOT_SUBPROC="1")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-k",
+                "test_ergo_exl3_compiled_forwards_end_to_end_parity",
+                __file__,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + "\n" + result.stderr
+        return
+
+    from _pytest.monkeypatch import MonkeyPatch
+
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from ignition.preparation.core_storage import CoreStorage
+
+    monkeypatch = MonkeyPatch()
+    try:
+        _stub_frontend(monkeypatch)
+        snapshot = tmp_path / "ergo-exl3-synth-aot"
+        ref = _build_synthetic_ergoq2_checkpoint(snapshot)
+
+        params = ErgoParameters(
+            max_concurrency=2,
+            max_concurrency_limit=2,
+            prefill_chunk=128,
+            compiled_forwards=True,
+            autotune_effort="off",
+        )
+        config = PreparationConfig(
+            parameters=params,
+            device=0,
+            context=512,
+            snapshot_budget_bytes=16 << 20,
+        )
+        device = _device()
+        with CoreStorage(rank=0, world=1, device=device.index) as storage:
+            prepared = prepare(snapshot, config, core_storage=storage)
+            try:
+                prompt = torch.randint(12, 240, (134,), dtype=torch.int64)
+                ref_logits = _ergoq2_reference_forward(ref, prompt, device).cpu()
+
+                got_prefill, got_decode = _run_prefill_and_decode(prepared, prompt)
+                cos_prefill = F.cosine_similarity(got_prefill, ref_logits[127].float(), dim=0).item()
+                assert cos_prefill > 0.99, f"ergoq-2 AOT prefill cosine {cos_prefill}"
+
+                for offset in range(got_decode.shape[0]):
+                    cos_step = F.cosine_similarity(
+                        got_decode[offset], ref_logits[128 + offset].float(), dim=0
+                    ).item()
+                    assert cos_step > 0.985, f"ergoq-2 AOT decode step {128 + offset} cosine {cos_step}"
+            finally:
+                prepared.close()
+    finally:
+        monkeypatch.undo()
