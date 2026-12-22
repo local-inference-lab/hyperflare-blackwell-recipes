@@ -427,7 +427,7 @@ def test_manifest_parameters_emit_embedding_layout_for_aligned_tp() -> None:
     entries_tp4 = RECIPE.parameters.manifest_parameters(
         ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=4, gpus=(gpu,) * 4)
     )
-    assert not any(k == "mistral5.embedding_layout" for k, _, _ in entries_tp1)
+    assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard") in entries_tp1
     assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard") in entries_tp2
     assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard") in entries_tp4
     assert sharded_embedding_columns(5632, 2) == 2816

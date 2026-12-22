@@ -510,7 +510,7 @@ def _tp2_live_worker(
                 columns=2 * cfg.vocab_size,
                 ipc=storage.peer_storage,
             )
-            dec_pre = dec_dec = dec_ver = None
+            dec_pre = dec_dec = dec_ver = emb_rt = None
             try:
                 from hyperflare_recipes.recipes.mistral5.gdp import GDPMultiLayerRecords
                 from tests.mistral5._helpers import Mistral5SpeculativeState
@@ -558,7 +558,6 @@ def _tp2_live_worker(
                     dec_pre = None
                     dec_dec = None
                     dec_ver = None
-                    emb_rt = None
                     emb_rt = create_all_gather_runtime(
                         dist.group.WORLD,
                         device,
