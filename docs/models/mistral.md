@@ -229,6 +229,16 @@ default checkpoint preparation.
   not require `--no-context-parallel`. `--mtp-local-window` is not supported
   with `--packed-prefill` (use `--mtp-overlay` without `--mtp-local-window` for
   packed prefill with `GlobalKVTap`).
+- **Training an overlay:** `scripts/train_mistral5_mtp_overlay.py` fine-tunes
+  the Nano draft layer on token ids collected from a running server. It trains
+  the layer on its own rollouts up to `--depth` (default 7), because the
+  checkpoint layer degrades after about three chained drafts. The input
+  projection, `attention_norm`, `wk`, `wv`, the DSA indexer, and the routed
+  experts stay frozen, so the draft KV and index caches keep their meaning and
+  no `GlobalKVTap` tensors are written. The reported tokens per round follow the
+  rounds of a held-out sequence. An average over all positions overstates
+  acceptance, because rounds start more often at hard positions. CPU tests live
+  in `tests/mistral5/test_mtp_overlay_training.py`.
 - **Qualification and reproduction:** CPU planning, validation, manifest,
   contract, and snapshot checks plus SM120 Layer-2 CUDA kernel, rollback, and
   `CUDAGraph` scratch-poisoning parity tests live in
