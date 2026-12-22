@@ -4,9 +4,9 @@
 
 """SM120/SM121 3-kernel PDL decode chain for hyperconnection combine-norm-down-silu-gate.
 
-For decode capacities up to 64 tokens (default heuristic caps: 1..32 on SM120,
-1..64 on SM121; preparation-time ``DECODE_COMBINE_MIX_PDL_CONTRACT`` supports
-1..64 on any SM120+ device), executes three PDL-overlapped CuTe DSL kernels
+For decode capacities up to 64 tokens on SM120 and SM121 (preparation-time
+``DECODE_COMBINE_MIX_PDL_CONTRACT`` also supports 1..64 on any SM120+ device),
+executes three PDL-overlapped CuTe DSL kernels
 with early HBM weight prefetching before ``griddepcontrol.wait``:
 
 1. ``CombineNormMlpPdl``: residual injection (optionally fused with MoE
@@ -78,7 +78,7 @@ from b12x.preparation import (
 
 _LANES = 32
 _MAX_DECODE_TOKENS = 32
-_MAX_DECODE_TOKENS_SM121 = 64
+_MAX_DECODE_TOKENS_SM12X = 64
 _MAX_DECODE_TOKENS_TUNABLE = 64
 _MIN_TUNABLE_HIDDEN_SIZE = 1024
 _MAX_TUNABLE_HIDDEN_SIZE = 4096
@@ -87,13 +87,11 @@ _MAX_TUNABLE_HIDDEN_SIZE = 4096
 def decode_combine_mix_pdl_max_tokens(device: torch.device) -> int:
     """Default heuristic token cap for the 3-stage PDL combine+mix path.
 
-    Preserves the qualified SM121 cap (64) and conservative SM120 cap (32) for
-    untuned / ``--autotune-effort off`` callers. Preparation-time tuning via
-    ``DECODE_COMBINE_MIX_PDL_CONTRACT`` supports up to 64 tokens on any SM120+
-    device.
+    SM120 and SM121 support up to 64 decode tokens via ``DownDsmem16Pdl`` and
+    widened ``GateNoSyncPdl``. Other targets retain the 32-token default cap.
     """
-    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
-        return _MAX_DECODE_TOKENS_SM121
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)):
+        return _MAX_DECODE_TOKENS_SM12X
     return _MAX_DECODE_TOKENS
 
 

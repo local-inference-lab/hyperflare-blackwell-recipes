@@ -133,8 +133,8 @@ def _pytorch_reference(
 @torch.inference_mode()
 def test_decode_combine_mix_pdl_parity(hidden_size, lowrank, tokens, fuse_mlp, has_next_injection):
     _requires_sm120()
-    if tokens > 32 and torch.cuda.get_device_capability(0) != (12, 1):
-        pytest.skip("M=33..64 PDL decode combine+mix is SM121-scoped")
+    if tokens > 32 and torch.cuda.get_device_capability(0) not in ((12, 0), (12, 1)):
+        pytest.skip("M=33..64 PDL decode combine+mix is SM120/SM121-scoped")
     device = torch.device("cuda", 0)
     k = 4 * hidden_size
     g = torch.Generator(device=device).manual_seed(tokens * 97 + hidden_size + int(fuse_mlp) * 7)
@@ -184,8 +184,8 @@ def test_prepared_hyperconnection_decode_pdl_matches_unfused_and_captures_graph(
     tokens, fuse_mlp, has_next_injection
 ):
     _requires_sm120()
-    if tokens > 32 and torch.cuda.get_device_capability(0) != (12, 1):
-        pytest.skip("M=33..64 PDL decode combine+mix is SM121-scoped")
+    if tokens > 32 and torch.cuda.get_device_capability(0) not in ((12, 0), (12, 1)):
+        pytest.skip("M=33..64 PDL decode combine+mix is SM120/SM121-scoped")
     device = torch.device("cuda", 0)
     first_mod = _make_hc_module(2560, 320, has_inject=True, device=device, seed=101)
     second_mod = _make_hc_module(2560, 320, has_inject=has_next_injection, device=device, seed=202)
@@ -342,7 +342,7 @@ def test_combine_norm_mlp_pdl_waits_before_global_access_and_dependent_launch():
     assert ni_on is not None and ni_off is not None
     assert torch.equal(ni_on.view(torch.uint16), ni_off.view(torch.uint16))
 
-    if torch.cuda.get_device_capability(device) == (12, 1):
+    if torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)):
         spec40_on = hc_pdl.DecodeCombineMixPdlSpec(
             tokens=40, hidden_size=2560, lowrank=320,
             has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=True,

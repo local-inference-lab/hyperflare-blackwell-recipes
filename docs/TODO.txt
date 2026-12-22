@@ -639,17 +639,17 @@
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
 
-[ ] Run discrete SM120 and SM103 non-regression checks for the `M=33..64` PDL
-    decode hyperconnection wiring (`DownDsmem16Pdl` and widened `GateNoSyncPdl`
-    in `hyperconnection_decode_pdl.py`, wired in `qwen38/decoder.py` and
-    `qwen38/mtp.py`): verify SM120 retains the `M <= 32` cap (`_MAX_DECODE_TOKENS`)
-    across the 32->33 boundary and SM103 keeps the PDL path disengaged via
-    `supports_decode_combine_mix_pdl` (`major < 12`), using the pre-existing
-    combine-norm/tiled route. SM121 GB10 exported-core qualification
-    (`qwen3.8-flash` TP2 with DFlash2 exercising `M=48` and `M=64` via
-    `ignition export` and live `flare run`, plus `M=1..64` CUDA parity tests)
-    is complete; see `docs/models/qwen38.md`. Close once both SM120 and SM103
-    hardware non-regression checks pass.
+[ ] Run isolated SM120 (TP1/TP>1 and classic MTP) exported-core serving and
+    SM103 non-regression checks for `M=33..64` PDL decode hyperconnections
+    (`DownDsmem16Pdl` and widened `GateNoSyncPdl` in
+    `hyperconnection_decode_pdl.py`, wired in `qwen38/decoder.py` and
+    `qwen38/mtp.py`): verify isolated SM120 `ignition export` + `flare run`
+    parity at `M=48` and `M=64` across TP1/TP>1 and verify SM103 keeps the PDL
+    path disengaged via `supports_decode_combine_mix_pdl` (`major < 12`).
+    SM121 GB10 exported-core qualification (`qwen3.8-flash` TP2 DFlash2) and
+    SM120 RTX 5090 `M=1..64` CUDA parity, PDL determinism, and `CUDAGraph`
+    tests are complete; see `docs/models/qwen38.md`. Close once isolated SM120
+    TP1/TP>1 serving and SM103 hardware non-regression checks pass.
 
 [ ] Qualify `DECODE_COMBINE_MIX_PDL_CONTRACT` (`flare.hyperconnection_decode_pdl`
     in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`) on physical

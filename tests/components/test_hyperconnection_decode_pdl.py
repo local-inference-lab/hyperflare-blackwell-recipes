@@ -38,7 +38,7 @@ class _FakeCudaTensor:
     "cap,expected_max",
     [
         ((12, 1), 64),
-        ((12, 0), 32),
+        ((12, 0), 64),
         ((10, 3), 32),
     ],
 )
@@ -55,28 +55,19 @@ def test_supports_decode_combine_mix_pdl_bounds(monkeypatch, hidden_size, lowran
     cuda_dev = torch.device("cuda:0")
     monkeypatch.setattr(pdl, "get_active_sm_count", lambda _dev: 48)
 
-    # SM121: supports 1..64, rejects 0 and 65.
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
-    for tokens in (1, 32, 33, 40, 48, 64):
+    # SM120 and SM121: support 1..64, reject 0, 65, and mismatched token counts.
+    for cap in ((12, 1), (12, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        for tokens in (1, 32, 33, 40, 48, 64):
+            assert pdl.supports_decode_combine_mix_pdl(
+                tokens, tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
+            ) is True
+        for bad_tokens in (0, 65):
+            assert pdl.supports_decode_combine_mix_pdl(
+                bad_tokens, bad_tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
+            ) is False
         assert pdl.supports_decode_combine_mix_pdl(
-            tokens, tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
-        ) is True
-    for bad_tokens in (0, 65):
-        assert pdl.supports_decode_combine_mix_pdl(
-            bad_tokens, bad_tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
-        ) is False
-    assert pdl.supports_decode_combine_mix_pdl(
-        40, 32, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
-    ) is False
-
-    # SM120: remains capped at 1..32, rejects 33..64.
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    assert pdl.supports_decode_combine_mix_pdl(
-        32, 32, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
-    ) is True
-    for sm121_only_tokens in (33, 40, 64):
-        assert pdl.supports_decode_combine_mix_pdl(
-            sm121_only_tokens, sm121_only_tokens, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
+            40, 32, hidden_size, lowrank, w_down, w_up, cuda_dev, has_next_injection=True
         ) is False
 
     # SM103 and CPU remain rejected.
@@ -92,10 +83,11 @@ def test_supports_decode_combine_mix_pdl_bounds(monkeypatch, hidden_size, lowran
 @pytest.mark.parametrize(
     "cap,bad_tokens",
     [
-        ((12, 0), 33),
-        ((12, 0), 40),
+        ((12, 0), 0),
+        ((12, 0), 65),
         ((12, 1), 0),
         ((12, 1), 65),
+        ((12, 2), 33),
     ],
 )
 def test_warmup_decode_combine_mix_pdl_rejects_above_arch_cap(monkeypatch, cap, bad_tokens):
@@ -119,7 +111,9 @@ def test_warmup_decode_combine_mix_pdl_rejects_above_arch_cap(monkeypatch, cap, 
         ((12, 1), 64, True),
         ((12, 1), 65, False),
         ((12, 0), 32, True),
-        ((12, 0), 40, False),
+        ((12, 0), 40, True),
+        ((12, 0), 64, True),
+        ((12, 0), 65, False),
     ],
 )
 def test_qwen38_decoder_and_mtp_wire_decode_combine_mix_arch_cap(monkeypatch, cap, tokens, expected_allow):
@@ -338,19 +332,11 @@ def test_qwen38_decoder_and_mtp_wire_decode_combine_mix_arch_cap(monkeypatch, ca
     assert mtp_calls[0]["allow_combine_mix"] is expected_allow
 
 
-def test_get_compiled_rejects_m_over_32_on_non_sm121(monkeypatch):
-    """Defense-in-depth: direct _get_compiled rejects M>32 on non-SM121 devices."""
-    import contextlib
+def test_get_compiled_rejects_above_arch_cap(monkeypatch):
+    """Defense-in-depth: direct _get_compiled enforces the per-architecture token cap."""
     from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
 
     monkeypatch.setattr(hc_pdl, "decode_combine_mix_pdl_max_tokens", lambda _d: 32)
-    monkeypatch.setattr(torch.cuda, "device", lambda _idx: contextlib.nullcontext())
-    # Pre-populate the combine_norm cache entry so _get_compiled reaches the Down branch.
-    key_cn = ("cn", 0, 2560, False, False)
-    monkeypatch.setitem(hc_pdl._CACHE, key_cn, object())
-    monkeypatch.delitem(
-        hc_pdl._CACHE, ("dn", 0, 10240, 320, True, False, 40, False), raising=False
-    )
     with pytest.raises(ValueError, match="at most 32 tokens"):
         hc_pdl._get_compiled(
             device=torch.device("cuda", 0),
