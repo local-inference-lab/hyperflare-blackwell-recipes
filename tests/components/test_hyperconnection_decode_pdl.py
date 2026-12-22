@@ -1040,24 +1040,25 @@ def test_device_identity_and_warmup_fail_closed_on_zero_sm_and_non_sm120(monkeyp
 def test_combine_norm_steer_pdl_smem_and_cache_keys_on_cpu():
     for warps in (4, 8, 10):
         for rank in (1, 2, 3):
-            kernel = pdl.CombineNormSteerPdl(2560, 4, steer_rank=rank, steer_oblique=True, warps=warps)
+            kernel = pdl.CombineNormMlpPdl(2560, 4, fuse_mlp=False, steer_rank=rank, steer_oblique=True, warps=warps)
             assert kernel._warp_slots == max(8, warps)
             assert kernel._red_slots == rank * max(8, warps)
             smem_cls = kernel._smem_cls()
             assert smem_cls is not None
     keys = {
-        pdl._cn_steer_cache_key(0, 2048, r, ob, True, w)
+        pdl._cn_cache_key(0, 2048, False, True, w, steer_rank=r, steer_oblique=ob)
         for r in (1, 2, 3)
         for ob in (False, True)
         for w in (8, 10)
     }
     assert len(keys) == 12
+    assert pdl._cn_cache_key(0, 2048, False, True, 8) == ("cn", 0, 2048, False, True, 8)
 
 
 def test_decode_combine_mix_pdl_steering_validation(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     dev = torch.device("cuda:0")
-    for bad_rank in (-1, 4):
+    for bad_rank in (-1, 4, True, False):
         with pytest.raises(ValueError, match="steer_rank"):
             pdl.warmup_decode_combine_mix_pdl(
                 tokens=8, hidden_size=2048, lowrank=256, has_next_injection=True,
@@ -1228,14 +1229,54 @@ def test_qwen38_decoder_dispatches_fused_steering_and_skips_steer_attention(monk
     assert seen_fused[0][0] is sb and seen_fused[0][1] is None and seen_fused[0][2] is svec
     assert seen_fused[0][3].shape == (dec.tokens, 1)
 
-    # _cached_fused_steering_tensors caches per (sidecar, layer) across decoders.
+    # _cached_fused_steering_tensors caches per (sidecar, layer) and records NumericStorage
+    # on every newly allocated persistent_copy buffer (both vector-strength and scalar-strength).
     from ignition.preparation import persistent as persistent_mod
+    from ignition.preparation.tensor_metadata import NumericStorage
+
     monkeypatch.setattr(persistent_mod, "persistent_copy", lambda t: t.clone())
     sidecar = SteeringSidecar(
-        layers={0: LayerSteering(strength=torch.tensor([1.0, 0.5], dtype=torch.bfloat16), basis=torch.ones((2, hidden_size), dtype=torch.float32))},
+        layers={
+            0: LayerSteering(
+                strength=torch.tensor([1.0, 0.5], dtype=torch.bfloat16),
+                basis=torch.ones((2, hidden_size), dtype=torch.bfloat16),
+                read_basis=torch.ones((2, hidden_size), dtype=torch.bfloat16),
+            ),
+            1: LayerSteering(
+                strength=0.75,
+                basis=torch.ones((2, hidden_size), dtype=torch.float32),
+            ),
+        },
         sha256=b"0" * 32,
     )
-    first = qwen_decoder._cached_fused_steering_tensors(sidecar, 0, 2)
-    second = qwen_decoder._cached_fused_steering_tensors(sidecar, 0, 2)
-    assert first is second
-    assert first[2].dtype == torch.float32 and first[2].tolist() == [1.0, 0.5]
+    with NumericStorage() as numeric:
+        first = qwen_decoder._cached_fused_steering_tensors(sidecar, 0, 2)
+        second = qwen_decoder._cached_fused_steering_tensors(sidecar, 0, 2)
+        assert first is second
+        assert first[2].dtype == torch.float32 and first[2].tolist() == [1.0, 0.5]
+        for buf in first:
+            assert buf is not None and buf.untyped_storage()._cdata in numeric.entries
+        scalar_entry = qwen_decoder._cached_fused_steering_tensors(sidecar, 1, 2)
+        assert scalar_entry[2].dtype == torch.float32 and scalar_entry[2].tolist() == [0.75, 0.75]
+        assert scalar_entry[2].untyped_storage()._cdata in numeric.entries
+
+
+def test_qwen38_decoder_skips_fused_steering_for_zero_scalar_strength():
+    from hyperflare_recipes.recipes.qwen38.decoder import _fused_steering_spec
+    from hyperflare_recipes.recipes.qwen38.steering import LayerSteering
+
+    hidden_size = 2048
+    zero_scalar = LayerSteering(strength=0.0, basis=torch.zeros((2, hidden_size), dtype=torch.float32))
+    nonzero_scalar = LayerSteering(
+        strength=0.5,
+        basis=torch.ones((2, hidden_size), dtype=torch.float32),
+        read_basis=torch.ones((2, hidden_size), dtype=torch.float32),
+    )
+    zero_tensor = LayerSteering(
+        strength=torch.zeros((2,), dtype=torch.float32),
+        basis=torch.ones((2, hidden_size), dtype=torch.float32),
+    )
+    assert _fused_steering_spec(None, hidden_size) == (0, False)
+    assert _fused_steering_spec(zero_scalar, hidden_size) == (0, False)
+    assert _fused_steering_spec(nonzero_scalar, hidden_size) == (2, True)
+    assert _fused_steering_spec(zero_tensor, hidden_size) == (2, False)

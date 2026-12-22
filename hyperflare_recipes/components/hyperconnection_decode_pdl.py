@@ -9,8 +9,8 @@ For decode capacities up to 64 tokens (default heuristic caps: 1..32 on SM120,
 1..64 on any SM120+ device), executes three PDL-overlapped CuTe DSL kernels
 with early HBM weight prefetching before ``griddepcontrol.wait``:
 
-1. ``CombineNormMlpPdl`` (or ``CombineNormSteerPdl`` when inline Schema-v2
-   attention steering is enabled): residual injection (optionally fused with
+1. ``CombineNormMlpPdl`` (with optional inline Schema-v2 attention steering
+   when ``steer_rank in (1, 2, 3)``): residual injection (optionally fused with
    MoE ``routed + shared_proj * sigmoid(shared_gate)`` or rank-1..3 orthogonal
    / oblique subspace steering) and grouped RMSNorm, with tunable CTA warp
    count (for example, 8 warps = 2 passes vs 10 warps = 1 pass at
@@ -181,6 +181,8 @@ def _flat(p: cute.Pointer):
 
 
 class CombineNormMlpPdl:
+    """Residual combine + optional MLP/Schema-v2 steering fusion + grouped RMSNorm with PDL."""
+
     def __init__(
         self,
         hidden_size: int = 2560,
@@ -188,23 +190,31 @@ class CombineNormMlpPdl:
         fuse_mlp: bool = False,
         use_pdl: bool = True,
         warps: int = 8,
+        steer_rank: int = 0,
+        steer_oblique: bool = False,
     ):
-        assert hidden_size % 8 == 0 and hidden_size // 8 <= 512
+        assert hidden_size % 8 == 0 and hidden_size // 8 <= 512 and streams == 4
+        assert type(steer_rank) is int and steer_rank in (0, 1, 2, 3)
+        assert not (fuse_mlp and steer_rank > 0)
         assert 1 <= warps <= 16
         self.hidden_size = int(hidden_size)
-        self.packs = self.hidden_size // 8
-        self.warps = int(warps)
-        self.threads = self.warps * _LANES
-        self.iters = (self.packs + self.threads - 1) // self.threads
-        self._red_slots = max(8, self.warps)
         self.streams = int(streams)
         self.fuse_mlp = bool(fuse_mlp)
+        self.steer_rank = steer_rank
+        self.steer_oblique = bool(steer_oblique) if steer_rank > 0 else False
+        self.warps = int(warps)
+        self.threads = self.warps * _LANES
+        self.packs = self.hidden_size // 8
+        self.iters = (self.packs + self.threads - 1) // self.threads
+        self._warp_slots = max(8, self.warps)
+        self._red_slots = max(1, self.steer_rank) * self._warp_slots
         self.use_pdl = bool(use_pdl)
 
     def _smem_cls(self):
         class S:
             pass
 
+        # Up to max(1, steer_rank) x max(8, warps) FP32 slots; reused for RMSNorm.
         S.__annotations__ = {
             "red": cute.struct.Align[cute.struct.MemRange[Float32, self._red_slots], 16]
         }
@@ -219,6 +229,10 @@ class CombineNormMlpPdl:
         shared_gate: cute.Pointer,
         inj_logits: cute.Pointer,
         norm_gain: cute.Pointer,
+        steer_basis: cute.Pointer,
+        steer_read_basis: cute.Pointer,
+        steer_strength: cute.Pointer,
+        steer_token_scale: cute.Pointer,
         combined: cute.Pointer,
         normalized: cute.Pointer,
         eps: Float32,
@@ -228,8 +242,21 @@ class CombineNormMlpPdl:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            state, block_out, shared_proj, shared_gate, inj_logits, norm_gain,
-            combined, normalized, eps, inj_stride, sg_stride,
+            state,
+            block_out,
+            shared_proj,
+            shared_gate,
+            inj_logits,
+            norm_gain,
+            steer_basis,
+            steer_read_basis,
+            steer_strength,
+            steer_token_scale,
+            combined,
+            normalized,
+            eps,
+            inj_stride,
+            sg_stride,
         ).launch(
             grid=(rows, self.streams, 1),
             block=(self.threads, 1, 1),
@@ -246,6 +273,10 @@ class CombineNormMlpPdl:
         shared_gate: cute.Pointer,
         inj_logits: cute.Pointer,
         norm_gain: cute.Pointer,
+        steer_basis: cute.Pointer,
+        steer_read_basis: cute.Pointer,
+        steer_strength: cute.Pointer,
+        steer_token_scale: cute.Pointer,
         combined: cute.Pointer,
         normalized: cute.Pointer,
         eps: Float32,
@@ -271,13 +302,18 @@ class CombineNormMlpPdl:
         sg_t = _flat(shared_gate)
         scale = Float32(0.0)
         sg = Float32(0.0)
+        ts = Float32(0.0)
         if lane == Int32(0):
             scale = Float32(2.0) * _sigmoid(Float32(inj_t[Int64(tok) * inj_stride + Int64(s)]) * Float32(0.25))
             if cutlass.const_expr(self.fuse_mlp):
                 sg = Float32(BFloat16(_sigmoid(Float32(sg_t[Int64(tok) * sg_stride]))))
+            if cutlass.const_expr(self.steer_rank > 0):
+                ts = Float32(_flat(steer_token_scale)[Int64(tok)])
         scale = Float32(cute.arch.shuffle_sync(scale, Int32(0)))
         if cutlass.const_expr(self.fuse_mlp):
             sg = Float32(cute.arch.shuffle_sync(sg, Int32(0)))
+        if cutlass.const_expr(self.steer_rank > 0):
+            ts = Float32(cute.arch.shuffle_sync(ts, Int32(0)))
 
         row_off = (Int64(tok) * Int64(self.streams) + Int64(s)) * Int64(self.hidden_size * 2)
         blk_off = Int64(tok) * Int64(self.hidden_size * 2)
@@ -285,260 +321,103 @@ class CombineNormMlpPdl:
 
         vals = cute.make_rmem_tensor((self.iters, 8), Float32)
         sq = Float32(0.0)
-        for it in cutlass.range_constexpr(self.iters):
-            pack = tid + Int32(it * self.threads)
-            if pack < Int32(self.packs):
-                boff = Int64(pack) * Int64(16)
-                st_w = ld_global_v4_u32(Int64(state.toint()) + row_off + boff)
-                bl_w = ld_global_v4_u32(Int64(block_out.toint()) + blk_off + boff)
-                if cutlass.const_expr(self.fuse_mlp):
-                    sh_w = ld_global_v4_u32(Int64(shared_proj.toint()) + blk_off + boff)
-                comb_w = cute.make_rmem_tensor((4,), Uint32)
-                for w in cutlass.range_constexpr(4):
-                    s0, s1 = bfloat2_to_float2_scaled(st_w[w], Float32(1.0))
-                    b0, b1 = bfloat2_to_float2_scaled(bl_w[w], Float32(1.0))
-                    if cutlass.const_expr(self.fuse_mlp):
-                        p0, p1 = bfloat2_to_float2_scaled(sh_w[w], Float32(1.0))
-                        b0 = Float32(BFloat16(b0 + Float32(BFloat16(p0 * sg))))
-                        b1 = Float32(BFloat16(b1 + Float32(BFloat16(p1 * sg))))
-                    cw = pack_f32x2_to_bfloat2(s0 + scale * b0, s1 + scale * b1)
-                    comb_w[w] = cw
-                    c0, c1 = bfloat2_to_float2_scaled(cw, Float32(1.0))
-                    vals[it, w * 2] = c0
-                    vals[it, w * 2 + 1] = c1
-                    sq += c0 * c0 + c1 * c1
-                st_global_v4_u32(Int64(combined.toint()) + row_off + boff, comb_w[0], comb_w[1], comb_w[2], comb_w[3])
-
-        wsq = warp_reduce(sq, _add)
-        if lane == Int32(0):
-            smem_red[warp] = wsq
-        cute.arch.sync_threads()
-        total = Float32(0.0)
-        for ww in cutlass.range_constexpr(self.warps):
-            total += smem_red[ww]
-        inv_rms = cute.math.rsqrt(total / Float32(self.hidden_size) + eps, fastmath=True)
-
-        for it in cutlass.range_constexpr(self.iters):
-            pack = tid + Int32(it * self.threads)
-            if pack < Int32(self.packs):
-                boff = Int64(pack) * Int64(16)
-                g0 = ld_global_nc_v4_u32(Int64(norm_gain.toint()) + wt_off + boff * Int64(2))
-                g1 = ld_global_nc_v4_u32(Int64(norm_gain.toint()) + wt_off + boff * Int64(2) + Int64(16))
-                gs = (
-                    u32_as_f32(g0[0]), u32_as_f32(g0[1]), u32_as_f32(g0[2]), u32_as_f32(g0[3]),
-                    u32_as_f32(g1[0]), u32_as_f32(g1[1]), u32_as_f32(g1[2]), u32_as_f32(g1[3]),
-                )
-                nw = cute.make_rmem_tensor((4,), Uint32)
-                for w in cutlass.range_constexpr(4):
-                    nw[w] = pack_f32x2_to_bfloat2(
-                        vals[it, w * 2] * inv_rms * gs[w * 2],
-                        vals[it, w * 2 + 1] * inv_rms * gs[w * 2 + 1],
-                    )
-                st_global_v4_u32(Int64(normalized.toint()) + row_off + boff, nw[0], nw[1], nw[2], nw[3])
-
-
-class CombineNormSteerPdl:
-    """Inline Schema-v2 subspace steering + residual combine + grouped RMSNorm with PDL."""
-
-    def __init__(
-        self,
-        hidden_size: int = 2560,
-        streams: int = 4,
-        steer_rank: int = 1,
-        steer_oblique: bool = False,
-        use_pdl: bool = True,
-        warps: int = 8,
-    ):
-        assert hidden_size % 8 == 0 and hidden_size // 8 <= 512 and streams == 4
-        assert steer_rank in (1, 2, 3)
-        assert 1 <= warps <= 16
-        self.hidden_size = int(hidden_size)
-        self.streams = int(streams)
-        self.steer_rank = int(steer_rank)
-        self.steer_oblique = bool(steer_oblique)
-        self.warps = int(warps)
-        self.threads = self.warps * _LANES
-        self.packs = self.hidden_size // 8
-        self.iters = (self.packs + self.threads - 1) // self.threads
-        self._warp_slots = max(8, self.warps)
-        self._red_slots = self.steer_rank * self._warp_slots
-        self.use_pdl = bool(use_pdl)
-
-    def _smem_cls(self):
-        class S:
-            pass
-
-        # Up to steer_rank x warps FP32 slots in one barrier, reused for RMSNorm.
-        S.__annotations__ = {
-            "red": cute.struct.Align[cute.struct.MemRange[Float32, self._red_slots], 16]
-        }
-        return cute.struct(S)
-
-    @cute.jit
-    def __call__(
-        self,
-        state: cute.Pointer,
-        block_out: cute.Pointer,
-        inj_logits: cute.Pointer,
-        norm_gain: cute.Pointer,
-        steer_basis: cute.Pointer,
-        steer_read_basis: cute.Pointer,
-        steer_strength: cute.Pointer,
-        steer_token_scale: cute.Pointer,
-        combined: cute.Pointer,
-        normalized: cute.Pointer,
-        eps: Float32,
-        rows: Int32,
-        inj_stride: Int64,
-        stream: cuda.CUstream,
-    ):
-        self.kernel(
-            state,
-            block_out,
-            inj_logits,
-            norm_gain,
-            steer_basis,
-            steer_read_basis,
-            steer_strength,
-            steer_token_scale,
-            combined,
-            normalized,
-            eps,
-            inj_stride,
-        ).launch(
-            grid=(rows, self.streams, 1),
-            block=(self.threads, 1, 1),
-            use_pdl=self.use_pdl,
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        state: cute.Pointer,
-        block_out: cute.Pointer,
-        inj_logits: cute.Pointer,
-        norm_gain: cute.Pointer,
-        steer_basis: cute.Pointer,
-        steer_read_basis: cute.Pointer,
-        steer_strength: cute.Pointer,
-        steer_token_scale: cute.Pointer,
-        combined: cute.Pointer,
-        normalized: cute.Pointer,
-        eps: Float32,
-        inj_stride: Int64,
-    ):
-        if cutlass.const_expr(self.use_pdl):
-            _pdl_wait()
-            _pdl_launch()
-
-        tok_x, s_x, _ = cute.arch.block_idx()
-        tid_x, _, _ = cute.arch.thread_idx()
-        tok = Int32(tok_x)
-        s = Int32(s_x)
-        tid = Int32(tid_x)
-        warp = tid // _LANES
-        lane = tid % _LANES
-
-        storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
-        smem_red = storage.red.get_tensor(cute.make_layout((self._red_slots,)))
-
-        inj_t = _flat(inj_logits)
-        ts_t = _flat(steer_token_scale)
-        str_t = _flat(steer_strength)
-        scale = Float32(0.0)
-        ts = Float32(0.0)
-        if lane == Int32(0):
-            scale = Float32(2.0) * _sigmoid(Float32(inj_t[Int64(tok) * inj_stride + Int64(s)]) * Float32(0.25))
-            ts = Float32(ts_t[Int64(tok)])
-        scale = Float32(cute.arch.shuffle_sync(scale, Int32(0)))
-        ts = Float32(cute.arch.shuffle_sync(ts, Int32(0)))
-
-        row_off = (Int64(tok) * Int64(self.streams) + Int64(s)) * Int64(self.hidden_size * 2)
-        blk_off = Int64(tok) * Int64(self.hidden_size * 2)
-        wt_off = Int64(s) * Int64(self.hidden_size * 4)
-        basis_stride = Int64(self.hidden_size * 4)
-
-        b_vals = cute.make_rmem_tensor((self.iters, 8), Float32)
-        for it in cutlass.range_constexpr(self.iters):
-            pack = tid + Int32(it * self.threads)
-            if pack < Int32(self.packs):
-                boff = Int64(pack) * Int64(16)
-                bl_w = ld_global_v4_u32(Int64(block_out.toint()) + blk_off + boff)
-                for w in cutlass.range_constexpr(4):
-                    b0, b1 = bfloat2_to_float2_scaled(bl_w[w], Float32(1.0))
-                    b_vals[it, w * 2] = b0
-                    b_vals[it, w * 2 + 1] = b1
-            else:
-                for i in cutlass.range_constexpr(8):
-                    b_vals[it, i] = Float32(0.0)
-
-        if ts != Float32(0.0):
-            rb_ptr = steer_read_basis if cutlass.const_expr(self.steer_oblique) else steer_basis
-            for r in cutlass.range_constexpr(self.steer_rank):
-                dot_r = Float32(0.0)
-                r_off = Int64(r) * basis_stride
-                for it in cutlass.range_constexpr(self.iters):
-                    pack = tid + Int32(it * self.threads)
-                    if pack < Int32(self.packs):
-                        boff = Int64(pack) * Int64(16)
-                        rb0 = ld_global_nc_v4_u32(Int64(rb_ptr.toint()) + r_off + boff * Int64(2))
-                        rb1 = ld_global_nc_v4_u32(Int64(rb_ptr.toint()) + r_off + boff * Int64(2) + Int64(16))
-                        rbs = (
-                            u32_as_f32(rb0[0]), u32_as_f32(rb0[1]), u32_as_f32(rb0[2]), u32_as_f32(rb0[3]),
-                            u32_as_f32(rb1[0]), u32_as_f32(rb1[1]), u32_as_f32(rb1[2]), u32_as_f32(rb1[3]),
-                        )
-                        for i in cutlass.range_constexpr(8):
-                            dot_r += b_vals[it, i] * rbs[i]
-                wdot = warp_reduce(dot_r, _add)
-                if lane == Int32(0):
-                    smem_red[Int32(r * self._warp_slots) + warp] = wdot
-            cute.arch.sync_threads()
-            alphas = cute.make_rmem_tensor((self.steer_rank,), Float32)
-            for r in cutlass.range_constexpr(self.steer_rank):
-                tot_r = Float32(0.0)
-                for ww in cutlass.range_constexpr(self.warps):
-                    tot_r += smem_red[Int32(r * self._warp_slots) + Int32(ww)]
-                st_r = Float32(str_t[Int64(r)])
-                alphas[r] = tot_r * ts * st_r
+        if cutlass.const_expr(self.steer_rank > 0):
+            str_t = _flat(steer_strength)
+            b_vals = cute.make_rmem_tensor((self.iters, 8), Float32)
             for it in cutlass.range_constexpr(self.iters):
                 pack = tid + Int32(it * self.threads)
                 if pack < Int32(self.packs):
                     boff = Int64(pack) * Int64(16)
-                    for r in cutlass.range_constexpr(self.steer_rank):
-                        r_off = Int64(r) * basis_stride
-                        wb0 = ld_global_nc_v4_u32(Int64(steer_basis.toint()) + r_off + boff * Int64(2))
-                        wb1 = ld_global_nc_v4_u32(Int64(steer_basis.toint()) + r_off + boff * Int64(2) + Int64(16))
-                        wbs = (
-                            u32_as_f32(wb0[0]), u32_as_f32(wb0[1]), u32_as_f32(wb0[2]), u32_as_f32(wb0[3]),
-                            u32_as_f32(wb1[0]), u32_as_f32(wb1[1]), u32_as_f32(wb1[2]), u32_as_f32(wb1[3]),
-                        )
-                        a_r = alphas[r]
+                    bl_w = ld_global_v4_u32(Int64(block_out.toint()) + blk_off + boff)
+                    for w in cutlass.range_constexpr(4):
+                        b0, b1 = bfloat2_to_float2_scaled(bl_w[w], Float32(1.0))
+                        b_vals[it, w * 2] = b0
+                        b_vals[it, w * 2 + 1] = b1
+            if ts != Float32(0.0):
+                basis_stride = Int64(self.hidden_size * 4)
+                rb_ptr = steer_read_basis if cutlass.const_expr(self.steer_oblique) else steer_basis
+                for r in cutlass.range_constexpr(self.steer_rank):
+                    dot_r = Float32(0.0)
+                    r_off = Int64(r) * basis_stride
+                    for it in cutlass.range_constexpr(self.iters):
+                        pack = tid + Int32(it * self.threads)
+                        if pack < Int32(self.packs):
+                            boff = Int64(pack) * Int64(16)
+                            rb0 = ld_global_nc_v4_u32(Int64(rb_ptr.toint()) + r_off + boff * Int64(2))
+                            rb1 = ld_global_nc_v4_u32(Int64(rb_ptr.toint()) + r_off + boff * Int64(2) + Int64(16))
+                            rbs = (
+                                u32_as_f32(rb0[0]), u32_as_f32(rb0[1]), u32_as_f32(rb0[2]), u32_as_f32(rb0[3]),
+                                u32_as_f32(rb1[0]), u32_as_f32(rb1[1]), u32_as_f32(rb1[2]), u32_as_f32(rb1[3]),
+                            )
+                            for i in cutlass.range_constexpr(8):
+                                dot_r += b_vals[it, i] * rbs[i]
+                    wdot = warp_reduce(dot_r, _add)
+                    if lane == Int32(0):
+                        smem_red[Int32(r * self._warp_slots) + warp] = wdot
+                cute.arch.sync_threads()
+                alphas = cute.make_rmem_tensor((self.steer_rank,), Float32)
+                for r in cutlass.range_constexpr(self.steer_rank):
+                    tot_r = Float32(0.0)
+                    for ww in cutlass.range_constexpr(self.warps):
+                        tot_r += smem_red[Int32(r * self._warp_slots) + Int32(ww)]
+                    alphas[r] = tot_r * ts * Float32(str_t[Int64(r)])
+                for it in cutlass.range_constexpr(self.iters):
+                    pack = tid + Int32(it * self.threads)
+                    if pack < Int32(self.packs):
+                        boff = Int64(pack) * Int64(16)
+                        for r in cutlass.range_constexpr(self.steer_rank):
+                            r_off = Int64(r) * basis_stride
+                            wb0 = ld_global_nc_v4_u32(Int64(steer_basis.toint()) + r_off + boff * Int64(2))
+                            wb1 = ld_global_nc_v4_u32(Int64(steer_basis.toint()) + r_off + boff * Int64(2) + Int64(16))
+                            wbs = (
+                                u32_as_f32(wb0[0]), u32_as_f32(wb0[1]), u32_as_f32(wb0[2]), u32_as_f32(wb0[3]),
+                                u32_as_f32(wb1[0]), u32_as_f32(wb1[1]), u32_as_f32(wb1[2]), u32_as_f32(wb1[3]),
+                            )
+                            a_r = alphas[r]
+                            for i in cutlass.range_constexpr(8):
+                                b_vals[it, i] = b_vals[it, i] - a_r * wbs[i]
                         for i in cutlass.range_constexpr(8):
-                            b_vals[it, i] = b_vals[it, i] - a_r * wbs[i]
-                    for i in cutlass.range_constexpr(8):
-                        b_vals[it, i] = Float32(BFloat16(b_vals[it, i]))
-            cute.arch.sync_threads()
-
-        vals = cute.make_rmem_tensor((self.iters, 8), Float32)
-        sq = Float32(0.0)
-        for it in cutlass.range_constexpr(self.iters):
-            pack = tid + Int32(it * self.threads)
-            if pack < Int32(self.packs):
-                boff = Int64(pack) * Int64(16)
-                st_w = ld_global_v4_u32(Int64(state.toint()) + row_off + boff)
-                comb_w = cute.make_rmem_tensor((4,), Uint32)
-                for w in cutlass.range_constexpr(4):
-                    s0, s1 = bfloat2_to_float2_scaled(st_w[w], Float32(1.0))
-                    b0 = b_vals[it, w * 2]
-                    b1 = b_vals[it, w * 2 + 1]
-                    cw = pack_f32x2_to_bfloat2(s0 + scale * b0, s1 + scale * b1)
-                    comb_w[w] = cw
-                    c0, c1 = bfloat2_to_float2_scaled(cw, Float32(1.0))
-                    vals[it, w * 2] = c0
-                    vals[it, w * 2 + 1] = c1
-                    sq += c0 * c0 + c1 * c1
-                st_global_v4_u32(Int64(combined.toint()) + row_off + boff, comb_w[0], comb_w[1], comb_w[2], comb_w[3])
+                            b_vals[it, i] = Float32(BFloat16(b_vals[it, i]))
+                cute.arch.sync_threads()
+            for it in cutlass.range_constexpr(self.iters):
+                pack = tid + Int32(it * self.threads)
+                if pack < Int32(self.packs):
+                    boff = Int64(pack) * Int64(16)
+                    st_w = ld_global_v4_u32(Int64(state.toint()) + row_off + boff)
+                    comb_w = cute.make_rmem_tensor((4,), Uint32)
+                    for w in cutlass.range_constexpr(4):
+                        s0, s1 = bfloat2_to_float2_scaled(st_w[w], Float32(1.0))
+                        cw = pack_f32x2_to_bfloat2(s0 + scale * b_vals[it, w * 2], s1 + scale * b_vals[it, w * 2 + 1])
+                        comb_w[w] = cw
+                        c0, c1 = bfloat2_to_float2_scaled(cw, Float32(1.0))
+                        vals[it, w * 2] = c0
+                        vals[it, w * 2 + 1] = c1
+                        sq += c0 * c0 + c1 * c1
+                    st_global_v4_u32(Int64(combined.toint()) + row_off + boff, comb_w[0], comb_w[1], comb_w[2], comb_w[3])
+        else:
+            for it in cutlass.range_constexpr(self.iters):
+                pack = tid + Int32(it * self.threads)
+                if pack < Int32(self.packs):
+                    boff = Int64(pack) * Int64(16)
+                    st_w = ld_global_v4_u32(Int64(state.toint()) + row_off + boff)
+                    bl_w = ld_global_v4_u32(Int64(block_out.toint()) + blk_off + boff)
+                    if cutlass.const_expr(self.fuse_mlp):
+                        sh_w = ld_global_v4_u32(Int64(shared_proj.toint()) + blk_off + boff)
+                    comb_w = cute.make_rmem_tensor((4,), Uint32)
+                    for w in cutlass.range_constexpr(4):
+                        s0, s1 = bfloat2_to_float2_scaled(st_w[w], Float32(1.0))
+                        b0, b1 = bfloat2_to_float2_scaled(bl_w[w], Float32(1.0))
+                        if cutlass.const_expr(self.fuse_mlp):
+                            p0, p1 = bfloat2_to_float2_scaled(sh_w[w], Float32(1.0))
+                            b0 = Float32(BFloat16(b0 + Float32(BFloat16(p0 * sg))))
+                            b1 = Float32(BFloat16(b1 + Float32(BFloat16(p1 * sg))))
+                        cw = pack_f32x2_to_bfloat2(s0 + scale * b0, s1 + scale * b1)
+                        comb_w[w] = cw
+                        c0, c1 = bfloat2_to_float2_scaled(cw, Float32(1.0))
+                        vals[it, w * 2] = c0
+                        vals[it, w * 2 + 1] = c1
+                        sq += c0 * c0 + c1 * c1
+                    st_global_v4_u32(Int64(combined.toint()) + row_off + boff, comb_w[0], comb_w[1], comb_w[2], comb_w[3])
 
         wsq = warp_reduce(sq, _add)
         if lane == Int32(0):
@@ -1592,7 +1471,17 @@ _CACHE: dict[tuple[object, ...], object] = {}
 register_program_cache(_CACHE)
 
 
-def _cn_cache_key(ordinal: int, hidden_size: int, fuse_mlp: bool, use_pdl: bool, cn_warps: int) -> tuple[object, ...]:
+def _cn_cache_key(
+    ordinal: int,
+    hidden_size: int,
+    fuse_mlp: bool,
+    use_pdl: bool,
+    cn_warps: int,
+    steer_rank: int = 0,
+    steer_oblique: bool = False,
+) -> tuple[object, ...]:
+    if steer_rank > 0:
+        return ("cn", int(ordinal), int(hidden_size), int(steer_rank), bool(steer_oblique), bool(use_pdl), int(cn_warps))
     return ("cn", int(ordinal), int(hidden_size), bool(fuse_mlp), bool(use_pdl), int(cn_warps))
 
 
@@ -1639,53 +1528,12 @@ def compile_decode_combine_norm_pdl(
     use_pdl: bool,
     cn_warps: int,
     ordinal: int,
+    steer_rank: int = 0,
+    steer_oblique: bool = False,
 ):
     """Compile or load Stage 1 (``CombineNormMlpPdl``) without allocating tensors."""
     dev_idx = int(ordinal)
-    key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps)
-    G = cute.AddressSpace.gmem
-    p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
-    p_f32 = make_ptr(Float32, 16, G, assumed_align=16)
-    with torch.cuda.device(dev_idx):
-        return b12x_compile(
-            CombineNormMlpPdl(hidden_size, 4, fuse_mlp, use_pdl, warps=cn_warps),
-            p_bf, p_bf, p_bf, p_bf, p_bf, p_f32, p_bf, p_bf,
-            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 4, key_cn),
-        )
-
-
-def _cn_steer_cache_key(
-    ordinal: int,
-    hidden_size: int,
-    steer_rank: int,
-    steer_oblique: bool,
-    use_pdl: bool,
-    cn_warps: int,
-) -> tuple[object, ...]:
-    return (
-        "cn_steer",
-        int(ordinal),
-        int(hidden_size),
-        int(steer_rank),
-        bool(steer_oblique),
-        bool(use_pdl),
-        int(cn_warps),
-    )
-
-
-@program_cache(scope="preparation")
-def compile_decode_combine_norm_steer_pdl(
-    hidden_size: int,
-    steer_rank: int,
-    steer_oblique: bool,
-    use_pdl: bool,
-    cn_warps: int,
-    ordinal: int,
-):
-    """Compile or load steered Stage 1 (``CombineNormSteerPdl``) without allocating tensors."""
-    dev_idx = int(ordinal)
-    key_cn = _cn_steer_cache_key(dev_idx, hidden_size, steer_rank, steer_oblique, use_pdl, cn_warps)
+    key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps, steer_rank, steer_oblique)
     G = cute.AddressSpace.gmem
     p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
     p_bf_2 = make_ptr(BFloat16, 2, G, assumed_align=2)
@@ -1693,10 +1541,13 @@ def compile_decode_combine_norm_steer_pdl(
     p_f32_4 = make_ptr(Float32, 4, G, assumed_align=4)
     with torch.cuda.device(dev_idx):
         return b12x_compile(
-            CombineNormSteerPdl(hidden_size, 4, int(steer_rank), bool(steer_oblique), use_pdl, warps=cn_warps),
-            p_bf, p_bf, p_bf_2, p_f32, p_f32, p_f32, p_f32_4, p_f32_4, p_bf, p_bf,
-            Float32(1e-6), Int32(1), Int64(4), current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm_steer", 3, key_cn),
+            CombineNormMlpPdl(
+                hidden_size, 4, fuse_mlp, use_pdl, warps=cn_warps,
+                steer_rank=steer_rank, steer_oblique=steer_oblique,
+            ),
+            p_bf, p_bf, p_bf, p_bf_2, p_bf_2, p_f32, p_f32, p_f32, p_f32_4, p_f32_4, p_bf, p_bf,
+            Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 5, key_cn),
         )
 
 
@@ -1890,22 +1741,16 @@ def _get_compiled(
         down_warps=down_warps,
     )
 
-    if steer_rank > 0:
-        if fuse_mlp:
-            raise ValueError("inline steering cannot be combined with fuse_mlp in CombineNormSteerPdl")
-        key_cn = _cn_steer_cache_key(dev_idx, hidden_size, steer_rank, steer_oblique, use_pdl, cn_warps)
-        k_cn = _CACHE.get(key_cn)
-        if k_cn is None:
-            k_cn = compile_decode_combine_norm_steer_pdl(
-                hidden_size, int(steer_rank), bool(steer_oblique), use_pdl, cn_warps, dev_idx
-            )
-            _CACHE[key_cn] = k_cn
-    else:
-        key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps)
-        k_cn = _CACHE.get(key_cn)
-        if k_cn is None:
-            k_cn = compile_decode_combine_norm_pdl(hidden_size, fuse_mlp, use_pdl, cn_warps, dev_idx)
-            _CACHE[key_cn] = k_cn
+    if steer_rank > 0 and fuse_mlp:
+        raise ValueError("inline steering cannot be combined with fuse_mlp in CombineNormMlpPdl")
+    key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps, steer_rank, steer_oblique)
+    k_cn = _CACHE.get(key_cn)
+    if k_cn is None:
+        k_cn = compile_decode_combine_norm_pdl(
+            hidden_size, fuse_mlp, use_pdl, cn_warps, dev_idx,
+            steer_rank=int(steer_rank), steer_oblique=bool(steer_oblique),
+        )
+        _CACHE[key_cn] = k_cn
 
     key_dn = _dn_cache_key(
         dev_idx, k, lowrank, has_next_injection, resolved_variant,
@@ -1952,6 +1797,8 @@ def _launch_compiled_trio(
     rows = int(residual.shape[0])
     G = cute.AddressSpace.gmem
     st = current_cuda_stream()
+    p_norm_gain = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16)
+    p_f32_dummy = make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=4)
     run_compiled(
         k_cn,
         (
@@ -1960,7 +1807,11 @@ def _launch_compiled_trio(
             make_ptr(BFloat16, shared_projected.data_ptr(), G, assumed_align=16),
             make_ptr(BFloat16, shared_gate.data_ptr(), G, assumed_align=2),
             make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
-            make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16),
+            p_norm_gain,
+            p_norm_gain,
+            p_norm_gain,
+            p_f32_dummy,
+            p_f32_dummy,
             make_ptr(BFloat16, combined.data_ptr(), G, assumed_align=16),
             make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
             Float32(eps),
@@ -2526,6 +2377,8 @@ def _mhc_decode_combine_mix_steer_pdl(
         (
             make_ptr(BFloat16, residual.data_ptr(), G, assumed_align=16),
             make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+            make_ptr(BFloat16, block_out.data_ptr(), G, assumed_align=16),
+            make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
             make_ptr(BFloat16, injection.data_ptr(), G, assumed_align=2),
             make_ptr(Float32, norm_gain.data_ptr(), G, assumed_align=16),
             make_ptr(Float32, steer_basis.data_ptr(), G, assumed_align=16),
@@ -2536,6 +2389,7 @@ def _mhc_decode_combine_mix_steer_pdl(
             make_ptr(BFloat16, normalized.data_ptr(), G, assumed_align=16),
             Float32(eps),
             Int32(rows),
+            Int64(injection.stride(0)),
             Int64(injection.stride(0)),
             st,
         ),
@@ -2607,7 +2461,7 @@ def warmup_decode_combine_mix_pdl(
         raise ValueError(
             f"decode PDL combine_mix supports 1..{max_tokens} tokens on {device}, got {tokens}"
         )
-    if steer_rank not in (0, 1, 2, 3):
+    if type(steer_rank) is not int or steer_rank not in (0, 1, 2, 3):
         raise ValueError(f"decode PDL combine_mix supports steer_rank in (0, 1, 2, 3), got {steer_rank}")
     if steer_rank > 0 and fuse_mlp:
         raise ValueError("decode PDL combine_mix cannot combine inline steering with fuse_mlp")
@@ -2778,7 +2632,7 @@ def launch_decode_combine_mix_pdl(
         tokens=spec.tokens, hidden_size=spec.hidden_size, fuse_mlp=spec.fuse_mlp,
         shared_projected=shared_projected, shared_gate=shared_gate,
     )
-    if spec.steer_rank not in (0, 1, 2, 3):
+    if type(spec.steer_rank) is not int or spec.steer_rank not in (0, 1, 2, 3):
         raise ValueError(f"decode PDL combine_mix supports steer_rank in (0, 1, 2, 3), got {spec.steer_rank}")
     if spec.steer_rank > 0 and spec.fuse_mlp:
         raise ValueError("decode PDL combine_mix cannot combine inline steering with fuse_mlp")

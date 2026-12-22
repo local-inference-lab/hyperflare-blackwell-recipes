@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA parity, zero-drift, and CUDA-graph tests for CombineNormSteerPdl."""
+"""CUDA parity, zero-drift, and CUDA-graph tests for inline-steered CombineNormMlpPdl."""
 
 from __future__ import annotations
 

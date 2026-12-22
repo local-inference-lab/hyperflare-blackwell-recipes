@@ -370,14 +370,16 @@
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
 [ ] Complete schema-v2 `post_o_proj` steering qualification for Qwen3.8 Flash
-    Next (TP1, TP2, TP4) and remaining Qwen4-35B-A3B targets (TP2, TP4, SM121,
-    SM103, rank-3 sidecars with vector strengths and unnormalized read bases in
-    exported-core serving, and `--reuse-weights` with unchanged and replaced
-    sidecars). SM120 RTX 5090 TP1 `qwen4-35b-a3b` export and native `flare run`
-    with rank-2 oblique schema-v2 steering (zero-drift at 0.0, mixed batches,
-    prefix-cache isolation) plus SM120 CUDA parity for rank-1..3 and unnormalized
-    read bases are verified. Close when remaining targets match references and
-    no stale weights are reused.
+    Next (TP1, TP2, TP4) and remaining Qwen4-35B-A3B targets (multimodal export,
+    TP2, TP4, SM121, SM103, rank-3 sidecars with vector strengths and
+    unnormalized read bases in exported-core serving, and `--reuse-weights` with
+    unchanged and replaced sidecars). Isolated SM120 RTX 5090 TP1
+    `qwen4-35b-a3b` `--language-model-only` export and native `flare run` with
+    a 15-layer rank-2 oblique schema-v2 sidecar (exact token parity at `0.0` vs
+    omitted, mixed batches, `0.0 -> 1.0 -> 0.0` prefix-cache isolation) plus
+    SM120 CUDA parity for rank-1..3 and unnormalized read bases are verified.
+    Close when remaining targets match references and no stale weights are
+    reused.
 
 [ ] Qualify Ergo attention and shared-expert steering on TP4, TP8 and TP16
     for both checkpoints. Compare GPU replay and native serving with and
@@ -659,7 +661,7 @@
     discrete SM120 GPUs (including `M=33..64` reachability and `split_k in
     (1, 2, 4)`), verify SM103 rejection, wire the contract into
     `PreparedHyperconnection.prepare_combine_norm` in
-    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` once the sibling
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` (preserving `steer_rank`/`steer_oblique` inline Schema-v2 steering) once the sibling
     prefill hyperconnection contract wiring merges, and run Layer-2
     `qualify/gpu_replay.py --check-compiled` on `qwen38` plus Layer-3
     exported-core `ignition export` and live `flare run` qualification under

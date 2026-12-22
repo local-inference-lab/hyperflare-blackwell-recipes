@@ -361,7 +361,7 @@ class PreparedHyperconnection:
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
         self._fused_steering_rank = 0
-        eff_steer_rank = int(steer_rank) if (not fuse_mlp and steer_rank in (1, 2, 3)) else 0
+        eff_steer_rank = steer_rank if (not fuse_mlp and type(steer_rank) is int and steer_rank in (1, 2, 3)) else 0
         eff_steer_oblique = bool(steer_oblique) if eff_steer_rank > 0 else False
         if (
             allow_combine_mix

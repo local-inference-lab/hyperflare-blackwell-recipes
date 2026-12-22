@@ -556,6 +556,18 @@ def _split_prefill_metadata(gdn, qsa, half: int):
 _FUSED_STEERING_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]] = {}
 
 
+def _fused_steering_spec(layer_st, hidden_size: int) -> tuple[int, bool]:
+    """Return ``(steer_rank, steer_oblique)`` for inline decode PDL fusion, or ``(0, False)``."""
+    if layer_st is None or (
+        not isinstance(layer_st.strength, torch.Tensor) and float(layer_st.strength) == 0.0
+    ):
+        return 0, False
+    b2d = layer_st.basis.unsqueeze(0) if layer_st.basis.ndim == 1 else layer_st.basis
+    if b2d.shape[0] in (1, 2, 3) and b2d.shape[1] == hidden_size:
+        return int(b2d.shape[0]), layer_st.read_basis is not None
+    return 0, False
+
+
 def _cached_fused_steering_tensors(steering, index: int, rank: int):
     """Return cached persistent contiguous FP32 ``(basis, read_basis, strength_vec)``."""
     layer_st = steering.layers[index]
@@ -564,19 +576,26 @@ def _cached_fused_steering_tensors(steering, index: int, rank: int):
     if cached is not None:
         return cached
     from ignition.preparation.persistent import persistent_copy
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    def _persist_numeric(tensor: torch.Tensor) -> torch.Tensor:
+        out = persistent_copy(tensor)
+        record_numeric_tensor(out)
+        return out
+
     b2d = layer_st.basis.unsqueeze(0) if layer_st.basis.ndim == 1 else layer_st.basis
-    sb = b2d if (b2d.dtype == torch.float32 and b2d.is_contiguous()) else persistent_copy(b2d.float().contiguous())
+    sb = b2d if (b2d.dtype == torch.float32 and b2d.is_contiguous()) else _persist_numeric(b2d.float().contiguous())
     if layer_st.read_basis is None:
         srb = None
     else:
         rb2d = layer_st.read_basis.unsqueeze(0) if layer_st.read_basis.ndim == 1 else layer_st.read_basis
-        srb = rb2d if (rb2d.dtype == torch.float32 and rb2d.is_contiguous()) else persistent_copy(rb2d.float().contiguous())
+        srb = rb2d if (rb2d.dtype == torch.float32 and rb2d.is_contiguous()) else _persist_numeric(rb2d.float().contiguous())
     strength = layer_st.strength
     if isinstance(strength, torch.Tensor) and strength.ndim == 1 and strength.shape == (rank,):
-        svec = strength if (strength.dtype == torch.float32 and strength.is_contiguous()) else persistent_copy(strength.float().contiguous())
+        svec = strength if (strength.dtype == torch.float32 and strength.is_contiguous()) else _persist_numeric(strength.float().contiguous())
     else:
         val = float(strength.item()) if isinstance(strength, torch.Tensor) else float(strength)
-        svec = persistent_copy(torch.full((rank,), val, dtype=torch.float32, device=sb.device))
+        svec = _persist_numeric(torch.full((rank,), val, dtype=torch.float32, device=sb.device))
     result = (sb, srb, svec)
     _FUSED_STEERING_CACHE[key] = result
     weakref.finalize(layer_st, _FUSED_STEERING_CACHE.pop, key, None)
@@ -1442,13 +1461,7 @@ class PreparedDecoder:
                 else hc_scratch.residual
             )
             layer_st = None if steering_sidecar is None else steering_sidecar.layers.get(index)
-            st_rank = 0
-            st_oblique = False
-            if layer_st is not None:
-                b2d = layer_st.basis.unsqueeze(0) if layer_st.basis.ndim == 1 else layer_st.basis
-                if b2d.shape[0] in (1, 2, 3) and b2d.shape[1] == g.hidden_size:
-                    st_rank = int(b2d.shape[0])
-                    st_oblique = layer_st.read_basis is not None
+            st_rank, st_oblique = _fused_steering_spec(layer_st, g.hidden_size)
             attn_hc.prepare_combine_norm(mlp_hc, priming_state=attn_priming,
                 session=session, name=f"{name}.layer{index}.attn_combine_norm",
                 allow_triton_combine_norm=allow_triton_combine_norm,
