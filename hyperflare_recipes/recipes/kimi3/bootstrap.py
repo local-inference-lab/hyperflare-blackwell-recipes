@@ -204,6 +204,10 @@ class PreparationConfig(BasePreparationConfig):
     def vision(self) -> bool:
         return self.parameters.vision is not None and not self.parameters.vision.language_model_only
 
+    @property
+    def bpe_shadow_guard(self):
+        return self.parameters.bpe_shadow_guard
+
     def __post_init__(self):
         if not isinstance(self.parameters, Kimi3Parameters):
             raise TypeError("Kimi PreparationConfig requires Kimi3Parameters")
@@ -352,7 +356,8 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
             # Preserve the complete local GEMM. Only this prefix enters the fused sampler.
             round_forwards = replace(round_forwards, draft=partial(round_forwards.draft, gather_rows=packed - 1))
         operation = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed,
-                                              forwards=round_forwards)
+                                              forwards=round_forwards,
+                                              bpe_shadow_guard=speculation.weights.bpe_shadow_guard)
         operation.prepare()
         register(name, operation, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
                  enabled=True, packed_tokens=packed)
@@ -417,7 +422,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
-                                    replicate_routers=replicate_routers)
+                                    replicate_routers=replicate_routers,
+                                    bpe_shadow_guard=config.bpe_shadow_guard)
         del manifest
         release_unused()
     if tiered.enabled:
@@ -605,6 +611,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             expert_scale_compression=tuning_scale_compression)
         forward_namespace = dict(tiered.identity_fields())
         forward_namespace.update(_draft_forward_fields(weights.config, drafting))
+        if weights.bpe_shadow_guard is not None and weights.bpe_shadow_guard.enabled:
+            forward_namespace["bpe_shadow_guard"] = weights.bpe_shadow_guard.identity_descriptor()
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
@@ -764,7 +772,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                                 context_factory=(None if speculation is None or not enabled
                                                  else speculation.forwards.context),
-                                sample=sample, absorb_context=enabled)
+                                sample=sample, absorb_context=enabled,
+                                bpe_shadow_guard=mode_weights.bpe_shadow_guard)
                             add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                                 (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and patches else ())),
                                 enabled=enabled)
@@ -792,7 +801,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         name = f"resume{capacity}" + suffix
                         forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                             rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
-                            coordinator=coordinator, session=session, name=name, activation_mode="auto")
+                            coordinator=coordinator, session=session, name=name, activation_mode="auto",
+                            bpe_shadow_guard=mode_weights.bpe_shadow_guard)
                         add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                     for mode in (("init",) if config.benchmark_selection is not None else ("init", "restore", "snapshot")):
                         name = f"{mode}{capacity}" + suffix
@@ -949,8 +959,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     aliases = (("weights.draft.embedding", "weights.embedding"),) if (
         drafting and getattr(weights.draft, "embedding", None) is weights.embedding) else ()
     state = None if config.benchmark_selection is None else _benchmark_state(buffers, pool, requests, speculation)
+    weight_components = ('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft')
+    if weights.bpe_shadow_guard is not None:
+        weight_components = (*weight_components, 'bpe_shadow_guard')
     return PreparedModel(rebuild_weights=declare_weights(weights,
-        components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft'), aliases=aliases),
+        components=weight_components, aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,

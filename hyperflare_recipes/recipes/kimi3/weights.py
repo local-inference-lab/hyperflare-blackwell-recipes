@@ -37,6 +37,7 @@ class ModelWeights:
     allocated_bytes: int
     vision: object = None
     draft: object = None
+    bpe_shadow_guard: object = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
@@ -44,7 +45,7 @@ class ModelWeights:
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
-             replicate_routers=False):
+             replicate_routers=False, bpe_shadow_guard=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -122,8 +123,22 @@ class ModelWeights:
             config = replace(config, draft=draft_spec)
             draft = DraftWeights.load(draft_checkpoint, config, device, shard, target_head=head, progress=progress,
                                       online_mxfp8=draft_online_mxfp8, **draft_args)
+        shadow_guard = None
+        if bpe_shadow_guard is not None and bpe_shadow_guard.enabled:
+            from hyperflare_recipes.components.bpe_shadow_guard import BpeShadowGuardWeights
+
+            shadow_guard = BpeShadowGuardWeights.from_checkpoint(
+                manifest.snapshot,
+                device,
+                vocab_size=config.vocabulary,
+                penalty=bpe_shadow_guard.penalty,
+                gap_min=bpe_shadow_guard.gap_min,
+                max_tail_r=bpe_shadow_guard.max_tail_r,
+                top_p_ref=bpe_shadow_guard.top_p_ref,
+            )
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),
-                   loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft)
+                   loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft,
+                   bpe_shadow_guard=shadow_guard)
 
 
 class KimiWeightLoader(DirectWeightLoader):

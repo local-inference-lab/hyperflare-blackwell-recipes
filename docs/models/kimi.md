@@ -28,7 +28,10 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
   checkpoint precision for batched K/V, routers, dense layer 0, embeddings,
   vocab head, and MoonViT). Also accepts `--enable-offload`,
   `--row-shard-prefill`, `--expert-scale-compression`, `--no-context-parallel`,
-  `--no-stream-overlap`, and `--native-dense-activations`.
+  `--no-stream-overlap`, `--native-dense-activations`, and `--bpe-shadow-guard`
+  (opt-in multilingual byte-level BPE split-prefix shadow logit suppression,
+  with `--bpe-shadow-penalty`, `--bpe-shadow-gap-min`, `--bpe-shadow-max-tail-r`,
+  and `--bpe-shadow-top-p-ref`).
 
 ## `kimi31` (`kimi-k3.1-pro`)
 

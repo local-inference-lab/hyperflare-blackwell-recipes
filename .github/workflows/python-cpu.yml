@@ -163,6 +163,7 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
+            tests/components/test_bpe_shadow_guard.py \
             tests/components/test_megamoe_contracts.py \
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_active_sm_awareness.py \
