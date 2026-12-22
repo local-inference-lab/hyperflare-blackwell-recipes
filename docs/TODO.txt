@@ -639,17 +639,19 @@
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
 
-[ ] Run isolated SM120 (TP1/TP>1 and classic MTP) exported-core serving and
-    SM103 non-regression checks for `M=33..64` PDL decode hyperconnections
-    (`DownDsmem16Pdl` and widened `GateNoSyncPdl` in
-    `hyperconnection_decode_pdl.py`, wired in `qwen38/decoder.py` and
-    `qwen38/mtp.py`): verify isolated SM120 `ignition export` + `flare run`
-    parity at `M=48` and `M=64` across TP1/TP>1 and verify SM103 keeps the PDL
-    path disengaged via `supports_decode_combine_mix_pdl` (`major < 12`).
-    SM121 GB10 exported-core qualification (`qwen3.8-flash` TP2 DFlash2) and
-    SM120 RTX 5090 `M=1..64` CUDA parity, PDL determinism, and `CUDAGraph`
-    tests are complete; see `docs/models/qwen38.md`. Close once isolated SM120
-    TP1/TP>1 serving and SM103 hardware non-regression checks pass.
+[ ] Complete SM120 (TP>1, classic MTP, `qwen3.8-flash`, and higher-occupancy
+    `M=33..64` latency tuning) and SM103 non-regression checks for `M=33..64`
+    PDL decode hyperconnections (`DownDsmem16Pdl` and widened `GateNoSyncPdl`
+    in `hyperconnection_decode_pdl.py`, wired in `qwen38/decoder.py` and
+    `qwen38/mtp.py`): SM121 GB10 TP2 DFlash2 exported-core qualification and
+    SM120 RTX 5090 `M=1..64` CUDA parity/determinism plus isolated TP1
+    `qwen4-35b-a3b` `--language-model-only` DFlash2 exported-core serving
+    parity at `M=48`/`M=64` are complete (though untuned `split_k=4`
+    `DownDsmem16Pdl` trails the cuBLAS fallback on 170-SM RTX 5090;
+    `qualify/gpu_replay.py` only covers non-speculative `decode1/2/4` and is
+    blocked on pre-existing `PreparationConfig` drift). Close once SM120
+    `M=33..64` latency beats or tunes against cuBLAS, remaining SM120 TP>1/MTP
+    targets pass, and SM103 non-regression passes.
 
 [ ] Qualify `DECODE_COMBINE_MIX_PDL_CONTRACT` (`flare.hyperconnection_decode_pdl`
     in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`) on physical

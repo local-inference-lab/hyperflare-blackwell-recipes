@@ -122,9 +122,13 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2
   (including SM121 GB10 `M=33..64` PDL decode hyperconnections —
   `DownDsmem16Pdl` and widened `GateNoSyncPdl` — at `M=48` and `M=64` on TP2
-  DFlash2 exported cores; SM120 component parity, PDL determinism, and compiled
-  `CUDAGraph` tests cover `M=1..64` on RTX 5090, while isolated SM120 TP1/TP>1
-  exported-core serving and SM103 non-regression remain open in
+  DFlash2 exported cores; SM120 RTX 5090 `M=1..64` component parity, PDL
+  determinism, compiled `CUDAGraph` tests, and isolated TP1 `qwen4-35b-a3b`
+  `--language-model-only` exported-core serving parity at `M=48` and `M=64`
+  pass (note: untuned `DownDsmem16Pdl` at `split_k=4` is slower than the
+  `M>32` cuBLAS fallback on 170-SM RTX 5090), while SM120 TP>1, classic MTP,
+  `qwen3.8-flash` SM120 serving, SM120 `M=33..64` latency tuning, and SM103
+  non-regression remain open in
   [docs/TODO.txt](../TODO.txt));
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
