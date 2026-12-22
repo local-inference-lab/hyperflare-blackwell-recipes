@@ -84,8 +84,8 @@
   widens `pipe_tokens` to cover vision rows (`bootstrap.py`) when vision is
   enabled. On `TP > 1` when `dim % (world_size * 64) == 0`,
   `tok_embeddings.weight` is 64-column-sharded across ranks via
-  `PreparedShardedEmbedding` (saving `1.375 GiB/rank` on Flash TP2 and
-  `0.75 GiB/rank` on Nano TP2), reusing the shared RoCE runtime on multi-host
+  `PreparedShardedEmbedding` (saving an expected `1.375 GiB/rank` on Flash TP2
+  and `0.75 GiB/rank` on Nano TP2), reusing the shared RoCE runtime on multi-host
   runs or allocating a dedicated chunked PCIe `embedding_collective` (capped at
   `max(sample_rows, min(max_tokens, 256))` rows) on single-host `TP > 1`.
 - **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,

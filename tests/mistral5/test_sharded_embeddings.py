@@ -409,6 +409,10 @@ def test_sharded_embedding_positive_dispatch_and_mtp_fail_closed(monkeypatch: py
 
 
 def test_manifest_parameters_emit_embedding_layout_for_aligned_tp() -> None:
+    import subprocess
+    import sys
+
+    from hyperflare_recipes.recipes.mistral5.config import sharded_embedding_columns
     from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
     from ignition.parameters import ParameterContext, ParameterScope
 
@@ -420,8 +424,26 @@ def test_manifest_parameters_emit_embedding_layout_for_aligned_tp() -> None:
     entries_tp2 = RECIPE.parameters.manifest_parameters(
         ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=2, gpus=(gpu, gpu))
     )
+    entries_tp4 = RECIPE.parameters.manifest_parameters(
+        ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=4, gpus=(gpu,) * 4)
+    )
     assert not any(k == "mistral5.embedding_layout" for k, _, _ in entries_tp1)
-    assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard_tp2") in entries_tp2
-    assert m5_weights.sharded_embedding_columns(5632, 2) == 2816
-    assert m5_weights.sharded_embedding_columns(5632, 1) is None
-    assert m5_weights.sharded_embedding_columns(100, 2) is None
+    assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard") in entries_tp2
+    assert ("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard") in entries_tp4
+    assert sharded_embedding_columns(5632, 2) == 2816
+    assert sharded_embedding_columns(5632, 1) is None
+    assert sharded_embedding_columns(100, 2) is None
+    assert m5_weights.sharded_embedding_columns is sharded_embedding_columns
+
+    # Planning/manifest path must remain stdlib-only (no torch or .weights import).
+    probe = (
+        "import sys; from types import SimpleNamespace; "
+        "from hyperflare_recipes.recipes.mistral5.recipe import RECIPE; "
+        "from ignition.parameters import ParameterContext; "
+        "ckpt = {c.alias: c for c in RECIPE.checkpoints}['nemochonk-nano']; "
+        "gpu = SimpleNamespace(name='RTX', total_bytes=96<<30, capability=(12,0), integrated=False); "
+        "RECIPE.parameters.manifest_parameters(ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=2, gpus=(gpu, gpu))); "
+        "assert 'torch' not in sys.modules; "
+        "assert 'hyperflare_recipes.recipes.mistral5.weights' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)

@@ -941,3 +941,10 @@ class Mistral5Config:
         if include_vision:
             specs.update(self.expected_vision_tensors())
         return specs
+
+
+def sharded_embedding_columns(dim: int, world_size: int) -> int | None:
+    """Return local column width for 64-aligned TP-sharded embeddings, or ``None`` if replicated."""
+    if world_size > 1 and dim % (world_size * 64) == 0:
+        return dim // world_size
+    return None

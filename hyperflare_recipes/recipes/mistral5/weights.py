@@ -38,7 +38,7 @@ from ignition.preparation.persistent import (
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .config import DSAConfig, FusedBlockSpec, Mistral5Config
+from .config import DSAConfig, FusedBlockSpec, Mistral5Config, sharded_embedding_columns
 from .localspark import (
     LOCALSPARK_HEAD_DIM,
     LOCALSPARK_NUM_HEADS,
@@ -532,13 +532,6 @@ class Mistral5Weights:
             steering=steering,
             mapped_host_bytes=loader.mapped_host_bytes,
         )
-
-
-def sharded_embedding_columns(dim: int, world_size: int) -> int | None:
-    """Return local column width for 64-aligned TP-sharded embeddings, or ``None`` if replicated."""
-    if world_size > 1 and dim % (world_size * 64) == 0:
-        return dim // world_size
-    return None
 
 
 def planned_shard_shapes(
