@@ -129,3 +129,34 @@ def test_interleaved_history_unpack_evict_first_ptx_parity_and_cudagraph():
         assert torch.equal(out8_h2[owner::world8], src_slice)
     for local_peer in (1, 2, 3):
         assert torch.equal(peer_dst[local_peer][4 * slot8 : 5 * slot8], stage8[4 * slot8 : 5 * slot8])
+
+    # 5. end > FAST_LIMIT fallback branches for _unpack_direct_or_mrd (WORLD=4) and _twohop_hop2_or_unpack (WORLD=8).
+    over4 = fast_limit + 64
+    peer4 = [torch.randint(0, 2**31 - 1, (over4 // world + 1, words), dtype=torch.int32, device=device) for _ in range(world)]
+    addrs4_over = torch.tensor([t.data_ptr() for t in peer4], dtype=torch.int64, device=device)
+    end4_over = torch.tensor([over4], dtype=torch.int64, device=device)
+    out4_over = torch.full((over4, words), -7, dtype=torch.int32, device=device)
+    ih._unpack_direct_or_mrd[(8, 3)](
+        stage, addrs4_over, end4_over, rank0, ready, out4_over, signal,
+        WORLD=world, MAXIMUM=over4, FAST_LIMIT=fast_limit,
+        SLOT_ROWS=slot_rows, WORDS=words, BLOCK=block, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    for owner in range(world):
+        rows_o = (over4 - owner + world - 1) // world
+        assert torch.equal(out4_over[owner::world], peer4[owner][:rows_o])
+
+    over8 = fast8 + 64
+    peer8 = [torch.randint(0, 2**31 - 1, (over8 // world8 + 1, words), dtype=torch.int32, device=device) for _ in range(world8)]
+    addrs8_over = torch.tensor([t.data_ptr() for t in peer8], dtype=torch.int64, device=device)
+    end8_over = torch.tensor([over8], dtype=torch.int64, device=device)
+    out8_over = torch.full((over8, words), -7, dtype=torch.int32, device=device)
+    ih._twohop_hop2_or_unpack[(4, 3)](
+        stage8, addrs8_over, end8_over, rank0, ready, out8_over, signal,
+        WORLD=world8, ISLANDS=2, MAXIMUM=over8, FAST_LIMIT=fast8,
+        SLOT_ROWS=slot8, WORDS=words, BLOCK=block, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    for owner in range(world8):
+        rows_o = (over8 - owner + world8 - 1) // world8
+        assert torch.equal(out8_over[owner::world8], peer8[owner][:rows_o])
