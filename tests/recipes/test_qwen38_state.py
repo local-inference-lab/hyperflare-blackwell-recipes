@@ -544,33 +544,59 @@ def test_actual_checkpoint_gdn_and_ple_convolution_use_shared_strided_slots():
                 graph.reset()
 
 
-def test_transfer_uses_evict_first_for_bulk_backing_io():
-    import ast
-    from pathlib import Path
+def test_transfer_sm120_ptx_compilation_emits_evict_first():
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
     from hyperflare_recipes.recipes.qwen38 import state as state_mod
 
-    tree = ast.parse(Path(state_mod.__file__).read_text())
-    fn = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_transfer"
+    signature = {
+        "Backing": "*u8",
+        "Consumed": "*i64",
+        "Sources": "*i64",
+        "Destinations": "*i64",
+        "Operations": "*i32",
+        "RawSlots": "*i64",
+        "Accepted": "*i32",
+        "Count": "*i32",
+        "Errors": "*i32",
+        "Expected": "*i64",
+        "PreviousAccepted": "*i32",
+        "CopyLayout": "*i64",
+        "Tables": "*i32",
+        "DraftTables": "*i32",
+        "Requests": "*i64",
+        "StateRows": "*i64",
+        "MemoryCapacity": "*i64",
+    }
+    constexprs = {
+        "EXACT": True,
+        "SPECULATIVE": True,
+        "HAS_DRAFT": True,
+        "TABLE_WIDTH": 16,
+        "ROW_BYTES": 65536,
+        "CAPACITY": 8,
+        "RAW_SLOTS": 16,
+        "HISTORY_OFFSET": 256,
+        "CONSUMED_STRIDE": 1,
+        "BLOCK": 4096,
+        "OP_BLOCK": 16,
+        "LIVE": 4,
+        "EXCLUDED": (),
+    }
+    compiled = triton_compile(
+        ASTSource(fn=state_mod._transfer, signature=signature, constexprs=constexprs),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
     )
-    evict_loads = 0
-    evict_stores = 0
-    for node in ast.walk(fn):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"load", "store"}
-        ):
-            ev_kws = [kw for kw in node.keywords if kw.arg == "eviction_policy"]
-            if ev_kws and isinstance(ev_kws[0].value, ast.Constant) and ev_kws[0].value.value == "evict_first":
-                if node.func.attr == "load":
-                    evict_loads += 1
-                else:
-                    evict_stores += 1
-    assert evict_loads == 1
-    assert evict_stores == 2
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    )
+    assert any(
+        "evict_first" in line and "st.global" in line for line in ptx.splitlines()
+    )
 
 
 @CUDA
@@ -579,48 +605,123 @@ def test_transfer_emits_evict_first_ptx_parity_and_cudagraph():
 
     device = torch.device("cuda:0")
     row_bytes = 65536
+    history_offset = 256
     slots, cap = 5, 8
-    backing = torch.randint(0, 255, (slots * row_bytes,), dtype=torch.uint8, device=device)
+    expected_eos = torch.tensor(
+        [248044, 248044], dtype=torch.int64, device=device
+    ).view(torch.uint8)
+
+    backing = torch.randint(
+        0, 255, (slots * row_bytes,), dtype=torch.uint8, device=device
+    )
     expected_src = backing[row_bytes : 2 * row_bytes].clone()
-    sources = torch.zeros((cap,), dtype=torch.int32, device=device)
-    dests = torch.zeros((cap,), dtype=torch.int32, device=device)
+    sources = torch.zeros((cap,), dtype=torch.int64, device=device)
+    dests = torch.zeros((cap,), dtype=torch.int64, device=device)
     ops = torch.zeros((cap,), dtype=torch.int32, device=device)
     sources[0], dests[0], ops[0] = 1, 2, COPY
     sources[1], dests[1], ops[1] = 0, 3, RESET
-    raw_slots = torch.full((cap,), -1, dtype=torch.int32, device=device)
+    raw_slots = torch.full((cap,), -1, dtype=torch.int64, device=device)
     accepted = torch.zeros((cap,), dtype=torch.int32, device=device)
     count = torch.tensor([2], dtype=torch.int32, device=device)
     errors = torch.zeros((cap,), dtype=torch.int32, device=device)
-    mem_cap = torch.tensor([slots, 16], dtype=torch.int32, device=device)
-    dummy = torch.zeros((64,), dtype=torch.int32, device=device)
+    mem_cap = torch.tensor([slots, 16], dtype=torch.int64, device=device)
+    dummy_i64 = torch.zeros((64,), dtype=torch.int64, device=device)
+    dummy_i32 = torch.zeros((64,), dtype=torch.int32, device=device)
     block = 4096
+
+    def _assert_postconditions():
+        assert torch.equal(backing[2 * row_bytes : 3 * row_bytes], expected_src)
+        reset_row = backing[3 * row_bytes : 4 * row_bytes]
+        assert int(reset_row[:history_offset].sum().item()) == 0
+        assert torch.equal(
+            reset_row[history_offset : history_offset + 16], expected_eos
+        )
+        assert int(reset_row[history_offset + 16 :].sum().item()) == 0
+        assert int(errors[:2].sum().item()) == 0
+
     compiled = state_mod._transfer[(cap, row_bytes // block)](
-        backing, dummy, sources, dests, ops, raw_slots, accepted, count, errors,
-        dummy, dummy, dummy, dummy, dummy, dummy, dummy,
-        False, False, False, mem_cap,
-        16, row_bytes, cap, 16, 0, 1, block, 16, 4, (),
+        backing,
+        dummy_i64,
+        sources,
+        dests,
+        ops,
+        raw_slots,
+        accepted,
+        count,
+        errors,
+        dummy_i64,
+        dummy_i32,
+        dummy_i64,
+        dummy_i32,
+        dummy_i32,
+        dummy_i64,
+        dummy_i64,
+        False,
+        False,
+        False,
+        mem_cap,
+        16,
+        row_bytes,
+        cap,
+        16,
+        history_offset,
+        1,
+        block,
+        16,
+        4,
+        (),
     )
     torch.cuda.synchronize()
     ptx = compiled.asm["ptx"]
     assert compiled.n_spills == 0
-    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
-    assert any("evict_first" in line and "st.global" in line for line in ptx.splitlines())
-    assert torch.equal(backing[2 * row_bytes : 3 * row_bytes], expected_src)
-    assert int(backing[3 * row_bytes + 16 : 4 * row_bytes].sum().item()) == 0
-    assert int(errors[:2].sum().item()) == 0
+    assert any(
+        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    )
+    assert any(
+        "evict_first" in line and "st.global" in line for line in ptx.splitlines()
+    )
+    _assert_postconditions()
 
-    # Verify CUDAGraph replay parity.
+    # Verify CUDAGraph replay parity including RESET EOS payload overwrite.
     backing[2 * row_bytes : 3 * row_bytes].zero_()
     backing[3 * row_bytes : 4 * row_bytes].fill_(77)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        state_mod._transfer[(cap, row_bytes // block)](
-            backing, dummy, sources, dests, ops, raw_slots, accepted, count, errors,
-            dummy, dummy, dummy, dummy, dummy, dummy, dummy,
-            False, False, False, mem_cap,
-            16, row_bytes, cap, 16, 0, 1, block, 16, 4, (),
-        )
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(backing[2 * row_bytes : 3 * row_bytes], expected_src)
-    assert int(backing[3 * row_bytes + 16 : 4 * row_bytes].sum().item()) == 0
+    try:
+        with torch.cuda.graph(graph):
+            state_mod._transfer[(cap, row_bytes // block)](
+                backing,
+                dummy_i64,
+                sources,
+                dests,
+                ops,
+                raw_slots,
+                accepted,
+                count,
+                errors,
+                dummy_i64,
+                dummy_i32,
+                dummy_i64,
+                dummy_i32,
+                dummy_i32,
+                dummy_i64,
+                dummy_i64,
+                False,
+                False,
+                False,
+                mem_cap,
+                16,
+                row_bytes,
+                cap,
+                16,
+                history_offset,
+                1,
+                block,
+                16,
+                4,
+                (),
+            )
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_postconditions()
+    finally:
+        graph.reset()
