@@ -189,6 +189,7 @@ jobs:
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_side_streams.py \
             tests/components/test_host_embedding.py \
+            tests/components/test_gated_compression_ptx.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
             tests/components/test_decode_gemv.py \
