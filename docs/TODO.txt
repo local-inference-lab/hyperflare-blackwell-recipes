@@ -1031,3 +1031,12 @@
     interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware.
     Close once exported-core serving and cross-architecture CUDA runs pass
     without regression.
+
+[ ] Qualify `hyperflare_recipes/components/head_exchange.py` `_pack` and
+    `_merge` `eviction_policy="evict_first"` streaming accesses through
+    multi-host Layer-3 `ignition export` + live `flare run CORE` on DCP
+    workloads (Mistral-5 / Kimi-3.1 / DeepSeek-V4.1) and run
+    `tests/components/test_head_exchange_evict_first_cuda.py` plus interleaved
+    cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and cross-architecture CUDA runs pass without
+    regression.

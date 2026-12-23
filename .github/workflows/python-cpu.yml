@@ -169,6 +169,7 @@ jobs:
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_collective_plan_choice.py \
             tests/components/test_roce_reduce_scatter_addend.py \
+            tests/components/test_head_exchange_ptx.py \
             tests/components/test_global_kv_tap_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \

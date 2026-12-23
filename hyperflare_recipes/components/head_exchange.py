@@ -36,7 +36,8 @@ def _pack(Partial, Lse, Send, SendLse, Rank, send_stride, send_lse_stride, WORLD
     source = row * WORLD * LOCAL + target * LOCAL + head
     columns = tl.arange(0, DIM)
     tl.store(Send + row * send_stride + (block * LOCAL + head) * DIM + columns,
-             tl.load(Partial + source * DIM + columns))
+             tl.load(Partial + source * DIM + columns, eviction_policy="evict_first"),
+             eviction_policy="evict_first")
     tl.store(SendLse + row * send_lse_stride + block * LOCAL + head, tl.load(Lse + source))
 
 
@@ -60,7 +61,11 @@ def _merge(Received, ReceivedLse, Partial, Lse, Output, Rank, received_stride, r
     base = tl.where(largest > -float("inf"), largest, 0.0)
     weight = tl.exp(own_lse - base)
     total = weight
-    combined = tl.where(weight > 0, weight * tl.load(Partial + own * DIM + columns).to(tl.float32), 0.0)
+    combined = tl.where(
+        weight > 0,
+        weight * tl.load(Partial + own * DIM + columns, eviction_policy="evict_first").to(tl.float32),
+        0.0,
+    )
     for source in tl.static_range(WORLD):
         block = rank - (rank > source).to(tl.int32)
         peer = source != rank
@@ -68,7 +73,7 @@ def _merge(Received, ReceivedLse, Partial, Lse, Output, Rank, received_stride, r
                       mask=peer, other=-float("inf"))
         weight = tl.exp(lse - base)
         values = tl.load(Received + row * received_stride + source * pack_stride + (block * LOCAL + head) * DIM
-                         + columns, mask=(columns < DIM) & peer, other=0.0)
+                         + columns, mask=(columns < DIM) & peer, other=0.0, eviction_policy="evict_first")
         total += weight
         combined += tl.where(weight > 0, weight * values.to(tl.float32), 0.0)
     result = tl.where(total > 0, combined / total, 0.0)
