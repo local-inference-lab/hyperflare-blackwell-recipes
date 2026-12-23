@@ -13,7 +13,14 @@ from triton.compiler import ASTSource
 from hyperflare_recipes.components.head_exchange import _merge, _pack
 
 
-def test_head_exchange_sm120_ptx_emits_evict_first():
+@pytest.mark.parametrize(
+    ("world", "local", "dim"),
+    [
+        (4, 8, 256),   # Mistral-5 Flash RoCE DCP (heads=32, dim=256, W=4)
+        (4, 16, 512),  # GLM-5.3 RoCE DCP (heads=64, dim=512, W=4)
+    ],
+)
+def test_head_exchange_sm120_ptx_emits_evict_first_loads_only(world, local, dim):
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
 
@@ -25,18 +32,18 @@ def test_head_exchange_sm120_ptx_emits_evict_first():
                 "Lse": "*fp32",
                 "Send": "*bf16",
                 "SendLse": "*fp32",
-                "Rank": "*i32",
+                "Rank": "*i64",
                 "send_stride": "i32",
                 "send_lse_stride": "i32",
             },
-            constexprs={"WORLD": 8, "LOCAL": 12, "DIM": 512},
+            constexprs={"WORLD": world, "LOCAL": local, "DIM": dim},
         ),
         target=GPUTarget("cuda", 120, 32),
         options={"num_warps": 4},
     )
     pack_ptx = pack_compiled.asm["ptx"]
     assert any("ld.global" in line and "evict_first" in line for line in pack_ptx.splitlines())
-    assert any("st.global" in line and "evict_first" in line for line in pack_ptx.splitlines())
+    assert not any("st.global" in line and "evict_first" in line for line in pack_ptx.splitlines())
 
     merge_compiled = triton.compiler.compile(
         ASTSource(
@@ -47,13 +54,13 @@ def test_head_exchange_sm120_ptx_emits_evict_first():
                 "Partial": "*bf16",
                 "Lse": "*fp32",
                 "Output": "*bf16",
-                "Rank": "*i32",
+                "Rank": "*i64",
                 "received_stride": "i32",
                 "received_lse_stride": "i32",
                 "pack_stride": "i32",
                 "pack_lse_stride": "i32",
             },
-            constexprs={"WORLD": 8, "LOCAL": 12, "DIM": 512},
+            constexprs={"WORLD": world, "LOCAL": local, "DIM": dim},
         ),
         target=GPUTarget("cuda", 120, 32),
         options={"num_warps": 4},

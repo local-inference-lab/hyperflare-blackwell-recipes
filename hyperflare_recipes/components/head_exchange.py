@@ -36,8 +36,7 @@ def _pack(Partial, Lse, Send, SendLse, Rank, send_stride, send_lse_stride, WORLD
     source = row * WORLD * LOCAL + target * LOCAL + head
     columns = tl.arange(0, DIM)
     tl.store(Send + row * send_stride + (block * LOCAL + head) * DIM + columns,
-             tl.load(Partial + source * DIM + columns, eviction_policy="evict_first"),
-             eviction_policy="evict_first")
+             tl.load(Partial + source * DIM + columns, eviction_policy="evict_first"))
     tl.store(SendLse + row * send_lse_stride + block * LOCAL + head, tl.load(Lse + source))
 
 
