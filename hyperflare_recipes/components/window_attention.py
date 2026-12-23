@@ -80,6 +80,7 @@ def _commit_circular_kv(
     WINDOW: tl.constexpr,
     CLAMP_FP8: tl.constexpr,
     BLOCK: tl.constexpr,
+    EVICT_LOADS: tl.constexpr,
 ):
     request, distance = tl.program_id(0), tl.program_id(1)
     dim = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
@@ -92,13 +93,17 @@ def _commit_circular_kv(
     ring_slot = absolute % WINDOW
     valid = (state > 0) & (count > 0) & (absolute >= start) & (dim < WIDTH)
     src_row = begin + absolute - start
-    k_val = tl.load(Keys + src_row * KS + dim, valid, other=0.0, eviction_policy="evict_first")
-    v_val = tl.load(Values + src_row * VS + dim, valid, other=0.0, eviction_policy="evict_first")
+    if EVICT_LOADS:
+        k_val = tl.load(Keys + src_row * KS + dim, valid, other=0.0, eviction_policy="evict_first")
+        v_val = tl.load(Values + src_row * VS + dim, valid, other=0.0, eviction_policy="evict_first")
+    else:
+        k_val = tl.load(Keys + src_row * KS + dim, valid, other=0.0)
+        v_val = tl.load(Values + src_row * VS + dim, valid, other=0.0)
     if CLAMP_FP8:
         k_val = tl.clamp(k_val.to(tl.float32), -448.0, 448.0)
         v_val = tl.clamp(v_val.to(tl.float32), -448.0, 448.0)
-    tl.store(HistoryKeys + state * HKS + ring_slot * WIDTH + dim, k_val, valid, eviction_policy="evict_first")
-    tl.store(HistoryValues + state * HVS + ring_slot * WIDTH + dim, v_val, valid, eviction_policy="evict_first")
+    tl.store(HistoryKeys + state * HKS + ring_slot * WIDTH + dim, k_val, valid)
+    tl.store(HistoryValues + state * HVS + ring_slot * WIDTH + dim, v_val, valid)
 
 
 def commit_circular_kv(key, value, history_key, history_value, metadata, counts=None):
@@ -131,8 +136,15 @@ def commit_circular_kv(key, value, history_key, history_value, metadata, counts=
         raise ValueError("circular KV commit counts and metadata row lengths must match")
     clamp_fp8 = history_key.dtype == torch.float8_e4m3fn
     max_tokens = getattr(metadata, "max_query_tokens", key.shape[0])
+    committed_tokens = min(window, max_tokens, key.shape[0])
+    read_bytes = counts.numel() * committed_tokens * width * key.element_size() * 2
+    evict_loads = bool(
+        key.device.type == "cuda"
+        and torch.cuda.is_available()
+        and read_bytes * 8 >= torch.cuda.get_device_properties(key.device).L2_cache_size
+    )
     torch.library.wrap_triton(_commit_circular_kv)[
-        (counts.numel(), min(window, max_tokens, key.shape[0]), triton.cdiv(width, 256))
+        (counts.numel(), committed_tokens, triton.cdiv(width, 256))
     ](
         flat_k,
         flat_v,
@@ -150,6 +162,7 @@ def commit_circular_kv(key, value, history_key, history_value, metadata, counts=
         window,
         clamp_fp8,
         256,
+        evict_loads,
     )
 
 

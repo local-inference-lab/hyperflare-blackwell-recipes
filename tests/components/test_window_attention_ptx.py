@@ -14,7 +14,8 @@ from hyperflare_recipes.components.window_attention import _commit_circular_kv
 
 
 @pytest.mark.parametrize(("hist_type", "clamp_fp8"), [("*bf16", False), ("*fp8e4nv", True)])
-def test_commit_circular_kv_sm120_ptx_emits_evict_first(hist_type, clamp_fp8):
+@pytest.mark.parametrize("evict_loads", [True, False])
+def test_commit_circular_kv_sm120_ptx_evict_policy(hist_type, clamp_fp8, evict_loads):
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
 
@@ -37,6 +38,7 @@ def test_commit_circular_kv_sm120_ptx_emits_evict_first(hist_type, clamp_fp8):
         "WINDOW": 1024,
         "CLAMP_FP8": clamp_fp8,
         "BLOCK": 256,
+        "EVICT_LOADS": evict_loads,
     }
     compiled = triton.compiler.compile(
         ASTSource(fn=_commit_circular_kv, signature=signature, constexprs=constexprs),
@@ -44,7 +46,10 @@ def test_commit_circular_kv_sm120_ptx_emits_evict_first(hist_type, clamp_fp8):
         options={"num_warps": 4},
     )
     ptx = compiled.asm["ptx"]
-    evict_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" in line]
-    evict_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" in line]
-    assert len(evict_loads) >= 2, f"expected >=2 evict_first ld.global in PTX, got {len(evict_loads)}"
-    assert len(evict_stores) >= 2, f"expected >=2 evict_first st.global in PTX, got {len(evict_stores)}"
+    evict_loads_ptx = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" in line]
+    evict_stores_ptx = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" in line]
+    assert len(evict_stores_ptx) == 0, f"expected write-back history stores, got {len(evict_stores_ptx)}"
+    if evict_loads:
+        assert len(evict_loads_ptx) >= 2, f"expected >=2 evict_first ld.global in PTX, got {len(evict_loads_ptx)}"
+    else:
+        assert len(evict_loads_ptx) == 0, f"expected 0 evict_first ld.global when EVICT_LOADS=False, got {len(evict_loads_ptx)}"
