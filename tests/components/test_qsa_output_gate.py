@@ -488,3 +488,82 @@ def test_prepared_attention_project_output_runtime_cuda_real_oproj(monkeypatch, 
             assert torch.all(fused_out[inactive] == 0)
             torch.testing.assert_close(eager_out, legacy_out, atol=5e-2, rtol=2e-2)
             torch.testing.assert_close(fused_out, legacy_out, atol=5e-2, rtol=2e-2)
+
+
+def test_qsa_gate_mask_sm120_ptx_emits_evict_first():
+    import os
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import qsa_output_gate as qog
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    signature = {
+        "ATTENDED": "*bf16",
+        "PROJECTED_QKV": "*bf16",
+        "REQUEST_IDS": "*i32",
+        "OUT": "*bf16",
+        "ATT_STRIDE_M": "i64",
+        "ATT_STRIDE_H": "i64",
+        "QKV_STRIDE_M": "i64",
+        "OUT_STRIDE_M": "i64",
+    }
+    constexprs = {"Q_HEADS": 16, "HEAD_DIM": 256}
+    compiled = triton_compile(
+        ASTSource(fn=qog._qsa_gate_mask_bf16_kernel, signature=signature, constexprs=constexprs),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 2},
+    )
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    )
+
+
+def test_qsa_gate_mask_evict_first_ptx_parity_and_cudagraph_cuda():
+    import os
+    from hyperflare_recipes.components import qsa_output_gate as qog
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device")
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(673)
+    tokens, q_heads, head_dim = 64, 16, 256
+    att = torch.randn((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    qkv = torch.randn((tokens, (q_heads * 2 + 4) * head_dim), dtype=torch.bfloat16, device=device)
+    req_ids = torch.arange(tokens, dtype=torch.int32, device=device)
+    req_ids[-4:] = -1
+    out = torch.full((tokens, q_heads * head_dim), float("nan"), dtype=torch.bfloat16, device=device)
+
+    compiled = qog._qsa_gate_mask_bf16_kernel[(tokens * q_heads,)](
+        att, qkv, req_ids, out,
+        att.stride(0), att.stride(1), qkv.stride(0), out.stride(0),
+        Q_HEADS=q_heads, HEAD_DIM=head_dim, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in compiled.asm["ptx"].splitlines())
+
+    ref = qog.qsa_gate_mask_reference(att, qkv, req_ids, q_heads=q_heads, head_dim=head_dim)
+    assert torch.equal(out, ref)
+
+    out.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            qog._qsa_gate_mask_bf16_kernel[(tokens * q_heads,)](
+                att, qkv, req_ids, out,
+                att.stride(0), att.stride(1), qkv.stride(0), out.stride(0),
+                Q_HEADS=q_heads, HEAD_DIM=head_dim, num_warps=4,
+            )
+        out.fill_(float("nan"))
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(out, ref)
+    finally:
+        graph.reset()

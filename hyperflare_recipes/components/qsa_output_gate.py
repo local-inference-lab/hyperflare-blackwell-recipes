@@ -53,9 +53,9 @@ def _qsa_gate_mask_bf16_kernel(
         tl.store(out_ptrs, tl.zeros((HEAD_DIM,), dtype=tl.bfloat16))
         return
 
-    att = tl.load(ATTENDED + m * ATT_STRIDE_M + h * ATT_STRIDE_H + d).to(tl.float32)
+    att = tl.load(ATTENDED + m * ATT_STRIDE_M + h * ATT_STRIDE_H + d, eviction_policy="evict_first").to(tl.float32)
     gate_col = h * (2 * HEAD_DIM) + HEAD_DIM
-    gate = tl.load(PROJECTED_QKV + m * QKV_STRIDE_M + gate_col + d).to(tl.float32)
+    gate = tl.load(PROJECTED_QKV + m * QKV_STRIDE_M + gate_col + d, eviction_policy="evict_first").to(tl.float32)
     sig = tl.sigmoid(gate).to(tl.bfloat16).to(tl.float32)
     gated = (att * sig).to(tl.bfloat16)
     tl.store(out_ptrs, gated)
