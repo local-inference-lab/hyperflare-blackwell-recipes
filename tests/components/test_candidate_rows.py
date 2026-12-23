@@ -161,3 +161,42 @@ def test_probability_reference_preserves_uniform_attention_across_split_boundari
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
     empty = probability_encoding_reference(query, records[:0], splits=splits)
     assert not empty.count_nonzero()
+
+
+def test_unpack_sm120_ptx_emits_evict_first():
+    import os
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import candidate_rows as cr
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    width, topk = 4096, 2048
+    tiles = triton.cdiv(width, cr._BLOCK)
+    signature = {
+        "Packed": "*fp32",
+        "Active": "*i1",
+        "Counts": "*i32",
+        "Exceptional": "*i32",
+        "Values": "*fp32",
+        "Indices": "*i32",
+        "Lengths": "*i32",
+    }
+    constexprs = {
+        "WIDTH": width,
+        "TILES": tiles,
+        "TOPK": topk,
+        "BLOCK": cr._BLOCK,
+        "COUNT_BLOCK": triton.next_power_of_2(tiles),
+    }
+    compiled = triton_compile(
+        ASTSource(fn=cr._unpack, signature=signature, constexprs=constexprs),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    )
