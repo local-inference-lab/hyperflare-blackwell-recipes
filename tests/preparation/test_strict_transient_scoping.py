@@ -207,6 +207,7 @@ def test_gemma4_bootstrap_scopes_strict_transient_around_weight_load_only(monkey
                     bootstrap.RECIPE.parameters,
                     speculation=None,
                     vision=replace(bootstrap.RECIPE.parameters.vision, language_model_only=True),
+                    audio=replace(bootstrap.RECIPE.parameters.audio, enabled=False),
                 ),
             ),
             core_storage=storage,

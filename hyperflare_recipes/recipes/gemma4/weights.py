@@ -202,6 +202,20 @@ def should_load_vision(config: ModelConfig, tensors, *, language_model_only: boo
     return supports_vision_config(config)
 
 
+def should_load_audio(config: ModelConfig, tensors=None, *, include_audio: bool = True) -> bool:
+    """Return whether ``ModelWeights.load`` should attach the 12-layer Gemma 4 audio tower.
+
+    Fails closed during loading when the checkpoint configuration declares a
+    supported audio tower and audio is enabled, even if tower tensors are missing.
+    """
+    del tensors
+    if not include_audio:
+        return False
+    from .audio import supports_audio_config
+
+    return supports_audio_config(config)
+
+
 @dataclass(frozen=True)
 class ModelWeights:
     config: ModelConfig
@@ -214,6 +228,7 @@ class ModelWeights:
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     draft: DraftWeights | None = None
     vision: object | None = None
+    audio: object | None = None
 
     @classmethod
     def load(
@@ -225,6 +240,7 @@ class ModelWeights:
         progress=None,
         draft_checkpoint=None,
         language_model_only=False,
+        include_audio: bool | None = None,
     ):
         config = ModelConfig.load(manifest.snapshot)
         if draft_checkpoint is not None:
@@ -261,6 +277,13 @@ class ModelWeights:
 
             with VisionWeightLoader(manifest, device, progress=progress) as loader:
                 vision = VisionWeights.from_checkpoint(loader, config.vision_config, config.text)
+        audio = None
+        load_audio = (not language_model_only) if include_audio is None else bool(include_audio)
+        if should_load_audio(config, manifest.tensors, include_audio=load_audio):
+            from .audio import AudioWeights
+
+            with AudioWeightLoader(manifest, device, progress=progress) as loader:
+                audio = AudioWeights.from_checkpoint(loader, config.audio_config, config.text)
         return cls(
             config=config,
             embedding=embedding,
@@ -272,6 +295,7 @@ class ModelWeights:
             shard=shard,
             draft=draft,
             vision=vision,
+            audio=audio,
         )
 
 
@@ -283,6 +307,17 @@ class VisionWeightLoader(DirectWeightLoader):
             prefixes=("model.vision_tower.", "model.embed_vision."),
             progress=progress,
             progress_label="Load vision weights",
+        )
+
+
+class AudioWeightLoader(DirectWeightLoader):
+    def __init__(self, manifest, device, progress=None):
+        super().__init__(
+            manifest,
+            device,
+            prefixes=("model.audio_tower.", "model.embed_audio."),
+            progress=progress,
+            progress_label="Load audio weights",
         )
 
 

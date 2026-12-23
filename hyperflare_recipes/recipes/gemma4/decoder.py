@@ -299,6 +299,7 @@ def staged_image_sliding_spans(
 class PreparedDecoder:
     sample: bool = True
     mode: str = "prefill"
+    audio = None
 
     def __init__(
         self,
@@ -318,6 +319,7 @@ class PreparedDecoder:
         scoring=None,
         sample: bool = True,
         vision=None,
+        audio=None,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
@@ -329,6 +331,7 @@ class PreparedDecoder:
         self.mode = mode
         self.auxiliary = None
         self.vision = vision if mode == "prefill" else None
+        self.audio = audio if mode == "prefill" else None
         self.image_token = None if self.vision is None else self.vision.image_token
         config = weights.config
         self.config = config
@@ -465,11 +468,18 @@ class PreparedDecoder:
                 m.token_ids, m.positions, m.starts, m.query_start_loc,
                 self.image_token, self.config.sliding_window,
             )
+        audio = self.audio
+        if audio is not None:
+            audio.inject(m, hidden)
 
         ple_inputs = None
         if self.ple_embedding is not None:
             valid_ple = (m.token_ids >= 0) & (m.token_ids < self.config.ple_vocabulary)
-            ple_ids = torch.where(valid_ple, m.token_ids, 0)
+            if audio is not None:
+                valid_ple = valid_ple & (m.token_ids != audio.audio_token_id)
+            if vision is not None and self.image_token is not None:
+                valid_ple = valid_ple & (m.token_ids != self.image_token)
+            ple_ids = torch.where(valid_ple, m.token_ids, self.config.pad_token_id)
             ple_tok = (self.ple_embedding(token_ids=ple_ids, num_rows=m.live_counts[:1]) * self.ple_embed_scale).view(
                 tokens, self.config.num_layers, self.config.ple_dim
             )

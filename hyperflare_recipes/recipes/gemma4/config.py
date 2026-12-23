@@ -46,10 +46,53 @@ VISION_HIDDEN = 1152
 VISION_TOWER_BYTES = 1_139_100_768
 VISION_UPLOAD_BYTES = max(VISION_PATCH_CAPACITIES) * (VISION_PATCH_FEATURES * 4 + 2 * 8) + 32
 
+# 12-layer 1024-dim USM Conformer audio encoder (google/gemma-4-E2B-it and google/gemma-4-E4B-it).
+AUDIO_SAMPLE_RATE = 16_000
+AUDIO_CHANNELS = 1
+AUDIO_MAX_DURATION_S = 30
+AUDIO_MAX_SAMPLES = AUDIO_SAMPLE_RATE * AUDIO_MAX_DURATION_S
+AUDIO_FRAME_LENGTH = 320
+AUDIO_HOP_LENGTH = 160
+AUDIO_FFT_LENGTH = 512
+AUDIO_NUM_MEL_BINS = 128
+AUDIO_MIN_FREQUENCY = 0.0
+AUDIO_MAX_FREQUENCY = 8_000.0
+AUDIO_MEL_FLOOR = 1e-3
+AUDIO_MAX_MEL_FRAMES = (AUDIO_MAX_SAMPLES - 1) // AUDIO_HOP_LENGTH
+AUDIO_MAX_TOKENS = ((AUDIO_MAX_MEL_FRAMES + 1) // 2 + 1) // 2
+AUDIO_HIDDEN = 1024
+AUDIO_HEADS = 8
+AUDIO_LAYERS = 12
+AUDIO_OUTPUT_PROJ_DIMS = 1536
+AUDIO_SUBSAMPLING_CONV_CHANNELS = (128, 32)
+AUDIO_CONV_KERNEL_SIZE = 5
+AUDIO_ATTENTION_CHUNK_SIZE = 12
+AUDIO_ATTENTION_CONTEXT_LEFT = 13
+AUDIO_ATTENTION_CONTEXT_RIGHT = 0
+AUDIO_TOKEN_ID = 258_881
+BOA_TOKEN_ID = 256_000
+EOA_TOKEN_ID = 258_883
+# 12-layer 1024-dim BF16 model.audio_tower.* weights and clip buffers (751 tensors, 609,650,176 B).
+AUDIO_TOWER_BYTES = 609_650_176
+AUDIO_UPLOAD_BYTES = AUDIO_CHANNELS * AUDIO_MAX_SAMPLES * 4 + 32
+
 
 def vision_tower_bytes(text_hidden: int) -> int:
     """Return replicated per-rank BF16 vision tower and embed_vision projection bytes."""
     return VISION_TOWER_BYTES + text_hidden * VISION_HIDDEN * 2
+
+
+def audio_tower_bytes(text_hidden: int) -> int:
+    """Return replicated per-rank BF16 audio tower and embed_audio projection bytes."""
+    return AUDIO_TOWER_BYTES + text_hidden * AUDIO_OUTPUT_PROJ_DIMS * 2
+
+
+def audio_token_count(num_samples: int) -> int:
+    """Return the exact number of Gemma 4 audio soft tokens for a 16 kHz clip length."""
+    if num_samples <= AUDIO_HOP_LENGTH:
+        return 0
+    mel_frames = min((num_samples - 1) // AUDIO_HOP_LENGTH, AUDIO_MAX_MEL_FRAMES)
+    return ((mel_frames + 1) // 2 + 1) // 2
 
 
 _PER_LAYER_OVERRIDE_KEYS = frozenset({"head_dim", "num_key_value_heads"})
@@ -343,6 +386,8 @@ class ModelConfig:
     quantization: dict
     draft: DraftConfig | None = None
     vision_config: dict | None = None
+    audio_config: dict | None = None
+    audio_token_id: int = AUDIO_TOKEN_ID
 
     @classmethod
     def load(cls, snapshot):
@@ -447,13 +492,35 @@ class ModelConfig:
         vision = raw.get("vision_config")
         if vision is not None and not isinstance(vision, dict):
             raise ValueError("Gemma 4 vision_config must be an object")
-        provisional = cls(architecture, text_prefix, text, {}, vision_config=vision)
+        audio = raw.get("audio_config")
+        if audio is not None and not isinstance(audio, dict):
+            raise ValueError("Gemma 4 audio_config must be an object")
+        raw_audio_token_id = raw.get("audio_token_id")
+        if raw_audio_token_id is None:
+            audio_token_id = AUDIO_TOKEN_ID
+            if audio is not None and not 0 <= audio_token_id < text["vocab_size"]:
+                raise ValueError(f"Gemma 4 audio_token_id must be in [0, vocab_size): {audio_token_id!r}")
+        elif type(raw_audio_token_id) is int and 0 <= raw_audio_token_id < text["vocab_size"]:
+            audio_token_id = raw_audio_token_id
+        else:
+            raise ValueError(f"Gemma 4 audio_token_id must be in [0, vocab_size): {raw_audio_token_id!r}")
+        provisional = cls(
+            architecture,
+            text_prefix,
+            text,
+            {},
+            vision_config=vision,
+            audio_config=audio,
+            audio_token_id=audio_token_id,
+        )
         return cls(
             architecture,
             text_prefix,
             text,
             _parse_quantization(raw, provisional),
             vision_config=vision,
+            audio_config=audio,
+            audio_token_id=audio_token_id,
         )
 
     def validate_shard(self, shard) -> None:
@@ -489,6 +556,11 @@ class ModelConfig:
     @property
     def vocabulary(self) -> int:
         return self.text["vocab_size"]
+
+    @property
+    def pad_token_id(self) -> int:
+        raw = self.text.get("pad_token_id", 0)
+        return 0 if raw is None else int(raw)
 
     @property
     def heads(self) -> int:

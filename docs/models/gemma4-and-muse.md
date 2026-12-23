@@ -10,11 +10,21 @@
     or `--language-model-only` to drop the vision tower and reclaim KV capacity):
     `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
     `gemma-4-31b` (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
-  - Text-only by default (16-layer clipped-linear `E2B`/`E4B` and unified `12B`
-    vision towers are not yet parameterized; `--image-concurrency` is rejected):
+  - Audio enabled by default (12-layer 1024-dim BF16 USM Conformer audio encoder
+    plus `embed_audio` projection for `/v1/audio/transcriptions` and
+    `/v1/audio/translations` alongside chat/tools/reasoning; 16 kHz mono up to
+    30 s / 750 soft tokens; pass `--no-audio` or `--language-model-only` to
+    drop the audio tower and reclaim ~586–589 MiB/rank; 16-layer clipped-linear
+    vision towers are not yet parameterized and reject `--image-concurrency`):
     `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB), `gemma-4-e4b-nvfp4`
-    (`unsloth/`, 7.6 GiB), `gemma-4-12b` (22.3 GiB), `gemma-4-12b-nvfp4`
-    (`unsloth/`, 8.7 GiB).
+    (`unsloth/`, 7.6 GiB). Audio encoder numerical parity against
+    `transformers.models.gemma4` and CUDA graph capture/replay are verified on
+    SM120 with synthetic checkpoint weights; full `ignition export` and live
+    `flare run` on the published `google/gemma-4-E2B-it` / `E4B-it` checkpoints
+    have not yet been run.
+  - Text-only by default (unified `12B` vision tower is not yet parameterized;
+    `--image-concurrency` is rejected):
+    `gemma-4-12b` (22.3 GiB), `gemma-4-12b-nvfp4` (`unsloth/`, 8.7 GiB).
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`

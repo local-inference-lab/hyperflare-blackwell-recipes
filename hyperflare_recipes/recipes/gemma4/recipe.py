@@ -7,8 +7,9 @@
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
+from ignition.components.capacity import request_capacity
 from ignition.declaration import (
     Checkpoint,
     RankCosts,
@@ -19,6 +20,7 @@ from ignition.declaration import (
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
+    ParameterGroup,
     ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
@@ -26,6 +28,7 @@ from ignition.parameters import (
     UsageError,
     VisionParameters,
     explicit_flags_from_args,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -34,7 +37,52 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
 )
-from .config import PAGE_TOKENS, VISION_FEATURES, VISION_MAX_IMAGES, VISION_UPLOAD_BYTES, vision_tower_bytes
+from .config import (
+    AUDIO_MAX_TOKENS,
+    AUDIO_UPLOAD_BYTES,
+    PAGE_TOKENS,
+    VISION_FEATURES,
+    VISION_MAX_IMAGES,
+    VISION_UPLOAD_BYTES,
+    audio_tower_bytes,
+    vision_tower_bytes,
+)
+
+
+_AUDIO_HIDDEN_BY_ALIAS = {
+    "gemma-4-e2b": 1536,
+    "gemma-4-e4b": 2560,
+    "gemma-4-e4b-nvfp4": 2560,
+}
+# Cache inspected replacement checkpoints by (alias, repository, revision, stored_bytes)
+# -> text hidden size when a supported audio_config is present, or None when absent.
+_INSPECTED_AUDIO_HIDDEN: dict[tuple[str, str, str, int], int | None] = {}
+
+
+def _checkpoint_key(checkpoint: Any) -> tuple[str, str, str, int]:
+    return (
+        checkpoint.alias,
+        checkpoint.repository,
+        checkpoint.revision,
+        int(checkpoint.stored_bytes),
+    )
+
+
+def _checkpoint_audio_hidden(checkpoint: Any) -> int | None:
+    """Return text hidden size when ``checkpoint`` carries the parameterized E2B/E4B audio tower."""
+    if checkpoint is None:
+        return None
+    key = _checkpoint_key(checkpoint)
+    if key in _INSPECTED_AUDIO_HIDDEN:
+        return _INSPECTED_AUDIO_HIDDEN[key]
+    return _AUDIO_HIDDEN_BY_ALIAS.get(checkpoint.alias)
+
+
+def _audio_supported(context: ParameterContext | None) -> bool:
+    """Return whether context's checkpoint carries the parameterized Gemma 4 audio encoder."""
+    if context is None or context.checkpoint is None:
+        return True
+    return _checkpoint_audio_hidden(context.checkpoint) is not None
 
 
 def _checkpoint_supports_vision(checkpoint: Any) -> bool:
@@ -114,7 +162,8 @@ def _ranks_for_config(config, *, vision: bool) -> dict[int, RankCosts]:
 
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
-    """Reject unsupported modeling overrides and resolve RankCosts, vision support, draft budget, and context."""
+    """Reject unsupported modeling overrides and resolve RankCosts, vision/audio support, draft budget, and context."""
+    from .audio import supports_audio_config
     from .config import ModelConfig, validate_modeling_overrides
     from .vision import supports_vision_config
 
@@ -124,6 +173,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         return None  # Minimal discovery metadata defers full geometry validation to preparation.
     config = ModelConfig.from_dict(raw)
     vision = supports_vision_config(config)
+    audio = supports_audio_config(config)
     ranks = _ranks_for_config(config, vision=vision)
     effective_context = (min(config.text["max_position_embeddings"], RECIPE.context) // PAGE_TOKENS) * PAGE_TOKENS
     if effective_context < PAGE_TOKENS:
@@ -131,10 +181,11 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     context = None if effective_context == RECIPE.context else effective_context
     draft_bytes = _DRAFT_BYTES_BY_HIDDEN.get(config.hidden, replacement.draft_bytes)
     device_bytes = replacement.device_bytes
-    if vision:
-        tower_bytes = vision_tower_bytes(config.hidden)
-        if replacement.stored_bytes > tower_bytes:
-            device_bytes = (replacement.stored_bytes - tower_bytes) + draft_bytes
+    replicated_bytes = (vision_tower_bytes(config.hidden) if vision else 0) + (
+        audio_tower_bytes(config.hidden) if audio else 0
+    )
+    if replicated_bytes and replacement.stored_bytes > replicated_bytes:
+        device_bytes = (replacement.stored_bytes - replicated_bytes) + draft_bytes
     updated = replace(
         replacement,
         device_bytes=device_bytes,
@@ -143,6 +194,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         draft_bytes=draft_bytes,
         context=context,
     )
+    _INSPECTED_AUDIO_HIDDEN[_checkpoint_key(updated)] = config.hidden if audio else None
     return None if updated == replacement else updated
 
 _FP8_TO_BF16_COSTS: dict[tuple[int, int], tuple[int, int]] = {
@@ -178,6 +230,45 @@ def _gemma4_bf16_rank_costs(costs: Any, context: ParameterContext) -> tuple[int,
 
 
 @dataclass(frozen=True)
+class Gemma4AudioParameters(ParameterGroup):
+    """Preparation control for the Gemma 4 E2B/E4B native audio encoder."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        True,
+        negated_flag="--no-audio",
+        manifest_key="audio_encoder",
+        dict_key="audio_encoder",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="omit the Gemma 4 E2B/E4B audio encoder and transcription endpoints",
+        status_label=lambda v: "no audio" if not v else None,
+    )
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not _audio_supported(context):
+            return []
+        return super().status_parts(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not _audio_supported(context):
+            return []
+        return super().reproduction_args(context)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        if not self.enabled:
+            return costs
+        hidden = _checkpoint_audio_hidden(context.checkpoint)
+        if hidden is None:
+            return costs
+        max_concurrency = context.root.max_concurrency if context.root is not None else 4
+        slots = request_capacity(max_concurrency)
+        extra = audio_tower_bytes(hidden) + AUDIO_UPLOAD_BYTES + slots * AUDIO_MAX_TOKENS * hidden * 2
+        return replace(costs, graph_bytes=costs.graph_bytes + extra)
+
+
+@dataclass(frozen=True)
 class Gemma4Parameters(RecipeParameters):
     """Preparation parameters for Gemma 4 checkpoints."""
 
@@ -187,25 +278,37 @@ class Gemma4Parameters(RecipeParameters):
         supported_dtypes=("fp8", "bf16"),
         bf16_rank_costs_fn=_gemma4_bf16_rank_costs,
     )
+    audio: Gemma4AudioParameters = Gemma4AudioParameters()
 
     def _for_context(self, context: ParameterContext | None) -> "Gemma4Parameters":
-        if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
-            return replace(
-                self,
-                vision=replace(self.vision, language_model_only=True, image_concurrency=None),
+        result = self
+        if result.vision is not None and not result.vision.language_model_only and not _vision_supported(context):
+            result = replace(
+                result,
+                vision=replace(result.vision, language_model_only=True, image_concurrency=None),
             )
-        return self
+        if result.audio.enabled and not _audio_supported(context):
+            result = replace(result, audio=replace(result.audio, enabled=False))
+        return result
 
     def resolve(self, args: Any, configuration: Any, alias: str, context: ParameterContext) -> "Gemma4Parameters":
         resolved = super().resolve(args, configuration, alias, context)
+        explicit_flags = explicit_flags_from_args(args)
+        explicit_lmo = "--language-model-only" in explicit_flags or bool(
+            resolved.vision is not None and resolved.vision.language_model_only
+        )
+        if explicit_lmo and resolved.audio.enabled:
+            resolved = replace(resolved, audio=replace(resolved.audio, enabled=False))
+        if resolved.audio.enabled and not _audio_supported(context):
+            resolved = replace(resolved, audio=replace(resolved.audio, enabled=False))
         if resolved.vision is not None and not _vision_supported(context):
-            if resolved.vision.image_concurrency is not None or "--image-concurrency" in explicit_flags_from_args(args):
+            if resolved.vision.image_concurrency is not None or "--image-concurrency" in explicit_flags:
                 raise UsageError(
                     f"{alias}: vision tower is not parameterized for this checkpoint; "
                     "omit --image-concurrency or pass --language-model-only"
                 )
             if not resolved.vision.language_model_only:
-                return replace(
+                resolved = replace(
                     resolved,
                     vision=replace(resolved.vision, language_model_only=True, image_concurrency=None),
                 )
@@ -228,7 +331,17 @@ class Gemma4Parameters(RecipeParameters):
         return super(Gemma4Parameters, self._for_context(context)).manifest_parameters(context)
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
-        return super(Gemma4Parameters, self._for_context(context)).reproduction_args(context)
+        effective = self._for_context(context)
+        args = super(Gemma4Parameters, effective).reproduction_args(context)
+        # On audio-capable checkpoints where vision is unparameterized (E2B/E4B),
+        # omitting the inferred --language-model-only flag preserves audio on round-trip;
+        # when audio is disabled, --no-audio alone reproduces text-only export cleanly.
+        if _audio_supported(context) and not _vision_supported(context):
+            if effective.audio.enabled:
+                args = [flag for flag in args if flag != "--language-model-only"]
+            elif "--no-audio" in args and "--language-model-only" in args:
+                args = [flag for flag in args if flag != "--language-model-only"]
+        return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         return super(Gemma4Parameters, self._for_context(context)).to_dict(context)
