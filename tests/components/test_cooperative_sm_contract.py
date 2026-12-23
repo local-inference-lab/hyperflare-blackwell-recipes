@@ -1067,7 +1067,14 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
     monkeypatch.setattr(moe, "register_finalizer", lambda session, cb, **kwargs: None)
     monkeypatch.setattr(moe, "record_numeric_tensor", lambda tensor: None)
     monkeypatch.setattr(m5_moe, "record_numeric_tensor", lambda tensor: None)
+    seen_projections: list[dict[str, object]] = []
+
+    def fake_prepare_projection(source, weight, output, *, session, name, workspace=None, activation_mode="quantized", **kwargs):
+        seen_projections.append({"name": name, "workspace": workspace, "activation_mode": activation_mode})
+        return SimpleNamespace(functional=lambda **f: None)
+
     monkeypatch.setattr(m5_moe, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "prepare_projection", fake_prepare_projection)
     monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
@@ -1136,6 +1143,10 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
         runtime=runtime,
     )
     assert seen_reserve[-1] == expected_reserve
+    assert {p["name"] for p in seen_projections} == {"m5.block3.moe.routed_down", "m5.block3.moe.routed_up"}
+    for p in seen_projections:
+        assert p["workspace"] is workspaces.moe
+        assert p["activation_mode"] == "auto"
     if stream_overlap and world_size > 1:
         assert layer.shared_all_reduce is not None
         workspaces.moe.register_parallel(

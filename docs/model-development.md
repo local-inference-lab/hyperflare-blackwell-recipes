@@ -91,12 +91,16 @@ independently without a shared model framework:
   - `expert_overlap.py` (`ConcurrentSharedExpert`) and `projection_overlap.py`
     (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
     explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
-    defer_launch=True)` records routed kernels before shared kernels; measure
-    both orderings in the complete model graph (DeepSeek V4.1 completes the
-    router projection on the main stream before forking the shared expert,
-    recording routed kernels ahead of shared kernels at 1–4 and 65–128 rows and
-    shared kernels ahead of routed kernels at 5–64 rows; crossovers are
-    geometry-dependent).
+    defer_launch=True)` records routed kernels before shared kernels;
+    `select_shared_expert_schedule` and `tune_shared_expert_schedules` race
+    `serial`, `overlap_immediate`, and `overlap_deferred` (plus
+    `split_down_pre_route` and `split_down_post_route` when `split_down=True`)
+    via cold-L2 `race_compositions` once per unique `(hidden, sh_intermediate,
+    routed_signature, rows, active_sms)` and materialized child-plan cohort
+    when autotuning is enabled (`nemotron_h` and `glm53` wire this after
+    `session.tune()`, while `--autotune-effort off` keeps conservative defaults
+    with zero extra compilation; DeepSeek V4.1 retains its static split-down
+    and 1–4 / 5–64 / 65–128 row crossovers pending follow-up wiring).
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
     vocabulary partitions across TP ranks before designated-rank sampling.

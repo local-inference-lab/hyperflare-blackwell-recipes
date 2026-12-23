@@ -217,8 +217,9 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   `--mixed-prefill` (text or vision; requires `--no-mtp` because DFlash2 needs
   separate prefill and verification graphs).
 - **Vision & 32 GiB GPU budgeting:** Captures 256/1,024/4,096/16,384-patch
-  graphs into `160 MiB`/slot BF16 feature buffers (image token `248056`;
-  3-axis `[11, 11, 10]` interleaved mRoPE offsets stored in continuation rows).
+  graphs into `160 MiB`/slot BF16 feature buffers (image token `248056`, video
+  token `248057`; 3-axis `[11, 11, 10]` interleaved mRoPE offsets stored in
+  continuation rows).
   The default 4-slot DFlash2 image plan exceeds 31 GiB free on a 32 GiB RTX 5090;
   use `--image-concurrency 1 --max-concurrency 4 --prefill-chunk-size 2048` on
   32 GiB GPUs, or `--language-model-only` for text-only cores (no image

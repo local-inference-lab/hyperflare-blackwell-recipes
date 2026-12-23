@@ -280,23 +280,59 @@ class UnquantizedProjection:
             return
         # One launch for the bounded wide-output/short-inner route: the
         # vocabulary correction of the proposal step streams the folded head
-        # once per launch, where b12x's one-column-per-CTA plan leaves each CTA
-        # nearly empty; see `decode_gemv` for the measured comparison. Every
-        # other projection stays on b12x's plan.
+        # once per launch, where b12x's default one-column-per-CTA plan leaves
+        # each CTA nearly empty; see `decode_gemv` for the measured comparison.
+        # SM120 always enters this route (preserving its fixed default under
+        # `--autotune-effort off`); SM121 enters only when autotuning is active
+        # so `--autotune-effort off` stays on b12x's plan unchanged.
         self.fused = (
             self.alpha == 1.0
             and plan_override is None
             and decode_gemv.decode_gemv_supported(source, weight, output, bias)
+            and decode_gemv.decode_gemv_route_enabled(source.device, session)
         )
         if self.fused:
-            self.weight, self.bias, self.output, self.plan = weight, bias, output, None
-            self.grid = decode_gemv.decode_gemv_grid(output.shape[1])
-            self.options = decode_gemv.decode_gemv_options(source.shape[0], source.shape[1],
-                                                           output.shape[1], bias)
-            self._program = prepare_triton(
-                decode_gemv._decode_gemv,
-                (source, weight, output, output if bias is None else bias),
-                self.grid, **self.options).compiled
+            self.weight, self.bias, self.output = weight, bias, output
+            self.query = decode_gemv.DecodeGemvQuery(
+                rows=int(source.shape[0]),
+                in_features=int(source.shape[1]),
+                out_features=int(output.shape[1]),
+                has_bias=bias is not None,
+            )
+            self.plan = decode_gemv.decode_gemv_plan(self.query, source.device)
+            self._apply_decode_gemv_tactic(decode_gemv.DEFAULT_TRITON_TACTIC, program=None)
+
+            def _prepare_decode_call(state):
+                return PreparedCall(run=lambda: state.run(source, weight, output, bias))
+
+            def _benchmark_decode_call(state, *, inputs):
+                operands = inputs()
+                return PreparedCall(
+                    run=lambda: state.run(operands.source, weight, operands.output, bias),
+                    produce=operands.produce,
+                    output=operands.output,
+                    owners=(operands, weight, bias),
+                )
+
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=_prepare_decode_call,
+                        benchmark_call=partial(
+                            _benchmark_decode_call,
+                            inputs=input_factory(
+                                source,
+                                output,
+                                storage=getattr(session, "benchmark_storage", None),
+                                session=session,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            register_finalizer(session, self._finalize_decode_gemv)
             return
         query_extra = {"alpha": self.alpha} if self.alpha != 1.0 else {}
         query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias, **query_extra)
@@ -358,9 +394,34 @@ class UnquantizedProjection:
             register_finalizer(session, lambda: setattr(self, "weight", None))
         return self
 
+    def _apply_decode_gemv_tactic(self, tactic: tuple, *, program=None) -> None:
+        self.tactic = tactic
+        kernel, grid, options = decode_gemv.decode_gemv_kernel_and_schedule(self.query, tactic)
+        if kernel is None:
+            self.grid = None
+            self.options = None
+            self._program = None
+            return
+        self.grid = grid
+        self.options = options
+        self._program = program
+
+    def _finalize_decode_gemv(self) -> None:
+        if not self.fused or self.plan is None:
+            return
+        prepared = getattr(self.plan, "prepared", None) or getattr(self.plan, "_prepared", None)
+        if prepared is None:
+            return
+        state = getattr(prepared, "state", None)
+        if state is None:
+            return
+        self._apply_decode_gemv_tactic(state.tactic, program=state.program)
+
     def __getstate__(self):
         state = dict(self.__dict__)
         state.pop("_program", None)
+        if state.get("fused"):
+            state["plan"] = None
         return state
 
     def allocate(self, device):
@@ -375,33 +436,70 @@ class UnquantizedProjection:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
             return output
         if self.fused:
-            expected_source = (self.options["ROWS"], self.options["K"])
+            tracing = torch.compiler.is_compiling() or get_proxy_mode() is not None
+            align = decode_gemv.POINTER_ALIGNMENT
+            expected_source = (self.query.rows, self.query.in_features)
+            expected_output = (self.query.rows, self.query.out_features)
+            expected_weight = (self.query.out_features, self.query.in_features)
             if (source.shape != expected_source or source.dtype is not torch.bfloat16
-                    or source.device != output.device or not source.is_contiguous()):
+                    or source.device != output.device or not source.is_contiguous()
+                    or (not tracing and source.data_ptr() % align != 0)):
                 raise ValueError(
-                    f"decode_gemv expected contiguous bf16 source of shape {expected_source} "
-                    f"on {output.device}, got {tuple(source.shape)} {source.dtype} on {source.device}"
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 source of shape "
+                    f"{expected_source} on {output.device}, got {tuple(source.shape)} "
+                    f"{source.dtype} on {source.device}"
+                )
+            if (output.shape != expected_output or output.dtype is not torch.bfloat16
+                    or not output.is_contiguous()
+                    or (not tracing and output.data_ptr() % align != 0)):
+                raise ValueError(
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 output of shape "
+                    f"{expected_output} on {output.device}, got {tuple(output.shape)} "
+                    f"{output.dtype} on {output.device}"
+                )
+            if (self.bias is None or self.bias.shape != (self.query.out_features,)
+                    or self.bias.dtype is not torch.bfloat16
+                    or self.bias.device != output.device or not self.bias.is_contiguous()
+                    or (not tracing and self.bias.data_ptr() % align != 0)):
+                raise ValueError(
+                    f"decode_gemv expected contiguous {align}-byte aligned bf16 bias of shape "
+                    f"{(self.query.out_features,)} on {output.device}"
                 )
             if weight is not None:
-                expected_weight = (self.options["N"], self.options["K"])
                 if (rhs.shape != expected_weight or rhs.dtype is not torch.bfloat16
-                        or rhs.device != output.device or not rhs.is_contiguous()):
+                        or rhs.device != output.device or not rhs.is_contiguous()
+                        or (not tracing and rhs.data_ptr() % align != 0)):
                     raise ValueError(
-                        f"decode_gemv expected contiguous bf16 weight of shape {expected_weight} "
-                        f"on {output.device}, got {tuple(rhs.shape)} {rhs.dtype} on {rhs.device}"
+                        f"decode_gemv expected contiguous {align}-byte aligned bf16 weight of shape "
+                        f"{expected_weight} on {output.device}, got {tuple(rhs.shape)} "
+                        f"{rhs.dtype} on {rhs.device}"
                     )
-            args = (source, rhs, output, output if self.bias is None else self.bias)
+            backend = str(self.tactic[0])
+            if backend == "torch":
+                torch.addmm(self.bias, source, rhs.T, beta=1.0, alpha=1.0, out=output)
+                return output
+            kernel = (
+                decode_gemv._decode_gemv_vec
+                if backend == "triton_vec"
+                else decode_gemv._decode_gemv
+            )
+            args = (source, rhs, output, self.bias)
             # Compiled forwards trace the kernel, never the process-local handle.
-            if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-                launch_triton(decode_gemv._decode_gemv, None, args, self.grid, **self.options)
+            if tracing:
+                launch_triton(kernel, None, args, self.grid, **self.options)
             else:
                 program = getattr(self, "_program", None)
                 if program is None:
+                    if source.is_cuda and torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "decode_gemv cannot lazily compile during CUDA graph capture; "
+                            "tune and finalize the preparation session before capture"
+                        )
                     program = prepare_triton(
-                        decode_gemv._decode_gemv, args, self.grid, **self.options
+                        kernel, args, self.grid, **self.options
                     ).compiled
                     self._program = program
-                launch_triton(decode_gemv._decode_gemv, program, args, self.grid, **self.options)
+                launch_triton(kernel, program, args, self.grid, **self.options)
             return output
         extra = {}
         if getattr(self, "persistent_flags", None) is not None:

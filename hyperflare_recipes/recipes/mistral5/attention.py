@@ -314,6 +314,7 @@ class SparseMQAMetadata:
         device: torch.device | str,
         *,
         shared_page_table: bool = False,
+        token_page_table: torch.Tensor | None = None,
         use_active_width: bool = False,
         use_local_positions: bool = False,
     ) -> SparseMQAMetadata:
@@ -324,12 +325,26 @@ class SparseMQAMetadata:
         if shared_page_table:
             if max_seqs != 1:
                 raise ValueError("shared_page_table=True requires max_seqs=1")
-            token_page_table = page_table[:1].expand(tokens, max_pages_per_seq)
+            if token_page_table is not None:
+                raise ValueError("shared_page_table=True cannot be combined with explicit token_page_table")
+            resolved_token_page_table = page_table[:1].expand(tokens, max_pages_per_seq)
+        elif token_page_table is not None:
+            if (
+                tuple(token_page_table.shape) != (tokens, max_pages_per_seq)
+                or token_page_table.dtype != torch.int32
+                or token_page_table.device != page_table.device
+                or not token_page_table.is_contiguous()
+            ):
+                raise ValueError(
+                    "token_page_table must be a contiguous int32 tensor of shape "
+                    f"{(tokens, max_pages_per_seq)} on {page_table.device}"
+                )
+            resolved_token_page_table = token_page_table
         else:
-            token_page_table = torch.zeros((tokens, max_pages_per_seq), dtype=torch.int32, device=device)
+            resolved_token_page_table = torch.zeros((tokens, max_pages_per_seq), dtype=torch.int32, device=device)
         return cls(
             page_table=page_table,
-            token_page_table=token_page_table,
+            token_page_table=resolved_token_page_table,
             request_ids=torch.zeros((tokens,), dtype=torch.int32, device=device),
             positions=torch.full((tokens,), -1, dtype=torch.int64, device=device),
             slots=torch.full((tokens,), -1, dtype=torch.int64, device=device),

@@ -17,9 +17,12 @@ import pytest
 import torch
 
 from hyperflare_recipes import recipes
+from hyperflare_recipes.components.packed_prefill import packed_prefill_graph_name
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.prompt_logprobs import prefill_variants
+from hyperflare_recipes.parameters import PackedPrefillParameters
 from hyperflare_recipes.recipes.mistral5 import contract, frontend
-from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig, _terminal_prefill_capacities
 from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
 from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS, continuation_layout, page_specs
 from hyperflare_recipes.recipes.mistral5.recipe import RECIPE
@@ -53,6 +56,7 @@ def _synthetic_catalog(
     *,
     include_vision: bool = True,
     include_mtp: bool = True,
+    packed_prefill: bool = False,
     world_size: int = 1,
     max_concurrency: int = 4,
     prefill_chunk: int = 4096,
@@ -65,6 +69,7 @@ def _synthetic_catalog(
         prefill_chunk=prefill_chunk,
         vision=replace(RECIPE.parameters.vision, language_model_only=not include_vision),
         speculation=RECIPE.parameters.speculation if include_mtp else None,
+        packed_prefill=PackedPrefillParameters(enabled=packed_prefill),
     )
     cfg = PreparationConfig(parameters=params, devices=tuple(range(world_size)))
     slots = cfg.request_capacity
@@ -194,6 +199,7 @@ def _synthetic_catalog(
     admission_fields = tuple(k for k in buffers if k.startswith("admission_"))
     command_fields = tuple(k for k in buffers if k.startswith("state_") and k != "state_pool")
 
+    terminal_caps = frozenset(_terminal_prefill_capacities(cfg.prefill_capacities))
     for enabled in serving_modes(cfg.mtp, cfg.mtp_only):
         suffix = "-no-mtp" if cfg.mtp and not enabled else ""
         for cap in cfg.prefill_capacities:
@@ -202,8 +208,21 @@ def _synthetic_catalog(
                 p_fields.append("draft_page_tables")
             if include_vision:
                 p_fields.extend(("vision_token_indices", "vision_feature_slot"))
-            signatures[f"prefill{cap}{suffix}"] = GraphSignature(
-                "prefill", 1, cap, tuple(p_fields), speculation_enabled=enabled
+            for graph_kind, _ in prefill_variants("prefill", cap, terminal_caps):
+                signatures[f"{graph_kind}{cap}{suffix}"] = GraphSignature(
+                    graph_kind, 1, cap, tuple(p_fields), speculation_enabled=enabled
+                )
+        for b_rows, req_tokens, packed_tokens in cfg.packed_prefill_shapes:
+            pp_fields = list(base_prefill)
+            if enabled:
+                pp_fields.append("draft_page_tables")
+            signatures[packed_prefill_graph_name(b_rows, req_tokens, packed_tokens, suffix=suffix)] = GraphSignature(
+                "terminal_prefill",
+                b_rows,
+                req_tokens,
+                tuple(pp_fields),
+                speculation_enabled=enabled,
+                packed_token_capacity=packed_tokens,
             )
         if not enabled:
             for b_cap in cfg.batch_capacities:

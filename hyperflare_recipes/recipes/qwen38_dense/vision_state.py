@@ -9,7 +9,10 @@ from dataclasses import dataclass
 import torch
 
 from ignition.components.vision_delivery import PreparedFeaturePublication
-from hyperflare_recipes.recipes.qwen38.contract import FEATURE_TOKEN as IMAGE_TOKEN_ID
+from hyperflare_recipes.recipes.qwen38.contract import (
+    FEATURE_TOKEN as IMAGE_TOKEN_ID,
+    VIDEO_FEATURE_TOKEN as VIDEO_TOKEN_ID,
+)
 from hyperflare_recipes.recipes.qwen38.vision import VisionMetadata
 
 FEATURES = 16384

@@ -306,7 +306,9 @@ def test_dense_default_plan_prepares_image_slots_and_language_model_only_drops_t
     assert (image.image_concurrency, image.max_images, image.language_model_only) == (4, 4, False)
     assert image.costs.state_row_bytes == 158_149_120
     assert image.graph_bytes == (4 << 30) + VISION_BYTES + 4 * VISION_SLOT_BYTES
-    assert contract.frontend(vision=True)["image_tokens"] == dict(feature_token=248056, span=None)
+    assert contract.frontend(vision=True)["image_tokens"] == dict(
+        feature_token=248056, video_feature_token=248057, span=None,
+    )
     # Concurrency clamps the default image slot count.
     narrow = planning.plan(RECIPE, RECIPE.checkpoints[0], (gpu(0, 48),), selected=None,
                            parameters=replace(RECIPE.parameters, max_concurrency=2, speculation=None),

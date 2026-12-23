@@ -13,7 +13,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import torch
 from safetensors import safe_open
@@ -40,6 +40,8 @@ __all__ = [
     "load_trellismx_layer_payload",
     "merge_tp2_layer_to_tp1",
     "pack_trellismx_lcm_atoms",
+    "release_integrated_page_cache",
+    "release_trellismx_layer_page_cache",
     "reshard_tp2_layer",
     "resolve_trellismx_source",
     "trellismx_lcm_atom_bytes",
@@ -534,6 +536,66 @@ def _is_weight_bank_key(key: str) -> bool:
     return key.startswith("w13_trellis_") or key.startswith("w2_trellis_")
 
 
+def _should_release_page_cache(device: torch.device | int | None = None) -> bool:
+    """Return True when loading onto an integrated GPU whose page cache counts against free memory."""
+    if device is not None:
+        target = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        if target.type != "cuda":
+            return False
+        return bool(torch.cuda.get_device_properties(target).is_integrated)
+    if not torch.cuda.is_initialized():
+        return False
+    return bool(torch.cuda.get_device_properties(torch.cuda.current_device()).is_integrated)
+
+
+def release_integrated_page_cache(
+    paths: Sequence[Path],
+    *,
+    device: torch.device | int | None = None,
+) -> None:
+    """Drop clean file-backed pages from unified-memory page cache on integrated CUDA GPUs."""
+    if not paths or not _should_release_page_cache(device):
+        return
+    from ignition.preparation.host_memory import release_page_cache
+
+    # Unified memory counts cached checkpoint and sidecar pages against the GPU; drop them after reading.
+    release_page_cache(paths)
+
+
+def _trellismx_layer_sidecar_paths(
+    source: TrellisMxSource,
+    *,
+    layer: int,
+    rank: int,
+) -> tuple[Path, ...]:
+    """Return the on-disk sidecar file path(s) read for one layer and rank."""
+    if source.needs_tp2_reshard:
+        return (
+            source.root_dir / f"layer-{layer:03d}-rank-0.safetensors",
+            source.root_dir / f"layer-{layer:03d}-rank-1.safetensors",
+        )
+    return (source.root_dir / f"layer-{layer:03d}-rank-{rank}.safetensors",)
+
+
+def release_trellismx_layer_page_cache(
+    source: TrellisMxSource,
+    *,
+    layer: int,
+    rank: int,
+    device: torch.device | int | None = None,
+    collect_gc: bool = False,
+) -> None:
+    """Drop clean sidecar pages after a consumer frees all mmap-backed payload tensors."""
+    if not _should_release_page_cache(device):
+        return
+    if collect_gc:
+        # safe_open returns zero-copy mmap-backed CPU tensors; unmap before POSIX_FADV_DONTNEED.
+        gc.collect()
+    from ignition.preparation.host_memory import release_page_cache
+
+    release_page_cache(_trellismx_layer_sidecar_paths(source, layer=layer, rank=rank))
+
+
 def load_trellismx_layer_payload(
     source: TrellisMxSource,
     layer: int,
@@ -569,6 +631,7 @@ def load_trellismx_layer_payload(
                 for k in f1.keys()
                 if load_streams or not _is_weight_bank_key(k)
             }
+        # Replicated entries in reshard_tp2_layer alias safe_open mmaps; consumers drop page cache after freeing them.
         return reshard_tp2_layer(
             t0,
             meta0,
@@ -606,6 +669,7 @@ def load_trellismx_layer_payload(
             for k in fh.keys()
             if load_streams or not _is_weight_bank_key(k)
         }
+    # Direct-load tensors stay mmap-backed until consumed; callers drop page cache after freeing them.
     scales = _normalize_intermediate_scales(cpu_tensors, str(sidecar_path))
     cpu_tensors["intermediate_scales_fp16"] = scales
     if "slice_begin" not in metadata and "local_atom_begin" not in metadata:
@@ -735,5 +799,6 @@ def load_ds41_trellis_experts(
         attached = attach_trellismx_p8_runtime(prepared, runtime, backend=in_tree_p8_backend())
         del prepared
         gc.collect()
+    release_trellismx_layer_page_cache(source, layer=layer, rank=rank, device=device)
 
     return attached

@@ -128,9 +128,15 @@ class PreparationConfig(BasePreparationConfig):
     def request_capacity(self) -> int:
         return request_capacity(self.max_active)
 
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        return ()
+
     def __post_init__(self):
         if not isinstance(self.parameters, OvisOCR3Parameters):
             raise TypeError("OvisOCR3 PreparationConfig requires OvisOCR3Parameters")
+        if self.parameters.speculation is not None:
+            raise ValueError("OvisOCR3 preparation does not support speculative decoding")
         if type(self.device) is not int or self.device < 0:
             raise ValueError("OvisOCR3 preparation requires a non-negative GPU ordinal")
         request_capacity(self.max_active)

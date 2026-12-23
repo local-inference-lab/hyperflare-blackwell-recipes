@@ -1464,3 +1464,194 @@ def test_tiered_moe_runtime_trellis_import_error_names_flashinfer_pr228(tmp_path
             kernel_cache=tmp_path / "cache",
             core_storage=fake_storage,
         )
+
+
+def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_path, monkeypatch):
+    """Both direct and reshard payloads defer release until consumers free mmap-backed tensors on integrated CUDA."""
+    import contextlib
+    import sys
+    import types
+
+    from ignition.preparation import host_memory
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    _write_synthetic_sidecar_dir(tmp_path, tp_size=2, num_layers=1, local_inter=192, seed=7)
+    src_tp2 = resolve_trellismx_source(tmp_path, world_size=2, num_layers=1)
+    src_tp1 = resolve_trellismx_source(tmp_path, world_size=1, num_layers=1)
+    assert src_tp2 is not None and src_tp1 is not None
+
+    p0 = src_tp2.root_dir / "layer-000-rank-0.safetensors"
+    p1 = src_tp2.root_dir / "layer-000-rank-1.safetensors"
+
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(host_memory, "release_page_cache", lambda paths: events.append(("release", tuple(paths))))
+
+    # 1. Explicit integrated CUDA device: neither direct nor reshard load releases while returned tensors
+    #    (including replicated mmap aliases) remain live; consumer helper releases (p0,) and (p0, p1) after free.
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
+    direct_tensors, _ = load_trellismx_layer_payload(src_tp2, layer=0, rank=0)
+    reshard_tensors, _ = load_trellismx_layer_payload(src_tp1, layer=0, rank=0)
+    assert events == []
+    del direct_tensors, reshard_tensors
+    tmx_mod.release_trellismx_layer_page_cache(src_tp2, layer=0, rank=0, device=torch.device("cuda", 0))
+    tmx_mod.release_trellismx_layer_page_cache(src_tp1, layer=0, rank=0, device=torch.device("cuda", 0))
+    assert events == [("release", (p0,)), ("release", (p0, p1))]
+
+    # 2. device=None with initialized integrated CUDA drops both direct and reshard sidecars via current_device().
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    tmx_mod.release_trellismx_layer_page_cache(src_tp2, layer=0, rank=0)
+    tmx_mod.release_trellismx_layer_page_cache(src_tp1, layer=0, rank=0)
+    assert events == [("release", (p0,)), ("release", (p0, p1))]
+
+    # 3. device=None with uninitialized CUDA never calls current_device() and skips release_page_cache.
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def _fail_current_device():
+        raise AssertionError("current_device must not be called when CUDA is uninitialized")
+
+    monkeypatch.setattr(torch.cuda, "current_device", _fail_current_device)
+    tmx_mod.release_trellismx_layer_page_cache(src_tp2, layer=0, rank=0)
+    tmx_mod.release_trellismx_layer_page_cache(src_tp1, layer=0, rank=0)
+    assert events == []
+
+    # 4. Discrete CUDA device skips release_page_cache.
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
+    tmx_mod.release_trellismx_layer_page_cache(src_tp2, layer=0, rank=0, device=torch.device("cuda", 0))
+    tmx_mod.release_trellismx_layer_page_cache(src_tp1, layer=0, rank=0, device=torch.device("cuda", 0))
+    assert events == []
+
+    # 5. Explicit CPU device skips release_page_cache without querying CUDA device properties.
+    events.clear()
+
+    def _fail_get_device_properties(_d):
+        raise AssertionError("get_device_properties must not be called for CPU device")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _fail_get_device_properties)
+    tmx_mod.release_trellismx_layer_page_cache(src_tp2, layer=0, rank=0, device=torch.device("cpu"))
+    tmx_mod.release_trellismx_layer_page_cache(src_tp1, layer=0, rank=0, device=torch.device("cpu"))
+    assert events == []
+
+    # 6. load_ds41_trellis_experts drops both direct (p0,) and reshard (p0, p1) strictly after consuming cpu_tensors.
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
+    fake_trellismx = types.ModuleType("b12x.moe.fused_moe.trellismx")
+    fake_trellismx.prepare_trellismx_experts = lambda payload, meta, **kw: (
+        events.append(("prepare", None)) or SimpleNamespace()
+    )
+    fake_p8 = types.ModuleType("b12x.moe.fused_moe.trellismx_p8")
+    fake_p8.attach_trellismx_p8_runtime = lambda prep, rt, **kw: ("attached", prep, rt)
+    fake_p8_rt = types.ModuleType("b12x.moe.fused_moe.trellismx_p8_runtime")
+    fake_p8_rt.P8NativeTPMoE = lambda *a, **kw: SimpleNamespace()
+    fake_p8_rt.P8TensorSource = lambda *a, **kw: SimpleNamespace()
+    fake_p8_rt.in_tree_p8_backend = lambda: "backend"
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx", fake_trellismx)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_p8)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8_runtime", fake_p8_rt)
+    monkeypatch.setattr(tmx_mod, "layer_transient_scope", contextlib.nullcontext)
+    monkeypatch.setattr(tmx_mod, "persist_p8_runtime_fields", lambda rt, include_streams=True: None)
+    monkeypatch.setattr(tmx_mod, "_persist_tiny_prepared_fields", lambda prep: prep)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+
+    class _FakeDevTensor:
+        def to(self, *, device):
+            return torch.zeros((2,), dtype=torch.uint8)
+
+    monkeypatch.setattr(
+        tmx_mod,
+        "load_trellismx_layer_payload",
+        lambda _s, layer, rank: ({"w13": _FakeDevTensor()}, {}),
+    )
+    tmx_mod.load_ds41_trellis_experts(
+        src_tp2, layer=0, rank=0, world_size=2,
+        num_experts=4, hidden_size=64, global_intermediate_size=64,
+        top_k=2, swiglu_limit=7.0, device=torch.device("cuda", 0),
+    )
+    tmx_mod.load_ds41_trellis_experts(
+        src_tp1, layer=0, rank=0, world_size=1,
+        num_experts=4, hidden_size=64, global_intermediate_size=64,
+        top_k=2, swiglu_limit=7.0, device=torch.device("cuda", 0),
+    )
+    assert events == [
+        ("prepare", None),
+        ("release", (p0,)),
+        ("prepare", None),
+        ("release", (p0, p1)),
+    ]
+
+
+def test_deepseek_weight_loader_releases_trellismx_page_cache_after_offload_ingest(tmp_path, monkeypatch):
+    """DeepSeekWeightLoader.load_layer runs gc.collect and releases sidecar page cache after offload ingest on integrated GPUs."""
+    from ignition.preparation import host_memory
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+    import hyperflare_recipes.recipes.deepseek41.weights as weights_mod
+
+    _write_synthetic_sidecar_dir(tmp_path, tp_size=2, num_layers=1, local_inter=192, seed=11)
+    src_tp2 = resolve_trellismx_source(tmp_path, world_size=2, num_layers=1)
+    src_tp1 = resolve_trellismx_source(tmp_path, world_size=1, num_layers=1)
+    assert src_tp2 is not None and src_tp1 is not None
+
+    p0 = src_tp2.root_dir / "layer-000-rank-0.safetensors"
+    p1 = src_tp2.root_dir / "layer-000-rank-1.safetensors"
+
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(weights_mod, "_retain_wo_scale_rows", lambda: False)
+    monkeypatch.setattr(weights_mod, "should_pack_unpadded_k64", lambda *_a, **_kw: False)
+    monkeypatch.setattr(tmx_mod.gc, "collect", lambda: events.append(("gc_collect", None)) or 0)
+    monkeypatch.setattr(host_memory, "release_page_cache", lambda paths: events.append(("release", tuple(paths))))
+
+    class _FakePacker:
+        def ingest_trellismx_layer(self, layer_idx, layer_loader, **_kw):
+            payload, _meta = layer_loader(layer_idx, True)
+            del payload
+            events.append(("ingest", layer_idx))
+            return object()
+
+    def _make_loader(src, world_size: int):
+        loader = object.__new__(weights_mod.DeepSeekWeightLoader)
+        loader.config = SimpleNamespace(
+            text={
+                "kv_source_layer_ids": (),
+                "index_source_layer_ids": (),
+                "engram_layer_ids": (),
+                "moe_intermediate_size": 384,
+                "swiglu_limit": 7.0,
+            },
+            vision=None,
+            is_exl3=False,
+        )
+        loader.shard = TensorParallelShard(rank=0, world_size=world_size)
+        loader.device = torch.device("cuda", 0)
+        loader.tiered_packer = _FakePacker()
+        loader.trellismx_source = src
+        loader.share_expert_slabs = False
+        loader.lcm_shards = 1
+        loader.load_linear_group = lambda *_a, **_kw: object()
+        loader.load_attention_output = lambda *_a, **_kw: object()
+        loader.load_tensor = lambda *_a, **_kw: object()
+        loader.load_padded_tensor = lambda *_a, **_kw: object()
+        loader.load_linear = lambda *_a, **_kw: object()
+        return loader
+
+    # 1. Integrated GPU: direct (TP=2) and reshard (TP=1) both run ingest -> gc_collect -> release.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
+    _make_loader(src_tp2, world_size=2).load_layer(0)
+    assert events == [("ingest", 0), ("gc_collect", None), ("release", (p0,))]
+
+    events.clear()
+    _make_loader(src_tp1, world_size=1).load_layer(0)
+    assert events == [("ingest", 0), ("gc_collect", None), ("release", (p0, p1))]
+
+    # 2. Discrete GPU: ingest runs with zero gc.collect and zero release_page_cache.
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
+    _make_loader(src_tp2, world_size=2).load_layer(0)
+    assert events == [("ingest", 0)]

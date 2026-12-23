@@ -128,6 +128,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     across TP1/TP2/TP3 resident and offload profiles, thin redundant prefill and
     terminal-prefill graph capacities, and omit unused `wo_a.values_tiled`
     copies (`tiled=False`) on TP2 resident CuTe-megakernel layers.
+- **Integrated GPU preparation memory (`SM121` / unified memory):** On
+  integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
+  (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2
+  checkpoint shards after weight loading and for each layer's TrellisMX
+  sidecar file(s) after reading them so cached shard pages do not count against
+  unified free memory during tuning, compilation, and capture. Tight integrated
+  preparation budgets (`0` bytes tuning-growth reserve and `256 MiB`
+  compile-worker device budget) apply on integrated GPUs for EXL3 checkpoints,
+  TP3 exports, and TP2 resident TrellisMX exports (non-offload).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

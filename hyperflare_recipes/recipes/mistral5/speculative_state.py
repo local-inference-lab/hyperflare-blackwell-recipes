@@ -387,6 +387,7 @@ class ConvSpeculativeState:
         state_len: int = GDP_CONV_STATE_LEN,
         null_state_index: int | None = None,
         allocate_verify_inputs: bool = True,
+        snapshot: torch.Tensor | None = None,
     ) -> None:
         if any(type(v) is not int or v <= 0 for v in (num_layers, max_seqs, conv_dim, max_width, state_len)):
             raise ValueError("ConvSpeculativeState dimensions must be positive integers")
@@ -400,9 +401,27 @@ class ConvSpeculativeState:
         self.null_state_index = null_state_index
         self.device = torch.device(device)
 
-        self.snapshot = torch.zeros(
-            (num_layers, max_seqs, state_len, conv_dim), dtype=torch.bfloat16, device=self.device
-        )
+        if snapshot is None:
+            self.snapshot = torch.zeros(
+                (num_layers, max_seqs, state_len, conv_dim), dtype=torch.bfloat16, device=self.device
+            )
+        else:
+            expected_shape = (num_layers, max_seqs, state_len, conv_dim)
+            if (
+                snapshot.shape != expected_shape
+                or snapshot.dtype != torch.bfloat16
+                or snapshot.device != self.device
+                or snapshot.stride(3) != 1
+                or snapshot.stride(2) < conv_dim
+                or snapshot.stride(1) < state_len * snapshot.stride(2)
+                or snapshot.stride(0) < max_seqs * snapshot.stride(1)
+            ):
+                raise ValueError(
+                    f"ConvSpeculativeState snapshot must be BF16 {expected_shape} on {self.device} "
+                    f"with non-overlapping strides and contiguous channels, got {snapshot.dtype} "
+                    f"{tuple(snapshot.shape)} stride={snapshot.stride()} on {snapshot.device}"
+                )
+            self.snapshot = snapshot
         self.verify_inputs: torch.Tensor | None = (
             torch.zeros((num_layers, max_seqs, max_width, conv_dim), dtype=torch.bfloat16, device=self.device)
             if allocate_verify_inputs

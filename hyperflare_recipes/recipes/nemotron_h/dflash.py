@@ -5,6 +5,7 @@
 """LiLiCorr context injection and bidirectional draft blocks."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -35,10 +36,27 @@ from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.scratch import ScratchArena
 
 from .config import PAGE_TOKENS
 from .decoder import PreparedDecoder, Scratch
 from .lilicorr import PreparedLatticeSelector
+from .overlap_tuning import (
+    DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS,
+    OVERLAP_SCHEDULE_OVERLAPPED,
+    OVERLAP_SCHEDULE_SERIAL,
+    OVERLAP_SCHEDULES,
+    ProjectionOverlapTrial,
+    child_plans_digest,
+    collect_projection_plans,
+    default_draft_mlp_overlap_schedule,
+    make_bf16_input_patterns,
+    make_projection_overlap_key,
+    mark_projection_overlap_functional,
+    register_projection_overlap_target,
+    session_autotune_enabled,
+    weight_format_signature,
+)
 
 
 _DEQUANT_FC_MIN_TOKENS = 1024
@@ -411,25 +429,46 @@ class DraftAttention:
         return output if self.reduce is None else self.reduce(output)
 
 
+class _DraftMLPOverlapForward:
+    def __init__(self, mlp, source_buf, output_buf, schedule):
+        self.mlp = mlp
+        self.source_buf = source_buf
+        self.output_buf = output_buf
+        self.schedule = schedule
+
+    def __call__(self):
+        self.output_buf.copy_(self.mlp._run_overlap_schedule(self.source_buf, schedule=self.schedule))
+
+
 class DraftMLP:
     def __init__(self, weights, source, *, session, name, workspace, runtime=None, coordinator=None, examples=None):
         output = declaration_tensor(examples, "nemotron.draft.mlp.output", source.shape, torch.bfloat16, source.device)
-        partial = (declaration_tensor(examples, "nemotron.draft.mlp.partial", source.shape, torch.bfloat16, source.device)
-                   if runtime is not None else output)
+        partial_out = (declaration_tensor(examples, "nemotron.draft.mlp.partial", source.shape, torch.bfloat16, source.device)
+                       if runtime is not None else output)
         self.reduce = None if runtime is None else PreparedAllReduce(
-            partial, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduce")
+            partial_out, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduce")
+        self._tokens = int(source.shape[0])
+        self._hidden = int(source.shape[1])
+        self._intermediate = 0
+        self._device = source.device
+        self._overlap_owner = None
+        self._overlap_handle = None
+        self._overlap_workspace = None
+        self.concurrent_up = None
+        self.overlap_schedule = OVERLAP_SCHEDULE_SERIAL
         if isinstance(weights, MLPWeights):
             width = _weight_out_features(weights.gate_up) // 2
             gate_up = declaration_tensor(examples, "nemotron.draft.mlp.gate_up",
                 (source.shape[0], 2 * width), torch.bfloat16, source.device)
             intermediate = declaration_tensor(examples, "nemotron.draft.mlp.intermediate",
                 (source.shape[0], width), torch.bfloat16, source.device)
-            self.fused = PreparedMLP(source, weights, gate_up, intermediate, partial,
+            self.fused = PreparedMLP(source, weights, gate_up, intermediate, partial_out,
                 session=session, name=name, workspace=workspace)
-            self.gate = self.up = self.down = self.concurrent_up = None
+            self.gate = self.up = self.down = None
         else:
             gate, up, down = weights
             shape = (source.shape[0], _weight_out_features(gate))
+            self._intermediate = int(shape[1])
             self.fused = None
             self.gate, self.up = (_draft_projection(source, weight,
                 declaration_tensor(examples, "nemotron.draft.mlp" + suffix, shape, torch.bfloat16, source.device),
@@ -437,27 +476,162 @@ class DraftMLP:
                 examples=examples, example_role="nemotron.draft.mlp" + suffix)
                 for weight, suffix in ((gate, ".gate"), (up, ".up")))
             self.down = _draft_projection(declaration_tensor(examples, "nemotron.draft.mlp.intermediate", shape, torch.bfloat16, source.device), down,
-                partial, session=session, name=name + ".down", workspace=workspace,
+                partial_out, session=session, name=name + ".down", workspace=workspace,
                 examples=examples, example_role="nemotron.draft.mlp.down")
-            overlap_ok = workspace.overlap and (
-                source.shape[0] <= 16 or torch.cuda.get_device_capability(source.device) != (12, 1)
+            default_schedule = default_draft_mlp_overlap_schedule(source.shape[0], source.device)
+            autotune_overlap = session_autotune_enabled(session)
+            base_eligible = (
+                isinstance(workspace, ScratchArena)
+                and workspace.overlap
+                and isinstance(self.up, (QuantizedProjection, UnquantizedProjection))
+                and self.up.bias is None
+                and getattr(self.gate, "plan", None) is not None
             )
-            self.concurrent_up = (ConcurrentProjectionChain((self.up,), parallel_plans=(self.gate.plan,),
-                session=session, workspace=workspace) if overlap_ok else None)
+            race_overlap = (
+                base_eligible
+                and autotune_overlap
+                and self._tokens <= DRAFT_MLP_OVERLAP_RACE_MAX_TOKENS
+            )
+            static_overlap = (
+                base_eligible
+                and not race_overlap
+                and default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+            )
+            if race_overlap or static_overlap:
+                overlap_owner = ConcurrentProjectionChain(
+                    (self.up,), parallel_plans=(self.gate.plan,), session=session, workspace=workspace,
+                )
+                if race_overlap:
+                    self._overlap_owner = overlap_owner
+                    self._overlap_workspace = workspace
+                    self.overlap_schedule = default_schedule
+                    self.concurrent_up = (
+                        overlap_owner if default_schedule == OVERLAP_SCHEDULE_OVERLAPPED else None
+                    )
+                    overlap_key = make_projection_overlap_key(
+                        kind="draft_mlp_up",
+                        rows=self._tokens,
+                        hidden=self._hidden,
+                        device=source.device,
+                        signature={
+                            "recipe": "nemotron_h",
+                            "cls": "DraftMLP",
+                            "intermediate": self._intermediate,
+                            "world_size": (
+                                int(len(coordinator.ranks))
+                                if (coordinator is not None and hasattr(coordinator, "ranks"))
+                                else (
+                                    int(getattr(runtime, "world_size", 1))
+                                    if runtime is not None
+                                    else 1
+                                )
+                            ),
+                            "gate_format": weight_format_signature(gate),
+                            "up_format": weight_format_signature(up),
+                        },
+                    )
+                    estimated_trial_bytes = (
+                        self._tokens * self._hidden * 5 + self._tokens * self._intermediate
+                    ) * 2
+                    self._overlap_handle = register_projection_overlap_target(
+                        session,
+                        key=overlap_key,
+                        default_schedule=default_schedule,
+                        make_trial=self._build_overlap_trial,
+                        apply_schedule=self.apply_overlap_schedule,
+                        plan_signature=self._overlap_plan_digest,
+                        numerics="bf16-draft-mlp-up-overlap-v1",
+                        estimated_trial_bytes=estimated_trial_bytes,
+                        workspace=workspace,
+                        coordinator=coordinator,
+                    )
+                else:
+                    self.concurrent_up = overlap_owner
+                    self.overlap_schedule = OVERLAP_SCHEDULE_OVERLAPPED
 
     def functional(self, *, session):
         if self.fused is not None:
             self.fused.functional(session=session)
         else:
-            if self.concurrent_up is not None:
-                self.concurrent_up.functional(session=session)
+            overlap = self._overlap_owner if self._overlap_owner is not None else self.concurrent_up
+            if overlap is not None:
+                overlap.functional(session=session)
             else:
                 self.up.functional(session=session)
             self.gate.functional(session=session)
             self.down.functional(session=session)
         if self.reduce is not None:
             self.reduce.functional(session=session)
+        if self._overlap_handle is not None:
+            mark_projection_overlap_functional(
+                session, self._overlap_handle, workspace=self._overlap_workspace
+            )
         return self
+
+    def apply_overlap_schedule(self, schedule: str) -> None:
+        """Bind the selected up-projection schedule and release preparation-only references."""
+        if schedule not in OVERLAP_SCHEDULES:
+            raise ValueError(f"unsupported DraftMLP overlap schedule: {schedule!r}")
+        owner = self._overlap_owner if self._overlap_owner is not None else self.concurrent_up
+        if schedule == OVERLAP_SCHEDULE_OVERLAPPED:
+            if owner is None:
+                raise ValueError("cannot enable DraftMLP overlap without a prepared ConcurrentProjectionChain")
+            self.concurrent_up = owner
+        else:
+            self.concurrent_up = None
+        self.overlap_schedule = schedule
+        self._overlap_owner = None
+        self._overlap_handle = None
+        self._overlap_workspace = None
+
+    def _overlap_plans(self) -> tuple[tuple[str, object], ...]:
+        return collect_projection_plans(("gate", self.gate), ("up", self.up))
+
+    def _overlap_plan_digest(self) -> str:
+        return child_plans_digest(self._overlap_plans())
+
+    def _run_overlap_schedule(self, source, *, schedule: str):
+        if schedule == OVERLAP_SCHEDULE_SERIAL:
+            pending = None
+            overlap = None
+        elif schedule == OVERLAP_SCHEDULE_OVERLAPPED:
+            overlap = self._overlap_owner if self._overlap_owner is not None else self.concurrent_up
+            if overlap is None:
+                raise ValueError("cannot run overlapped DraftMLP schedule without an active overlap owner")
+            pending = overlap.start(source)
+        else:
+            raise ValueError(f"unsupported DraftMLP overlap schedule: {schedule!r}")
+        gate = self.gate(source)
+        up = self.up(source) if pending is None else overlap.finish(pending, gate)
+        return (F.silu(gate.float()) * up.float()).bfloat16()
+
+    def _build_overlap_trial(self) -> ProjectionOverlapTrial:
+        source_buf, bench_patterns, holdout_patterns = make_bf16_input_patterns(
+            self._tokens, self._hidden, self._device
+        )
+        output_buf = torch.empty((self._tokens, self._intermediate), dtype=torch.bfloat16, device=self._device)
+        bench_producers = tuple(partial(source_buf.copy_, pattern) for pattern in bench_patterns)
+        holdout_producers = tuple(partial(source_buf.copy_, pattern) for pattern in holdout_patterns)
+
+        def build_candidate_forward(schedule: str):
+            return _DraftMLPOverlapForward(self, source_buf, output_buf, schedule)
+
+        resident_bytes = (
+            source_buf.nbytes
+            + output_buf.nbytes
+            + sum(t.nbytes for t in bench_patterns)
+            + sum(t.nbytes for t in holdout_patterns)
+        )
+        return ProjectionOverlapTrial(
+            build_candidate_forward=build_candidate_forward,
+            plans=self._overlap_plans(),
+            output_tensor=output_buf,
+            produce_inputs=bench_producers,
+            holdout_producers=holdout_producers,
+            resident_bytes=resident_bytes,
+            signature_kind="decode",
+            numerics="bf16-draft-mlp-up-overlap-v1",
+        )
 
     def __call__(self, source):
         if self.fused is not None:

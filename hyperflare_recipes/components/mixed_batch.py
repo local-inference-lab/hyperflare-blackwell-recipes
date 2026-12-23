@@ -204,8 +204,22 @@ def _validate_mixed_vision(vision_state, prompt_inputs, prompt_vision_indices, t
         & (prompt_vision_indices < vision_state.count[slot])
         & (prompt_vision_indices < vision_state.arena.shape[1])
     )
-    if vision_state.image_token is not None:
-        valid &= ~visual | (tokens == vision_state.image_token)
+    vision_tokens = getattr(vision_state, "vision_tokens", None)
+    if vision_tokens is None:
+        vision_tokens = tuple(
+            token
+            for token in (
+                getattr(vision_state, "image_token", None),
+                getattr(vision_state, "video_token", None),
+            )
+            if token is not None
+        )
+    # Use elementwise == / | accumulation rather than torch.isin so AOT graph capture succeeds.
+    if vision_tokens:
+        allowed = tokens == vision_tokens[0]
+        for token_id in vision_tokens[1:]:
+            allowed = allowed | (tokens == token_id)
+        valid &= ~visual | allowed
     valid &= ~visual | (vision_state.generation[slot] == prompt_inputs.row_generations[0])
     valid &= ~visual | (
         (vision_state.feature_slot >= 0) & (vision_state.feature_slot < vision_state.arena.shape[0])

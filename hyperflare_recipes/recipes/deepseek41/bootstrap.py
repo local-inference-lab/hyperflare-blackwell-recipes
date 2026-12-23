@@ -2370,12 +2370,19 @@ def _capture_w4a8_resident_repack(
 _TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
 
 
-def _is_tight_integrated_preparation(device, *, is_exl3: bool, world_size: int) -> bool:
+def _is_tight_integrated_preparation(
+    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
+) -> bool:
     """True on unified-memory GPUs whose resident DeepSeek V4.1 shards need tight preparation budgets."""
     return bool(
         torch.cuda.get_device_properties(device).is_integrated
-        and (is_exl3 or world_size == 3)
+        and (is_exl3 or (is_trellismx and world_size == 2) or world_size == 3)
     )
+
+
+def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
+    """True when TrellisMX routed experts stay resident in unified or device memory."""
+    return tmx_source is not None and not tiered_moe_offload.enabled
 
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
@@ -2415,9 +2422,18 @@ def _defer_declaration_scratch(device, decoder_scratch_pools, vision_scratch_poo
         raise
 
 
-def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int,
-                         tight_tp3_resident=False, tuning_growth_mib=None):
-    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+def _tuning_growth_scope(
+    device,
+    *,
+    is_exl3: bool,
+    world_size: int,
+    is_trellismx: bool = False,
+    tight_tp3_resident=False,
+    tuning_growth_mib=None,
+):
+    if _is_tight_integrated_preparation(
+        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx
+    ):
         return tuning_growth_bytes_override(0)
     if tuning_growth_mib is not None:
         return tuning_growth_bytes_override(int(tuning_growth_mib) << 20)
@@ -2426,8 +2442,12 @@ def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int,
     return contextlib.nullcontext()
 
 
-def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
-    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+def _compile_worker_scope(
+    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
+):
+    if _is_tight_integrated_preparation(
+        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx
+    ):
         return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
     return contextlib.nullcontext()
 
@@ -2533,7 +2553,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from .exl3 import is_exl3_quantization
-    from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
+    from .trellismx import release_integrated_page_cache, resolve_trellismx_source, trellismx_predictor_model_tag
 
     is_exl3 = config.is_exl3
     if not is_exl3:
@@ -2604,6 +2624,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
         progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
     dfly_identity = None
+    dfly_shard_paths = ()
     with core_storage.transient():
         peers = (
             None
@@ -2648,6 +2669,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 expect_local_subdir=config.draft_is_embedded,
             ).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
+            dfly_shard_paths = dfly_manifest.shard_paths
             dfly_identity = {
                 "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
                 "headers": [s.header_sha256 for s in dfly_manifest.shards],
@@ -2675,6 +2697,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
             )
         release_unused()
+    release_integrated_page_cache((*manifest.shard_paths, *dfly_shard_paths), device=device)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
@@ -3339,8 +3362,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             release_unused()
             torch.cuda.empty_cache()
 
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
+            is_trellismx=is_trellismx,
             tight_tp3_resident=bool(decoder_scratch_pools),
             tuning_growth_mib=policy.memory.tuning_growth_mib if tight_tp3_resident else None,
         )
@@ -3348,7 +3373,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             compile_scope = worker_device_bytes_override(int(policy.memory.compiler_worker_device_bytes))
         else:
             compile_scope = _compile_worker_scope(
-                device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
+                device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
+                is_trellismx=is_trellismx,
             )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool):
             with (

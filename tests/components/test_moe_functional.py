@@ -391,3 +391,335 @@ def test_record_routed_expert_tensors_resolves_trellis_lut_device(monkeypatch):
     moe.record_routed_expert_tensors(wrapped_meta)
     assert queried_devices == []
     assert recorded == []
+
+
+class _FakeOverlapArena(expert_overlap.ScratchArena):
+    def __init__(self, stream_handle: int = 1234):
+        self._stream_handle = stream_handle
+
+    @property
+    def auxiliary_stream(self):
+        return SimpleNamespace(cuda_stream=self._stream_handle)
+
+    def register_parallel(self, *plans):
+        pass
+
+    def views(self, *layouts):
+        return tuple(torch.empty(shape, dtype=dtype) for shape, dtype in layouts)
+
+
+class _FakeOverlapProjection:
+    def __init__(self, handle: int):
+        self.weight = torch.ones((8, 8), dtype=torch.bfloat16)
+        self.bias = None
+        self.output = torch.empty((2, 8), dtype=torch.bfloat16)
+        self.plan = SimpleNamespace(
+            handle=handle,
+            memory_requirements=lambda: SimpleNamespace(scratch_nbytes=64),
+        )
+        self.workspace_nbytes = 64
+
+    def functional(self, *, session):
+        self.output = None
+        return self
+
+
+def _make_functional_concurrent_shared(
+    monkeypatch,
+    *,
+    defer_launch: bool = False,
+    split_down: bool = False,
+    stream_handle: int = 1234,
+    plan_handles: tuple[int, int, int] = (11, 12, 13),
+):
+    callbacks = []
+    monkeypatch.setattr(
+        expert_overlap,
+        "register_finalizer",
+        lambda session, callback, **kwargs: callbacks.append(callback),
+    )
+    up_proj = _FakeOverlapProjection(plan_handles[0])
+    down_proj = _FakeOverlapProjection(plan_handles[1])
+    mlp_owner = SimpleNamespace(
+        up_projection=up_proj,
+        down_projection=down_proj,
+        intermediate=torch.empty((2, 8), dtype=torch.bfloat16),
+        activation_plan=SimpleNamespace(handle=plan_handles[2]),
+        functional=lambda **kwargs: None,
+    )
+    owner = expert_overlap.ConcurrentSharedExpert(
+        mlp_owner,
+        session=None,
+        parallel_plans=(up_proj.plan,),
+        workspace=_FakeOverlapArena(stream_handle),
+        defer_launch=defer_launch,
+        split_down=split_down,
+    ).functional(session=None)
+    for callback in callbacks:
+        callback()
+    return owner
+
+
+class _AOTReleasePreinitModule:
+    def __init__(self, shared):
+        self.shared = shared
+
+    def __call__(self):
+        source = torch.zeros((2, 8), dtype=torch.bfloat16)
+        pending = self.shared.start(source)
+        return self.shared.release_preinit(pending, pending.outputs[2])
+
+
+class _AOTStartFinishModule:
+    def __init__(self, shared):
+        self.shared = shared
+
+    def __call__(self):
+        source = torch.zeros((2, 8), dtype=torch.bfloat16)
+        pending = self.shared.start(source)
+        routed = torch.zeros((2, 8), dtype=torch.bfloat16)
+        return self.shared.finish(pending, routed)
+
+
+class _AOTDeferLaunchReadModule:
+    def __init__(self, shared):
+        self.shared = shared
+
+    def __call__(self):
+        x = torch.zeros((2, 8), dtype=torch.bfloat16)
+        if self.shared.defer_launch:
+            return x + 1
+        return x
+
+
+def test_overlap_release_preinit_launch_order_and_symint_contracts(monkeypatch):
+    """release_preinit and defer_launch preserve fail-closed checks without guarding on SymInt launch_order."""
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    released = []
+    monkeypatch.setattr(
+        expert_overlap,
+        "_release_shared_expert_preinit",
+        lambda *args: released.append(args),
+    )
+
+    def _make_pending():
+        buf = torch.zeros((2, 8), dtype=torch.bfloat16)
+        return expert_overlap.PendingSharedExpert(
+            source=buf,
+            outputs=[buf.clone(), buf.clone(), buf],
+            workspace=torch.zeros(64, dtype=torch.uint8),
+            encoded=[],
+            external_encoded=[],
+        )
+
+    # 1. __init__ rejects mutually exclusive defer_launch=True and split_down=True.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _make_functional_concurrent_shared(monkeypatch, defer_launch=True, split_down=True)
+
+    # 2. Default mode (defer_launch=False, split_down=False) allows release_preinit.
+    normal = _make_functional_concurrent_shared(monkeypatch)
+    assert normal._defer_launch is False
+    assert normal._split_down is False
+    assert normal.defer_launch is False
+    assert normal.launch_order == 0
+    pending = _make_pending()
+    assert normal.release_preinit(pending, pending.outputs[2]) is pending.outputs[2]
+    assert len(released) == 1
+
+    # 3. defer_launch=True and split_down=True fail closed both eagerly and while compiling.
+    deferred = _make_functional_concurrent_shared(monkeypatch, defer_launch=True)
+    assert deferred._defer_launch is True
+    assert deferred._split_down is False
+    assert deferred.defer_launch is True
+    assert deferred.launch_order == 1
+
+    split = _make_functional_concurrent_shared(monkeypatch, split_down=True)
+    assert split._defer_launch is False
+    assert split._split_down is True
+    assert split.defer_launch is False
+    assert split.launch_order == 2
+
+    for bad in (deferred, split):
+        p = _make_pending()
+        with pytest.raises(ValueError, match="release_preinit cannot be used"):
+            bad.release_preinit(p, p.outputs[2])
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.compiler, "is_compiling", lambda: True)
+            with pytest.raises(ValueError, match="release_preinit cannot be used"):
+                bad.release_preinit(p, p.outputs[2])
+
+    # 4. Mutating defer_launch via the property setter keeps _defer_launch, _split_down, and launch_order consistent.
+    split.defer_launch = True
+    assert split._defer_launch is True
+    assert split._split_down is False
+    assert split.launch_order == 1
+    p = _make_pending()
+    with pytest.raises(ValueError, match="release_preinit cannot be used"):
+        split.release_preinit(p, p.outputs[2])
+
+    split.defer_launch = False
+    assert split._defer_launch is False
+    assert split._split_down is False
+    assert split.launch_order == 0
+    assert split.release_preinit(p, p.outputs[2]) is p.outputs[2]
+
+    normal.defer_launch = True
+    assert normal._defer_launch is True
+    assert normal._split_down is False
+    assert normal.launch_order == 1
+    with pytest.raises(ValueError, match="release_preinit cannot be used"):
+        normal.release_preinit(p, p.outputs[2])
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        with pytest.raises(ValueError, match="release_preinit cannot be used"):
+            normal.release_preinit(p, p.outputs[2])
+
+    # 5. Direct eager mutation of launch_order or a SimpleNamespace stub with only launch_order still fails closed.
+    manual = _make_functional_concurrent_shared(monkeypatch)
+    for bad_order in (1, 2):
+        manual.launch_order = bad_order
+        with pytest.raises(ValueError, match="release_preinit cannot be used"):
+            manual.release_preinit(p, p.outputs[2])
+        stub = SimpleNamespace(outputs=None, launch_order=bad_order)
+        with pytest.raises(ValueError, match="release_preinit cannot be used"):
+            expert_overlap.ConcurrentSharedExpert.release_preinit(stub, p, p.outputs[2])
+
+    # 6. While compiling or with an unbacked SymInt launch_order, release_preinit and defer_launch do not
+    #    inspect launch_order when _defer_launch/_split_down are false, while still failing when either flag is true.
+    class _NoLaunchOrderRead(expert_overlap.ConcurrentSharedExpert):
+        @property
+        def launch_order(self):
+            raise AssertionError("must not inspect launch_order while compiling or when _defer_launch is set")
+
+    no_read = _NoLaunchOrderRead.__new__(_NoLaunchOrderRead)
+    no_read.outputs = None
+    no_read._defer_launch = False
+    no_read._split_down = False
+    assert no_read.defer_launch is False
+    no_read._defer_launch = True
+    assert no_read.defer_launch is True
+    no_read._defer_launch = False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert no_read.release_preinit(p, p.outputs[2]) is p.outputs[2]
+
+    # Instance constructed via __new__ without _defer_launch falls back to launch_order == 1.
+    legacy = expert_overlap.ConcurrentSharedExpert.__new__(expert_overlap.ConcurrentSharedExpert)
+    legacy.launch_order = 1
+    assert legacy.defer_launch is True
+    legacy.launch_order = 2
+    assert legacy.defer_launch is False
+
+    # Synthetic eager unbacked SymInt launch_order succeeds when flags are false and fails closed when true.
+    sym_order = ShapeEnv().create_unbacked_symint()
+    assert isinstance(sym_order, torch.SymInt)
+    sym_owner = _make_functional_concurrent_shared(monkeypatch)
+    sym_owner.launch_order = sym_order
+    assert sym_owner.release_preinit(p, p.outputs[2]) is p.outputs[2]
+
+    sym_owner._defer_launch = True
+    with pytest.raises(ValueError, match="release_preinit cannot be used"):
+        sym_owner.release_preinit(p, p.outputs[2])
+    sym_owner._defer_launch = False
+    sym_owner._split_down = True
+    with pytest.raises(ValueError, match="release_preinit cannot be used"):
+        sym_owner.release_preinit(p, p.outputs[2])
+
+
+def test_overlap_release_preinit_survives_ignition_aot_unbacked_launch_order(monkeypatch):
+    """Real ignition aot_forward marks launch_order as an unbacked SymInt while preserving BoundForward rebinding."""
+    from ignition.preparation.aot import BoundForward, aot_forward
+
+    class _FakeStream:
+        def __init__(self, handle=0, device=None):
+            self.cuda_stream = handle
+            self.device = device
+
+        def wait_stream(self, _other):
+            pass
+
+    observed_runs: list[tuple[int, list[int], list[int], int]] = []
+
+    def _record_run(
+        source,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        scale_kinds,
+        outputs,
+        workspace,
+        plans,
+        activation,
+        limit,
+        round_silu,
+        auxiliary,
+        encoded,
+        encoding_offsets,
+        quantizers,
+        **kwargs,
+    ):
+        observed_runs.append((auxiliary.cuda_stream, list(plans), list(quantizers), int(kwargs.get("phase", 0))))
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: _FakeStream(handle, device))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(expert_overlap, "_run_shared_expert", _record_run)
+
+    # 1. release_preinit compiles cleanly under real aot_forward when defer_launch=False, split_down=False.
+    compile_owner = _make_functional_concurrent_shared(
+        monkeypatch, stream_handle=1234, plan_handles=(11, 12, 13)
+    )
+    artifact = aot_forward(_AOTReleasePreinitModule(compile_owner))
+    assert artifact is not None
+
+    # Rebind to a distinct live owner with different stream_handle and plans; executes without BindingMismatch.
+    live_owner = _make_functional_concurrent_shared(
+        monkeypatch, stream_handle=5678, plan_handles=(41, 42, 43)
+    )
+    bound = BoundForward(artifact, _AOTReleasePreinitModule(live_owner), cache_hit=True)
+    out = bound()
+    assert out.shape == (2, 8)
+    assert observed_runs == [(5678, [41, 42, 43], [0, 0], 0)]
+
+    # Rebinding the release_preinit artifact to defer_launch=True or split_down=True fails closed on guards.
+    live_deferred = _make_functional_concurrent_shared(
+        monkeypatch, defer_launch=True, stream_handle=9012, plan_handles=(51, 52, 53)
+    )
+    with pytest.raises(RuntimeError, match=r"(?s)GuardManager check failed.*_defer_launch"):
+        BoundForward(artifact, _AOTReleasePreinitModule(live_deferred), cache_hit=True)()
+
+    live_split = _make_functional_concurrent_shared(
+        monkeypatch, split_down=True, stream_handle=9013, plan_handles=(61, 62, 63)
+    )
+    with pytest.raises(RuntimeError, match=r"(?s)GuardManager check failed.*_split_down"):
+        BoundForward(artifact, _AOTReleasePreinitModule(live_split), cache_hit=True)()
+
+    # 2. Compiling release_preinit directly with defer_launch=True or split_down=True fails closed at trace time.
+    for bad_owner in (live_deferred, live_split):
+        with pytest.raises(Exception, match="release_preinit cannot be used") as exc_info:
+            aot_forward(_AOTReleasePreinitModule(bad_owner))
+        assert not isinstance(exc_info.value, torch._dynamo.exc.UserError)
+
+    # 3. start() + finish() keeps a single compiled artifact shared across launch_order in (0, 1, 2).
+    observed_runs.clear()
+    sf_artifact = aot_forward(_AOTStartFinishModule(compile_owner))
+    assert sf_artifact is not None
+    for live, expected in (
+        (live_owner, [(5678, [41, 42, 43], [0, 0], 0)]),
+        (live_deferred, [(9012, [51, 52, 53], [0, 0], 0)]),
+        (live_split, [(9013, [61, 62, 63], [0, 0], 1), (9013, [61, 62, 63], [0, 0], 2)]),
+    ):
+        observed_runs.clear()
+        res = BoundForward(sf_artifact, _AOTStartFinishModule(live), cache_hit=True)()
+        assert res.shape == (2, 8)
+        assert observed_runs == expected
+
+    # 4. Reading defer_launch under aot_forward does not touch unbacked launch_order when _defer_launch is set.
+    dl_artifact = aot_forward(_AOTDeferLaunchReadModule(compile_owner))
+    assert dl_artifact is not None
+    dl_split_out = BoundForward(dl_artifact, _AOTDeferLaunchReadModule(live_split), cache_hit=True)()
+    assert torch.equal(dl_split_out, torch.zeros((2, 8), dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match=r"(?s)GuardManager check failed.*_defer_launch"):
+        BoundForward(dl_artifact, _AOTDeferLaunchReadModule(live_deferred), cache_hit=True)()

@@ -13,7 +13,7 @@ import triton.language as tl
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from ignition.preparation.scratch import ScratchArena
@@ -469,12 +469,14 @@ class PreparedLatentMoE:
                 correction_bias=weights.router_biases,
                 num_valid_tokens=num_valid_tokens,
             )
-        self.proj_down = UnquantizedProjection(
+        self.proj_down = prepare_projection(
             shortcut_source,
             weights.routed_expert_down_proj,
             scratch.latent,
             session=session,
             name=f"{name}.routed_down",
+            workspace=routed_workspace,
+            activation_mode=activation_mode,
         )
         tiered_kwargs = (
             {
@@ -522,12 +524,14 @@ class PreparedLatentMoE:
             else None
         )
         up_source = scratch.normed_latent if self.routed_norm is not None else scratch.reduced_expert_out
-        self.proj_up = UnquantizedProjection(
+        self.proj_up = prepare_projection(
             up_source,
             weights.routed_expert_up_proj,
             scratch.routed_output,
             session=session,
             name=f"{name}.routed_up",
+            workspace=routed_workspace,
+            activation_mode=activation_mode,
         )
 
         self.shared_mlp = PreparedUngatedMLP(

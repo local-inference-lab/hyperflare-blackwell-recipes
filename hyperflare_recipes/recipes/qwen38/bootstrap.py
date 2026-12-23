@@ -63,7 +63,7 @@ from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import device_memory_info
 from ignition.preparation.deferred import deferred_mode
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
-from hyperflare_recipes.components.image_specs import QWEN38_IMAGE_SPEC, QWEN4_IMAGE_SPEC
+from hyperflare_recipes.components.image_specs import QWEN38_IMAGE_SPEC, QWEN4_IMAGE_SPEC, QWEN_VIDEO_SPEC
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -1457,12 +1457,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
         buffers["request_pending_token"] = requests.pending_token
         image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
+        video_spec = QWEN_VIDEO_SPEC if has_vision else None
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
             "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex,
                                   tether_identity=tether_identity),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
-            "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
+            "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec, video_spec=video_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
             "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_parallel_draft else None), embedding_tables=(0, 1) if tether_channel else (0,), regions=cache_regions, steering=has_steering),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}

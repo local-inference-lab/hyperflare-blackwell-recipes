@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, RecipeParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -48,6 +49,11 @@ class DotsOCRParameters(RecipeParameters):
                 state_row_bytes=costs.state_row_bytes - _FP8_KV_PAGE_SAVINGS,
             )
         return super().adjust_rank_costs(costs, context)
+
+    def validate(self, context: ParameterContext) -> None:
+        if self.speculation is not None:
+            raise UsageError(f"{context.alias}: speculative decoding is not supported")
+        super().validate(context)
 
 
 def prepare(

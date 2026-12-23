@@ -20,6 +20,7 @@ from ignition.preparation.execution import GraphSignature
 
 from hyperflare_recipes.components import packed_prefill as pp
 from hyperflare_recipes.components.mixed_batch import (
+    _validate_mixed_vision,
     mixed_contract_inputs,
     mixed_forward_inputs,
     mixed_graph_name,
@@ -364,3 +365,56 @@ def test_inkling2_packed_prefill_config():
     )
     cfg_mini = inkling2_bootstrap.PreparationConfig(parameters=mini_params, devices=(0,))
     assert cfg_mini.packed_prefill_shapes == ((4, 128, 512), (8, 128, 1024))
+
+
+def test_validate_mixed_vision_accepts_image_and_video_tokens_and_rejects_invalid():
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.components.vision_state import PrefillVisionInputs, VisionState
+    from hyperflare_recipes.recipes.qwen38_dense.vision_state import IMAGE_TOKEN_ID, VIDEO_TOKEN_ID
+
+    requests = DeviceRequestState.allocate("cpu", vocab_size=248320, capacity=4)
+    batch = RotaryBatchInputs.allocate(4, 1, "cpu", capacity=4)
+    prefill = PrefillVisionInputs.allocate(4, "cpu")
+    state = VisionState(
+        batch,
+        prefill,
+        requests,
+        image_token=IMAGE_TOKEN_ID,
+        video_token=VIDEO_TOKEN_ID,
+        features=8,
+        hidden=16,
+        image_slots=4,
+    )
+    requests.generation[1], requests.status[1] = 9, 1
+    state.feature_slot.fill_(2)
+    state.generation[1], state.count[1] = 9, 2
+    batch.row_slot_ids[0], batch.row_generations[0] = 1, 9
+
+    tokens = torch.tensor([11, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, 12], dtype=torch.int64)
+    indices = torch.tensor([-1, 1, 0, -1], dtype=torch.int32)
+    lengths = torch.tensor([4], dtype=torch.int32)
+    assert _validate_mixed_vision(state, batch, indices, tokens, lengths).item()
+
+    # Non-visual token ID paired with a visual index must be rejected.
+    bad_tokens = torch.tensor([11, 11, VIDEO_TOKEN_ID, 12], dtype=torch.int64)
+    assert not _validate_mixed_vision(state, batch, indices, bad_tokens, lengths).item()
+
+    # Out-of-range vision index and mismatched generation must be rejected.
+    bad_indices = torch.tensor([-1, 2, 0, -1], dtype=torch.int32)
+    assert not _validate_mixed_vision(state, batch, bad_indices, tokens, lengths).item()
+    state.generation[1] = 8
+    assert not _validate_mixed_vision(state, batch, indices, tokens, lengths).item()
+    state.generation[1] = 9
+
+    # Fallback attribute check without vision_tokens tuple also accepts both image and video tokens.
+    stub_state = SimpleNamespace(
+        requests=requests,
+        count=state.count,
+        arena=state.arena,
+        generation=state.generation,
+        feature_slot=state.feature_slot,
+        image_token=IMAGE_TOKEN_ID,
+        video_token=VIDEO_TOKEN_ID,
+    )
+    assert _validate_mixed_vision(stub_state, batch, indices, tokens, lengths).item()
+    assert not _validate_mixed_vision(stub_state, batch, indices, bad_tokens, lengths).item()

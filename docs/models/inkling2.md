@@ -114,18 +114,29 @@ support, and bundled DSpark drafting (7 drafts default).
   divergence is tail-dominated (median KL 0.003800 for `q8`; prose 0.031128,
   Dutch 0.026031, code 0.004451), so Q8_0 remains an explicit opt-in rather than
   a default.
-- **Qualification and harnesses:** `inkling-2-mini` is qualified end to end on
-  GB10 (SM121); `tml-d24-varloop-research` is untested on GB10. On RTX PRO 6000
-  Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA relative-attention,
-  single-launch two-source vectorized residual-mix (`PreparedVecResidualMix`,
-  admitting `sources == 2`, `1 <= tokens <= 32`, and `0 < hidden <= 2304`
-  divisible by 256), and split-K router paths activate when the installed
-  `flashinfer` exports those `b12x` symbols (available on
-  `local-inference-lab/flashinfer` `main` and validated from revision
-  `1a4ac8ba` onward). These SM120 paths pass unit parity checks in
+- **Qualification and harnesses:** `inkling-2-mini` passed end-to-end
+  exported-core qualification on GB10 (SM121) without the SM121 split-K router
+  and vectorized residual-mix paths; `tml-d24-varloop-research` is untested on
+  GB10. On RTX PRO 6000 Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA
+  relative-attention, single-launch two-source vectorized residual-mix
+  (`PreparedVecResidualMix`, admitting `sources == 2`, `1 <= tokens <= 32`, and
+  `0 < hidden <= 2304` divisible by 256), and split-K router
+  (`PreparedInkling2SplitKRouter`, admitting `1 <= tokens <= 8`,
+  `16 <= experts <= 1024` divisible by 16, and `hidden >= 128` divisible by 64)
+  paths activate when the installed `flashinfer` exports those `b12x` symbols
+  (available on `local-inference-lab/flashinfer` `main` and validated from
+  revision `1a4ac8ba` onward). These SM120 paths pass unit parity checks in
   `tests/recipes/test_inkling2_sm120_cuda.py` and are not yet qualified end to
   end through `ignition export` and `flare run` with
-  `tests/server/test_inkling2_mini.py`. Without those SM120 operator paths (on
+  `tests/server/test_inkling2_mini.py`. On GB10 (SM121),
+  `PreparedInkling2SplitKRouter` (`experts <= 256`, `hidden <= 4608`,
+  `experts * hidden <= 589_824`) and `PreparedVecResidualMix` (`sources == 2`,
+  `1 <= tokens <= 16`, `0 < hidden <= 2304` divisible by 256) also activate when
+  `flashinfer` exports those `b12x` symbols; these SM121 paths pass CUDA parity,
+  CUDAGraph, and 40-SM portability checks in
+  `tests/components/test_inkling2_router_vec_residual_sm121_cuda.py` and are not
+  yet qualified end to end through `ignition export` and `flare run` (tracked in
+  [docs/TODO.txt](../TODO.txt)). Without those SM120 operator paths (on
   FlashInfer `994df9c4` and `NVIDIA/hyperflare-inference` revision `b9cac839`),
   both `inkling-2-mini` and `tml-d24-varloop-research` passed the checkpoint
   CUDA unit suites and exported-core plain, fixed-draft, and adaptive serving

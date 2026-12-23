@@ -275,3 +275,74 @@ def test_chunked_all_gather_gathers_rows_beyond_the_channel_capacity(world_size,
         pytest.skip(f"requires {world_size} assigned GPUs")
     mp.spawn(_chunked_gather_rank, args=(world_size, (tmp_path / "rendezvous").as_uri(), 64, 16),
              nprocs=world_size, join=True)
+
+
+def _tagged_storage_reclamation_rank(rank, world_size, rendezvous):
+    from b12x.comm.pcie._oneshot_preparation import _owned_resident_layout
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_recipes.components.collectives import PreparedAllReduce, create_all_reduce_runtime
+    from ignition.preparation.collectives import CollectivePreparation
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank,
+                            world_size=world_size, timeout=timedelta(minutes=2))
+    group = dist.group.WORLD
+    coordinator = CollectivePreparation(group)
+    max_tokens, hidden_size = 512, 8192  # 8 MiB eager buffer
+    eager_bytes = max_tokens * hidden_size * 2
+    rt_default = create_all_reduce_runtime(group, device, max_tokens=max_tokens, hidden_size=hidden_size)
+    rt_tagged = create_all_reduce_runtime(
+        group, device, max_tokens=max_tokens, hidden_size=hidden_size, include_tagged_storage=True
+    )
+    try:
+        assert rt_default.include_tagged_storage is False
+        assert rt_tagged.include_tagged_storage is True
+        ch_default = rt_default.for_stream()
+        ch_tagged = rt_tagged.for_stream()
+        native_default = ch_default._ext._state(ch_default._ptr)
+        native_tagged = ch_tagged._ext._state(ch_tagged._ptr)
+        assert native_default.plain_remote_push_region_packs == 0
+        assert native_default.plain_payload_ready_region_packs > 0
+        assert native_tagged.plain_remote_push_region_packs > 0
+        _, slab_default, _ = _owned_resident_layout(ch_default, native_default)
+        _, slab_tagged, _ = _owned_resident_layout(ch_tagged, native_tagged)
+        expected_saved = 4 * (world_size - 1) * eager_bytes
+        assert slab_tagged - slab_default == expected_saved
+
+        # Verify PreparedAllReduce capture & replay parity on the default untagged runtime.
+        rows = 8
+        source = torch.full((rows, hidden_size), float(rank + 1), dtype=torch.bfloat16, device=device)
+        output = torch.zeros_like(source)
+        addend = torch.full_like(source, 2.0)
+        graph = torch.cuda.CUDAGraph()
+        with PreparationSession(device=device, autotune=False, compile_workers=0,
+                                collective_barrier=coordinator.barrier) as session:
+            op = PreparedAllReduce(source, output, runtime=rt_default, session=session,
+                                   coordinator=coordinator, name="untagged_ar", has_addend=True)
+            session.freeze()
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with rt_default.capture(stream=stream), session.capture(), torch.cuda.graph(graph, stream=stream):
+                op(source, addend=addend)
+            torch.cuda.synchronize(device)
+            output.zero_()
+            graph.replay()
+            torch.cuda.synchronize(device)
+            expected = float(world_size * (world_size + 1) // 2 + world_size * 2)
+            torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
+        graph.reset()
+    finally:
+        rt_tagged.close()
+        rt_default.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_create_all_reduce_runtime_reclaims_tagged_ipc_storage(world_size, tmp_path):
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires {world_size} assigned GPUs")
+    mp.spawn(_tagged_storage_reclamation_rank, args=(world_size, (tmp_path / "rendezvous").as_uri()),
+             nprocs=world_size, join=True)

@@ -19,6 +19,7 @@ from typing import Any, ClassVar
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.errors import UsageError
 from ignition.parameters import (
+    MixedPrefillParameters,
     ParameterContext,
     ParameterGroup,
     ParameterScope,
@@ -33,6 +34,7 @@ from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
+    PackedPrefillParameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
     mxfp8_packed_bytes,
@@ -518,13 +520,62 @@ class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
         )
 
 
+# Bound MIXED prompt capacities to keep CUDA graph overhead within single-GPU 72 GiB KV budgets
+# while preserving the standard anchor (1024 at chunk=4096, 512 at chunk=2048).
+_MAX_MIXED_PREFILL_CAPACITY = 1024
+
+
+@dataclass(frozen=True)
+class _Mistral5MixedPrefillParameters(MixedPrefillParameters):
+    """Bounded MIXED(batch, width, prefill) catalog policy for Mistral 5."""
+
+    def shapes(
+        self,
+        concurrency: int,
+        chunk: int,
+        speculation: SpeculationParameters | None,
+    ) -> tuple[tuple[bool, int, int, int], ...]:
+        if not self.enabled:
+            return ()
+        from ignition.components.capacity import (
+            batch_capacities,
+            prefill_capacities,
+            serving_modes,
+            speculative_shapes,
+        )
+
+        has_mtp = speculation is not None and max(speculation.widths, default=1) > 1
+        modes = serving_modes(has_mtp, has_mtp and speculation.mtp_only)
+        all_prompts = prefill_capacities(chunk)
+        bounded_prompts = tuple(p for p in all_prompts if p <= _MAX_MIXED_PREFILL_CAPACITY)
+        prompts = bounded_prompts if bounded_prompts else all_prompts
+        raw_anchor = min(all_prompts, key=lambda p: (max(p / all_prompts[0], all_prompts[-1] / p), p))
+        anchor = raw_anchor if raw_anchor in prompts else prompts[-1]
+        batches = tuple(batch for batch in reversed(batch_capacities(concurrency)) if batch > 1)
+        result: list[tuple[bool, int, int, int]] = []
+        for enabled in modes:
+            widths = speculation.widths if (enabled and speculation is not None) else (1,)
+            token_cap = speculation.token_capacity if (enabled and speculation is not None) else None
+            valid_bw = set(speculative_shapes(concurrency, widths, token_cap))
+            for batch in batches:
+                for width in reversed(widths):
+                    if (batch, width) not in valid_bw:
+                        continue
+                    for prompt in reversed(prompts):
+                        if width == 1 or prompt == anchor:
+                            result.append((enabled, batch, width, prompt))
+        return tuple(result)
+
+
 @dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
+    mixed_prefill: MixedPrefillParameters = _Mistral5MixedPrefillParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_head_help_extra=(
@@ -558,6 +609,12 @@ class Mistral5Parameters(RecipeParameters):
     localspark: LocalSparkParameters = LocalSparkParameters()
 
     def __post_init__(self) -> None:
+        if type(self.mixed_prefill) is MixedPrefillParameters:
+            object.__setattr__(
+                self,
+                "mixed_prefill",
+                _Mistral5MixedPrefillParameters(enabled=self.mixed_prefill.enabled),
+            )
         if self.steering_sidecar is not None and (
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
         ):
@@ -616,6 +673,16 @@ class Mistral5Parameters(RecipeParameters):
                     "--mtp-overlay with GlobalKVTap requires replicated KV caches; "
                     "pass --no-context-parallel on TP > 1"
                 )
+        if self.packed_prefill.enabled and self.localspark.mtp_local_window is not None:
+            raise UsageError("--packed-prefill is not supported with --mtp-local-window")
+        if self.mixed_prefill.enabled:
+            if self.localspark.mtp_local_window is not None:
+                raise UsageError("--mixed-prefill cannot accompany --mtp-local-window")
+            if (
+                self.localspark.mtp_overlay is not None
+                and _overlay_has_global_kv_tap(self.localspark.mtp_overlay)
+            ):
+                raise UsageError("--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap")
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)

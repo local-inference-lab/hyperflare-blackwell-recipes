@@ -311,6 +311,10 @@ class PreparedGlmLayer:
                 name=f"{name}.mlp_scatter.0", **mlp_reduce_kwargs, **collective)
             self.mlp_reduce_b = PreparedReduceScatter(scratch.mlp.output, scratch.mlp_output,
                 name=f"{name}.mlp_scatter.1", **mlp_reduce_kwargs, **collective)
+            if isinstance(self.mlp, PreparedGlmMoe) and hasattr(self.mlp, "set_schedule_combine_output"):
+                self.mlp.set_schedule_combine_output(
+                    session, combine_output=not getattr(self.mlp_reduce_a, "fused_addend", False)
+                )
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
             scratch.mlp_hc.post, scratch.mlp_hc.comb, output, session=session, name=f"{name}.post")
 
@@ -514,6 +518,10 @@ class PreparedGlmLayer:
         mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
         self.mlp_reduce = reduce(scratch.mlp.output, scratch.mlp_output,
             name=f"{name}.mlp_{suffix}", **mlp_reduce_kwargs, **collective)
+        if isinstance(self.mlp, PreparedGlmMoe) and hasattr(self.mlp, "set_schedule_combine_output"):
+            self.mlp.set_schedule_combine_output(
+                session, combine_output=not getattr(self.mlp_reduce, "fused_addend", False)
+            )
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
             scratch.mlp_hc.post, scratch.mlp_hc.comb, output, session=session, name=f"{name}.post")
 

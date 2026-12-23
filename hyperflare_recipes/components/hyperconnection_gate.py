@@ -4,18 +4,36 @@
 
 """Prepared gate projection and stream mean with caller-owned outputs."""
 
+from dataclasses import dataclass, fields
 from functools import partial
 
 import torch
 import triton
 import triton.language as tl
+from b12x._lib.utils.device import get_active_sm_count
 from b12x.gemm import hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
-from b12x.preparation import FrozenMapping, PreparedCall
+from b12x.preparation import (
+    CompileJob,
+    FrozenMapping,
+    Knob,
+    MemoryRequirements,
+    Plan,
+    PreparedCall,
+    TuningContract,
+    attach_programs,
+    compile_only_launches,
+    custom_plan,
+    launch_triton,
+    load_programs,
+    program_cache,
+)
+from b12x.preparation.types import DeviceIdentity, plan_from_handle, require_prepared
 
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.native_operator import NativeConfig
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from hyperflare_recipes.fixtures.hyperconnection_gate import HyperconnectionGateInputs
 from ignition.preparation.triton import warmup_triton
@@ -436,6 +454,33 @@ def _hc_gate_bptr_4acc_from_combined(
         tl.store(SCALE_MMA + mma_off, b, mask=gmask)
 
 
+def _device_identity_for_gate(device: torch.device) -> DeviceIdentity | None:
+    if device.type != "cuda":
+        return None
+    cap = tuple(int(v) for v in torch.cuda.get_device_capability(device))
+    try:
+        sm_count = max(1, int(get_active_sm_count(device)))
+    except Exception:
+        sm_count = 1
+    return DeviceIdentity("nvidia", cap, sm_count, "cuda")
+
+
+def _supports_tunable_triton_gate_geometry(
+    rank: int,
+    hidden: int,
+    streams: int,
+    device: torch.device,
+) -> bool:
+    return (
+        (_is_sm120(device) or _is_sm121(device))
+        and streams == 4
+        and rank > 0
+        and rank % 32 == 0
+        and hidden > 0
+        and hidden % 32 == 0
+    )
+
+
 def _supports_triton_gate_geometry(
     rank: int,
     hidden: int,
@@ -462,11 +507,294 @@ def supports_triton_gate(
     *,
     allow_triton_gate: bool = True,
 ) -> bool:
+    """Default-heuristic Triton gate eligibility (``--autotune-effort off``).
+
+    On SM121 this caps default Triton selection at ``rank <= 320``. When
+    preparation-time tuning is enabled, ``HYPERCONNECTION_GATE_CONTRACT`` opens
+    larger ``rank % 32 == 0`` shapes (such as ``H=3072, R=384`` and ``H=4096,
+    R=512``) through ``_supports_tunable_triton_gate_geometry``.
+    """
     return (
         allow_triton_gate
         and rows >= 64
         and _supports_triton_gate_geometry(rank, hidden, streams, device)
     )
+
+
+@dataclass(frozen=True)
+class HyperconnectionGateQuery:
+    """Problem geometry for preparation-time hyperconnection gate backend selection."""
+
+    rows: int
+    rank: int
+    hidden: int
+    streams: int = 4
+
+
+def _validate_hyperconnection_gate_query(query, device) -> None:
+    del device
+    if not isinstance(query, HyperconnectionGateQuery):
+        raise TypeError("flare.hyperconnection_gate queries must be HyperconnectionGateQuery")
+    for field_name in ("rows", "rank", "hidden", "streams"):
+        value = getattr(query, field_name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"hyperconnection gate {field_name} must be a positive integer")
+    if query.streams != 4:
+        raise ValueError("flare.hyperconnection_gate requires streams == 4")
+    if query.rows < 64:
+        raise ValueError("flare.hyperconnection_gate requires rows >= 64")
+    if query.rank % 32 != 0 or query.hidden % 32 != 0:
+        raise ValueError("flare.hyperconnection_gate requires rank and hidden divisible by 32")
+
+
+def _gate_legal_tactics(query: HyperconnectionGateQuery) -> tuple[tuple, ...]:
+    tactics: list[tuple] = [
+        ("triton", 64, False),
+        ("triton", 64, True),
+    ]
+    if query.rows >= 128:
+        tactics.extend(
+            (
+                ("triton", 128, False),
+                ("triton", 128, True),
+            )
+        )
+    tactics.extend((("b12x", "default"), ("b12x", "torch")))
+    return tuple(tactics)
+
+
+def _gate_default_tactic(query: HyperconnectionGateQuery, device: DeviceIdentity | None) -> tuple:
+    cap = None if device is None else device.compute_capability
+    if cap == (12, 1):
+        if query.rank <= _SM121_TRITON_GATE_MAX_RANK:
+            return ("triton", 64, True)
+        return ("b12x", "default")
+    if cap == (12, 0):
+        bm = 128 if query.rows >= 512 else 64
+        evict_norm = query.rows >= 4096
+        return ("triton", bm, evict_norm)
+    return ("b12x", "default")
+
+
+def _gate_tactics(query: HyperconnectionGateQuery, device: DeviceIdentity | None) -> tuple[tuple, ...]:
+    legal = _gate_legal_tactics(query)
+    default = _gate_default_tactic(query, device)
+    return (default, *(tactic for tactic in legal if tactic != default))
+
+
+def _validate_hyperconnection_gate_config(query, config, device) -> None:
+    del device
+    if not isinstance(config, NativeConfig):
+        raise TypeError("flare.hyperconnection_gate configs must be NativeConfig")
+    if config.tactic not in _gate_legal_tactics(query):
+        raise ValueError(f"{config.tactic!r} is not a legal flare.hyperconnection_gate tactic")
+
+
+_HYPERCONNECTION_GATE_QUERY_FIELDS = frozenset(field.name for field in fields(HyperconnectionGateQuery))
+
+HYPERCONNECTION_GATE_CONTRACT = TuningContract(
+    component_id="flare.hyperconnection_gate",
+    query_schema_version=1,
+    config_schema_version=1,
+    query_fields=_HYPERCONNECTION_GATE_QUERY_FIELDS,
+    config_fields=frozenset({"tactic"}),
+    encode_query=lambda query: {name: getattr(query, name) for name in _HYPERCONNECTION_GATE_QUERY_FIELDS},
+    encode_config=NativeConfig.to_dict,
+    decode_config=NativeConfig.from_config,
+    validate_query=_validate_hyperconnection_gate_query,
+    validate_config=_validate_hyperconnection_gate_config,
+    default_config=lambda query, device: NativeConfig(_gate_default_tactic(query, device)),
+    knobs=(Knob(name="tactic", values=None),),
+    parameters=lambda query, device: {"tactic": _gate_tactics(query, device)},
+    semantic_version=1,
+)
+
+
+def _triton_gate_launch_spec(
+    rows: int, rank: int, hidden: int, streams: int, *, bm: int, evict_norm: bool
+) -> tuple[tuple[int, int, int], dict]:
+    bh, bk = 32, 32
+    grid = (triton.cdiv(rows, bm) * triton.cdiv(hidden, bh), 1, 1)
+    options = {
+        "H": hidden,
+        "S": streams,
+        "R": rank,
+        "BM": bm,
+        "BH": bh,
+        "BK": bk,
+        "CHECK_M": rows % bm != 0,
+        "EVICT_NORM": bool(evict_norm),
+    }
+    return grid, options
+
+
+@program_cache(scope="preparation")
+def compile_hyperconnection_gate_triton(payload, tactic, ordinal):
+    query = HyperconnectionGateQuery(**dict(payload))
+    _, bm, evict_norm = tactic
+    grid, options = _triton_gate_launch_spec(
+        query.rows, query.rank, query.hidden, query.streams, bm=int(bm), evict_norm=bool(evict_norm)
+    )
+    src = torch.empty((query.rows, query.rank), dtype=torch.bfloat16, device="meta")
+    weight = torch.empty((query.streams * query.hidden, query.rank), dtype=torch.bfloat16, device="meta")
+    normalized = torch.empty((query.rows, query.streams * query.hidden), dtype=torch.bfloat16, device="meta")
+    output = torch.empty((query.rows, query.hidden), dtype=torch.bfloat16, device="meta")
+    with torch.cuda.device(ordinal), compile_only_launches():
+        prog = launch_triton(
+            _hc_gate_bptr_4acc.fn,
+            grid,
+            src,
+            weight,
+            normalized,
+            output,
+            query.rows,
+            num_warps=_BPTR_4ACC_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_CONFIG.num_stages,
+            **options,
+        )
+    return {"gate": prog}
+
+
+def _b12x_gate_query_and_config(query: HyperconnectionGateQuery, mode: str, device: DeviceIdentity | None):
+    from b12x.gemm.hyperconnection_gate._tuning import Config as B12XGateConfig
+    from b12x.gemm.hyperconnection_gate._tuning import Query as B12XGateQuery
+    from b12x.gemm.hyperconnection_gate._tuning import TUNING as B12X_GATE_TUNING
+
+    b12x_query = B12XGateQuery(
+        max_rows=query.rows,
+        rank=query.rank,
+        hidden_size=query.hidden,
+        streams=query.streams,
+    )
+    if mode == "torch":
+        b12x_config = B12XGateConfig(implementation="torch", gate_block=256)
+    elif mode == "default":
+        b12x_config = B12X_GATE_TUNING.default_config(b12x_query, device)
+    else:
+        raise ValueError(f"unsupported b12x hyperconnection gate mode {mode!r}")
+    return B12X_GATE_TUNING, b12x_query, b12x_config
+
+
+@dataclass(frozen=True)
+class HyperconnectionGateState:
+    query: HyperconnectionGateQuery
+    tactic: tuple
+    device: torch.device
+    grid: tuple[int, int, int] | None = None
+    programs: dict | None = None
+    b12x_state: object | None = None
+
+    def run(
+        self,
+        source: torch.Tensor,
+        weight: torch.Tensor,
+        normalized: torch.Tensor,
+        output: torch.Tensor,
+        workspace: torch.Tensor,
+    ) -> None:
+        if self.tactic[0] == "triton":
+            self.programs["gate"][self.grid](source, weight, normalized, output, self.query.rows)
+            return
+        self.b12x_state.run(source, weight, normalized, output, workspace)
+
+
+def plan_hyperconnection_gate(query: HyperconnectionGateQuery, *, device: torch.device) -> Plan:
+    _validate_hyperconnection_gate_query(query, None)
+    payload = HYPERCONNECTION_GATE_CONTRACT.encode_query(query)
+    device = torch.device(device)
+
+    def compile_jobs(config, detected):
+        tactic = config.tactic
+        if tactic[0] == "triton":
+            return (
+                CompileJob.create(
+                    f"{__name__}:compile_hyperconnection_gate_triton",
+                    payload,
+                    tactic,
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
+        b12x_tuning, b12x_query, b12x_config = _b12x_gate_query_and_config(query, tactic[1], detected.identity)
+        return (
+            CompileJob.create(
+                "b12x.gemm.hyperconnection_gate._preparation:compile_gate",
+                b12x_tuning.encode_query(b12x_query),
+                b12x_tuning.encode_config(b12x_config),
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
+    def materialize(selection, detected):
+        tactic = selection.config.tactic
+        cuda_device = torch.device("cuda", detected.ordinal)
+        if tactic[0] == "triton":
+            _, bm, evict_norm = tactic
+            grid, _ = _triton_gate_launch_spec(
+                query.rows, query.rank, query.hidden, query.streams, bm=int(bm), evict_norm=bool(evict_norm)
+            )
+            programs = compile_hyperconnection_gate_triton(payload, tactic, detected.ordinal)
+            load_programs(programs)
+            state = HyperconnectionGateState(
+                query=query,
+                tactic=tactic,
+                device=cuda_device,
+                grid=grid,
+                programs=programs,
+            )
+            return attach_programs(state, *programs.values())
+        from b12x.gemm.hyperconnection_gate._preparation import State as B12XGateState
+        from b12x.gemm.hyperconnection_gate._preparation import compile_gate
+
+        b12x_tuning, b12x_query, b12x_config = _b12x_gate_query_and_config(query, tactic[1], detected.identity)
+        programs = compile_gate(
+            b12x_tuning.encode_query(b12x_query),
+            b12x_tuning.encode_config(b12x_config),
+            detected.ordinal,
+        )
+        load_programs(programs)
+        b12x_state = B12XGateState(b12x_query, b12x_config, cuda_device, programs)
+        state = HyperconnectionGateState(
+            query=query,
+            tactic=tactic,
+            device=cuda_device,
+            b12x_state=b12x_state,
+        )
+        return attach_programs(state, *programs.values())
+
+    return custom_plan(
+        contract=HYPERCONNECTION_GATE_CONTRACT,
+        query=query,
+        compile_jobs=compile_jobs,
+        memory_requirements=lambda config, detected: MemoryRequirements(),
+        materialize=materialize,
+        device=device,
+    )
+
+
+@torch.library.custom_op("flare::hyperconnection_gate_tuned", mutates_args=("output", "workspace"))
+def _execute_hyperconnection_gate(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    normalized: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    handle: int,
+) -> None:
+    plan = plan_from_handle(handle)
+    state = require_prepared(plan, plan.component_id, source.device)
+    state.run(source, weight, normalized, output, workspace)
+
+
+@_execute_hyperconnection_gate.register_fake
+def _fake_hyperconnection_gate(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    normalized: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    handle: int,
+) -> None:
+    del source, weight, normalized, output, workspace, handle
 
 
 class PreparedHyperconnectionGate:
@@ -489,6 +817,8 @@ class PreparedHyperconnectionGate:
         self.weight, self.output, self.workspace = weight, output, workspace
         self.rows, self.rank, self.hidden, self.streams = rows, rank, hidden, streams
         self.plan = None
+        self._tuned_gate_plan = None
+        self._gate_tactic = None
         self.implementation = None
         self._grid = None
         self._options = None
@@ -502,9 +832,8 @@ class PreparedHyperconnectionGate:
 
         is_sm120 = _is_sm120(source.device)
         is_sm121 = _is_sm121(source.device)
-        triton_base = (
-            _supports_triton_gate_geometry(rank, hidden, streams, source.device)
-            and tuple(weight.shape) == (streams * hidden, rank)
+        tensor_contract_ok = (
+            tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
             and normalized.dtype == torch.bfloat16
@@ -513,6 +842,10 @@ class PreparedHyperconnectionGate:
             and weight.is_contiguous()
             and normalized.is_contiguous()
             and output.is_contiguous()
+        )
+        triton_base = _supports_triton_gate_geometry(rank, hidden, streams, source.device) and tensor_contract_ok
+        tunable_triton_base = (
+            _supports_tunable_triton_gate_geometry(rank, hidden, streams, source.device) and tensor_contract_ok
         )
         if self.emit_mxfp8:
             if not allow_triton_gate:
@@ -532,118 +865,66 @@ class PreparedHyperconnectionGate:
             self._warmup_mxfp8_packed(source, normalized, output, emit_bf16=self._emit_bf16_with_mxfp8)
             return
 
-        triton_eligible = allow_triton_gate and rows >= 64 and triton_base
-        if triton_eligible:
-            self.implementation = "triton_bptr_4acc"
-            if is_sm121:
-                bm = 64
-                evict_norm = True
-            else:
-                bm = 128 if rows >= 512 else 64
-                evict_norm = rows >= 4096
-            bh, bk = 32, 32
-            self._grid = (triton.cdiv(rows, bm) * triton.cdiv(hidden, bh), 1, 1)
-            self._options = {
-                "H": hidden,
-                "S": streams,
-                "R": rank,
-                "BM": bm,
-                "BH": bh,
-                "BK": bk,
-                "CHECK_M": rows % bm != 0,
-                "EVICT_NORM": evict_norm,
-            }
-            warmup_triton(
-                _hc_gate_bptr_4acc.fn,
-                (source, weight, normalized, output, rows),
-                self._grid,
-                num_warps=_BPTR_4ACC_CONFIG.num_warps,
-                num_stages=_BPTR_4ACC_CONFIG.num_stages,
-                **self._options,
-            )
-            # Scoped to SM121 until physical SM120 parity and timing are qualified.
-            # Only warm up from-combined kernels when rows >= 4096 (tiled combine-down regime)
-            # or when MXFP8 output is explicitly requested, avoiding unused compilation on
-            # smaller SM121 prefill buckets.
-            if (
-                (rows >= 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
-                and rows >= 128
-                and hidden % 64 == 0
-                and rank in SM121_NO_NORM_RANKS
-                and is_sm121
-            ):
-                fc_bm = 64
-                fc_bh = 128 if (rows >= 4096 and hidden % 128 == 0) else 64
-                self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
-                self._fc_options = {
-                    "H": hidden,
-                    "S": streams,
-                    "R": rank,
-                    "BM": fc_bm,
-                    "BH": fc_bh,
-                    "BK": 32,
-                    "CHECK_M": rows % fc_bm != 0,
-                    "WRITE_BF16": True,
-                    "WRITE_MXFP8": False,
-                    "WRITE_SCALE_ROWS": False,
-                    "BROADCAST_COMBINED": False,
-                }
-                inv_rms_dummy = torch.ones((rows, streams), dtype=torch.float32, device=source.device)
-                gain_dummy = torch.ones((streams * hidden,), dtype=torch.float32, device=source.device)
-                dummy_vals = torch.empty((1,), dtype=torch.float8_e4m3fn, device=source.device)
-                dummy_sr = torch.empty((1,), dtype=torch.uint8, device=source.device)
-                dummy_sm = torch.empty((1,), dtype=torch.uint8, device=source.device)
-                warmup_triton(
-                    _hc_gate_bptr_4acc_from_combined.fn,
-                    (
-                        source, weight, normalized, inv_rms_dummy, gain_dummy,
-                        output, dummy_vals, dummy_sr, dummy_sm, rows,
-                    ),
-                    self._fc_grid,
-                    num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
-                    num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
-                    **self._fc_options,
-                )
-                if (
-                    mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only")
-                    and rows % 128 == 0
-                    and hidden % 128 == 0
-                ):
-                    from b12x.quantization import mxfp8
-
-                    shapes = mxfp8.dense_rows_storage_shapes(rows, hidden)
-                    dtypes = (torch.float8_e4m3fn, torch.uint8, torch.uint8)
-                    self._mxfp8_layout = tuple(zip(shapes, dtypes, strict=True))
-                    self._mxfp8_mode = mxfp8_output_mode
-                    mx_bm, mx_bh = _from_combined_mxfp8_tile(rows, hidden, fc_bm, fc_bh)
-                    self._mxfp8_grid = (triton.cdiv(rows, mx_bm) * triton.cdiv(hidden, mx_bh), 1, 1)
-                    self._mxfp8_options = {
-                        **self._fc_options,
-                        "BM": mx_bm,
-                        "BH": mx_bh,
-                        "CHECK_M": rows % mx_bm != 0,
-                        "WRITE_BF16": mxfp8_output_mode == "bf16_and_mxfp8",
-                        "WRITE_MXFP8": True,
-                        "WRITE_SCALE_ROWS": bool(emit_mxfp8_scale_rows),
-                        "BROADCAST_COMBINED": False,
-                    }
-                    vals_d = torch.empty(shapes[0], dtype=dtypes[0], device=source.device)
-                    sr_d = (
-                        torch.empty(shapes[1], dtype=dtypes[1], device=source.device)
-                        if self._mxfp8_options["WRITE_SCALE_ROWS"]
-                        else torch.empty((1,), dtype=dtypes[1], device=source.device)
-                    )
-                    sm_d = torch.empty(shapes[2], dtype=dtypes[2], device=source.device)
-                    out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=source.device)
+        if allow_triton_gate and rows >= 64 and tunable_triton_base:
+            query = HyperconnectionGateQuery(rows=rows, rank=rank, hidden=hidden, streams=streams)
+            default_tactic = _gate_default_tactic(query, _device_identity_for_gate(source.device))
+            if session is None:
+                if default_tactic[0] == "triton":
+                    self._apply_gate_tactic(default_tactic)
                     warmup_triton(
-                        _hc_gate_bptr_4acc_from_combined.fn,
-                        (source, weight, normalized, inv_rms_dummy, gain_dummy, out_d, vals_d, sr_d, sm_d, rows),
-                        self._mxfp8_grid,
-                        num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
-                        num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
-                        **self._mxfp8_options,
+                        _hc_gate_bptr_4acc.fn,
+                        (source, weight, normalized, output, rows),
+                        self._grid,
+                        num_warps=_BPTR_4ACC_CONFIG.num_warps,
+                        num_stages=_BPTR_4ACC_CONFIG.num_stages,
+                        **self._options,
                     )
-            return
+                    self._warmup_from_combined_if_eligible(
+                        source,
+                        weight,
+                        normalized,
+                        output,
+                        is_sm121=is_sm121,
+                        mxfp8_output_mode=mxfp8_output_mode,
+                        emit_mxfp8_scale_rows=emit_mxfp8_scale_rows,
+                    )
+                    return
+            else:
+                self._apply_gate_tactic(default_tactic)
+                self._warmup_from_combined_if_eligible(
+                    source,
+                    weight,
+                    normalized,
+                    output,
+                    is_sm121=is_sm121,
+                    mxfp8_output_mode=mxfp8_output_mode,
+                    emit_mxfp8_scale_rows=emit_mxfp8_scale_rows,
+                )
+                self.plan = plan_hyperconnection_gate(query, device=source.device)
+                self._tuned_gate_plan = self.plan
+
+                def benchmark_tuned(state):
+                    inputs = benchmark_resource(
+                        session,
+                        ("hyperconnection_gate", str(source.device), rows, rank, hidden, streams),
+                        lambda: HyperconnectionGateInputs(source, normalized, output, workspace),
+                    )
+                    return inputs.call(state, weight)
+
+                declare(
+                    session,
+                    (
+                        self.plan.request(
+                            name=name,
+                            prepare_call=lambda state: PreparedCall(
+                                run=lambda: state.run(source, weight, normalized, output, workspace)
+                            ),
+                            benchmark_call=benchmark_tuned,
+                        ),
+                    ),
+                )
+                register_finalizer(session, self._finalize_tuned_gate)
+                return
 
         self.plan = hyperconnection_gate.plan(hyperconnection_gate.Query(
             max_rows=rows, rank=rank, hidden_size=hidden, streams=streams))
@@ -660,6 +941,120 @@ class PreparedHyperconnectionGate:
                 run=lambda: state.run(source, weight, normalized, output, workspace)),
             benchmark_call=benchmark,
         ),))
+
+    def _apply_gate_tactic(self, tactic: tuple) -> None:
+        self._gate_tactic = tactic
+        if tactic[0] == "triton":
+            _, bm, evict_norm = tactic
+            self.implementation = "triton_bptr_4acc"
+            self._grid, self._options = _triton_gate_launch_spec(
+                self.rows, self.rank, self.hidden, self.streams, bm=int(bm), evict_norm=bool(evict_norm)
+            )
+        else:
+            self.implementation = None
+            self._grid = None
+            self._options = None
+
+    def _finalize_tuned_gate(self) -> None:
+        prepared = getattr(self.plan, "prepared", None)
+        if prepared is not None:
+            self._apply_gate_tactic(prepared.selection.config.tactic)
+
+    def _warmup_from_combined_if_eligible(
+        self,
+        source,
+        weight,
+        normalized,
+        output,
+        *,
+        is_sm121: bool,
+        mxfp8_output_mode: str | None,
+        emit_mxfp8_scale_rows: bool,
+    ) -> None:
+        # Scoped to SM121 until physical SM120 parity and timing are qualified.
+        # Only warm up from-combined kernels when rows >= 4096 (tiled combine-down regime)
+        # or when MXFP8 output is explicitly requested, avoiding unused compilation on
+        # smaller SM121 prefill buckets.
+        rows, rank, hidden, streams = self.rows, self.rank, self.hidden, self.streams
+        if not (
+            (rows >= 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
+            and rows >= 128
+            and hidden % 64 == 0
+            and rank in SM121_NO_NORM_RANKS
+            and is_sm121
+        ):
+            return
+        fc_bm = 64
+        fc_bh = 128 if (rows >= 4096 and hidden % 128 == 0) else 64
+        self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
+        self._fc_options = {
+            "H": hidden,
+            "S": streams,
+            "R": rank,
+            "BM": fc_bm,
+            "BH": fc_bh,
+            "BK": 32,
+            "CHECK_M": rows % fc_bm != 0,
+            "WRITE_BF16": True,
+            "WRITE_MXFP8": False,
+            "WRITE_SCALE_ROWS": False,
+            "BROADCAST_COMBINED": False,
+        }
+        inv_rms_dummy = torch.ones((rows, streams), dtype=torch.float32, device=source.device)
+        gain_dummy = torch.ones((streams * hidden,), dtype=torch.float32, device=source.device)
+        dummy_vals = torch.empty((1,), dtype=torch.float8_e4m3fn, device=source.device)
+        dummy_sr = torch.empty((1,), dtype=torch.uint8, device=source.device)
+        dummy_sm = torch.empty((1,), dtype=torch.uint8, device=source.device)
+        warmup_triton(
+            _hc_gate_bptr_4acc_from_combined.fn,
+            (
+                source, weight, normalized, inv_rms_dummy, gain_dummy,
+                output, dummy_vals, dummy_sr, dummy_sm, rows,
+            ),
+            self._fc_grid,
+            num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
+            **self._fc_options,
+        )
+        if (
+            mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only")
+            and rows % 128 == 0
+            and hidden % 128 == 0
+        ):
+            from b12x.quantization import mxfp8
+
+            shapes = mxfp8.dense_rows_storage_shapes(rows, hidden)
+            dtypes = (torch.float8_e4m3fn, torch.uint8, torch.uint8)
+            self._mxfp8_layout = tuple(zip(shapes, dtypes, strict=True))
+            self._mxfp8_mode = mxfp8_output_mode
+            mx_bm, mx_bh = _from_combined_mxfp8_tile(rows, hidden, fc_bm, fc_bh)
+            self._mxfp8_grid = (triton.cdiv(rows, mx_bm) * triton.cdiv(hidden, mx_bh), 1, 1)
+            self._mxfp8_options = {
+                **self._fc_options,
+                "BM": mx_bm,
+                "BH": mx_bh,
+                "CHECK_M": rows % mx_bm != 0,
+                "WRITE_BF16": mxfp8_output_mode == "bf16_and_mxfp8",
+                "WRITE_MXFP8": True,
+                "WRITE_SCALE_ROWS": bool(emit_mxfp8_scale_rows),
+                "BROADCAST_COMBINED": False,
+            }
+            vals_d = torch.empty(shapes[0], dtype=dtypes[0], device=source.device)
+            sr_d = (
+                torch.empty(shapes[1], dtype=dtypes[1], device=source.device)
+                if self._mxfp8_options["WRITE_SCALE_ROWS"]
+                else torch.empty((1,), dtype=dtypes[1], device=source.device)
+            )
+            sm_d = torch.empty(shapes[2], dtype=dtypes[2], device=source.device)
+            out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=source.device)
+            warmup_triton(
+                _hc_gate_bptr_4acc_from_combined.fn,
+                (source, weight, normalized, inv_rms_dummy, gain_dummy, out_d, vals_d, sr_d, sm_d, rows),
+                self._mxfp8_grid,
+                num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
+                num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
+                **self._mxfp8_options,
+            )
 
     def _warmup_mxfp8_packed(self, source, normalized, output, *, emit_bf16: bool) -> None:
         grid = (triton.cdiv(self.rows, 64) * triton.cdiv(self.hidden, 32),)
@@ -758,6 +1153,17 @@ class PreparedHyperconnectionGate:
         if self.implementation == "triton_bptr_4acc_mxfp8_packed":
             raise RuntimeError("MXFP8-packed hyperconnection gate requires call_mxfp8_packed()")
         output = torch.empty(self.output_shape, dtype=normalized.dtype, device=normalized.device)
+        if getattr(self, "_tuned_gate_plan", None) is not None:
+            self._validate_source_and_residual(source, normalized, "normalized")
+            workspace = (
+                torch.empty((1,), dtype=normalized.dtype, device=normalized.device)
+                if self.implementation == "triton_bptr_4acc"
+                else torch.empty(self.workspace_shape, dtype=normalized.dtype, device=normalized.device)
+            )
+            _execute_hyperconnection_gate(
+                source, self.weight, normalized, output, workspace, self.plan.handle
+            )
+            return output
         if self.implementation == "triton_bptr_4acc":
             self._validate_source_and_residual(source, normalized, "normalized")
             torch.library.wrap_triton(_hc_gate_bptr_4acc)[self._grid](
@@ -806,10 +1212,7 @@ class PreparedHyperconnectionGate:
 
     @property
     def supports_from_combined(self) -> bool:
-        return (
-            getattr(self, "implementation", None) == "triton_bptr_4acc"
-            and getattr(self, "_fc_grid", None) is not None
-        )
+        return getattr(self, "_fc_grid", None) is not None
 
     @property
     def outputs_mxfp8(self) -> bool:

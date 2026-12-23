@@ -145,9 +145,15 @@ class PreparationConfig(BasePreparationConfig):
     def request_capacity(self) -> int:
         return request_capacity(self.max_active)
 
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        return ()
+
     def __post_init__(self):
         if not isinstance(self.parameters, DotsOCRParameters):
             raise TypeError("Dots.OCR PreparationConfig requires DotsOCRParameters")
+        if self.parameters.speculation is not None:
+            raise ValueError("Dots.OCR preparation does not support speculative decoding")
         if type(self.device) is not int or self.device < 0:
             raise ValueError("Dots.OCR preparation requires a non-negative GPU ordinal")
         request_capacity(self.max_active)

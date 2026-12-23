@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -368,3 +367,319 @@ def test_combine_norm_mlp_pdl_waits_before_global_access_and_dependent_launch():
         assert torch.equal(o40_on.view(torch.uint16), o40_off.view(torch.uint16))
         assert ni40_on is not None and ni40_off is not None
         assert torch.equal(ni40_on.view(torch.uint16), ni40_off.view(torch.uint16))
+
+
+@pytest.mark.parametrize(
+    "hidden_size,lowrank,tokens,cn_warps,down_variant,down_split_k,down_warps,gate_warps",
+    [
+        # M=1 tunable warps + one-pass CombineNormMlpPdl
+        (2560, 320, 1, 10, "m1", 1, 4, 8),
+        (2048, 256, 1, 8, "m1", 1, 8, 8),
+        # M<=32 reaching dsmem16 + split_k in (1, 2, 4) + down_warps in (4, 8) + cn_warps=10
+        (2560, 320, 4, 10, "dsmem8", 1, 4, 8),
+        (2560, 320, 8, 10, "dsmem8", 2, 4, 4),
+        (2560, 320, 16, 10, "dsmem16", 1, 8, 8),
+        (2560, 320, 16, 10, "dsmem16", 2, 4, 8),
+        (2560, 320, 24, 10, "dsmem16", 4, 4, 8),
+        (2048, 256, 32, 4, "dsmem16", 2, 8, 2),
+        # M=33..64 with split_k=1/2/4 and down_warps=4/8 (SM120 and SM121 via contract)
+        (2560, 320, 40, 10, "dsmem16", 1, 8, 8),
+        (2560, 320, 40, 10, "dsmem16", 2, 4, 8),
+        (2560, 320, 64, 10, "dsmem16", 2, 4, 8),
+        # Generalized shape beyond (2048, 2560)
+        (3072, 384, 16, 12, "dsmem16", 2, 8, 8),
+    ],
+)
+@pytest.mark.parametrize("fuse_mlp", [False, True])
+def test_decode_combine_mix_pdl_tuned_configs_parity(
+    hidden_size,
+    lowrank,
+    tokens,
+    cn_warps,
+    down_variant,
+    down_split_k,
+    down_warps,
+    gate_warps,
+    fuse_mlp,
+):
+    """Every newly exposed schedule knob matches the independent PyTorch reference."""
+    _requires_sm120()
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
+
+    device = torch.device("cuda", 0)
+    k = 4 * hidden_size
+    g = torch.Generator(device=device).manual_seed(
+        tokens * 131 + hidden_size + cn_warps * 17 + down_split_k * 7 + int(fuse_mlp) * 3
+    )
+    residual = torch.randn((tokens, k), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    block_out = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    sp = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device, generator=g) * 0.5 if fuse_mlp else None
+    sg = torch.randn((tokens, 1), dtype=torch.bfloat16, device=device, generator=g) * 0.5 if fuse_mlp else None
+    inj = torch.randn((tokens, 4), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    gain = (1.0 + torch.randn((k,), dtype=torch.float32, device=device, generator=g) * 0.1).contiguous()
+    w_down_rows = ((lowrank + 4 + 15) // 16) * 16
+    w_down = torch.randn((w_down_rows, k), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+    w_up = torch.randn((k, lowrank), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+
+    query = hc_pdl.DecodeCombineMixPdlQuery(
+        tokens=tokens,
+        hidden_size=hidden_size,
+        lowrank=lowrank,
+        has_next_injection=True,
+        fuse_mlp=fuse_mlp,
+        use_pdl=True,
+        autotune_effort="off",
+    )
+    cfg = hc_pdl.DecodeCombineMixPdlConfig(
+        cn_warps=cn_warps,
+        down_variant=down_variant,
+        down_split_k=down_split_k,
+        down_warps=down_warps,
+        gate_warps=gate_warps,
+    )
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"test-hc-pdl-cfg-{hidden_size}-{tokens}-{down_variant}-sk{down_split_k}-dw{down_warps}",
+        workload_schema="test-hc-pdl-cfg",
+        numerical_policy="bf16",
+        autotune_effort="off",
+    ) as session:
+        plan = hc_pdl.plan_decode_combine_mix_pdl(query, device=device, eps=1e-6, override=cfg)
+        session.declare(
+            (
+                plan.request(
+                    name="pdl_cfg",
+                prepare_call=lambda state: hc_pdl.prepare_decode_combine_mix_pdl_call(
+                    state,
+                    residual=residual,
+                    block_out=block_out,
+                    injection=inj,
+                    norm_gain=gain,
+                    w_down=w_down,
+                    w_up=w_up,
+                    shared_projected=sp,
+                    shared_gate=sg,
+                ),
+            ),
+            )
+        )
+        session.tune(show_progress=False)
+        assert plan._prepared.owners == ()
+        comb, out, next_inj = hc_pdl.launch_decode_combine_mix_pdl_plan(
+            residual, block_out, inj, gain, w_down, w_up,
+            plan=plan, shared_projected=sp, shared_gate=sg,
+        )
+        torch.cuda.synchronize(device)
+
+    ref_comb, ref_out, ref_next_inj = _pytorch_reference(
+        residual, block_out, inj, gain, w_down, w_up,
+        hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=fuse_mlp, eps=1e-6,
+        shared_projected=sp, shared_gate=sg,
+    )
+    torch.testing.assert_close(comb, ref_comb, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+    assert next_inj is not None
+    torch.testing.assert_close(next_inj, ref_next_inj, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("effort", ["off", "default"])
+@pytest.mark.parametrize("tokens", [16, 40])
+def test_decode_combine_mix_pdl_session_tune_capture_freeze_and_zero_owner_leak(
+    effort, tokens, tmp_path, monkeypatch
+):
+    """PreparationSession tunes, captures, freezes, and releases transient benchmark fixtures."""
+    import gc
+    import weakref
+
+    _requires_sm120()
+    monkeypatch.setenv("B12X_TUNING_CACHE_DIR", str(tmp_path))
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
+    from ignition.preparation.tuning import benchmark_resource
+
+    device = torch.device("cuda", 0)
+    hidden_size, lowrank = 2560, 320
+    k = 4 * hidden_size
+    g = torch.Generator(device=device).manual_seed(909 + tokens)
+    residual = torch.randn((tokens, k), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    block_out = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    sp = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    sg = torch.randn((tokens, 1), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    inj = torch.randn((tokens, 4), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    gain = (1.0 + torch.randn((k,), dtype=torch.float32, device=device, generator=g) * 0.1).contiguous()
+    w_down = torch.randn((336, k), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+    w_up = torch.randn((k, lowrank), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+
+    bench_ref = None
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"test-hc-pdl-sess-{effort}-{tokens}",
+        workload_schema="test-hc-pdl-sess",
+        numerical_policy="bf16",
+        autotune_effort=effort,
+    ) as session:
+        query = hc_pdl.make_decode_combine_mix_pdl_query(
+            tokens=tokens,
+            hidden_size=hidden_size,
+            lowrank=lowrank,
+            has_next_injection=True,
+            fuse_mlp=True,
+            device=device,
+            autotune_effort=effort,
+        )
+        plan = hc_pdl.plan_decode_combine_mix_pdl(query, device=device, eps=1e-6)
+
+        def _bench(state):
+            nonlocal bench_ref
+            inputs = benchmark_resource(
+                session,
+                ("decode_pdl_bench", str(device), tokens, hidden_size, lowrank),
+                lambda: hc_pdl.DecodeCombineMixPdlBenchmarkInputs(query, device),
+            )
+            bench_ref = weakref.ref(inputs)
+            return inputs.call(state, norm_gain=gain, w_down=w_down, w_up=w_up)
+
+        session.declare(
+            (
+                plan.request(
+                    name="mhc.decode_pdl",
+                prepare_call=lambda state: hc_pdl.prepare_decode_combine_mix_pdl_call(
+                    state,
+                    residual=residual,
+                    block_out=block_out,
+                    injection=inj,
+                    norm_gain=gain,
+                    w_down=w_down,
+                    w_up=w_up,
+                    shared_projected=sp,
+                    shared_gate=sg,
+                ),
+                benchmark_call=_bench,
+            ),
+            )
+        )
+        session.tune(show_progress=False)
+        assert plan._prepared.owners == ()
+        if effort == "off":
+            selected = plan.prepared.selection.config
+            assert selected == hc_pdl.DECODE_COMBINE_MIX_PDL_CONTRACT.default_config(
+                query, hc_pdl._device_identity_for_decode_pdl(device)
+            )
+        gc.collect()
+        if bench_ref is not None:
+            assert bench_ref() is None
+
+        out_c = torch.full_like(residual, float("nan"))
+        out_m = torch.full((tokens, hidden_size), float("nan"), dtype=torch.bfloat16, device=device)
+        out_i = torch.full((tokens, 4), float("nan"), dtype=torch.bfloat16, device=device)
+
+        def forward():
+            c, m, ni = hc_pdl.launch_decode_combine_mix_pdl_plan(
+                residual, block_out, inj, gain, w_down, w_up,
+                plan=plan, shared_projected=sp, shared_gate=sg,
+            )
+            out_c.copy_(c)
+            out_m.copy_(m)
+            out_i.copy_(ni)
+
+        compiled = compile_forward(forward)
+        compiled()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        session.freeze()
+        out_c.fill_(float("nan"))
+        out_m.fill_(float("nan"))
+        out_i.fill_(float("nan"))
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        graph.reset()
+
+    ref_comb, ref_out, ref_next_inj = _pytorch_reference(
+        residual, block_out, inj, gain, w_down, w_up,
+        hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=True, eps=1e-6,
+        shared_projected=sp, shared_gate=sg,
+    )
+    torch.testing.assert_close(out_c, ref_comb, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_m, ref_out, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_i, ref_next_inj, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("sm_limit", [40, 2, 1])
+def test_decode_combine_mix_pdl_respects_active_sm_limit(sm_limit, tmp_path, monkeypatch):
+    """Contract and warmup clamp down_split_k cleanly under reduced active-SM budgets (40/2/1 SMs)."""
+    _requires_sm120()
+    monkeypatch.setenv("B12X_TUNING_CACHE_DIR", str(tmp_path))
+    from b12x._lib.utils.device import limit_active_sm_count
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
+
+    device = torch.device("cuda", 0)
+    tokens, hidden_size, lowrank = 16, 2560, 320
+    k = 4 * hidden_size
+    g = torch.Generator(device=device).manual_seed(551 + sm_limit)
+    residual = torch.randn((tokens, k), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    block_out = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    inj = torch.randn((tokens, 4), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+    gain = (1.0 + torch.randn((k,), dtype=torch.float32, device=device, generator=g) * 0.1).contiguous()
+    w_down = torch.randn((336, k), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+    w_up = torch.randn((k, lowrank), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+
+    with limit_active_sm_count(sm_limit, device=device):
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"test-hc-pdl-sm{sm_limit}",
+            workload_schema="test-hc-pdl-sm",
+            numerical_policy="bf16",
+            autotune_effort="default",
+        ) as session:
+            query = hc_pdl.make_decode_combine_mix_pdl_query(
+                tokens=tokens,
+                hidden_size=hidden_size,
+                lowrank=lowrank,
+                has_next_injection=True,
+                fuse_mlp=False,
+                device=device,
+                autotune_effort="default",
+            )
+            plan = hc_pdl.plan_decode_combine_mix_pdl(query, device=device, eps=1e-6)
+            bench = hc_pdl.DecodeCombineMixPdlBenchmarkInputs(
+                query, device, norm_gain=gain, w_down=w_down, w_up=w_up
+            )
+            session.declare(
+                (
+                    plan.request(
+                        name=f"mhc.decode_pdl.sm{sm_limit}",
+                        prepare_call=lambda state: hc_pdl.prepare_decode_combine_mix_pdl_call(
+                            state,
+                            residual=residual,
+                            block_out=block_out,
+                            injection=inj,
+                            norm_gain=gain,
+                            w_down=w_down,
+                            w_up=w_up,
+                        ),
+                        benchmark_call=lambda state: bench.call(state),
+                    ),
+                )
+            )
+            session.tune(show_progress=False)
+            selected = plan.prepared.selection.config
+            assert selected.down_split_k <= sm_limit
+            comb, out, next_inj = hc_pdl.launch_decode_combine_mix_pdl_plan(
+                residual, block_out, inj, gain, w_down, w_up, plan=plan
+            )
+            torch.cuda.synchronize(device)
+
+    ref_comb, ref_out, ref_next_inj = _pytorch_reference(
+        residual, block_out, inj, gain, w_down, w_up,
+        hidden_size=hidden_size, lowrank=lowrank,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6,
+    )
+    torch.testing.assert_close(comb, ref_comb, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+    assert next_inj is not None
+    torch.testing.assert_close(next_inj, ref_next_inj, rtol=2e-2, atol=2e-2)

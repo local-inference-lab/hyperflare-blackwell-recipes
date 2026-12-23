@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared SM120 vectorized attention-residual mix with fused RMSNorm."""
+"""Prepared SM120/SM121 vectorized attention-residual mix with fused RMSNorm."""
 
 from __future__ import annotations
 
@@ -24,13 +24,29 @@ from ignition.preparation.tuning import declare
 from .native_operator import is_sm120, load_b12x_symbol, native_contract, native_plan
 
 
+_SM121_MAX_TOKENS = 16
+
+
+def _is_sm121(device) -> bool:
+    """Whether ``device`` is a CUDA device of compute capability 12.1."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return torch.cuda.get_device_capability(index) == (12, 1)
+
+
 def supports_vec_residual_mix(tokens: int, hidden: int, sources: int, device) -> bool:
-    """Whether SM120 single-launch ``VecResidualMixKernel`` supports this residual mixture geometry."""
+    """Whether SM120/SM121 single-launch ``VecResidualMixKernel`` supports this residual mixture geometry."""
+    sm120 = is_sm120(device)
+    sm121 = False if sm120 else _is_sm121(device)
+    if not (sm120 or sm121):
+        return False
+    max_tokens = _SM121_MAX_TOKENS if sm121 else 32
     return (
-        is_sm120(device)
-        and load_b12x_symbol("b12x.norm.inkling2_residual", "VecResidualMixKernel") is not None
+        load_b12x_symbol("b12x.norm.inkling2_residual", "VecResidualMixKernel") is not None
         and sources == 2
-        and 1 <= tokens <= 32
+        and 1 <= tokens <= max_tokens
         and 0 < hidden <= 2304
         and hidden % 256 == 0
     )
@@ -157,7 +173,7 @@ def _fake_vec_residual_mix(blocks, last, addend, queries, weight, output, handle
 
 
 class PreparedVecResidualMix:
-    """Single-pass SM120 vectorized residual mix with fused output RMSNorm."""
+    """Single-pass SM120/SM121 vectorized residual mix with fused output RMSNorm."""
 
     def __init__(self, source, queries, norms, *, sources, eps, addend, session, name, examples=None):
         if session is None:
@@ -170,8 +186,8 @@ class PreparedVecResidualMix:
             device = torch.device("cuda", torch.cuda.current_device())
         if not supports_vec_residual_mix(tokens, hidden, sources, device):
             raise ValueError(
-                "vectorized residual mix requires SM120 with sources == 2, "
-                "1 <= tokens <= 32, and 0 < hidden <= 2304 divisible by 256"
+                "vectorized residual mix requires SM120 (1 <= tokens <= 32) or SM121 "
+                "(1 <= tokens <= 16) with sources == 2 and 0 < hidden <= 2304 divisible by 256"
             )
         if (
             source.dtype != torch.bfloat16

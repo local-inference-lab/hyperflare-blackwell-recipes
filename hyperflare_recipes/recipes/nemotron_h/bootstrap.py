@@ -597,12 +597,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
-    stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if speculation is not None:
         speculation.release_examples()
     metadata.clear()
     examples.clear()
     scratch = m = None
+    from hyperflare_recipes.components.expert_overlap import (
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+
+    if config.compile_decoder and has_shared_expert_schedule_targets(session):
+        with phase(progress, "Tune shared-expert overlap"), core_storage.transient():
+            tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+                session, coordinator=coordinator, cache_root=config.kernel_cache,
+            )
+    stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()
 
     def materialize():

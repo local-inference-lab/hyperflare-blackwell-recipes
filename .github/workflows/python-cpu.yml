@@ -174,20 +174,24 @@ jobs:
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_vocabulary_nvfp4_scale_search.py \
+            tests/components/test_shortlist_topk.py \
             tests/components/test_vocabulary_sampling_contracts.py \
             tests/components/test_vocabulary_topk.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
+            tests/components/test_packed_and_mixed_batch.py \
             tests/components/test_paged_batch_verify_pack.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_pin_sparse_index_planes.py \
             tests/components/test_dual_stream_overlap_ordering.py \
+            tests/components/test_shared_expert_schedule_tuning.py \
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_side_streams.py \
             tests/components/test_host_embedding.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
@@ -198,6 +202,8 @@ jobs:
             tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_inkling2_router_vec_residual_sm121.py \
+            tests/components/test_hyperconnection_tuning_contracts.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
@@ -290,11 +296,13 @@ jobs:
             tests/frontend/test_gemma4_images.py \
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/nemotron_h/test_litetree_contracts.py \
+            tests/recipes/nemotron_h/test_overlap_tuning.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py \
             tests/recipes/test_qwen38_dense_variants.py \
+            tests/recipes/test_qwen38_dense_vision.py \
             tests/recipes/test_qwen38_dense_weights.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"

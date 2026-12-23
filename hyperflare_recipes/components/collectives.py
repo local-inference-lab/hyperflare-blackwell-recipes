@@ -167,11 +167,16 @@ def create_all_reduce_runtime(
     algorithm_override=None,
     hierarchical_deferred_consumption=None,
     hierarchical_threads=None,
+    include_tagged_storage=False,
 ):
     """Allocate one b12x IPC channel for the largest hidden activation.
 
     Every rank supplies identical capacities before preparing graph variants.
     The bootstrap retains the runtime until every native rank worker drains.
+    Tagged plain peer-push staging shards are omitted by default
+    (``include_tagged_storage=False``), reclaiming
+    ``4 * (world_size - 1) * eager_buffer_bytes`` per GPU per channel while
+    retaining pull, payload-ready Lamport, and BF16 two-shot transports.
     """
     from b12x.comm.pcie import AllReduce
 
@@ -179,6 +184,8 @@ def create_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
+    if include_tagged_storage is not None and not isinstance(include_tagged_storage, bool):
+        raise TypeError("include_tagged_storage must be a bool or None")
     nbytes = max_tokens * hidden_size * element_bytes
     if nbytes % 16:
         raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
@@ -192,6 +199,7 @@ def create_all_reduce_runtime(
         algorithm_override=algorithm_override,
         hierarchical_deferred_consumption=hierarchical_deferred_consumption,
         hierarchical_threads=hierarchical_threads,
+        include_tagged_storage=include_tagged_storage,
     )
 
 

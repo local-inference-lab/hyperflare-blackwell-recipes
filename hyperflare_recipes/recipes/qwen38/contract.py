@@ -11,6 +11,7 @@ from hyperflare_recipes.components.steering import bind_steering_contract
 VOCABULARY = 248320
 INPUT_VOCABULARY = 248320
 FEATURE_TOKEN = 248056
+VIDEO_FEATURE_TOKEN = 248057
 PATCH_CAPACITIES = (256, 1024, 4096, 16384)
 VISION = {'features_per_request': 16384, 'max_images': 4, 'patches_per_feature': 4,
           'patch_capacities': list(PATCH_CAPACITIES)}
@@ -20,8 +21,15 @@ def frontend(vision=True):
     """Qwen chat markers; with ``vision``, Qwen image preparation and feature placement."""
     images = {}
     if vision:
-        images = dict(image_tokens=dict(feature_token=FEATURE_TOKEN, span=None),
-                      image_preparation=p.QWEN_IMAGE_PREPARATION, image_layout=p.QWEN_IMAGE_LAYOUT)
+        images = dict(
+            image_tokens=dict(
+                feature_token=FEATURE_TOKEN,
+                video_feature_token=VIDEO_FEATURE_TOKEN,
+                span=None,
+            ),
+            image_preparation=p.QWEN_IMAGE_PREPARATION,
+            image_layout=p.QWEN_IMAGE_LAYOUT,
+        )
     return c.frontend(tools=p.QWEN_CODER, wrapping_newlines=1, terminal_markers=["<tool_call>"],
         assistant_marker="<|im_start|>assistant\n", message_end_markers=["<|im_end|>"],
         prefix_boundary=c.prefix_boundary(["system", "developer"], append_role="user", minimum_messages=0,

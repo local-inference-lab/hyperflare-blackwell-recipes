@@ -604,8 +604,11 @@ class DeepSeek41Parameters(RecipeParameters):
             and context.world_size == 2
             and _trellismx_sidecar_bytes(context.checkpoint) is not None
         ):
-            # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES
-            # (1 GiB) already reserves physical headroom while plan.reserve_bytes still adds on top.
+            # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
+            # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
+            # unified-memory GPUs (>16 GiB), tight integrated preparation zeroes that 1 GiB
+            # growth reserve while host_memory retains the 8 GiB OS headroom, checkpoint and
+            # sidecar page cache is dropped after load, and plan.reserve_bytes still adds on top.
             return 0
         if (
             not self.tiered_moe_offload.enabled

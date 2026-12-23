@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import RecipeParameters, VisionParameters
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, RecipeParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import NativeDenseActivationsParameters, OnlineMXFP8Parameters
@@ -60,6 +61,11 @@ class OvisOCR3Parameters(RecipeParameters):
         ),
         default_scope="llm-bf16kv-bf16vit",
     )
+
+    def validate(self, context: ParameterContext) -> None:
+        if self.speculation is not None:
+            raise UsageError(f"{context.alias}: speculative decoding is not supported")
+        super().validate(context)
 
 
 def prepare(

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared SM120 split-K BF16 router projection and fused top-8 routing."""
+"""Prepared SM120/SM121 split-K BF16 router projection and fused top-8 routing."""
 
 from __future__ import annotations
 
@@ -32,6 +32,20 @@ from .native_operator import (
     persistent_scalar_i32,
 )
 from .selected_attention import metadata_tensor, tensor_facts
+
+
+_SM121_MAX_EXPERTS = 256
+_SM121_MAX_HIDDEN = 4608
+_SM121_MAX_WEIGHT_ELEMS = 256 * 2304
+
+
+def _is_sm121(device) -> bool:
+    """Whether ``device`` is a CUDA device of compute capability 12.1."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return torch.cuda.get_device_capability(index) == (12, 1)
 
 
 def _splitk_router_splits(k: int) -> int:
@@ -294,9 +308,11 @@ def _fake_splitk_router(source, weight, bias, partials, ids, weights, num_valid_
 
 
 def splitk_router_eligible(source, weight, bias, top_k) -> bool:
-    """Whether SM120 split-K router projection and fused top-8 routing supports this layer."""
+    """Whether SM120/SM121 split-K router projection and fused top-8 routing supports this layer."""
+    sm120 = is_sm120(source.device)
+    sm121 = False if sm120 else _is_sm121(source.device)
     if (
-        not is_sm120(source.device)
+        not (sm120 or sm121)
         or load_b12x_symbol("b12x.moe._inkling2_splitk_router", "SplitKRouterGemvKernel") is None
     ):
         return False
@@ -304,6 +320,12 @@ def splitk_router_eligible(source, weight, bias, top_k) -> bool:
         return False
     tokens, hidden = source.shape
     experts = weight.shape[0]
+    if sm121 and (
+        experts > _SM121_MAX_EXPERTS
+        or hidden > _SM121_MAX_HIDDEN
+        or experts * hidden > _SM121_MAX_WEIGHT_ELEMS
+    ):
+        return False
     return (
         weight.device == source.device
         and bias.device == source.device

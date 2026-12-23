@@ -792,7 +792,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
             if self.trellismx_source is not None:
-                from .trellismx import ds41_inline_csf_options, load_trellismx_layer_payload
+                from .trellismx import (
+                    ds41_inline_csf_options,
+                    load_trellismx_layer_payload,
+                    release_trellismx_layer_page_cache,
+                )
 
                 experts = self.tiered_packer.ingest_trellismx_layer(
                     layer,
@@ -802,6 +806,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     device=self.device,
                     manifest_sha256=self.trellismx_source.manifest_sha256,
                     options=ds41_inline_csf_options(),
+                )
+                # Unmap any safe_open mmap VMAs retained by consumed payload tensors before POSIX_FADV_DONTNEED.
+                release_trellismx_layer_page_cache(
+                    self.trellismx_source,
+                    layer=layer,
+                    rank=shard.rank,
+                    device=self.device,
+                    collect_gc=True,
                 )
             else:
                 expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]

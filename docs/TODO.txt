@@ -11,6 +11,13 @@
     SM120 export, `qualify/disposable_replay.py`, 5-graph compiled-vs-uncompiled
     graph replay parity, and live `flare run` serving are qualified.
 
+[ ] Qualify Qwen video input (`video_url` / `<|video_pad|>` token `248057`)
+    via GPU core export (`ignition export`) and native `flare run` serving
+    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_dense`, and
+    `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
+    Remove once hardware GPU export and native video serving pass on SM120
+    or SM121.
+
 [ ] Qualify `qwen35_08b` (`Qwen/Qwen3.5-0.8B`, text + vision) on SM120 and
     SM103 GPUs with full numerical parity checks (GB10 SM121 smoke export and
     live `flare run` serving passed), and add `qwen38_dense/chat_template.qwen35.patch.json`
@@ -644,6 +651,20 @@
     is complete; see `docs/models/qwen38.md`. Close once both SM120 and SM103
     hardware non-regression checks pass.
 
+[ ] Qualify `DECODE_COMBINE_MIX_PDL_CONTRACT` (`flare.hyperconnection_decode_pdl`
+    in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`) on physical
+    discrete SM120 GPUs (including `M=33..64` reachability and `split_k in
+    (1, 2, 4)`), verify SM103 rejection, wire the contract into
+    `PreparedHyperconnection.prepare_combine_norm` in
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` once the sibling
+    prefill hyperconnection contract wiring merges, and run Layer-2
+    `qualify/gpu_replay.py --check-compiled` on `qwen38` plus Layer-3
+    exported-core `ignition export` and live `flare run` qualification under
+    both `--autotune-effort off` and `--autotune-effort default` (isolated GB10
+    SM121 parity, `CUDAGraph` replay, active-SM 40/44/48-SM budgets, and
+    cold-DRAM A/B/B/A timings are verified). Close once SM120/SM103 hardware
+    runs, Layer-2 compiled replay, and Layer-3 exported-core serving checks pass.
+
 [ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
     `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which
     includes the SM120 operators from revision `1a4ac8ba` onward). Run
@@ -741,13 +762,9 @@
 
 [ ] Complete DeepSeek-V4.1 grouped-superpage DCP runtime integration and
     exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`
-    and `#563`, with `#502` merged on `main`, companion
-    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586` merged on
-    `flashinfer@main`, and `local-inference-lab/flashinfer#622` unifying SM-P2P
-    owner preparation); retire the legacy `prepare_kernel()` fallback branches
-    in `hyperflare_recipes/components/row_ownership.py` and
-    `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
-    `flashinfer@main`, and close once wired DCP export and native serving pass
+    and `#563`, with `#502` merged on `main` and companion
+    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586/#622` merged on
+    `flashinfer@main`); close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
 
 [ ] Qualify default-on same-stream Triton PDL (`triton.enable_pdl=True` via
@@ -794,3 +811,66 @@
     `tests/components/test_tether_cuda.py` plus split-selection parity on discrete
     SM120 and SM103 GPUs (and reduced-SM / Green Context SM121 partitions). Close
     once Qwen4 Tether exported-core serving and SM120/SM103 CUDA runs pass.
+[ ] Qualify preparation-time `DECODE_GEMV_CONTRACT` (`flare.decode_gemv`) tuning
+    in `hyperflare_recipes/components/decode_gemv.py` and `linear.py` through
+    Layer-3 `ignition export` and live `flare run CORE` on an Inkling 2
+    checkpoint (`--autotune-effort off` vs `--autotune-effort default`), and
+    verify `tests/components/test_decode_gemv_cuda.py` plus cold-DRAM latency
+    comparisons on discrete SM120 and SM103 GPUs and reduced-SM / Green Context
+    SM121 partitions. Close once Inkling 2 exported-core serving and
+    SM120/SM103 CUDA runs pass.
+
+[ ] Qualify SM-relative Stage 1 chunk scheduling in
+    `hyperflare_recipes/components/shortlist_topk.py` under live CUDA Green
+    Context partitions (`active_sms < physical_sms`), on discrete SM120 and
+    SM103 hardware, under multi-GPU TP2/TP4 shortlist packing, and through
+    exported-core `ignition export` + live `flare run` serving for DFlash2,
+    Tether, and Nemotron-H LiteTree/DFlash recipes. Close once live Green
+    Context, SM103/SM120, multi-GPU TP, and exported-core checks pass.
+
+[ ] Qualify SM121 split-K router (`hyperflare_recipes/components/inkling2_router_ops.py`)
+    and two-source vectorized residual-mix (`hyperflare_recipes/components/inkling2_vec_residual.py`)
+    paths end to end through Layer-3 `ignition export` and live `flare run CORE`
+    with `tests/server/test_inkling2_mini.py` on GB10 (SM121) once an Inkling 2
+    Mini checkpoint snapshot is available on the test host, confirm
+    `tests/recipes/test_inkling2_sm120_cuda.py` non-regression on discrete SM120
+    hardware, and update `docs/models/inkling2.md` with the qualification
+    result. Close once SM121 exported-core serving and discrete SM120 CUDA runs
+    pass.
+
+[ ] Qualify preparation-time hyperconnection tuning contracts
+    (`HYPERCONNECTION_GATE_CONTRACT` in
+    `hyperflare_recipes/components/hyperconnection_gate.py`,
+    `COMBINE_NORM_CONTRACT` and `TILED_COMBINE_DOWN_CONTRACT` in
+    `hyperflare_recipes/components/hyperconnection_combine.py`, and their
+    `PreparedHyperconnection` wiring in
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py`) on physical SM120
+    and SM103 GPUs and through live exported-core `ignition export` and
+    `flare run` verification (isolated component parity, `aot_forward`,
+    `CUDAGraph` replay, 40-SM portability, and cold-DRAM A/B/B/A timings are
+    verified on 48-SM GB10 SM121). Close once SM120/SM103 hardware parity and
+    end-to-end exported-core serving checks pass under `--autotune-effort off`
+    and `--autotune-effort default`.
+
+[ ] Qualify preparation-time `nemotron_h` projection overlap tuning
+    (`hyperflare_recipes/recipes/nemotron_h/overlap_tuning.py`, `mamba.py`,
+    and `dflash.py`) through Layer-3 `ignition export` and live
+    `flare run CORE` on a split-input Nemotron-H / separately-scaled LiLiCorr
+    checkpoint (e.g. `nemotron-3.5-super-vl-nvfp4`, matching
+    `--autotune-effort off` vs `--autotune-effort default`), and run
+    `tests/recipes/nemotron_h/test_overlap_tuning_cuda.py` plus interleaved
+    cold-L2 A/B/B/A benchmarks on discrete SM120, SM103, and reduced-SM /
+    CUDA Green Context SM121 partitions. Close once Layer-3 exported-core
+    serving and cross-architecture CUDA runs pass.
+
+[ ] Qualify preparation-time ConcurrentSharedExpert schedule selection
+    (`select_shared_expert_schedule` / `tune_shared_expert_schedules` in
+    `hyperflare_recipes/components/expert_overlap.py`, wired into
+    `hyperflare_recipes/recipes/nemotron_h/` and
+    `hyperflare_recipes/recipes/glm53/`) through full-checkpoint Layer-3
+    `ignition export` + live `flare run CORE` on GB10 (SM121), discrete SM120,
+    SM103, and multi-GPU TP>1 topologies, and wire remaining overlap call sites
+    (including `hyperflare_recipes/recipes/deepseek41/decoder.py` with
+    `split_down=True` once open PR `#598` settles). Close once
+    exported-core parity and matched throughput measurements pass across those
+    topologies.

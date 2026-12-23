@@ -811,6 +811,19 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         # Trial tensors are freed; return their blocks before in-process KV sizing measures free memory.
         torch.cuda.empty_cache()
         report(f"prefill context transport: {tuning['context_compositions']}")
+    from hyperflare_recipes.components.expert_overlap import (
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+
+    if config.compile_decoder and has_shared_expert_schedule_targets(session):
+        with phase(progress, "Tune shared-expert overlap"), (
+                transient_storage_context(core_storage)):
+            tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+                session, coordinator=coordinator, cache_root=config.kernel_cache,
+            )
+        torch.cuda.empty_cache()
+        report(f"shared-expert overlap schedules: {tuning['shared_expert_schedules']}")
     report(f"selected kernels: {tuning['selection_counts']}")
     report(f"after tuning: free={torch.cuda.mem_get_info(device)[0] >> 20} MiB, "
            f"allocated={torch.cuda.memory_allocated(device) >> 20} MiB, reserved={torch.cuda.memory_reserved(device) >> 20} MiB, "

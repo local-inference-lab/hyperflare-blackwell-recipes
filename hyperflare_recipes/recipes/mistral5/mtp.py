@@ -638,6 +638,76 @@ def _pack_absorb_batch_kernel(
     tl.store(dst_hidden_ptr + flat * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
 
+@triton.jit
+def _pack_absorb_packed_kernel(
+    src_tokens_ptr,
+    src_hidden_ptr,
+    prev_hidden_ptr,
+    row_ids_ptr,
+    row_starts_ptr,
+    start_positions_ptr,
+    active_ptr,
+    page_tables_ptr,
+    dst_tokens_ptr,
+    dst_hidden_ptr,
+    dst_slots_ptr,
+    rank_ptr,
+    src_hid_row_stride,
+    prev_hid_row_stride,
+    pt_row_stride,
+    BATCH: tl.constexpr,
+    PACKED_TOKENS: tl.constexpr,
+    MAX_TOKENS: tl.constexpr,
+    DIM: tl.constexpr,
+    MAX_PAGES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Pack ragged multi-request lag-1 ``(token[t], hidden[t-1])`` pairs for MTP cache absorption."""
+    t = tl.program_id(0).to(tl.int64)
+    if t >= MAX_TOKENS:
+        return
+    in_packed = t < PACKED_TOKENS
+    b = tl.load(row_ids_ptr + t, mask=in_packed, other=-1).to(tl.int64)
+    valid_b = in_packed & (b >= 0) & (b < BATCH)
+    safe_b = tl.where(valid_b, b, 0)
+    lane_active = tl.load(active_ptr + safe_b, mask=valid_b, other=0) != 0
+    row_start = tl.load(row_starts_ptr + safe_b, mask=valid_b, other=0).to(tl.int64)
+    start_pos = tl.load(start_positions_ptr + safe_b, mask=valid_b, other=-1).to(tl.int64)
+    local = t - row_start
+    # Fresh prompts (start_pos == 0) have no predecessor at local == 0; continuing prompts pair with previous_hidden[b].
+    emit = valid_b & lane_active & (start_pos >= 0) & (local >= 0) & ((local > 0) | (start_pos > 0))
+    draft_pos = start_pos + local - 1
+
+    tok = tl.load(src_tokens_ptr + t, mask=emit, other=0).to(tl.int64)
+    tl.store(dst_tokens_ptr + t, tl.where(emit, tok, 0))
+
+    if WORLD > 1:
+        rank = tl.load(rank_ptr).to(tl.int64)
+        owned = emit & ((draft_pos % WORLD) == rank)
+        local_pos = draft_pos // WORLD
+    else:
+        owned = emit
+        local_pos = draft_pos
+    page_col = local_pos // PAGE_SIZE
+    valid_col = owned & (page_col >= 0) & (page_col < MAX_PAGES)
+    safe_col = tl.where(valid_col, page_col, 0)
+    phys_page = tl.load(page_tables_ptr + safe_b * pt_row_stride + safe_col, mask=valid_col, other=-1).to(tl.int64)
+    slot = tl.where(valid_col & (phys_page >= 0), phys_page * PAGE_SIZE + (local_pos % PAGE_SIZE), -1)
+    tl.store(dst_slots_ptr + t, slot)
+
+    cols = tl.arange(0, BLOCK_D)
+    d_mask = cols < DIM
+    use_prev = emit & (local == 0)
+    use_curr = emit & (local > 0)
+    prev_h = tl.load(prev_hidden_ptr + safe_b * prev_hid_row_stride + cols, mask=use_prev & d_mask, other=0.0)
+    curr_row = tl.where(use_curr, t - 1, 0)
+    curr_h = tl.load(src_hidden_ptr + curr_row * src_hid_row_stride + cols, mask=use_curr & d_mask, other=0.0)
+    h = tl.where(use_prev, prev_h, curr_h)
+    tl.store(dst_hidden_ptr + t * DIM + cols, tl.where(emit, h, 0.0).to(tl.bfloat16), mask=d_mask)
+
+
 # ---------------------------------------------------------------------------
 # Cache pool and metadata containers
 # ---------------------------------------------------------------------------
@@ -1748,12 +1818,14 @@ class _MTPLane(_MTPCacheWriteLane):
             session=session,
             name=f"{name}.router_gate",
         )
-        self.down_proj = UnquantizedProjection(
+        self.down_proj = prepare_projection(
             self.shortcut_in,
             weights.ffn.routed_expert_down_proj,
             self.latent_in,
             session=session,
             name=f"{name}.routed_down",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         is_offloaded_experts = bool(getattr(prepared_experts, "_is_offloaded_layer_scales", False))
         self.tiered_local_ids = (
@@ -1788,12 +1860,14 @@ class _MTPLane(_MTPCacheWriteLane):
             if self._is_tiered_experts and getattr(self.routed_experts, "is_tiled_prefill", False)
             else None
         )
-        self.up_proj = UnquantizedProjection(
+        self.up_proj = prepare_projection(
             self.routed_normed,
             weights.ffn.routed_expert_up_proj,
             self.routed_out,
             session=session,
             name=f"{name}.routed_up",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         self.shared_mlp = PreparedUngatedMLP(
             self.normed,
@@ -2949,6 +3023,22 @@ class PreparedMistral5MTP:
         self._init_rollout_cache: dict[tuple[int, int, int], object] = {}
         self._advance_rollout_cache: dict[tuple[int, int, bool], object] = {}
         self._pack_absorb_cache: dict[tuple[int, int, int, int], object] = {}
+        self._pack_absorb_packed_cache: dict[
+            tuple[
+                int,
+                int,
+                int,
+                int,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+            ],
+            object,
+        ] = {}
         # Pre-warm canonical rollout kernels immediately so CUDA graph capture never compiles.
         if not self.is_local:
             for cap, lane in self._decode_lanes.items():
@@ -3475,6 +3565,149 @@ class PreparedMistral5MTP:
                 token_ids.stride(1),
                 hidden_states.stride(0),
                 hidden_states.stride(1),
+                page_tables.stride(0),
+            ),
+            (lane_rows, 1, 1),
+            **opts,
+        )
+        lane.run_cache_write()
+
+    @torch.no_grad()
+    def absorb_packed(
+        self,
+        token_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        previous_hidden: torch.Tensor,
+        *,
+        row_ids: torch.Tensor,
+        row_starts: torch.Tensor,
+        start_positions: torch.Tensor,
+        active: torch.Tensor,
+        page_tables: torch.Tensor,
+    ) -> None:
+        """Absorb ragged packed multi-request prefill ``(token[t], hidden[t-1])`` pairs into MTP caches.
+
+        Operates directly on ``P`` packed rows (avoiding rectangular ``[B, W_req]`` expansion when
+        ``B * W_req > P``) with zero host syncs. Fresh prompts (``start_positions[b] == 0``) skip
+        their leading token ``local == 0``; continuing prompts (``start_positions[b] > 0``) pair
+        ``local == 0`` with ``previous_hidden[b]``. Padded tail positions (``row_ids[t] < 0``) and
+        inactive lanes emit ``slot = -1`` without mutating MTP caches.
+        """
+        if self.is_local:
+            raise RuntimeError(
+                "PreparedMistral5MTP.absorb_packed requires a paged MTPPool "
+                "and is not supported with --mtp-local-window"
+            )
+        if token_ids.ndim != 1 or hidden_states.ndim != 2 or previous_hidden.ndim != 2:
+            raise ValueError(
+                "absorb_packed expects token_ids [P], hidden_states [P, dim], and previous_hidden [B, dim]"
+            )
+        packed_tokens = int(token_ids.shape[0])
+        batch = int(previous_hidden.shape[0])
+        if packed_tokens <= 0 or batch <= 0:
+            raise ValueError("absorb_packed requires positive packed_tokens and batch")
+        if packed_tokens > self.max_prefill_tokens:
+            raise ValueError(
+                f"absorb_packed tokens {packed_tokens} exceed max_prefill_tokens {self.max_prefill_tokens}"
+            )
+        if tuple(hidden_states.shape) != (packed_tokens, self.config.dim):
+            raise ValueError("absorb_packed hidden_states shape mismatch")
+        if int(previous_hidden.shape[1]) != self.config.dim:
+            raise ValueError("absorb_packed previous_hidden dim mismatch")
+        if tuple(row_ids.shape) != (packed_tokens,):
+            raise ValueError("absorb_packed row_ids shape mismatch")
+        if tuple(row_starts.shape) != (batch,) or tuple(start_positions.shape) != (batch,) or tuple(active.shape) != (batch,):
+            raise ValueError("absorb_packed per-row metadata shape mismatch")
+        src_pages = int(page_tables.shape[1])
+        if int(page_tables.shape[0]) != batch or src_pages > self.max_pages_per_seq:
+            raise ValueError("absorb_packed page_tables shape mismatch")
+        if (
+            not token_ids.is_contiguous()
+            or not row_ids.is_contiguous()
+            or not row_starts.is_contiguous()
+            or not start_positions.is_contiguous()
+            or not active.is_contiguous()
+            or hidden_states.stride(1) != 1
+            or previous_hidden.stride(1) != 1
+            or page_tables.stride(1) != 1
+        ):
+            raise ValueError(
+                "absorb_packed requires contiguous 1D metadata/tokens and unit inner stride on 2D inputs"
+            )
+
+        lane = self.absorb_lane(packed_tokens)
+        assert lane.slot_mapping is not None
+        lane_rows = lane.rows
+        active_i32 = active if active.dtype == torch.int32 else active.to(torch.int32)
+        key = (
+            lane_rows,
+            batch,
+            packed_tokens,
+            src_pages,
+            token_ids.dtype,
+            hidden_states.dtype,
+            previous_hidden.dtype,
+            row_ids.dtype,
+            row_starts.dtype,
+            start_positions.dtype,
+            page_tables.dtype,
+        )
+        entry = self._pack_absorb_packed_cache.get(key)
+        if entry is None:
+            opts = dict(
+                BATCH=batch,
+                PACKED_TOKENS=packed_tokens,
+                MAX_TOKENS=lane_rows,
+                DIM=self.config.dim,
+                MAX_PAGES=src_pages,
+                PAGE_SIZE=MTP_PAGE_SIZE,
+                WORLD=self._dcp_world,
+                BLOCK_D=triton.next_power_of_2(self.config.dim),
+                num_warps=4,
+            )
+            prog = prepare_triton(
+                _pack_absorb_packed_kernel,
+                (
+                    token_ids,
+                    hidden_states,
+                    previous_hidden,
+                    row_ids,
+                    row_starts,
+                    start_positions,
+                    active_i32,
+                    page_tables,
+                    lane.token_ids,
+                    lane.input_hidden,
+                    lane.slot_mapping,
+                    self._dcp_rank_index,
+                    hidden_states.stride(0),
+                    previous_hidden.stride(0),
+                    page_tables.stride(0),
+                ),
+                (lane_rows, 1, 1),
+                **opts,
+            ).compiled
+            entry = (prog, opts)
+            self._pack_absorb_packed_cache[key] = entry
+        prog, opts = entry
+        launch_triton(
+            _pack_absorb_packed_kernel,
+            prog,
+            (
+                token_ids,
+                hidden_states,
+                previous_hidden,
+                row_ids,
+                row_starts,
+                start_positions,
+                active_i32,
+                page_tables,
+                lane.token_ids,
+                lane.input_hidden,
+                lane.slot_mapping,
+                self._dcp_rank_index,
+                hidden_states.stride(0),
+                previous_hidden.stride(0),
                 page_tables.stride(0),
             ),
             (lane_rows, 1, 1),

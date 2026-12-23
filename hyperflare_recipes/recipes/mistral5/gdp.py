@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 import torch
+import triton
+import triton.language as tl
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import gdp_decode, gdp_prefill, short_conv
 from b12x.sequence.gdp_decode import (
@@ -32,9 +34,15 @@ from hyperflare_recipes.fixtures.recurrent import (
     BenchmarkStateArena,
     _benchmark_state_key,
 )
-from .wide_residual import MXFP8Activation, allocate_mxfp8_activation, should_emit_fused_mxfp8
+from .wide_residual import (
+    MXFP8Activation,
+    _num_warps_for_block,
+    allocate_mxfp8_activation,
+    should_emit_fused_mxfp8,
+)
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from .config import GDPConfig
@@ -128,6 +136,39 @@ class GDPMultiLayerRecords:
             delta_cache=self.delta_cache[index],
             k_cache=self.k_cache[index],
             decay_cache=self.decay_cache[index],
+        )
+
+    def view(self, rows: int, max_width: int) -> GDPMultiLayerRecords:
+        """Return contiguous offset-zero views for ``(rows, max_width)`` sharing this backing storage."""
+        if any(type(v) is not int or v <= 0 for v in (rows, max_width)):
+            raise ValueError("GDPMultiLayerRecords.view dimensions must be positive integers")
+        layers = int(self.delta_cache.shape[0])
+        heads = int(self.delta_cache.shape[2])
+        num_h = int(self.delta_cache.shape[4])
+        v_dim = int(self.delta_cache.shape[5])
+        k_dim = int(self.k_cache.shape[5])
+        need_rw = rows * max_width
+        cap_rw = int(self.delta_cache.shape[1]) * int(self.delta_cache.shape[3])
+        if need_rw > cap_rw:
+            raise ValueError(
+                f"GDPMultiLayerRecords.view ({rows}x{max_width}={need_rw}) exceeds capacity ({cap_rw})"
+            )
+        if (
+            not self.delta_cache.is_contiguous()
+            or not self.k_cache.is_contiguous()
+            or not self.decay_cache.is_contiguous()
+        ):
+            raise ValueError("GDPMultiLayerRecords.view requires contiguous backing tensors")
+        return GDPMultiLayerRecords(
+            delta_cache=self.delta_cache.view(-1)[: layers * need_rw * heads * num_h * v_dim].view(
+                layers, rows, heads, max_width, num_h, v_dim
+            ),
+            k_cache=self.k_cache.view(-1)[: layers * need_rw * heads * num_h * k_dim].view(
+                layers, rows, heads, max_width, num_h, k_dim
+            ),
+            decay_cache=self.decay_cache.view(-1)[: layers * need_rw * heads].view(
+                layers, rows, heads, max_width
+            ),
         )
 
 
@@ -242,17 +283,12 @@ class GDPScratch:
         gated = make((tokens, output_dim), torch.bfloat16) if include_bf16_gated else None
         local_out = make((tokens, hidden), torch.bfloat16) if output is None else output
         reduced_out = local_out if world_size == 1 else make((tokens, hidden), torch.bfloat16)
-        # _gated_rms_norm_mxfp8 launches only `rows` programs and never rewrites padded
-        # M-tail rows [rows, ceil(rows / 128) * 128), so scale_mma must not alias
-        # overlay_slab (where sparse_mqa / dense_ffn can write 0xFF UE8M0 NaN bytes).
-        make_scale_mma = make if buffers is None else getattr(buffers, "dedicated_zeros", make)
         gated_mx = (
             allocate_mxfp8_activation(
                 tokens,
                 output_dim,
                 device,
                 allocator=make,
-                scale_mma_allocator=make_scale_mma,
             )
             if include_mxfp8_gated
             else None
@@ -280,6 +316,242 @@ class GDPScratch:
         }
         sliced["gated_mx"] = None if self.gated_mx is None else self.gated_mx.rows(tokens)
         return GDPScratch(**sliced)
+
+
+@triton.jit
+def _gather_mixed_gdp_inputs_kernel(
+    src_qkv_ptr,
+    src_decay_ptr,
+    prompt_indices_ptr,
+    prompt_valid_ptr,
+    decode_indices_ptr,
+    decode_valid_ptr,
+    dst_prompt_qkv_ptr,
+    dst_prompt_decay_ptr,
+    dst_decode_qkv_ptr,
+    dst_decode_decay_ptr,
+    src_qkv_row_stride: tl.constexpr,
+    src_decay_row_stride: tl.constexpr,
+    dst_prompt_qkv_stride: tl.constexpr,
+    dst_prompt_decay_stride: tl.constexpr,
+    dst_decode_qkv_stride: tl.constexpr,
+    dst_decode_decay_stride: tl.constexpr,
+    SRC_ROWS: tl.constexpr,
+    PROMPT_ROWS: tl.constexpr,
+    CONV_DIM: tl.constexpr,
+    DECAY_DIM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gather packed GDP QKV and decay/beta projections into contiguous prompt and decode partitions."""
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    is_prompt = row < PROMPT_ROWS
+    local_row = tl.where(is_prompt, row, row - PROMPT_ROWS)
+    if is_prompt:
+        src_idx = tl.load(prompt_indices_ptr + local_row).to(tl.int64)
+        valid = tl.load(prompt_valid_ptr + local_row).to(tl.int1)
+    else:
+        src_idx = tl.load(decode_indices_ptr + local_row).to(tl.int64)
+        valid = tl.load(decode_valid_ptr + local_row).to(tl.int1)
+    in_bounds = valid & (src_idx >= 0) & (src_idx < SRC_ROWS)
+    safe_src = tl.where(in_bounds, src_idx, 0)
+
+    c = tile * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c < CONV_DIM
+    qkv_val = tl.load(
+        src_qkv_ptr + safe_src * src_qkv_row_stride + c,
+        mask=c_mask & in_bounds,
+        other=0.0,
+    )
+    if is_prompt:
+        tl.store(dst_prompt_qkv_ptr + local_row * dst_prompt_qkv_stride + c, qkv_val, mask=c_mask)
+    else:
+        tl.store(dst_decode_qkv_ptr + local_row * dst_decode_qkv_stride + c, qkv_val, mask=c_mask)
+
+    if tile == 0:
+        d = tl.arange(0, BLOCK_D)
+        d_mask = d < DECAY_DIM
+        decay_val = tl.load(
+            src_decay_ptr + safe_src * src_decay_row_stride + d,
+            mask=d_mask & in_bounds,
+            other=0.0,
+        )
+        if is_prompt:
+            tl.store(
+                dst_prompt_decay_ptr + local_row * dst_prompt_decay_stride + d,
+                decay_val,
+                mask=d_mask,
+            )
+        else:
+            tl.store(
+                dst_decode_decay_ptr + local_row * dst_decode_decay_stride + d,
+                decay_val,
+                mask=d_mask,
+            )
+
+
+@triton.jit
+def _combine_mixed_gdp_recurrence_kernel(
+    prompt_rec_ptr,
+    decode_rec_ptr,
+    is_prompt_ptr,
+    prompt_source_ptr,
+    decode_source_ptr,
+    dst_rec_ptr,
+    prompt_row_stride: tl.constexpr,
+    decode_row_stride: tl.constexpr,
+    dst_row_stride: tl.constexpr,
+    PROMPT_ROWS: tl.constexpr,
+    DECODE_ROWS: tl.constexpr,
+    OUT_DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Combine partitioned prompt and decode GDP recurrence outputs into packed token order."""
+    row = tl.program_id(0).to(tl.int64)
+    is_p = tl.load(is_prompt_ptr + row).to(tl.int1)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < OUT_DIM
+    if is_p:
+        src = tl.load(prompt_source_ptr + row).to(tl.int64)
+        ok = (src >= 0) & (src < PROMPT_ROWS)
+        safe = tl.where(ok, src, 0)
+        val = tl.load(prompt_rec_ptr + safe * prompt_row_stride + cols, mask=mask & ok, other=0.0)
+    else:
+        src = tl.load(decode_source_ptr + row).to(tl.int64)
+        ok = (src >= 0) & (src < DECODE_ROWS)
+        safe = tl.where(ok, src, 0)
+        val = tl.load(decode_rec_ptr + safe * decode_row_stride + cols, mask=mask & ok, other=0.0)
+    tl.store(dst_rec_ptr + row * dst_row_stride + cols, val, mask=mask)
+
+
+@dataclass(frozen=True)
+class MixedGDPPacking:
+    """Fixed-address token-role gather/combine index maps shared across all GDP layers in a MIXED graph."""
+
+    prompt_indices: torch.Tensor
+    prompt_valid: torch.Tensor
+    decode_indices: torch.Tensor
+    decode_valid: torch.Tensor
+    is_prompt: torch.Tensor
+    prompt_source: torch.Tensor
+    decode_source: torch.Tensor
+
+    @classmethod
+    def allocate(
+        cls,
+        prompt_tokens: int,
+        decode_tokens: int,
+        tokens: int,
+        device: torch.device | str,
+    ) -> MixedGDPPacking:
+        if any(type(v) is not int or v <= 0 for v in (prompt_tokens, decode_tokens, tokens)):
+            raise ValueError("MixedGDPPacking token capacities must be positive integers")
+        return cls(
+            prompt_indices=torch.zeros((prompt_tokens,), dtype=torch.int64, device=device),
+            prompt_valid=torch.zeros((prompt_tokens,), dtype=torch.bool, device=device),
+            decode_indices=torch.zeros((decode_tokens,), dtype=torch.int64, device=device),
+            decode_valid=torch.zeros((decode_tokens,), dtype=torch.bool, device=device),
+            is_prompt=torch.zeros((tokens,), dtype=torch.bool, device=device),
+            prompt_source=torch.zeros((tokens,), dtype=torch.int64, device=device),
+            decode_source=torch.zeros((tokens,), dtype=torch.int64, device=device),
+        )
+
+    def clear(self) -> None:
+        self.prompt_indices.zero_()
+        self.prompt_valid.zero_()
+        self.decode_indices.zero_()
+        self.decode_valid.zero_()
+        self.is_prompt.zero_()
+        self.prompt_source.zero_()
+        self.decode_source.zero_()
+
+
+@dataclass(frozen=True)
+class MixedGDPScratch:
+    """Shared partition scratch reused across serialized GDP layers and MIXED graph buckets.
+
+    Prompt convolution output aliases ``GDPScratch.convolved_qkv[:prompt_tokens]`` directly
+    (which is otherwise unused in partitioned mode), keeping extra mixed scratch compact.
+    """
+
+    prompt_qkv: torch.Tensor
+    prompt_decay_beta: torch.Tensor
+    prompt_recurrence: torch.Tensor
+    decode_qkv: torch.Tensor
+    decode_decay_beta: torch.Tensor
+    decode_convolved: torch.Tensor
+    decode_recurrence: torch.Tensor
+
+    @classmethod
+    def allocate(
+        cls,
+        prompt_tokens: int,
+        decode_tokens: int,
+        gdp: GDPConfig,
+        device: torch.device | str,
+        *,
+        world_size: int = 1,
+    ) -> MixedGDPScratch:
+        if any(type(v) is not int or v <= 0 for v in (prompt_tokens, decode_tokens)):
+            raise ValueError("MixedGDPScratch token capacities must be positive integers")
+        if world_size <= 0 or gdp.n_v_heads % world_size:
+            raise ValueError(f"GDP heads {gdp.n_v_heads} must be divisible by world_size={world_size}")
+        local_heads = gdp.n_v_heads // world_size
+        conv_dim = gdp.conv_dim // world_size
+        decay_beta_dim = local_heads * (1 + gdp.num_householder)
+        return cls(
+            prompt_qkv=torch.zeros((prompt_tokens, conv_dim), dtype=torch.bfloat16, device=device),
+            prompt_decay_beta=torch.zeros((prompt_tokens, decay_beta_dim), dtype=torch.float32, device=device),
+            prompt_recurrence=torch.zeros((prompt_tokens, local_heads, gdp.v_head_dim), dtype=torch.bfloat16, device=device),
+            decode_qkv=torch.zeros((decode_tokens, conv_dim), dtype=torch.bfloat16, device=device),
+            decode_decay_beta=torch.zeros((decode_tokens, decay_beta_dim), dtype=torch.float32, device=device),
+            decode_convolved=torch.zeros((decode_tokens, conv_dim), dtype=torch.bfloat16, device=device),
+            decode_recurrence=torch.zeros((decode_tokens, local_heads, gdp.v_head_dim), dtype=torch.bfloat16, device=device),
+        )
+
+    def slice(self, prompt_tokens: int, decode_tokens: int) -> MixedGDPScratch:
+        if type(prompt_tokens) is not int or not 0 < prompt_tokens <= self.prompt_qkv.shape[0]:
+            raise ValueError("MixedGDPScratch prompt_tokens exceed allocated capacity")
+        if type(decode_tokens) is not int or not 0 < decode_tokens <= self.decode_qkv.shape[0]:
+            raise ValueError("MixedGDPScratch decode_tokens exceed allocated capacity")
+        return MixedGDPScratch(
+            prompt_qkv=self.prompt_qkv[:prompt_tokens],
+            prompt_decay_beta=self.prompt_decay_beta[:prompt_tokens],
+            prompt_recurrence=self.prompt_recurrence[:prompt_tokens],
+            decode_qkv=self.decode_qkv[:decode_tokens],
+            decode_decay_beta=self.decode_decay_beta[:decode_tokens],
+            decode_convolved=self.decode_convolved[:decode_tokens],
+            decode_recurrence=self.decode_recurrence[:decode_tokens],
+        )
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.prompt_qkv,
+            self.prompt_decay_beta,
+            self.prompt_recurrence,
+            self.decode_qkv,
+            self.decode_decay_beta,
+            self.decode_convolved,
+            self.decode_recurrence,
+        )
+
+
+@dataclass(frozen=True)
+class MixedGDPPartitions:
+    """Role-partitioned metadata, scratch, and gather/combine maps for ``PreparedGDP(mode='mixed')``."""
+
+    prompt_metadata: GDPMetadata
+    decode_metadata: GDPMetadata
+    decode_mode: str
+    scratch: MixedGDPScratch
+    packing: MixedGDPPacking
+
+    def __post_init__(self) -> None:
+        if self.decode_mode not in ("decode", "verify"):
+            raise ValueError(
+                f"MixedGDPPartitions decode_mode must be 'decode' or 'verify', got {self.decode_mode!r}"
+            )
 
 
 def _gdp_benchmark_call(
@@ -497,24 +769,40 @@ class PreparedGDP:
         max_width: int = 1,
         checkpoint_export: bool = False,
         records: GDPRecords | None = None,
+        mixed_partitions: MixedGDPPartitions | None = None,
         workspace: ScratchArena | torch.Tensor | None = None,
         encoded=None,
         activation_mode: str = "auto",
         runtime=None,
         coordinator=None,
     ) -> None:
-        if mode not in ("prefill", "decode", "verify"):
-            raise ValueError(f"PreparedGDP mode must be 'prefill', 'decode', or 'verify', got {mode!r}")
+        if mode not in ("prefill", "decode", "verify", "mixed"):
+            raise ValueError(
+                f"PreparedGDP mode must be 'prefill', 'decode', 'verify', or 'mixed', got {mode!r}"
+            )
+        if (mode == "mixed") != (mixed_partitions is not None):
+            raise ValueError("PreparedGDP mode='mixed' requires mixed_partitions and vice versa")
         if source.ndim != 2 or source.dtype != torch.bfloat16 or not source.is_contiguous():
             raise ValueError("PreparedGDP source must be contiguous BF16 [tokens, dim]")
         if not source.is_cuda:
             raise ValueError("PreparedGDP requires CUDA tensors")
         if metadata.num_tokens.item() != 0 or metadata.num_seqs.item() != 0:
             raise ValueError("PreparedGDP preparation requires zero live token and sequence counts")
+        if mixed_partitions is not None:
+            for label, part_meta in (
+                ("prompt", mixed_partitions.prompt_metadata),
+                ("decode", mixed_partitions.decode_metadata),
+            ):
+                if part_meta.num_tokens.item() != 0 or part_meta.num_seqs.item() != 0:
+                    raise ValueError(
+                        f"PreparedGDP mixed {label} preparation requires zero live token and sequence counts"
+                    )
 
         self.weights = weights
         self.config = config
         self.mode = mode
+        self.mixed_partitions = mixed_partitions
+        self._mixed_decode_mode: str | None = None if mixed_partitions is None else mixed_partitions.decode_mode
         self.device = source.device
         self.tokens = int(source.shape[0])
         self.hidden = int(source.shape[1])
@@ -544,22 +832,23 @@ class PreparedGDP:
             raise ValueError(
                 f"conv_state width {state.conv_state.shape[2]} is smaller than kernel_size - 1"
             )
-        if mode == "verify":
+        effective_decode_mode = self._mixed_decode_mode if mode == "mixed" else mode
+        if effective_decode_mode == "verify":
             if records is None:
-                raise ValueError("PreparedGDP mode='verify' requires GDPRecords")
+                raise ValueError("PreparedGDP verify mode requires GDPRecords")
             if self.max_width < 1 or speculative_tokens < self.max_width - 1:
                 raise ValueError(
                     f"PreparedGDP verify max_width={self.max_width} exceeds conv_state speculative capacity "
                     f"{speculative_tokens}"
                 )
-        elif mode == "decode":
+        elif effective_decode_mode == "decode":
             if records is not None:
-                raise ValueError("GDPRecords are only valid for mode='verify'")
+                raise ValueError("GDPRecords are only valid for verify mode")
             if self.max_width != 1:
-                raise ValueError("PreparedGDP mode='decode' requires max_width=1")
+                raise ValueError("PreparedGDP decode mode requires max_width=1")
         else:
             if records is not None:
-                raise ValueError("GDPRecords are only valid for mode='verify'")
+                raise ValueError("GDPRecords are only valid for verify mode")
             if self.checkpoint_export and (
                 metadata.checkpoint_state_indices is None or metadata.checkpoint_offsets is None
             ):
@@ -589,60 +878,160 @@ class PreparedGDP:
             name=f"{name}.w_decay_beta",
         )
 
-        conv_mode = "prefill" if mode == "prefill" else "decode"
-        conv_args = {
-            "x": scratch.projected_qkv,
-            "conv_weight": weights.conv1d,
-            "query_start_loc": metadata.query_start_loc,
-            "state_slot_ids": metadata.state_slot_ids,
-            "state_is_fresh": metadata.state_is_fresh,
-            "num_accepted_tokens": metadata.num_accepted_tokens,
-            "num_seqs": metadata.num_seqs,
-            "num_tokens": metadata.num_tokens,
-            "conv_state": state.conv_state,
-            "out": scratch.convolved_qkv,
-        }
-        conv_caps = short_conv.Caps(
-            device=self.device,
-            mode=conv_mode,
-            channels=self.conv_dim,
-            kernel_size=config.conv_kernel_size,
-            max_tokens=self.tokens,
-            max_seqs=self.sequences,
-            max_state_slots=int(state.conv_state.shape[0]),
-            max_speculative_tokens=self.speculative_tokens,
-            round_before_silu=False,
-        )
-        self.conv_plan = short_conv.plan(
-            conv_caps,
-            invocation=short_conv.invocation_from_tensors(**conv_args),
-        )
-        self.conv_binding = None
-        prepare_sequence_binding(
-            self.conv_plan,
-            conv_args,
-            session=session,
-            name=f"{name}.short_conv",
-            public_bind=short_conv.bind,
-            bind_plan=True,
-            workspace=workspace,
-            mode=conv_mode,
-            set_binding=lambda binding: setattr(self, "conv_binding", binding),
-        )
-
-        q_view, k_view, v_view = self._split_qkv(scratch.convolved_qkv)
-        a_view, b_view = self._split_decay_beta(scratch.decay_beta)
         run_options = {
             "scale": self.scale,
             "eps": self.l2_eps,
             "decay_lower_bound": self.decay_lower_bound,
         }
+        self.conv_binding = None
         self.recurrent_binding = None
-        if mode == "prefill":
-            prefill_caps = gdp_prefill.Caps(
+        self.prompt_conv_binding = None
+        self.prompt_recurrent_binding = None
+        self.decode_conv_binding = None
+        self.decode_recurrent_binding = None
+        self._mixed_gather_compiled = None
+        self._mixed_combine_compiled = None
+
+        if mode == "mixed":
+            assert mixed_partitions is not None
+            part_scratch = mixed_partitions.scratch
+            packing = mixed_partitions.packing
+            prompt_meta = mixed_partitions.prompt_metadata
+            decode_meta = mixed_partitions.decode_metadata
+            prompt_tokens = int(part_scratch.prompt_qkv.shape[0])
+            decode_tokens = int(part_scratch.decode_qkv.shape[0])
+            prompt_seqs = int(prompt_meta.query_start_loc.numel()) - 1
+            decode_seqs = int(decode_meta.query_start_loc.numel()) - 1
+            if prompt_tokens > self.tokens:
+                raise ValueError(
+                    f"PreparedGDP mixed prompt_tokens={prompt_tokens} exceeds total tokens={self.tokens}"
+                )
+            if decode_tokens > self.tokens:
+                raise ValueError(
+                    f"PreparedGDP mixed decode_tokens={decode_tokens} exceeds total tokens={self.tokens}"
+                )
+            if (
+                int(packing.prompt_indices.numel()) != prompt_tokens
+                or int(packing.decode_indices.numel()) != decode_tokens
+                or int(packing.is_prompt.numel()) != self.tokens
+            ):
+                raise ValueError("MixedGDPPacking sizes do not match scratch and decoder token capacities")
+
+            prompt_convolved = scratch.convolved_qkv[:prompt_tokens]
+            decay_dim = int(scratch.decay_beta.shape[1])
+            gather_block_c = 512
+            gather_block_d = max(16, triton.next_power_of_2(decay_dim))
+            self._mixed_gather_grid = (prompt_tokens + decode_tokens, triton.cdiv(self.conv_dim, gather_block_c), 1)
+            self._mixed_gather_options = dict(
+                src_qkv_row_stride=int(scratch.projected_qkv.stride(0)),
+                src_decay_row_stride=int(scratch.decay_beta.stride(0)),
+                dst_prompt_qkv_stride=int(part_scratch.prompt_qkv.stride(0)),
+                dst_prompt_decay_stride=int(part_scratch.prompt_decay_beta.stride(0)),
+                dst_decode_qkv_stride=int(part_scratch.decode_qkv.stride(0)),
+                dst_decode_decay_stride=int(part_scratch.decode_decay_beta.stride(0)),
+                SRC_ROWS=self.tokens,
+                PROMPT_ROWS=prompt_tokens,
+                CONV_DIM=self.conv_dim,
+                DECAY_DIM=decay_dim,
+                BLOCK_C=gather_block_c,
+                BLOCK_D=gather_block_d,
+                num_warps=4,
+            )
+            self._mixed_gather_args = (
+                scratch.projected_qkv,
+                scratch.decay_beta,
+                packing.prompt_indices,
+                packing.prompt_valid,
+                packing.decode_indices,
+                packing.decode_valid,
+                part_scratch.prompt_qkv,
+                part_scratch.prompt_decay_beta,
+                part_scratch.decode_qkv,
+                part_scratch.decode_decay_beta,
+            )
+            self._mixed_gather_compiled = prepare_triton(
+                _gather_mixed_gdp_inputs_kernel,
+                self._mixed_gather_args,
+                self._mixed_gather_grid,
+                **self._mixed_gather_options,
+            ).compiled
+
+            combine_block = triton.next_power_of_2(self.output_dim)
+            prompt_rec_flat = part_scratch.prompt_recurrence.view(prompt_tokens, self.output_dim)
+            decode_rec_flat = part_scratch.decode_recurrence.view(decode_tokens, self.output_dim)
+            dst_rec_flat = scratch.recurrence.view(self.tokens, self.output_dim)
+            self._mixed_combine_grid = (self.tokens, 1, 1)
+            self._mixed_combine_options = dict(
+                prompt_row_stride=int(prompt_rec_flat.stride(0)),
+                decode_row_stride=int(decode_rec_flat.stride(0)),
+                dst_row_stride=int(dst_rec_flat.stride(0)),
+                PROMPT_ROWS=prompt_tokens,
+                DECODE_ROWS=decode_tokens,
+                OUT_DIM=self.output_dim,
+                BLOCK=combine_block,
+                num_warps=_num_warps_for_block(combine_block),
+            )
+            self._mixed_combine_args = (
+                prompt_rec_flat,
+                decode_rec_flat,
+                packing.is_prompt,
+                packing.prompt_source,
+                packing.decode_source,
+                dst_rec_flat,
+            )
+            self._mixed_combine_compiled = prepare_triton(
+                _combine_mixed_gdp_recurrence_kernel,
+                self._mixed_combine_args,
+                self._mixed_combine_grid,
+                **self._mixed_combine_options,
+            ).compiled
+
+            # Prompt partition: prefill short_conv + gdp_prefill (commits prompt state in-place).
+            p_conv_args = {
+                "x": part_scratch.prompt_qkv,
+                "conv_weight": weights.conv1d,
+                "query_start_loc": prompt_meta.query_start_loc,
+                "state_slot_ids": prompt_meta.state_slot_ids,
+                "state_is_fresh": prompt_meta.state_is_fresh,
+                "num_accepted_tokens": prompt_meta.num_accepted_tokens,
+                "num_seqs": prompt_meta.num_seqs,
+                "num_tokens": prompt_meta.num_tokens,
+                "conv_state": state.conv_state,
+                "out": prompt_convolved,
+            }
+            p_conv_caps = short_conv.Caps(
                 device=self.device,
-                max_tokens=self.tokens,
-                max_seqs=self.sequences,
+                mode="prefill",
+                channels=self.conv_dim,
+                kernel_size=config.conv_kernel_size,
+                max_tokens=prompt_tokens,
+                max_seqs=prompt_seqs,
+                max_state_slots=int(state.conv_state.shape[0]),
+                max_speculative_tokens=self.speculative_tokens,
+                round_before_silu=False,
+            )
+            self.prompt_conv_plan = short_conv.plan(
+                p_conv_caps,
+                invocation=short_conv.invocation_from_tensors(**p_conv_args),
+            )
+            prepare_sequence_binding(
+                self.prompt_conv_plan,
+                p_conv_args,
+                session=session,
+                name=f"{name}.prompt.short_conv",
+                public_bind=short_conv.bind,
+                bind_plan=True,
+                workspace=workspace,
+                mode="prefill",
+                set_binding=lambda binding: setattr(self, "prompt_conv_binding", binding),
+            )
+
+            pq_view, pk_view, pv_view = self._split_qkv(prompt_convolved)
+            pa_view, pb_view = self._split_decay_beta(part_scratch.prompt_decay_beta)
+            p_rec_caps = gdp_prefill.Caps(
+                device=self.device,
+                max_tokens=prompt_tokens,
+                max_seqs=prompt_seqs,
                 max_state_slots=int(state.recurrent_state.shape[0]),
                 heads=self.local_heads,
                 num_householder=self.num_householder,
@@ -650,50 +1039,89 @@ class PreparedGDP:
                 value_head_dim=self.v_head_dim,
                 qk_l2norm=True,
                 fused_gate=True,
-                checkpoint_export=self.checkpoint_export,
+                checkpoint_export=False,
                 null_state_index=0,
             )
-            prefill_args: dict[str, torch.Tensor | None] = {
-                "q": q_view,
-                "k": k_view,
-                "v": v_view,
-                "a": a_view,
-                "b": b_view,
+            p_rec_args: dict[str, torch.Tensor | None] = {
+                "q": pq_view,
+                "k": pk_view,
+                "v": pv_view,
+                "a": pa_view,
+                "b": pb_view,
                 "A_log": weights.A_log,
                 "dt_bias": weights.dt_bias,
                 "recurrent_state": state.recurrent_state,
-                "cu_seqlens": metadata.query_start_loc,
-                "initial_state_indices": metadata.initial_state_indices,
-                "final_state_indices": metadata.final_state_indices,
-                "num_seqs": metadata.num_seqs,
-                "num_tokens": metadata.num_tokens,
-                "output": scratch.recurrence,
+                "cu_seqlens": prompt_meta.query_start_loc,
+                "initial_state_indices": prompt_meta.initial_state_indices,
+                "final_state_indices": prompt_meta.final_state_indices,
+                "num_seqs": prompt_meta.num_seqs,
+                "num_tokens": prompt_meta.num_tokens,
+                "output": part_scratch.prompt_recurrence,
             }
-            if self.checkpoint_export:
-                prefill_args["checkpoint_state_indices"] = metadata.checkpoint_state_indices
-                prefill_args["checkpoint_offsets"] = metadata.checkpoint_offsets
-            self.recurrent_plan = gdp_prefill.plan(
-                prefill_caps,
-                invocation=gdp_prefill.invocation_from_tensors(**prefill_args),
+            self.prompt_recurrent_plan = gdp_prefill.plan(
+                p_rec_caps,
+                invocation=gdp_prefill.invocation_from_tensors(**p_rec_args),
             )
             _prepare_gdp_binding(
-                self.recurrent_plan,
-                prefill_args,
+                self.prompt_recurrent_plan,
+                p_rec_args,
                 session=session,
-                name=f"{name}.gdp_prefill",
+                name=f"{name}.prompt.gdp_prefill",
                 public_bind=gdp_prefill.bind,
                 mode="prefill",
                 max_width=1,
                 workspace=workspace,
                 run_options=run_options,
-                set_binding=lambda binding: setattr(self, "recurrent_binding", binding),
+                set_binding=lambda binding: setattr(self, "prompt_recurrent_binding", binding),
             )
-        else:
-            recover = mode == "verify"
-            decode_caps = gdp_decode.Caps(
+
+            # Decode/verify partition: decode short_conv + gdp_decode (or speculative verify).
+            d_conv_args = {
+                "x": part_scratch.decode_qkv,
+                "conv_weight": weights.conv1d,
+                "query_start_loc": decode_meta.query_start_loc,
+                "state_slot_ids": decode_meta.state_slot_ids,
+                "state_is_fresh": decode_meta.state_is_fresh,
+                "num_accepted_tokens": decode_meta.num_accepted_tokens,
+                "num_seqs": decode_meta.num_seqs,
+                "num_tokens": decode_meta.num_tokens,
+                "conv_state": state.conv_state,
+                "out": part_scratch.decode_convolved,
+            }
+            d_conv_caps = short_conv.Caps(
                 device=self.device,
-                max_tokens=self.tokens,
-                max_seqs=self.sequences,
+                mode="decode",
+                channels=self.conv_dim,
+                kernel_size=config.conv_kernel_size,
+                max_tokens=decode_tokens,
+                max_seqs=decode_seqs,
+                max_state_slots=int(state.conv_state.shape[0]),
+                max_speculative_tokens=self.speculative_tokens,
+                round_before_silu=False,
+            )
+            self.decode_conv_plan = short_conv.plan(
+                d_conv_caps,
+                invocation=short_conv.invocation_from_tensors(**d_conv_args),
+            )
+            prepare_sequence_binding(
+                self.decode_conv_plan,
+                d_conv_args,
+                session=session,
+                name=f"{name}.decode.short_conv",
+                public_bind=short_conv.bind,
+                bind_plan=True,
+                workspace=workspace,
+                mode="decode",
+                set_binding=lambda binding: setattr(self, "decode_conv_binding", binding),
+            )
+
+            dq_view, dk_view, dv_view = self._split_qkv(part_scratch.decode_convolved)
+            da_view, db_view = self._split_decay_beta(part_scratch.decode_decay_beta)
+            recover = mixed_partitions.decode_mode == "verify"
+            d_rec_caps = gdp_decode.Caps(
+                device=self.device,
+                max_tokens=decode_tokens,
+                max_seqs=decode_seqs,
                 max_state_slots=int(state.recurrent_state.shape[0]),
                 heads=self.local_heads,
                 num_householder=self.num_householder,
@@ -705,44 +1133,194 @@ class PreparedGDP:
                 null_state_index=0,
                 recover_speculative_state=recover,
             )
-            decode_args: dict[str, torch.Tensor | None] = {
-                "q": q_view,
-                "k": k_view,
-                "v": v_view,
-                "a": a_view,
-                "b": b_view,
+            d_rec_args: dict[str, torch.Tensor | None] = {
+                "q": dq_view,
+                "k": dk_view,
+                "v": dv_view,
+                "a": da_view,
+                "b": db_view,
                 "A_log": weights.A_log,
                 "dt_bias": weights.dt_bias,
                 "recurrent_state": state.recurrent_state,
-                "query_start_loc": metadata.query_start_loc,
-                "state_indices": metadata.initial_state_indices,
-                "num_seqs": metadata.num_seqs,
-                "num_tokens": metadata.num_tokens,
-                "output": scratch.recurrence,
+                "query_start_loc": decode_meta.query_start_loc,
+                "state_indices": decode_meta.initial_state_indices,
+                "num_seqs": decode_meta.num_seqs,
+                "num_tokens": decode_meta.num_tokens,
+                "output": part_scratch.decode_recurrence,
             }
             if recover:
                 assert records is not None
-                decode_args["delta_cache"] = records.delta_cache
-                decode_args["k_cache"] = records.k_cache
-                decode_args["decay_cache"] = records.decay_cache
+                d_rec_args["delta_cache"] = records.delta_cache
+                d_rec_args["k_cache"] = records.k_cache
+                d_rec_args["decay_cache"] = records.decay_cache
             else:
-                decode_args["final_state_indices"] = metadata.final_state_indices
-            self.recurrent_plan = gdp_decode.plan(
-                decode_caps,
-                invocation=gdp_decode.invocation_from_tensors(**decode_args),
+                d_rec_args["final_state_indices"] = decode_meta.final_state_indices
+            self.decode_recurrent_plan = gdp_decode.plan(
+                d_rec_caps,
+                invocation=gdp_decode.invocation_from_tensors(**d_rec_args),
             )
+            self.conv_plan = self.decode_conv_plan
+            self.recurrent_plan = self.decode_recurrent_plan
             _prepare_gdp_binding(
-                self.recurrent_plan,
-                decode_args,
+                self.decode_recurrent_plan,
+                d_rec_args,
                 session=session,
-                name=f"{name}.gdp_{mode}",
+                name=f"{name}.decode.gdp_{mixed_partitions.decode_mode}",
                 public_bind=gdp_decode.bind,
-                mode=mode,
+                mode=mixed_partitions.decode_mode,
                 max_width=self.max_width,
                 workspace=workspace,
                 run_options=run_options,
-                set_binding=lambda binding: setattr(self, "recurrent_binding", binding),
+                set_binding=lambda binding: setattr(self, "decode_recurrent_binding", binding),
             )
+        else:
+            conv_mode = "prefill" if mode == "prefill" else "decode"
+            conv_args = {
+                "x": scratch.projected_qkv,
+                "conv_weight": weights.conv1d,
+                "query_start_loc": metadata.query_start_loc,
+                "state_slot_ids": metadata.state_slot_ids,
+                "state_is_fresh": metadata.state_is_fresh,
+                "num_accepted_tokens": metadata.num_accepted_tokens,
+                "num_seqs": metadata.num_seqs,
+                "num_tokens": metadata.num_tokens,
+                "conv_state": state.conv_state,
+                "out": scratch.convolved_qkv,
+            }
+            conv_caps = short_conv.Caps(
+                device=self.device,
+                mode=conv_mode,
+                channels=self.conv_dim,
+                kernel_size=config.conv_kernel_size,
+                max_tokens=self.tokens,
+                max_seqs=self.sequences,
+                max_state_slots=int(state.conv_state.shape[0]),
+                max_speculative_tokens=self.speculative_tokens,
+                round_before_silu=False,
+            )
+            self.conv_plan = short_conv.plan(
+                conv_caps,
+                invocation=short_conv.invocation_from_tensors(**conv_args),
+            )
+            prepare_sequence_binding(
+                self.conv_plan,
+                conv_args,
+                session=session,
+                name=f"{name}.short_conv",
+                public_bind=short_conv.bind,
+                bind_plan=True,
+                workspace=workspace,
+                mode=conv_mode,
+                set_binding=lambda binding: setattr(self, "conv_binding", binding),
+            )
+
+            q_view, k_view, v_view = self._split_qkv(scratch.convolved_qkv)
+            a_view, b_view = self._split_decay_beta(scratch.decay_beta)
+            if mode == "prefill":
+                prefill_caps = gdp_prefill.Caps(
+                    device=self.device,
+                    max_tokens=self.tokens,
+                    max_seqs=self.sequences,
+                    max_state_slots=int(state.recurrent_state.shape[0]),
+                    heads=self.local_heads,
+                    num_householder=self.num_householder,
+                    key_head_dim=self.qk_head_dim,
+                    value_head_dim=self.v_head_dim,
+                    qk_l2norm=True,
+                    fused_gate=True,
+                    checkpoint_export=self.checkpoint_export,
+                    null_state_index=0,
+                )
+                prefill_args: dict[str, torch.Tensor | None] = {
+                    "q": q_view,
+                    "k": k_view,
+                    "v": v_view,
+                    "a": a_view,
+                    "b": b_view,
+                    "A_log": weights.A_log,
+                    "dt_bias": weights.dt_bias,
+                    "recurrent_state": state.recurrent_state,
+                    "cu_seqlens": metadata.query_start_loc,
+                    "initial_state_indices": metadata.initial_state_indices,
+                    "final_state_indices": metadata.final_state_indices,
+                    "num_seqs": metadata.num_seqs,
+                    "num_tokens": metadata.num_tokens,
+                    "output": scratch.recurrence,
+                }
+                if self.checkpoint_export:
+                    prefill_args["checkpoint_state_indices"] = metadata.checkpoint_state_indices
+                    prefill_args["checkpoint_offsets"] = metadata.checkpoint_offsets
+                self.recurrent_plan = gdp_prefill.plan(
+                    prefill_caps,
+                    invocation=gdp_prefill.invocation_from_tensors(**prefill_args),
+                )
+                _prepare_gdp_binding(
+                    self.recurrent_plan,
+                    prefill_args,
+                    session=session,
+                    name=f"{name}.gdp_prefill",
+                    public_bind=gdp_prefill.bind,
+                    mode="prefill",
+                    max_width=1,
+                    workspace=workspace,
+                    run_options=run_options,
+                    set_binding=lambda binding: setattr(self, "recurrent_binding", binding),
+                )
+            else:
+                recover = mode == "verify"
+                decode_caps = gdp_decode.Caps(
+                    device=self.device,
+                    max_tokens=self.tokens,
+                    max_seqs=self.sequences,
+                    max_state_slots=int(state.recurrent_state.shape[0]),
+                    heads=self.local_heads,
+                    num_householder=self.num_householder,
+                    key_head_dim=self.qk_head_dim,
+                    value_head_dim=self.v_head_dim,
+                    max_width=self.max_width,
+                    qk_l2norm=True,
+                    fused_gate=True,
+                    null_state_index=0,
+                    recover_speculative_state=recover,
+                )
+                decode_args: dict[str, torch.Tensor | None] = {
+                    "q": q_view,
+                    "k": k_view,
+                    "v": v_view,
+                    "a": a_view,
+                    "b": b_view,
+                    "A_log": weights.A_log,
+                    "dt_bias": weights.dt_bias,
+                    "recurrent_state": state.recurrent_state,
+                    "query_start_loc": metadata.query_start_loc,
+                    "state_indices": metadata.initial_state_indices,
+                    "num_seqs": metadata.num_seqs,
+                    "num_tokens": metadata.num_tokens,
+                    "output": scratch.recurrence,
+                }
+                if recover:
+                    assert records is not None
+                    decode_args["delta_cache"] = records.delta_cache
+                    decode_args["k_cache"] = records.k_cache
+                    decode_args["decay_cache"] = records.decay_cache
+                else:
+                    decode_args["final_state_indices"] = metadata.final_state_indices
+                self.recurrent_plan = gdp_decode.plan(
+                    decode_caps,
+                    invocation=gdp_decode.invocation_from_tensors(**decode_args),
+                )
+                _prepare_gdp_binding(
+                    self.recurrent_plan,
+                    decode_args,
+                    session=session,
+                    name=f"{name}.gdp_{mode}",
+                    public_bind=gdp_decode.bind,
+                    mode=mode,
+                    max_width=self.max_width,
+                    workspace=workspace,
+                    run_options=run_options,
+                    set_binding=lambda binding: setattr(self, "recurrent_binding", binding),
+                )
 
         self.o_norm_weight = weights.o_norm.view(self.local_heads, self.v_head_dim)
         wo_is_quantized = not isinstance(weights.wo, torch.Tensor)
@@ -832,6 +1410,8 @@ class PreparedGDP:
 
     def functional(self, *, session: PreparationSession, dynamic_metadata: bool = False) -> PreparedGDP:
         """Keep selected plans and persistent state while allocating intermediates per invocation."""
+        if self.mode == "mixed":
+            raise NotImplementedError("PreparedGDP mode='mixed' uses bound execution")
         if self._functional_requested:
             return self
         self._functional_requested = True
@@ -874,8 +1454,8 @@ class PreparedGDP:
         boundary_lens: torch.Tensor | None = None,
     ) -> None:
         """Commit accepted speculative verification steps into this layer's recurrent state."""
-        if self.mode != "verify":
-            raise RuntimeError("PreparedGDP.commit requires mode='verify'")
+        if self.mode != "verify" and not (self.mode == "mixed" and self._mixed_decode_mode == "verify"):
+            raise RuntimeError("PreparedGDP.commit requires verify mode")
         rec = self.records if records is None else records
         if rec is None:
             raise ValueError("PreparedGDP.commit requires GDPRecords")
@@ -1036,6 +1616,55 @@ class PreparedGDP:
 
         if metadata is not None or records is not None:
             raise ValueError("Runtime metadata or records overrides require functional PreparedGDP")
+        if self.mode == "mixed":
+            if (
+                self.prompt_conv_binding is None
+                or self.prompt_recurrent_binding is None
+                or self.decode_conv_binding is None
+                or self.decode_recurrent_binding is None
+            ):
+                raise RuntimeError("PreparedGDP requires completed session finalization before execution")
+            assert self._mixed_gather_compiled is not None and self._mixed_combine_compiled is not None
+            self.proj_qkv_gate(source, **qkv_kwargs)
+            self.proj_decay_beta(source)
+            launch_triton(
+                _gather_mixed_gdp_inputs_kernel,
+                self._mixed_gather_compiled,
+                self._mixed_gather_args,
+                self._mixed_gather_grid,
+                **self._mixed_gather_options,
+            )
+            short_conv.run(self.prompt_conv_binding)
+            gdp_prefill.run(
+                self.prompt_recurrent_binding,
+                scale=self.scale,
+                eps=self.l2_eps,
+                decay_lower_bound=self.decay_lower_bound,
+            )
+            short_conv.run(self.decode_conv_binding)
+            gdp_decode.run(
+                self.decode_recurrent_binding,
+                scale=self.scale,
+                eps=self.l2_eps,
+                decay_lower_bound=self.decay_lower_bound,
+            )
+            launch_triton(
+                _combine_mixed_gdp_recurrence_kernel,
+                self._mixed_combine_compiled,
+                self._mixed_combine_args,
+                self._mixed_combine_grid,
+                **self._mixed_combine_options,
+            )
+            self.output_norm()
+            proj_in = (
+                self.scratch.recurrence.view(self.tokens, self.output_dim)
+                if self._use_gated_mx
+                else self.scratch.gated
+            )
+            assert proj_in is not None
+            local = self.proj_out(proj_in)
+            return local if self.all_reduce is None else self.all_reduce(local)
+
         if self.conv_binding is None or self.recurrent_binding is None:
             raise RuntimeError("PreparedGDP requires completed session finalization before execution")
         self.proj_qkv_gate(source, **qkv_kwargs)
@@ -1071,6 +1700,9 @@ __all__ = [
     "GDPMultiLayerRecords",
     "GDPRecords",
     "GDPScratch",
+    "MixedGDPPacking",
+    "MixedGDPPartitions",
+    "MixedGDPScratch",
     "PreparedGDP",
     "run_gdp_multi_layer_commit",
 ]

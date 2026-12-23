@@ -714,6 +714,7 @@ def test_prepared_decoder_init_fail_fast_and_block_steering_assignment(
     )
     arena = ScratchArena(device)
     pool = SimpleNamespace(
+        include_donor_indices=False,
         gdp=lambda _idx: SimpleNamespace(),
         sparse_mqa=lambda _idx: SimpleNamespace(),
         gdp_recurrent_address_tables=lambda **_kw: (

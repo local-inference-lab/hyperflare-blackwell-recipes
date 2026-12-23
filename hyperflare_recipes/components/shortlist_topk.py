@@ -6,6 +6,7 @@
 import torch
 import triton
 import triton.language as tl
+from b12x._lib.utils.device import get_active_sm_count
 from triton.language.extra.cuda import libdevice
 
 _MAX_TOP_K = 32
@@ -13,24 +14,75 @@ _MAX_STAGE2_CANDS = 2048
 _MAX_CHUNK_ELEMS = 65536
 _U32_PAD_MAX = tl.constexpr(0xFFFFFFFF)
 
+# Single-warp Stage 1 CTAs (_topk_stage1 / _topk_lse_stage1) fit up to 24 CTAs/SM
+# per resident wave on SM120/SM121 (32 CTAs/SM on SM103). On GPUs or Green Context
+# partitions below 160 active SMs:
+#   - Use the 4-warp 4096-element single-tile path only when its grid has fewer
+#     than 2 CTAs/SM (where 1-warp CTAs would under-fill SM sub-partitions).
+#   - Coalesce streaming chunks toward a 10 CTAs/SM floor when the compacted grid
+#     stays inside one 24-CTA/SM resident wave, avoiding both multi-wave
+#     serialization and partial-second-wave tails.
+# Devices with >= 160 active SMs (SM103/SM120) retain the exact 2800-CTA schedule.
+_STAGE1_FOUR_WARP_CTAS_PER_SM = 2
+_STAGE1_CTAS_PER_SM = 10
+_STAGE1_WAVE_CTAS_PER_SM = 24
+_STAGE1_MAX_TARGET_CTAS = 2800
+_STAGE1_LARGE_SM_FLOOR = 160
 
-def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[int, int, int, int]:
+
+@torch.compiler.assume_constant_result
+def _resolve_stage1_active_sms(device: torch.device, session=None) -> int | None:
+    if device.type == "cuda":
+        return int(get_active_sm_count(device))
+    identity = getattr(session, "device_identity", None)
+    sm_count = getattr(identity, "sm_count", None)
+    if isinstance(sm_count, int) and not isinstance(sm_count, bool) and sm_count > 0:
+        return int(sm_count)
+    return None
+
+
+def _plan_stage1(
+    rows: int,
+    local_vocab: int,
+    top_k: int,
+    *,
+    active_sms: int | None = None,
+) -> tuple[int, int, int, int]:
     """Choose Stage 1 tiling: ``(tile, tiles_per_chunk, num_chunks, num_warps)``."""
+    if active_sms is not None and (
+        isinstance(active_sms, bool) or not isinstance(active_sms, int) or active_sms <= 0
+    ):
+        raise ValueError(f"active_sms must be a positive integer, got {active_sms!r}")
     if local_vocab <= 2048:
         tile = max(64, triton.next_power_of_2(local_vocab))
         num_warps = 1 if tile <= 256 else (2 if tile <= 1024 else 4)
         return tile, 1, 1, num_warps
-    if rows <= 20 and triton.cdiv(local_vocab, 4096) * top_k <= _MAX_STAGE2_CANDS:
-        return 4096, 1, triton.cdiv(local_vocab, 4096), 4
+    chunks_4k = triton.cdiv(local_vocab, 4096)
+    use_four_warp = rows <= 20 and chunks_4k * top_k <= _MAX_STAGE2_CANDS
+    if active_sms is not None and active_sms < _STAGE1_LARGE_SM_FLOOR:
+        use_four_warp = use_four_warp and rows * chunks_4k < active_sms * _STAGE1_FOUR_WARP_CTAS_PER_SM
+    if use_four_warp:
+        return 4096, 1, chunks_4k, 4
     tile, tpc = 512, 1
     while triton.cdiv(local_vocab, tile * tpc) * top_k > 1024 and tile * (tpc * 2) <= _MAX_CHUNK_ELEMS:
         tpc *= 2
     # Grow chunk length while total CTAs still fill the GPU (~16 single-warp CTAs per SM).
     while tile * (tpc * 2) <= _MAX_CHUNK_ELEMS:
         next_chunks = triton.cdiv(local_vocab, tile * (tpc * 2))
-        if next_chunks < 1 or rows * next_chunks < 2800:
+        if next_chunks < 1 or rows * next_chunks < _STAGE1_MAX_TARGET_CTAS:
             break
         tpc *= 2
+    if active_sms is not None and active_sms < _STAGE1_LARGE_SM_FLOOR:
+        target_ctas = active_sms * _STAGE1_CTAS_PER_SM
+        compact_tpc = tpc
+        while tile * (compact_tpc * 2) <= _MAX_CHUNK_ELEMS:
+            next_chunks = triton.cdiv(local_vocab, tile * (compact_tpc * 2))
+            if next_chunks < 1 or rows * next_chunks < target_ctas:
+                break
+            compact_tpc *= 2
+        compact_chunks = triton.cdiv(local_vocab, tile * compact_tpc)
+        if rows * compact_chunks <= active_sms * _STAGE1_WAVE_CTAS_PER_SM:
+            tpc = compact_tpc
     return tile, tpc, triton.cdiv(local_vocab, tile * tpc), 1
 
 
@@ -358,7 +410,10 @@ def _run_two_stage(
     words_per_rank: int = 0,
 ):
     rows, local_vocab = local_logits.shape
-    tile, tpc, num_chunks, num_warps = _plan_stage1(rows, local_vocab, top_k)
+    active_sms = _resolve_stage1_active_sms(local_logits.device)
+    tile, tpc, num_chunks, num_warps = _plan_stage1(
+        rows, local_vocab, top_k, active_sms=active_sms,
+    )
     k_pad = max(2, triton.next_power_of_2(top_k))
     total_cands = num_chunks * top_k
     stage1_keys = torch.empty((rows, total_cands), dtype=torch.int64, device=local_logits.device)
@@ -454,7 +509,10 @@ def shortlist_topk_logprobs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-pass two-stage BF16 top-k + log-sum-exp returning FP32 unary, int64 IDs, and FP32 log-probs."""
     rows, local_vocab = logits.shape
-    tile, tpc, num_chunks, num_warps = _plan_stage1(rows, local_vocab, top_k)
+    active_sms = _resolve_stage1_active_sms(logits.device)
+    tile, tpc, num_chunks, num_warps = _plan_stage1(
+        rows, local_vocab, top_k, active_sms=active_sms,
+    )
     k_pad = max(2, triton.next_power_of_2(top_k))
     total_cands = num_chunks * top_k
     stage1_keys = torch.empty((rows, total_cands), dtype=torch.int64, device=logits.device)
