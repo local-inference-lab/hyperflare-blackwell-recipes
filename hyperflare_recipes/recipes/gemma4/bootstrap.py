@@ -83,6 +83,8 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
+from .audio import PreparedAudioEncoder
+from .audio_state import AudioInputs, AudioState, PrefillAudioInputs, PreparedAudioEncode
 from .frontend import chat_template_asset
 from .config import PAGE_TOKENS
 from .contract import VISION_FRONTEND, prepare as prepare_contract
@@ -166,6 +168,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def kv_dtype(self) -> torch.dtype:
         return resolve_kv_dtype(self.kv_cache_dtype)
+
+    @property
+    def audio_enabled(self) -> bool:
+        return self.parameters.audio.enabled
 
     @property
     def speculative_shapes(self):
@@ -392,6 +398,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             progress=progress,
             draft_checkpoint=draft_checkpoint,
             language_model_only=config.language_model_only or config.image_concurrency == 0,
+            include_audio=config.audio_enabled,
         )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -482,6 +489,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "sliding_storage": "circular",
             "contract": "gemma4.graph-inputs.v1",
         }
+        if weights.audio is not None:
+            identity_payload["audio"] = True
         if config.kv_cache_dtype != "fp8":
             identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -534,6 +543,20 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 image_slots=config.image_concurrency,
             )
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+        audio_state = audio_inputs = audio_prefill = None
+        audio_owners = []
+        if weights.audio is not None:
+            audio_inputs = AudioInputs.allocate(device)
+            audio_prefill = PrefillAudioInputs.allocate(slots, device)
+            audio_state = AudioState(
+                inputs,
+                audio_prefill,
+                requests,
+                audio_token_id=weights.config.audio_token_id,
+                hidden=weights.config.hidden,
+                feature_slots=slots,
+            )
+            buffers.update(audio_inputs.buffers(), **audio_prefill.buffers())
         speculation = None
         if drafting:
             speculation = SimpleNamespace(
@@ -578,6 +601,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         + len(config.speculative_shapes)
         + len(config.mixed_shapes)
         + (len(PATCH_CAPACITIES) if weights.vision is not None else 0)
+        + (1 if weights.audio is not None else 0)
     )
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False, packed=0, prefill=0):
@@ -646,6 +670,38 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 )
                 vision_owners.extend((encoder, forward))
 
+        if weights.audio is not None:
+            from transformers.models.gemma4.configuration_gemma4 import (
+                Gemma4AudioConfig,
+                Gemma4TextConfig,
+            )
+            from transformers.models.gemma4.modeling_gemma4 import (
+                Gemma4AudioModel,
+                Gemma4MultimodalEmbedder,
+            )
+
+            audio_cfg = Gemma4AudioConfig.from_dict(weights.config.audio_config)
+            text_cfg = Gemma4TextConfig.from_dict(weights.config.text)
+            with torch.device("meta"):
+                audio_module = Gemma4AudioModel(audio_cfg)
+                audio_embed = Gemma4MultimodalEmbedder(audio_cfg, text_cfg)
+            audio_module.eval().requires_grad_(False)
+            audio_embed.eval().requires_grad_(False)
+            audio_encoder = PreparedAudioEncoder(audio_module, audio_embed, weights.audio, device=device)
+            audio_forward = PreparedAudioEncode(
+                audio_encoder, audio_inputs, audio_state, completion, frame, sequence
+            )
+            add(
+                "audio_encode",
+                audio_forward,
+                "audio_encode",
+                1,
+                1,
+                tuple(audio_inputs.buffers()),
+                enabled=None,
+            )
+            audio_owners.extend((audio_encoder, audio_forward))
+
         forward_inputs = non_mixed_forward_inputs(inputs)
         mixed_inputs = mixed_forward_inputs(inputs)
         for enabled in modes:
@@ -676,7 +732,18 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             examples=examples,
                             sample=sample,
                             vision=vision_state,
+                            audio=audio_state,
                         )
+                        validate_prefill = None
+                        if mode == "prefill":
+                            if vision_state is not None and audio_state is not None:
+                                validate_prefill = lambda t, l: (
+                                    vision_state.validate_prefill(t, l) & audio_state.validate_prefill(t, l)
+                                )
+                            elif vision_state is not None:
+                                validate_prefill = vision_state.validate_prefill
+                            elif audio_state is not None:
+                                validate_prefill = audio_state.validate_prefill
                         batch = PreparedBatch(
                             inputs,
                             requests,
@@ -684,9 +751,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             mode=mode,
                             shard=weights.shard,
                             pool=pool,
-                            validate_prefill=vision_state.validate_prefill
-                            if vision_state is not None and mode == "prefill"
-                            else None,
+                            validate_prefill=validate_prefill,
                         )
                         forward = PreparedGeneration(
                             decoder,
@@ -703,11 +768,13 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             sample=sample,
                             absorb_context=enabled,
                         )
-                        fields = (
-                            (*forward_inputs, "vision_token_indices", "vision_feature_slot")
-                            if mode == "prefill" and vision_state is not None
-                            else forward_inputs
-                        )
+                        fields = list(forward_inputs)
+                        if mode == "prefill":
+                            if vision_state is not None:
+                                fields.extend(("vision_token_indices", "vision_feature_slot"))
+                            if audio_state is not None:
+                                fields.append("audio_feature_slots")
+                        fields = tuple(fields)
                         add(
                             name,
                             forward,
@@ -1017,6 +1084,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             mtp=drafting,
             vision=vision_state is not None,
             image_slots=config.image_concurrency,
+            audio=audio_state is not None,
+            audio_slots=slots if audio_state is not None else 0,
             config=weights.config,
         ),
     )
@@ -1071,7 +1140,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
-            components=("embedding", "norm", "head", "ple", "draft", "vision"),
+            components=("embedding", "norm", "head", "ple", "draft", "vision", "audio"),
             aliases=(("weights.head", "weights.embedding"),) if weights.head is weights.embedding else (),
         ),
         device=device_id,
@@ -1091,6 +1160,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 *(() if vision_state is None else (
                     vision_state.arena, vision_state.generation, vision_state.count
                 )),
+                *(() if audio_state is None else audio_state.zero_tensors()),
             ]),
             *completion.zero_ranges(),
         ),
@@ -1118,6 +1188,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             vision_prefill,
             vision_owners,
             vision_scratch_pool,
+            audio_state,
+            audio_inputs,
+            audio_prefill,
+            audio_owners,
         ),
     )
 
