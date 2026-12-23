@@ -1889,10 +1889,10 @@ def test_tp3_non_dma_aligned_prefill_capacities_route_to_pcie_collective(monkeyp
 
     # At TP=3 (5120 % 3 != 0), DmaAllReduce requires rows % 3 == 0 (and half-chunk
     # rows % 3 == 0 when stream_overlap pipelines >= 1024), so 512/1024 fall back to
-    # the PCIe all-reduce channel while 1536/3072/4608/6144 stay on DmaAllReduce.
+    # the PCIe all-reduce channel while 768/1536/3072/4608/6144 stay on DmaAllReduce.
     for cap in (256, 512, 1024):
         assert _prefill_uses_dma(cap, 3, stream_overlap=True) is False
-    for cap in (1536, 3072, 4608, 6144):
+    for cap in (768, 1536, 3072, 4608, 6144):
         assert _prefill_uses_dma(cap, 3, stream_overlap=True) is True
     # TP=2 and TP=4 satisfy 5120 % (world * 8) == 0 for every >= 512 capacity.
     for world in (2, 4):
@@ -1900,12 +1900,22 @@ def test_tp3_non_dma_aligned_prefill_capacities_route_to_pcie_collective(monkeyp
             assert _prefill_uses_dma(cap, world, stream_overlap=True) is True
 
     base = PreparationConfig()
+    # TP=3 6144 uses the 768-aligned ladder (64..512, 768, 1536, 3072, 6144), so 512 is
+    # the largest non-DMA-aligned capacity while 768..6144 stay on DmaAllReduce.
     cfg_6144 = PreparationConfig(
         devices=(0, 1, 2),
         parameters=replace(base.parameters, prefill_chunk=6144, row_shard_prefill=True),
     )
-    assert cfg_6144.pcie_all_reduce_tokens >= 1024
+    assert cfg_6144.pcie_all_reduce_tokens == 512
     assert _prefill_dma_tokens(cfg_6144) == 3072
+
+    # Unlisted TP=3 chunks (e.g. 3072) retain 1024 and size the PCIe channel accordingly.
+    cfg_3072 = PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base.parameters, prefill_chunk=3072, row_shard_prefill=True),
+    )
+    assert cfg_3072.pcie_all_reduce_tokens >= 1024
+    assert _prefill_dma_tokens(cfg_3072) == 1536
 
     cfg_5120 = PreparationConfig(
         devices=(0, 1, 2),

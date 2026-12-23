@@ -2138,3 +2138,86 @@ def test_main_stream_preinit_scatter_4096_cuda_graph_replay_parity():
     finally:
         s_pre.__exit__(None, None, None)
         s_base.__exit__(None, None, None)
+
+
+def test_sm121_roce_tp3_6144_policy_and_weight_layout_parity():
+    """TP=3 SM121 RoCE 6144 uses 768-aligned asym ladder, tight capture budget, and matches TP=4 weights."""
+    from dataclasses import replace as dc_replace
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import default_tp3_skip_suffix
+
+    p_tp3 = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=6144,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+        is_sm121=True,
+        is_roce=True,
+        dspark=True,
+    )
+    p_tp4 = DeepSeek41TP3Policy.resolve(
+        world_size=4,
+        prefill_chunk_size=8192,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+        is_sm121=True,
+        is_roce=True,
+        dspark=True,
+    )
+    assert p_tp3.prefill.prefill_graphs == (64, 128, 256, 512, 768, 1536, 3072, 6144)
+    assert default_tp3_skip_suffix(6144, p_tp3.prefill.prefill_graphs) == (3072, 6144)
+    assert p_tp4.prefill.prefill_graphs == (64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192)
+    assert p_tp3.prefill.roce_asym_half_attn is True
+    assert p_tp3.memory.tight_vram_export is True
+    assert p_tp3.memory.indexer_bench_mib == 32
+    assert p_tp3.memory.unmap_dynamic_during_compile is True
+    assert p_tp3.memory.tuning_growth_mib == 0
+    assert p_tp3.memory.compiler_worker_device_bytes == (256 << 20)
+    assert p_tp4.memory.tight_vram_export is False
+    assert p_tp4.memory.indexer_bench_mib == 96
+    assert p_tp4.memory.tuning_growth_mib is None
+    assert p_tp4.memory.compiler_worker_device_bytes is None
+    assert p_tp4.memory.unmap_dynamic_during_compile is False
+    assert p_tp3.prefill.packed_prefill_candidates == (
+        (8, 128, 256),
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+        (16, 128, 2048),
+    )
+    assert p_tp3.target_weight_layout_fingerprint() == p_tp4.target_weight_layout_fingerprint()
+    assert p_tp3.draft_weight_layout_fingerprint() == p_tp4.draft_weight_layout_fingerprint()
+
+    # Validate both ladders through PreparationConfig.prefill_capacities subset checks.
+    base = PreparationConfig()
+    cfg_tp3 = PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=dc_replace(base.parameters, prefill_chunk=6144, row_shard_prefill=True, row_shard_attention=True),
+        policy=p_tp3,
+    )
+    cfg_tp4 = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=dc_replace(base.parameters, prefill_chunk=8192, row_shard_prefill=True, row_shard_attention=True),
+        policy=p_tp4,
+    )
+    assert cfg_tp3.prefill_capacities == (64, 128, 256, 512, 768, 1536, 3072, 6144)
+    assert cfg_tp4.prefill_capacities == (64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192)
+
+    # Boundary checks: non-row-shard RoCE leaves prefill_graphs=None; TP=4 4096 uses 1024-stepped ladder;
+    # unlisted TP=3 3072 leaves prefill_graphs=None.
+    p_tp3_no_rs = DeepSeek41TP3Policy.resolve(
+        world_size=3, prefill_chunk_size=6144, row_shard_prefill=False, is_sm121=True, is_roce=True
+    )
+    p_tp3_3072 = DeepSeek41TP3Policy.resolve(
+        world_size=3, prefill_chunk_size=3072, row_shard_prefill=True, is_sm121=True, is_roce=True
+    )
+    p_tp4_4096 = DeepSeek41TP3Policy.resolve(
+        world_size=4, prefill_chunk_size=4096, row_shard_prefill=True, is_sm121=True, is_roce=True
+    )
+    assert p_tp3_no_rs.prefill.prefill_graphs is None
+    assert p_tp3_3072.prefill.prefill_graphs is None
+    assert p_tp4_4096.prefill.prefill_graphs == (64, 128, 256, 512, 1024, 2048, 3072, 4096)

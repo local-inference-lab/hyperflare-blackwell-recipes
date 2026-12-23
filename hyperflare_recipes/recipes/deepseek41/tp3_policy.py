@@ -101,10 +101,12 @@ PIN_MID_QKV_NORM: dict[str, dict[str, Any]] = {
 
 # Canonical prefill capacity ladders for 768-aligned TP=3 chunks.
 # Every bucket must be a positive multiple of 64 (required by Helios catalog.rs).
-# Dropping 512 keeps every capacity >= 512 on the 768-aligned DMA path; dropping
-# redundant intermediate buckets (2304, 6144, 9216, 15360) trims graph-catalog
-# CUDA nodes/cubins while retaining 8448, 12288, and 18432 for tail balancing.
+# The 6144 ladder retains 512 and terminates at 6144; 7680+ ladders drop 512 so
+# every capacity >= 512 stays on the 768-aligned DMA path and omit redundant
+# intermediate buckets (2304, 6144, 9216, 15360) while retaining 8448, 12288,
+# and 18432 for tail balancing.
 _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
+    6144: (64, 128, 256, 512, 768, 1536, 3072, 6144),
     7680: (64, 128, 256, 768, 1536, 3072, 4608, 7680),
     9216: (64, 128, 256, 768, 1536, 3072, 4608, 8448, 9216),
     12288: (64, 128, 256, 768, 1536, 3072, 4608, 8448, 12288),
@@ -411,6 +413,7 @@ class PrefillSchedulePolicy:
     split_wo_wait: bool = False
     wo_micro_chunk: bool = False
     roce_asym_half_attn: bool = False
+    packed_prefill_candidates: tuple[tuple[int, int, int], ...] | None = None
 
     # Streamed sharded Engram prefill.
     engram_proj_stream_dual: bool = False
@@ -961,6 +964,7 @@ class DeepSeek41TP3Policy:
         if is_roce_sm121_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
+            tight_roce_tp3 = bool(world == 3)
             memory = MemoryPlacementPolicy(
                 embed_host=False,
                 vision_host=False,
@@ -975,8 +979,30 @@ class DeepSeek41TP3Policy:
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=tight_roce_tp3,
+                indexer_bench_mib=32 if tight_roce_tp3 else 96,
+                tuning_growth_mib=0 if tight_roce_tp3 else None,
+                compiler_worker_device_bytes=(256 << 20) if tight_roce_tp3 else None,
+                unmap_dynamic_during_compile=tight_roce_tp3,
+            )
+            roce_prefill_graphs: tuple[int, ...] | None = None
+            if row_shard_prefill:
+                if world == 3:
+                    roce_prefill_graphs = default_tp3_prefill_ladder(chunk)
+                elif world == 4 and chunk >= 1024 and chunk % 1024 == 0:
+                    if chunk == 8192:
+                        roce_prefill_graphs = (64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192)
+                    else:
+                        roce_prefill_graphs = (64, 128, 256, 512, *range(1024, chunk + 1, 1024))
+            roce_packed_candidates = (
+                (8, 128, 256),
+                (4, 128, 512),
+                (8, 128, 1024),
+                (16, 128, 1024),
+                (16, 128, 2048),
             )
             prefill = PrefillSchedulePolicy(
+                prefill_graphs=roce_prefill_graphs,
                 staged_compile=False,
                 engram_no_readiness_barrier=True,
                 engram_lookup_mode="vec4",
@@ -987,6 +1013,7 @@ class DeepSeek41TP3Policy:
                 async_csf_decode=True,
                 wo_micro_chunk=True,
                 roce_asym_half_attn=bool(row_shard_prefill and row_shard_attention),
+                packed_prefill_candidates=roce_packed_candidates,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),

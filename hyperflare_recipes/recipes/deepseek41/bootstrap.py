@@ -489,12 +489,18 @@ class PreparationConfig(BasePreparationConfig):
                 else NON_AR_PACKED_PREFILL_MAX_TOKENS
             )
         )
+        candidates_kw = (
+            {"candidates": policy.prefill.packed_prefill_candidates}
+            if (policy is not None and policy.prefill.packed_prefill_candidates is not None)
+            else {}
+        )
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
             max_tokens=max_tokens,
+            **candidates_kw,
         )
 
     @property
