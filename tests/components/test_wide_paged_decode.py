@@ -201,3 +201,39 @@ def test_wide_paged_decode_rejects_tokens_mismatch_and_non_none_functional_metad
     )
     with pytest.raises(ValueError, match="runtime paged metadata"):
         op.functional(session=None, page_table=page_table)
+
+
+def test_wide_paged_decode_evict_first_contract():
+    import ast
+    from pathlib import Path
+
+    source = Path(module.__file__).read_text()
+    tree = ast.parse(source)
+    split_fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_wide_paged_decode_split_kernel"
+    )
+    kv_loads = {}
+    for node in ast.walk(split_fn):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in {"k_lo", "k_hi", "v_lo", "v_hi"}
+        ):
+            load_calls = [
+                c
+                for c in ast.walk(node.value)
+                if isinstance(c, ast.Call)
+                and isinstance(c.func, ast.Attribute)
+                and c.func.attr == "load"
+            ]
+            assert len(load_calls) == 1
+            ev_kws = [kw for kw in load_calls[0].keywords if kw.arg == "eviction_policy"]
+            assert len(ev_kws) == 1, f"missing eviction_policy on {node.targets[0].id}"
+            kv_loads[node.targets[0].id] = ast.unparse(ev_kws[0].value)
+    assert set(kv_loads) == {"k_lo", "k_hi", "v_lo", "v_hi"}
+    for name, expr in kv_loads.items():
+        assert "evict_first" in expr and "Q_TILES == 1" in expr, (name, expr)
+    assert module.CONTRACT.semantic_version >= 3

@@ -172,11 +172,13 @@ def _wide_paged_decode_split_kernel(
                 k_cache_ptr + k_tile_base + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
             k_hi = tl.load(
                 k_cache_ptr + k_tile_base + HALF_DIM + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
 
             qk = tl.dot(q_lo, tl.trans(k_lo))
@@ -204,6 +206,7 @@ def _wide_paged_decode_split_kernel(
                 v_lo_cache_ptr + vlo_tile_base + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
             acc_lo = tl.dot(p_bf16, v_lo, acc=acc_lo)
 
@@ -212,6 +215,7 @@ def _wide_paged_decode_split_kernel(
                 v_hi_cache_ptr + vhi_tile_base + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
             acc_hi = tl.dot(p_bf16, v_hi, acc=acc_hi)
 
@@ -402,7 +406,7 @@ CONTRACT = native_contract(
     component_id="flare.wide_paged_decode",
     query_type=Query,
     tactics=_tactics,
-    semantic_version=2,
+    semantic_version=3,
 )
 
 

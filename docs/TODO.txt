@@ -898,3 +898,10 @@
     and verify `tests/components/test_glm54_loop_ops_cuda.py` plus interleaved
     cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
     exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify single-Q-tile `eviction_policy="evict_first"` KV streaming in
+    `hyperflare_recipes/components/wide_paged_decode.py` through Layer-3
+    `ignition export` and live `flare run CORE` on a Gemma-4 512-dim global-attention
+    checkpoint, and verify `tests/components/test_wide_paged_decode_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
+    Close once exported-core Gemma-4 serving and SM120/SM103 CUDA runs pass.

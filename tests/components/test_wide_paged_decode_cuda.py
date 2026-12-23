@@ -615,3 +615,40 @@ def test_wide_paged_decode_guards_runtime_q_bounds_and_sentinel_pages():
         )
         assert torch.isfinite(actual3).all()
         torch.testing.assert_close(actual3.float(), expected3.float(), rtol=2e-2, atol=2e-2)
+
+
+def test_wide_paged_decode_evict_first_ptx_and_register_contract():
+    from hyperflare_recipes.components import wide_paged_decode as wpd
+
+    device = torch.device("cuda:0")
+    for width, block_q, expect_evict in ((1, 16, True), (8, 16, False)):
+        q = torch.zeros((width, 16, 512), dtype=torch.bfloat16, device=device)
+        k_cache = torch.zeros((4, 64, 2, 512), dtype=torch.float8_e4m3fn, device=device)
+        v_lo = torch.zeros((4, 64, 2, 256), dtype=torch.float8_e4m3fn, device=device)
+        v_hi = torch.zeros((4, 64, 2, 256), dtype=torch.float8_e4m3fn, device=device)
+        page_table = torch.arange(4, dtype=torch.int32, device=device).view(1, 4)
+        cache_seqlens = torch.tensor([256], dtype=torch.int32, device=device)
+        cu_seqlens_q = torch.tensor([0, width], dtype=torch.int32, device=device)
+        k_descale = torch.ones((1,), dtype=torch.float32, device=device)
+        v_descale = torch.ones((1,), dtype=torch.float32, device=device)
+        out = torch.empty_like(q)
+        partial_out = torch.empty((width, 8, 16, 512), dtype=torch.float32, device=device)
+        partial_lse = torch.empty((width, 8, 16), dtype=torch.float32, device=device)
+        tensors = (q, k_cache, v_lo, v_hi, page_table, cache_seqlens, cu_seqlens_q, k_descale, v_descale, out)
+        query = wpd.Query(
+            operands=tuple(wpd.tensor_facts(t) for t in tensors),
+            width=width,
+            softmax_scale=1.0 / math.sqrt(512),
+        )
+        sg, sa, sc = wpd._split_args(tensors, partial_out, partial_lse, query, (8, block_q, 64, 4))
+        compiled = wpd._wide_paged_decode_split_kernel[sg](*sa, **sc, num_warps=4, num_stages=2)
+        ptx = compiled.asm["ptx"]
+        evict_lines = [
+            line for line in ptx.splitlines() if "evict_first" in line or "ld.global.cs" in line
+        ]
+        if expect_evict:
+            assert sc["Q_TILES"] == 1
+            assert len(evict_lines) > 0, "expected evict_first PTX loads for Q_TILES == 1"
+        else:
+            assert sc["Q_TILES"] > 1
+            assert len(evict_lines) == 0, f"unexpected evict_first PTX loads for Q_TILES > 1: {evict_lines[:4]}"
