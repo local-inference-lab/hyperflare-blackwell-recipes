@@ -14,6 +14,7 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_resume import PreparedResume as _PreparedResume
+from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
 from .attention import AttentionScratch, PreparedAttention
@@ -195,6 +196,8 @@ class PreparedDecoder:
         self.pool = pool
         self.mode = mode
         self.vision = vision if mode == "prefill" else None
+        if weights.steering is not None:
+            self._validate_steering_metadata(metadata, scratch.embedding.device)
         c = weights.config.text
         if weights.shard.world_size == 1:
             self.embedding = PreparedEmbedding(
@@ -248,6 +251,10 @@ class PreparedDecoder:
                 workspace=workspace,
             )
             self.layers.append(decoder_layer(weights.config, w, attention, feedforward))
+        self.layer_steering = tuple(
+            None if weights.steering is None else weights.steering.layers.get(index)
+            for index in range(len(self.layers))
+        )
         self.norm = norm("rms", weights.norm, dimension=c["hidden_size"], eps=c["rms_norm_eps"])
         self.target_layers = () if weights.draft is None else weights.config.draft.target_layers
         self.context_capture = None
@@ -313,6 +320,30 @@ class PreparedDecoder:
         self.output_multiplier = float(c["output_multiplier"])
         self.softcap = float(c["final_logit_softcapping"])
 
+    @staticmethod
+    def _validate_steering_metadata(metadata, device: torch.device) -> None:
+        tokens = int(metadata.token_ids.numel())
+        scale = getattr(metadata, "steering_scale", None)
+        if scale is None:
+            raise ValueError("steering-enabled Muse-Glimmer decoder requires metadata.steering_scale")
+        if scale.shape != (tokens, 1) or scale.dtype != torch.float32 or scale.device != device:
+            raise ValueError(
+                f"metadata.steering_scale must be FP32 {(tokens, 1)} on {device}, "
+                f"got {scale.dtype} {tuple(scale.shape)} on {scale.device}"
+            )
+
+    @staticmethod
+    def _apply_layer_steering(hidden: torch.Tensor, steering, token_scale: torch.Tensor) -> torch.Tensor:
+        return project_subspace_steering(
+            hidden,
+            steering.basis,
+            steering.strength,
+            token_scale,
+            read_input=hidden if steering.read_basis is not None else None,
+            read_basis=steering.read_basis,
+            inplace=True,
+        )
+
     def release_outputs(self) -> None:
         self.scratch = None
         self.auxiliary = None
@@ -321,6 +352,8 @@ class PreparedDecoder:
 
     def __call__(self, metadata=None):
         m = self.metadata if metadata is None else metadata
+        if self.weights.steering is not None:
+            self._validate_steering_metadata(m, m.token_ids.device)
         hidden = self.embedding_norm(
             self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
         )
@@ -337,6 +370,9 @@ class PreparedDecoder:
             finally:
                 layer.self_attn._active_metadata = None
                 layer.self_attn._active_records = None
+            steering = self.layer_steering[index]
+            if steering is not None:
+                hidden = self._apply_layer_steering(hidden, steering, m.steering_scale)
             if records is not None:
                 records.append(layer_records[0] if layer_records else None)
             if capture is not None and index in self.target_layers:

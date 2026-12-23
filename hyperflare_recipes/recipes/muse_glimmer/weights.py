@@ -4,9 +4,11 @@
 """Load the text projections for each rank from the mixed ModelOpt checkpoint."""
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
@@ -45,6 +47,7 @@ class ModelWeights:
     allocated_bytes: int
     draft: object | None = None
     vision: object | None = None
+    steering: SteeringSidecarV2 | None = None
     scale_scratch: tuple = ()
 
     @classmethod
@@ -58,6 +61,8 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         vision: bool = False,
+        steering_sidecar: str | Path | None = None,
+        expected_steering_sha256: str | None = None,
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
@@ -65,6 +70,21 @@ class ModelWeights:
             from .draft_config import DraftConfig
             config = replace(config, draft=DraftConfig.load(draft_snapshot, config))
         before = allocated_tensor_bytes(device)
+        steering = None
+        if steering_sidecar is not None:
+            steering = SteeringSidecarV2.load(
+                Path(steering_sidecar).expanduser(),
+                torch.device(device),
+                hidden_size=config.hidden,
+                layer_count=config.layers,
+                label="Muse-Glimmer",
+            )
+            loaded_sha256 = steering.sha256.hex()
+            if expected_steering_sha256 is not None and loaded_sha256 != expected_steering_sha256:
+                raise ValueError(
+                    "Muse-Glimmer --steering-sidecar contents changed during preparation: "
+                    f"expected SHA-256 {expected_steering_sha256}, loaded {loaded_sha256}"
+                )
         with transient_storage_context(core_storage), GlimmerLoader(
             manifest, device, prefixes=(PREFIX + ".", "lm_head."), progress=progress
         ) as loader:
@@ -95,6 +115,7 @@ class ModelWeights:
             allocated_tensor_bytes(device) - before,
             draft=draft,
             vision=vision_weights,
+            steering=steering,
         )
 
 

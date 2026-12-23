@@ -134,7 +134,10 @@ independently without a shared model framework:
   uncapped scalar for rank-2 v1 files.
   [Mistral 5](models/mistral.md#runtime-steering) applies schema-v2
   `post_o_proj` steering across all post-reduction dense residual writers in
-  each selected fused backbone block (`0..len(blocks)-1`). Declare the sidecar
+  each selected fused backbone block (`0..len(blocks)-1`).
+  [Muse Glimmer](models/gemma4-and-muse.md#muse_glimmer-muse-glimmer-15-30b-nvfp4)
+  applies schema-v2 `post_o_proj` steering to post-MLP block residual outputs
+  across selected layers (`0..51`). Declare the sidecar
   tensors as weights
   and include the file digest in target weight identity so a rebuild cannot
   reuse different directions from the same path.
