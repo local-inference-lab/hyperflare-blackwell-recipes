@@ -311,11 +311,41 @@ def test_gemma4_audio_parameters_cli_and_planning():
         model = resolve(alias)
         args = parse_args(["export", alias, "--gpus", "0", "--no-mtp"], recipes=all_recipes)
         params = preparation.resolve_parameters(model, args)
+        assert params.audio.enabled is False
         plan = planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+        assert plan.parameters.audio.enabled is False
         assert plan.to_dict()["audio_encoder"] is False
         ctx = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)
         assert "--no-audio" not in params.reproduction_args(ctx)
         assert "no audio" not in params.status_parts(ctx)
+
+
+def test_prepare_rank_fails_closed_when_audio_enabled_without_tower(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from hyperflare_recipes.recipes.gemma4 import bootstrap
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(bootstrap, "inspect_indexed_checkpoint", lambda snapshot: SimpleNamespace(shard_paths=()))
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        lambda *args, **kwargs: SimpleNamespace(
+            vision=None,
+            audio=None,
+            draft=None,
+            config=SimpleNamespace(text={"max_position_embeddings": 8192}),
+        ),
+    )
+
+    params = replace(
+        bootstrap.RECIPE.parameters,
+        speculation=None,
+        vision=replace(bootstrap.RECIPE.parameters.vision, language_model_only=True),
+        audio=replace(bootstrap.RECIPE.parameters.audio, enabled=True),
+    )
+    with pytest.raises(ValueError, match="12-layer 1024-dim USM Conformer audio tower"):
+        bootstrap.prepare_rank(tmp_path, bootstrap.PreparationConfig(draft_checkpoint=None, parameters=params))
 
 
 def test_replacement_checkpoint_audio_costs_use_inspected_geometry(tmp_path):
@@ -758,6 +788,9 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
     assert int(audio_state.feature_start_pos[0].item()) == -1
     assert int(requests.status[0].item()) == RUNNING
     assert torch.equal(audio_state.arena[0], expected_1s)
+    # Completion record layout: [0]=generation, [1]=sequence, [5]=status, [6]=error_code.
+    rec0 = completion.records[0, 0].cpu().tolist()
+    assert rec0[0] == 11 and rec0[1] == 1 and rec0[5] == RUNNING and rec0[6] == 0
 
     # 2. Inactive slot (-1) and stale generation perform ZERO state mutation.
     snap_arena = audio_state.arena[0].clone()
@@ -765,18 +798,24 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
         audio_inputs.audio_slot.fill_(-1)
         audio_inputs.audio_feature_slot.fill_(0)
         audio_inputs.audio_length.fill_(1_600)
+        sequence.fill_(2)
         graph.replay()
     stream.synchronize()
     assert torch.equal(audio_state.arena[0], snap_arena)
     assert int(audio_state.feature_count[0].item()) == 25
+    rec0_inactive = completion.records[0, 0].cpu().tolist()
+    assert rec0_inactive[0] == 0 and rec0_inactive[1] == 0 and rec0_inactive[5] == 0 and rec0_inactive[6] == 0
 
     with torch.cuda.stream(stream):
         audio_inputs.audio_slot.fill_(0)
         audio_inputs.audio_generation.fill_(999)  # stale generation
+        sequence.fill_(3)
         graph.replay()
     stream.synchronize()
     assert torch.equal(audio_state.arena[0], snap_arena)
     assert int(requests.status[0].item()) == RUNNING
+    rec0_stale = completion.records[0, 0].cpu().tolist()
+    assert rec0_stale[0] == 0 and rec0_stale[1] == 0 and rec0_stale[5] == 0 and rec0_stale[6] == 0
 
     # 3. Non-finite PCM on an active slot transitions that slot to ERROR without corrupting arena.
     requests.admit(1, RequestAdmission(generation=22, seed=2, max_new_tokens=32), [1, 2, 3])
@@ -790,8 +829,11 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
         audio_inputs.audio_feature_slot.fill_(1)
         audio_inputs.audio_slot.fill_(1)
         audio_inputs.audio_generation.fill_(22)
+        sequence.fill_(4)
         graph.replay()
     stream.synchronize()
     assert int(requests.status[1].item()) == ERROR
     assert int(requests.error_code[1].item()) == 129
     assert torch.equal(audio_state.arena[1], snap_slot1)
+    rec1 = completion.records[0, 1].cpu().tolist()
+    assert rec1[0] == 22 and rec1[1] == 4 and rec1[5] == ERROR and rec1[6] == 129

@@ -409,6 +409,11 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "Gemma 4 vision requires a checkpoint carrying the 27-layer 1152-dim standardized vision tower; "
             "pass --language-model-only for text-only export"
         )
+    if config.audio_enabled and weights.audio is None:
+        raise ValueError(
+            "Gemma 4 audio requires the 12-layer 1024-dim USM Conformer audio tower; "
+            "pass --no-audio for text-only export"
+        )
     if weights.vision is not None:
         needed = VISION_FRONTEND["image_tokens"]["span"]["max_tokens"]
         if config.prefill_chunk_size < needed:

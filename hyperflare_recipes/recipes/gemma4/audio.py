@@ -103,7 +103,7 @@ class AudioWeights:
         # Persistent clip-bound buffers (input_min/input_max/output_min/output_max) live in state_dict.
         param_key_set = {path for path, _ in named_params}
         state_keys = [path for path in module.state_dict().keys() if path not in param_key_set]
-        buffer_map = dict(module.named_buffers())
+        buffer_map = dict(module.named_buffers(remove_duplicate=False))
         loaded_buffers = loader.load_tensors(tuple(f"model.audio_tower.{path}" for path in state_keys))
         buffers = {}
         for path, tensor in zip(state_keys, loaded_buffers, strict=True):

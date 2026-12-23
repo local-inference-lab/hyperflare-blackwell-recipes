@@ -54,14 +54,6 @@ _AUDIO_HIDDEN_BY_ALIAS = {
     "gemma-4-e4b": 2560,
     "gemma-4-e4b-nvfp4": 2560,
 }
-_NON_AUDIO_ALIASES = frozenset({
-    "gemma-4-12b",
-    "gemma-4-12b-nvfp4",
-    "gemma-4-26b-a4b",
-    "gemma-4-26b-a4b-nvfp4",
-    "gemma-4-31b",
-    "gemma-4-31b-nvfp4",
-})
 # Cache inspected replacement checkpoints by (alias, repository, revision, stored_bytes)
 # -> text hidden size when a supported audio_config is present, or None when absent.
 _INSPECTED_AUDIO_HIDDEN: dict[tuple[str, str, str, int], int | None] = {}
@@ -87,17 +79,10 @@ def _checkpoint_audio_hidden(checkpoint: Any) -> int | None:
 
 
 def _audio_supported(context: ParameterContext | None) -> bool:
-    """Return whether context's checkpoint may carry the parameterized Gemma 4 audio encoder."""
+    """Return whether context's checkpoint carries the parameterized Gemma 4 audio encoder."""
     if context is None or context.checkpoint is None:
         return True
-    key = _checkpoint_key(context.checkpoint)
-    if key in _INSPECTED_AUDIO_HIDDEN:
-        return _INSPECTED_AUDIO_HIDDEN[key] is not None
-    if context.checkpoint.alias in _NON_AUDIO_ALIASES:
-        return False
-    if _checkpoint_supports_vision(context.checkpoint):
-        return False
-    return True
+    return _checkpoint_audio_hidden(context.checkpoint) is not None
 
 
 def _checkpoint_supports_vision(checkpoint: Any) -> bool:
@@ -313,6 +298,8 @@ class Gemma4Parameters(RecipeParameters):
             resolved.vision is not None and resolved.vision.language_model_only
         )
         if explicit_lmo and resolved.audio.enabled:
+            resolved = replace(resolved, audio=replace(resolved.audio, enabled=False))
+        if resolved.audio.enabled and not _audio_supported(context):
             resolved = replace(resolved, audio=replace(resolved.audio, enabled=False))
         if resolved.vision is not None and not _vision_supported(context):
             if resolved.vision.image_concurrency is not None or "--image-concurrency" in explicit_flags:

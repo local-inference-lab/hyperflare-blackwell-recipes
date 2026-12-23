@@ -93,12 +93,12 @@ class AudioState:
         self.feature_start_pos = torch.full((feature_slots,), -1, dtype=torch.int64, device=device)
 
     def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        # Only zero-initialized buffers belong in export_zero_ranges; feature_owner_slot
+        # and feature_start_pos are initialized to -1.
         return (
             self.arena,
-            self.feature_owner_slot,
             self.feature_owner_generation,
             self.feature_count,
-            self.feature_start_pos,
         )
 
     def _effective_start(
@@ -195,6 +195,8 @@ class PreparedAudioEncode:
         self._zero_i32 = persistent_copy(torch.zeros(1, dtype=torch.int32, device=device))
         self._neg_one_i64 = persistent_copy(torch.full((1,), -1, dtype=torch.int64, device=device))
         self._error_status = persistent_copy(torch.full((1,), ERROR, dtype=torch.int32, device=device))
+        self._err_input_invalid = persistent_copy(torch.full((1,), 129, dtype=torch.int32, device=device))
+        self._err_output_nonfinite = persistent_copy(torch.full((1,), 192, dtype=torch.int32, device=device))
         for tensor in (
             self._live_rows,
             self._sample_idx,
@@ -202,6 +204,8 @@ class PreparedAudioEncode:
             self._zero_i32,
             self._neg_one_i64,
             self._error_status,
+            self._err_input_invalid,
+            self._err_output_nonfinite,
         ):
             record_numeric_tensor(tensor)
 
@@ -264,11 +268,7 @@ class PreparedAudioEncode:
 
         # Fail active slot cleanly on invalid sample count, non-finite PCM, or non-finite encoder output.
         failed = current & (~ok)
-        err_code = torch.where(
-            ~input_valid,
-            torch.full((1,), 129, dtype=torch.int32, device=raw_slot.device),
-            torch.full((1,), 192, dtype=torch.int32, device=raw_slot.device),
-        )
+        err_code = torch.where(~input_valid, self._err_input_invalid, self._err_output_nonfinite)
         next_status = torch.where(failed, self._error_status, r.status[safe_slot])
         next_err = torch.where(failed, err_code, r.error_code[safe_slot])
         r.status.index_copy_(0, safe_slot, next_status)
