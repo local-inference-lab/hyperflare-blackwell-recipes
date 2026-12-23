@@ -280,7 +280,7 @@ jobs:
             tests/recipes/test_dots_ocr.py \
             tests/recipes/test_qwen38_binding_finalization.py \
             tests/recipes/test_qwen38_moe.py \
-            tests/recipes/test_qwen38_exact_checkpoints.py
+            tests/recipes/test_qwen38_exact_checkpoints.py \
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_ovis_ocr3.py \
             tests/recipes/test_nemotron_parse.py
