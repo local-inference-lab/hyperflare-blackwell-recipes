@@ -978,3 +978,11 @@
     `tests/components/test_head_norm_rope_evict_first_cuda.py` plus interleaved
     cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
     exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of dead-after-read
+    QKV/KV projection inputs across `hyperflare_recipes/components/ergo_qk_norm_rope.py`
+    through Layer-3 `ignition export` and live `flare run CORE` serving on an
+    Ergo / DSpark checkpoint, and verify
+    `tests/components/test_ergo_qk_norm_rope_evict_first_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and SM120/SM103 CUDA runs pass.
