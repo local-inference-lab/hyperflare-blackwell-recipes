@@ -198,9 +198,29 @@ def test_unsharded_score_workspace_bytes_policy(monkeypatch):
     assert _unsharded_score_workspace_bytes(4096, 16_384, cuda_dev) == 128 << 20
     assert _unsharded_score_workspace_bytes(4096, 1_048_576, cpu_dev) is None
 
-    # SM120 keeps default None (128 MiB) for unsharded plans.
+    # SM120 keeps default None (128 MiB) on <28 GiB GPUs (e.g., 16-24 GiB cards)
+    # and raises large unsharded prefill chunks (tokens >= 1024) up to 256 MiB on >=28 GiB GPUs.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    assert _unsharded_score_workspace_bytes(4096, 1_048_576, cuda_dev) is None
+    for total_bytes in (16 << 30, 24 << 30, (28 << 30) - 1):
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev, mem=total_bytes: SimpleNamespace(total_memory=mem),
+        )
+        assert _unsharded_score_workspace_bytes(4096, 1_048_576, cuda_dev) is None
+    for total_bytes in (28 << 30, 32 << 30):
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev, mem=total_bytes: SimpleNamespace(total_memory=mem),
+        )
+        assert _unsharded_score_workspace_bytes(512, 1_048_576, cuda_dev) is None
+        assert _unsharded_score_workspace_bytes(1024, 1_048_576, cuda_dev) == 256 << 20
+        assert _unsharded_score_workspace_bytes(4096, 1_048_576, cuda_dev) == 256 << 20
+        assert _unsharded_score_workspace_bytes(8192, 1_048_576, cuda_dev) == 256 << 20
+        assert _unsharded_score_workspace_bytes(4096, 49_152, cuda_dev) == 192 << 20
+        assert _unsharded_score_workspace_bytes(4096, 16_384, cuda_dev) == 128 << 20
+        assert _unsharded_score_workspace_bytes(4096, 1_048_576, cpu_dev) is None
 
     # SM103 keeps full-context sizing.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
