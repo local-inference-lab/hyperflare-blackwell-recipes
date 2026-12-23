@@ -3683,6 +3683,7 @@ def _prepare_rank_body(
                 stream_overlap=prefill_stream_overlap,
                 indexer_supertile_k=0,
                 runtime=prefill_runtime,
+                embedding_runtime=embedding_collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 context=context,
