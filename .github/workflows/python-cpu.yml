@@ -202,6 +202,7 @@ jobs:
             tests/components/test_sm120_shared_components_fixes.py \
             tests/components/test_interleaved_history.py \
             tests/components/test_persistent_splitk_flags.py \
+            tests/components/test_planar_index_history.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_inkling2_router_vec_residual_sm121.py \

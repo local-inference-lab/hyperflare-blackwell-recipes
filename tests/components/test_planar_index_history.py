@@ -71,3 +71,45 @@ def test_global_page_table_uses_two_subpages_per_owner(world):
     global_index_pages(torch.tensor([-1, 0], dtype=torch.int32), columns, output, world=world, cache_pages=1)
     assert (output[0, :2 * world] == -1).all()
     assert torch.equal(output[0, 2 * world:], columns[2 * world:])
+
+
+def test_planar_unpack_kernels_sm120_ptx_emit_evict_first():
+    import os
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import planar_index_history as pih
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    target = GPUTarget("cuda", 120, 32)
+    specs = [
+        (
+            pih._unpack,
+            {"Addresses": "*i64", "End": "*i64", "Ready": "*bf16", "Output": "*i32", "Signal": "*bf16"},
+            {"WORLD": 2, "MAXIMUM": 65536},
+        ),
+        (
+            pih._unpack_direct_or_mrd,
+            {"Stage": "*i32", "Addresses": "*i64", "End": "*i64", "Rank": "*i64", "Ready": "*bf16", "Output": "*i32", "Signal": "*bf16"},
+            {"WORLD": 4, "MAXIMUM": 65536, "FAST_LIMIT": 16384, "SLOT_PAGES": 64},
+        ),
+        (
+            pih._twohop_hop2_or_unpack,
+            {"Stage": "*i32", "Addresses": "*i64", "End": "*i64", "Rank": "*i64", "Ready": "*bf16", "Output": "*i32", "Signal": "*bf16"},
+            {"WORLD": 8, "ISLANDS": 2, "MAXIMUM": 65536, "FAST_LIMIT": 16384, "SLOT_PAGES": 32},
+        ),
+        (
+            pih._twohop_unpack_tail,
+            {"Stage": "*i32", "End": "*i64", "Rank": "*i64", "Ready": "*bf16", "Output": "*i32", "Signal": "*bf16"},
+            {"WORLD": 8, "ISLANDS": 2, "MAXIMUM": 65536, "FAST_LIMIT": 16384, "SLOT_PAGES": 32},
+        ),
+    ]
+    for fn, sig, consts in specs:
+        compiled = triton_compile(
+            ASTSource(fn=fn, signature=sig, constexprs=consts),
+            target=target,
+            options={"num_warps": 4},
+        )
+        ptx = compiled.asm["ptx"]
+        assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines()), fn.__name__

@@ -53,8 +53,8 @@ def _unpack(Addresses, End, Ready, Output, Signal, WORLD: tl.constexpr, MAXIMUM:
             source += local // 64 * 2112
             destination = token // 64 * 2112
             keys = tl.load(source[:, None] + (local % 64)[:, None] * 32 + word[None, :],
-                           live[:, None], other=0)
-            scales = tl.load(source + 2048 + local % 64, live, other=0)
+                           live[:, None], other=0, eviction_policy="evict_first")
+            scales = tl.load(source + 2048 + local % 64, live, other=0, eviction_policy="evict_first")
             tl.store(Output + destination[:, None] + (token % 64)[:, None] * 32 + word[None, :],
                      keys, live[:, None])
             tl.store(Output + destination + 2048 + token % 64, scales, live)
@@ -136,8 +136,8 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 live = row < owner_end
                 spage = (row // 64) * 2112
                 keys = tl.load(src_base + spage[:, None] + (row % 64)[:, None] * 32 + word[None, :],
-                               live[:, None], other=0)
-                scales = tl.load(src_base + spage + 2048 + row % 64, live, other=0)
+                               live[:, None], other=0, eviction_policy="evict_first")
+                scales = tl.load(src_base + spage + 2048 + row % 64, live, other=0, eviction_policy="evict_first")
                 gtok = row * WORLD + owner
                 gdst = (gtok // 64) * 2112
                 tl.store(Output + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
@@ -156,8 +156,8 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 source += local // 64 * 2112
                 destination = token // 64 * 2112
                 keys = tl.load(source[:, None] + (local % 64)[:, None] * 32 + word[None, :],
-                               live[:, None], other=0)
-                scales = tl.load(source + 2048 + local % 64, live, other=0)
+                               live[:, None], other=0, eviction_policy="evict_first")
+                scales = tl.load(source + 2048 + local % 64, live, other=0, eviction_policy="evict_first")
                 tl.store(Output + destination[:, None] + (token % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(Output + destination + 2048 + token % 64, scales, live)
@@ -269,8 +269,8 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 live = row < peer_end
                 spage = (row // 64) * 2112
                 keys = tl.load(peer_base + spage[:, None] + (row % 64)[:, None] * 32 + word[None, :],
-                               live[:, None], other=0)
-                scales = tl.load(peer_base + spage + 2048 + row % 64, live, other=0)
+                               live[:, None], other=0, eviction_policy="evict_first")
+                scales = tl.load(peer_base + spage + 2048 + row % 64, live, other=0, eviction_policy="evict_first")
                 gtok = row * WORLD + local_peer
                 gdst = (gtok // 64) * 2112
                 tl.store(Output + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
@@ -289,8 +289,8 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 source += local // 64 * 2112
                 destination = token // 64 * 2112
                 keys = tl.load(source[:, None] + (local % 64)[:, None] * 32 + word[None, :],
-                               live[:, None], other=0)
-                scales = tl.load(source + 2048 + local % 64, live, other=0)
+                               live[:, None], other=0, eviction_policy="evict_first")
+                scales = tl.load(source + 2048 + local % 64, live, other=0, eviction_policy="evict_first")
                 tl.store(Output + destination[:, None] + (token % 64)[:, None] * 32 + word[None, :],
                          keys, live[:, None])
                 tl.store(Output + destination + 2048 + token % 64, scales, live)
@@ -320,8 +320,8 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
                 live = row < owner_end
                 spage = (row // 64) * 2112
                 keys = tl.load(src_base + spage[:, None] + (row % 64)[:, None] * 32 + word[None, :],
-                               live[:, None], other=0)
-                scales = tl.load(src_base + spage + 2048 + row % 64, live, other=0)
+                               live[:, None], other=0, eviction_policy="evict_first")
+                scales = tl.load(src_base + spage + 2048 + row % 64, live, other=0, eviction_policy="evict_first")
                 gtok = row * WORLD + owner
                 gdst = (gtok // 64) * 2112
                 tl.store(Output + gdst[:, None] + (gtok % 64)[:, None] * 32 + word[None, :],
