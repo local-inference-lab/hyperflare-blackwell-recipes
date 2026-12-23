@@ -21,7 +21,7 @@ def _norm_rope(source, weight, cosine, sine, output,
     columns = tl.arange(0, WIDTH)
     token, head = rows // HEADS, rows % HEADS
     values = tl.load(source + token[:, None] * TOKEN_STRIDE + head[:, None] * HEAD_STRIDE
-                     + columns[None, :], rows[:, None] < ROWS, 0).to(tl.float32)
+                     + columns[None, :], rows[:, None] < ROWS, 0, eviction_policy="evict_first").to(tl.float32)
     gains = tl.load(weight + columns).to(tl.float32) + 1.0
     inverse = tl.rsqrt(tl.sum(values * values, 1) / WIDTH + EPS)
     normalized = (values * inverse[:, None] * gains[None, :]).to(tl.bfloat16).to(tl.float32)
@@ -133,7 +133,7 @@ def _qk_head_norm_mrope(QKV, QW, KW, POSITIONS, ROPE_COS, ROPE_SIN, Q_OUT, K_OUT
             + cols
         )
         weight = tl.load(KW + cols).to(tl.float32)
-    values = tl.load(QKV + src_offset).to(tl.float32)
+    values = tl.load(QKV + src_offset, eviction_policy="evict_first").to(tl.float32)
     result = _apply_head_norm_mrope(
         values,
         weight,
@@ -276,7 +276,7 @@ def _k_head_norm_mrope(KV, KW, POSITIONS, ROPE_COS, ROPE_SIN, K_OUT,
     cols = tl.arange(0, HEAD_DIM)
     src_offset = token64 * KV_ROW_STRIDE + k_head * HEAD_DIM + cols
     weight = tl.load(KW + cols).to(tl.float32)
-    values = tl.load(KV + src_offset).to(tl.float32)
+    values = tl.load(KV + src_offset, eviction_policy="evict_first").to(tl.float32)
     result = _apply_head_norm_mrope(
         values,
         weight,
@@ -422,7 +422,7 @@ def _qk_head_norm_mrope_kv_write(
             + cols
         )
         weight = tl.load(KW + cols).to(tl.float32)
-    values = tl.load(QKV + src_offset).to(tl.float32)
+    values = tl.load(QKV + src_offset, eviction_policy="evict_first").to(tl.float32)
     result = _apply_head_norm_mrope(
         values,
         weight,
@@ -468,7 +468,7 @@ def _qk_head_norm_mrope_kv_write(
             + (KV_HEADS + k_head) * HEAD_DIM
             + cols
         )
-        v_vals = tl.load(QKV + v_offset)
+        v_vals = tl.load(QKV + v_offset, eviction_policy="evict_first")
         if KV_FP8:
             k_scale = tl.load(K_SCALE).to(tl.float32)
             v_scale = tl.load(V_SCALE).to(tl.float32)
@@ -504,7 +504,7 @@ def _k_head_norm_mrope_kv_write(
     cols = tl.arange(0, HEAD_DIM)
     src_offset = token64 * KV_ROW_STRIDE + k_head * HEAD_DIM + cols
     weight = tl.load(KW + cols).to(tl.float32)
-    values = tl.load(KV + src_offset).to(tl.float32)
+    values = tl.load(KV + src_offset, eviction_policy="evict_first").to(tl.float32)
     result = _apply_head_norm_mrope(
         values,
         weight,
@@ -541,7 +541,7 @@ def _k_head_norm_mrope_kv_write(
         + cols
     )
     v_offset = token64 * KV_ROW_STRIDE + (KV_HEADS + k_head) * HEAD_DIM + cols
-    v_vals = tl.load(KV + v_offset)
+    v_vals = tl.load(KV + v_offset, eviction_policy="evict_first")
     if KV_FP8:
         k_scale = tl.load(K_SCALE).to(tl.float32)
         v_scale = tl.load(V_SCALE).to(tl.float32)
@@ -858,7 +858,7 @@ def _qk_head_norm_rope_kv_write(
         token = rows // Q_HEADS
         head = rows % Q_HEADS
         src_ptr = Q_SRC + token[:, None].to(tl.int64) * Q_TOK_STRIDE + head[:, None] * Q_HEAD_STRIDE + cols[None, :]
-        values = tl.load(src_ptr, mask=row_mask_2d, other=0.0).to(tl.float32)
+        values = tl.load(src_ptr, mask=row_mask_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
         gains = tl.load(QW + cols).to(tl.float32)
         if ZERO_CENTERED:
             gains = gains + 1.0
@@ -884,7 +884,7 @@ def _qk_head_norm_rope_kv_write(
         active = row_mask & (slots >= 0) & (slots < SLOT_CAPACITY)
         active_2d = active[:, None]
         src_ptr = K_SRC + token[:, None].to(tl.int64) * K_TOK_STRIDE + k_head[:, None] * K_HEAD_STRIDE + cols[None, :]
-        values = tl.load(src_ptr, mask=active_2d, other=0.0).to(tl.float32)
+        values = tl.load(src_ptr, mask=active_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
         gains = tl.load(KW + cols).to(tl.float32)
         if ZERO_CENTERED:
             gains = gains + 1.0
@@ -910,7 +910,7 @@ def _qk_head_norm_rope_kv_write(
         )
         tl.store(K_CACHE + cache_off, result.to(tl.bfloat16).to(K_CACHE.dtype.element_ty), mask=active_2d)
         v_ptr = V_SRC + token[:, None].to(tl.int64) * V_TOK_STRIDE + k_head[:, None] * V_HEAD_STRIDE + cols[None, :]
-        v_vals = tl.load(v_ptr, mask=active_2d, other=0.0)
+        v_vals = tl.load(v_ptr, mask=active_2d, other=0.0, eviction_policy="evict_first")
         tl.store(V_CACHE + cache_off, v_vals.to(V_CACHE.dtype.element_ty), mask=active_2d)
 
 
@@ -944,7 +944,7 @@ def _k_head_norm_rope_kv_write(
     active = row_mask & (slots >= 0) & (slots < SLOT_CAPACITY)
     active_2d = active[:, None]
     src_ptr = K_SRC + token[:, None].to(tl.int64) * K_TOK_STRIDE + k_head[:, None] * K_HEAD_STRIDE + cols[None, :]
-    values = tl.load(src_ptr, mask=active_2d, other=0.0).to(tl.float32)
+    values = tl.load(src_ptr, mask=active_2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
     gains = tl.load(KW + cols).to(tl.float32)
     if ZERO_CENTERED:
         gains = gains + 1.0
@@ -970,7 +970,7 @@ def _k_head_norm_rope_kv_write(
     )
     tl.store(K_CACHE + cache_off, result.to(tl.bfloat16).to(K_CACHE.dtype.element_ty), mask=active_2d)
     v_ptr = V_SRC + token[:, None].to(tl.int64) * V_TOK_STRIDE + k_head[:, None] * V_HEAD_STRIDE + cols[None, :]
-    v_vals = tl.load(v_ptr, mask=active_2d, other=0.0)
+    v_vals = tl.load(v_ptr, mask=active_2d, other=0.0, eviction_policy="evict_first")
     tl.store(V_CACHE + cache_off, v_vals.to(V_CACHE.dtype.element_ty), mask=active_2d)
 
 
@@ -1201,8 +1201,8 @@ def _qkv_qwen3_norm_rope(
         cs_base = token * CS_STRIDE
         c = tl.load(CosSin + cs_base + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
         s = tl.load(CosSin + cs_base + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
-        x0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0.0).to(tl.float32)
-        x1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0.0).to(tl.float32)
+        x0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
         inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
         y0 = _round(w0 * _round(x0 * inv).to(tl.float32)).to(tl.float32)
@@ -1220,8 +1220,8 @@ def _qkv_qwen3_norm_rope(
             tl.store(KOut + dst_base + HALF + cols[None, :], out1, mask=valid)
     else:
         v_heads = heads - (Q_HEADS + KV_HEADS)
-        v0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0)
-        v1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0)
+        v0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0, eviction_policy="evict_first")
+        v1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0, eviction_policy="evict_first")
         dst_base = (token * KV_HEADS + v_heads[:, None]) * HEAD_DIM
         tl.store(VOut + dst_base + cols[None, :], v0, mask=valid)
         tl.store(VOut + dst_base + HALF + cols[None, :], v1, mask=valid)
@@ -1415,15 +1415,15 @@ def _context_kv_qwen3_norm_rope_scatter(
     k_src = token64 * KV_STRIDE + layer64 * layer_cols + heads[:, None].to(tl.int64) * HEAD_DIM
     v_src = k_src + KV_HEADS * HEAD_DIM
 
-    x0 = tl.load(KV + k_src + cols[None, :], mask=valid, other=0.0).to(tl.float32)
-    x1 = tl.load(KV + k_src + HALF + cols[None, :], mask=valid, other=0.0).to(tl.float32)
+    x0 = tl.load(KV + k_src + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(KV + k_src + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
     inv = libdevice.rsqrt(tl.div_rn(tl.sum(x0 * x0 + x1 * x1, axis=1), float(HEAD_DIM)) + EPS)[:, None]
     y0 = _round(w0 * _round(x0 * inv).to(tl.float32)).to(tl.float32)
     y1 = _round(w1 * _round(x1 * inv).to(tl.float32)).to(tl.float32)
     k0_u8 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32)).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     k1_u8 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32)).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    v0_u8 = tl.load(KV + v_src + cols[None, :], mask=valid, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    v1_u8 = tl.load(KV + v_src + HALF + cols[None, :], mask=valid, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    v0_u8 = tl.load(KV + v_src + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    v1_u8 = tl.load(KV + v_src + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
     page = slot // WINDOW
     offset = slot - page * WINDOW
