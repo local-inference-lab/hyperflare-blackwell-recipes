@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Gemma 4 audio PCM uploads, persistent feature slots, and prefill injection."""
+"""Gemma 4 audio PCM uploads, owner-bound feature slots, and restore-safe prefill injection."""
 
 from __future__ import annotations
 
@@ -55,7 +55,14 @@ class PrefillAudioInputs:
 
 
 class AudioState:
-    """Generation-scoped audio features injected into Gemma 4 prefill hidden states."""
+    """Owner-bound, restore-safe audio features injected into Gemma 4 prefill hidden states.
+
+    Each feature slot records the ``(owner_slot, owner_generation, count, start_pos)``
+    of the clip stored in ``arena[feature_slot]``. Prefill derives every audio
+    feature index from the restored prompt position ``pos - start_pos`` rather
+    than a mutable running counter, so snapshot/restore replays mid-clip
+    identically to uninterrupted prefill.
+    """
 
     def __init__(
         self,
@@ -69,37 +76,74 @@ class AudioState:
     ):
         if type(feature_slots) is not int or feature_slots <= 0:
             raise ValueError("Gemma 4 audio requires a positive feature slot capacity")
+        vocab_size = getattr(requests, "vocab_size", None)
+        if type(audio_token_id) is not int or audio_token_id < 0 or (
+            vocab_size is not None and audio_token_id >= vocab_size
+        ):
+            raise ValueError(f"Gemma 4 audio_token_id {audio_token_id!r} is outside vocabulary")
         self.inputs = inputs
         self.prefill = prefill
         self.requests = requests
         self.audio_token_id = int(audio_token_id)
         device = inputs.token_ids.device
         self.arena = torch.zeros((feature_slots, AUDIO_MAX_TOKENS, hidden), dtype=torch.bfloat16, device=device)
-        self.generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
-        self.count = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
-        self.consumed = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
+        self.feature_owner_slot = torch.full((feature_slots,), -1, dtype=torch.int32, device=device)
+        self.feature_owner_generation = torch.zeros(feature_slots, dtype=torch.int64, device=device)
+        self.feature_count = torch.zeros(feature_slots, dtype=torch.int32, device=device)
+        self.feature_start_pos = torch.full((feature_slots,), -1, dtype=torch.int64, device=device)
 
     def zero_tensors(self) -> tuple[torch.Tensor, ...]:
-        return (self.arena, self.generation, self.count, self.consumed)
+        return (
+            self.arena,
+            self.feature_owner_slot,
+            self.feature_owner_generation,
+            self.feature_count,
+            self.feature_start_pos,
+        )
+
+    def _effective_start(
+        self,
+        safe_feat_slot: torch.Tensor,
+        positions: torch.Tensor,
+        is_audio: torch.Tensor,
+    ) -> torch.Tensor:
+        recorded = self.feature_start_pos[safe_feat_slot]
+        sentinel = torch.full_like(positions, (1 << 62) - 1)
+        first_in_chunk = torch.where(is_audio, positions, sentinel).min().reshape(1)
+        has_recorded = recorded >= 0
+        return torch.where(has_recorded, recorded, first_in_chunk)
 
     def validate_prefill(self, tokens: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         b = self.inputs
         req_slot = b.row_slot_ids[:1].long().clamp(0, self.requests.capacity - 1)
-        live = torch.arange(tokens.numel(), device=tokens.device) < lengths[:1]
+        offsets = torch.arange(tokens.numel(), dtype=torch.int64, device=tokens.device)
+        live = offsets < lengths[:1].to(torch.int64)
         is_audio = (tokens == self.audio_token_id) & live
-        audio_in_chunk = is_audio.sum(dtype=torch.int32).reshape(1)
-        has_audio = audio_in_chunk > 0
+        has_audio = is_audio.any().reshape(1)
+
         a_slot = self.prefill.audio_feature_slots[:1]
-        slot_ok = (a_slot >= 0) & (a_slot < self.arena.shape[0])
-        gen_ok = self.generation[req_slot] == b.row_generations[:1]
-        bounds_ok = (self.consumed[req_slot] + audio_in_chunk) <= self.count[req_slot]
-        return (~has_audio | (slot_ok & gen_ok & bounds_ok)).all()
+        slot_in_range = (a_slot >= 0) & (a_slot < self.arena.shape[0])
+        safe_feat_slot = a_slot.long().clamp(0, self.arena.shape[0] - 1)
+        owner_ok = (
+            (self.feature_owner_slot[safe_feat_slot] == b.row_slot_ids[:1])
+            & (self.feature_owner_generation[safe_feat_slot] == b.row_generations[:1])
+        )
+
+        # Derive exact prompt positions from restored consumed_tokens so mid-clip restores match.
+        base_pos = self.requests.consumed_tokens[req_slot].reshape(1).to(torch.int64)
+        positions = base_pos + offsets
+        start_pos = self._effective_start(safe_feat_slot, positions, is_audio)
+        audio_idx = positions - start_pos
+        feat_count = self.feature_count[safe_feat_slot].to(torch.int64)
+        idx_ok = (~is_audio | ((audio_idx >= 0) & (audio_idx < feat_count))).all().reshape(1)
+        return (~has_audio | (slot_in_range & owner_ok & idx_ok)).all()
 
     def inject(self, metadata, hidden: torch.Tensor) -> None:
         b = self.inputs
         req_slot = b.row_slot_ids[:1].long().clamp(0, self.requests.capacity - 1)
         req_gen = b.row_generations[:1]
-        a_slot = self.prefill.audio_feature_slots[:1].long()
+        a_slot = self.prefill.audio_feature_slots[:1]
+        safe_feat_slot = a_slot.long().clamp(0, self.arena.shape[0] - 1)
         active_req = (
             (b.live_rows[:1] > 0)
             & (b.row_slot_ids[:1] >= 0)
@@ -107,23 +151,38 @@ class AudioState:
             & (self.requests.status[req_slot] == RUNNING)
             & (self.requests.generation[req_slot] == req_gen)
         )
-        slot_valid = active_req & (a_slot >= 0) & (a_slot < self.arena.shape[0]) & (self.generation[req_slot] == req_gen)
+        owner_ok = (
+            (a_slot >= 0)
+            & (a_slot < self.arena.shape[0])
+            & (self.feature_owner_slot[safe_feat_slot] == b.row_slot_ids[:1])
+            & (self.feature_owner_generation[safe_feat_slot] == req_gen)
+        )
+        slot_valid = active_req & owner_ok
 
-        token_live = torch.arange(hidden.shape[0], device=hidden.device) < metadata.lengths[:1]
+        offsets = torch.arange(hidden.shape[0], dtype=torch.int64, device=hidden.device)
+        token_live = offsets < metadata.lengths[:1].to(torch.int64)
         is_audio = (metadata.token_ids == self.audio_token_id) & token_live & slot_valid
-        base = self.consumed[req_slot].long()
-        audio_idx = (base + torch.cumsum(is_audio.long(), dim=0) - 1).clamp(0, AUDIO_MAX_TOKENS - 1)
-        safe_slot = a_slot.clamp(0, self.arena.shape[0] - 1)
-        slot_feats = self.arena.index_select(0, safe_slot)[0]
-        hidden.copy_(torch.where(is_audio[:, None], slot_feats[audio_idx], hidden))
+        has_audio = is_audio.any().reshape(1)
 
-        chunk_audio = is_audio.sum(dtype=torch.int32).reshape(1)
-        updated_consumed = torch.where(slot_valid, self.consumed[req_slot] + chunk_audio, self.consumed[req_slot])
-        self.consumed.index_copy_(0, req_slot, updated_consumed)
+        positions = metadata.positions.to(torch.int64)
+        start_pos = self._effective_start(safe_feat_slot, positions, is_audio)
+        # Latch start_pos once on the first chunk containing audio placeholders for this clip.
+        recorded = self.feature_start_pos[safe_feat_slot]
+        latch = slot_valid & has_audio & (recorded < 0)
+        next_start = torch.where(latch, start_pos, recorded)
+        self.feature_start_pos.index_copy_(0, safe_feat_slot, next_start)
+
+        audio_idx = (positions - start_pos).clamp(0, AUDIO_MAX_TOKENS - 1)
+        feat_count = self.feature_count[safe_feat_slot].to(torch.int64)
+        in_bounds = (positions >= start_pos) & ((positions - start_pos) < feat_count)
+        inject_mask = is_audio & in_bounds
+        # Direct 2-D indexing avoids materializing a full 750-row slice on short or text-only chunks.
+        gathered = self.arena[safe_feat_slot, audio_idx]
+        hidden.copy_(torch.where(inject_mask[:, None], gathered, hidden))
 
 
 class PreparedAudioEncode:
-    """Captured ``audio_encode`` graph runnable writing features and a completion record."""
+    """Captured ``audio_encode`` graph runnable writing owner-bound features and completion."""
 
     def __init__(self, encoder, inputs: AudioInputs, state: AudioState, completion, frame, sequence):
         self.encoder = encoder
@@ -134,8 +193,16 @@ class PreparedAudioEncode:
         self._sample_idx = persistent_copy(torch.arange(AUDIO_MAX_SAMPLES, dtype=torch.int64, device=device))
         self._token_idx = persistent_copy(torch.arange(AUDIO_MAX_TOKENS, dtype=torch.int32, device=device))
         self._zero_i32 = persistent_copy(torch.zeros(1, dtype=torch.int32, device=device))
+        self._neg_one_i64 = persistent_copy(torch.full((1,), -1, dtype=torch.int64, device=device))
         self._error_status = persistent_copy(torch.full((1,), ERROR, dtype=torch.int32, device=device))
-        for tensor in (self._live_rows, self._sample_idx, self._token_idx, self._zero_i32, self._error_status):
+        for tensor in (
+            self._live_rows,
+            self._sample_idx,
+            self._token_idx,
+            self._zero_i32,
+            self._neg_one_i64,
+            self._error_status,
+        ):
             record_numeric_tensor(tensor)
 
         self._complete = PreparedCompletion(
@@ -181,19 +248,21 @@ class PreparedAudioEncode:
         output_finite = (~feature_live[:, None] | torch.isfinite(features)).all().reshape(1)
         ok = input_valid & output_finite
 
-        # Update persistent feature arena and per-slot metadata only when valid.
+        # Publish features and owner binding strictly by feature slot when valid.
         existing_feats = s.arena.index_select(0, safe_feat_slot)[0]
         next_feats = torch.where(ok[:, None], features, existing_feats)
         s.arena.index_copy_(0, safe_feat_slot, next_feats.unsqueeze(0))
 
-        next_gen = torch.where(ok, i.audio_generation, s.generation[safe_slot])
-        next_count = torch.where(ok, valid_tokens, s.count[safe_slot])
-        next_consumed = torch.where(ok, self._zero_i32, s.consumed[safe_slot])
-        s.generation.index_copy_(0, safe_slot, next_gen)
-        s.count.index_copy_(0, safe_slot, next_count)
-        s.consumed.index_copy_(0, safe_slot, next_consumed)
+        next_owner_slot = torch.where(ok, raw_slot, s.feature_owner_slot[safe_feat_slot])
+        next_owner_gen = torch.where(ok, i.audio_generation, s.feature_owner_generation[safe_feat_slot])
+        next_count = torch.where(ok, valid_tokens, s.feature_count[safe_feat_slot])
+        next_start = torch.where(ok, self._neg_one_i64, s.feature_start_pos[safe_feat_slot])
+        s.feature_owner_slot.index_copy_(0, safe_feat_slot, next_owner_slot)
+        s.feature_owner_generation.index_copy_(0, safe_feat_slot, next_owner_gen)
+        s.feature_count.index_copy_(0, safe_feat_slot, next_count)
+        s.feature_start_pos.index_copy_(0, safe_feat_slot, next_start)
 
-        # Fail active slot cleanly on invalid audio inputs or non-finite encoder outputs.
+        # Fail active slot cleanly on invalid sample count, non-finite PCM, or non-finite encoder output.
         failed = current & (~ok)
         err_code = torch.where(
             ~input_valid,

@@ -322,7 +322,10 @@ def test_unsupported_vision_checkpoints_resolve_as_text_only_and_reject_image_co
     repro = params.reproduction_args(ctx)
     manifest = dict((k, v) for k, _, v in params.manifest_parameters(ctx))
     assert "images 0" in status and "language model only" in status
-    assert "--language-model-only" in repro and "--image-concurrency" not in repro
+    if alias.startswith(("gemma-4-e2b", "gemma-4-e4b")):
+        assert "--language-model-only" not in repro and "--image-concurrency" not in repro
+    else:
+        assert "--language-model-only" in repro and "--image-concurrency" not in repro
     assert manifest["image_concurrency"] == 0 and manifest["language_model_only"] is True
 
     raw_ctx = ParameterContext(recipe=RECIPE, checkpoint=model.checkpoint, root=RECIPE.parameters, defaults=RECIPE.parameters)

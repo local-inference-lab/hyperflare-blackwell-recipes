@@ -498,6 +498,8 @@ class ModelConfig:
         raw_audio_token_id = raw.get("audio_token_id")
         if raw_audio_token_id is None:
             audio_token_id = AUDIO_TOKEN_ID
+            if audio is not None and not 0 <= audio_token_id < text["vocab_size"]:
+                raise ValueError(f"Gemma 4 audio_token_id must be in [0, vocab_size): {audio_token_id!r}")
         elif type(raw_audio_token_id) is int and 0 <= raw_audio_token_id < text["vocab_size"]:
             audio_token_id = raw_audio_token_id
         else:

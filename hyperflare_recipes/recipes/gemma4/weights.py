@@ -202,9 +202,14 @@ def should_load_vision(config: ModelConfig, tensors, *, language_model_only: boo
     return supports_vision_config(config)
 
 
-def should_load_audio(config: ModelConfig, tensors, *, include_audio: bool = True) -> bool:
-    """Return whether ``ModelWeights.load`` should attach the 12-layer Gemma 4 audio tower."""
-    if not include_audio or "model.audio_tower.output_proj.weight" not in tensors:
+def should_load_audio(config: ModelConfig, tensors=None, *, include_audio: bool = True) -> bool:
+    """Return whether ``ModelWeights.load`` should attach the 12-layer Gemma 4 audio tower.
+
+    Fails closed during loading when the checkpoint configuration declares a
+    supported audio tower and audio is enabled, even if tower tensors are missing.
+    """
+    del tensors
+    if not include_audio:
         return False
     from .audio import supports_audio_config
 

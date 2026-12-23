@@ -115,7 +115,17 @@ def test_gemma4_audio_config_and_support_detection():
 
     assert should_load_audio(e2b, {"model.audio_tower.output_proj.weight"}, include_audio=True)
     assert not should_load_audio(e2b, {"model.audio_tower.output_proj.weight"}, include_audio=False)
-    assert not should_load_audio(e2b, {}, include_audio=True)
+    # Supported audio_config with include_audio=True must still enter the strict loader
+    # even when a tower tensor is missing so partial checkpoints fail closed.
+    assert should_load_audio(e2b, {}, include_audio=True)
+
+    # Default audio_token_id (258881) must also be validated against vocab_size when audio_config is present.
+    small_vocab = _e2b_raw_with_audio()
+    small_vocab.pop("audio_token_id", None)
+    small_vocab["text_config"]["vocab_size"] = 32_768
+    small_vocab["text_config"]["vocab_size_per_layer_input"] = 32_768
+    with pytest.raises(ValueError, match="audio_token_id"):
+        ModelConfig.from_dict(small_vocab)
 
     # Unsupported audio tower geometry must fail closed.
     bad_audio = _e2b_audio_config()
@@ -280,6 +290,20 @@ def test_gemma4_audio_parameters_cli_and_planning():
         assert plan_audio.costs.state_row_bytes == plan_no_audio.costs.state_row_bytes
         assert plan_audio.costs.page_bytes == plan_no_audio.costs.page_bytes
 
+        # Round-trip reproduction arguments for default, --no-audio, and explicit --language-model-only.
+        for expected_audio, cli_args in (
+            (True, ["export", alias, "--gpus", "0", "--no-mtp"]),
+            (False, ["export", alias, "--gpus", "0", "--no-mtp", "--no-audio"]),
+            (False, ["export", alias, "--gpus", "0", "--no-mtp", "--language-model-only"]),
+        ):
+            p0 = preparation.resolve_parameters(model, parse_args(cli_args, recipes=all_recipes))
+            pl0 = planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=p0, reserve_bytes=0)
+            repro = p0.reproduction_args(pl0.parameter_context)
+            p1 = preparation.resolve_parameters(
+                model, parse_args(["export", alias, "--gpus", "0", *repro], recipes=all_recipes)
+            )
+            assert p1.audio.enabled is expected_audio, f"{alias} {cli_args} repro={repro}"
+
     # Non-audio checkpoints (12B/26B/31B) keep audio disabled with zero extra cost and no spurious CLI args.
     from ignition.parameters import ParameterContext
 
@@ -292,6 +316,60 @@ def test_gemma4_audio_parameters_cli_and_planning():
         ctx = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)
         assert "--no-audio" not in params.reproduction_args(ctx)
         assert "no audio" not in params.status_parts(ctx)
+
+
+def test_replacement_checkpoint_audio_costs_use_inspected_geometry(tmp_path):
+    from dataclasses import replace
+    import json
+    from ignition.cli import parse_args, preparation
+
+    from .test_gemma4 import _e4b_raw
+    from hyperflare_recipes.recipes.gemma4.recipe import _inspect_replacement
+
+    gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
+    all_recipes = official_recipes()
+    e2b_model = resolve("gemma-4-e2b")
+
+    # Case 1: E4B audio checkpoint inspected under the gemma-4-e2b alias must charge E4B width (2560), not 1536.
+    e4b_dir = tmp_path / "local_e4b_audio"
+    e4b_dir.mkdir()
+    (e4b_dir / "config.json").write_text(json.dumps(_e4b_raw_with_audio()))
+    base_cp = replace(e2b_model.checkpoint, repository=str(e4b_dir), revision="local", stored_bytes=15_992_595_884)
+    inspected = _inspect_replacement(e4b_dir, base_cp)
+    assert inspected is not None
+    p_on = preparation.resolve_parameters(
+        replace(e2b_model, checkpoint=inspected),
+        parse_args(["export", "gemma-4-e2b", "--gpus", "0", "--no-mtp"], recipes=all_recipes),
+    )
+    p_off = preparation.resolve_parameters(
+        replace(e2b_model, checkpoint=inspected),
+        parse_args(["export", "gemma-4-e2b", "--gpus", "0", "--no-mtp", "--no-audio"], recipes=all_recipes),
+    )
+    plan_on = planning.fit(e2b_model.recipe, inspected, (gpu,), parameters=p_on, reserve_bytes=0)
+    plan_off = planning.fit(e2b_model.recipe, inspected, (gpu,), parameters=p_off, reserve_bytes=0)
+    slots = request_capacity(p_on.max_concurrency)
+    expected_e4b_delta = audio_tower_bytes(2560) + AUDIO_UPLOAD_BYTES + slots * AUDIO_MAX_TOKENS * 2560 * 2
+    assert plan_on.costs.graph_bytes - plan_off.costs.graph_bytes == expected_e4b_delta
+
+    # Case 2: Audio-free replacement inspected under gemma-4-e2b alias must charge zero audio bytes.
+    no_audio_dir = tmp_path / "local_e4b_text_only"
+    no_audio_dir.mkdir()
+    (no_audio_dir / "config.json").write_text(json.dumps(_e4b_raw()))
+    base_cp2 = replace(e2b_model.checkpoint, repository=str(no_audio_dir), revision="local2", stored_bytes=14_000_000_000)
+    inspected2 = _inspect_replacement(no_audio_dir, base_cp2)
+    assert inspected2 is not None
+    p2_on = preparation.resolve_parameters(
+        replace(e2b_model, checkpoint=inspected2),
+        parse_args(["export", "gemma-4-e2b", "--gpus", "0", "--no-mtp"], recipes=all_recipes),
+    )
+    p2_off = preparation.resolve_parameters(
+        replace(e2b_model, checkpoint=inspected2),
+        parse_args(["export", "gemma-4-e2b", "--gpus", "0", "--no-mtp", "--no-audio"], recipes=all_recipes),
+    )
+    plan2_on = planning.fit(e2b_model.recipe, inspected2, (gpu,), parameters=p2_on, reserve_bytes=0)
+    plan2_off = planning.fit(e2b_model.recipe, inspected2, (gpu,), parameters=p2_off, reserve_bytes=0)
+    assert plan2_on.costs.graph_bytes == plan2_off.costs.graph_bytes
+    assert plan2_on.to_dict()["audio_encoder"] is False
 
 
 def test_audio_weights_loader_loads_752_tensors_and_rejects_bad_dtype_or_shape():
@@ -337,8 +415,14 @@ def test_audio_weights_loader_loads_752_tensors_and_rejects_bad_dtype_or_shape()
     with pytest.raises(ValueError, match="audio projection"):
         AudioWeights.from_checkpoint(_FakeLoader(bad_shape), _e2b_audio_config(), {"hidden_size": 1536})
 
+    # Partial tower (missing output_proj.weight) fails closed instead of silently dropping audio.
+    partial = dict(store)
+    partial.pop("model.audio_tower.output_proj.weight")
+    with pytest.raises(KeyError, match="output_proj.weight"):
+        AudioWeights.from_checkpoint(_FakeLoader(partial), _e2b_audio_config(), {"hidden_size": 1536})
 
-def test_audio_state_multi_chunk_injection_and_validation_cpu():
+
+def test_audio_state_owner_binding_restore_parity_and_multi_slot_isolation_cpu():
     capacity, hidden = 4, 16
     inputs = SimpleNamespace(
         token_ids=torch.zeros(12, dtype=torch.int32),
@@ -348,56 +432,98 @@ def test_audio_state_multi_chunk_injection_and_validation_cpu():
     )
     requests = SimpleNamespace(
         capacity=capacity,
-        status=torch.tensor([0, RUNNING, 0, 0], dtype=torch.int32),
-        generation=torch.tensor([0, 7, 0, 0], dtype=torch.int64),
+        vocab_size=262_144,
+        status=torch.tensor([RUNNING, RUNNING, 0, 0], dtype=torch.int32),
+        generation=torch.tensor([5, 7, 0, 0], dtype=torch.int64),
+        consumed_tokens=torch.zeros(capacity, dtype=torch.int64),
     )
     prefill = PrefillAudioInputs.allocate(capacity, torch.device("cpu"))
-    prefill.audio_feature_slots[0] = 2
     state = AudioState(inputs, prefill, requests, audio_token_id=AUDIO_TOKEN_ID, hidden=hidden, feature_slots=capacity)
-    state.generation[1] = 7
-    state.count[1] = 5
-    state.consumed[1] = 0
+
+    # Populate two feature slots simultaneously for two distinct requests:
+    # - feature slot 0 owned by (req_slot=0, gen=5), 3 features (values 100..102)
+    # - feature slot 2 owned by (req_slot=1, gen=7), 5 features (values 10..14)
+    state.feature_owner_slot[0] = 0
+    state.feature_owner_generation[0] = 5
+    state.feature_count[0] = 3
+    state.feature_start_pos[0] = -1
+    for idx in range(3):
+        state.arena[0, idx].fill_(float(idx + 100))
+
+    state.feature_owner_slot[2] = 1
+    state.feature_owner_generation[2] = 7
+    state.feature_count[2] = 5
+    state.feature_start_pos[2] = -1
     for idx in range(5):
         state.arena[2, idx].fill_(float(idx + 10))
 
-    # Chunk 1: 2 text tokens + 3 audio tokens + 1 trailing pad
+    # Cross-slot mismatch: req_slot=1 (gen=7) supplied with feature_slot=0 (owned by req_slot=0) MUST fail!
+    prefill.audio_feature_slots[0] = 0
     tokens_c1 = torch.tensor([10, 20, AUDIO_TOKEN_ID, AUDIO_TOKEN_ID, AUDIO_TOKEN_ID, AUDIO_TOKEN_ID], dtype=torch.int32)
     lengths_c1 = torch.tensor([5], dtype=torch.int32)
+    pos_c1 = torch.arange(6, dtype=torch.int64)
+    assert not bool(state.validate_prefill(tokens_c1, lengths_c1))
+    hidden_bad = torch.full((6, hidden), -9.0, dtype=torch.bfloat16)
+    state.inject(SimpleNamespace(token_ids=tokens_c1, lengths=lengths_c1, positions=pos_c1), hidden_bad)
+    assert torch.all(hidden_bad == -9.0)  # zero cross-slot injection!
+
+    # Correct feature_slot=2 for req_slot=1: Chunk 1 (positions 0..4, audio at 2,3,4 -> features 0,1,2)
+    prefill.audio_feature_slots[0] = 2
+    requests.consumed_tokens[1] = 0
     assert bool(state.validate_prefill(tokens_c1, lengths_c1))
     hidden_c1 = torch.full((6, hidden), -1.0, dtype=torch.bfloat16)
-    state.inject(SimpleNamespace(token_ids=tokens_c1, lengths=lengths_c1), hidden_c1)
+    state.inject(SimpleNamespace(token_ids=tokens_c1, lengths=lengths_c1, positions=pos_c1), hidden_c1)
     assert torch.all(hidden_c1[0] == -1.0)
     assert torch.all(hidden_c1[1] == -1.0)
     assert torch.all(hidden_c1[2] == 10.0)
     assert torch.all(hidden_c1[3] == 11.0)
     assert torch.all(hidden_c1[4] == 12.0)
-    assert torch.all(hidden_c1[5] == -1.0)  # beyond live length
-    assert int(state.consumed[1]) == 3
+    assert torch.all(hidden_c1[5] == -1.0)
+    assert int(state.feature_start_pos[2]) == 2
 
-    # Chunk 2: remaining 2 audio tokens + 2 text tokens
+    # Chunk 2 (positions 5..8, audio at 5,6 -> features 3,4)
+    requests.consumed_tokens[1] = 5
     tokens_c2 = torch.tensor([AUDIO_TOKEN_ID, AUDIO_TOKEN_ID, 30, 40], dtype=torch.int32)
     lengths_c2 = torch.tensor([4], dtype=torch.int32)
+    pos_c2 = torch.arange(5, 9, dtype=torch.int64)
     assert bool(state.validate_prefill(tokens_c2, lengths_c2))
     hidden_c2 = torch.full((4, hidden), -2.0, dtype=torch.bfloat16)
-    state.inject(SimpleNamespace(token_ids=tokens_c2, lengths=lengths_c2), hidden_c2)
+    state.inject(SimpleNamespace(token_ids=tokens_c2, lengths=lengths_c2, positions=pos_c2), hidden_c2)
     assert torch.all(hidden_c2[0] == 13.0)
     assert torch.all(hidden_c2[1] == 14.0)
     assert torch.all(hidden_c2[2] == -2.0)
     assert torch.all(hidden_c2[3] == -2.0)
-    assert int(state.consumed[1]) == 5
 
-    # Exceeding published audio token count fails validate_prefill.
+    # Mid-clip snapshot & restore: rewind consumed_tokens back to 5 and replay Chunk 2 -> MUST match bit-for-bit!
+    requests.consumed_tokens[1] = 5
+    assert bool(state.validate_prefill(tokens_c2, lengths_c2))
+    hidden_restored = torch.full((4, hidden), -2.0, dtype=torch.bfloat16)
+    state.inject(SimpleNamespace(token_ids=tokens_c2, lengths=lengths_c2, positions=pos_c2), hidden_restored)
+    assert torch.equal(hidden_restored, hidden_c2)
+
+    # Exceeding published audio token count (position 7 -> audio_idx=5 >= count=5) fails validate_prefill.
+    requests.consumed_tokens[1] = 7
     extra = torch.tensor([AUDIO_TOKEN_ID], dtype=torch.int32)
     assert not bool(state.validate_prefill(extra, torch.tensor([1], dtype=torch.int32)))
 
-    # Text-only chunk with audio_feature_slots=-1 passes validation and leaves state untouched.
+    # Feature slot reuse by a new generation invalidates old generation and binds new owner cleanly.
+    state.feature_owner_slot[2] = 1
+    state.feature_owner_generation[2] = 99
+    state.feature_count[2] = 2
+    state.feature_start_pos[2] = -1
+    requests.consumed_tokens[1] = 0
+    assert not bool(state.validate_prefill(tokens_c1, lengths_c1))  # gen 7 != 99
+
+    # Text-only chunk with audio_feature_slots=-1 passes validation and leaves hidden untouched.
     prefill.audio_feature_slots[0] = -1
     text_only = torch.tensor([10, 20, 30], dtype=torch.int32)
     assert bool(state.validate_prefill(text_only, torch.tensor([3], dtype=torch.int32)))
     hidden_txt = torch.full((3, hidden), 3.0, dtype=torch.bfloat16)
-    state.inject(SimpleNamespace(token_ids=text_only, lengths=torch.tensor([3], dtype=torch.int32)), hidden_txt)
+    state.inject(
+        SimpleNamespace(token_ids=text_only, lengths=torch.tensor([3], dtype=torch.int32), positions=torch.arange(3)),
+        hidden_txt,
+    )
     assert torch.all(hidden_txt == 3.0)
-    assert int(state.consumed[1]) == 5
 
 
 def test_prepared_decoder_injects_audio_and_masks_ple_token_ids():
@@ -413,16 +539,20 @@ def test_prepared_decoder_injects_audio_and_masks_ple_token_ids():
     )
     requests = SimpleNamespace(
         capacity=capacity,
+        vocab_size=262_144,
         status=torch.tensor([RUNNING, 0], dtype=torch.int32),
         generation=torch.tensor([3, 0], dtype=torch.int64),
+        consumed_tokens=torch.zeros(capacity, dtype=torch.int64),
     )
     prefill = PrefillAudioInputs.allocate(capacity, torch.device("cpu"))
     prefill.audio_feature_slots[0] = 0
     audio_state = AudioState(
         inputs, prefill, requests, audio_token_id=AUDIO_TOKEN_ID, hidden=hidden_dim, feature_slots=capacity
     )
-    audio_state.generation[0] = 3
-    audio_state.count[0] = 2
+    audio_state.feature_owner_slot[0] = 0
+    audio_state.feature_owner_generation[0] = 3
+    audio_state.feature_count[0] = 2
+    audio_state.feature_start_pos[0] = -1
     audio_state.arena[0, 0] = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.bfloat16)
     audio_state.arena[0, 1] = torch.tensor([50.0, 60.0, 70.0, 80.0], dtype=torch.bfloat16)
 
@@ -583,7 +713,7 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
         dummy_batch_inputs,
         audio_prefill,
         requests,
-        audio_token_id=AUDIO_TOKEN_ID,
+        audio_token_id=100,
         hidden=1536,
         feature_slots=slots,
     )
@@ -602,7 +732,7 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
         runner()
     stream.synchronize()
 
-    # 1. Admit slot 0 and replay with 1.0 s clip into feature slot 0.
+    # 1. Admit slot 0 and replay with 1.0 s clip into feature slot 0 (all uploads ordered on replay stream).
     requests.admit(0, RequestAdmission(generation=11, seed=1, max_new_tokens=32), [1, 2, 3])
     wav_1s = torch.from_numpy((np.random.default_rng(7).standard_normal(16_000) * 0.2).astype(np.float32)).to(device)
     with torch.no_grad():
@@ -610,37 +740,39 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
         eager_buf[0, 0, :16_000].copy_(wav_1s)
         expected_1s, expected_n = encoder(eager_buf, torch.tensor([16_000], dtype=torch.int32, device=device))
 
-    audio_inputs.audio_tensor.zero_()
-    audio_inputs.audio_tensor[0, 0, :16_000].copy_(wav_1s)
-    audio_inputs.audio_length.fill_(16_000)
-    audio_inputs.audio_feature_slot.fill_(0)
-    audio_inputs.audio_slot.fill_(0)
-    audio_inputs.audio_generation.fill_(11)
-    sequence.fill_(1)
+    torch.cuda.synchronize(device)
     with torch.cuda.stream(stream):
+        audio_inputs.audio_tensor.zero_()
+        audio_inputs.audio_tensor[0, 0, :16_000].copy_(wav_1s)
+        audio_inputs.audio_length.fill_(16_000)
+        audio_inputs.audio_feature_slot.fill_(0)
+        audio_inputs.audio_slot.fill_(0)
+        audio_inputs.audio_generation.fill_(11)
+        sequence.fill_(1)
         graph.replay()
     stream.synchronize()
 
-    assert int(audio_state.count[0].item()) == int(expected_n.item()) == 25
-    assert int(audio_state.generation[0].item()) == 11
-    assert int(audio_state.consumed[0].item()) == 0
+    assert int(audio_state.feature_count[0].item()) == int(expected_n.item()) == 25
+    assert int(audio_state.feature_owner_slot[0].item()) == 0
+    assert int(audio_state.feature_owner_generation[0].item()) == 11
+    assert int(audio_state.feature_start_pos[0].item()) == -1
     assert int(requests.status[0].item()) == RUNNING
     assert torch.equal(audio_state.arena[0], expected_1s)
 
     # 2. Inactive slot (-1) and stale generation perform ZERO state mutation.
     snap_arena = audio_state.arena[0].clone()
-    audio_inputs.audio_slot.fill_(-1)
-    audio_inputs.audio_feature_slot.fill_(0)
-    audio_inputs.audio_length.fill_(1_600)
     with torch.cuda.stream(stream):
+        audio_inputs.audio_slot.fill_(-1)
+        audio_inputs.audio_feature_slot.fill_(0)
+        audio_inputs.audio_length.fill_(1_600)
         graph.replay()
     stream.synchronize()
     assert torch.equal(audio_state.arena[0], snap_arena)
-    assert int(audio_state.count[0].item()) == 25
+    assert int(audio_state.feature_count[0].item()) == 25
 
-    audio_inputs.audio_slot.fill_(0)
-    audio_inputs.audio_generation.fill_(999)  # stale generation
     with torch.cuda.stream(stream):
+        audio_inputs.audio_slot.fill_(0)
+        audio_inputs.audio_generation.fill_(999)  # stale generation
         graph.replay()
     stream.synchronize()
     assert torch.equal(audio_state.arena[0], snap_arena)
@@ -648,15 +780,16 @@ def test_gemma4_audio_encoder_cuda_numerical_parity_and_graph_capture():
 
     # 3. Non-finite PCM on an active slot transitions that slot to ERROR without corrupting arena.
     requests.admit(1, RequestAdmission(generation=22, seed=2, max_new_tokens=32), [1, 2, 3])
-    audio_state.arena[1].fill_(3.0)
-    snap_slot1 = audio_state.arena[1].clone()
-    audio_inputs.audio_tensor.zero_()
-    audio_inputs.audio_tensor[0, 0, 10] = float("nan")
-    audio_inputs.audio_length.fill_(16_000)
-    audio_inputs.audio_feature_slot.fill_(1)
-    audio_inputs.audio_slot.fill_(1)
-    audio_inputs.audio_generation.fill_(22)
+    torch.cuda.synchronize(device)
     with torch.cuda.stream(stream):
+        audio_state.arena[1].fill_(3.0)
+        snap_slot1 = audio_state.arena[1].clone()
+        audio_inputs.audio_tensor.zero_()
+        audio_inputs.audio_tensor[0, 0, 10] = float("nan")
+        audio_inputs.audio_length.fill_(16_000)
+        audio_inputs.audio_feature_slot.fill_(1)
+        audio_inputs.audio_slot.fill_(1)
+        audio_inputs.audio_generation.fill_(22)
         graph.replay()
     stream.synchronize()
     assert int(requests.status[1].item()) == ERROR

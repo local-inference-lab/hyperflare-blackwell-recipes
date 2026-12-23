@@ -116,12 +116,14 @@ GEMMA4_TRANSLATION_TEMPLATE = (
     + "<|audio>{{ '<|audio|>' * n }}<audio|><turn|>\n"
     + "<|turn>model\n<|channel>thought\n<channel|>"
 )
-TRANSCRIPTION_FRONTEND = c.transcription_frontend(
-    prompt_template=GEMMA4_TRANSCRIPTION_TEMPLATE,
-    translation_prompt_template=GEMMA4_TRANSLATION_TEMPLATE,
-    default_max_tokens_per_second=8,
-    default_max_tokens_offset=32,
-)
+def transcription_frontend():
+    """Build the Gemma 4 transcription/translation frontend contract lazily when audio is enabled."""
+    return c.transcription_frontend(
+        prompt_template=GEMMA4_TRANSCRIPTION_TEMPLATE,
+        translation_prompt_template=GEMMA4_TRANSLATION_TEMPLATE,
+        default_max_tokens_per_second=8,
+        default_max_tokens_offset=32,
+    )
 
 
 def prepare(
@@ -181,7 +183,7 @@ def prepare(
     frontend_contract = dict(VISION_FRONTEND if vision else FRONTEND)
     audio_input = None
     if audio:
-        frontend_contract["transcription"] = TRANSCRIPTION_FRONTEND
+        frontend_contract["transcription"] = transcription_frontend()
         audio_input = c.audio_input_capacity(
             sample_rate=AUDIO_SAMPLE_RATE,
             channels=AUDIO_CHANNELS,

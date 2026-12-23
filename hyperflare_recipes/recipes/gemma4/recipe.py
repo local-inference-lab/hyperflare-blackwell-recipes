@@ -62,12 +62,27 @@ _NON_AUDIO_ALIASES = frozenset({
     "gemma-4-31b",
     "gemma-4-31b-nvfp4",
 })
+# Cache inspected replacement checkpoints by (alias, repository, revision, stored_bytes)
+# -> text hidden size when a supported audio_config is present, or None when absent.
+_INSPECTED_AUDIO_HIDDEN: dict[tuple[str, str, str, int], int | None] = {}
+
+
+def _checkpoint_key(checkpoint: Any) -> tuple[str, str, str, int]:
+    return (
+        checkpoint.alias,
+        checkpoint.repository,
+        checkpoint.revision,
+        int(checkpoint.stored_bytes),
+    )
 
 
 def _checkpoint_audio_hidden(checkpoint: Any) -> int | None:
     """Return text hidden size when ``checkpoint`` carries the parameterized E2B/E4B audio tower."""
     if checkpoint is None:
         return None
+    key = _checkpoint_key(checkpoint)
+    if key in _INSPECTED_AUDIO_HIDDEN:
+        return _INSPECTED_AUDIO_HIDDEN[key]
     return _AUDIO_HIDDEN_BY_ALIAS.get(checkpoint.alias)
 
 
@@ -75,6 +90,9 @@ def _audio_supported(context: ParameterContext | None) -> bool:
     """Return whether context's checkpoint may carry the parameterized Gemma 4 audio encoder."""
     if context is None or context.checkpoint is None:
         return True
+    key = _checkpoint_key(context.checkpoint)
+    if key in _INSPECTED_AUDIO_HIDDEN:
+        return _INSPECTED_AUDIO_HIDDEN[key] is not None
     if context.checkpoint.alias in _NON_AUDIO_ALIASES:
         return False
     if _checkpoint_supports_vision(context.checkpoint):
@@ -159,7 +177,8 @@ def _ranks_for_config(config, *, vision: bool) -> dict[int, RankCosts]:
 
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
-    """Reject unsupported modeling overrides and resolve RankCosts, vision support, draft budget, and context."""
+    """Reject unsupported modeling overrides and resolve RankCosts, vision/audio support, draft budget, and context."""
+    from .audio import supports_audio_config
     from .config import ModelConfig, validate_modeling_overrides
     from .vision import supports_vision_config
 
@@ -169,6 +188,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         return None  # Minimal discovery metadata defers full geometry validation to preparation.
     config = ModelConfig.from_dict(raw)
     vision = supports_vision_config(config)
+    audio = supports_audio_config(config)
     ranks = _ranks_for_config(config, vision=vision)
     effective_context = (min(config.text["max_position_embeddings"], RECIPE.context) // PAGE_TOKENS) * PAGE_TOKENS
     if effective_context < PAGE_TOKENS:
@@ -176,10 +196,11 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     context = None if effective_context == RECIPE.context else effective_context
     draft_bytes = _DRAFT_BYTES_BY_HIDDEN.get(config.hidden, replacement.draft_bytes)
     device_bytes = replacement.device_bytes
-    if vision:
-        tower_bytes = vision_tower_bytes(config.hidden)
-        if replacement.stored_bytes > tower_bytes:
-            device_bytes = (replacement.stored_bytes - tower_bytes) + draft_bytes
+    replicated_bytes = (vision_tower_bytes(config.hidden) if vision else 0) + (
+        audio_tower_bytes(config.hidden) if audio else 0
+    )
+    if replicated_bytes and replacement.stored_bytes > replicated_bytes:
+        device_bytes = (replacement.stored_bytes - replicated_bytes) + draft_bytes
     updated = replace(
         replacement,
         device_bytes=device_bytes,
@@ -188,6 +209,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         draft_bytes=draft_bytes,
         context=context,
     )
+    _INSPECTED_AUDIO_HIDDEN[_checkpoint_key(updated)] = config.hidden if audio else None
     return None if updated == replacement else updated
 
 _FP8_TO_BF16_COSTS: dict[tuple[int, int], tuple[int, int]] = {
@@ -322,7 +344,17 @@ class Gemma4Parameters(RecipeParameters):
         return super(Gemma4Parameters, self._for_context(context)).manifest_parameters(context)
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
-        return super(Gemma4Parameters, self._for_context(context)).reproduction_args(context)
+        effective = self._for_context(context)
+        args = super(Gemma4Parameters, effective).reproduction_args(context)
+        # On audio-capable checkpoints where vision is unparameterized (E2B/E4B),
+        # omitting the inferred --language-model-only flag preserves audio on round-trip;
+        # when audio is disabled, --no-audio alone reproduces text-only export cleanly.
+        if _audio_supported(context) and not _vision_supported(context):
+            if effective.audio.enabled:
+                args = [flag for flag in args if flag != "--language-model-only"]
+            elif "--no-audio" in args and "--language-model-only" in args:
+                args = [flag for flag in args if flag != "--language-model-only"]
+        return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         return super(Gemma4Parameters, self._for_context(context)).to_dict(context)
