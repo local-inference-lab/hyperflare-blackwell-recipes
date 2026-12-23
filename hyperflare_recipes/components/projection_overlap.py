@@ -1021,7 +1021,8 @@ class ConcurrentAttentionAux:
                     self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim, rope_split=True
                 )
             side_plans.extend((self.iq_owner.plan, self.iw_owner.plan))
-            self.selector_handles = [sel.plan.handle for sel in self.selector_owners]
+            # Keep the ``plans`` attribute name so Ignition AOT's unbacked_sources regex rebinds handles dynamically.
+            self.plans = [sel.plan.handle for sel in self.selector_owners]
             self.selector_starts = [a for a, _ in self.selector_slices]
             self.selector_ends = [b for _, b in self.selector_slices]
             self.quant_layouts = tuple(
@@ -1052,7 +1053,7 @@ class ConcurrentAttentionAux:
                     self.iq_scale_kind, self.iq_handle,
                     self.iw_weight, self.iw_handle,
                     q_out, iq_out, iw_out, packed_list, scales_list,
-                    self.selector_handles, self.selector_starts, self.selector_ends,
+                    self.plans, self.selector_starts, self.selector_ends,
                     workspace, flag_tensors, self.flag_indices,
                     self.q_head_dim, self.iq_head_dim, self.rope_dim,
                     float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
@@ -1065,7 +1066,7 @@ class ConcurrentAttentionAux:
                     self.iq_scale_kind, self.iq_handle,
                     self.iw_weight, self.iw_handle,
                     q_out, iq_out, iw_out, packed_list, scales_list,
-                    self.selector_handles, self.selector_starts, self.selector_ends,
+                    self.plans, self.selector_starts, self.selector_ends,
                     workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
                     float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
             order_barrier(query_low, [q_out])

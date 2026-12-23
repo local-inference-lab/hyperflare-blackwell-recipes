@@ -453,6 +453,7 @@ class _FakeEngram:
 class _FakeMoEExperts:
     async_csf_reuses_across_halves = False
     has_parked_experts = False
+    workspace_nbytes = 0
 
 
 class _FakeStandardLayer:
@@ -610,6 +611,9 @@ class _FakeStandardLayer:
             window_cache[:, :1].fill_(1)
 
         delta = res.mean(dim=1) * self.scale_weight
+        if self.experts is not None and getattr(self.experts, "workspace_nbytes", 0) > 0:
+            ws = torch.empty(self.experts.workspace_nbytes, dtype=torch.uint8, device=res.device)
+            delta = delta + (ws.numel() * 0)
         if self.steering is not None and token_scale is not None:
             delta = delta + (token_scale * self.steering.alpha_tensor).to(delta.dtype) * self.steering.direction
 
@@ -2389,3 +2393,161 @@ def test_typed_policy_controls_and_clean_fallbacks():
         setattr(dec_fb, attr, val)
         gen_fb = _FakePreparedGeneration(dec_fb, _FakeBatch(8, 8))
         assert wrap_staged_forward(gen_fb, kind="decode", name="decode8") is gen_fb
+
+
+def test_staged_splits_layers_with_distinct_expert_workspace_nbytes():
+    """Layers whose tuned experts allocate different workspace sizes must not share one Dynamo template."""
+    dec_ref = _build_ds41_40layer_standard_decoder(mode="decode", tokens=8, rows=8, hidden=64)
+    dec_st = _build_ds41_40layer_standard_decoder(mode="decode", tokens=8, rows=8, hidden=64)
+    for dec in (dec_ref, dec_st):
+        for idx, layer in enumerate(dec.layers):
+            if layer.experts is not None:
+                layer.experts.workspace_nbytes = 256 if idx % 2 == 0 else 512
+
+    gen_ref = _FakePreparedGeneration(dec_ref, _FakeBatch(8, 8))
+    gen_st = _FakePreparedGeneration(dec_st, _FakeBatch(8, 8))
+    wrapped = wrap_staged_forward(gen_st, kind="decode", name="decode8")
+    stages = wrapped.compiled_stages()
+    assert stages is not None
+
+    # Interior r2_cons layers (e.g. L4, L5, L6) have identical topology except workspace_nbytes:
+    # same workspace_nbytes shares a template; distinct workspace_nbytes splits cleanly.
+    by_layer_idx = {idx + 1: stages[idx + 1].template_key for idx in range(len(dec_st.layers) - 2)}
+    assert by_layer_idx[4] == by_layer_idx[6]
+    assert by_layer_idx[4] != by_layer_idx[5]
+
+    templates = _compile_templates_cpu(stages)
+    gen_ref()
+    _run_composite_with_aliasing_audit(stages, templates, owner=wrapped)
+    torch.testing.assert_close(gen_st.completion.last_logits, gen_ref.completion.last_logits, atol=0, rtol=0)
+
+
+class _AuxRebindStage:
+    def __init__(self, aux):
+        self.aux = aux
+
+    def __call__(self, query_low, source, angles):
+        pending = self.aux.start(query_low, source, angles, index_angles=angles)
+        return pending[5]
+
+
+class _SchedRebindStage:
+    def __init__(self, sched):
+        self.sched = sched
+
+    def __call__(self, lengths, cu):
+        return self.sched(lengths, cu)
+
+
+_SEEN_SELECTOR_PLANS: list[list[int]] = []
+_SEEN_SCHEDULE_PLANS: list[list[int]] = []
+
+
+@torch.library.custom_op("test_ds41_staged::aux_indexed_stub", mutates_args=("q_out", "iq_out", "iw_out"))
+def _aux_indexed_stub(
+    q_out: torch.Tensor,
+    iq_out: torch.Tensor,
+    iw_out: torch.Tensor,
+    selector_handles: list[int],
+) -> None:
+    _SEEN_SELECTOR_PLANS.append(list(selector_handles))
+
+
+@_aux_indexed_stub.register_fake
+def _aux_indexed_stub_fake(q_out, iq_out, iw_out, selector_handles):
+    del q_out, iq_out, iw_out, selector_handles
+
+
+@torch.library.custom_op("test_ds41_staged::update_schedules_stub", mutates_args=("storage",))
+def _update_schedules_stub(storage: torch.Tensor, handles: list[int]) -> None:
+    _SEEN_SCHEDULE_PLANS.append(list(handles))
+
+
+@_update_schedules_stub.register_fake
+def _update_schedules_stub_fake(storage, handles):
+    del storage, handles
+
+
+def test_concurrent_attention_aux_and_paged_schedules_rebind_plans_in_aot(monkeypatch):
+    """ConcurrentAttentionAux.plans and PreparedPagedSchedules.plans must rebind dynamically under aot_forward."""
+    from hyperflare_recipes.components import paged_schedule, projection_overlap
+
+    _SEEN_SELECTOR_PLANS.clear()
+    _SEEN_SCHEDULE_PLANS.clear()
+
+    def _patched_start_attn_aux_indexed(*args):
+        q_out, iq_out, iw_out = args[20], args[21], args[22]
+        selector_handles = args[25]
+        _aux_indexed_stub(q_out, iq_out, iw_out, selector_handles)
+
+    def _patched_update_schedules(lengths, cu, storage, handles):
+        del lengths, cu
+        _update_schedules_stub(storage, handles)
+
+    monkeypatch.setattr(projection_overlap, "_start_attn_aux_indexed", _patched_start_attn_aux_indexed)
+    monkeypatch.setattr(projection_overlap, "order_barrier", lambda *_a, **_kw: None)
+    monkeypatch.setattr(paged_schedule, "_update_schedules", _patched_update_schedules)
+
+    def _make_aux(plans: list[int], handle: int):
+        aux = object.__new__(projection_overlap.ConcurrentAttentionAux)
+        aux.has_indexer = True
+        aux.q_preencoded = False
+        aux.q_layout = ((2, 8), (8, 1), torch.bfloat16)
+        aux.iq_layout = ((2, 4), (4, 1), torch.bfloat16)
+        aux.iw_layout = ((2, 2), (2, 1), torch.bfloat16)
+        aux.quant_layouts = ((((2, 2), (2, 1), torch.uint8), ((2, 1), (1, 1), torch.uint8)),)
+        aux.workspace_nbytes = 16
+        aux.q_weights = (torch.zeros((8, 4), dtype=torch.uint8), torch.zeros((8, 1), dtype=torch.uint8))
+        aux.q_gain = None
+        aux.q_act_scale = None
+        aux.q_scale_kind = 0
+        aux.q_handle = 100 + handle
+        aux.iq_weights = (torch.zeros((4, 4), dtype=torch.uint8), torch.zeros((4, 1), dtype=torch.uint8))
+        aux.iq_gain = None
+        aux.iq_act_scale = None
+        aux.iq_scale_kind = 0
+        aux.iq_handle = 200 + handle
+        aux.iw_weight = torch.zeros((2, 4), dtype=torch.bfloat16)
+        aux.iw_handle = 300 + handle
+        aux.plans = list(plans)
+        aux.selector_starts = [0]
+        aux.selector_ends = [2]
+        aux.q_head_dim = 8
+        aux.iq_head_dim = 4
+        aux.rope_dim = 2
+        aux.stream_handle = 29
+        aux.handle = handle
+        return aux
+
+    aux_a = _make_aux([18710], handle=1)
+    aux_b = _make_aux([29420], handle=2)
+    q_low = torch.zeros((2, 4), dtype=torch.bfloat16)
+    src = torch.zeros((2, 4), dtype=torch.bfloat16)
+    ang = torch.zeros((2, 2), dtype=torch.float32)
+
+    stage_a = _AuxRebindStage(aux_a)
+    stage_b = _AuxRebindStage(aux_b)
+    art_aux = aot_forward(stage_a, example_args=(q_low, src, ang))
+    bound_aux = BoundForward(art_aux, stage_a, cache_hit=False, takes_args=True)
+    bound_aux.prepare_capture()
+    bound_aux.run_for(stage_a, (q_low, src, ang))
+    bound_aux.run_for(stage_b, (q_low, src, ang))
+    assert _SEEN_SELECTOR_PLANS == [[18710], [29420]]
+
+    def _make_sched(plans: tuple[int, ...]):
+        sched = object.__new__(paged_schedule.PreparedPagedSchedules)
+        sched.local = True
+        sched.storage_shape = (2, 16)
+        sched.plans = plans
+        return sched
+
+    sched_a = _SchedRebindStage(_make_sched((101, 102)))
+    sched_b = _SchedRebindStage(_make_sched((201, 202)))
+    lengths = torch.zeros((2,), dtype=torch.int32)
+    cu = torch.zeros((3,), dtype=torch.int32)
+    art_sched = aot_forward(sched_a, example_args=(lengths, cu))
+    bound_sched = BoundForward(art_sched, sched_a, cache_hit=False, takes_args=True)
+    bound_sched.prepare_capture()
+    bound_sched.run_for(sched_a, (lengths, cu))
+    bound_sched.run_for(sched_b, (lengths, cu))
+    assert _SEEN_SCHEDULE_PLANS == [[101, 102], [201, 202]]

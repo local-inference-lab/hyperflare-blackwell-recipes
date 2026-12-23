@@ -545,7 +545,7 @@ def test_concurrent_attention_aux_dependency_path_all_modes(has_indexer, q_preen
         aux.iq_handle = 6
         aux.iw_weight = torch.zeros((2, 4), dtype=torch.bfloat16)
         aux.iw_handle = 7
-        aux.selector_handles = [8]
+        aux.plans = [8]
         aux.selector_starts = [0]
         aux.selector_ends = [2]
 

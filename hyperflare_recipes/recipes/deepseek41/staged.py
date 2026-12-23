@@ -824,6 +824,8 @@ def _attention_sig(attn) -> tuple:
     supports_split_wo = bool(
         callable(getattr(attn, "supports_split_wo_wait", None)) and attn.supports_split_wo_wait()
     )
+    cq = getattr(attn, "concurrent_query", None)
+    idx_side = getattr(attn, "index_side", None)
     return (
         type(attn).__name__,
         getattr(attn, "mode", None),
@@ -841,14 +843,26 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "mla_uses_request_page_table", False)),
         bool(getattr(attn, "mla_fuses_mxfp8_wo", False)),
         bool(getattr(attn, "mla_fused_q_rope", False)),
+        bool(getattr(attn, "q_b_fused_rope", False)),
+        bool(getattr(attn, "q_b_dense_rope", False)),
+        bool(getattr(attn, "index_query_fused_rope", False)),
+        bool(getattr(attn, "index_query_dense_rope", False)),
         bool(getattr(attn, "external_tail", False)),
         bool(getattr(attn, "split_swa_h24", False)),
-        getattr(attn, "concurrent_query", None) is not None,
+        cq is not None,
+        bool(getattr(cq, "has_indexer", False)),
+        bool(getattr(cq, "q_preencoded", False)),
+        int(getattr(cq, "workspace_nbytes", 0) or 0),
+        tuple(getattr(cq, "selector_starts", ()) or ()),
+        tuple(getattr(cq, "selector_ends", ()) or ()),
+        idx_side is not None,
+        bool(getattr(idx_side, "runs_selector", False)),
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
         getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
         0 if comp is None else (getattr(comp, "_dual_proj", None) is not None),
         len(getattr(getattr(attn, "wo_l2_prefetch", None), "tensors", ())),
+        tuple(getattr(getattr(attn, "output_projection", None), "scratch_layout", ()) or ()),
     )
 
 
@@ -902,13 +916,35 @@ def _layer_structural_signature(
     """Return an exhaustive hashable tuple covering every Dynamo-traced Python attribute of ``layer``."""
     experts = getattr(layer, "experts", None)
     shared = getattr(layer, "shared", None)
+    concurrent_shared = getattr(layer, "concurrent_shared", None)
+    experts_precision = getattr(experts, "precision", None)
+    experts_scale_layouts = getattr(experts, "scale_layouts", None)
     experts_sig = (
         None if experts is None else type(experts).__name__,
+        int(getattr(experts, "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(experts, "staged", None), "workspace_nbytes", 0) or 0),
+        tuple(experts_scale_layouts) if experts_scale_layouts is not None else (),
+        len(getattr(experts, "scale_inputs", ()) or ()),
+        bool(getattr(experts, "supports_preinit_scatter", False)),
+        bool(getattr(experts, "supports_w1_scale_reuse", False)),
+        bool(getattr(experts, "supports_async_csf_decode", False)),
         bool(getattr(experts, "async_csf_reuses_across_halves", False)),
+        bool(getattr(experts, "integrated_routing", False)),
+        bool(getattr(experts, "prequantized_input", False)),
+        bool(getattr(experts, "accepts_prequant_mxfp8", False)),
+        bool(getattr(experts, "accepts_prequant_a4", False)),
+        bool(getattr(experts, "grouped_output", False)),
+        experts_precision.get("a4_prefill") if isinstance(experts_precision, dict) else None,
         bool(getattr(experts, "has_parked_experts", False)),
         None if shared is None else type(shared).__name__,
+        int(getattr(getattr(shared, "up_projection", None), "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(shared, "down_projection", None), "workspace_nbytes", 0) or 0),
+        int(getattr(getattr(shared, "down_projection", None), "streamk_nbytes", 0) or 0),
         bool(getattr(shared, "supports_residual", False)),
-        getattr(layer, "concurrent_shared", None) is not None,
+        concurrent_shared is not None,
+        int(getattr(concurrent_shared, "workspace_nbytes", 0) or 0),
+        int(getattr(concurrent_shared, "streamk_nbytes", 0) or 0),
+        int(getattr(concurrent_shared, "streamk_offset", 0) or 0),
         bool(getattr(layer, "shared_joins_before_experts", False)),
         bool(getattr(layer, "prefill_shared_preinit_scatter", False)),
         bool(getattr(layer, "prefill_reuse_w1_scales", False)),

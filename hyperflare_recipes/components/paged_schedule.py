@@ -97,7 +97,8 @@ class PreparedPagedSchedules:
         return self
 
     def release_examples(self):
-        self.handles = tuple(component.plan.handle for component in self.components)
+        # Keep the ``plans`` attribute name so Ignition AOT's unbacked_sources regex rebinds handles dynamically.
+        self.plans = tuple(component.plan.handle for component in self.components)
         for component in self.components:
             component.schedule_storage = None
         self.storage = self.lengths = self.cu = None
@@ -108,7 +109,7 @@ class PreparedPagedSchedules:
             if self.storage_shape is None:
                 return None
             storage = torch.zeros(self.storage_shape, dtype=torch.uint8, device=lengths.device)
-            _update_schedules(lengths, cu, storage, list(self.handles))
+            _update_schedules(lengths, cu, storage, list(self.plans))
             return storage
         if self.storage is not None:
             _update_schedules(self.lengths, self.cu, self.storage,
