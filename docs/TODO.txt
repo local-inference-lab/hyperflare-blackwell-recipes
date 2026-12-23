@@ -891,3 +891,10 @@
     DCP, template fixture coverage, and each target configuration pass hardware
     qualification.
 
+[ ] Qualify `eviction_policy="evict_first"` streaming loads of `cycle_input`
+    and `cycle_output` in `hyperflare_recipes/components/loop_gate.py`
+    (`_loop_gate_beta_kernel` and `_loop_damp_residual_kernel`) through Layer-3
+    `ignition export` and live `flare run CORE` serving on a GLM-5.4 checkpoint,
+    and verify `tests/components/test_glm54_loop_ops_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.

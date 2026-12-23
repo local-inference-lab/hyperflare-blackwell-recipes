@@ -53,7 +53,9 @@ def _loop_gate_beta_kernel(
     for d in range(0, hidden_size, BLOCK_D):
         offs = d + cols
         mask = offs < hidden_size
-        x = tl.load(row_base + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(
+            row_base + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
         w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         acc_sq += x * x
         acc_xw += x * w
@@ -95,11 +97,13 @@ def _loop_damp_residual_kernel(
         cycle_input_ptr + row * stride_in_row + cols,
         mask=mask,
         other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
     x_out = tl.load(
         cycle_output_ptr + row * stride_out_in_row + cols,
         mask=mask,
         other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
     beta = tl.load(beta_ptr + row * stride_beta_row).to(tl.float32)
 
