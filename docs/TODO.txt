@@ -504,6 +504,19 @@
     this entry once the full 19-case suite is also confirmed on the calibrated
     snapshot.
 
+[ ] Add a `qualify/` checkpoint reference parity harness for GLM-5 / GLM-5.3
+    single-GPU SM103 Parallax (`glm5`, `glm-5.3-nvfp4`), complete post-rewrite
+    Layer-3 `ignition export` + native `flare run` qualification on GB300 for
+    default legacy L=78 MTP (`134/122`, `C=16`), SM103-native DFlash2
+    (`130/126`, `C=16`), and `--no-mega-moe` (`C=15` ceiling at default
+    `134/122`) under strict `allow_pinned=False` transient scoping, qualify
+    optional serving modes (`--no-mtp-index-share`, `--online-mxfp8`,
+    `--prompt-logprobs`), and add `glm5/chat_template.patch.json` to
+    `tests/frontend/prepare_templates.py` in `NVIDIA/hyperflare-inference` when
+    the offline template fixture bundle is next regenerated so the CI deselect
+    can be removed. Close when the `qualify/` harness and expanded matrix pass
+    on GB300 and docs/models/glm5.md lists the expanded qualification cell.
+
 [ ] Confirm compiled GPU CUDA-graph replay and snapshot-free overlap on
     SM120/SM121 for the anchored `ExternalStream` dual-stream overlap helpers
     across `components/{collectives,column_pair_gather,mhc_overlap,dspark,parallel_draft}.py`

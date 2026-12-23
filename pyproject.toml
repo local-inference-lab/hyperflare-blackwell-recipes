@@ -13,6 +13,7 @@ license-files = [
     "hyperflare_recipes/components/mega_attention_kernel/LICENSE.ds41",
     "hyperflare_recipes/components/mega_attention_kernel/NOTICE",
     "hyperflare_recipes/components/mega_attention_kernel/NOTICE.upstream",
+    "hyperflare_recipes/components/kuiper_megamoe/LICENSE.DeepGEMM",
     "hyperflare_recipes/components/megamoe_kernel/LICENSE.vllm",
     "hyperflare_recipes/recipes/deepseek41/assets/LICENSE",
 ]
@@ -59,6 +60,7 @@ include = ["hyperflare_recipes*"]
     "include/w7/*.cuh",
     "include/w8/*.cuh",
 ]
+"hyperflare_recipes.components.kuiper_megamoe" = ["*.cu", "*.cuh", "LICENSE.DeepGEMM"]
 "hyperflare_recipes.components.megamoe_kernel" = ["LICENSE.vllm"]
 "hyperflare_recipes.components.sm103_router_kernel" = ["csrc/*.cu"]
 "hyperflare_recipes.components.sm103_swizzle_kernel" = ["csrc/*.cu", "csrc/*.cuh"]
@@ -68,6 +70,7 @@ include = ["hyperflare_recipes*"]
 "hyperflare_recipes.recipes.gemma4" = ["assets/*"]
 "hyperflare_recipes.recipes.kimi3" = ["assets/*"]
 "hyperflare_recipes.recipes.kimi31" = ["assets/*"]
+"hyperflare_recipes.recipes.glm5" = ["assets/*"]
 "hyperflare_recipes.recipes.glm53" = ["assets/*"]
 "hyperflare_recipes.components.sm103_mover_kernel" = ["mover_kernels.cu"]
 "hyperflare_recipes.components.sm103_nvfp4_csf_kernel" = ["nvfp4_csf_kernels.cu"]

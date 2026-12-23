@@ -4,6 +4,7 @@
 """GQA DFlash2 context injection and parallel block proposals."""
 
 from dataclasses import dataclass, field
+from functools import partial
 from types import SimpleNamespace
 
 import torch
@@ -395,6 +396,9 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
 class DraftAttention:
     """GQA over accepted context followed by a parallel proposal block (causality driven by config.is_causal)."""
 
+    accepts_shared_inverse: bool = True
+    accepts_rotary_cos_sin: bool = True
+
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
                  runtime, coordinator, session, name, workspace, inverse=None):
         a, self.window = config.attention, config.attention.window
@@ -533,8 +537,11 @@ class PreparedDraft:
             num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
         _, conv_group = conv_geometry(c)
-        shared_inverse = (_inverse(c.attention, embedding.device)
-                          if attention_factory is DraftAttention and weights.draft.layers else None)
+        target_attention = attention_factory.func if isinstance(attention_factory, partial) else attention_factory
+        pass_shared_inverse = bool(
+            getattr(target_attention, "accepts_shared_inverse", False) and hasattr(c, "attention")
+        )
+        shared_inverse = _inverse(c.attention, embedding.device) if (pass_shared_inverse and weights.draft.layers) else None
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"
             attention_source, mlp_source = s.convolution["before"], s.convolution["before"]
@@ -544,7 +551,7 @@ class PreparedDraft:
                 coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
             for operation in conv.values():
                 operation.functional(session=session)
-            attention_kwargs = {"inverse": shared_inverse} if shared_inverse is not None else {}
+            attention_kwargs = {"inverse": shared_inverse} if pass_shared_inverse else {}
             attention = attention_factory(index, layer, attention_source, c, weights.shard, s, metadata, pool,
                 runtime=runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
                 workspace=workspace, **attention_kwargs)
@@ -712,7 +719,7 @@ class PreparedDraft:
             rope_pos = None
             for layer_index, (_, conv, attention, post_norm, mlp_conv, mlp, reduce) in enumerate(self.layers):
                 attention_input, attention_coefficients = conv.prepare(normalized)
-                if type(attention) is DraftAttention:
+                if getattr(attention, "accepts_rotary_cos_sin", False):
                     inv = attention.inverse
                     if inv is cached_inverse:
                         cos_sin = cached_cos_sin

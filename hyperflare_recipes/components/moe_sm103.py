@@ -39,6 +39,7 @@ from b12x.preparation import (
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.persistent import active_core_storage, persistent_empty, persistent_zeros
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
@@ -91,6 +92,19 @@ class Sm103Experts:
         return self.w13.device
 
 
+@weight_container((
+    "w13",
+    "w13_scale",
+    "w2",
+    "w2_scale",
+    "input_global_scale",
+    "output1_scale",
+    "output1_gate_scale",
+    "output2_scale",
+    "gate_alpha",
+    "gate_beta",
+    "clamp_limit",
+))
 @dataclass(frozen=True, eq=False)
 class TrtllmNvfp4Experts(Sm103Experts):
     """NVFP4 x NVFP4 SwiGLU experts in trtllm-gen's shuffled MajorK layout.
@@ -118,6 +132,13 @@ class TrtllmNvfp4Experts(Sm103Experts):
     kind = "trtllm_nvfp4"
 
 
+@weight_container((
+    "w13",
+    "w13_alpha",
+    "w2",
+    "w2_alpha",
+    "scale_storage",
+))
 @dataclass(frozen=True, eq=False)
 class CuteW4A16Experts(Sm103Experts):
     """NVFP4 weights for BF16 activations in FlashInfer's CuTe-DSL grouped GEMMs.
@@ -162,12 +183,13 @@ def _permute_rows(tensor, permutation):
         part.copy_(part.index_select(1, permutation))
 
 
-def _interleaved_scales(scales, permutation):
+def _interleaved_scales(scales, permutation, *, persistent: bool = True):
     """Row-permuted, 128x4-interleaved E4M3 scales with the source's logical shape."""
     from flashinfer.fp4_quantization import block_scale_interleave
 
     experts, rows, columns = scales.shape
-    output = persistent_empty((experts, rows, columns), dtype=torch.uint8, device=scales.device)
+    alloc_empty = persistent_empty if persistent else torch.empty
+    output = alloc_empty((experts, rows, columns), dtype=torch.uint8, device=scales.device)
     flat = output.view(experts, -1)
     for start in range(0, experts, _CHUNK):
         part = scales[start:start + _CHUNK].view(torch.uint8)
@@ -178,13 +200,20 @@ def _interleaved_scales(scales, permutation):
     return output
 
 
-def prepare_trtllm_nvfp4_experts(w13, s13, w2, s2, scale_vectors, *, swiglu_limit=None) -> TrtllmNvfp4Experts:
+def prepare_trtllm_nvfp4_experts(
+    w13, s13, w2, s2, scale_vectors, *, swiglu_limit=None, persistent: bool = True,
+) -> TrtllmNvfp4Experts:
     """Re-lay out packed NVFP4 experts for trtllm-gen; ``w13`` and ``w2`` change in place.
 
     ``s13``/``s2`` are expanded row-major E4M3 scales. ``scale_vectors`` holds
     the FC1 and FC2 weight global scales followed by the FC1 and FC2
     activation global scales (reciprocal checkpoint input scales). FC1 inputs
     are quantized once for shared scales, or once per route for distinct scales.
+
+    Pass ``persistent=False`` when formatting offloaded/host-backed experts on
+    GPU before copying them to host RAM so interleaved scales and scale vectors
+    are allocated transiently instead of permanently consuming ``CoreStorage``
+    HBM pages.
     """
     from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices,
@@ -210,27 +239,31 @@ def prepare_trtllm_nvfp4_experts(w13, s13, w2, s2, scale_vectors, *, swiglu_limi
         cache, s2[0].view(torch.uint8), 128, num_elts_per_sf=16, is_gated_act_gemm=True)
     _permute_rows(w13, w13_rows.to(w13.device))
     _permute_rows(w2, w2_rows.to(w2.device))
-    scales13 = _interleaved_scales(s13, s13_rows.to(w13.device)).view(torch.float8_e4m3fn)
-    scales2 = _interleaved_scales(s2, s2_rows.to(w13.device)).view(torch.float8_e4m3fn)
+    scales13 = _interleaved_scales(s13, s13_rows.to(w13.device), persistent=persistent).view(torch.float8_e4m3fn)
+    scales2 = _interleaved_scales(s2, s2_rows.to(w13.device), persistent=persistent).view(torch.float8_e4m3fn)
     gate = w13_global / a1
     device = w13.device
+    alloc_empty = persistent_empty if persistent else torch.empty
+    alloc_zeros = persistent_zeros if persistent else torch.zeros
     def as_device(values):
         values = torch.as_tensor(values, dtype=torch.float32)
-        return persistent_empty(values.shape, dtype=values.dtype, device=device).copy_(values)
+        return alloc_empty(values.shape, dtype=values.dtype, device=device).copy_(values)
     return TrtllmNvfp4Experts(
         w13=w13, w13_scale=scales13, w2=w2, w2_scale=scales2,
         input_global_scale=as_device(a1[:1] if shared_input_scale else a1),
         output1_scale=as_device(a2 * gate),
         output1_gate_scale=as_device(gate),
         output2_scale=as_device(w2_global / a2),
-        gate_alpha=persistent_empty((experts,), dtype=torch.float32, device=device).fill_(1),
-        gate_beta=None if swiglu_limit is None else persistent_zeros((experts,), dtype=torch.float32, device=device),
+        gate_alpha=alloc_empty((experts,), dtype=torch.float32, device=device).fill_(1),
+        gate_beta=None if swiglu_limit is None else alloc_zeros((experts,), dtype=torch.float32, device=device),
         # trtllm-gen clamps raw FC1 accumulators, before the gate dequantization scale.
         clamp_limit=None if swiglu_limit is None else as_device(float(swiglu_limit) / gate),
     )
 
 
-def prepare_cute_w4a16_experts(w13, s13, w2, s2, w13_global, w2_global, *, swiglu_limit=None) -> CuteW4A16Experts:
+def prepare_cute_w4a16_experts(
+    w13, s13, w2, s2, w13_global, w2_global, *, swiglu_limit=None, persistent: bool = True,
+) -> CuteW4A16Experts:
     """Re-lay out packed NVFP4 experts for BF16-activation CuTe-DSL GEMMs, in place."""
     from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
 
@@ -240,10 +273,11 @@ def prepare_cute_w4a16_experts(w13, s13, w2, s2, w13_global, w2_global, *, swigl
     rows = torch.arange(2 * intermediate, device=w13.device).view(2, intermediate // 64, 64)
     rows = rows.transpose(0, 1).reshape(-1)
     _permute_rows(w13, rows)
-    storage13 = _interleaved_scales(s13, rows)
-    storage2 = _interleaved_scales(s2, None)
+    storage13 = _interleaved_scales(s13, rows, persistent=persistent)
+    storage2 = _interleaved_scales(s2, None, persistent=persistent)
     device = w13.device
-    alphas = tuple(persistent_empty((experts,), dtype=torch.float32, device=device).copy_(
+    alloc_empty = persistent_empty if persistent else torch.empty
+    alphas = tuple(alloc_empty((experts,), dtype=torch.float32, device=device).copy_(
                        _vector(v, experts, device, name).to(torch.float32))
                    for v, name in ((w13_global, "FC1 weight global scales"),
                                    (w2_global, "FC2 weight global scales")))

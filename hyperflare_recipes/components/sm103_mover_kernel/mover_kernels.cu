@@ -48,10 +48,21 @@ struct alignas(64) LayerMoverDesc {
     uint32_t scale_rows2;        // hidden_size (multiple of 128)
     uint32_t scale_cols2;        // intermediate_size / 16 (multiple of 4)
     uint64_t csf_scratch_mode;   // 1 if hbm_planes[3] is a 1-row scratch buffer (dst_row = 0 on swap)
-    uint64_t _pad_tail;          // preserves 192-byte descriptor alignment
+    uint64_t scalar_swap_desc;   // optional const ScalarSwapDesc* in HBM (0 = none; copies 4 per-slot NVFP4 scalars)
+};
+
+struct alignas(16) ScalarSwapDesc {
+    uint64_t host_scalars;           // const float4[num_host_experts] in HBM: (output1, output1_gate, output2, gate_alpha)
+    uint64_t hbm_output1_scale;      // float[num_hbm_slots] in HBM
+    uint64_t hbm_output1_gate_scale; // float[num_hbm_slots] in HBM
+    uint64_t hbm_output2_scale;      // float[num_hbm_slots] in HBM
+    uint64_t hbm_gate_alpha;         // float[num_hbm_slots] in HBM
+    uint64_t _pad;
 };
 
 static_assert(sizeof(LayerMoverDesc) == 192, "LayerMoverDesc layout mismatch");
+static_assert(sizeof(ScalarSwapDesc) == 48, "ScalarSwapDesc layout mismatch");
+static_assert(offsetof(LayerMoverDesc, scalar_swap_desc) == 184, "LayerMoverDesc scalar_swap_desc offset mismatch");
 static_assert(offsetof(LayerMoverDesc, predictor_state) == 136, "LayerMoverDesc predictor_state offset mismatch");
 static_assert(offsetof(LayerMoverDesc, hbm_w13_scale) == 144, "LayerMoverDesc hbm_w13_scale offset mismatch");
 
@@ -513,71 +524,170 @@ __global__ void sm103_selective_stage_request_kernel(
     const int32_t* __restrict__ dst_offset_ptr,
     uint32_t* __restrict__ req_seq_out,
     uint32_t max_staged_rows,
-    uint32_t max_list_rows
+    uint32_t max_list_rows,
+    uint64_t host_plane0,
+    uint64_t host_plane1,
+    uint64_t host_plane2,
+    uint64_t host_plane3,
+    uint32_t num_host_rows
+) {
+    if (blockIdx.x != 0) return;
+    __shared__ uint32_t s_fallback;
+    __shared__ uint32_t s_off;
+    __shared__ uint32_t s_capped;
+    if (threadIdx.x == 0) {
+        s_fallback = 0u;
+        s_off = 0u;
+        s_capped = 0u;
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        const int32_t raw_cnt = *cold_active_count;
+        const int32_t raw_off = (dst_offset_ptr != nullptr) ? *dst_offset_ptr : 0;
+        const uint32_t off = (raw_off > 0) ? static_cast<uint32_t>(raw_off) : 0u;
+        if (raw_cnt <= 0 || off >= max_staged_rows || max_list_rows == 0u) {
+            *req_seq_out = 0u;
+        } else {
+            const uint32_t rem_rows = max_staged_rows - off;
+            const uint32_t list_cap = rem_rows < max_list_rows ? rem_rows : max_list_rows;
+            const uint32_t capped = static_cast<uint32_t>(raw_cnt) <= list_cap
+                ? static_cast<uint32_t>(raw_cnt)
+                : list_cap;
+            uint32_t running = 0u;
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                         : "=r"(running) : "l"(&hdr->worker_running) : "memory");
+            if (running == 0u) {
+                s_fallback = 1u;
+                s_off = off;
+                s_capped = capped;
+            } else {
+                const uint32_t seq = alloc_stage_seq(&hdr->stage_req_seq);
+                const uint32_t s = (seq - 1u) & kStageSlotMask;
+                StageRequest* slot = &hdr->stage_slots[s];
+                bool worker_alive = true;
+                while (true) {
+                    uint32_t cur_req = 0u, cur_done = 0u;
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur_req) : "l"(&slot->req_seq) : "memory");
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur_done) : "l"(&slot->done_seq) : "memory");
+                    if (cur_done == cur_req) {
+                        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                        break;
+                    }
+                    uint32_t still_up = 0u;
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(still_up) : "l"(&hdr->worker_running) : "memory");
+                    if (still_up == 0u) {
+                        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                        worker_alive = false;
+                        break;
+                    }
+                    asm volatile("nanosleep.u32 32;");
+                }
+                if (!worker_alive) {
+                    s_fallback = 1u;
+                    s_off = off;
+                    s_capped = capped;
+                } else {
+                    [[maybe_unused]] uint32_t dummy = 0u;
+                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                 : "=r"(dummy) : "l"(&hdr->stage_in_flight) : "memory");
+                    const uint64_t off64 = static_cast<uint64_t>(off);
+                    slot->dst_planes[0] = dst_plane0 + off64 * row_bytes0;
+                    slot->dst_planes[1] = dst_plane1 + off64 * row_bytes1;
+                    slot->dst_planes[2] = dst_plane2 + off64 * row_bytes2;
+                    slot->dst_planes[3] = dst_plane3 + off64 * row_bytes3;
+                    slot->staged_mask = reinterpret_cast<uint64_t>(cold_src_experts);
+                    slot->layer_idx = layer_idx;
+                    slot->min_cold = 0u;
+                    slot->staged_count = capped;
+                    slot->max_staged_rows = rem_rows;
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                    asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                 :: "l"(&slot->req_seq), "r"(seq) : "memory");
+                    *req_seq_out = seq;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (s_fallback != 0u) {
+        const bool has_host =
+            (host_plane0 != 0ull) && (host_plane1 != 0ull) &&
+            (host_plane2 != 0ull) && (host_plane3 != 0ull) &&
+            (num_host_rows > 0u);
+        if (has_host) {
+            const uint64_t src_planes[4] = {host_plane0, host_plane1, host_plane2, host_plane3};
+            const uint64_t dst_planes[4] = {dst_plane0, dst_plane1, dst_plane2, dst_plane3};
+            const uint64_t rbytes[4] = {row_bytes0, row_bytes1, row_bytes2, row_bytes3};
+            const uint32_t off = s_off;
+            const uint32_t capped = s_capped;
+            for (uint32_t k = 0u; k < capped; ++k) {
+                const int32_t src_row = cold_src_experts[k];
+                if (src_row < 0 || static_cast<uint32_t>(src_row) >= num_host_rows) {
+                    continue;
+                }
+                const uint64_t src_idx = static_cast<uint64_t>(src_row);
+                const uint64_t dst_idx = static_cast<uint64_t>(off + k);
+                for (int p = 0; p < 4; ++p) {
+                    const uint64_t vec_count = rbytes[p] >> 4;
+                    const uint4* __restrict__ src_v =
+                        reinterpret_cast<const uint4*>(src_planes[p] + src_idx * rbytes[p]);
+                    uint4* __restrict__ dst_v =
+                        reinterpret_cast<uint4*>(dst_planes[p] + dst_idx * rbytes[p]);
+                    for (uint64_t i = threadIdx.x; i < vec_count; i += blockDim.x) {
+                        dst_v[i] = src_v[i];
+                    }
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+                asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                *req_seq_out = 0u;
+            }
+        } else if (threadIdx.x == 0) {
+            *req_seq_out = 0u;
+        }
+    }
+    if (threadIdx.x == 0) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+}
+
+__global__ void sm103_wait_stage_complete_kernel(
+    MoverQueueHeader* __restrict__ queue_hdr,
+    const uint32_t* __restrict__ req_seq_ptr
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-    const int32_t raw_cnt = *cold_active_count;
-    const int32_t raw_off = (dst_offset_ptr != nullptr) ? *dst_offset_ptr : 0;
-    const uint32_t off = (raw_off > 0) ? static_cast<uint32_t>(raw_off) : 0u;
-    if (raw_cnt <= 0 || off >= max_staged_rows || max_list_rows == 0u) {
-        *req_seq_out = 0u;
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-        return;
-    }
-    const uint32_t rem_rows = max_staged_rows - off;
-    const uint32_t list_cap = rem_rows < max_list_rows ? rem_rows : max_list_rows;
-    const uint32_t capped = static_cast<uint32_t>(raw_cnt) <= list_cap
-        ? static_cast<uint32_t>(raw_cnt)
-        : list_cap;
-    uint32_t running = 0u;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                 : "=r"(running) : "l"(&hdr->worker_running) : "memory");
-    if (running == 0u) {
-        *req_seq_out = 0u;
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-        return;
-    }
-    const uint32_t seq = alloc_stage_seq(&hdr->stage_req_seq);
-    const uint32_t s = (seq - 1u) & kStageSlotMask;
-    StageRequest* slot = &hdr->stage_slots[s];
+    if (queue_hdr == nullptr || req_seq_ptr == nullptr) return;
+    const uint32_t seq = *req_seq_ptr;
+    if (seq == 0u) return;
+    StageRequest* slot = &queue_hdr->stage_slots[(seq - 1u) & kStageSlotMask];
     while (true) {
-        uint32_t cur_req = 0u, cur_done = 0u;
-        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur_req) : "l"(&slot->req_seq) : "memory");
-        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(cur_done) : "l"(&slot->done_seq) : "memory");
-        if (cur_done == cur_req) {
-            asm volatile("fence.acq_rel.gpu;" ::: "memory");
-            break;
-        }
-        uint32_t still_up = 0u;
-        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(still_up) : "l"(&hdr->worker_running) : "memory");
-        if (still_up == 0u) {
-            asm volatile("fence.acq_rel.gpu;" ::: "memory");
-            *req_seq_out = 0u;
-            asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-            return;
+        uint32_t done = 0u;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                     : "=r"(done) : "l"(&slot->done_seq) : "memory");
+        if (done == seq) break;
+        uint32_t running = 0u;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                     : "=r"(running) : "l"(&queue_hdr->worker_running) : "memory");
+        if (running == 0u) {
+            // Re-check done_seq once after observing worker exit: the worker release-stores
+            // done_seq = seq before clearing worker_running = 0, so a waiter that raced between
+            // the two loads must still observe completion instead of falsely trapping.
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                         : "=r"(done) : "l"(&slot->done_seq) : "memory");
+            if (done == seq) break;
+            // Persistent worker exited mid-stage before completing seq; fail closed instead of
+            // executing downstream MoE against unstaged arena memory.
+            __trap();
         }
         asm volatile("nanosleep.u32 32;");
     }
-    [[maybe_unused]] uint32_t dummy = 0u;
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-                 : "=r"(dummy) : "l"(&hdr->stage_in_flight) : "memory");
-    const uint64_t off64 = static_cast<uint64_t>(off);
-    slot->dst_planes[0] = dst_plane0 + off64 * row_bytes0;
-    slot->dst_planes[1] = dst_plane1 + off64 * row_bytes1;
-    slot->dst_planes[2] = dst_plane2 + off64 * row_bytes2;
-    slot->dst_planes[3] = dst_plane3 + off64 * row_bytes3;
-    slot->staged_mask = reinterpret_cast<uint64_t>(cold_src_experts);
-    slot->layer_idx = layer_idx;
-    slot->min_cold = 0u;
-    slot->staged_count = capped;
-    slot->max_staged_rows = rem_rows;
+    asm volatile("fence.proxy.async.global;" ::: "memory");
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
-    asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                 :: "l"(&slot->req_seq), "r"(seq) : "memory");
-    *req_seq_out = seq;
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    uint32_t prev_in_flight = 0u;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], -1;"
+                 : "=r"(prev_in_flight) : "l"(&queue_hdr->stage_in_flight) : "memory");
 }
+
 
 __global__ void sm103_layer_enter_staged_kernel(
     const int32_t* __restrict__ live_slot_map,
@@ -2314,6 +2424,31 @@ __global__ void sm103_persistent_mover_kernel(
             asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
             asm volatile("fence.proxy.async.global;" ::: "memory");
             asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        } else if (active_cmd == 1u && blockIdx.x == 0 && warp_id == kTmaWarps && lane_id == 0u
+                   && L.scalar_swap_desc != 0ull) {
+            // Raw 1D TMA decode swap: copy 4 per-slot NVFP4 scalars concurrently with warps 0..2 TMA.
+            const ScalarSwapDesc& S = *reinterpret_cast<const ScalarSwapDesc*>(L.scalar_swap_desc);
+            int32_t swap_src_row = 0;
+            int32_t swap_dst_row = 0;
+            asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                         : "=r"(swap_src_row) : "l"(&hdr->active_expert_in) : "memory");
+            asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                         : "=r"(swap_dst_row) : "l"(&hdr->active_spare_slot) : "memory");
+            if (S.host_scalars != 0ull && swap_src_row >= 0 && swap_dst_row >= 0) {
+                const float4 sc = reinterpret_cast<const float4*>(S.host_scalars)[swap_src_row];
+                if (S.hbm_output1_scale != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_output1_scale)[swap_dst_row] = sc.x;
+                }
+                if (S.hbm_output1_gate_scale != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_output1_gate_scale)[swap_dst_row] = sc.y;
+                }
+                if (S.hbm_output2_scale != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_output2_scale)[swap_dst_row] = sc.z;
+                }
+                if (S.hbm_gate_alpha != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_gate_alpha)[swap_dst_row] = sc.w;
+                }
+            }
         }
 
         // Step 4: Inter-CTA Barrier #2 ensures all 4 planes are committed in HBM.
@@ -2597,7 +2732,11 @@ void launch_selective_stage_request(
     torch::Tensor req_seq_out,
     int max_staged_rows,
     c10::optional<torch::Tensor> dst_offset = c10::nullopt,
-    int64_t csf_row_bytes = -1
+    int64_t csf_row_bytes = -1,
+    c10::optional<torch::Tensor> host_plane0 = c10::nullopt,
+    c10::optional<torch::Tensor> host_plane1 = c10::nullopt,
+    c10::optional<torch::Tensor> host_plane2 = c10::nullopt,
+    c10::optional<torch::Tensor> host_plane3 = c10::nullopt
 ) {
     TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous() &&
                 reinterpret_cast<uintptr_t>(queue_header.data_ptr()) % 64 == 0);
@@ -2631,6 +2770,35 @@ void launch_selective_stage_request(
         ? static_cast<uint64_t>(csf_row_bytes)
         : static_cast<uint64_t>(plane3.stride(0) * plane3.element_size());
     TORCH_CHECK((rb0 % 16ull == 0ull) && (rb1 % 16ull == 0ull) && (rb2 % 16ull == 0ull) && (rb3 % 16ull == 0ull));
+
+    const bool any_host =
+        host_plane0.has_value() || host_plane1.has_value() ||
+        host_plane2.has_value() || host_plane3.has_value();
+    const bool all_host =
+        host_plane0.has_value() && host_plane1.has_value() &&
+        host_plane2.has_value() && host_plane3.has_value();
+    TORCH_CHECK(!any_host || all_host, "selective stage host fallback requires all 4 host planes or none");
+    uint64_t hp0 = 0ull, hp1 = 0ull, hp2 = 0ull, hp3 = 0ull;
+    uint32_t num_host_rows = 0u;
+    if (all_host) {
+        const uint64_t expected_rb[4] = {rb0, rb1, rb2, rb3};
+        const torch::Tensor* hps[4] = {&(*host_plane0), &(*host_plane1), &(*host_plane2), &(*host_plane3)};
+        int64_t min_rows = hps[0]->size(0);
+        for (int i = 0; i < 4; ++i) {
+            TORCH_CHECK(hps[i]->is_cuda() && hps[i]->device() == dev && hps[i]->is_contiguous() &&
+                        hps[i]->dim() >= 1 && hps[i]->size(0) >= 1 &&
+                        reinterpret_cast<uintptr_t>(hps[i]->data_ptr()) % 16 == 0 &&
+                        static_cast<uint64_t>(hps[i]->stride(0) * hps[i]->element_size()) == expected_rb[i],
+                        "selective stage host fallback planes must match destination row stride and 16-byte alignment");
+            min_rows = std::min(min_rows, hps[i]->size(0));
+        }
+        hp0 = reinterpret_cast<uint64_t>(host_plane0->data_ptr());
+        hp1 = reinterpret_cast<uint64_t>(host_plane1->data_ptr());
+        hp2 = reinterpret_cast<uint64_t>(host_plane2->data_ptr());
+        hp3 = reinterpret_cast<uint64_t>(host_plane3->data_ptr());
+        num_host_rows = static_cast<uint32_t>(min_rows);
+    }
+
     const uint32_t max_list_rows = static_cast<uint32_t>(std::min<int64_t>(
         max_staged_rows,
         cold_src_experts.numel()
@@ -2639,7 +2807,7 @@ void launch_selective_stage_request(
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     cudaLaunchConfig_t config = {};
     config.gridDim = dim3(1u, 1u, 1u);
-    config.blockDim = dim3(1u, 1u, 1u);
+    config.blockDim = dim3(all_host ? 256u : 1u, 1u, 1u);
     config.dynamicSmemBytes = 0u;
     config.stream = stream;
     cudaLaunchAttribute attr[1];
@@ -2662,7 +2830,9 @@ void launch_selective_stage_request(
         dst_offset.has_value() ? dst_offset->data_ptr<int32_t>() : nullptr,
         reinterpret_cast<uint32_t*>(req_seq_out.data_ptr()),
         static_cast<uint32_t>(max_staged_rows),
-        max_list_rows
+        max_list_rows,
+        hp0, hp1, hp2, hp3,
+        num_host_rows
     );
     TORCH_CHECK(err == cudaSuccess, "launch_selective_stage_request failed: ", cudaGetErrorString(err));
 }
@@ -2859,7 +3029,336 @@ void launch_persistent_mover(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void launch_wait_stage_complete(
+    torch::Tensor queue_header,
+    torch::Tensor req_seq
+) {
+    TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+    TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+    TORCH_CHECK(req_seq.is_cuda() && req_seq.scalar_type() == torch::kInt && req_seq.is_contiguous() && req_seq.numel() >= 1);
+    const c10::cuda::CUDAGuard device_guard(queue_header.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_wait_stage_complete_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr()),
+        reinterpret_cast<const uint32_t*>(req_seq.data_ptr())
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void sm103_kuiper_dynamic_dispatch_kernel(
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ route_w,
+    const int32_t* __restrict__ global_to_r0_map,
+    const int32_t* __restrict__ live_slot_map,
+    uint32_t* __restrict__ layer_epoch,
+    MoverQueueHeader* __restrict__ queue_hdr,
+    int32_t* __restrict__ t1_ids,
+    float* __restrict__ t1_w,
+    int32_t* __restrict__ t3_ids,
+    float* __restrict__ t3_w,
+    uint32_t num_rows,
+    uint32_t num_topk,
+    uint32_t num_global_experts,
+    uint32_t num_r0_experts,
+    uint32_t layer_idx,
+    uint32_t max_predict_rows
+) {
+    if (blockIdx.x != 0) return;
+
+    // 1. Dekker half 1: mark layer ACTIVE (even -> odd) and fence SC before reading live_slot_map.
+    if (threadIdx.x == 0) {
+        uint32_t old_ep;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+        asm volatile("fence.sc.gpu;" ::: "memory");
+    }
+    __syncthreads();
+
+    __shared__ int32_t s_g2r0[512];
+    __shared__ int32_t s_slot[512];
+    __shared__ uint32_t s_offload_mode;
+    __shared__ uint32_t s_offload_idx;
+
+    for (uint32_t g = threadIdx.x; g < num_global_experts; g += blockDim.x) {
+        s_g2r0[g] = global_to_r0_map[g];
+    }
+    for (uint32_t r = threadIdx.x; r < num_r0_experts; r += blockDim.x) {
+        int32_t slot = -1;
+        asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                     : "=r"(slot) : "l"(live_slot_map + r) : "memory");
+        s_slot[r] = slot;
+    }
+    __syncthreads();
+
+    const uint32_t total_routes = num_rows * num_topk;
+    if (threadIdx.x == 0) {
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        s_offload_mode = 0u;
+        s_offload_idx = 0u;
+        if (queue_hdr != nullptr && num_rows <= max_predict_rows && total_routes <= kMaxPredictRoutes) {
+            uint32_t running = 0u;
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                         : "=r"(running) : "l"(&queue_hdr->worker_running) : "memory");
+            if (running != 0u) {
+                uint32_t ptail = 0u;
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                             : "=r"(ptail) : "l"(&queue_hdr->predict_tail) : "memory");
+                while (true) {
+                    uint32_t phead = 0u;
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                 : "=r"(phead) : "l"(&queue_hdr->predict_head) : "memory");
+                    if (ptail - phead >= kPredictRingSize) {
+                        break;
+                    }
+                    uint32_t observed = 0u;
+                    asm volatile("atom.acq_rel.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                                 : "=r"(observed)
+                                 : "l"(&queue_hdr->predict_tail), "r"(ptail), "r"(ptail + 1u)
+                                 : "memory");
+                    if (observed == ptail) {
+                        s_offload_idx = ptail;
+                        s_offload_mode = 1u;
+                        break;
+                    }
+                    ptail = observed;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    PredictEntry* entry = (s_offload_mode == 1u)
+        ? &queue_hdr->predict_ring[s_offload_idx & kPredictRingMask]
+        : nullptr;
+
+    for (uint32_t i = threadIdx.x; i < total_routes; i += blockDim.x) {
+        const int32_t g = ids[i];
+        const int32_t r0 = (g >= 0 && static_cast<uint32_t>(g) < num_global_experts) ? s_g2r0[g] : -1;
+        if (entry != nullptr) {
+            entry->routes[i] = static_cast<int16_t>(r0);
+        }
+        if (r0 >= 0 && static_cast<uint32_t>(r0) < num_r0_experts) {
+            const int32_t slot = s_slot[r0];
+            if (slot >= 0) {
+                t1_ids[i] = slot;
+                t1_w[i] = route_w[i];
+                t3_ids[i] = -1;
+                t3_w[i] = 0.0f;
+            } else {
+                t1_ids[i] = -1;
+                t1_w[i] = 0.0f;
+                t3_ids[i] = r0;
+                t3_w[i] = route_w[i];
+            }
+        } else {
+            t1_ids[i] = -1;
+            t1_w[i] = 0.0f;
+            t3_ids[i] = -1;
+            t3_w[i] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (entry != nullptr && threadIdx.x == 0) {
+        entry->layer_idx = layer_idx;
+        entry->num_routes = total_routes;
+        asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                     :: "l"(&entry->seq), "r"(s_offload_idx + 1u) : "memory");
+    }
+}
+
+__global__ void sm103_kuiper_epoch_exit_kernel(uint32_t* __restrict__ layer_epoch) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    uint32_t old_ep;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+}
+
+__global__ void sm103_stage_in_flight_latch_kernel(MoverQueueHeader* __restrict__ queue_hdr) {
+    if (blockIdx.x != 0 || threadIdx.x != 0 || queue_hdr == nullptr) return;
+    uint32_t prev = 0u;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(prev) : "l"(&queue_hdr->stage_in_flight) : "memory");
+    asm volatile("fence.sc.gpu;" ::: "memory");
+}
+
+__global__ void sm103_kuiper_prefill_snapshot_kernel(
+    const int32_t* __restrict__ live_slot_map,
+    uint32_t* __restrict__ layer_epoch,
+    MoverQueueHeader* __restrict__ queue_hdr,
+    int32_t* __restrict__ out_live_snapshot,
+    uint32_t num_r0_experts
+) {
+    if (blockIdx.x != 0) return;
+    if (threadIdx.x == 0) {
+        if (queue_hdr != nullptr) {
+            uint32_t dummy = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(dummy) : "l"(&queue_hdr->stage_in_flight) : "memory");
+        }
+        uint32_t old_ep = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+        asm volatile("fence.sc.gpu;" ::: "memory");
+    }
+    __syncthreads();
+
+    for (uint32_t r = threadIdx.x; r < num_r0_experts; r += blockDim.x) {
+        int32_t slot = -1;
+        asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                     : "=r"(slot) : "l"(live_slot_map + r) : "memory");
+        out_live_snapshot[r] = slot;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+}
+
+__global__ void sm103_kuiper_prefill_exit_kernel(
+    uint32_t* __restrict__ layer_epoch,
+    MoverQueueHeader* __restrict__ queue_hdr
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    uint32_t old_ep = 0u;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+    if (queue_hdr != nullptr) {
+        uint32_t prev = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], -1;"
+                     : "=r"(prev) : "l"(&queue_hdr->stage_in_flight) : "memory");
+    }
+}
+
+void launch_kuiper_dynamic_dispatch(
+    torch::Tensor ids,
+    torch::Tensor route_w,
+    torch::Tensor global_to_r0_map,
+    torch::Tensor live_slot_map,
+    torch::Tensor layer_epoch,
+    torch::Tensor queue_header,
+    torch::Tensor t1_ids,
+    torch::Tensor t1_w,
+    torch::Tensor t3_ids,
+    torch::Tensor t3_w,
+    int layer_idx,
+    int max_predict_rows
+) {
+    TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == torch::kInt && ids.is_contiguous() && ids.dim() == 2);
+    TORCH_CHECK(route_w.is_cuda() && route_w.scalar_type() == torch::kFloat && route_w.is_contiguous() && route_w.sizes() == ids.sizes());
+    TORCH_CHECK(global_to_r0_map.is_cuda() && global_to_r0_map.scalar_type() == torch::kInt && global_to_r0_map.is_contiguous());
+    TORCH_CHECK(live_slot_map.is_cuda() && live_slot_map.scalar_type() == torch::kInt && live_slot_map.is_contiguous());
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    TORCH_CHECK(t1_ids.is_cuda() && t1_ids.scalar_type() == torch::kInt && t1_ids.is_contiguous() && t1_ids.sizes() == ids.sizes());
+    TORCH_CHECK(t1_w.is_cuda() && t1_w.scalar_type() == torch::kFloat && t1_w.is_contiguous() && t1_w.sizes() == ids.sizes());
+    TORCH_CHECK(t3_ids.is_cuda() && t3_ids.scalar_type() == torch::kInt && t3_ids.is_contiguous() && t3_ids.sizes() == ids.sizes());
+    TORCH_CHECK(t3_w.is_cuda() && t3_w.scalar_type() == torch::kFloat && t3_w.is_contiguous() && t3_w.sizes() == ids.sizes());
+    const uint32_t num_global = static_cast<uint32_t>(global_to_r0_map.numel());
+    const uint32_t num_r0 = static_cast<uint32_t>(live_slot_map.numel());
+    TORCH_CHECK(num_global > 0u && num_global <= 512u && num_r0 > 0u && num_r0 <= 512u);
+    MoverQueueHeader* hdr_ptr = nullptr;
+    if (queue_header.numel() > 0) {
+        TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+        TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+        hdr_ptr = reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr());
+    }
+    const c10::cuda::CUDAGuard device_guard(ids.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_dynamic_dispatch_kernel<<<1, 256, 0, stream>>>(
+        ids.data_ptr<int32_t>(),
+        route_w.data_ptr<float>(),
+        global_to_r0_map.data_ptr<int32_t>(),
+        live_slot_map.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr()),
+        hdr_ptr,
+        t1_ids.data_ptr<int32_t>(),
+        t1_w.data_ptr<float>(),
+        t3_ids.data_ptr<int32_t>(),
+        t3_w.data_ptr<float>(),
+        static_cast<uint32_t>(ids.size(0)),
+        static_cast<uint32_t>(ids.size(1)),
+        num_global,
+        num_r0,
+        static_cast<uint32_t>(layer_idx),
+        static_cast<uint32_t>(max_predict_rows)
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_kuiper_epoch_exit(torch::Tensor layer_epoch) {
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    const c10::cuda::CUDAGuard device_guard(layer_epoch.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_epoch_exit_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr())
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_stage_in_flight_latch(torch::Tensor queue_header) {
+    if (queue_header.numel() == 0) return;
+    TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+    TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+    const c10::cuda::CUDAGuard device_guard(queue_header.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_stage_in_flight_latch_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr())
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_kuiper_prefill_snapshot(
+    torch::Tensor live_slot_map,
+    torch::Tensor layer_epoch,
+    torch::Tensor queue_header,
+    torch::Tensor out_live_snapshot
+) {
+    TORCH_CHECK(live_slot_map.is_cuda() && live_slot_map.scalar_type() == torch::kInt && live_slot_map.is_contiguous());
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    TORCH_CHECK(out_live_snapshot.is_cuda() && out_live_snapshot.scalar_type() == torch::kInt && out_live_snapshot.is_contiguous());
+    const uint32_t num_r0 = static_cast<uint32_t>(live_slot_map.numel());
+    TORCH_CHECK(out_live_snapshot.numel() >= static_cast<int64_t>(num_r0));
+    MoverQueueHeader* hdr_ptr = nullptr;
+    if (queue_header.numel() > 0) {
+        TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+        TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+        hdr_ptr = reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr());
+    }
+    const c10::cuda::CUDAGuard device_guard(live_slot_map.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_prefill_snapshot_kernel<<<1, 256, 0, stream>>>(
+        live_slot_map.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr()),
+        hdr_ptr,
+        out_live_snapshot.data_ptr<int32_t>(),
+        num_r0
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_kuiper_prefill_exit(torch::Tensor layer_epoch, torch::Tensor queue_header) {
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    MoverQueueHeader* hdr_ptr = nullptr;
+    if (queue_header.numel() > 0) {
+        TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+        TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+        hdr_ptr = reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr());
+    }
+    const c10::cuda::CUDAGuard device_guard(layer_epoch.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_prefill_exit_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr()),
+        hdr_ptr
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 int layer_desc_bytes() { return static_cast<int>(sizeof(LayerMoverDesc)); }
+int scalar_swap_desc_bytes() { return static_cast<int>(sizeof(ScalarSwapDesc)); }
 int queue_header_bytes() { return static_cast<int>(sizeof(MoverQueueHeader)); }
 int queue_request_bytes() { return static_cast<int>(sizeof(MoverRequest)); }
 int predictor_state_bytes() { return static_cast<int>(sizeof(PredictorLayerState)); }
@@ -2888,7 +3387,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("plane0"), py::arg("plane1"), py::arg("plane2"), py::arg("plane3"),
           py::arg("cold_src_experts"), py::arg("cold_active_count"),
           py::arg("req_seq_out"), py::arg("max_staged_rows"),
-          py::arg("dst_offset") = py::none(), py::arg("csf_row_bytes") = -1);
+          py::arg("dst_offset") = py::none(), py::arg("csf_row_bytes") = -1,
+          py::arg("host_plane0") = py::none(), py::arg("host_plane1") = py::none(),
+          py::arg("host_plane2") = py::none(), py::arg("host_plane3") = py::none());
     m.def("launch_layer_enter_staged", &flare::sm103_mover::launch_layer_enter_staged,
           py::arg("live_slot_map"), py::arg("base_control"), py::arg("staged_control"),
           py::arg("layer_epoch"), py::arg("staged_mask"),
@@ -2905,6 +3406,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_enqueue_swap", &flare::sm103_mover::launch_enqueue_swap);
     m.def("launch_enqueue_swap_batch", &flare::sm103_mover::launch_enqueue_swap_batch);
     m.def("launch_persistent_mover", &flare::sm103_mover::launch_persistent_mover);
+    m.def("launch_wait_stage_complete", &flare::sm103_mover::launch_wait_stage_complete,
+          py::arg("queue_header"), py::arg("req_seq"));
+    m.def("launch_kuiper_dynamic_dispatch", &flare::sm103_mover::launch_kuiper_dynamic_dispatch);
+    m.def("launch_kuiper_epoch_exit", &flare::sm103_mover::launch_kuiper_epoch_exit);
+    m.def("launch_stage_in_flight_latch", &flare::sm103_mover::launch_stage_in_flight_latch,
+          py::arg("queue_header"));
+    m.def("launch_kuiper_prefill_snapshot", &flare::sm103_mover::launch_kuiper_prefill_snapshot,
+          py::arg("live_slot_map"), py::arg("layer_epoch"), py::arg("queue_header"),
+          py::arg("out_live_snapshot"));
+    m.def("launch_kuiper_prefill_exit", &flare::sm103_mover::launch_kuiper_prefill_exit);
+    m.def("scalar_swap_desc_bytes", &flare::sm103_mover::scalar_swap_desc_bytes);
     m.def("layer_desc_bytes", &flare::sm103_mover::layer_desc_bytes);
     m.def("queue_header_bytes", &flare::sm103_mover::queue_header_bytes);
     m.def("queue_request_bytes", &flare::sm103_mover::queue_request_bytes);

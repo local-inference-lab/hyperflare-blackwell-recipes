@@ -535,6 +535,7 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo") else
         (8, 4096, 64) if model.recipe.name in ("ergo_parallax", "mistral5") else
         (64, 4096, 128) if model.recipe.name == "nemotron_parse" else
+        (16, 4096, 64) if model.recipe.name == "glm5" else
         (32, 8192, 256) if model.recipe.name == "inkling2_parallax" else (32, 4096, 128)
     )
     if expected is None:

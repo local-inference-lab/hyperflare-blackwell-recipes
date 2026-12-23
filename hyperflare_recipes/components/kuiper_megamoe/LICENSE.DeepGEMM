@@ -1,0 +1,80 @@
+MIT License
+
+Copyright (c) 2025 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+======================================================================================================================
+
+MIT License
+
+Copyright (c) 2026 chronarion
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----------------------------------------------------------------------------------------------------------------------
+Attribution & Provenance Note for hyperflare_recipes/components/kuiper_megamoe/
+(not part of the license texts above)
+
+1. sm100_glm53_nvfp4_mega.cuh is derived from:
+   - chronarion/ink2 mega/include/ink2_mega/sm100_nvfp4_mega.cuh (MIT, Copyright (c) 2026 chronarion), which is itself
+     derived from DeepGEMM (MIT, Copyright (c) 2025 DeepSeek):
+       * include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh of the vllm-project/DeepGEMM fork (the NVFP4 MegaMoE kernel:
+         routed path, pipeline, 2-CTA block-scaled MMA issue, epilogue, and combine), and
+       * the TRT-LLM weight layout loads of include/deep_gemm/impls/sm100_fp4_fp4_mega_moe.cuh of the same fork (which
+         names sgl-project/DeepGEMM as their origin), with the tensor-map shapes of its host code in megamoe.py.
+   Changes for HyperFlare Kuiper GLM-5.3:
+   - Retargeted geometry to H=6144, I=2048, top_k=8, M<=64 decode/verify, kNumMaxTiles=288; zero vLLM dependency.
+   - Replaced Inkling 2's softcap/gamma activation and dynamic row-amax fouroversix quantizer (exact.cuh +
+     finalize_tile) with GLM-5.3 standard SwiGLU and static-calibrated ModelOpt NVFP4 quantization inline in the
+     GEMM 1 epilogue (glm53_exact_swiglu.cuh), matching FlashInfer trtllm_fp4_block_scale_moe (w3_w1 [up; gate] row
+     interleave, output1_gate_scale / output1_scale / output2_scale, and FP32 routing-weight multiplication in combine).
+   - Freed bits 48..63 of tile_words[2*t + 1] (no finalize election needed) so H=6144 (48 GEMM-2 N-blocks) and
+     Ergo H=8192 (64 GEMM-2 N-blocks) fit cleanly within uint64_t tile completion masks.
+   - Removed the multi-GPU RTX done-word proxy and added bounded internal tile-handoff timeouts
+     (wait_timeout_ns via %globaltimer) that record structured fault bits into MegaArgs.error_flag and fail closed
+     (kMegaTrapOnTimeout enabled by default in production).
+   - Added optional fused shared_out (BF16) addition in combine and optional SM103 expert-mover RCU layer_epoch exit.
+
+2. glm53_route_mega.cu is derived from chronarion/ink2 mega/route5.cu (MIT, Copyright (c) 2026 chronarion).
+   Changes for HyperFlare Kuiper GLM-5.3:
+   - Retargeted to H=6144 (6 groups x 1024), E=256 (8 warps, 1 thread/expert), TOPK=8, M<=64 (uint64_t token bitmasks).
+   - Replaced static contiguous [0, H) / [H, H+W) / [H+W, E) splits with LIVE dynamic expert_to_slot / slot_tier
+     indirection (plus optional sm103_expert_mover Dekker/RCU enter + live_slot_map snapshot + predict_ring offload)
+     using a single packed dual-tier warp prefix sum to keep HBM tiles [0, nh) strictly before Grace C2C tiles [nh, nh+ng).
+   - Replaced Inkling 2 fouroversix quantization with ModelOpt static-a1_gscale NVFP4 quantization (R128c4 scales).
+
+3. DeepGEMM, CUTLASS, and CuTe headers are not copied here; kernels build against the headers installed in the
+   HyperFlare serving/export environment.

@@ -9,10 +9,11 @@ import ctypes as C
 from dataclasses import dataclass, fields
 from pathlib import Path
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 
+from hyperflare_recipes.components.handle_registry import WeakHandleRegistry
 from hyperflare_recipes.components.sm103_mover_kernel import prepare as prepare_mover
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.runtime_core import capture_graph, record_export_graph
@@ -28,6 +29,93 @@ LAYER_DESC_PREDICTOR_OFFSET = 136
 QUEUE_HEADER_BYTES = 270784
 QUEUE_REQUEST_BYTES = 16
 PREDICTOR_STATE_BYTES = 128
+SCALAR_SWAP_DESC_BYTES = 48
+
+_MOVER_BINDINGS: WeakHandleRegistry[object] = WeakHandleRegistry("SM103 mover binding")
+
+
+def register_mover_binding(binding: object) -> int:
+    return _MOVER_BINDINGS.register(binding, deduplicate=True)
+
+
+def release_mover_binding(handle: int) -> None:
+    _MOVER_BINDINGS.release(handle)
+
+
+def resolve_mover_binding(handle: int):
+    return _MOVER_BINDINGS.resolve(handle)
+
+
+_resolve_mover_binding = resolve_mover_binding
+
+
+@torch.library.custom_op(
+    "flare::kuiper_dynamic_dispatch",
+    mutates_args=("layer_epoch", "queue_header", "t1_ids", "t1_w", "t3_ids", "t3_w"),
+)
+def kuiper_dynamic_dispatch(
+    ids: torch.Tensor,
+    route_w: torch.Tensor,
+    global_to_r0_map: torch.Tensor,
+    live_slot_map: torch.Tensor,
+    layer_epoch: torch.Tensor,
+    queue_header: torch.Tensor,
+    t1_ids: torch.Tensor,
+    t1_w: torch.Tensor,
+    t3_ids: torch.Tensor,
+    t3_w: torch.Tensor,
+    layer_idx: int,
+    max_predict_rows: int,
+    binding_handle: int,
+) -> None:
+    _resolve_mover_binding(binding_handle).launch_kuiper_dynamic_dispatch(
+        ids,
+        route_w,
+        global_to_r0_map,
+        live_slot_map,
+        layer_epoch,
+        queue_header,
+        t1_ids,
+        t1_w,
+        t3_ids,
+        t3_w,
+        int(layer_idx),
+        int(max_predict_rows),
+    )
+
+
+@kuiper_dynamic_dispatch.register_fake
+def _fake_kuiper_dynamic_dispatch(
+    ids,
+    route_w,
+    global_to_r0_map,
+    live_slot_map,
+    layer_epoch,
+    queue_header,
+    t1_ids,
+    t1_w,
+    t3_ids,
+    t3_w,
+    layer_idx,
+    max_predict_rows,
+    binding_handle,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::kuiper_epoch_exit", mutates_args=("layer_epoch",))
+def kuiper_epoch_exit(
+    dependency: torch.Tensor,
+    layer_epoch: torch.Tensor,
+    binding_handle: int,
+) -> None:
+    del dependency
+    _resolve_mover_binding(binding_handle).launch_kuiper_epoch_exit(layer_epoch)
+
+
+@kuiper_epoch_exit.register_fake
+def _fake_kuiper_epoch_exit(dependency, layer_epoch, binding_handle) -> None:
+    pass
 
 
 @dataclass(frozen=True)
@@ -125,6 +213,26 @@ def decode_mover_metrics(raw: bytes | bytearray | memoryview) -> MoverMetrics:
     )
 
 
+def pack_scalar_swap_desc(
+    *,
+    host_scalars_ptr: int,
+    hbm_output1_scale_ptr: int,
+    hbm_output1_gate_scale_ptr: int,
+    hbm_output2_scale_ptr: int,
+    hbm_gate_alpha_ptr: int,
+) -> bytes:
+    """Pack one 48-byte ScalarSwapDesc for per-slot NVFP4 scalar updates during raw 1D TMA swap."""
+    return struct.pack(
+        "<6Q",
+        int(host_scalars_ptr),
+        int(hbm_output1_scale_ptr),
+        int(hbm_output1_gate_scale_ptr),
+        int(hbm_output2_scale_ptr),
+        int(hbm_gate_alpha_ptr),
+        0,
+    )
+
+
 def pack_layer_mover_desc(
     *,
     host_plane_ptrs: tuple[int, int, int, int],
@@ -145,6 +253,7 @@ def pack_layer_mover_desc(
     scale_rows2: int = 0,
     scale_cols2: int = 0,
     csf_scratch_mode: int = 0,
+    scalar_swap_desc_ptr: int = 0,
 ) -> bytes:
     """Pack one 192-byte LayerMoverDesc matching mover_kernels.cu."""
     entry = struct.pack(
@@ -167,7 +276,7 @@ def pack_layer_mover_desc(
         scale_rows2,
         scale_cols2,
         csf_scratch_mode,
-        0,
+        scalar_swap_desc_ptr,
     )
     assert len(entry) == LAYER_DESC_BYTES, len(entry)
     return entry
@@ -325,6 +434,107 @@ def query_green_context_compute_sms(device_ordinal: int, worker_sm_count: int) -
     return w_sms, c_sms
 
 
+@runtime_checkable
+class DynamicHostTierProtocol(Protocol):
+    """Explicit contract for dynamic host-tier objects passed to ``SM103ExpertMoverRuntime``."""
+
+    live_slot_map: torch.Tensor
+    slot_owner: torch.Tensor
+    layer_epoch: torch.Tensor
+    plane_row_bytes: tuple[int, ...]
+
+    @property
+    def device_views(self) -> tuple[torch.Tensor | None, ...]: ...
+
+    @property
+    def experts(self) -> int: ...
+
+    @property
+    def hbm_slots(self) -> int: ...
+
+    @property
+    def rows(self) -> int: ...
+
+
+@runtime_checkable
+class ScalarHostTierProtocol(Protocol):
+    """Optional contract for dynamic host tiers carrying per-expert NVFP4 scalar rows."""
+
+    host_scalars: torch.Tensor | None
+
+
+@runtime_checkable
+class MoverBindableTierProtocol(Protocol):
+    """Optional contract for dynamic host tiers that record their bound mover runtime handle."""
+
+    def bind_mover(self, dense_layer_idx: int, binding_handle: int, queue_header: torch.Tensor) -> None: ...
+
+
+@runtime_checkable
+class GateUpDownHbmWeightsProtocol(Protocol):
+    """HBM weight bundle exposing ``gate_up`` and ``down`` 2-tensor plane tuples."""
+
+    gate_up: tuple[torch.Tensor, torch.Tensor]
+    down: tuple[torch.Tensor, torch.Tensor]
+
+
+@runtime_checkable
+class TrtllmNvfp4HbmWeightsProtocol(Protocol):
+    """HBM TRT-LLM NVFP4 weight bundle exposing 4 weight/scale planes and 4 per-expert scalar vectors."""
+
+    w13: torch.Tensor
+    w13_scale: torch.Tensor
+    w2: torch.Tensor
+    w2_scale: torch.Tensor
+    output1_scale: torch.Tensor
+    output1_gate_scale: torch.Tensor
+    output2_scale: torch.Tensor
+    gate_alpha: torch.Tensor
+
+
+@dataclass(frozen=True)
+class MoverHbmPlaneAdapter:
+    """Normalized HBM weight plane and optional scalar descriptors for ``SM103ExpertMoverRuntime``."""
+
+    planes: tuple[torch.Tensor | None, ...]
+    w13_scale_hbm: torch.Tensor | None = None
+    w2_scale_hbm: torch.Tensor | None = None
+    scalar_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+
+def adapt_mover_hbm_weights(hbm_weights: Any) -> MoverHbmPlaneAdapter:
+    """Adapt an HBM expert weight container or raw plane tuple into a validated ``MoverHbmPlaneAdapter``."""
+    if isinstance(hbm_weights, MoverHbmPlaneAdapter):
+        return hbm_weights
+    if isinstance(hbm_weights, GateUpDownHbmWeightsProtocol):
+        return MoverHbmPlaneAdapter(planes=(*hbm_weights.gate_up, *hbm_weights.down))
+    if isinstance(hbm_weights, TrtllmNvfp4HbmWeightsProtocol):
+        return MoverHbmPlaneAdapter(
+            planes=(hbm_weights.w13, hbm_weights.w13_scale, hbm_weights.w2, hbm_weights.w2_scale),
+            scalar_tensors=(
+                hbm_weights.output1_scale,
+                hbm_weights.output1_gate_scale,
+                hbm_weights.output2_scale,
+                hbm_weights.gate_alpha,
+            ),
+        )
+    if isinstance(hbm_weights, (tuple, list)):
+        raw_planes = tuple(hbm_weights)
+        if len(raw_planes) == 6:
+            return MoverHbmPlaneAdapter(
+                planes=raw_planes[:4],
+                w13_scale_hbm=raw_planes[4],
+                w2_scale_hbm=raw_planes[5],
+            )
+        if len(raw_planes) == 4:
+            return MoverHbmPlaneAdapter(planes=raw_planes)
+        raise ValueError(f"raw HBM plane tuple must have length 4 or 6, got {len(raw_planes)}")
+    raise TypeError(
+        f"unsupported HBM weights type {type(hbm_weights).__name__} for SM103ExpertMoverRuntime; "
+        "expected GateUpDownHbmWeightsProtocol, TrtllmNvfp4HbmWeightsProtocol, MoverHbmPlaneAdapter, or 4/6-tuple"
+    )
+
+
 class SM103ExpertMoverRuntime:
     """Own GPU descriptor tables, lock-free prefetch ring, predictor state, and mapped-host controls.
 
@@ -389,13 +599,24 @@ class SM103ExpertMoverRuntime:
         self.stop_flag_ptr = int(self.control_region.device_view.data_ptr())
         self.metrics_ptr = self.stop_flag_ptr + self.METRICS_OFFSET
 
-        # Allocate a single shared 1-row CSF swap scratch buffer when any layer expands CSF into HBM scales on swap.
+        # Validate dynamic host tiers and adapt HBM plane/scalar descriptors deterministically.
+        self.binding_handle: int | None = None
+        adapted_layers: list[tuple[DynamicHostTierProtocol, MoverHbmPlaneAdapter]] = []
         max_scratch_csf = 0
         for tier, hbm_weights in layers:
-            if not hasattr(hbm_weights, "gate_up"):
-                seq = tuple(hbm_weights)
-                if len(seq) == 6 and seq[3] is None and seq[4] is not None and len(tier.plane_row_bytes) >= 4:
-                    max_scratch_csf = max(max_scratch_csf, int(tier.plane_row_bytes[3]))
+            if not isinstance(tier, DynamicHostTierProtocol):
+                raise TypeError(
+                    f"SM103ExpertMoverRuntime requires DynamicHostTierProtocol layers, got {type(tier).__name__}"
+                )
+            adapted = adapt_mover_hbm_weights(hbm_weights)
+            adapted_layers.append((tier, adapted))
+            if (
+                len(adapted.planes) == 4
+                and adapted.planes[3] is None
+                and adapted.w13_scale_hbm is not None
+                and len(tier.plane_row_bytes) >= 4
+            ):
+                max_scratch_csf = max(max_scratch_csf, int(tier.plane_row_bytes[3]))
         self.csf_swap_scratch = (
             persistent_zeros((1, max_scratch_csf), dtype=torch.uint8, device=self.device)
             if max_scratch_csf > 0
@@ -404,22 +625,40 @@ class SM103ExpertMoverRuntime:
         if self.csf_swap_scratch is not None:
             record_numeric_tensor(self.csf_swap_scratch)
 
+        # Pack optional per-layer ScalarSwapDesc entries for NVFP4 models with per-expert HBM scalars.
+        scalar_descs_bytes = bytearray()
+        scalar_layer_indices: dict[int, int] = {}
+        for l_idx, (tier, adapted) in enumerate(adapted_layers):
+            if isinstance(tier, ScalarHostTierProtocol) and tier.host_scalars is not None:
+                if adapted.scalar_tensors is None:
+                    raise TypeError(
+                        f"layer {l_idx}: tier defines host_scalars but HBM weights do not expose "
+                        "TrtllmNvfp4HbmWeightsProtocol scalar tensors"
+                    )
+                o1, o1g, o2, ga = adapted.scalar_tensors
+                scalar_layer_indices[l_idx] = len(scalar_descs_bytes)
+                scalar_descs_bytes.extend(
+                    pack_scalar_swap_desc(
+                        host_scalars_ptr=int(tier.host_scalars.data_ptr()),
+                        hbm_output1_scale_ptr=int(o1.data_ptr()),
+                        hbm_output1_gate_scale_ptr=int(o1g.data_ptr()),
+                        hbm_output2_scale_ptr=int(o2.data_ptr()),
+                        hbm_gate_alpha_ptr=int(ga.data_ptr()),
+                    )
+                )
+        self.scalar_swap_descs = (
+            persistent_copy(torch.tensor(list(scalar_descs_bytes), dtype=torch.uint8, device=self.device))
+            if scalar_descs_bytes
+            else None
+        )
+        scalar_base_ptr = int(self.scalar_swap_descs.data_ptr()) if self.scalar_swap_descs is not None else 0
+
         # Pack immutable per-layer descriptors into persistent HBM storage.
         packed = bytearray()
-        for tier, hbm_weights in layers:
-            if not (hasattr(tier, "live_slot_map") and hasattr(tier, "slot_owner") and hasattr(tier, "layer_epoch")):
-                raise TypeError("SM103ExpertMoverRuntime requires dynamic host tier layers")
-            w13_scale_hbm = None
-            w2_scale_hbm = None
-            if hasattr(hbm_weights, "gate_up") and hasattr(hbm_weights, "down"):
-                hbm_planes = (*hbm_weights.gate_up, *hbm_weights.down)
-            else:
-                raw_planes = tuple(hbm_weights)
-                if len(raw_planes) == 6:
-                    hbm_planes = raw_planes[:4]
-                    w13_scale_hbm, w2_scale_hbm = raw_planes[4], raw_planes[5]
-                else:
-                    hbm_planes = raw_planes
+        for l_idx, (tier, adapted) in enumerate(adapted_layers):
+            hbm_planes = adapted.planes
+            w13_scale_hbm = adapted.w13_scale_hbm
+            w2_scale_hbm = adapted.w2_scale_hbm
             host_planes = tuple(tier.device_views)
             if len(hbm_planes) != 4 or len(host_planes) != 4 or len(tier.plane_row_bytes) != 4:
                 raise ValueError("each dynamic mover layer requires four plane descriptors (unused planes use 0 bytes)")
@@ -479,6 +718,7 @@ class SM103ExpertMoverRuntime:
                     scale_rows2=r2,
                     scale_cols2=c2,
                     csf_scratch_mode=csf_scratch_mode,
+                    scalar_swap_desc_ptr=(scalar_base_ptr + scalar_layer_indices[l_idx]) if l_idx in scalar_layer_indices else 0,
                 )
             )
 
@@ -488,7 +728,12 @@ class SM103ExpertMoverRuntime:
         self.queue_header = persistent_copy(torch.tensor(list(header_init), dtype=torch.uint8, device=self.device))
         self.queue_ring = persistent_zeros((queue_capacity * req_bytes,), dtype=torch.uint8, device=self.device)
         self.predictor_bindings: list[PredictorLayerBinding] = []
-        # Omit self.layer_descs: it stores 64-bit host/HBM/table pointers that export_core must scan.
+        # Omit self.layer_descs and self.scalar_swap_descs: both store 64-bit host/HBM/table
+        # pointers that export_core must scan and relocate.
+        self.binding_handle = register_mover_binding(self.binding)
+        for l_idx, (tier, _) in enumerate(adapted_layers):
+            if isinstance(tier, MoverBindableTierProtocol):
+                tier.bind_mover(l_idx, self.binding_handle, self.queue_header)
         for tensor in (self.queue_header, self.queue_ring, self.control_region.device_view):
             record_numeric_tensor(tensor)
 
@@ -636,5 +881,8 @@ class SM103ExpertMoverRuntime:
         self.binding.store_stop_flag_release(self.stop_flag_ptr, 1)
 
     def close(self) -> None:
+        if self.binding_handle is not None:
+            release_mover_binding(self.binding_handle)
+            self.binding_handle = None
         if not self.control_region.closed:
             self.control_region.close()

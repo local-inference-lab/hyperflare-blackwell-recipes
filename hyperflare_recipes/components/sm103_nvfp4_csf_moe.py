@@ -720,13 +720,14 @@ class PreparedTrtllmTierRunner:
         from flashinfer.fused_moe.core import trtllm_moe_allocate_routing_metadata
         from flashinfer.tllm_enums import ActivationType, RoutingInputMode, RoutingMethodType
 
-        self.num_tokens = num_tokens
-        self.num_local_experts = num_local_experts
-        self.num_global_experts = num_local_experts + 1  # extra sentinel expert for masked routes
-        self.hidden_size = hidden_size
-        self.intermediate_size = intermediate_size
-        self.top_k = top_k
-        self.device = device
+        self.num_tokens = int(num_tokens)
+        self.num_local_experts = int(num_local_experts)
+        self.num_global_experts = self.num_local_experts + 1  # extra sentinel expert for masked routes
+        self.sentinel_id = self.num_local_experts
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.top_k = int(top_k)
+        self.device = torch.device(device)
         self.moe = _trtllm().trtllm_fp4_block_scale_moe
         self.populate = _trtllm().trtllm_moe_populate_routing_metadata_multi_tile
         self.routing_mode = int(RoutingInputMode.UnpackedPrecomputed)
@@ -753,12 +754,18 @@ class PreparedTrtllmTierRunner:
             tactic = configs[0]
         self.tactic = [int(tactic[0]), int(tactic[1])]
 
-        max_da_query = getattr(_trtllm(), "trtllm_moe_max_da_multi_tile_tokens", None)
+        from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
+
+        max_da_query = (
+            getattr(_trtllm(), "trtllm_moe_max_da_multi_tile_tokens", None)
+            or getattr(get_trtllm_moe_sm100_module(), "trtllm_moe_max_da_multi_tile_tokens", None)
+        )
         # Without a capacity query, use the native routing path rather than guess a DA limit.
         max_da_tokens = int(max_da_query(self.num_global_experts)) if max_da_query is not None else 0
-        self._use_da = num_tokens <= max_da_tokens
-        self.metadata_buffers = None
-        self.body_buffers = None
+        self._use_da = self.num_tokens <= max_da_tokens
+        self.metadata_buffers: list[torch.Tensor] | None = None
+        self.body_buffers: list[torch.Tensor] | None = None
+        self._owns_body_buffers = False
         probe_device = torch.device(device)
         if probe_device.index is None:
             probe_device = torch.device("cuda", torch.cuda.current_device())
@@ -818,10 +825,24 @@ class PreparedTrtllmTierRunner:
                         bufs.append(body_arena[off : off + nb].view(dtype).view(shape))
                         off += ((nb + 255) // 256) * 256
                 self.body_buffers = bufs
+                self._owns_body_buffers = False
                 return
         self.body_buffers = [
             torch.empty(shape, dtype=dtype, device=device) for shape, dtype, _ in body_specs
         ]
+        self._owns_body_buffers = True
+
+    def export_zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        ranges: list[tuple[int, int]] = []
+        if self.metadata_buffers:
+            for t in self.metadata_buffers:
+                if isinstance(t, torch.Tensor) and t.device.type == "cuda" and t.numel() > 0:
+                    ranges.append((int(t.data_ptr()), int(t.numel() * t.element_size())))
+        if self._owns_body_buffers and self.body_buffers:
+            for t in self.body_buffers:
+                if isinstance(t, torch.Tensor) and t.device.type == "cuda" and t.numel() > 0:
+                    ranges.append((int(t.data_ptr()), int(t.numel() * t.element_size())))
+        return tuple(ranges)
 
     @staticmethod
     def valid_tactics(
@@ -1146,7 +1167,9 @@ class PreparedTrtllmTierRunner:
         gate_beta: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._use_da:
-            self.metadata_buffers[3] = topk_weights
+            assert self.metadata_buffers is not None and self.body_buffers is not None
+            metadata = list(self.metadata_buffers)
+            metadata[3] = topk_weights
             self.populate(
                 topk_ids,
                 self.num_global_experts,
@@ -1154,17 +1177,19 @@ class PreparedTrtllmTierRunner:
                 0,
                 self.num_local_experts,
                 [self.tactic[0]],
-                self.metadata_buffers,
+                metadata,
                 self.routing_mode,
                 topk_weights,
             )
+        else:
+            metadata = []
         self.moe(
             self.routing_mode, None, topk_ids, topk_weights, None, x_fp4, x_sf,
             w13, w13_scale, None, None, gate_alpha, gate_beta, None,
             w2, w2_scale, None, output1_scale, output1_gate_scale, output2_scale,
             None, self.num_global_experts, self.top_k, 0, None, None, self.intermediate_size, 0,
             self.num_local_experts, None, self.routing_method, True, True, self.activation, output, self.tactic,
-            True, None, self.metadata_buffers if self._use_da else [],
+            True, None, metadata,
             self.body_buffers if self._use_da else [], False, None, None,
             *self._extra_moe_args,
         )

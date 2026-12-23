@@ -110,6 +110,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
     "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},
     "components.gdn_prefill_sm103": {"PreparedGdnPrefill:plan": 1},
+    "components.glm_nsa_mla_sm103": {"_GlmNsaCakeAttention": 1},
     "components.head_exchange": {"PreparedLseReduceScatter": 1},
     "components.inkling2_router_ops": {"PreparedInkling2SplitKRouter": 1},
     "components.inkling2_vec_residual": {"PreparedVecResidualMix": 1},

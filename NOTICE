@@ -41,8 +41,8 @@ Apache-2.0 Triton input-staging kernel (license text in
 hyperflare_recipes/components/megamoe_kernel/LICENSE.vllm), with a wrapper that
 selects MXFP8 and validates its buffers without importing vLLM.
 
-DeepGEMM (optional SM103 MegaMoE preparation dependency)
---------------------------------------------------------
+DeepGEMM (SM103 MegaMoE kernels and optional preparation dependency)
+--------------------------------------------------------------------
 The SM103 MegaMoE preparation components in
 hyperflare_recipes/components/megamoe*.py and
 hyperflare_recipes/components/delivered_fp8_projection.py invoke an externally
@@ -50,6 +50,13 @@ installed DeepGEMM fork (https://github.com/local-inference-lab/DeepGEMM, MIT
 license with tiered MegaMoE extensions) during preparation. Exported CUDA graphs
 retain the compiled kernels; the native serving runtime has no Python or
 DeepGEMM dependency.
+
+hyperflare_recipes/components/kuiper_megamoe/ carries in-tree MIT-licensed
+SM100/SM103 NVFP4 MegaMoE CUDA sources (sm100_glm53_nvfp4_mega.cuh,
+glm53_exact_swiglu.cuh, and glm53_route_mega.cu) adapted from DeepGEMM
+(Copyright (c) 2025 DeepSeek, MIT license). The full upstream MIT license and
+attribution notice are retained in
+hyperflare_recipes/components/kuiper_megamoe/LICENSE.DeepGEMM.
 
 DS41 SM103 fused decode attention kernels
 -----------------------------------------

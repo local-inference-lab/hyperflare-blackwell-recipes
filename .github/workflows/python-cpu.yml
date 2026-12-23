@@ -216,7 +216,8 @@ jobs:
             tests/recipes/test_qwen38_bootstrap.py \
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
-            tests/recipes/test_qwen38_public_qsa_api.py
+            tests/recipes/test_qwen38_public_qsa_api.py \
+            tests/recipes/test_glm5_parallax_cpu.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -231,12 +232,14 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Five parametrizations require canonical template bytes that are not available offline:
+          # Six parametrizations require canonical template bytes that are not available offline:
+          # - GLM-5 SM103 Parallax's patch is absent from the pinned fixture generator.
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
           # - Qwen3.5 dense, Qwen3.5-0.8B, and OvisOCR3 patches are absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm5/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35.patch.json]" \
