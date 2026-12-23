@@ -69,6 +69,163 @@ def test_rmsnorm_race_restores_private_operands(monkeypatch):
     assert torch.equal(source, sentinel) and (output == -1).all()
 
 
+def test_prepared_router_route_topk_has_only_one_candidate():
+    """PreparedRouter wraps fixed single-candidate moe.route_topk; multi-candidate plans need a fixture."""
+    from b12x.moe import fused_moe
+    from b12x.preparation import DeviceIdentity, autotune_effort
+
+    devices = (
+        DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000"),
+        DeviceIdentity("nvidia", (12, 1), 48, "GB10"),
+        None,
+    )
+    for effort in ("default", "audit"):
+        with autotune_effort(effort):
+            for has_valid_tokens in (False, True):
+                plan = fused_moe.plan_route_topk(
+                    fused_moe.RouteTopKInvocation(
+                        num_tokens=16,
+                        num_experts=256,
+                        top_k=8,
+                        logits_dtype="bfloat16",
+                        score_func="sigmoid",
+                        renormalize=True,
+                        routed_scaling_factor=1.0,
+                        has_correction_bias=True,
+                        has_image_correction_bias=False,
+                        has_image_mask=False,
+                        has_valid_tokens=has_valid_tokens,
+                        logits_row_stride=256,
+                        topk_row_stride=8,
+                        ids_row_stride=8,
+                        weights_row_stride=8,
+                    )
+                )
+                for device in devices:
+                    space = plan.contract.configure(plan.query, device=device)
+                    assert [candidate.backend for _, candidate in plan.contract.iterate(space)] == ["triton"]
+
+
+def test_sparse_mla_benchmark_call_uses_private_full_length_operands(monkeypatch):
+    """PreparedSparseMLA benchmarks private finite full-width operands and never reads zeroed scratch."""
+    import gc
+    import weakref
+
+    from b12x.attention import sparse_mla
+    from b12x.attention._shared.mla.traits import ModelType, ScaleFormat
+    from b12x.attention.sparse_mla._scratch import plan_sparse_mla_scratch
+    from b12x.preparation import DeviceIdentity, autotune_effort
+
+    from hyperflare_recipes.components import sparse_mla as sparse_mla_component
+
+    rows, heads, width = 2, 16, 130
+    caps = sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_width=width,
+        softmax_scale=256**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=512,
+        v_head_dim=512,
+        page_size=64,
+        model_type=ModelType.GLM_NEXT,
+        scale_format=ScaleFormat.ARBITRARY_FP32,
+        cache_record_bytes=528,
+        has_attention_sink=True,
+        mode="decode",
+    )
+    # Mirror export-time zeroed scratch tensors (all-zero lengths and cache).
+    query = torch.zeros((rows, heads, 512), dtype=torch.bfloat16)
+    cache = torch.zeros((1, 64, 528), dtype=torch.uint8)
+    selected = torch.zeros((rows, width), dtype=torch.int32)
+    cache_lengths = torch.zeros((rows,), dtype=torch.int32)
+    selected_lengths = torch.zeros((rows,), dtype=torch.int32)
+    output = torch.full((rows, heads, 512), -1.0, dtype=torch.bfloat16)
+    sink = torch.full((heads,), 0.5, dtype=torch.float32)
+
+    requests, finalizers = [], []
+    session = SimpleNamespace(prepare=requests.extend)
+    monkeypatch.setattr(
+        sparse_mla_component,
+        "register_finalizer",
+        lambda _session, callback, **_kw: finalizers.append(callback),
+    )
+    layout = plan_sparse_mla_scratch(caps)
+    workspace = torch.empty(layout.scratch_specs()[0].nbytes, dtype=torch.uint8)
+    with autotune_effort("default"):
+        sparse_mla_component.PreparedSparseMLA(
+            query,
+            cache,
+            selected,
+            cache_lengths,
+            selected_lengths,
+            output,
+            caps=caps,
+            session=session,
+            name="decode.sparse_mla",
+            workspace=workspace,
+            attention_sink=sink,
+        )
+    assert len(finalizers) == 1
+    request, = requests
+    assert request.benchmark_call is not None
+    assert request.benchmark_call is not request.prepare_call
+    assert request.benchmark_call is not request.plan._benchmark_call
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    space = request.plan.contract.configure(request.plan.query, device=sm120)
+    assert len(tuple(request.plan.contract.iterate(space))) > 1
+
+    seen = []
+
+    class CpuSparseMlaState:
+        def scratch_specs(self):
+            return layout.scratch_specs()
+
+        def bind(self, **kwargs):
+            return layout.bind(**kwargs)
+
+        def run(self, runtime, *, kv_cache, attention_sink=None):
+            seen.append((runtime, kv_cache, attention_sink))
+            runtime.q.fill_(float("nan"))
+            return runtime.scratch.output_buffer[:rows, :heads]
+
+    first_trial = request.benchmark_call(CpuSparseMlaState())
+    second_trial = request.benchmark_call(CpuSparseMlaState())
+    assert first_trial.owners[0] is second_trial.owners[0]
+    fixture_ref = weakref.ref(first_trial.owners[0])
+
+    first_trial.produce()
+    first_trial.run()
+    rt0, kv0, sink0 = seen[0]
+    assert rt0.q.untyped_storage().data_ptr() != query.untyped_storage().data_ptr()
+    assert kv0.untyped_storage().data_ptr() != cache.untyped_storage().data_ptr()
+    assert torch.equal(rt0.nsa_cache_seqlens_int32, torch.full((rows,), width, dtype=torch.int32))
+    assert torch.equal(rt0.cache_seqlens_int32, torch.full((rows,), 192, dtype=torch.int32))
+    assert torch.equal(rt0.selected_indices, torch.arange(width, dtype=torch.int32).unsqueeze(0).expand(rows, width))
+    assert kv0.shape == (3, 64, 528) and kv0.count_nonzero().item() > 0
+    assert sink0 is not None and sink0.untyped_storage().data_ptr() != sink.untyped_storage().data_ptr()
+    assert rt0.q.isnan().all()
+
+    second_trial.produce()
+    assert torch.isfinite(rt0.q).all() and rt0.q.abs().max().item() > 0
+    second_trial.run()
+
+    # Caller serving buffers remain untouched.
+    assert not query.count_nonzero()
+    assert not cache.count_nonzero()
+    assert not selected.count_nonzero()
+    assert not cache_lengths.count_nonzero()
+    assert not selected_lengths.count_nonzero()
+    assert (output == -1.0).all()
+    assert (sink == 0.5).all()
+
+    seen.clear()
+    del rt0, kv0, sink0, first_trial, second_trial
+    gc.collect()
+    assert fixture_ref() is None
+
+
 def test_tether_ple_lookup_has_only_one_candidate():
     """A second lookup implementation would require a private benchmark fixture."""
     from b12x.sequence import ple_embedding
@@ -153,7 +310,6 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.sm103_router": {"declare_sm103_router_plans:plan": 1},
     "components.sparse_mla": {
         "PreparedLatentCacheWriter": 1,
-        "PreparedSparseMLA": 1,
     },
     "components.sparse_mla_sm103": {"_CakeAttention": 1},
     "components.tiered_moe.experts": {

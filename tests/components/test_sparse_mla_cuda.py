@@ -114,3 +114,82 @@ def test_native_sparse_attention_rebinds_selected_arena(mode, rows, heads, funct
             if worker is not None:
                 worker.close()
             graph.reset()
+
+
+@torch.no_grad()
+def test_sparse_mla_decode_autotunes_with_zeroed_export_scratch():
+    """Decode autotuning uses private full-width fixtures even when export-time lengths are zero."""
+    from b12x.attention._shared.mla.reference import pack_mla_kv_cache_reference, sparse_mla_reference
+
+    device = torch.device("cuda:0")
+    rows, heads, width = 2, 32, 512
+    pages = (width + 63) // 64
+    query = torch.zeros((rows, heads, 512), dtype=torch.bfloat16, device=device)
+    cache = torch.zeros((pages, 64, 528), dtype=torch.uint8, device=device)
+    selected = torch.zeros((rows, width), dtype=torch.int32, device=device)
+    cache_lengths = torch.zeros((rows,), dtype=torch.int32, device=device)
+    selected_lengths = torch.zeros((rows,), dtype=torch.int32, device=device)
+    output = torch.full((rows, heads, 512), -1.0, dtype=torch.bfloat16, device=device)
+    arena = ScratchArena(device)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="sparse-mla-zero-export-scratch",
+        workload_schema="glm-latent-v1",
+        numerical_policy="default",
+        autotune_effort="default",
+    ) as session:
+        session.register_scratch(arena)
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=256**-0.5,
+            max_batch=rows,
+            max_kv_rows=pages * 64,
+            kv_dtype=torch.uint8,
+            head_dim=512,
+            v_head_dim=512,
+            page_size=64,
+            model_type=sparse_mla.ModelType.GLM_NEXT,
+            cache_record_bytes=528,
+            mode="decode",
+        )
+        attention = PreparedSparseMLA(
+            query, cache, selected, cache_lengths, selected_lengths, output,
+            caps=caps, session=session, name="attention", workspace=arena,
+        )
+        session.tune()
+
+        assert attention.plan.selection.source == "tuned"
+        assert attention.plan.selection.config.num_splits >= 1
+        # Export-time zeroed buffers remain untouched during autotuning.
+        assert not query.count_nonzero()
+        assert not cache.count_nonzero()
+        assert not selected.count_nonzero()
+        assert not cache_lengths.count_nonzero()
+        assert not selected_lengths.count_nonzero()
+        assert (output == -1.0).all()
+
+        # Verify tuned plan matches reference attention on populated non-zero inputs.
+        gen = torch.Generator(device=device).manual_seed(20261223)
+        query.copy_(torch.randn((rows, heads, 512), dtype=torch.bfloat16, device=device, generator=gen) * 0.25)
+        k_nope = torch.randn((pages * 64, 512), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+        packed = pack_mla_kv_cache_reference(k_nope)
+        cache.copy_(packed.view(pages, 64, 528))
+        selected.copy_(torch.arange(width, dtype=torch.int32, device=device).unsqueeze(0).expand(rows, width))
+        cache_lengths.fill_(pages * 64)
+        selected_lengths.fill_(width)
+        result = attention()
+        torch.cuda.synchronize(device)
+        ref = sparse_mla_reference(
+            q_all=query,
+            kv_cache=packed,
+            page_table_1=selected,
+            active_token_counts=selected_lengths,
+            sm_scale=256**-0.5,
+            v_head_dim=512,
+        )
+        assert torch.isfinite(result.float()).all() and result.abs().max().item() > 0
+        torch.testing.assert_close(result.float(), ref.to(result.dtype).float(), rtol=5e-2, atol=5e-2)

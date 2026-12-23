@@ -4,10 +4,13 @@
 
 """Prepared paged latent-cache writes and sparse attention with shared scratch."""
 
+from functools import partial
+
 import torch
 from b12x.attention import sparse_mla
 from b12x.preparation import PreparedCall, plan_from_handle
 
+from hyperflare_recipes.fixtures import sparse_mla as sparse_mla_fixtures
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
@@ -81,9 +84,9 @@ class PreparedSparseMLA:
     """Attend to caller-selected physical records and copy out before arena reuse.
 
     Recipes supply b12x geometry, paged storage, and device selection metadata.
-    Plans use b12x's fixed native configuration and participate in session
-    preparation and scratch finalization. Output storage must outlive this call;
-    scratch can be overwritten by the next serialized operator.
+    Plans participate in session preparation, autotuning over private finite
+    representative fixtures, and scratch finalization. Output storage must
+    outlive this call; scratch can be overwritten by the next serialized operator.
     """
 
     def __init__(self, query, cache, selected, cache_lengths, selected_lengths, output, *,
@@ -108,7 +111,19 @@ class PreparedSparseMLA:
             return PreparedCall(run=lambda: state.run(runtime, kv_cache=cache, attention_sink=attention_sink),
                                 owners=prime_owners(workspace, storage, runtime))
 
-        declare(session, (self.plan.request(name=name, prepare_call=prepare),))
+        benchmark_inputs = sparse_mla_fixtures.input_factory(
+            query, selected, cache_lengths, selected_lengths,
+            caps=caps, attention_sink=attention_sink, session=session,
+        )
+        declare(session, (self.plan.request(
+            name=name,
+            prepare_call=prepare,
+            benchmark_call=partial(
+                sparse_mla_fixtures.benchmark_call,
+                inputs=benchmark_inputs,
+                workspace=workspace,
+            ),
+        ),))
 
         def finalize():
             if self.output is None:
