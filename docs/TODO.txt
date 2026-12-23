@@ -952,3 +952,12 @@
     `tests/components/test_probability_mask_cuda.py` plus interleaved cold-DRAM
     A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
     exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of single-reader
+    staging/peer buffers in `hyperflare_recipes/components/interleaved_history.py`
+    (`_unpack`, `_unpack_direct_or_mrd`, `_twohop_hop2_or_unpack`, and
+    `_twohop_unpack_tail`) through Layer-3 `ignition export` and live multi-rank
+    `flare run CORE` serving, and verify
+    `tests/components/test_interleaved_history_cuda.py` plus interleaved cold-DRAM
+    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.

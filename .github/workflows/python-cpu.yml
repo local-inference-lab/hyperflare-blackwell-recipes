@@ -200,6 +200,7 @@ jobs:
             tests/components/test_vram_diet_main_allocs.py \
             tests/components/test_probability_mask.py \
             tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_interleaved_history.py \
             tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
