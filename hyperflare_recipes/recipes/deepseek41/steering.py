@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+from types import MappingProxyType
 
 import torch
 
@@ -91,6 +92,14 @@ class SteeringSidecar:
             layer_count=layer_count,
         )
         return cls(layers, digest)
+
+    def __getstate__(self) -> tuple[dict[int, LayerSteering], bytes]:
+        return dict(self.layers), self.sha256
+
+    def __setstate__(self, state: tuple[dict[int, LayerSteering], bytes]) -> None:
+        layers, sha256 = state
+        object.__setattr__(self, "layers", MappingProxyType(layers))
+        object.__setattr__(self, "sha256", sha256)
 
 
 def steer_attention(

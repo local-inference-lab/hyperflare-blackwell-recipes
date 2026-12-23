@@ -3,6 +3,7 @@
 
 """Compose reference target, draft and vision computation for Ignition capture."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -52,6 +53,7 @@ class ReferenceDeclaredWeights:
     draft_heads: tuple
     model: object
     scales: tuple
+    steering: object = None
 
 
 def declare_reference_weights(model):
@@ -74,14 +76,18 @@ def declare_reference_weights(model):
             seen_heads.add(id(head))
             derived_heads.append(head)
     derived_heads = tuple(derived_heads)
+    steering = getattr(model, "steering", None)
     roots = ReferenceDeclaredWeights(
         layers=tuple(model.experts.weights[f"layers.{i}.ffn"] for i in range(target_count)),
         draft_experts=tuple(model.experts.weights[f"mtp.{i}.ffn"] for i in range(draft_count)),
         draft_heads=derived_heads,
         model=model,
         scales=tuple(scales),
+        steering=steering,
     )
     components = ["model", "scales"]
+    if steering is not None:
+        components.append("steering")
     if draft_count:
         components.insert(0, "draft_experts")
     if derived_heads:
@@ -95,6 +101,22 @@ def declare_reference_weights(model):
     return declare_weights(roots, components=tuple(components), layers=("layers",), aliases=aliases)
 
 
+def _shared_expert_weights(parameters, layer_idx: int):
+    if isinstance(parameters, Mapping):
+        if layer_idx not in parameters:
+            raise ValueError(f"missing shared-expert weights for steered layer {layer_idx}")
+        return parameters[layer_idx]
+    shared_src = parameters.model.module.module[layer_idx + 1].experts.shared_experts[0]
+    return shared_src.linear1.weight, shared_src.linear2.weight
+
+
+def extract_steered_shared_experts(parameters, steering):
+    """Extract persistent shared-expert FP8 (gate_up, down) weights for steered layers."""
+    if steering is None:
+        return None
+    return {layer_idx: _shared_expert_weights(parameters, layer_idx) for layer_idx in steering.layers}
+
+
 @dataclass(frozen=True)
 class ReferenceExpertPreparation:
     modules: dict
@@ -105,7 +127,8 @@ class ReferenceExpertPreparation:
     @classmethod
     def load(cls, checkpoint, placements, *, target_rows, draft_rows=(), storage,
              kernel_cache, session, host_lane_clusters=4, dspark=True,
-             dynamic_mover=None, compute_sm_count=0, inline_csf=False):
+             dynamic_mover=None, compute_sm_count=0, inline_csf=False,
+             parameters=None, steering=None):
         """Load all target/draft experts into explicit tiers using bounded batches.
 
         The caller owns the native storage context and retains this preparation
@@ -134,10 +157,20 @@ class ReferenceExpertPreparation:
         if not target_rows or (dspark and not draft_rows):
             raise ValueError("reference preparation requires row capacities for every enabled expert group")
         device = torch.device("cuda", storage.device)
+        if steering is not None:
+            if parameters is None:
+                raise ValueError("steered SM103 preparation requires ordinary parameters for unfused shared experts")
+            invalid_layers = [idx for idx in steering.layers if not 0 <= idx < model.layers]
+            if invalid_layers:
+                raise ValueError(
+                    f"steering sidecar names layers outside model range 0..{model.layers - 1}: {invalid_layers}"
+                )
         workspaces, modules, owners = {}, {}, {}
         dynamic_layers = []
         for name in required:
             draft = name.startswith("mtp.")
+            layer_idx = int(name.split(".")[1])
+            unfuse_shared = (not draft) and (steering is not None) and (layer_idx in steering.layers)
             rows = tuple(draft_rows if draft else target_rows)
             placement = placements[name]
             experts = model.draft.experts if draft else model.text["n_routed_experts"]
@@ -147,7 +180,8 @@ class ReferenceExpertPreparation:
             physical_rows = experts if use_dynamic else placement.physical_rows
             geometry = MegaMoeGeometry(physical_rows, max(rows),
                 model.draft.top_k if draft else model.text["num_experts_per_tok"],
-                model.text["hidden_size"], model.text["moe_intermediate_size"], model.text["n_shared_experts"])
+                model.text["hidden_size"], model.text["moe_intermediate_size"],
+                0 if unfuse_shared else model.text["n_shared_experts"])
             if geometry not in workspaces:
                 workspaces[geometry] = MegaMoeWorkspace(geometry, device=device, kernel_cache=kernel_cache)
             ws = workspaces[geometry]
@@ -241,7 +275,7 @@ class ReferenceExpertPreparation:
                         for offset, canonical in enumerate(overlapped_hbm):
                             dst[n_pinned + offset].copy_(src_cpu[canonical_to_internal[canonical]].to(device))
                         dst[len(placement.hbm):].zero_()
-                    shared = pack_shared_fp8_planes(load_shared_fp8_planes(
+                    shared = None if unfuse_shared else pack_shared_fp8_planes(load_shared_fp8_planes(
                         loader, name + ".shared_experts",
                         hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                         block_size=tuple(model.quantization["weight_block_size"]),
@@ -273,7 +307,7 @@ class ReferenceExpertPreparation:
                         hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                         projection_names=("w1", "w3", "w2"),
                     )
-                    shared = pack_shared_fp8_planes(load_shared_fp8_planes(
+                    shared = None if unfuse_shared else pack_shared_fp8_planes(load_shared_fp8_planes(
                         loader, name + ".shared_experts",
                         hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                         block_size=tuple(model.quantization["weight_block_size"]),
@@ -294,16 +328,27 @@ class ReferenceExpertPreparation:
                     layout = MegaMoeLayerLayout(ws, placement.host, placement.hbm,
                                                 storage, host_lane_clusters)
                     weights = layout.load(loader, (f"{name}.experts.{i}" for i in range(experts)),
-                        shared_prefix=name + ".shared_experts", block_size=tuple(model.quantization["weight_block_size"]),
+                        shared_prefix=None if unfuse_shared else name + ".shared_experts",
+                        block_size=tuple(model.quantization["weight_block_size"]),
                         projection_names=("w1", "w3", "w2"), name=name)
                 weight = loader.load_tensor(name + ".gate.weight")
                 bias = loader.load_tensor(name + ".gate.bias")
                 image_bias = loader.load_tensor(name + ".gate.bias_vl") if model.vision is not None else None
+            shared_gate_up = shared_down = layer_steering = None
+            if unfuse_shared:
+                from deepinfer.model_executor.layers.linear import ReplicatedLinear
+
+                w1, w2 = _shared_expert_weights(parameters, layer_idx)
+                shared_gate_up = ReplicatedLinear(w1.shape[1], w1.shape[0], weight=w1)
+                shared_down = ReplicatedLinear(w2.shape[1], w2.shape[0], weight=w2)
+                layer_steering = steering.layers[layer_idx]
             owners[name] = weights
             modules[name] = ReferenceExperts.prepare(weights, rows, weight=weight, bias=bias, image_bias=image_bias,
                 scaling=model.text["routed_scaling_factor"], scoring_func=model.text["scoring_func"],
                 clamp=model.text["swiglu_limit"], session=session, name=name,
-                compute_sm_count=compute_sm_count)
+                compute_sm_count=compute_sm_count,
+                shared_gate_up_proj=shared_gate_up, shared_down_proj=shared_down,
+                steering=layer_steering)
             if modules[name].placement.data_ptr() != weights.expert_map.data_ptr():
                 raise RuntimeError(f"reference router placement lost its tier mapping alias: {name}")
         mover = None
@@ -514,6 +559,7 @@ class ReferenceModel(nn.Module):
         self.draft_head = None
         self.target_head = None
         self.markov_head = None
+        self.steering = None
         cfg = AttrDict(parameters.config.gpt, runtime_max_model_len=context,
             max_num_seqs=request_capacity, max_num_batched_tokens=max(prefill_tokens, verification_tokens),
             max_num_decoding_tokens=verification_tokens, max_num_prefilling_tokens=prefill_tokens,
@@ -699,6 +745,11 @@ class ReferenceModel(nn.Module):
                 layer.self_attn, small_target, session=session,
                 name=f"layers.{index}.attn.wv", kernel_cache=kernel_cache,
             )
+            if small_target and getattr(layer.mlp, "shared_gate_up_proj", None) is not None:
+                wrap_linear(layer.mlp, "shared_gate_up_proj", small_target,
+                            f"layers.{index}.shared_gate_up", pre_swizzled_input=False, bf16_input=True)
+                wrap_linear(layer.mlp, "shared_down_proj", small_target,
+                            f"layers.{index}.shared_down", pre_swizzled_input=False, bf16_input=False)
             if layer.engram is not None and small_target:
                 proj = getattr(layer.engram, "fused_kv_projection", None)
                 if hasattr(proj, "bind_low_latency_fp8"):
@@ -910,6 +961,21 @@ class ReferenceModel(nn.Module):
                         layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
         return tuple(resources)
 
+    def bind_steering(self, steering):
+        """Wrap V4Attention.forward on steered layers after SM103 decode optimizations."""
+        self.steering = steering
+        if steering is None:
+            return
+        num_layers = len(self.model.layers)
+        for index, layer_steering in steering.layers.items():
+            if not 0 <= index < num_layers:
+                raise ValueError(f"steering layer index {index} out of range for {num_layers} layers")
+            attn = self.model.layers[index].self_attn
+            inner = attn.__dict__.get("forward")
+            if isinstance(inner, _SteeredAttentionForward):
+                raise ValueError(f"attention steering is already bound on layer {index}")
+            attn.forward = _SteeredAttentionForward(attn, layer_steering, inner=inner)
+
     def __setstate__(self, state):
         super().__setstate__(state)
         _restore_reference_process_globals(getattr(self, "_compute_sm_count", 0))
@@ -1043,3 +1109,26 @@ class _BoundMegaDecodeAttention:
                     prefetch_t0=attn.wv_weight, prefetch_t1=attn.out_proj.weight,
                 )
         return type(attn)._decode_attention(attn, q_b, kv_ca_index, kv_swa_index, kv_cache, input_metadata)
+
+
+class _SteeredAttentionForward:
+    """Picklable V4Attention.forward wrapper applying per-token directional steering."""
+
+    def __init__(self, attn, steering, inner=None):
+        self.attn = attn
+        self.steering = steering
+        self.inner = inner
+
+    def __call__(self, *args, **kwargs):
+        from .reference_metadata import resolve_token_steering_scale
+        from .steering import steer_attention
+
+        if self.inner is not None:
+            output = self.inner(*args, **kwargs)
+        else:
+            output = type(self.attn).forward(self.attn, *args, **kwargs)
+        input_metadata = kwargs["input_metadata"] if "input_metadata" in kwargs else args[2]
+        scale = resolve_token_steering_scale(input_metadata)
+        if scale is None:
+            raise ValueError("steering-enabled reference layer requires per-token scale")
+        return steer_attention(output, self.steering, scale)

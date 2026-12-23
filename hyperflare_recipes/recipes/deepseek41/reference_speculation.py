@@ -200,6 +200,11 @@ class ReferenceSpeculation:
 
         b, state, width = self.batch.inputs, self.batch.requests, self.width
         depth = width - 1
+        steering_scales = (
+            getattr(b, "steering_scales", None)
+            if getattr(self.batch, "_has_steering", False)
+            else None
+        )
         if self.prefix_limits is not None:
             b.query_lengths[:self.rows].copy_(self.prefix_limits[:self.rows])
         validation, present = self.batch.validate()
@@ -216,7 +221,8 @@ class ReferenceSpeculation:
         if depth:
             offered = Metadata.pack(first.starts, limits, first.state_rows, first.page_table,
                 candidates, b.live_rows, token_capacity=self.rows * width,
-                sample_count=self.rows * width, max_query_tokens=width)
+                sample_count=self.rows * width, max_query_tokens=width,
+                steering_scales=steering_scales)
             saved = self.transaction.begin(offered)
             previous = replace(first, positions=torch.where(first.positions >= 0, first.positions - 1, -1))
             reference = self.metadata(previous)
@@ -313,7 +319,8 @@ class ReferenceSpeculation:
                                  if self.use_tile_masses else None)
         packed = Metadata.pack(first.starts, limits, first.state_rows, first.page_table,
             candidates, b.live_rows, token_capacity=self.target_tokens,
-            sample_count=self.rows * width, max_query_tokens=width)
+            sample_count=self.rows * width, max_query_tokens=width,
+            steering_scales=steering_scales)
         prepared = self.history(packed)
         target_hidden = self.model(self.caches, self.metadata(packed, ngram_token_ids=prepared.ngrams)).hidden_states
         sampled_hidden = target_hidden[packed.sample_indices].view(self.rows, width, -1)

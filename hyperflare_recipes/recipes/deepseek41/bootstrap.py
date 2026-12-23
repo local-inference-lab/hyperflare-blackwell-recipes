@@ -587,8 +587,6 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
-            if self.steering_sidecar is not None:
-                raise ValueError("reference SM103 preparation does not support --steering-sidecar")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -1406,9 +1404,10 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     from .reference_checkpoint import ReferenceCheckpoint
     from .reference_engram import ReferenceEngramDelivery
     from .reference_model import (
-        ReferenceExpertPreparation, ReferenceModel, reference_yoco_keep_tokens,
+        ReferenceExpertPreparation, ReferenceModel, extract_steered_shared_experts, reference_yoco_keep_tokens,
     )
     from .reference_parameters import ReferenceParameters
+    from .steering import SteeringSidecar
 
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
@@ -1451,10 +1450,27 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     target_rows = tuple(sorted(target_row_set))
     draft_rows = tuple(sorted({batch * (width - 1) for batch, width, _ in config.packed_speculative_depth_shapes}))
 
-    identity = hashlib.sha256(json.dumps({"config": json.loads((metadata_path / "config.json").read_text()),
-        "headers": [s.header_sha256 for s in checkpoint.source.shards], "world_size": 1,
+    before_weights = allocated_tensor_bytes(device)
+    steering = (
+        None
+        if config.steering_sidecar is None
+        else SteeringSidecar.load(
+            config.steering_sidecar,
+            device,
+            hidden_size=int(model_config.text["hidden_size"]),
+            layer_count=model_config.layers,
+        )
+    )
+    identity_payload = {
+        "config": json.loads((metadata_path / "config.json").read_text()),
+        "headers": [s.header_sha256 for s in checkpoint.source.shards],
+        "world_size": 1,
         "contract": "deepseek41.reference-sm103.v2",
-        "sm103": config.sm103.to_dict()}, sort_keys=True).encode()).hexdigest()
+        "sm103": config.sm103.to_dict(),
+    }
+    if steering is not None:
+        identity_payload["steering_sidecar_sha256"] = steering.sha256.hex()
+    identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
     session = RecordedPreparationSession(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
         tuning_replica=config.tuning_replica, native_dense_activations=config.native_dense_activations,
@@ -1463,7 +1479,6 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         coordinator=None, headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
 
-    before_weights = allocated_tensor_bytes(device)
     with phase(progress, "Load reference model and tiered experts"):
         compute_sm_count = 0
         if config.sm103.dynamic_mover is not None:
@@ -1492,6 +1507,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
             context=config.context, request_capacity=config.request_capacity,
             prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
             yoco_keep_tokens=yoco_keep_tokens)
+        steered_shared = extract_steered_shared_experts(parameters, steering)
         del parameters
         gc.collect()
         release_unused()
@@ -1510,7 +1526,9 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 kernel_cache=config.kernel_cache, session=session,
                 host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
                 dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
-                inline_csf=config.sm103.inline_csf)
+                inline_csf=config.sm103.inline_csf,
+                parameters=steered_shared, steering=steering)
+            del steered_shared
             model.attach_experts(experts)
         gc.collect()
         release_unused()
@@ -1524,13 +1542,13 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         snapshot_name=snapshot.name, identity=identity, session=session, core_storage=core_storage,
         sequence=sequence, frame=frame, weights_bytes=weights_bytes, tier_bytes=tier_bytes,
         has_vision=model_config.vision is not None, progress=progress,
-        compute_sm_count=compute_sm_count)
+        compute_sm_count=compute_sm_count, steering=steering)
 
 
 def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot_name, identity,
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
-                                       compute_sm_count=0):
+                                       compute_sm_count=0, steering=None):
     from hyperflare_recipes.components.speculation import SpeculativeRngState
     from ignition.preparation.tensor_metadata import record_numeric_tensor
     from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
@@ -1574,6 +1592,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         target_rows=target_small_rows, draft_rows=draft_small_rows,
         kernel_cache=config.kernel_cache, session=session,
         stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count)
+    model.bind_steering(steering)
+    has_steering = steering is not None
     with phase(progress, "Allocate reference model state"):
         verification_width = max(config.speculative_widths) if dspark_loaded else 1
         geometry = ReferenceCacheLayout.from_config(model.cfg, verification_width=verification_width,
@@ -1601,7 +1621,9 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         session.register_scratch(arena)
         history = ReferenceEngramHistory.from_config(pool.reserved_region("engram_history"), model.cfg)
         requests = DeviceRequestState.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
-        inputs = BatchInputs.allocate(max(config.prefill_chunk_size, slots), blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(
+            max(config.prefill_chunk_size, slots), blocks, device, capacity=slots, steering=has_steering,
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate(
@@ -1725,7 +1747,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     for graph_kind, terminal in variants:
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        batch_op = PreparedBatch(inputs, requests, Metadata.allocate(capacity, rows, blocks, device),
+                        batch_op = PreparedBatch(
+                            inputs, requests, Metadata.allocate(capacity, rows, blocks, device, steering=has_steering),
                             mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill
@@ -1759,7 +1782,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 packed_inputs += ("speculative_prefix_limits",)
             for batch, _ in reversed(config.speculative_shapes):
                 name = f"speculative{batch}x1"
-                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                batch_op = PreparedBatch(
+                    inputs, requests, Metadata.allocate(batch, batch, blocks, device, steering=has_steering),
                     mode="decode", shard=shard, pool=pool, verification_width=1)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
@@ -1769,7 +1793,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     key=lambda shape: (shape[2], shape[0], shape[1]), reverse=True):
                 depth = logical_width - 1
                 name = f"packed-speculative{batch}x{logical_width}-drafts{depth}-tokens{packed_tokens}"
-                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                batch_op = PreparedBatch(
+                    inputs, requests, Metadata.allocate(batch, batch, blocks, device, steering=has_steering),
                     mode="decode", shard=shard, pool=pool, verification_width=logical_width)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
@@ -1788,6 +1813,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         draft_excluded = (tuple(f"layer{model.cfg.num_hidden_layers + i}.window"
                                 for i in range(len(model.draft.layers)))
                           if model.draft is not None else ())
@@ -1797,7 +1823,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 name = f"resume{capacity}" + suffix
                 forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -1976,7 +2002,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "model_contract": prepare_contract(signatures, buffers, pool,
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
-            embedding_tables=range(delivery.num_tables))}
+            embedding_tables=range(delivery.num_tables),
+            steering=has_steering)}
     staging_estimate = 0
     if config.sm103 is not None and config.sm103.prefill_staging is not None:
         from types import SimpleNamespace
@@ -2042,7 +2069,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         resources=(model, experts, experts.mover, delivery, history, pool, requests, inputs, admission, commands,
             forwards, compiled, stream, graph_pool, session, h24_split_arrive, rng, proposal_generation, proposal_offset,
             confidence, vision_state, vision_inputs, vision_prefill, feature_pool,
-            *sm103_decode_resources),
+            *sm103_decode_resources, steering),
         close_resources=(),
         **worker_kwargs)
     if experts.mover is not None:

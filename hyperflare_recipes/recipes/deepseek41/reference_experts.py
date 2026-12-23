@@ -39,6 +39,31 @@ def _gate_fake(source, weight, bias, image_bias, valid, image_mask, placement, c
     pass
 
 
+@torch.library.custom_op("flare::shared_swiglu_cast_fp8", mutates_args=())
+def _shared_swiglu_cast_fp8(x: torch.Tensor, clamp: float) -> tuple[torch.Tensor, torch.Tensor]:
+    from deepinfer.model_executor.layers.linear import get_fp8_cast_params
+    from tile_kernels.quant import swiglu_forward_and_per_token_cast
+
+    return swiglu_forward_and_per_token_cast(x, **get_fp8_cast_params(), clamp_value=clamp)
+
+
+@_shared_swiglu_cast_fp8.register_fake
+def _shared_swiglu_cast_fp8_fake(x: torch.Tensor, clamp: float):
+    from deepinfer.model_executor.layers.linear import get_fp8_casting_granularity
+    from tile_kernels.quant.common import alloc_scaling_factors, cast_epilogue, get_cast_output_config
+
+    out_shape = (*x.shape[:-1], x.shape[-1] // 2)
+    cfg = get_cast_output_config(
+        "e4m3",
+        (1, get_fp8_casting_granularity()),
+        use_tma_aligned_col_major_sf=True,
+        round_sf=True,
+        use_packed_ue8m0=True,
+    )
+    scales = cast_epilogue(alloc_scaling_factors(out_shape, cfg, x.device), cfg)
+    return torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=x.device), scales
+
+
 class ReferenceExperts(nn.Module):
     """Reference MoE composition with a prepared operation for each row capacity.
 
@@ -50,7 +75,8 @@ class ReferenceExperts(nn.Module):
 
     @classmethod
     def prepare(cls, weights, rows, *, weight, bias, image_bias, scaling,
-                scoring_func, clamp, session, name, compute_sm_count=0):
+                scoring_func, clamp, session, name, compute_sm_count=0,
+                shared_gate_up_proj=None, shared_down_proj=None, steering=None):
         """Declare row variants over one layer's residency-owned weight planes."""
         from hyperflare_recipes.components.megamoe import PreparedMegaMoe
 
@@ -74,10 +100,13 @@ class ReferenceExperts(nn.Module):
             compute_sm_count=compute_sm_count,
             csf_scales=csf_scales, csf_desc=csf_desc, csf_control=csf_control) for row in rows}
         return cls(operations, weight=weight, bias=bias, image_bias=image_bias,
-                   placement=weights.expert_map.reshape(-1, 1), scaling=scaling, scoring_func=scoring_func)
+                   placement=weights.expert_map.reshape(-1, 1), scaling=scaling, scoring_func=scoring_func,
+                   clamp=clamp, shared_gate_up_proj=shared_gate_up_proj,
+                   shared_down_proj=shared_down_proj, steering=steering)
 
     def __init__(self, operations, *, weight, bias, image_bias, placement, scaling,
-                 scoring_func):
+                 scoring_func, clamp=None, shared_gate_up_proj=None, shared_down_proj=None,
+                 steering=None):
         super().__init__()
         self.operations = dict(operations)
         if not self.operations:
@@ -121,9 +150,24 @@ class ReferenceExperts(nn.Module):
             if tensor is not None:
                 record_numeric_tensor(tensor)
         self.scaling = float(scaling)
+        self.clamp = None if clamp is None else float(clamp)
+        self.shared_gate_up_proj = shared_gate_up_proj
+        self.shared_down_proj = shared_down_proj
+        self.steering = steering
+        if (shared_gate_up_proj is None) != (shared_down_proj is None):
+            raise ValueError("unfused shared expert requires both gate_up and down projections")
+        if shared_gate_up_proj is not None and (
+            self.clamp is None or not math.isfinite(self.clamp) or self.clamp <= 0
+        ):
+            raise ValueError("unfused shared expert requires a finite positive swiglu clamp")
+        if steering is not None and shared_gate_up_proj is None:
+            raise ValueError("reference expert steering requires unfused shared-expert projections")
+        if shared_gate_up_proj is not None and g.shared_experts != 0:
+            raise ValueError("unfused shared expert requires MegaMoE geometry with shared_experts=0")
         self._sm103_router_handles = {}
         self._sm103_router_part_buf = None
         self._sm103_aux_stream = 0
+        self._mhc_seam_overlap_rows = frozenset()
 
     def bind_sm103_aux_stream(self, aux_stream_handle: int) -> None:
         """Bind an auxiliary CUDA stream handle to offload predictor scoring behind MegaMoE."""
@@ -180,6 +224,12 @@ class ReferenceExperts(nn.Module):
             extra_sf_layout="mega_moe")
         if shared_sf is not None:
             kwargs.update(extra_sf_out=shared_sf, extra_sf_block_m=block_m)
+        elif num_tokens not in getattr(self, "_mhc_seam_overlap_rows", ()):
+            shared_rows = ((num_tokens + 127) // 128) * 128
+            dummy_shared_sf = torch.empty(
+                (x.shape[1] // 128, shared_rows), dtype=torch.int32, device=x.device
+            ).mT[:num_tokens]
+            kwargs.update(extra_sf_out=dummy_shared_sf, extra_sf_block_m=128)
         return kwargs
 
     def forward(self, hidden_states, hidden_states_bf16, input_metadata, *, expert_stage=None):
@@ -209,10 +259,25 @@ class ReferenceExperts(nn.Module):
             pb = getattr(op.host_tier, "predictor_binding", None)
             if pb is not None:
                 _predict_only_op(ids, op.live_slot_map, pb.queue_header, op.plan.handle, self._sm103_aux_stream)
-            return op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage, layer_entered=True)
-        self._run_gate(hidden_states_bf16, input_metadata.valid_token_mask,
-                       image_mask, ids, probabilities)
-        return op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage)
+            routed_out = op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage, layer_entered=True)
+        else:
+            self._run_gate(hidden_states_bf16, input_metadata.valid_token_mask,
+                           image_mask, ids, probabilities)
+            routed_out = op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage)
+        if self.shared_gate_up_proj is None:
+            return routed_out
+        from .reference_metadata import resolve_token_steering_scale
+        from .steering import steer_shared_expert
+
+        gate_up = self.shared_gate_up_proj(hidden_states_bf16)
+        down_in = _shared_swiglu_cast_fp8(gate_up, self.clamp)
+        shared_out = self.shared_down_proj(down_in)
+        if self.steering is not None:
+            scale = resolve_token_steering_scale(input_metadata)
+            if scale is None:
+                raise ValueError("steering-enabled reference layer requires per-token scale")
+            shared_out = steer_shared_expert(shared_out, self.steering, scale)
+        return routed_out + shared_out
 
 
 declare_module_buffers(f"{ReferenceExperts.__module__}.{ReferenceExperts.__qualname__}",

@@ -10,6 +10,16 @@ with explicit inactive write destinations for Flare's padded graph capacities.
 import torch
 
 
+def resolve_token_steering_scale(input_metadata):
+    """Return [total_q, 1] steering scale, selecting compacted YOCO suffix on consumer layers."""
+    consumer_scale = getattr(input_metadata, "_yoco_consumer_steering_scale", None)
+    if (getattr(input_metadata, "is_prompt", False)
+            and consumer_scale is not None
+            and getattr(input_metadata, "total_q", None) == consumer_scale.shape[0]):
+        return consumer_scale
+    return getattr(input_metadata, "steering_scale", None)
+
+
 class ReferenceDecodeMetadata:
     """Bind request positions and page tables to the reference attention inputs.
 
@@ -84,6 +94,7 @@ class ReferenceDecodeMetadata:
             kv_swa_index_offset_len=swa_index, positions_c=positions_c,
             slot_mapping_store_ca=stores, kv_ca_index_offset_len=dense, klen=klen)
         result.valid_token_count = valid.sum(dtype=torch.int32).reshape(1)
+        result.steering_scale = getattr(source, "steering_scale", None)
         return result
 
 
@@ -189,7 +200,9 @@ class ReferencePrefillMetadata:
             if ratio in self.sparse_ratios:
                 ks[key] = torch.zeros_like(visible)
                 ke[key] = visible
+        steering_scale = getattr(source, "steering_scale", None)
         yoco_kwargs = {}
+        consumer_steering_scale = None
         if self.yoco_keep_tokens is not None and tokens > self.yoco_keep_tokens:
             keep = self.yoco_keep_tokens
             kept = length.clamp(0, keep)
@@ -230,6 +243,12 @@ class ReferencePrefillMetadata:
                 yoco_consumer_kv_ca_index_offset_len=dense_c,
                 yoco_consumer_slot_mapping_store_swa=swa_store_c,
             )
+            if steering_scale is not None:
+                consumer_steering_scale = torch.where(
+                    valid_c[:, None],
+                    steering_scale[j_c.long().clamp(0, tokens - 1)],
+                    0.0,
+                )
         result = InputMetadataV4VL(is_prompt=True,
             input_ids=torch.where(valid, source.token_ids, 0).int(), positions=position,
             valid_token_mask=valid, ngram_token_ids=ngram_token_ids, images_seq_mask=images_seq_mask,
@@ -242,4 +261,7 @@ class ReferencePrefillMetadata:
             load_segments_ca=loads, total_k_compressed=totals,
             kv_ca_index_offset_len=dense, ks=ks, ke=ke, **yoco_kwargs)
         result.valid_token_count = valid.sum(dtype=torch.int32).reshape(1)
+        result.steering_scale = steering_scale
+        if consumer_steering_scale is not None:
+            result._yoco_consumer_steering_scale = consumer_steering_scale
         return result

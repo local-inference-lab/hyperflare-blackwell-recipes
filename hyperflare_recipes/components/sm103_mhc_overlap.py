@@ -983,6 +983,8 @@ def bind_mhc_overlap_layer(
                 kernel_cache=kernel_cache, aux_handle=aux_handle,
             )
 
+    if hasattr(layer.mlp, "fused_norm_cast_kwargs"):
+        layer.mlp._mhc_seam_overlap_rows = frozenset(ffn_plans)
     layer.attn_norm_forward = _OverlappedAttnNorm(layer, attn_plans, aux_handle)
     layer.ffn_norm_forward = _OverlappedFFNNorm(layer, ffn_plans, aux_handle)
     if attn_plans and getattr(layer, "dflash_input_index", None) is not None:

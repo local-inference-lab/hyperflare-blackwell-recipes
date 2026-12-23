@@ -103,8 +103,23 @@ class DynamicExpertMoverConfig:
             raise ValueError("dynamic_mover requires at least one spare HBM slot")
         if self.queue_capacity < 16 or (self.queue_capacity & (self.queue_capacity - 1)) != 0:
             raise ValueError("dynamic_mover queue_capacity must be a power of two >= 16")
-        # Delegate predictor parameter validation to PredictorConfig to avoid duplicating range checks.
-        self.predictor_config()
+        # Validate inline predictor bounds locally so SM103Config.load() stays torch-free during planning.
+        if not 0 <= self.decay_shift < 31:
+            raise ValueError("decay_shift must be in [0, 30]")
+        if self.promote_threshold <= 0:
+            raise ValueError("promote_threshold must be positive")
+        if not 0 <= self.min_age_steps < (1 << 31):
+            raise ValueError("min_age_steps must be in [0, 2**31 - 1]")
+        if self.interval_steps < 1:
+            raise ValueError("interval_steps must be at least 1")
+        if self.cooldown_steps < 1:
+            raise ValueError("cooldown_steps must be at least 1")
+        if not 0 <= self.max_enqueues <= 4:
+            raise ValueError("max_enqueues must be in [0, 4]")
+        if self.max_predict_rows < 1:
+            raise ValueError("max_predict_rows must be positive")
+        if not 0 <= self.max_score_multiplier <= 1024:
+            raise ValueError("max_score_multiplier must be in [0, 1024]")
 
     def predictor_config(self):
         from hyperflare_recipes.components.sm103_expert_mover import PredictorConfig

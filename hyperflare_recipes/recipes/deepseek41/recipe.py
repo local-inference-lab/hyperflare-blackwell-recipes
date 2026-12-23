@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -36,8 +37,61 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
-from .tp3_policy import DeepSeek41TP3Policy
+from .config import (
+    DFLY2_ALLOW_PATTERNS,
+    DFLY2_DRAFT_DIRECTORY,
+    DFLY2_REPOSITORY,
+    DFLY2_REVISION,
+    ModelConfig,
+    QUALIFIED_ENCODER_SCHEDULE,
+    TEXT_GEOMETRY,
+    replicated_attention_bytes,
+)
+from .tp3_policy import DeepSeek41TP3Policy, EMBED_TOKENS_BYTES
+
+
+_DS41_EXPERT_ELEMENTS = 3 * TEXT_GEOMETRY["hidden_size"] * TEXT_GEOMETRY["moe_intermediate_size"]
+_DS41_EXPERT_BYTES = _DS41_EXPERT_ELEMENTS // 2 + _DS41_EXPERT_ELEMENTS // 32
+_DS41_TARGET_ROUTED_EXPERT_BYTES = (
+    TEXT_GEOMETRY["num_hidden_layers"] * TEXT_GEOMETRY["n_routed_experts"] * _DS41_EXPERT_BYTES
+)
+_DS41_DRAFT_ROUTED_EXPERT_BYTES = 3 * 128 * _DS41_EXPERT_BYTES
+_SM103_PLANNING_MODEL = ModelConfig(
+    {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "compress_ratios": [*QUALIFIED_ENCODER_SCHEDULE["compress_ratios"], 0, 0, 0],
+        "num_nextn_predict_layers": 3,
+        "dspark_block_size": 8,
+        "dspark_noise_token_id": 1,
+        "dspark_target_layer_ids": (2, 10, 20),
+        "dspark_markov_rank": 256,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": 3,
+    },
+    {},
+)
+
+
+@lru_cache(maxsize=32)
+def _load_sm103_preparation_cached(resolved: str, ino: int, mtime_ns: int, size: int):
+    del ino, mtime_ns, size
+    from .sm103 import SM103Config
+
+    return SM103Config.load(resolved)
+
+
+def _load_sm103_preparation(path: str | Path):
+    """Validate and load an SM103 reference placement JSON without importing torch."""
+    expanded = Path(path).expanduser()
+    if not expanded.is_file():
+        raise UsageError(f"--sm103-preparation file does not exist: {expanded}")
+    try:
+        resolved = expanded.resolve(strict=True)
+        stat = resolved.stat()
+        return _load_sm103_preparation_cached(str(resolved), stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"--sm103-preparation: {exc}") from exc
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
@@ -136,14 +190,36 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
 
 @dataclass(frozen=True)
 class _DeepSeek41ScaleCompressionParameters(ExpertScaleCompressionParameters):
-    """Clear the implicit CSF default only when the checkpoint declares no scale-compressed encoding (EXL3)."""
+    """Clear the implicit CSF default for EXL3 checkpoints (no compressed encoding) or SM103 preparation."""
+
+    @staticmethod
+    def _is_sm103_preparation(context: ParameterContext) -> bool:
+        return context.root is not None and getattr(context.root, "sm103_preparation", None) is not None
 
     def is_implicit_default(self, context: ParameterContext) -> bool:
-        return (
-            super().is_implicit_default(context)
-            and context.checkpoint is not None
-            and not context.checkpoint.scale_compressed_device_bytes
-        )
+        if not super().is_implicit_default(context):
+            return False
+        if self._is_sm103_preparation(context):
+            return True
+        return context.checkpoint is not None and not context.checkpoint.scale_compressed_device_bytes
+
+    def effective_encoding(self, context: ParameterContext) -> str | None:
+        if self.encoding is None:
+            return None
+        if self.is_implicit_default(context) and self._is_sm103_preparation(context):
+            return None
+        return super().effective_encoding(context)
+
+    def resolve(self, args: Any, configuration: Any, alias: str,
+                context: ParameterContext) -> ExpertScaleCompressionParameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        if (
+            resolved.encoding is not None
+            and resolved.is_implicit_default(context)
+            and self._is_sm103_preparation(context)
+        ):
+            return replace(resolved, encoding=None, implicit_default=False)
+        return resolved
 
 
 @dataclass(frozen=True)
@@ -214,6 +290,16 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+    sm103_preparation: str | None = param(
+        None,
+        flag="--sm103-preparation",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to an SM103 single-GPU reference placement JSON configuration",
+        status_label=lambda v: f"SM103 preparation ({Path(v).name})" if v else None,
     )
     packed_prefill: bool = param(
         False,
@@ -308,6 +394,20 @@ class DeepSeek41Parameters(RecipeParameters):
         """Return whether ``gpus`` is Ignition auto-selection probing one device (replicated or TP=1)."""
         return bool(gpus) and len({gpu.index for gpu in gpus}) == 1
 
+    def _effective_parameters(self, context: ParameterContext | None = None) -> DeepSeek41Parameters:
+        if self.sm103_preparation is not None and self.expert_scale_compression.encoding is not None:
+            ctx = ParameterContext(root=self) if context is None else replace(context, root=self)
+            if self.expert_scale_compression.is_implicit_default(ctx):
+                return replace(
+                    self,
+                    expert_scale_compression=replace(
+                        self.expert_scale_compression,
+                        encoding=None,
+                        implicit_default=False,
+                    ),
+                )
+        return self
+
     def resolve_policy(
         self,
         context: ParameterContext | None = None,
@@ -322,7 +422,9 @@ class DeepSeek41Parameters(RecipeParameters):
             context.world_size if context is not None and context.world_size is not None else 4
         )
         gpus = () if context is None else tuple(context.gpus or ())
-        is_sm103 = bool(gpus and all(gpu.capability == (10, 3) for gpu in gpus))
+        is_sm103 = self.sm103_preparation is not None or bool(
+            gpus and all(gpu.capability == (10, 3) for gpu in gpus)
+        )
         resolved_sm121 = (
             bool(gpus and all(gpu.capability == (12, 1) for gpu in gpus))
             if is_sm121 is None
@@ -376,6 +478,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.sm103_preparation is not None:
+            return (1,) if 1 in sizes else ()
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
@@ -429,6 +533,56 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        ctx = replace(context, root=self)
+        if self.sm103_preparation is not None:
+            sm103 = _load_sm103_preparation(self.sm103_preparation)
+            if self.multi_host:
+                raise UsageError("--sm103-preparation requires one local GPU and does not support multi-host preparation")
+            if context.world_size not in (None, 1) or self.tensor_parallel not in (None, 1):
+                got = context.world_size if context.world_size not in (None, 1) else self.tensor_parallel
+                raise UsageError(f"--sm103-preparation requires single-GPU TP1 (got TP{got})")
+            if any(gpu.capability != (10, 3) for gpu in context.gpus):
+                raise UsageError("--sm103-preparation requires SM103 GPUs")
+            if _is_exl3_checkpoint(context.checkpoint):
+                raise UsageError("DeepSeek V4.1 EXL3 checkpoints are not supported with --sm103-preparation")
+            if _trellismx_sidecar_bytes(context.checkpoint) is not None:
+                raise UsageError("DeepSeek V4.1 TrellisMX sidecars are not supported with --sm103-preparation")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported with --sm103-preparation")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError("--offload-extents-dir is not supported with --sm103-preparation")
+            if self.row_shard_prefill or self.row_shard_attention:
+                raise UsageError("--row-shard-prefill is not supported with --sm103-preparation")
+            if self.packed_prefill:
+                raise UsageError("--packed-prefill is not supported with --sm103-preparation")
+            if self.vocabulary_parallel_sampling:
+                raise UsageError("--vocabulary-parallel-sampling is not supported with --sm103-preparation")
+            if self.prompt_logprobs and self.prompt_logprobs.enabled:
+                raise UsageError("--prompt-logprobs is not supported with --sm103-preparation")
+            if self.speculation is not None and self.speculation.method == "dfly2":
+                raise UsageError("--speculative-method dfly2 is not supported with --sm103-preparation")
+            if self.draft_quantization.markov_head_quantization == "nvfp4":
+                raise UsageError(
+                    "--markov-head-quantization nvfp4 is not supported with --sm103-preparation;"
+                    " reference SM103 supports None or 'fp8'"
+                )
+            effective_scale = self.expert_scale_compression.effective_encoding(ctx)
+            if effective_scale is not None:
+                raise UsageError(
+                    f"--expert-scale-compression {effective_scale} is not supported with --sm103-preparation;"
+                    " SM103 MegaMoE requires expanded native expert scales"
+                )
+            if sm103.prefill_staging is not None and sm103.prefill_staging.min_rows > self.prefill_chunk:
+                raise UsageError(
+                    f"--sm103-preparation: prefill_staging.min_rows ({sm103.prefill_staging.min_rows})"
+                    f" exceeds --prefill-chunk-size ({self.prefill_chunk})"
+                )
+            has_draft = self.speculation is not None and self.speculation.draft_tokens > 0
+            try:
+                sm103.validate_model(_SM103_PLANNING_MODEL, dspark=has_draft)
+                sm103.staging_bytes(_SM103_PLANNING_MODEL)
+            except ValueError as exc:
+                raise UsageError(f"--sm103-preparation: {exc}") from exc
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
@@ -478,8 +632,6 @@ class DeepSeek41Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -642,7 +794,37 @@ class DeepSeek41Parameters(RecipeParameters):
             return max(0, headroom_bytes - planning.HEADROOM_BYTES)
         return headroom_bytes
 
+    def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
+        context_tokens = super().adjust_context(context_tokens, context)
+        if self.sm103_preparation is not None:
+            sm103 = _load_sm103_preparation(self.sm103_preparation)
+            if sm103.context is not None:
+                return sm103.context
+        return context_tokens
+
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.sm103_preparation is not None and context.world_size == 1:
+            from .sm103 import _reference_cache_costs
+
+            sm103 = _load_sm103_preparation(self.sm103_preparation)
+            has_draft = self.speculation is not None and self.speculation.draft_tokens > 0
+            width = (self.speculation.draft_tokens + 1) if has_draft else 1
+            page_tokens = context.recipe.page_tokens if context.recipe is not None else 128
+            try:
+                staging = sm103.staging_bytes(_SM103_PLANNING_MODEL)
+            except ValueError as exc:
+                raise UsageError(f"--sm103-preparation: {exc}") from exc
+            row_bytes, page_bytes = _reference_cache_costs(
+                _SM103_PLANNING_MODEL,
+                verification_width=width,
+                dspark=has_draft,
+                page_tokens=page_tokens,
+            )
+            return RankCosts(
+                state_row_bytes=row_bytes,
+                page_bytes=page_bytes,
+                graph_bytes=(8 << 30) + staging,
+            )
         if (
             self.speculation is not None
             and self.speculation.method == "dspark"
@@ -662,6 +844,22 @@ class DeepSeek41Parameters(RecipeParameters):
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if self.sm103_preparation is not None and context.world_size == 1:
+            sm103 = _load_sm103_preparation(self.sm103_preparation)
+            has_draft = self.speculation is not None and self.speculation.draft_tokens > 0
+            try:
+                tier = sm103.expert_bytes(_SM103_PLANNING_MODEL, dspark=has_draft)
+            except ValueError as exc:
+                raise UsageError(f"--sm103-preparation: {exc}") from exc
+            checkpoint = context.checkpoint
+            base_device = checkpoint.device_bytes if checkpoint is not None else RECIPE.checkpoints[0].device_bytes
+            base_draft = checkpoint.draft_bytes if checkpoint is not None else RECIPE.checkpoints[0].draft_bytes
+            target_non_moe = max(0, base_device - _DS41_TARGET_ROUTED_EXPERT_BYTES - base_draft)
+            draft_non_moe = max(0, base_draft - _DS41_DRAFT_ROUTED_EXPERT_BYTES) if has_draft else 0
+            hbm_bytes = tier["hbm"] + target_non_moe + draft_non_moe
+            if sm103.host_embed_tokens:
+                hbm_bytes = max(0, hbm_bytes - EMBED_TOKENS_BYTES)
+            return hbm_bytes
         shared_extents_active = (
             self.tiered_moe_offload.uses_shared_extents
             and self._supports_shared_extents_gpus(context)
@@ -736,6 +934,9 @@ class DeepSeek41Parameters(RecipeParameters):
         return weights_bytes
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        effective = self._effective_parameters(context)
+        if effective is not self:
+            return effective.manifest_parameters(replace(context, root=effective))
         entries = super().manifest_parameters(context)
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
@@ -752,6 +953,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if self.sm103_preparation is not None:
+            sm103 = _load_sm103_preparation(self.sm103_preparation)
+            canonical = json.dumps(sm103.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+            sm103_digest = hashlib.sha256(canonical).hexdigest()
+            entries.append(("deepseek41.sm103_preparation_sha256", ParameterScope.TARGET_WEIGHT, sm103_digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
@@ -769,7 +975,23 @@ class DeepSeek41Parameters(RecipeParameters):
             ))
         return entries
 
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        effective = self._effective_parameters(context)
+        if effective is not self:
+            return effective.reproduction_args(replace(context, root=effective))
+        return super().reproduction_args(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        effective = self._effective_parameters(context)
+        if effective is not self:
+            return effective.status_parts(replace(context, root=effective))
+        return super().status_parts(context)
+
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        effective = self._effective_parameters(context)
+        if effective is not self:
+            ctx = None if context is None else replace(context, root=effective)
+            return effective.to_dict(ctx)
         result = super().to_dict(context)
         if self.speculation is not None and isinstance(result.get("speculation"), dict):
             result["speculation"] = {
@@ -849,6 +1071,44 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         )
     elif param_ctx is not None and not param_ctx.gpus and plan_gpus:
         param_ctx = replace(param_ctx, gpus=plan_gpus)
+    sm103 = (
+        _load_sm103_preparation(plan.parameters.sm103_preparation)
+        if plan.parameters.sm103_preparation is not None
+        else getattr(plan, "sm103", None)
+    )
+    if sm103 is not None:
+        if is_exl3:
+            raise UsageError("DeepSeek V4.1 EXL3 checkpoints are not supported with --sm103-preparation")
+        if tmx_source is not None:
+            raise UsageError("DeepSeek V4.1 TrellisMX sidecars are not supported with --sm103-preparation")
+        prep_params = prep_kwargs["parameters"]
+        if prep_params.expert_scale_compression.encoding is not None:
+            plan_ctx = getattr(plan, "parameter_context", None)
+            if plan_ctx is None:
+                plan_ctx = ParameterContext(
+                    recipe=getattr(plan, "recipe", None),
+                    checkpoint=getattr(plan, "checkpoint", None),
+                    root=prep_params,
+                    defaults=RECIPE.parameters,
+                    gpus=tuple(getattr(plan, "gpus", ()) or ()),
+                    world_size=getattr(plan, "world_size", None),
+                )
+            else:
+                plan_ctx = replace(plan_ctx, root=prep_params)
+            if prep_params.expert_scale_compression.is_implicit_default(plan_ctx):
+                prep_kwargs["parameters"] = replace(
+                    prep_params,
+                    expert_scale_compression=replace(
+                        prep_params.expert_scale_compression,
+                        encoding=None,
+                        implicit_default=False,
+                    ),
+                )
+            else:
+                raise UsageError(
+                    f"--expert-scale-compression {prep_params.expert_scale_compression.encoding}"
+                    " is not supported with --sm103-preparation; SM103 MegaMoE requires expanded native expert scales"
+                )
     policy = plan.parameters.resolve_policy(
         param_ctx,
         world_size=plan.world_size,
@@ -863,7 +1123,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
-        sm103=getattr(plan, "sm103", None),
+        sm103=sm103,
         is_sm121=is_sm121,
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
         policy=policy,
