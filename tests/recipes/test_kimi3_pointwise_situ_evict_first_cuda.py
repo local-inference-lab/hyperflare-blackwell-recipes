@@ -16,7 +16,7 @@ if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(
     pytest.skip("set FLARE_RUN_CUDA_TESTS=1 on a CUDA host to run GPU tests", allow_module_level=True)
 
 
-@pytest.mark.parametrize(("rows", "width"), [(17, 1536), (128, 4096), (64, 9216)])
+@pytest.mark.parametrize(("rows", "width"), [(1, 4096), (17, 1536), (64, 9216), (128, 4096)])
 def test_situ_cuda_parity_and_ptx(rows, width):
     device = torch.device("cuda")
     torch.manual_seed(0)
@@ -27,7 +27,7 @@ def test_situ_cuda_parity_and_ptx(rows, width):
     torch.cuda.synchronize()
 
     ref = reference_situ(gate_up)
-    assert torch.allclose(out, ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out, ref, atol=2e-3, rtol=1e-2)
     assert torch.isfinite(out).all()
 
     block = min(1024, triton.next_power_of_2(width))
