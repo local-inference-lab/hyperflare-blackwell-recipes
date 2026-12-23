@@ -874,3 +874,10 @@
     `split_down=True` once open PR `#598` settles). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
+
+[ ] Qualify `eviction_policy="evict_first"` recurrent state streaming in
+    `hyperflare_recipes/components/mamba_speculation.py:_materialize` through
+    Layer-3 `ignition export` and live `flare run CORE` speculative decoding on a
+    Nemotron-H checkpoint, and verify `tests/components/test_mamba_speculation_cuda.py`
+    plus interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
+    Close once exported-core Nemotron-H serving and SM120/SM103 CUDA runs pass.

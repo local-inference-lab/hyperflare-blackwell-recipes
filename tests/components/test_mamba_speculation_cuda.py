@@ -154,3 +154,66 @@ def test_replay_width_transitions_and_snapshot_branch(autotune, prime, heads, gr
                 expected = oracle[layer][slot]
                 assert (state[slot].float() - expected).norm() / expected.norm() < .012
         assert not pool.region("pending")[rows].any()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires explicit GPU assignment via FLARE_RUN_CUDA_TESTS=1",
+)
+def test_mamba_materialize_emits_evict_first_ptx_parity_and_cudagraph():
+    from hyperflare_recipes.components import mamba_speculation as ms
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(663)
+    layers, batch, heads, groups, dim, n_state, ring, count = 2, 1, 8, 2, 16, 16, 8, 3
+    state_bytes = heads * dim * n_state * 2
+    x_bytes = heads * ring * dim * 2
+    b_bytes = groups * ring * n_state * 2
+    dt_bytes = heads * ring * 4
+    layer_bytes = state_bytes + x_bytes + b_bytes + dt_bytes
+    ring_off = layers * layer_bytes
+    count_off = ring_off + 4
+    row_bytes = (count_off + 16 + 255) // 256 * 256
+    backing = torch.zeros((3 * row_bytes,), dtype=torch.uint8, device=device)
+    offsets = []
+    for l in range(layers):
+        lb = l * layer_bytes
+        offsets.extend([lb, lb + state_bytes, lb + state_bytes + x_bytes, lb + state_bytes + x_bytes + b_bytes])
+    offsets_t = torch.tensor(offsets, dtype=torch.int64, device=device)
+    A = -torch.rand((layers * heads,), dtype=torch.float32, device=device) * 0.5
+    rows_t = torch.tensor([1], dtype=torch.int32, device=device)
+    lens_t = torch.tensor([1], dtype=torch.int32, device=device)
+    base = row_bytes
+    backing[base + ring_off : base + ring_off + 4].view(torch.int32).fill_(0)
+    backing[base + count_off : base + count_off + 4].view(torch.int32).fill_(count)
+    for l in range(layers):
+        lb = base + l * layer_bytes
+        backing[lb : lb + state_bytes].view(torch.bfloat16).uniform_(-0.5, 0.5)
+        backing[lb + state_bytes : lb + state_bytes + x_bytes].view(torch.bfloat16).uniform_(-0.5, 0.5)
+        backing[lb + state_bytes + x_bytes : lb + state_bytes + x_bytes + b_bytes].view(torch.bfloat16).uniform_(-0.5, 0.5)
+        backing[lb + state_bytes + x_bytes + b_bytes : lb + layer_bytes].view(torch.float32).uniform_(0.01, 0.1)
+    init_snapshot = backing.clone()
+    block = 256
+    grid = (layers, batch, (heads * dim * n_state + block - 1) // block)
+    compiled = ms._materialize[grid](
+        backing, offsets_t, A, rows_t, lens_t, row_bytes, ring_off, count_off, 0,
+        heads, groups, dim, n_state, ring, block,
+    )
+    torch.cuda.synchronize()
+    ptx = compiled.asm["ptx"]
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
+    assert any("evict_first" in line and "st.global" in line for line in ptx.splitlines())
+    eager_result = backing.clone()
+
+    # CUDAGraph replay must match eager bit-exactly.
+    backing.copy_(init_snapshot)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ms._materialize[grid](
+            backing, offsets_t, A, rows_t, lens_t, row_bytes, ring_off, count_off, 0,
+            heads, groups, dim, n_state, ring, block,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(backing, eager_result)

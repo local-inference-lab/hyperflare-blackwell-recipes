@@ -258,7 +258,7 @@ def _materialize(Backing, Offsets, A, Rows, Lengths, ROW_BYTES: tl.constexpr,
                 mask = index < HEADS * DIM * N
                 head, d, n = index // (DIM * N), index // N % DIM, index % N
                 group = head // (HEADS // GROUPS)
-                value = tl.load(state + index, mask, 0).to(tl.float32)
+                value = tl.load(state + index, mask, 0, eviction_policy="evict_first").to(tl.float32)
                 a = tl.load(A + layer * HEADS + head, mask, 0)
                 for t in range(count):
                     position = (start + t) % RING
@@ -266,7 +266,7 @@ def _materialize(Backing, Offsets, A, Rows, Lengths, ROW_BYTES: tl.constexpr,
                     xv = tl.load(x + (head * RING + position) * DIM + d, mask, 0).to(tl.float32)
                     bv = tl.load(b + (group * RING + position) * N + n, mask, 0).to(tl.float32)
                     value = value * tl.exp(step * a) + (step * bv) * xv
-                tl.store(state + index, value, mask)
+                tl.store(state + index, value, mask, eviction_policy="evict_first")
 
 
 @triton.jit

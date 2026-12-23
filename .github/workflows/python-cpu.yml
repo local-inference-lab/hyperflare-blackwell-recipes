@@ -206,6 +206,7 @@ jobs:
             tests/components/test_hyperconnection_tuning_contracts.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
+            tests/components/test_mamba_speculation_evict_first.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
             tests/components/test_owner_topk_fused.py \
             tests/components/test_sm_p2p_allgather_collectives.py \
