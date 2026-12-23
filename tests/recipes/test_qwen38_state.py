@@ -542,3 +542,85 @@ def test_actual_checkpoint_gdn_and_ple_convolution_use_shared_strided_slots():
             worker.close()
             for graph in graphs.values():
                 graph.reset()
+
+
+def test_transfer_uses_evict_first_for_bulk_backing_io():
+    import ast
+    from pathlib import Path
+    from hyperflare_recipes.recipes.qwen38 import state as state_mod
+
+    tree = ast.parse(Path(state_mod.__file__).read_text())
+    fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_transfer"
+    )
+    evict_loads = 0
+    evict_stores = 0
+    for node in ast.walk(fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"load", "store"}
+        ):
+            ev_kws = [kw for kw in node.keywords if kw.arg == "eviction_policy"]
+            if ev_kws and isinstance(ev_kws[0].value, ast.Constant) and ev_kws[0].value.value == "evict_first":
+                if node.func.attr == "load":
+                    evict_loads += 1
+                else:
+                    evict_stores += 1
+    assert evict_loads == 1
+    assert evict_stores == 2
+
+
+@CUDA
+def test_transfer_emits_evict_first_ptx_parity_and_cudagraph():
+    from hyperflare_recipes.recipes.qwen38 import state as state_mod
+
+    device = torch.device("cuda:0")
+    row_bytes = 65536
+    slots, cap = 5, 8
+    backing = torch.randint(0, 255, (slots * row_bytes,), dtype=torch.uint8, device=device)
+    expected_src = backing[row_bytes : 2 * row_bytes].clone()
+    sources = torch.zeros((cap,), dtype=torch.int32, device=device)
+    dests = torch.zeros((cap,), dtype=torch.int32, device=device)
+    ops = torch.zeros((cap,), dtype=torch.int32, device=device)
+    sources[0], dests[0], ops[0] = 1, 2, COPY
+    sources[1], dests[1], ops[1] = 0, 3, RESET
+    raw_slots = torch.full((cap,), -1, dtype=torch.int32, device=device)
+    accepted = torch.zeros((cap,), dtype=torch.int32, device=device)
+    count = torch.tensor([2], dtype=torch.int32, device=device)
+    errors = torch.zeros((cap,), dtype=torch.int32, device=device)
+    mem_cap = torch.tensor([slots, 16], dtype=torch.int32, device=device)
+    dummy = torch.zeros((64,), dtype=torch.int32, device=device)
+    block = 4096
+    compiled = state_mod._transfer[(cap, row_bytes // block)](
+        backing, dummy, sources, dests, ops, raw_slots, accepted, count, errors,
+        dummy, dummy, dummy, dummy, dummy, dummy, dummy,
+        False, False, False, mem_cap,
+        16, row_bytes, cap, 16, 0, 1, block, 16, 4, (),
+    )
+    torch.cuda.synchronize()
+    ptx = compiled.asm["ptx"]
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
+    assert any("evict_first" in line and "st.global" in line for line in ptx.splitlines())
+    assert torch.equal(backing[2 * row_bytes : 3 * row_bytes], expected_src)
+    assert int(backing[3 * row_bytes + 16 : 4 * row_bytes].sum().item()) == 0
+    assert int(errors[:2].sum().item()) == 0
+
+    # Verify CUDAGraph replay parity.
+    backing[2 * row_bytes : 3 * row_bytes].zero_()
+    backing[3 * row_bytes : 4 * row_bytes].fill_(77)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        state_mod._transfer[(cap, row_bytes // block)](
+            backing, dummy, sources, dests, ops, raw_slots, accepted, count, errors,
+            dummy, dummy, dummy, dummy, dummy, dummy, dummy,
+            False, False, False, mem_cap,
+            16, row_bytes, cap, 16, 0, 1, block, 16, 4, (),
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(backing[2 * row_bytes : 3 * row_bytes], expected_src)
+    assert int(backing[3 * row_bytes + 16 : 4 * row_bytes].sum().item()) == 0

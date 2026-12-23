@@ -905,3 +905,10 @@
     checkpoint, and verify `tests/components/test_wide_paged_decode_cuda.py` plus
     interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
     Close once exported-core Gemma-4 serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` bulk backing loads/stores in
+    `hyperflare_recipes/recipes/qwen38/state.py:_transfer` through Layer-3
+    `ignition export` and live `flare run CORE` prefix-cache snapshot/restore
+    serving on a Qwen3.8 checkpoint, and verify `tests/recipes/test_qwen38_state.py`
+    plus interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
+    Close once exported-core Qwen3.8 serving and SM120/SM103 CUDA runs pass.
