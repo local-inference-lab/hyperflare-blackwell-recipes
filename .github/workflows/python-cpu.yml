@@ -276,6 +276,7 @@ jobs:
             tests/recipes/test_glm53_weights.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_glm54_recipe.py \
+            tests/recipes/test_glm54_swa_ring_ptx.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \

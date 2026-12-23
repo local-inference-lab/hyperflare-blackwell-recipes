@@ -1040,3 +1040,16 @@
     A/B/B/A timings on discrete SM120 and SM103 hardware. Close once
     exported-core serving and cross-architecture CUDA runs pass without
     regression.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming transfers in
+    `hyperflare_recipes/recipes/glm54/stack.py` (`_stage_swa_prior_kernel`,
+    `_commit_swa_ring_kernel`, and `_commit_spec_swa_ring_kernel`) through
+    Layer-3 `ignition export` and live `flare run CORE` serving on a GLM-5.4
+    checkpoint, and run `tests/recipes/test_glm54_stack_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
+    hardware (SM121 Layer-2 ring-SWA continuity, 4096-token prefill/decode,
+    graph-capture/scratch-poisoning/speculative, and dynamic-state-rows tests
+    passed; `test_looped_stack_parity_and_inactive_rows` hits an identical
+    pre-existing SM121 argmax tie `149507 == 7567` on unmodified `origin/main`
+    for both `ring_swa` and `paged_swa`). Close once exported-core serving and
+    SM120/SM103 CUDA runs pass.
