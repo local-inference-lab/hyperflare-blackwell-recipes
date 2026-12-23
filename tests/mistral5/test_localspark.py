@@ -2815,7 +2815,7 @@ def test_decoder_trailing_gdp_and_dense_ffn_preserves_donor_selected_positions_c
         session.close()
 
 
-def test_select_gkv_splits_sm_aware_bounds_and_monotonicity_cpu() -> None:
+def test_select_gkv_splits_sm_aware_bounds_and_monotonicity_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify SM-aware Split-K selection preserves SM120 defaults and scales monotonically on <96-SM devices."""
     from types import SimpleNamespace
     from hyperflare_recipes.recipes.mistral5.localspark import (
@@ -2872,6 +2872,9 @@ def test_select_gkv_splits_sm_aware_bounds_and_monotonicity_cpu() -> None:
     assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=44))) == 44
     assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=0))) is None
     assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=True))) is None
+    from b12x._lib.utils import device as b12x_device
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda _dev: 40)
+    assert _resolve_gkv_active_sms(torch.device("cuda", 0), None) == 40
 
 
 def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2885,9 +2888,9 @@ def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: py
 
     dim = 3072
     rows = 16
-    num_pages = 8
-    max_pages = 8
-    prefix_len = 256
+    num_pages = 32
+    max_pages = 32
+    prefix_len = 2048
     q_dim = LOCALSPARK_NUM_HEADS * LOCALSPARK_HEAD_DIM
 
     kc = torch.zeros((num_pages, PAGE_TOKENS, 1, 256), dtype=torch.float8_e4m3fn, device=device)
@@ -2927,8 +2930,9 @@ def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: py
         assert tuple(gkv.partial_o.shape) == (rows, 4, LOCALSPARK_NUM_HEADS, LOCALSPARK_HEAD_DIM)
 
         donor_sel = torch.full((rows, DONOR_TOPK), -1, dtype=torch.int32, device=device)
-        for r in range(rows - 2):
-            n_sel = 32 + (r * 16) % (prefix_len - 32)
+        # Exercise every split boundary at splits=4 (chunk_k=512): <512, 512..1024, 1024..1536, 1536..2048, and full 2048.
+        row_sel_counts = (128, 384, 512, 640, 768, 1024, 1152, 1280, 1536, 1664, 1792, 1920, 2000, 2048)
+        for r, n_sel in enumerate(row_sel_counts):
             donor_sel[r, :n_sel] = torch.arange(n_sel, dtype=torch.int32, device=device)
         # row rows-2: sink-only; row rows-1: inactive (pos < 0)
         pt = torch.arange(max_pages, dtype=torch.int32, device=device).unsqueeze(0).expand(rows, -1).contiguous()
@@ -2995,6 +2999,9 @@ def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: py
         res_g.copy_(res_orig)
         normed_g.zero_()
         shortcut_g.zero_()
+        gkv.partial_o.fill_(float("nan"))
+        gkv.partial_m.fill_(float("nan"))
+        gkv.partial_l.fill_(float("nan"))
         alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
         graph.replay()
         torch.cuda.synchronize(device)
