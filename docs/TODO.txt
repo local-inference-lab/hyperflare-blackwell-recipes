@@ -1021,3 +1021,11 @@
     interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware.
     Close once exported-core serving and cross-architecture CUDA runs pass
     without regression.
+
+[ ] Qualify `hyperflare_recipes/recipes/kimi3/pointwise.py` `_situ`
+    `eviction_policy="evict_first"` streaming gate/up loads through Layer-3
+    `ignition export` + live `flare run CORE` on a Kimi-K3 / Kimi-3.1
+    checkpoint and run `tests/recipes/test_kimi3_pointwise_situ_evict_first_cuda.py`
+    plus interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103
+    hardware. Close once exported-core serving and cross-architecture CUDA runs
+    pass without regression.

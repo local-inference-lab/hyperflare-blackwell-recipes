@@ -224,6 +224,7 @@ jobs:
             tests/components/test_tiered_moe_canonical_atoms.py \
             tests/components/test_tiered_moe_offload_contracts.py \
             tests/recipes/test_deepseek41_dspark.py \
+            tests/recipes/test_kimi3_pointwise_ptx.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
             tests/recipes/test_qwen38_bootstrap.py \
             tests/recipes/test_speculative_preparation_serialization.py \
