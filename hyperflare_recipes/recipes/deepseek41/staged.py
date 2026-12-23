@@ -933,6 +933,7 @@ def _layer_structural_signature(
         int(getattr(layer, "shard_tokens", 0) or 0),
         bool(getattr(layer, "is_asym_row_shard", False)),
         bool(getattr(layer, "row_shard_dma", False)),
+        bool(getattr(layer, "row_shard_roce_asym", False)),
         bool(getattr(layer, "row_shard_attention", False)),
         getattr(layer, "pipelined_attn", None),
         bool(getattr(layer, "pipelined_attn_hc", False)),

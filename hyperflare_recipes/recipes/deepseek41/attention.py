@@ -3847,10 +3847,19 @@ class PreparedAttention:
         )
         if on_norm_ready is not None:
             on_norm_ready(query_low, encoded_bases)
+        q_anchor = (
+            encoded_bases[0]
+            if (
+                encoded_bases is not None
+                and not self.q_b_fused_rope
+                and getattr(self.projections["q_b"], "encoded_layout", None) is not None
+            )
+            else query_low
+        )
         if on_kv_ready is not None:
-            on_kv_ready(query_low, window_values)
+            on_kv_ready(q_anchor, window_values)
         if before_q_b is not None:
-            before_q_b(query_low, window_values)
+            before_q_b(q_anchor, window_values)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
         return query, query_low, window_values, layer_angles, encoded_bases
 

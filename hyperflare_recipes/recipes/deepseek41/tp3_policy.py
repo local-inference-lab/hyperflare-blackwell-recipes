@@ -410,6 +410,7 @@ class PrefillSchedulePolicy:
     defer_l0_engram_blk0: bool = False
     split_wo_wait: bool = False
     wo_micro_chunk: bool = False
+    roce_asym_half_attn: bool = False
 
     # Streamed sharded Engram prefill.
     engram_proj_stream_dual: bool = False
@@ -985,6 +986,7 @@ class DeepSeek41TP3Policy:
                 prefill_strided_ffn_a=True,
                 async_csf_decode=True,
                 wo_micro_chunk=True,
+                roce_asym_half_attn=bool(row_shard_prefill and row_shard_attention),
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),

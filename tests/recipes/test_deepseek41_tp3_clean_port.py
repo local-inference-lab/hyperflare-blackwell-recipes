@@ -349,6 +349,7 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert p4.prefill_strided_ffn_a is True
     assert p4.async_csf_decode is True
     assert p4.wo_micro_chunk is True
+    assert p4.roce_asym_half_attn is False
 
     assert d4.spec_graph_budget == 64
     assert d4.fuse_decode_prologue is True

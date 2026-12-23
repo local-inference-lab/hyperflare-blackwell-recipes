@@ -2485,6 +2485,7 @@ class PreparedDecoderBoundary:
         source_indices,
         row_shard_dma=False,
         row_shard_roce=False,
+        half_batch_row_shard=False,
         shard=None,
         runtime=None,
         coordinator=None,
@@ -2504,11 +2505,14 @@ class PreparedDecoderBoundary:
         self.row_shard_roce = bool(row_shard_roce)
         if self.row_shard_dma and self.row_shard_roce:
             raise ValueError("decoder boundary cannot combine DMA and RoCE row-sharding")
+        if half_batch_row_shard and not (self.row_shard_dma or self.row_shard_roce):
+            raise ValueError("half_batch_row_shard requires row_shard_dma or row_shard_roce")
+        self.half_batch_row_shard = bool(self.row_shard_dma or half_batch_row_shard)
         self.deferred_mlp_reduce = deferred_mlp_reduce if self.row_shard_dma else None
         self.val_uses_separate_dma = False
         text = pool.config.text
         ratio = text["compress_ratios"][index]
-        self.shard_csa1 = self.row_shard_dma and ratio == 1
+        self.shard_csa1 = self.half_batch_row_shard and ratio == 1
         self.norm_gather_0 = self.norm_gather_1 = None
         self.val_gather_0 = self.val_gather_1 = None
         self.cr_val_gather_0 = self.cr_val_gather_1 = None
@@ -2521,7 +2525,7 @@ class PreparedDecoderBoundary:
         self.max_shard_tokens = 0
         global_kv_source = source.attention_hc.normalized
         global_kv_row_shard = False
-        if self.row_shard_dma:
+        if self.half_batch_row_shard:
             tokens = source.attention.output.shape[0]
             h = tokens // 2
             if rank_row_splits is not None and rank_row_offsets is not None:
@@ -2791,6 +2795,7 @@ class PreparedDecoderBoundary:
             if (
                 isinstance(workspace, ScratchArena)
                 and workspace.overlap
+                and self.row_shard_dma
                 and not raw_val_0.single
                 and raw_val_0.dma
                 and prep_plans
@@ -2885,7 +2890,7 @@ class PreparedDecoderBoundary:
         active_indexer = getattr(self, "indexer", None) if indexer is None else indexer
         angles_map = getattr(indices, "angles", None)
         kv_angles = None if angles_map is None else angles_map[(True, self.global_kv.ratio)]
-        if getattr(self, "row_shard_dma", False):
+        if getattr(self, "half_batch_row_shard", False) or getattr(self, "row_shard_dma", False):
             pre_mix_a, pre_mix_b = pre_mix
             deferred_mlp = getattr(self, "deferred_mlp_reduce", None)
             p_mlp_b = None
@@ -3001,7 +3006,11 @@ class PreparedDecoderBoundary:
                         )
                         val_b = self.cr_val_gather_1.finish(p_val_b, latent_a)
                     else:
-                        val_a = self.val_gather_0(val_a_sh)
+                        val_a = (
+                            self.val_gather_0(val_a_sh, dependencies=(val_b_sh,))
+                            if p_mlp_b is None
+                            else self.val_gather_0(val_a_sh)
+                        )
                         val_b = self.val_gather_1(val_b_sh, dependencies=(val_a,))
                         self.global_kv.run_half(
                             val_a, None, active_indexer, metadata, geometry, half_idx=0, angles=kv_angles
@@ -3276,7 +3285,9 @@ class PreparedLayer:
         pipelined_attn=None,
         row_shard_dma=False,
         row_shard_roce=False,
+        row_shard_roce_asym=False,
         row_shard_attn=False,
+        prev_cr_mlp_1=None,
         shard_rows=None,
         replicated_attention=None,
         rank_row_splits=None,
@@ -3406,7 +3417,9 @@ class PreparedLayer:
         self.incoming_post = incoming_post
         self.row_shard_dma = bool(row_shard_dma)
         self.row_shard_roce = bool(row_shard_roce)
-        self.row_shard_attn = bool(row_shard_attn) and self.row_shard_roce
+        self.row_shard_roce_asym = bool(row_shard_roce_asym) and self.row_shard_roce
+        self.row_shard_attn = bool(row_shard_attn) and self.row_shard_roce and not self.row_shard_roce_asym
+        self.prev_cr_mlp_1 = prev_cr_mlp_1 if self.row_shard_roce_asym else None
         if self.row_shard_dma and self.row_shard_roce:
             raise ValueError("decoder layer cannot combine DMA and RoCE row-sharding")
         self.world_size = shard.world_size
@@ -3424,6 +3437,12 @@ class PreparedLayer:
             self.shard_tokens = self.rank_row_splits[getattr(shard, "rank", 0)]
             self.max_shard_tokens = max(self.rank_row_splits)
             self.is_asym_row_shard = len(set(self.rank_row_splits)) > 1
+        elif self.row_shard_roce_asym:
+            self.rank_row_splits = ()
+            self.rank_row_offsets = ()
+            self.shard_tokens = h // shard.world_size
+            self.max_shard_tokens = self.shard_tokens
+            self.is_asym_row_shard = False
         elif self.row_shard_roce:
             self.rank_row_splits = ()
             self.rank_row_offsets = ()
@@ -3437,10 +3456,10 @@ class PreparedLayer:
             self.max_shard_tokens = 0
             self.is_asym_row_shard = False
         local_name = f"{name}.r{shard.rank}" if self.is_asym_row_shard else name
-        if self.row_shard_dma:
+        if self.row_shard_dma or self.row_shard_roce_asym:
             if shard_rows is None:
                 dev = s.residual.device
-                s0 = self.rank_row_offsets[shard.rank]
+                s0 = self.rank_row_offsets[shard.rank] if self.row_shard_dma else shard.rank * self.shard_tokens
                 self.shard_rows_a = persistent_copy(torch.arange(s0, s0 + self.shard_tokens, dtype=torch.int64, device=dev))
                 self.shard_rows_b = persistent_copy(
                     torch.arange(h + s0, h + s0 + self.shard_tokens, dtype=torch.int64, device=dev)
@@ -3478,12 +3497,14 @@ class PreparedLayer:
         self.kv_comp_views3 = False
         self._kv_views3_op_0 = self._kv_views3_op_1 = None
         if replicated_attention is not None and not (
-            (self.row_shard_dma and self.pipelined_attn in ("full", "mla_wo"))
+            ((self.row_shard_dma or self.row_shard_roce_asym) and self.pipelined_attn in ("full", "mla_wo"))
             or (self.row_shard_roce and self.row_shard_attn)
         ):
             raise ValueError("replicated attention weights require a row-sharded encoder layer")
         self.row_shard_attention = bool(
-            self.row_shard_dma and self.pipelined_attn in ("full", "mla_wo") and replicated_attention is not None
+            (self.row_shard_dma or self.row_shard_roce_asym)
+            and self.pipelined_attn in ("full", "mla_wo")
+            and replicated_attention is not None
         )
         self.p2p_kv_gather = False
         self.shard_prep_plans = ()
@@ -3500,9 +3521,9 @@ class PreparedLayer:
         engram_deferred_carry = self.row_shard_dma and weights.engram is not None and self.incoming_post is not None
         if self.pipelined_attn_hc and (not self.pipelined_ffn or (not carry and not engram_deferred_carry) or boundary is not None):
             raise ValueError("pipelined attention mHC requires a pipelined carry layer without a boundary")
-        if self.pipelined_attn is not None and (not self.pipelined_ffn or boundary is not None):
-            raise ValueError("pipelined attention requires a pipelined FFN layer without a boundary")
-        if self.defer_mlp_b and (not self.pipelined_ffn or (not defer_post and not self.row_shard_dma)):
+        if self.pipelined_attn is not None and (not (self.pipelined_ffn or self.row_shard_roce_asym) or boundary is not None):
+            raise ValueError("pipelined attention requires a pipelined FFN or asymmetric half-attention RoCE layer without a boundary")
+        if self.defer_mlp_b and (not (self.pipelined_ffn or self.row_shard_roce_asym) or (not defer_post and not self.row_shard_dma)):
             raise ValueError("deferred mlp_B overlap requires pipelined FFN with deferred post or row-sharded Engram carry")
         if self.row_shard_dma and (
             not self.pipelined_ffn
@@ -3513,6 +3534,18 @@ class PreparedLayer:
             raise ValueError("DMA row-sharded prefill requires pipelined attention/FFN with divisible half-chunks")
         if self.row_shard_roce and (self.pipelined_ffn or boundary is not None or tokens % shard.world_size != 0):
             raise ValueError("RoCE row-sharded prefill requires non-pipelined encoder layers with divisible token counts")
+        if self.row_shard_roce_asym and (
+            self.pipelined_attn not in ("full", "mla_wo")
+            or h % shard.world_size != 0
+            or not self.row_shard_attention
+        ):
+            raise ValueError(
+                "asymmetric half-attention RoCE prefill requires pipelined replicated attention with divisible half-chunks"
+            )
+        if self.row_shard_roce_asym and weights.engram is not None and self.prev_cr_mlp_1 is not None:
+            raise ValueError(
+                "asymmetric half-attention RoCE Engram layers cannot accept a deferred prev_cr_mlp_1"
+            )
         self.engram = None
         if weights.engram is not None:
             if self.row_shard_dma:
@@ -3521,6 +3554,8 @@ class PreparedLayer:
                     if self.is_asym_row_shard
                     else (shard.rank, h, self.shard_tokens)
                 )
+            elif self.row_shard_roce_asym:
+                engram_row_shard = (shard.rank, h, self.shard_tokens)
             elif self.row_shard_roce:
                 engram_row_shard = (shard.rank, self.shard_tokens)
             else:
@@ -4811,7 +4846,32 @@ class PreparedLayer:
             st = self.shard_tokens
             self.att_reduce_0 = self.att_reduce_1 = self.mlp_reduce_0 = self.mlp_reduce_1 = None
             self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
-            if self.row_shard_attn:
+            if self.row_shard_roce_asym:
+                self.attn_gather = None
+                self.attention_reduce = None
+                kv_cols = self.attention.kv_pack_cols
+                dev_kv = s.attention.window_values.device
+                if kv_cols == 512:
+                    kv_in = s.attention.window_values[:st]
+                    kv_out_a = s.attention.window_values[:h]
+                    kv_out_b = s.attention.window_values[h:]
+                else:
+                    kv_in = declaration_tensor(
+                        examples, f"row_shard_roce.kv_pack_in.{kv_cols}", (st, kv_cols), torch.bfloat16, dev_kv
+                    )
+                    kv_out_a = declaration_tensor(
+                        examples, f"row_shard_roce.kv_pack_out_a.{kv_cols}", (h, kv_cols), torch.bfloat16, dev_kv
+                    )
+                    kv_out_b = declaration_tensor(
+                        examples, f"row_shard_roce.kv_pack_out_b.{kv_cols}", (h, kv_cols), torch.bfloat16, dev_kv
+                    )
+                self.kv_gather_0 = PreparedGatherShards(
+                    kv_in, kv_out_a, runtime=runtime, coordinator=coordinator, session=session, name=name + ".kv_gather.0"
+                )
+                self.kv_gather_1 = PreparedGatherShards(
+                    kv_in, kv_out_b, runtime=runtime, coordinator=coordinator, session=session, name=name + ".kv_gather.1"
+                )
+            elif self.row_shard_attn:
                 self.attn_gather = None
                 self.attention_reduce = None
             else:
@@ -4868,6 +4928,30 @@ class PreparedLayer:
             ffn_experts_source = s.ffn_hc.normalized
             ffn_experts_scales = None
             ffn_shared_encoded = None
+
+            def _declare_ffn_gathers(vals_in, vals_out_a, vals_out_b, meta_in, meta_out_a, meta_out_b):
+                if self.row_shard_roce_asym:
+                    self.ffn_vals_gather = self.ffn_meta_gather = None
+                    self.ffn_vals_0 = PreparedGatherShards(
+                        vals_in, vals_out_a, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_vals.0"
+                    )
+                    self.ffn_vals_1 = PreparedGatherShards(
+                        vals_in, vals_out_b, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_vals.1"
+                    )
+                    self.ffn_meta_0 = PreparedGatherShards(
+                        meta_in, meta_out_a, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta.0"
+                    )
+                    self.ffn_meta_1 = PreparedGatherShards(
+                        meta_in, meta_out_b, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta.1"
+                    )
+                else:
+                    self.ffn_vals_gather = PreparedGatherShards(
+                        vals_in, vals_out_a, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_vals"
+                    )
+                    self.ffn_meta_gather = PreparedGatherShards(
+                        meta_in, meta_out_a, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta"
+                    )
+
             if dev.type == "cuda" and st % 128 == 0 and tokens % 128 == 0 and ffn_hc_scratch.normalized.shape[1] % 128 == 0:
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from hyperflare_recipes.components import sm103_projection
@@ -4894,12 +4978,39 @@ class PreparedLayer:
                     local_meta = declaration_tensor(
                         examples, "row_shard_roce.ffn_local_meta", (st, scale_bf16_cols + route_bf16_cols), torch.bfloat16, dev
                     )
-                    full_meta = declaration_tensor(
-                        examples, "row_shard_roce.ffn_full_meta", (tokens, scale_bf16_cols + route_bf16_cols), torch.bfloat16, dev
-                    )
+                    if self.row_shard_roce_asym:
+                        half_shapes = mxfp8.dense_rows_storage_shapes(h, s.ffn_hc.normalized.shape[1])
+                        half_vals_a = declaration_tensor(
+                            examples, "row_shard_roce.ffn_half_vals_a", half_shapes[0], torch.float8_e4m3fn, dev
+                        )
+                        half_vals_b = declaration_tensor(
+                            examples, "row_shard_roce.ffn_half_vals_b", half_shapes[0], torch.float8_e4m3fn, dev
+                        )
+                        half_meta_a = declaration_tensor(
+                            examples,
+                            "row_shard_roce.ffn_half_meta_a",
+                            (h, scale_bf16_cols + route_bf16_cols),
+                            torch.bfloat16,
+                            dev,
+                        )
+                        half_meta_b = declaration_tensor(
+                            examples,
+                            "row_shard_roce.ffn_half_meta_b",
+                            (h, scale_bf16_cols + route_bf16_cols),
+                            torch.bfloat16,
+                            dev,
+                        )
+                        gather_vals_out = half_vals_a.view(torch.bfloat16)
+                        gather_meta_out = half_meta_a
+                    else:
+                        full_meta = declaration_tensor(
+                            examples, "row_shard_roce.ffn_full_meta", (tokens, scale_bf16_cols + route_bf16_cols), torch.bfloat16, dev
+                        )
+                        gather_vals_out = full_vals.view(torch.bfloat16)
+                        gather_meta_out = full_meta
                     if (
-                        PreparedGatherShards.fits(runtime, local_vals.view(torch.bfloat16), full_vals.view(torch.bfloat16))
-                        and PreparedGatherShards.fits(runtime, local_meta, full_meta)
+                        PreparedGatherShards.fits(runtime, local_vals.view(torch.bfloat16), gather_vals_out)
+                        and PreparedGatherShards.fits(runtime, local_meta, gather_meta_out)
                     ):
                         use_mxfp8_gather = True
                         local_encoded = mxfp8.dense_rows_from_bases(local_vals, local_srows, local_smma)
@@ -4928,49 +5039,65 @@ class PreparedLayer:
                                 ),
                             ),
                         )
-                        self.ffn_vals_gather = PreparedGatherShards(
-                            local_vals.view(torch.bfloat16),
-                            full_vals.view(torch.bfloat16),
-                            runtime=runtime,
-                            coordinator=coordinator,
-                            session=session,
-                            name=name + ".ffn_vals",
-                        )
-                        self.ffn_meta_gather = PreparedGatherShards(
-                            local_meta,
-                            full_meta,
-                            runtime=runtime,
-                            coordinator=coordinator,
-                            session=session,
-                            name=name + ".ffn_meta",
-                        )
+                        if self.row_shard_roce_asym:
+                            _declare_ffn_gathers(
+                                local_vals.view(torch.bfloat16),
+                                half_vals_a.view(torch.bfloat16),
+                                half_vals_b.view(torch.bfloat16),
+                                local_meta,
+                                half_meta_a,
+                                half_meta_b,
+                            )
+                        else:
+                            _declare_ffn_gathers(
+                                local_vals.view(torch.bfloat16),
+                                full_vals.view(torch.bfloat16),
+                                None,
+                                local_meta,
+                                full_meta,
+                                None,
+                            )
                         ffn_experts_source = full_vals
                         ffn_experts_scales = full_srows
                         ffn_shared_encoded = full_encoded
             if not use_mxfp8_gather:
                 local_meta = declaration_tensor(examples, "row_shard_roce.ffn_route_local_meta", (st, route_bf16_cols), torch.bfloat16, dev)
-                full_meta = declaration_tensor(examples, "row_shard_roce.ffn_route_full_meta", (tokens, route_bf16_cols), torch.bfloat16, dev)
-                self.ffn_vals_gather = PreparedGatherShards(
-                    ffn_hc_scratch.normalized,
-                    s.ffn_hc.normalized,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=name + ".ffn_vals",
-                )
-                self.ffn_meta_gather = PreparedGatherShards(
-                    local_meta,
-                    full_meta,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=name + ".ffn_meta",
-                )
-            overlaps_roce = (
-                bool(workspace.overlap)
-                if ffn_overlaps_roce is None
-                else bool(ffn_overlaps_roce)
+                if self.row_shard_roce_asym:
+                    half_meta_a = declaration_tensor(
+                        examples, "row_shard_roce.ffn_route_half_meta_a", (h, route_bf16_cols), torch.bfloat16, dev
+                    )
+                    half_meta_b = declaration_tensor(
+                        examples, "row_shard_roce.ffn_route_half_meta_b", (h, route_bf16_cols), torch.bfloat16, dev
+                    )
+                    _declare_ffn_gathers(
+                        ffn_hc_scratch.normalized,
+                        s.ffn_hc.normalized[:h],
+                        s.ffn_hc.normalized[h:],
+                        local_meta,
+                        half_meta_a,
+                        half_meta_b,
+                    )
+                else:
+                    full_meta = declaration_tensor(
+                        examples, "row_shard_roce.ffn_route_full_meta", (tokens, route_bf16_cols), torch.bfloat16, dev
+                    )
+                    _declare_ffn_gathers(
+                        ffn_hc_scratch.normalized,
+                        s.ffn_hc.normalized,
+                        None,
+                        local_meta,
+                        full_meta,
+                        None,
+                    )
+            self._preinit_scatter_requested = bool(
+                prefill_pol.prefill_shared_preinit_scatter
+                and mode == "prefill"
+                and dev.type == "cuda"
+                and steering is None
+                and tokens >= 1024
             )
+            self.prefill_shared_preinit_scatter = False
+            overlaps_roce = bool(workspace.overlap) if ffn_overlaps_roce is None else bool(ffn_overlaps_roce)
             roce_reserve_sms = _roce_reserve_sms(runtime) if (workspace.overlap and overlaps_roce) else 0
             self.experts = PreparedRoutedExperts(
                 ffn_experts_source,
@@ -4985,6 +5112,7 @@ class PreparedLayer:
                 a_scales=ffn_experts_scales,
                 reserve_sms=roce_reserve_sms,
                 exact_reserve_sms=not overlaps_roce,
+                skip_zero_scatter=self._preinit_scatter_requested,
             )
             self.shared = PreparedMLP(
                 s.ffn_hc.normalized,
@@ -5015,20 +5143,96 @@ class PreparedLayer:
                 if p is not None
             )
             self.cr_ffn_vals = None
-            if isinstance(workspace, ScratchArena) and workspace.overlap and not self.ffn_vals_gather.single:
-                router_plans = tuple(p for p in (self.router_projection.plan, self.router.plan) if p is not None)
-                if router_plans:
-                    self.cr_ffn_vals = _make_concurrent(
-                        ConcurrentGatherShards,
-                        self.ffn_vals_gather,
+            if self.row_shard_roce_asym:
+                self.shard_prep_plans = tuple(
+                    p
+                    for p in (
+                        getattr(self.ffn_hc, "plan", None),
+                        self.router_projection.plan,
+                        self.router.plan,
+                        self.ffn_quantizer_plan,
+                    )
+                    if p is not None
+                )
+                attn_parallel = list(self.attention.plans())
+                if getattr(self.attention_hc, "plan", None) is not None:
+                    attn_parallel.append(self.attention_hc.plan)
+                self.cr_kv_gather_0 = _make_concurrent(
+                    ConcurrentGatherShards,
+                    self.kv_gather_0,
+                    workspace=workspace,
+                    session=session,
+                    parallel_plans=attn_parallel,
+                    copy_input=False,
+                )
+                self.cr_kv_gather_1 = _make_concurrent(
+                    ConcurrentGatherShards,
+                    self.kv_gather_1,
+                    workspace=workspace,
+                    session=session,
+                    parallel_plans=attn_parallel,
+                    copy_input=False,
+                )
+                ffn0_parallel = (*attn_parallel, *self.shard_prep_plans)
+                self.cr_ffn_vals_0 = _make_concurrent(
+                    ConcurrentGatherShards,
+                    self.ffn_vals_0,
+                    workspace=workspace,
+                    session=session,
+                    parallel_plans=ffn0_parallel,
+                    copy_input=False,
+                )
+                self.cr_ffn_meta_0 = _make_concurrent(
+                    ConcurrentGatherShards,
+                    self.ffn_meta_0,
+                    workspace=workspace,
+                    session=session,
+                    parallel_plans=ffn0_parallel,
+                    copy_input=False,
+                )
+                self.mlp_reduce = None
+                self.mlp_reduce_0 = PreparedReduceScatter(
+                    s.mlp_partial[:h],
+                    s.mlp_output[:st],
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".mlp_rs.0",
+                )
+                self.mlp_reduce_1 = PreparedReduceScatter(
+                    s.mlp_partial[h:],
+                    s.mlp_output[:st],
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".mlp_rs.1",
+                )
+                if self.defer_mlp_b:
+                    # Deferred cr_mlp_1 runs during layer L+1 half-0 attention and FFN prep
+                    # (registered in PreparedDecoder.__init__), never alongside layer L's MoE.
+                    self.cr_mlp_1 = _make_concurrent(
+                        ConcurrentReduceScatter,
+                        self.mlp_reduce_1,
                         workspace=workspace,
                         session=session,
-                        parallel_plans=router_plans,
+                        parallel_plans=attn_parallel,
                         copy_input=False,
                     )
-            self.mlp_reduce = PreparedReduceScatter(
-                s.mlp_partial, s.mlp_output[:st], runtime=runtime, coordinator=coordinator, session=session, name=name + ".mlp_rs"
-            )
+            else:
+                if isinstance(workspace, ScratchArena) and workspace.overlap and not self.ffn_vals_gather.single:
+                    router_plans = tuple(p for p in (self.router_projection.plan, self.router.plan) if p is not None)
+                    if router_plans:
+                        self.cr_ffn_vals = _make_concurrent(
+                            ConcurrentGatherShards,
+                            self.ffn_vals_gather,
+                            workspace=workspace,
+                            session=session,
+                            parallel_plans=router_plans,
+                            copy_input=False,
+                        )
+                self.mlp_reduce = PreparedReduceScatter(
+                    s.mlp_partial, s.mlp_output[:st], runtime=runtime, coordinator=coordinator, session=session, name=name + ".mlp_rs"
+                )
             self.post = (
                 None
                 if defer_post
@@ -5516,6 +5720,18 @@ class PreparedLayer:
             if self.cr_mlp_1a is not None and self.cr_mlp_1b is not None:
                 self.cr_mlp_1a.functional(session=session)
                 self.cr_mlp_1b.functional(session=session)
+        elif self.row_shard_roce_asym:
+            self.cr_kv_gather_0.functional(session=session)
+            self.cr_kv_gather_1.functional(session=session)
+            self.cr_ffn_vals_0.functional(session=session)
+            self.cr_ffn_meta_0.functional(session=session)
+            self.ffn_vals_1.functional(session=session)
+            self.ffn_meta_1.functional(session=session)
+            self.mlp_reduce_0.functional(session=session)
+            if self.cr_mlp_1 is not None:
+                self.cr_mlp_1.functional(session=session)
+            else:
+                self.mlp_reduce_1.functional(session=session)
         elif self.row_shard_roce:
             if self.attn_gather is not None:
                 self.attn_gather.functional(session=session)
@@ -5559,15 +5775,24 @@ class PreparedLayer:
         register_finalizer(session, self.release_examples)
 
     def release_examples(self):
+        shared_output_layout = None
+        if self.concurrent_shared is not None:
+            if (
+                not self.concurrent_shared.defer_launch
+                and getattr(self.concurrent_shared, "output_layouts", None) is not None
+                and len(self.concurrent_shared.output_layouts) >= 3
+            ):
+                shared_output_layout = self.concurrent_shared.output_layouts[2]
+        elif self.shared is not None:
+            functional_layout = getattr(self.shared, "_functional_layout", None)
+            if functional_layout is not None and len(functional_layout) >= 9:
+                shared_output_layout = functional_layout[6:9]
         self.prefill_shared_preinit_scatter = bool(
             getattr(self, "_preinit_scatter_requested", False)
-            and self.concurrent_shared is not None
-            and not self.concurrent_shared.defer_launch
             and self.experts is not None
             and getattr(self.experts, "supports_preinit_scatter", False)
-            and getattr(self.concurrent_shared, "output_layouts", None) is not None
-            and len(self.concurrent_shared.output_layouts) >= 3
-            and self.concurrent_shared.output_layouts[2] == self.experts.output_layout
+            and shared_output_layout is not None
+            and shared_output_layout == self.experts.output_layout
         )
         self.ffn_strided_a = bool(
             getattr(self, "_strided_ffn_a_requested", False)
@@ -5930,6 +6155,21 @@ class PreparedLayer:
                 )
                 shared = concurrent_shared.finish(pending_shared, routed)
                 return _ret(_combine(routed, shared), route_ids)
+            if preinit_scatter:
+                shared_out = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+                routed = _call_experts(
+                    full_vals,
+                    route_ids,
+                    route_weights,
+                    a_scales=full_srows,
+                    router_logits=None,
+                    selected_logits=None,
+                    image_mask=None,
+                    output=shared_out,
+                    skip_zero_scatter=True,
+                    pre_phase2_stream=0,
+                )
+                return _ret(routed, route_ids)
             routed = _call_experts(
                 full_vals,
                 route_ids,
@@ -5969,6 +6209,20 @@ class PreparedLayer:
             )
             shared = concurrent_shared.finish(pending_shared, routed)
             return _ret(_combine(routed, shared), route_ids)
+        if preinit_scatter:
+            shared_out = self.shared(vals_full_bf16)
+            routed = _call_experts(
+                vals_full_bf16,
+                route_ids,
+                route_weights,
+                router_logits=None,
+                selected_logits=None,
+                image_mask=None,
+                output=shared_out,
+                skip_zero_scatter=True,
+                pre_phase2_stream=0,
+            )
+            return _ret(routed, route_ids)
         routed = _call_experts(
             vals_full_bf16, route_ids, route_weights, router_logits=None, selected_logits=None, image_mask=None
         )
@@ -6096,6 +6350,393 @@ class PreparedLayer:
         else:
             mlp_sh = self.mlp_reduce(partial)
         incoming = (self.post(mlp_sh, residual, post, comb),) if self.post is not None else (mlp_sh, residual, post, comb)
+        return incoming, next_mix, records, selection
+
+    def _run_row_shard_roce_asym(
+        self,
+        incoming,
+        pre_mix,
+        metadata,
+        indices,
+        selection,
+        *,
+        window_cache=None,
+        image_mask=None,
+        engram_projected=None,
+        engram_gathered=None,
+        ffn_engram_overlaps=None,
+        shard_inputs=None,
+        token_scale=None,
+    ):
+        """Run half-batch attention with single-pass full-chunk MoE under single-flight RoCE."""
+        s_tok = self.shard_tokens
+        h = self.half_tokens
+        steering = getattr(self, "steering", None)
+        if token_scale is None:
+            token_scale = getattr(metadata, "steering_scale", None)
+        if steering is not None and token_scale is None:
+            raise ValueError("steering-enabled decoder layer requires per-token scale")
+        if self.engram is not None:
+            combined_in = torch.cat((incoming[0], incoming[1]), dim=0)
+            if engram_gathered is not None:
+                mixed = self.engram.mix(combined_in, self.engram.project_gathered(engram_gathered), metadata)
+            elif engram_projected is not None:
+                mixed = self.engram.mix(combined_in, engram_projected, metadata)
+            else:
+                mixed = self.engram(combined_in, metadata)
+            incoming = (mixed[:s_tok], mixed[s_tok:])
+
+        pre_mix_a, pre_mix_b = pre_mix
+        prev_cr_mlp_1 = getattr(self, "prev_cr_mlp_1", None)
+        deferred_partial_b = None
+        if len(incoming) == 8:
+            inc_a = incoming[:4]
+            if prev_cr_mlp_1 is not None:
+                deferred_partial_b, prev_res_b, prev_post_b, prev_comb_b = incoming[4:]
+                if deferred_partial_b.shape[0] != h:
+                    raise ValueError(
+                        f"row_shard_roce_asym deferred_partial_b expects {h} rows, got {deferred_partial_b.shape[0]}"
+                    )
+                inc_b = None
+            else:
+                inc_b = incoming[4:]
+                if inc_b[0].shape[0] != s_tok:
+                    raise ValueError(
+                        f"row_shard_roce_asym inc_b[0] expects {s_tok} rows, got {inc_b[0].shape[0]}"
+                    )
+        else:
+            inc_a = (incoming[0],)
+            inc_b = (incoming[1],)
+            if inc_b[0].shape[0] != s_tok:
+                raise ValueError(
+                    f"row_shard_roce_asym inc_b[0] expects {s_tok} rows, got {inc_b[0].shape[0]}"
+                )
+
+        if self.has_image_mask:
+            if isinstance(image_mask, tuple):
+                if len(image_mask) != 2 or any(
+                    half_mask is not None and (half_mask.ndim != 1 or half_mask.shape[0] != s_tok)
+                    for half_mask in image_mask
+                ):
+                    raise ValueError(
+                        f"pre-sharded row_shard_roce_asym image_mask must be a 2-tuple of length-{s_tok} tensors or None"
+                    )
+                mask_a, mask_b = image_mask
+            else:
+                if image_mask is None:
+                    image_mask = metadata.token_ids >= 129280
+                mask_a = torch.index_select(image_mask, 0, self.shard_rows_a)
+                mask_b = torch.index_select(image_mask, 0, self.shard_rows_b)
+        else:
+            mask_a = mask_b = None
+        valid_a = (metadata.live_counts[:1] - self.shard_offset_a).clamp(0, s_tok).to(torch.int32)
+        valid_b = (metadata.live_counts[:1] - self.shard_offset_b).clamp(0, s_tok).to(torch.int32)
+
+        attn_hc_emit = bool(getattr(self, "attn_hc_emit_mxfp8", False))
+        attn_hc_enc = []
+
+        def _call_attn_hc(*hc_args, **hc_kw):
+            hc_out = self.attention_hc(*hc_args, **hc_kw)
+            if attn_hc_emit:
+                res_o, post_o, comb_o, norm_bf16_o, fp8_vals_o, fp8_smma_o = hc_out
+                tok_o = norm_bf16_o if norm_bf16_o is not None else fp8_vals_o
+                attn_hc_enc.append((tok_o, (fp8_vals_o, None, fp8_smma_o)))
+                return res_o, post_o, comb_o, tok_o
+            return hc_out
+
+        def _pop_attn_qkv_enc(tok):
+            if not attn_hc_emit:
+                return None
+            for idx_e in range(len(attn_hc_enc) - 1, -1, -1):
+                if attn_hc_enc[idx_e][0] is tok:
+                    return attn_hc_enc.pop(idx_e)[1]
+            return None
+
+        sh_kw_a = {"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
+        sh_kw_b = {"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
+        mla_kw = {"shard_inputs": shard_inputs} if shard_inputs is not None else {}
+        use_mla_wo = self.pipelined_attn == "mla_wo"
+        has_index_side = getattr(self.attention, "index_side", None) is not None
+        can_anchor_kv = not has_index_side
+        local_kw = {"return_quantized": True} if (use_mla_wo and has_index_side) else {}
+
+        # Half 0 prefix: attention_hc -> qkv_a -> cr_kv_gather_0 || q_b -> join cr_kv_gather_0.
+        attn_mix_a = torch.empty_like(pre_mix_a)
+        res_a, post_a, comb_a, norm_a_sh = _call_attn_hc(*inc_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
+        enc_a = _pop_attn_qkv_enc(norm_a_sh)
+        qkv_kw_a = {} if enc_a is None else {"qkv_encoded": enc_a}
+        kv_a_prev_dep = inc_b[0] if (prev_cr_mlp_1 is None and self.engram is None and inc_b is not None) else None
+        p_kv_a_holder = []
+
+        def _start_kv_a(q_anchor, kv_sh):
+            kv_a_deps = (kv_sh, kv_a_prev_dep) if kv_a_prev_dep is not None else ()
+            p_kv_a_holder.append(
+                _start_concurrent(
+                    self.cr_kv_gather_0,
+                    kv_sh,
+                    dependencies=kv_a_deps,
+                    copy_input=False,
+                    anchors=(q_anchor,) if can_anchor_kv else (),
+                )
+            )
+
+        if use_mla_wo:
+            local_a = self.attention.run_shard_mla_wo_local(
+                norm_a_sh,
+                indices=indices,
+                shard_rows=self.shard_rows_a,
+                on_kv_ready=_start_kv_a,
+                hoist_kva=True,
+                **sh_kw_a,
+                **local_kw,
+                **qkv_kw_a,
+            )
+            if has_index_side:
+                q_a, kv_a_sh, iq_a, iw_a, angles_a, iq_quant_a = local_a
+            else:
+                q_a, kv_a_sh, iq_a, iw_a, angles_a = local_a
+                iq_quant_a = None
+            kv_a_join_dep = iw_a if iw_a is not None else query_dep_tensor(q_a)
+        else:
+            q_a, kv_a_sh, angles_a = self.attention.run_shard_qkv_q(
+                norm_a_sh,
+                indices=indices,
+                shard_rows=self.shard_rows_a,
+                on_kv_ready=_start_kv_a,
+                **sh_kw_a,
+                **qkv_kw_a,
+            )
+            kv_a_join_dep = query_dep_tensor(q_a)
+        if not p_kv_a_holder:
+            _start_kv_a(kv_a_join_dep, kv_a_sh)
+        kv_a_full = self.cr_kv_gather_0.finish(p_kv_a_holder[0], kv_a_join_dep)
+
+        # Overlap previous layer's deferred half-1 reduce-scatter with half-0 MLA + WO + FFN prep.
+        p_mlp_b = None
+        if deferred_partial_b is not None:
+            p_mlp_b = _start_concurrent(
+                prev_cr_mlp_1,
+                deferred_partial_b,
+                dependencies=(kv_a_full,),
+                copy_input=False,
+                anchors=(kv_a_full,),
+            )
+
+        wc = self.attention.init_window_cache(metadata, kv_a_full.device) if window_cache is None else window_cache
+        pending_compress = None
+        if use_mla_wo:
+            pending_compress = (
+                self.attention.global_kv.compressor.init_pending(metadata, kv_a_full.device)
+                if getattr(self.attention, "global_kv", None) is not None
+                else None
+            )
+            src_kw_a = {**mla_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
+            att_a, sel_a_sh = self.attention.run_shard_mla_wo_source(
+                q_a,
+                kv_a_full,
+                iq_a,
+                iw_a,
+                metadata,
+                selection,
+                indices=indices,
+                window_cache=wc,
+                half_idx=0,
+                shard_rows=self.shard_rows_a,
+                layer_angles=angles_a,
+                pending_compress=pending_compress,
+                **src_kw_a,
+            )
+        else:
+            att_a = self.attention.run_shard_mla_wo(
+                q_a,
+                kv_a_full,
+                metadata,
+                selection,
+                indices=indices,
+                window_cache=wc,
+                half_idx=0,
+                shard_rows=self.shard_rows_a,
+                layer_angles=angles_a,
+                **mla_kw,
+            )
+        if steering is not None:
+            att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
+        next_mix_a = torch.empty_like(attn_mix_a)
+        res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
+            att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a
+        )
+        vals_a_sh, meta_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
+        if p_mlp_b is not None:
+            mlp_b = prev_cr_mlp_1.finish(p_mlp_b, meta_a_sh)
+            inc_b = (mlp_b, prev_res_b, prev_post_b, prev_comb_b)
+            kv_b_prev_dep = mlp_b
+        else:
+            kv_b_prev_dep = meta_a_sh
+
+        # Half 1 prefix: attention_hc -> qkv_a -> cr_kv_gather_1 || q_b -> join cr_kv_gather_1.
+        attn_mix_b = torch.empty_like(pre_mix_b)
+        res_b, post_b, comb_b, norm_b_sh = _call_attn_hc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+        enc_b = _pop_attn_qkv_enc(norm_b_sh)
+        qkv_kw_b = {} if enc_b is None else {"qkv_encoded": enc_b}
+        p_kv_b_holder = []
+
+        def _start_kv_b(q_anchor, kv_sh):
+            p_kv_b_holder.append(
+                _start_concurrent(
+                    self.cr_kv_gather_1,
+                    kv_sh,
+                    dependencies=(kv_sh, kv_b_prev_dep),
+                    copy_input=False,
+                    anchors=(q_anchor,) if can_anchor_kv else (),
+                )
+            )
+
+        if use_mla_wo:
+            local_b = self.attention.run_shard_mla_wo_local(
+                norm_b_sh,
+                indices=indices,
+                shard_rows=self.shard_rows_b,
+                on_kv_ready=_start_kv_b,
+                hoist_kva=True,
+                **sh_kw_b,
+                **local_kw,
+                **qkv_kw_b,
+            )
+            if has_index_side:
+                q_b, kv_b_sh, iq_b, iw_b, angles_b, iq_quant_b = local_b
+            else:
+                q_b, kv_b_sh, iq_b, iw_b, angles_b = local_b
+                iq_quant_b = None
+            kv_b_join_dep = iw_b if iw_b is not None else query_dep_tensor(q_b)
+        else:
+            q_b, kv_b_sh, angles_b = self.attention.run_shard_qkv_q(
+                norm_b_sh,
+                indices=indices,
+                shard_rows=self.shard_rows_b,
+                on_kv_ready=_start_kv_b,
+                **sh_kw_b,
+                **qkv_kw_b,
+            )
+            kv_b_join_dep = query_dep_tensor(q_b)
+        if not p_kv_b_holder:
+            _start_kv_b(kv_b_join_dep, kv_b_sh)
+        kv_b_full = self.cr_kv_gather_1.finish(p_kv_b_holder[0], kv_b_join_dep)
+
+        # Overlap half-0 FFN shard gathers (FIFO on auxiliary stream) with half-1 MLA + WO + FFN prep.
+        p_vals_a = _start_concurrent(
+            self.cr_ffn_vals_0,
+            vals_a_sh,
+            dependencies=(kv_b_full, vals_a_sh),
+            copy_input=False,
+        )
+        p_meta_a = _start_concurrent(
+            self.cr_ffn_meta_0,
+            meta_a_sh,
+            dependencies=(p_vals_a.output, meta_a_sh),
+            copy_input=False,
+            anchors=(kv_b_full,),
+        )
+
+        if use_mla_wo:
+            src_kw_b = {**mla_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
+            att_b, sel_b_sh = self.attention.run_shard_mla_wo_source(
+                q_b,
+                kv_b_full,
+                iq_b,
+                iw_b,
+                metadata,
+                selection,
+                indices=indices,
+                window_cache=wc,
+                half_idx=1,
+                shard_rows=self.shard_rows_b,
+                layer_angles=angles_b,
+                pending_compress=pending_compress,
+                **src_kw_b,
+            )
+            if sel_a_sh is not None:
+                selection = ((sel_a_sh, sel_b_sh), selection[1], selection[2])
+        else:
+            att_b = self.attention.run_shard_mla_wo(
+                q_b,
+                kv_b_full,
+                metadata,
+                selection,
+                indices=indices,
+                window_cache=wc,
+                half_idx=1,
+                shard_rows=self.shard_rows_b,
+                layer_angles=angles_b,
+                **mla_kw,
+            )
+        records = (wc, None)
+        if self.attention.mode == "prefill":
+            self.attention.commit(metadata.lengths, records, metadata)
+        if steering is not None:
+            att_b = steer_attention(att_b, steering, torch.index_select(token_scale, 0, self.shard_rows_b))
+        next_mix_b = torch.empty_like(attn_mix_b)
+        res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
+            att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b
+        )
+        vals_b_sh, meta_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
+
+        vals_a_full = self.cr_ffn_vals_0.finish(p_vals_a, meta_b_sh)
+        meta_a_full = self.cr_ffn_meta_0.finish(p_meta_a, vals_a_full)
+        vals_b_full = self.ffn_vals_1(vals_b_sh, dependencies=(meta_a_full,))
+        meta_b_full = self.ffn_meta_1(meta_b_sh, dependencies=(vals_b_full,))
+        vals_full = torch.cat((vals_a_full, vals_b_full), dim=0)
+        meta_full = torch.cat((meta_a_full, meta_b_full), dim=0)
+        vals_a_full = vals_b_full = meta_a_full = meta_b_full = None
+
+        pending_engrams = []
+        if ffn_engram_overlaps:
+            for prep_e, cr_e, _, st_e, use_g in ffn_engram_overlaps:
+                if prep_e is not None:
+                    st_e["engram"] = prep_e
+                    st_e["partial"] = (
+                        prep_e.lookup_local(meta_full, metadata)
+                        if use_g
+                        else prep_e.project(meta_full, metadata).view(-1, 5120)
+                    )
+            eng_dep = meta_full
+            last_eng = len(ffn_engram_overlaps) - 1
+            for eng_idx, (_, cr_e, (b_e, e_e), st_e, _) in enumerate(ffn_engram_overlaps):
+                slice_fn = getattr(st_e.get("engram"), "slice_exchange_chunk", None)
+                eng_src = slice_fn(st_e["partial"], b_e, e_e) if slice_fn is not None else st_e["partial"][b_e:e_e]
+                p_eng = _start_concurrent(
+                    cr_e,
+                    eng_src,
+                    dependencies=(eng_dep,),
+                    copy_input=False,
+                    anchors=(vals_full,) if eng_idx == last_eng else (),
+                )
+                pending_engrams.append((cr_e, p_eng, st_e))
+                eng_dep = p_eng.output
+
+        partial, _route_ids = self._run_ffn_gathered(
+            vals_full, meta_full, **({} if steering is None else {"token_scale": token_scale})
+        )
+        if pending_engrams:
+            mlp_dep = partial
+            for cr_e, p_eng, st_e in pending_engrams:
+                eng_chunk = cr_e.finish(p_eng, mlp_dep)
+                st_e["chunks"].append(eng_chunk)
+                mlp_dep = eng_chunk
+            mlp_a = self.mlp_reduce_0(partial[:h], dependencies=(mlp_dep,))
+        else:
+            mlp_a = self.mlp_reduce_0(partial[:h])
+
+        next_mix = (next_mix_a, next_mix_b)
+        if self.defer_mlp_b:
+            incoming = (mlp_a, res_a, post_a, comb_a, partial[h:], res_b, post_b, comb_b)
+        else:
+            mlp_b = self.mlp_reduce_1(partial[h:], dependencies=(mlp_a,))
+            if self.post is not None:
+                out_a = self.post(mlp_a, res_a, post_a, comb_a)
+                out_b = self.post(mlp_b, res_b, post_b, comb_b)
+                incoming = (out_a, out_b)
+            else:
+                incoming = (mlp_a, res_a, post_a, comb_a, mlp_b, res_b, post_b, comb_b)
         return incoming, next_mix, records, selection
 
     def _run_row_shard_dma(
@@ -9533,19 +10174,35 @@ class PreparedLayer:
             )
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
-            incoming_r, next_mix_r, records_r, selection_r = self._run_row_shard_roce(
-                incoming,
-                pre_mix,
-                metadata,
-                indices,
-                selection,
-                window_cache=window_cache,
-                image_mask=image_mask,
-                engram_projected=engram_projected,
-                engram_gathered=engram_gathered,
-                ffn_engram_overlaps=ffn_engram_overlaps,
-                shard_inputs=shard_inputs,
-            )
+            if getattr(self, "row_shard_roce_asym", False):
+                incoming_r, next_mix_r, records_r, selection_r = self._run_row_shard_roce_asym(
+                    incoming,
+                    pre_mix,
+                    metadata,
+                    indices,
+                    selection,
+                    window_cache=window_cache,
+                    image_mask=image_mask,
+                    engram_projected=engram_projected,
+                    engram_gathered=engram_gathered,
+                    ffn_engram_overlaps=ffn_engram_overlaps,
+                    shard_inputs=shard_inputs,
+                    token_scale=token_scale,
+                )
+            else:
+                incoming_r, next_mix_r, records_r, selection_r = self._run_row_shard_roce(
+                    incoming,
+                    pre_mix,
+                    metadata,
+                    indices,
+                    selection,
+                    window_cache=window_cache,
+                    image_mask=image_mask,
+                    engram_projected=engram_projected,
+                    engram_gathered=engram_gathered,
+                    ffn_engram_overlaps=ffn_engram_overlaps,
+                    shard_inputs=shard_inputs,
+                )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
             getattr(self, "engram_side", None) is not None
@@ -10721,6 +11378,7 @@ class PreparedDecoder:
             and any("compressor" in layer.attention and ratios[i] == 2 for i, layer in enumerate(weights.layers[:decoder_start]))
         )
         self.row_shard_roce_attn = False
+        self.row_shard_roce_asym = False
         roce_attn_scratch = None
         roce_window_target = None
         if self.row_shard_dma:
@@ -10806,7 +11464,48 @@ class PreparedDecoder:
             self.is_asym_row_shard = False
             self.shard_tokens = roce_shard_tokens
             wv_chk_in = wv_chk_out = None
-            if bool(row_shard_attention):
+            has_rep_attn = rep_attn is not None and all(i in rep_attn for i in range(decoder_start))
+            if (
+                bool(prefill_pol.roce_asym_half_attn)
+                and bool(row_shard_attention)
+                and can_overlap
+                and has_rep_attn
+                and encoder_tokens >= 2048
+                and encoder_tokens % (2 * world) == 0
+                and (encoder_tokens // (2 * world)) % 128 == 0
+            ):
+                st_h = self.half_tokens // world
+                dev = scratch.residual.device
+                asym_kv_fits = True
+                for comp_cols in sorted(
+                    {
+                        (2560 if ratios[i] == 2 else 1024)
+                        for i, layer in enumerate(weights.layers[:decoder_start])
+                        if "compressor" in layer.attention
+                    }
+                ):
+                    kv_in_c = declaration_tensor(
+                        examples, f"row_shard_roce.kv_pack_in.{comp_cols}", (st_h, comp_cols), torch.bfloat16, dev
+                    )
+                    kv_out_c = declaration_tensor(
+                        examples, f"row_shard_roce.kv_pack_out_a.{comp_cols}", (self.half_tokens, comp_cols), torch.bfloat16, dev
+                    )
+                    if not PreparedGatherShards.fits(runtime, kv_in_c, kv_out_c):
+                        asym_kv_fits = False
+                        break
+                attn_wv = getattr(scratch.attention, "window_values", None)
+                if (
+                    attn_wv is not None
+                    and PreparedReduceScatter.fits(
+                        runtime, scratch.attention.output[: self.half_tokens], scratch.attention_output[:st_h]
+                    )
+                    and PreparedGatherShards.fits(runtime, attn_wv[:st_h], attn_wv[: self.half_tokens])
+                    and asym_kv_fits
+                ):
+                    self.row_shard_roce_asym = True
+                    self.max_shard_tokens = st_h
+                    self.shard_tokens = st_h
+            if bool(row_shard_attention) and not self.row_shard_roce_asym:
                 dev = scratch.residual.device
                 roce_window_local = declaration_tensor(
                     examples, "row_shard_roce.window_local", (roce_shard_tokens, 512), torch.bfloat16, dev
@@ -10814,7 +11513,6 @@ class PreparedDecoder:
                 roce_window_target = declaration_tensor(
                     examples, "row_shard_roce.window_full", (encoder_tokens, 512), torch.bfloat16, dev
                 )
-                has_rep_attn = rep_attn is not None and all(i in rep_attn for i in range(decoder_start))
                 if has_rep_attn and PreparedGatherShards.fits(runtime, roce_window_local, roce_window_target):
                     self.row_shard_roce_attn = True
                     roce_attn_scratch = AttentionScratch.allocate(
@@ -10915,10 +11613,10 @@ class PreparedDecoder:
             )
             else None
         )
-        if self.row_shard_dma:
+        if self.row_shard_dma or self.row_shard_roce_asym:
             r = getattr(weights.shard, "rank", 0)
             dev = scratch.residual.device
-            s0 = self.rank_row_offsets[r]
+            s0 = self.rank_row_offsets[r] if self.row_shard_dma else r * self.shard_tokens
             self._rank_row_offset = int(s0)
             self._shard_rank = _ShardRankSlot(r)
             self.shard_rows_a = persistent_copy(torch.arange(s0, s0 + self.shard_tokens, dtype=torch.int64, device=dev))
@@ -10998,6 +11696,7 @@ class PreparedDecoder:
                         source_indices=self.window_metadata,
                         row_shard_dma=self.row_shard_dma,
                         row_shard_roce=self.row_shard_roce,
+                        half_batch_row_shard=self.row_shard_dma or self.row_shard_roce_asym,
                         shard=weights.shard,
                         runtime=runtime,
                         coordinator=coordinator,
@@ -11036,9 +11735,10 @@ class PreparedDecoder:
             pipelined_ffn = layer_pipelined[index] and boundary is None
             layer_row_shard_dma = self.row_shard_dma and index < decoder_start and pipelined_ffn
             layer_row_shard_roce = self.row_shard_roce and index < decoder_start
+            layer_row_shard_roce_asym = self.row_shard_roce_asym and index < decoder_start
             layer_row_shard_roce_attn = layer_row_shard_roce and self.row_shard_roce_attn
             pipelined_attn = None
-            if pipelined_ffn and boundary is None:
+            if (pipelined_ffn or layer_row_shard_roce_asym) and boundary is None:
                 if "compressor" not in layer.attention and "index_q" not in layer.attention:
                     pipelined_attn = "full"
                 else:
@@ -11088,8 +11788,17 @@ class PreparedDecoder:
                 elif max_eng_rows >= 1:
                     needed_chunks = max(min_eng_chunks, (encoder_tokens + max_eng_rows - 1) // max_eng_rows)
                     next_engram_defer = needed_chunks <= 2 * target_count
+            layer_steering = None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index)
             boundary_defer_mlp_b = bool(
                 layer_row_shard_dma and defer and next_has_boundary and (self.packing is not None or self.encoder_only)
+            )
+            asym_defer_mlp_b = bool(
+                layer_row_shard_roce_asym
+                and defer
+                and index + 1 < len(active_layers)
+                and index + 1 < decoder_start
+                and not next_has_boundary
+                and layer_steering is None
             )
             defer_mlp_b = (
                 (
@@ -11100,6 +11809,7 @@ class PreparedDecoder:
                     and not next_has_boundary
                 )
                 or boundary_defer_mlp_b
+                or asym_defer_mlp_b
             )
             layer_tokens = _layer_tokens(index)
             overlap_engram = (
@@ -11151,7 +11861,7 @@ class PreparedDecoder:
                     }
                 else:
                     layer_rep_attn = weights.replicated_attention.get(index)
-            elif layer_row_shard_roce_attn:
+            elif layer_row_shard_roce_attn or layer_row_shard_roce_asym:
                 layer_rep_attn = weights.replicated_attention.get(index)
             overlapped_dma_moe = (
                 (layer_row_shard_dma and (decoder_start is None or index < decoder_start))
@@ -11190,6 +11900,11 @@ class PreparedDecoder:
                 and self.shard_tokens % 2 == 0
                 and (self.shard_tokens // 2) >= 256
             )
+            prev_cr_mlp_1 = (
+                self.layers[index - 1].cr_mlp_1
+                if (prev_defer_mlp_b and layer_row_shard_roce_asym and index > 0)
+                else None
+            )
             prepared_layer = PreparedLayer(
                 index,
                 layer,
@@ -11220,7 +11935,9 @@ class PreparedDecoder:
                 pipelined_attn=pipelined_attn,
                 row_shard_dma=layer_row_shard_dma,
                 row_shard_roce=layer_row_shard_roce,
+                row_shard_roce_asym=layer_row_shard_roce_asym,
                 row_shard_attn=layer_row_shard_roce_attn,
+                prev_cr_mlp_1=prev_cr_mlp_1,
                 shard_rows=shared_shard_rows if (layer_row_shard_dma or layer_row_shard_roce) else None,
                 replicated_attention=layer_rep_attn,
                 rank_row_splits=self.rank_row_splits if self.is_asym_row_shard else None,
@@ -11233,7 +11950,7 @@ class PreparedDecoder:
                 dfly_target_layer=index if self.dfly2_indices else None,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
-                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
+                steering=layer_steering,
                 policy=self.policy,
                 engram_gather_runtime=(
                     engram_gather_runtime
@@ -11248,6 +11965,13 @@ class PreparedDecoder:
                 next_is_engram=next_is_engram,
                 ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
             )
+            if prev_cr_mlp_1 is not None and isinstance(workspace, ScratchArena) and workspace.overlap:
+                prev_plan = prev_cr_mlp_1.reduce.plan
+                req_sms = _roce_reserve_sms(layer_runtime)
+                for plan in prepared_layer.attention.plans():
+                    workspace.register_parallel(prev_plan, plan, reserve_sms=req_sms)
+                for plan in getattr(prepared_layer, "shard_prep_plans", ()):
+                    workspace.register_parallel(prev_plan, plan, reserve_sms=req_sms)
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
                 if prepared_layer.engram is not None and getattr(prev_l, "cr_mlp_1", None) is not None:
@@ -11658,6 +12382,7 @@ class PreparedDecoder:
                 source_indices=self.window_metadata,
                 row_shard_dma=self.row_shard_dma,
                 row_shard_roce=self.row_shard_roce,
+                half_batch_row_shard=self.row_shard_dma or self.row_shard_roce_asym,
                 shard=weights.shard,
                 runtime=runtime,
                 coordinator=coordinator,
@@ -11841,7 +12566,7 @@ class PreparedDecoder:
             if self.vision is not None
             else metadata.token_ids
         )
-        if getattr(self, "row_shard_dma", False):
+        if getattr(self, "row_shard_dma", False) or getattr(self, "row_shard_roce_asym", False):
             s_tok = self.shard_tokens
             if getattr(self, "shard_host_rows", False) and self.host_rows is not None:
                 res_a, res_b = self.host_rows.gather_sharded(
@@ -12015,7 +12740,9 @@ class PreparedDecoder:
             residual = host_embed_out[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (residual,)
         shard_inputs = None
-        if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
+        if (getattr(self, "row_shard_attention", False) or getattr(self, "row_shard_roce_asym", False)) and isinstance(
+            indices, AttentionGeometry
+        ):
             ra, rb = self.shard_rows_a, self.shard_rows_b
             rank_slot = getattr(self, "_shard_rank", None)
             if getattr(self, "is_asym_row_shard", False):
@@ -12108,7 +12835,7 @@ class PreparedDecoder:
             )
         deferred_src_b = None
 
-        if getattr(self, "row_shard_attention", False):
+        if getattr(self, "row_shard_attention", False) or getattr(self, "row_shard_roce_asym", False):
             selection = ((None, None), None, None)
         elif getattr(self, "row_shard_roce_attn", False):
             selection = (torch.full((self.shard_tokens, 512), -1, dtype=torch.int32, device=dev), None, None)
@@ -12136,7 +12863,9 @@ class PreparedDecoder:
         ) if has_image_mask else None
         image_mask_sh = (
             torch.index_select(image_mask, 0, self.shard_rows)
-            if image_mask is not None and getattr(self, "row_shard_roce", False)
+            if image_mask is not None
+            and getattr(self, "row_shard_roce", False)
+            and not getattr(self, "row_shard_roce_asym", False)
             else None
         )
         image_mask_dma = (
@@ -12144,7 +12873,8 @@ class PreparedDecoder:
                 torch.index_select(image_mask, 0, self.shard_rows_a),
                 torch.index_select(image_mask, 0, self.shard_rows_b),
             )
-            if image_mask is not None and getattr(self, "row_shard_dma", False)
+            if image_mask is not None
+            and (getattr(self, "row_shard_dma", False) or getattr(self, "row_shard_roce_asym", False))
             else None
         )
         engram_states = {
@@ -12296,7 +13026,7 @@ class PreparedDecoder:
                 layer_kw["next_layer_index"] = next_layer_index
                 layer_kw["weight_channel_token"] = weight_channel_token
                 layer_kw["weight_handoff"] = weight_handoff
-            if getattr(layer, "row_shard_dma", False):
+            if getattr(layer, "row_shard_dma", False) or getattr(layer, "row_shard_roce_asym", False):
                 layer_image_mask = image_mask_dma
             elif getattr(layer, "row_shard_roce", False):
                 layer_image_mask = image_mask_sh

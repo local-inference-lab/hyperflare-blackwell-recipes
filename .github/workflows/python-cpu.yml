@@ -266,6 +266,7 @@ jobs:
             tests/recipes/test_deepseek41_scratch.py \
             tests/recipes/test_deepseek41_tp3_clean_port.py \
             tests/recipes/test_deepseek41_row_shard_prefill.py \
+            tests/recipes/test_deepseek41_roce_asym_half_attn.py \
             tests/recipes/test_deepseek41_staged.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
