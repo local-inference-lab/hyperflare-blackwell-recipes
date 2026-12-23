@@ -754,4 +754,113 @@ def test_compact_paged_kv_and_mamba_ring_non_power_of_two():
     assert torch.equal(dt_view[1, :, 0], dt_orig[1, :, 2])
 
 
+def test_gumbel_argmax_packed_part_evict_first_ptx_parity_and_cudagraph():
+    import triton
+    from hyperflare_recipes.recipes.nemotron_h import litetree as lt
 
+    device = torch.device("cuda:0")
+    torch.manual_seed(665)
+    V = 16384
+    block = lt._SCORE_BLOCK
+    blocks = triton.cdiv(V, block)
+    b_pad = triton.next_power_of_2(blocks)
+    cap = 8
+    P = 6
+
+    # Row 0..3 stochastic active (temp > 0), row 4 greedy (temp == 0), row 5 inactive (req < 0).
+    probs = torch.zeros((P, V), dtype=torch.float32, device=device)
+    # Place known non-zero support so stochastic draws must land on support tokens.
+    support = torch.tensor([17, 4099, 8201, 16381], dtype=torch.long, device=device)
+    for r in range(4):
+        probs[r, support] = torch.tensor([0.1, 0.2, 0.3, 0.4], device=device)
+    probs[4, 42] = 1.0
+    probs[5, 99] = 1.0
+
+    packed_req = torch.tensor([0, 1, 2, 3, 4, -1], dtype=torch.int32, device=device)
+    packed_depth = torch.tensor([0, 1, 2, 3, 0, 0], dtype=torch.int32, device=device)
+    seed = torch.full((cap,), 123456789, dtype=torch.int64, device=device)
+    base_off = torch.arange(cap, dtype=torch.int64, device=device) * 7
+    params = torch.zeros((cap * 6,), dtype=torch.float32, device=device)
+    params[0:4 * 6:6] = 0.8
+    params[4 * 6] = 0.0  # greedy row
+    slots = torch.arange(cap, dtype=torch.int32, device=device)
+
+    part_val = torch.full((P, blocks), float("nan"), dtype=torch.float32, device=device)
+    part_id = torch.full((P, blocks), -1, dtype=torch.int32, device=device)
+    # Seed greedy row 4 block-0 max so finish kernel picks greedy token 42.
+    part_val[4].fill_(-float("inf"))
+    part_val[4, 0] = 5.0
+    part_id[4].fill_(V)
+    part_id[4, 0] = 42
+
+    score_valid = torch.ones((P,), dtype=torch.bool, device=device)
+    stoch_valid = torch.ones((P,), dtype=torch.bool, device=device)
+    draws = torch.full((P,), -1, dtype=torch.int64, device=device)
+    valid = torch.zeros((P,), dtype=torch.bool, device=device)
+
+    compiled = lt._gumbel_argmax_packed_part_kernel[(P, blocks)](
+        probs, packed_req, packed_depth, seed, base_off, params, slots,
+        part_val, part_id,
+        CAPACITY=cap, V=V, BLOCK=block, BLOCKS=blocks, num_warps=8,
+    )
+    lt._gumbel_argmax_finish_kernel[(P,)](
+        part_val, part_id, packed_req, params, slots,
+        score_valid, stoch_valid, draws, valid,
+        CAPACITY=cap, BLOCKS=blocks, B_PAD=b_pad, V=V, num_warps=2,
+    )
+    torch.cuda.synchronize(device)
+
+    ptx = compiled.asm["ptx"]
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
+
+    # Active stochastic rows must produce valid draws strictly inside positive-probability support.
+    support_set = set(support.tolist())
+    assert bool(valid[:5].all().item())
+    assert not bool(valid[5].item())
+    for r in range(4):
+        assert int(draws[r].item()) in support_set
+    # Greedy row 4 is untouched by gumbel_argmax_packed_part and resolves to 42.
+    assert int(draws[4].item()) == 42
+    # Inactive row 5 part buffers remain untouched (NaN / -1).
+    assert torch.isnan(part_val[5]).all()
+    assert bool((part_id[5] == -1).all().item())
+
+    expected_pv = part_val[:5].clone()
+    expected_pi = part_id[:5].clone()
+    expected_draws = draws.clone()
+    expected_valid = valid.clone()
+
+    # Verify zero-alloc CUDAGraph replay parity.
+    part_val[:4].fill_(float("nan"))
+    part_id[:4].fill_(-1)
+    draws.fill_(-1)
+    valid.zero_()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            lt._gumbel_argmax_packed_part_kernel[(P, blocks)](
+                probs, packed_req, packed_depth, seed, base_off, params, slots,
+                part_val, part_id,
+                CAPACITY=cap, V=V, BLOCK=block, BLOCKS=blocks, num_warps=8,
+            )
+            lt._gumbel_argmax_finish_kernel[(P,)](
+                part_val, part_id, packed_req, params, slots,
+                score_valid, stoch_valid, draws, valid,
+                CAPACITY=cap, BLOCKS=blocks, B_PAD=b_pad, V=V, num_warps=2,
+            )
+        part_val[:4].fill_(float("nan"))
+        part_id[:4].fill_(-1)
+        draws.fill_(-1)
+        valid.zero_()
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(part_val[:5], expected_pv)
+        assert torch.equal(part_id[:5], expected_pi)
+        assert torch.equal(draws, expected_draws)
+        assert torch.equal(valid, expected_valid)
+    finally:
+        graph.reset()

@@ -921,3 +921,11 @@
     LocalSpark serving on a full checkpoint, and verify
     `tests/mistral5/test_localspark.py` on discrete SM120 and SM103 hardware.
     Close once exported-core LocalSpark serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `FilteredProbs` in
+    `hyperflare_recipes/recipes/nemotron_h/litetree.py:_gumbel_argmax_packed_part_kernel`
+    through Layer-3 `ignition export` and live `flare run CORE` Nemotron-H LiteTree
+    speculative serving on a full checkpoint, and verify
+    `tests/recipes/nemotron_h/test_litetree_cuda.py` plus interleaved cold-DRAM
+    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once exported-core
+    serving and SM120/SM103 CUDA runs pass.

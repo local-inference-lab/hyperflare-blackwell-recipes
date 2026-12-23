@@ -389,3 +389,48 @@ def test_draft_weights_cross_layer_mixed_qkv_preserves_all_context_kv(monkeypatc
         "layers.1.self_attn.v_proj",
     )]
     assert loaded.context_kv == ("mixed", recorded_mixed_ctx[0])
+
+
+def test_gumbel_argmax_packed_part_sm120_ptx_emits_evict_first():
+    import os
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.recipes.nemotron_h import litetree as lt
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    vocab = 131072
+    block = lt._SCORE_BLOCK
+    blocks = triton.cdiv(vocab, block)
+    signature = {
+        "FilteredProbs": "*fp32",
+        "PackedReq": "*i32",
+        "PackedDepth": "*i32",
+        "Seed": "*i64",
+        "BaseOffset": "*i64",
+        "Parameters": "*fp32",
+        "Slots": "*i32",
+        "PartVal": "*fp32",
+        "PartId": "*i32",
+    }
+    constexprs = {
+        "CAPACITY": 64,
+        "V": vocab,
+        "BLOCK": block,
+        "BLOCKS": blocks,
+    }
+    compiled = triton_compile(
+        ASTSource(
+            fn=lt._gumbel_argmax_packed_part_kernel,
+            signature=signature,
+            constexprs=constexprs,
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 8},
+    )
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    )

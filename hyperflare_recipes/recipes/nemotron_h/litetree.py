@@ -1310,7 +1310,7 @@ def _gumbel_argmax_packed_part_kernel(
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
     neg_inf = tl.full([BLOCK], -float("inf"), dtype=tl.float32)
-    prob = tl.load(FilteredProbs + p.to(tl.int64) * V + token, mask=inside, other=0.0).to(tl.float32)
+    prob = tl.load(FilteredProbs + p.to(tl.int64) * V + token, mask=inside, other=0.0, eviction_policy="evict_first").to(tl.float32)
     has_nan = tl.max((inside & (prob != prob)).to(tl.int32), axis=0)
     g = _splitmix_gumbel(seed, pos, token.to(tl.int64))
     val = tl.where(inside & (prob > 0.0), (tl.log(tl.maximum(prob, 1e-38)) + g).to(tl.float32), neg_inf)
