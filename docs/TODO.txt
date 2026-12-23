@@ -994,3 +994,12 @@
     Qwen3.8 checkpoint, and verify `tests/components/test_qsa_output_gate.py`
     plus interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
     hardware. Close once exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Hidden` and
+    `Gate` in `hyperflare_recipes/components/gated_norm.py:_gated_values`
+    (shared by `_gated_rms_norm` and `_gated_rms_norm_mxfp8`) through Layer-3
+    `ignition export` and live `flare run CORE` serving on a Qwen3.8,
+    Nemotron-H, or Mistral 5 checkpoint, and verify
+    `tests/components/test_gated_norm_evict_first_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.

@@ -210,6 +210,7 @@ jobs:
             tests/components/test_inkling2_router_vec_residual_sm121.py \
             tests/components/test_qsa_output_gate.py \
             tests/components/test_hyperconnection_tuning_contracts.py \
+            tests/components/test_gated_norm_ptx.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
             tests/components/test_wide_paged_decode.py \

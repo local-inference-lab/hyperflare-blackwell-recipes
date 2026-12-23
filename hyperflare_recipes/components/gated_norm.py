@@ -28,8 +28,8 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
     live = row < tl.load(Live)
     live_mask = mask & live
     offset = row * (HEADS * DIM) + head * DIM + column
-    hidden = tl.load(Hidden + offset, mask=live_mask, other=0.0).to(tl.float32)
-    gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=live_mask, other=0.0).to(tl.float32)
+    hidden = tl.load(Hidden + offset, mask=live_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=live_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     gate = gate * tl.sigmoid(gate) if SILU_GATE else tl.sigmoid(gate)
     if not NORM_BEFORE_GATE:
         hidden = hidden * gate
