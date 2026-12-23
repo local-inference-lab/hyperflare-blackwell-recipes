@@ -3901,6 +3901,7 @@ def _prepare_rank_body(
                             sequence=sequence,
                             session=session,
                             runtime=collective,
+                            embedding_runtime=embedding_collective,
                             prefill_runtime=mixed_runtime,
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,

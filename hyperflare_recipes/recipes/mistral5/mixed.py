@@ -590,6 +590,7 @@ class PreparedMixedW1Core:
         page_tokens: int,
         name: str,
         shared_token_page_table: torch.Tensor | None = None,
+        embedding_runtime=None,
     ) -> None:
         device = pool.backing.device
         blocks = int(inputs.page_tables.shape[1])
@@ -652,6 +653,7 @@ class PreparedMixedW1Core:
             gather_logits=True,
             indexer_supertile_k=indexer_supertile_k,
             runtime=prefill_runtime,
+            embedding_runtime=embedding_runtime,
             vocabulary_runtime=vocabulary_runtime,
             coordinator=coordinator,
             context=context,
@@ -1026,6 +1028,7 @@ class PreparedMixedSpeculativeRound:
             gather_logits=not self.vocabulary_parallel,
             indexer_supertile_k=indexer_supertile_k,
             runtime=prefill_runtime,
+            embedding_runtime=ctx.embedding_runtime,
             vocabulary_runtime=ctx.vocabulary_runtime,
             coordinator=ctx.coordinator,
             context=ctx.context,

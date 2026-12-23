@@ -447,3 +447,104 @@ def test_manifest_parameters_emit_embedding_layout_for_aligned_tp() -> None:
         "assert 'hyperflare_recipes.recipes.mistral5.weights' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_mixed_prefill_forwards_embedding_runtime_to_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mixed-prefill constructors must thread embedding_runtime to PreparedMistral5Decoder."""
+    import inspect
+
+    from hyperflare_recipes.recipes.mistral5 import mixed as m5_mixed
+
+    assert "embedding_runtime" in inspect.signature(m5_mixed.PreparedMixedW1Core.__init__).parameters
+
+    seen: list[object] = []
+
+    class _Stop(RuntimeError):
+        pass
+
+    def _capture_decoder(*args, **kwargs):
+        seen.append(kwargs.get("embedding_runtime"))
+        raise _Stop()
+
+    monkeypatch.setattr(m5_mixed, "PreparedMistral5Decoder", _capture_decoder)
+    monkeypatch.setattr(m5_mixed, "_allocate_role_inputs", lambda *a, **kw: SimpleNamespace(token_ids=torch.zeros((1,), dtype=torch.int64)))
+    monkeypatch.setattr(m5_mixed.GDPMetadata, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace(query_start_loc=torch.zeros((2,), dtype=torch.int32))))
+    monkeypatch.setattr(m5_mixed.MixedGDPPacking, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(m5_mixed.Mistral5Metadata, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+
+    emb_rt = object()
+    pool = SimpleNamespace(backing=torch.zeros((1,), dtype=torch.uint8))
+    inputs = SimpleNamespace(page_tables=torch.zeros((1, 1), dtype=torch.int32), steering_scales=None)
+    weights = SimpleNamespace(shard=TensorParallelShard(0, 2))
+    workspaces = SimpleNamespace(main=ScratchArena("cpu"), moe=ScratchArena("cpu"))
+    shared_prefill = SimpleNamespace(rows=lambda *a, **kw: SimpleNamespace())
+    shared_gdp = SimpleNamespace(slice=lambda *a, **kw: SimpleNamespace())
+
+    with pytest.raises(_Stop):
+        m5_mixed.PreparedMixedW1Core(
+            weights=weights,
+            pool=pool,
+            requests=SimpleNamespace(),
+            inputs=inputs,
+            workspaces=workspaces,
+            shared_prefill_scratch=shared_prefill,
+            shared_mixed_gdp_scratch=shared_gdp,
+            completion=SimpleNamespace(),
+            prompt_completion=SimpleNamespace(),
+            decode_completion=SimpleNamespace(),
+            frame=torch.zeros((1,), dtype=torch.int64),
+            sequence=torch.zeros((1,), dtype=torch.int64),
+            session=SimpleNamespace(),
+            runtime=SimpleNamespace(),
+            prefill_runtime=SimpleNamespace(),
+            vocabulary_runtime=SimpleNamespace(),
+            embedding_runtime=emb_rt,
+            coordinator=SimpleNamespace(),
+            context=None,
+            batch=2,
+            prefill=4,
+            stream_overlap=False,
+            indexer_supertile_k=128,
+            page_tokens=128,
+            name="mixed.w1",
+        )
+    assert seen == [emb_rt]
+
+    # Also verify PreparedMixedSpeculativeRound forwards ctx.embedding_runtime.
+    ctx_emb_rt = object()
+    ctx = SimpleNamespace(
+        pool=pool,
+        inputs=inputs,
+        weights=SimpleNamespace(
+            shard=TensorParallelShard(0, 2),
+            config=SimpleNamespace(dim=256, local_vocab_size=lambda s: 16),
+        ),
+        requests=SimpleNamespace(vocab_size=32),
+        workspaces=workspaces,
+        vocabulary_parallel=True,
+        session=SimpleNamespace(),
+        embedding_runtime=ctx_emb_rt,
+        vocabulary_runtime=SimpleNamespace(),
+        coordinator=SimpleNamespace(),
+        context=None,
+        gdp_records_for=lambda b, w: SimpleNamespace(),
+        conv_state_for_batch=lambda b, w: SimpleNamespace(),
+    )
+    with pytest.raises(_Stop):
+        m5_mixed.PreparedMixedSpeculativeRound(
+            ctx,
+            batch=2,
+            width=2,
+            prefill=4,
+            name="mixed.spec",
+            shared_prefill_scratch=shared_prefill,
+            shared_mixed_gdp_scratch=shared_gdp,
+            prompt_mtp_scratch=SimpleNamespace(),
+            prompt_completion=SimpleNamespace(),
+            decode_completion=SimpleNamespace(),
+            prefill_runtime=SimpleNamespace(),
+            stream_overlap=False,
+            indexer_supertile_k=128,
+        )
+    assert seen == [emb_rt, ctx_emb_rt]
+
