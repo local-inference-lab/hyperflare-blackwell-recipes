@@ -188,6 +188,7 @@ jobs:
             tests/components/test_shared_expert_schedule_tuning.py \
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_side_streams.py \
+            tests/components/test_window_attention_ptx.py \
             tests/components/test_host_embedding.py \
             tests/components/test_gated_compression_ptx.py \
             tests/components/test_ds41_canonical_presplit.py \

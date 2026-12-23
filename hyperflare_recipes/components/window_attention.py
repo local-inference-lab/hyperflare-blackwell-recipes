@@ -92,13 +92,13 @@ def _commit_circular_kv(
     ring_slot = absolute % WINDOW
     valid = (state > 0) & (count > 0) & (absolute >= start) & (dim < WIDTH)
     src_row = begin + absolute - start
-    k_val = tl.load(Keys + src_row * KS + dim, valid, other=0.0)
-    v_val = tl.load(Values + src_row * VS + dim, valid, other=0.0)
+    k_val = tl.load(Keys + src_row * KS + dim, valid, other=0.0, eviction_policy="evict_first")
+    v_val = tl.load(Values + src_row * VS + dim, valid, other=0.0, eviction_policy="evict_first")
     if CLAMP_FP8:
         k_val = tl.clamp(k_val.to(tl.float32), -448.0, 448.0)
         v_val = tl.clamp(v_val.to(tl.float32), -448.0, 448.0)
-    tl.store(HistoryKeys + state * HKS + ring_slot * WIDTH + dim, k_val, valid)
-    tl.store(HistoryValues + state * HVS + ring_slot * WIDTH + dim, v_val, valid)
+    tl.store(HistoryKeys + state * HKS + ring_slot * WIDTH + dim, k_val, valid, eviction_policy="evict_first")
+    tl.store(HistoryValues + state * HVS + ring_slot * WIDTH + dim, v_val, valid, eviction_policy="evict_first")
 
 
 def commit_circular_kv(key, value, history_key, history_value, metadata, counts=None):
