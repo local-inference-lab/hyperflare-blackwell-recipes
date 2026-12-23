@@ -2813,3 +2813,196 @@ def test_decoder_trailing_gdp_and_dense_ffn_preserves_donor_selected_positions_c
         if prefill_decoder is not None:
             prefill_decoder.close()
         session.close()
+
+
+def test_select_gkv_splits_sm_aware_bounds_and_monotonicity_cpu() -> None:
+    """Verify SM-aware Split-K selection preserves SM120 defaults and scales monotonically on <96-SM devices."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.mistral5.localspark import (
+        _resolve_gkv_active_sms,
+        _select_gkv_splits,
+    )
+
+    # Large-SM devices (>=96 SMs) and unspecified SM counts retain exact SM120 defaults.
+    for sms in (None, 96, 128, 170):
+        for rows in (1, 2, 4, 8, 16):
+            assert _select_gkv_splits(rows, active_sms=sms) == 32
+        for rows in (17, 32, 64, 128):
+            assert _select_gkv_splits(rows, active_sms=sms) == 16
+
+    # 40-48 SM SM121 parts and Green Context partitions (<96 SMs) scale monotonically.
+    for sms in (40, 44, 48):
+        assert _select_gkv_splits(1, active_sms=sms) == 32
+        assert _select_gkv_splits(2, active_sms=sms) == 32
+        assert _select_gkv_splits(4, active_sms=sms) == 16
+        assert _select_gkv_splits(8, active_sms=sms) == 8
+        assert _select_gkv_splits(16, active_sms=sms) == 4
+        assert _select_gkv_splits(32, active_sms=sms) == 4
+        assert _select_gkv_splits(64, active_sms=sms) == 4
+
+    for sms in (1, 8, 16, 24, 33, 40, 44, 48, 64, 95):
+        prev = 32
+        for rows in (1, 2, 3, 4, 8, 12, 16, 24, 32, 64):
+            splits = _select_gkv_splits(rows, active_sms=sms)
+            assert 4 <= splits <= 32
+            assert DONOR_TOPK % splits == 0
+            assert splits & (splits - 1) == 0
+            assert splits <= prev
+            if splits < 32:
+                assert rows * splits >= sms
+            prev = splits
+
+    for rows in (1, 4, 8, 16, 32):
+        prev = 1
+        for sms in (1, 8, 16, 32, 40, 44, 48, 64, 95, 96, 170):
+            splits = _select_gkv_splits(rows, active_sms=sms)
+            assert splits >= prev
+            prev = splits
+
+    # Validation rejects non-positive and boolean arguments.
+    for bad in (0, -1, True, False):
+        with pytest.raises(ValueError, match="rows"):
+            _select_gkv_splits(bad)
+        with pytest.raises(ValueError, match="active_sms"):
+            _select_gkv_splits(4, active_sms=bad)
+
+    # Session device_identity fallback on CPU devices.
+    cpu = torch.device("cpu")
+    assert _resolve_gkv_active_sms(cpu, None) is None
+    assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=44))) == 44
+    assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=0))) is None
+    assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=True))) is None
+
+
+def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PreparedMistral5GlobalKVTap uses active SM count for splits with FP32 parity and zero-alloc CUDAGraph replay."""
+    from b12x._lib.utils import device as b12x_device
+    from b12x.attention.qsa import write_fp8_block128_kv
+    from b12x.preparation import PreparationSession
+
+    device = _require_cuda()
+    torch.manual_seed(177)
+
+    dim = 3072
+    rows = 16
+    num_pages = 8
+    max_pages = 8
+    prefix_len = 256
+    q_dim = LOCALSPARK_NUM_HEADS * LOCALSPARK_HEAD_DIM
+
+    kc = torch.zeros((num_pages, PAGE_TOKENS, 1, 256), dtype=torch.float8_e4m3fn, device=device)
+    vc = torch.zeros((num_pages, PAGE_TOKENS, 1, 256), dtype=torch.float8_e4m3fn, device=device)
+    ks = torch.zeros((num_pages, PAGE_TOKENS, 1, 2), dtype=torch.float32, device=device)
+    vs = torch.zeros((num_pages, PAGE_TOKENS, 1, 2), dtype=torch.float32, device=device)
+    rk = torch.randn((prefix_len, 1, 256), dtype=torch.bfloat16, device=device) * 0.8
+    rv = torch.randn((prefix_len, 1, 256), dtype=torch.bfloat16, device=device) * 0.8
+    write_fp8_block128_kv(rk, rv, kc, vc, ks, vs, torch.arange(prefix_len, dtype=torch.int64, device=device))
+    donor_kv = SparseMQACacheView(kc, vc, ks, vs, None, True)
+
+    weights = GlobalKVTapWeights(
+        in_norm=torch.ones((dim,), dtype=torch.float32, device=device),
+        q_down=torch.randn((LOCALSPARK_RANK, dim), dtype=torch.bfloat16, device=device) * 0.03,
+        q_norm=torch.ones((LOCALSPARK_RANK,), dtype=torch.float32, device=device),
+        q_up=torch.randn((q_dim, LOCALSPARK_RANK), dtype=torch.bfloat16, device=device) * 0.03,
+        attn_sink=torch.randn((LOCALSPARK_NUM_HEADS,), dtype=torch.float32, device=device) * 0.2,
+        o_down=torch.randn((LOCALSPARK_RANK, q_dim), dtype=torch.bfloat16, device=device) * 0.03,
+        o_up=torch.randn((dim, LOCALSPARK_RANK), dtype=torch.bfloat16, device=device) * 0.03,
+    )
+
+    # Simulate a 40-SM RTX Spark / Green Context partition; rows=16 must choose splits=4 (4*16=64 >= 40).
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda _dev: 40)
+    session = PreparationSession(device=device, autotune=False)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        gkv = PreparedMistral5GlobalKVTap(
+            rows=rows,
+            max_pages=max_pages,
+            weights=weights,
+            donor_kv=donor_kv,
+            norm_eps=1e-5,
+            session=session,
+            name="test.gkv.sm40",
+        )
+        assert gkv.splits == 4
+        assert tuple(gkv.partial_o.shape) == (rows, 4, LOCALSPARK_NUM_HEADS, LOCALSPARK_HEAD_DIM)
+
+        donor_sel = torch.full((rows, DONOR_TOPK), -1, dtype=torch.int32, device=device)
+        for r in range(rows - 2):
+            n_sel = 32 + (r * 16) % (prefix_len - 32)
+            donor_sel[r, :n_sel] = torch.arange(n_sel, dtype=torch.int32, device=device)
+        # row rows-2: sink-only; row rows-1: inactive (pos < 0)
+        pt = torch.arange(max_pages, dtype=torch.int32, device=device).unsqueeze(0).expand(rows, -1).contiguous()
+        clens = torch.full((rows,), prefix_len, dtype=torch.int32, device=device)
+        clens[rows - 2] = 0
+        positions = torch.full((rows,), prefix_len, dtype=torch.int64, device=device)
+        positions[rows - 2] = 0
+        positions[rows - 1] = -1
+
+        res_orig = torch.randn((rows, dim), dtype=torch.bfloat16, device=device) * 0.5
+        attn_w = torch.ones((dim,), dtype=torch.bfloat16, device=device) * 1.1
+        short_w = torch.ones((dim,), dtype=torch.bfloat16, device=device) * 0.9
+
+        res_eager = res_orig.clone()
+        normed_eager = torch.empty_like(res_orig)
+        shortcut_eager = torch.empty_like(res_orig)
+        gkv.prepare_round_slots(donor_sel, pt, clens)
+        gkv.run_and_dual_norm(res_eager, positions, attn_w, short_w, normed_eager, shortcut_eager)
+        torch.cuda.synchronize(device)
+
+        # Inactive row residual stays bit-identical.
+        assert torch.equal(res_eager[rows - 1], res_orig[rows - 1])
+
+        # Compare against FP32 reference on the same dequantized FP8 donor KV.
+        def _rms(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            inv = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-5)
+            return (xf * inv * w.float()).to(torch.bfloat16)
+
+        xn = _rms(res_orig, weights.in_norm)
+        q_low = F.linear(xn.float(), weights.q_down.float()).to(torch.bfloat16)
+        q = F.linear(_rms(q_low, weights.q_norm).float(), weights.q_up.float()).view(rows, 16, 256)
+        flat_k = donor_kv.key_cache.view(-1, 256).float()
+        flat_v = donor_kv.value_cache.view(-1, 256).float()
+        flat_ks = donor_kv.key_scales.view(-1, 2)
+        flat_vs = donor_kv.value_scales.view(-1, 2)
+        k_deq = torch.cat([flat_k[:, :128] * flat_ks[:, 0:1], flat_k[:, 128:] * flat_ks[:, 1:2]], dim=-1)
+        v_deq = torch.cat([flat_v[:, :128] * flat_vs[:, 0:1], flat_v[:, 128:] * flat_vs[:, 1:2]], dim=-1)
+
+        attn_ref = torch.zeros((rows, 16, 256), dtype=torch.float32, device=device)
+        for b in range(rows):
+            if int(positions[b].item()) < 0:
+                continue
+            valid = donor_sel[b][donor_sel[b] >= 0].long()
+            if valid.numel() == 0:
+                continue
+            kb, vb = k_deq[valid], v_deq[valid]
+            logits = torch.matmul(q[b].float(), kb.t()) * (256**-0.5)
+            logits_ext = torch.cat([logits, weights.attn_sink.float().unsqueeze(1)], dim=1)
+            probs = torch.softmax(logits_ext, dim=-1)[:, :-1]
+            attn_ref[b] = torch.matmul(probs, vb)
+        o_low_ref = F.linear(attn_ref.view(rows, q_dim), weights.o_down.float()).to(torch.bfloat16)
+        delta_ref = F.linear(o_low_ref.float(), weights.o_up.float()).to(torch.bfloat16)
+        active_mask = (positions >= 0).unsqueeze(1)
+        res_ref = torch.where(active_mask, (res_orig.float() + delta_ref.float()).to(torch.bfloat16), res_orig)
+        torch.testing.assert_close(res_eager, res_ref, atol=4e-2, rtol=4e-2)
+
+        # Verify CUDA graph replay parity and zero allocations during replay.
+        res_g = res_orig.clone()
+        normed_g = torch.empty_like(res_orig)
+        shortcut_g = torch.empty_like(res_orig)
+        with torch.cuda.graph(graph):
+            gkv.run_and_dual_norm(res_g, positions, attn_w, short_w, normed_g, shortcut_g)
+        res_g.copy_(res_orig)
+        normed_g.zero_()
+        shortcut_g.zero_()
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(res_g, res_eager)
+        assert torch.equal(normed_g, normed_eager)
+        assert torch.equal(shortcut_g, shortcut_eager)
+    finally:
+        graph.reset()
+        session.close()

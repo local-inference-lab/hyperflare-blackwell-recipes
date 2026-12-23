@@ -831,11 +831,42 @@ def _local_window_mqa_bf16_kernel(
 # ---------------------------------------------------------------------------
 
 
-def _select_gkv_splits(rows: int) -> int:
-    # Split-K sweep on SM120 for B=1..16 and K=2048 selects 32 splits through B=16 and 16 above.
-    if rows <= 16:
-        return 32
-    return 16
+_GKV_LARGE_SM_FLOOR = 96
+_GKV_MIN_SPLITS = 4
+_GKV_MAX_SPLITS = 32
+
+
+def _resolve_gkv_active_sms(device: torch.device, session=None) -> int | None:
+    if device.type == "cuda":
+        from b12x._lib.utils.device import get_active_sm_count
+
+        return int(get_active_sm_count(device))
+    identity = getattr(session, "device_identity", None)
+    sm_count = getattr(identity, "sm_count", None)
+    if sm_count is not None and not isinstance(sm_count, bool) and int(sm_count) > 0:
+        return int(sm_count)
+    return None
+
+
+def _select_gkv_splits(rows: int, *, active_sms: int | None = None) -> int:
+    """Select power-of-two Split-K count dividing ``DONOR_TOPK`` for ``rows`` and ``active_sms``."""
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
+        raise ValueError(f"rows must be a positive integer, got {rows!r}")
+    if active_sms is not None and (
+        isinstance(active_sms, bool) or not isinstance(active_sms, int) or active_sms <= 0
+    ):
+        raise ValueError(f"active_sms must be a positive integer, got {active_sms!r}")
+    # Split-K sweep on SM120 (>=96 SMs) for B=1..16 and K=2048 selects 32 splits through B=16 and 16 above.
+    if active_sms is None or active_sms >= _GKV_LARGE_SM_FLOOR:
+        return 32 if rows <= 16 else 16
+    # On smaller SM-count GPUs (e.g. 40-48 SM GB10 or Green Context partitions), target
+    # at least one full SM wave (rows * splits >= active_sms) with a floor of 4 splits so
+    # both disjoint-KV and shared-prefix workloads avoid excessive partial_o traffic.
+    needed = (active_sms + rows - 1) // rows
+    splits = min(_GKV_MAX_SPLITS, max(_GKV_MIN_SPLITS, 1 << (needed - 1).bit_length()))
+    while splits > 1 and DONOR_TOPK % splits != 0:
+        splits //= 2
+    return splits
 
 
 def _validate_donor_kv(donor_kv: SparseMQACacheView, *, device: torch.device | None = None) -> None:
@@ -943,7 +974,7 @@ class PreparedMistral5GlobalKVTap:
         self.num_heads = LOCALSPARK_NUM_HEADS
         self.head_dim = LOCALSPARK_HEAD_DIM
         self.softmax_scale = self.head_dim**-0.5
-        self.splits = _select_gkv_splits(self.rows)
+        self.splits = _select_gkv_splits(self.rows, active_sms=_resolve_gkv_active_sms(device, session))
         self.chunk_k = DONOR_TOPK // self.splits
         if DONOR_TOPK % self.splits != 0:
             raise ValueError(f"DONOR_TOPK={DONOR_TOPK} must be divisible by splits={self.splits}")
