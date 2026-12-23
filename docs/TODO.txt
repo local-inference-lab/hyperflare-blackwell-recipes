@@ -929,3 +929,10 @@
     `tests/recipes/nemotron_h/test_litetree_cuda.py` plus interleaved cold-DRAM
     A/B/B/A latency on discrete SM120 and SM103 hardware. Close once exported-core
     serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Scores` and `Indices`
+    in `hyperflare_recipes/components/ordered_row_topk.py:_emit` through Layer-3
+    `ignition export` and live `flare run CORE` serving on a multi-rank candidate-selection
+    checkpoint, and verify `tests/components/test_ordered_row_topk_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close
+    once exported-core serving and SM120/SM103 CUDA runs pass.

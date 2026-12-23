@@ -113,14 +113,14 @@ def _emit(Scores, Indices, Lengths, Cutoffs, Greater, Ties, OutScores, OutIndice
         cutoff = tl.load(Cutoffs + row).to(tl.uint32)
         col = tile * BLOCK + tl.arange(0, BLOCK)
         live = (col < length) & (col < WIDTH)
-        bits = tl.load(Scores + row * WIDTH + col, live, other=0)
+        bits = tl.load(Scores + row * WIDTH + col, live, other=0, eviction_policy="evict_first")
         keys = _ordered_key(bits)
         gt, eq = live & (keys > cutoff), live & (keys == cutoff)
         tie_prefix = ties_before + tl.cumsum(eq.to(tl.int32), 0)
         accepted = gt | (eq & (tie_prefix <= needed))
         prefix = greater_before + tl.minimum(ties_before, needed)
         destination = prefix + tl.cumsum(accepted.to(tl.int32), 0) - 1
-        ids = tl.load(Indices + row * WIDTH + col, accepted, other=-1)
+        ids = tl.load(Indices + row * WIDTH + col, accepted, other=-1, eviction_policy="evict_first")
         # The selector cutoff guarantees G <= K <= G + E, hence exactly K
         # disjoint destinations. Negative IDs consume slots and map to -1.
         bounded = accepted & (destination >= 0) & (destination < K)

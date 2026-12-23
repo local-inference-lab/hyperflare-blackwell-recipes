@@ -298,3 +298,43 @@ def test_fake_tensor_alias_validation_uses_storage_identity():
         operands[7] = operands[6]
         with pytest.raises(ValueError, match='disjoint'):
             validate_ordered_topk(*operands)
+
+
+def test_emit_sm120_ptx_emits_evict_first():
+    import os
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import ordered_row_topk as ort
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    width, k = 4096, 2048
+    tiles = triton.cdiv(width, ort._TILE)
+    signature = {
+        "Scores": "*i32",
+        "Indices": "*i32",
+        "Lengths": "*i32",
+        "Cutoffs": "*i32",
+        "Greater": "*i32",
+        "Ties": "*i32",
+        "OutScores": "*i32",
+        "OutIndices": "*i32",
+    }
+    constexprs = {
+        "WIDTH": width,
+        "K": k,
+        "TILES": tiles,
+        "BLOCK": ort._TILE,
+        "COUNT_BLOCK": triton.next_power_of_2(tiles),
+    }
+    compiled = triton_compile(
+        ASTSource(fn=ort._emit, signature=signature, constexprs=constexprs),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
+    )

@@ -264,3 +264,76 @@ def test_negative_nan_below_zero_without_coarse_overflow():
               int(operation.ordered.greater.sum()), int(operation.ordered.ties.sum()), flush=True)
         print('Base selector retained negative NaN=', bool((operation.control_values.view(torch.int32) == (0xffc12345 - 2**32)).any()), flush=True)
         check(operation, source, lengths, ids, ('negative_nan_nonoverflow',))
+
+
+def test_emit_evict_first_ptx_parity_and_cudagraph():
+    import triton
+    from hyperflare_recipes.components import ordered_row_topk as ort
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(666)
+    rows, width, k = 8, 4096, 2048
+    tiles = triton.cdiv(width, ort._TILE)
+    count_block = triton.next_power_of_2(tiles)
+
+    scores = torch.randn((rows, width), dtype=torch.float32, device=device)
+    indices = torch.arange(width, dtype=torch.int32, device=device).unsqueeze(0).expand(rows, -1).contiguous()
+    lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    lengths[-1] = k  # boundary row length == K stays untouched by _emit
+    cutoffs = torch.zeros((rows,), dtype=torch.int32, device=device)
+    greater = torch.zeros((rows, tiles), dtype=torch.int32, device=device)
+    ties = torch.zeros((rows, tiles), dtype=torch.int32, device=device)
+    out_scores = torch.full((rows, k), float("nan"), dtype=torch.float32, device=device)
+    out_indices = torch.full((rows, k), -7, dtype=torch.int32, device=device)
+
+    ort._radix_cutoff_counts[(rows,)](
+        scores, indices, lengths, cutoffs, greater, ties, out_scores, out_indices,
+        WIDTH=width, K=k, TILES=tiles, BLOCK=ort._TILE,
+        ROW_BLOCK=max(ort._TILE, triton.next_power_of_2(width)), BITS=8, num_warps=16,
+    )
+    compiled = ort._emit[(rows, tiles)](
+        scores.view(torch.int32), indices, lengths, cutoffs, greater, ties,
+        out_scores.view(torch.int32), out_indices,
+        WIDTH=width, K=k, TILES=tiles, BLOCK=ort._TILE, COUNT_BLOCK=count_block, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+
+    ptx = compiled.asm["ptx"]
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
+
+    # Exact bit-level parity against CPU reference on all rows.
+    ref_score_bits, ref_ids, _ = ordered_reference(scores.cpu(), lengths.cpu(), indices.cpu(), k)
+    assert torch.equal(out_scores.cpu().view(torch.int32), ref_score_bits)
+    assert torch.equal(out_indices.cpu(), ref_ids)
+
+    expected_scores = out_scores.clone()
+    expected_indices = out_indices.clone()
+
+    # Verify zero-alloc CUDAGraph replay parity.
+    out_scores.fill_(float("nan"))
+    out_indices.fill_(-7)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            ort._radix_cutoff_counts[(rows,)](
+                scores, indices, lengths, cutoffs, greater, ties, out_scores, out_indices,
+                WIDTH=width, K=k, TILES=tiles, BLOCK=ort._TILE,
+                ROW_BLOCK=max(ort._TILE, triton.next_power_of_2(width)), BITS=8, num_warps=16,
+            )
+            ort._emit[(rows, tiles)](
+                scores.view(torch.int32), indices, lengths, cutoffs, greater, ties,
+                out_scores.view(torch.int32), out_indices,
+                WIDTH=width, K=k, TILES=tiles, BLOCK=ort._TILE, COUNT_BLOCK=count_block, num_warps=4,
+            )
+        out_scores.fill_(float("nan"))
+        out_indices.fill_(-7)
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(out_scores.view(torch.int32), expected_scores.view(torch.int32))
+        assert torch.equal(out_indices, expected_indices)
+    finally:
+        graph.reset()
