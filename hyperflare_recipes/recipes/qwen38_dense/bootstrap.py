@@ -100,6 +100,7 @@ class PreparationConfig(BasePreparationConfig):
     device: int = 0
     benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
+    from_prepared_core: bool = False
     sampling_defaults: SamplingDefaults | dict | None = None
 
     @property
@@ -216,7 +217,7 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("draft head quantization must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("draft head quantization requires DFlash2")
-        if self.mtp and self.draft_snapshot is None:
+        if self.mtp and self.draft_snapshot is None and not self.from_prepared_core:
             raise ValueError("Qwen DFlash2 preparation requires a draft checkpoint")
         parallel_speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity,
             self.speculative_graph_budget or 64, fixed_width=self.speculative_fixed_width)
@@ -352,24 +353,53 @@ def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
 @torch.no_grad()
 @with_autotune_effort
 def prepare(snapshot, config, *, progress=None, core_storage):
-    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    return _prepare_impl(snapshot, config, importer=None, progress=progress, core_storage=core_storage)
 
-    snapshot = Path(snapshot).resolve()
+
+@torch.no_grad()
+@with_autotune_effort
+def rebuild(importer, config, *, progress=None, core_storage):
+    return _prepare_impl(None, config, importer=importer, progress=progress, core_storage=core_storage)
+
+
+def _prepare_impl(snapshot, config, *, importer, progress=None, core_storage):
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
+    from hyperflare_recipes.components.prepared_weights import (
+        materialize_rebuild_frontend_and_assets,
+        rebuild_identity,
+    )
+
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
-    draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
-        validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
-        if config.mtp:
-            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
-                         if config.mtp else [])
-    with core_storage.transient():
-        weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
-            draft_snapshot=draft_snapshot, online_mxfp8=config.online_mxfp8,
-            draft_head_quantization=config.draft_head_quantization,
-            vision=config.image_concurrency > 0)
+    if importer is not None:
+        from .prepared_weights import load_prepared_model_weights
+
+        with phase(progress, "Load prepared weights"):
+            weights = load_prepared_model_weights(
+                importer,
+                device,
+                context=config.context,
+                mtp=config.mtp,
+                vision=config.image_concurrency > 0,
+                draft_head_quantization=config.draft_head_quantization,
+            )
+        manifest = None
+        draft_headers = []
+    else:
+        snapshot = Path(snapshot).resolve()
+        draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None
+        with phase(progress, "Inspect checkpoint"):
+            manifest = inspect_indexed_checkpoint(snapshot)
+            validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
+            if config.mtp:
+                validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
+            draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
+                             if config.mtp else [])
+        with core_storage.transient():
+            weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
+                draft_snapshot=draft_snapshot, online_mxfp8=config.online_mxfp8,
+                draft_head_quantization=config.draft_head_quantization,
+                vision=config.image_concurrency > 0)
     release_unused()
     study_widths = (() if config.benchmark_selection is None
                     else config.benchmark_selection.selected_study_widths)
@@ -408,15 +438,33 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=weights.shard)
         mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = None
-        identity = session_identity(config=weights.config.text,
-            headers=[s.header_sha256 for s in manifest.shards],
-            draft=None if weights.config.draft is None else weights.config.draft.text,
-            draft_headers=draft_headers,
-            draft_block_size=config.verification_width if config.mtp else None,
-            study_widths=study_widths, online_mxfp8=config.online_mxfp8,
-            draft_head_quantization=config.draft_head_quantization,
-            vision=(None if not patches else {"image_slots": config.image_concurrency,
-                                              "patch_capacities": patches}))
+        if importer is not None:
+            identity = rebuild_identity(
+                importer,
+                "qwen38_dense",
+                {
+                    "mtp": config.mtp,
+                    "draft_block_size": config.verification_width if config.mtp else None,
+                    "study_widths": study_widths,
+                    "online_mxfp8": config.online_mxfp8,
+                    "draft_head_quantization": config.draft_head_quantization,
+                    "vision": (
+                        None
+                        if not patches
+                        else {"image_slots": config.image_concurrency, "patch_capacities": patches}
+                    ),
+                },
+            )
+        else:
+            identity = session_identity(config=weights.config.text,
+                headers=[s.header_sha256 for s in manifest.shards],
+                draft=None if weights.config.draft is None else weights.config.draft.text,
+                draft_headers=draft_headers,
+                draft_block_size=config.verification_width if config.mtp else None,
+                study_widths=study_widths, online_mxfp8=config.online_mxfp8,
+                draft_head_quantization=config.draft_head_quantization,
+                vision=(None if not patches else {"image_slots": config.image_concurrency,
+                                                  "patch_capacities": patches}))
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -737,26 +785,37 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
-    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
-    assets["chat_template"] = _chat_template_asset(snapshot)
-    eos = weights.config.text["eos_token_id"]
-    tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
-    eos_text = tokenizer["eos_token"]
-    if isinstance(eos_text, dict):
-        eos_text = eos_text["content"]
-    from tokenizers import Tokenizer
-    tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
-    eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
-    frontend = prepare_frontend(
-        snapshot,
-        eos_token_ids=eos_ids,
-        image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None,
-        video_spec=QWEN_VIDEO_SPEC if patches else None,
-    )
-    server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
+    asset_staging = None
+    if importer is not None:
+        assets, frontend, sampling_defaults, asset_staging = materialize_rebuild_frontend_and_assets(
+            importer,
+            vision_enabled=bool(patches),
+            fallback_sampling_defaults=_resolve_sampling_defaults(config, weights.config),
+        )
+        model_id = importer.model_identity
+    else:
+        assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
+        assets["chat_template"] = _chat_template_asset(snapshot)
+        eos = weights.config.text["eos_token_id"]
+        tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
+        eos_text = tokenizer["eos_token"]
+        if isinstance(eos_text, dict):
+            eos_text = eos_text["content"]
+        from tokenizers import Tokenizer
+        tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
+        eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
+        frontend = prepare_frontend(
+            snapshot,
+            eos_token_ids=eos_ids,
+            image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None,
+            video_spec=QWEN_VIDEO_SPEC if patches else None,
+        )
+        sampling_defaults = _resolve_sampling_defaults(config, weights.config)
+        model_id = snapshot.name
+    server_config = dict(identity=identity, model_id=model_id, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,
-        sampling_defaults=_resolve_sampling_defaults(config, weights.config), assets=assets,
+        sampling_defaults=sampling_defaults, assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
             image_slots=config.image_concurrency))
     if config.mtp and config.speculative_round_shapes:
@@ -816,7 +875,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         benchmark_observers=None if observers is None else observers.observers,
         benchmark_rounds=None if state is None else {name: forward for name, forward in forwards.items()
             if signatures[name].kind == "speculative"},
-        close_resources=(() if scoring is None else (scoring,)),
+        close_resources=tuple(r for r in (scoring, asset_staging) if r is not None),
         graph_resources=(() if observers is None else (observers,)),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges([arena.tensor,

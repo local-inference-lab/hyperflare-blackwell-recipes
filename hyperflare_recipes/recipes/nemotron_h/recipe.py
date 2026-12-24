@@ -112,13 +112,36 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
+            core_storage=None):
+    from .bootstrap import PreparationConfig, prepare as prepare_model, prepare_rank
+
+    if plan.world_size not in (1, 2):
+        raise ValueError("Nemotron-H rebuild requires one or two GPUs")
+    config = PreparationConfig(
+        **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
+                                    kernel_cache=kernel_cache, retain_graphs=retain_graphs),
+        devices=tuple(range(plan.world_size)),
+        hosts=None,
+        benchmark_selection=plan.benchmark_selection,
+        draft_checkpoint=None,
+        from_prepared_core=True,
+    )
+    if plan.world_size == 1:
+        return prepare_model(importer, config, progress=progress, core_storage=core_storage)
+    from ignition.preparation.rank_group import prepare_group
+
+    return prepare_group(importer, config, prepare_rank, progress=progress, core_storage=core_storage,
+                         checkpoint=plan.checkpoint)
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
 RECIPE = Recipe(
-    name="nemotron_h", prepare=prepare, usage=usage,
+    name="nemotron_h", prepare=prepare, rebuild=rebuild, usage=usage,
     served_model_name="NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB",
     # Text sampling defaults verified against both model cards:
     # https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB

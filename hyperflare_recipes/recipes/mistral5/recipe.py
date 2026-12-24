@@ -865,6 +865,35 @@ def prepare(
     )
 
 
+def rebuild(
+    importer,
+    plan,
+    *,
+    compile_forwards,
+    kernel_cache,
+    progress,
+    retain_graphs=False,
+    core_storage=None,
+    ranks=None,
+):
+    if ranks is not None:
+        raise ValueError("Mistral 5 prepared-weight rebuild does not support multi-host rendezvous")
+    if plan.parameters.tiered_moe_offload.enabled:
+        raise ValueError("Mistral 5 prepared-weight rebuild does not support --tiered-moe-offload")
+    if plan.parameters.lm_head_quantization.lm_head_quantization == "bf12":
+        raise ValueError("Mistral 5 prepared-weight rebuild does not support --lm-head-quantization bf12")
+    return prepare(
+        importer,
+        plan,
+        compile_forwards=compile_forwards,
+        kernel_cache=kernel_cache,
+        progress=progress,
+        retain_graphs=retain_graphs,
+        core_storage=core_storage,
+        ranks=None,
+    )
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -874,6 +903,7 @@ RECIPE = Recipe(
     name="mistral5",
     served_model_name=_NANO_SERVED_NAME,
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     # Sampling defaults verified against the model cards:
     # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
@@ -932,5 +962,6 @@ __all__ = [
     "Mistral5Parameters",
     "RECIPE",
     "prepare",
+    "rebuild",
     "usage",
 ]

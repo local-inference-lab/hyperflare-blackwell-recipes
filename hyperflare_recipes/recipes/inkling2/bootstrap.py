@@ -76,6 +76,7 @@ class PreparationConfig(BasePreparationConfig):
     context: int = 1048576
     decoder_layers: int | None = None
     draft_snapshot: Path | None = None
+    from_prepared_core: bool = False
     benchmark_selection: object | None = None
 
     @property
@@ -184,7 +185,7 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("the bundled DSpark drafter requires all target layers")
         if self.speculative_method not in ("dspark", "dflash2"):
             raise ValueError(f"unsupported Inkling 2 speculative method: {self.speculative_method!r}")
-        if self.drafting and self.speculative_method == "dflash2" and self.draft_snapshot is None:
+        if self.drafting and self.speculative_method == "dflash2" and self.draft_snapshot is None and not self.from_prepared_core:
             raise ValueError("Inkling 2 DFlash2 preparation requires a draft checkpoint")
         if self.mtp_only and (not self.drafting or max(self.speculative_widths, default=1) <= 1
                               or self.speculative_fixed_width == 1):
@@ -345,56 +346,91 @@ class InklingResume(PreparedResume):
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
+    from ignition.preparation.prepared_weights import PreparedWeightImporter
+    from hyperflare_recipes.components.prepared_weights import (
+        materialize_rebuild_frontend_and_assets,
+        rebuild_identity,
+    )
     from .frontend import prepare as prepare_frontend, runtime_assets
     from .recipe import RECIPE, MINI_RECIPE
 
-    snapshot = Path(snapshot).resolve()
+    importer = snapshot if isinstance(snapshot, PreparedWeightImporter) else None
     world = len(config.devices)
     shard = TensorParallelShard(rank, world)
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         raise ValueError("Inkling 2 preparation requires SM120 or SM121 GPUs")
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
-        headers = [entry.header_sha256 for entry in manifest.shards]
-        model = ModelConfig.load(snapshot)
-        model.validate_shard(shard)
+    if importer is not None:
+        from .prepared_weights import load_prepared_model_weights, raw_vision_config_for
+
+        with phase(progress, "Load prepared weights"):
+            weights = load_prepared_model_weights(
+                importer,
+                device,
+                shard=shard,
+                drafting=config.drafting,
+                vision=config.vision,
+                speculative_method=config.speculative_method,
+                expert_scale_compression=config.expert_scale_compression,
+                rank=rank,
+            )
+            model = weights.config
+            weights_bytes = torch.cuda.memory_allocated(device)
         recipe = MINI_RECIPE if model.text.loop is not None else RECIPE
         decoder_type = PreparedDecoder
         if model.text.loop is not None:
             from .mini_decoder import PreparedLoopDecoder
             decoder_type = PreparedLoopDecoder
-    # Continuation rows and pages hold the prepared layers only.
-    text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
-    if not text.global_layers:
-        raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
-    if config.kv_cache_dtype == "nvfp4" and text.head_dim != NVFP4_HEAD_DIM:
-        raise ValueError(f"Inkling 2 --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {text.head_dim}")
-    with phase(progress, "Load weights"):
-        weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
-                                    progress=progress, drafting=config.drafting, vision=config.vision,
-                                    draft_head_quantization=config.draft_head_quantization,
-                                    markov_head_quantization=config.markov_head_quantization,
-                                    speculative_method=config.speculative_method,
-                                    draft_snapshot=config.draft_snapshot,
-                                    draft_body_quantization=config.draft_body_quantization,
-                                    online_mxfp8=config.online_mxfp8,
-                                    online_mxfp8_scope=config.online_mxfp8_scope,
-                                    expert_scale_compression=config.expert_scale_compression)
-        model = weights.config
-        weights_bytes = torch.cuda.memory_allocated(device)
-    page_cache_paths = ()
-    if torch.cuda.get_device_properties(device).is_integrated:
-        from ignition.preparation.host_memory import release_page_cache
-        from .config import DRAFT_FILE
+        text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
+        if not text.global_layers:
+            raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
+        if config.kv_cache_dtype == "nvfp4" and text.head_dim != NVFP4_HEAD_DIM:
+            raise ValueError(f"Inkling 2 --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {text.head_dim}")
+        page_cache_paths = ()
+        headers = ()
+    else:
+        snapshot = Path(snapshot).resolve()
+        with phase(progress, "Inspect checkpoint"):
+            manifest = inspect_indexed_checkpoint(snapshot)
+            headers = [entry.header_sha256 for entry in manifest.shards]
+            model = ModelConfig.load(snapshot)
+            model.validate_shard(shard)
+            recipe = MINI_RECIPE if model.text.loop is not None else RECIPE
+            decoder_type = PreparedDecoder
+            if model.text.loop is not None:
+                from .mini_decoder import PreparedLoopDecoder
+                decoder_type = PreparedLoopDecoder
+        # Continuation rows and pages hold the prepared layers only.
+        text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
+        if not text.global_layers:
+            raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
+        if config.kv_cache_dtype == "nvfp4" and text.head_dim != NVFP4_HEAD_DIM:
+            raise ValueError(f"Inkling 2 --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {text.head_dim}")
+        with phase(progress, "Load weights"):
+            weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
+                                        progress=progress, drafting=config.drafting, vision=config.vision,
+                                        draft_head_quantization=config.draft_head_quantization,
+                                        markov_head_quantization=config.markov_head_quantization,
+                                        speculative_method=config.speculative_method,
+                                        draft_snapshot=config.draft_snapshot,
+                                        draft_body_quantization=config.draft_body_quantization,
+                                        online_mxfp8=config.online_mxfp8,
+                                        online_mxfp8_scope=config.online_mxfp8_scope,
+                                        expert_scale_compression=config.expert_scale_compression)
+            model = weights.config
+            weights_bytes = torch.cuda.memory_allocated(device)
+        page_cache_paths = ()
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.host_memory import release_page_cache
+            from .config import DRAFT_FILE
 
-        # Unified memory counts cached checkpoint pages against the GPU; drop them after loading.
-        page_cache_paths = (*manifest.shard_paths, *(
-            (snapshot / DRAFT_FILE,) if config.drafting and (snapshot / DRAFT_FILE).is_file() else ()
-        ))
-        release_page_cache(page_cache_paths)
-    del manifest
+            # Unified memory counts cached checkpoint pages against the GPU; drop them after loading.
+            page_cache_paths = (*manifest.shard_paths, *(
+                (snapshot / DRAFT_FILE,) if config.drafting and (snapshot / DRAFT_FILE).is_file() else ()
+            ))
+            release_page_cache(page_cache_paths)
+        del manifest
     release_unused()
     torch.cuda.empty_cache()
     geometry = RankGeometry.of(text, world)
@@ -433,24 +469,44 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             hidden=text.hidden, local_vocabulary=head_rows(weights.head),
             draft_block=model.draft.block_size)
-        draft_headers = (
-            [e.header_sha256 for e in inspect_indexed_checkpoint(config.draft_snapshot).shards]
-            if config.drafting and config.speculative_method != "dspark"
-            else None
-        )
-        identity = preparation_identity(
-            model, headers, world_size=world, decoder_layers=len(weights.layers),
-            drafting=config.drafting, speculative_method=config.speculative_method,
-            draft_headers=draft_headers,
-            draft_head_quantization=config.draft_head_quantization,
-            draft_body_quantization=config.draft_body_quantization,
-            markov_head_quantization=config.markov_head_quantization,
-            online_mxfp8=config.online_mxfp8,
-            online_mxfp8_scope=config.online_mxfp8_scope,
-            expert_scale_compression=config.expert_scale_compression,
-            row_shard_prefill=config.row_shard_prefill,
-            kv_cache_dtype=config.kv_cache_dtype,
-        )
+        if importer is not None:
+            identity = rebuild_identity(
+                importer,
+                recipe.name,
+                {
+                    "world_size": world,
+                    "decoder_layers": len(weights.layers),
+                    "drafting": config.drafting,
+                    "speculative_method": config.speculative_method,
+                    "draft_head_quantization": config.draft_head_quantization,
+                    "draft_body_quantization": config.draft_body_quantization,
+                    "markov_head_quantization": config.markov_head_quantization,
+                    "online_mxfp8": config.online_mxfp8,
+                    "online_mxfp8_scope": config.online_mxfp8_scope,
+                    "expert_scale_compression": config.expert_scale_compression,
+                    "row_shard_prefill": config.row_shard_prefill,
+                    "kv_cache_dtype": config.kv_cache_dtype,
+                },
+            )
+        else:
+            draft_headers = (
+                [e.header_sha256 for e in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+                if config.drafting and config.speculative_method != "dspark"
+                else None
+            )
+            identity = preparation_identity(
+                model, headers, world_size=world, decoder_layers=len(weights.layers),
+                drafting=config.drafting, speculative_method=config.speculative_method,
+                draft_headers=draft_headers,
+                draft_head_quantization=config.draft_head_quantization,
+                draft_body_quantization=config.draft_body_quantization,
+                markov_head_quantization=config.markov_head_quantization,
+                online_mxfp8=config.online_mxfp8,
+                online_mxfp8_scope=config.online_mxfp8_scope,
+                expert_scale_compression=config.expert_scale_compression,
+                row_shard_prefill=config.row_shard_prefill,
+                kv_cache_dtype=config.kv_cache_dtype,
+            )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
             tuning_replica=config.tuning_replica,
@@ -626,12 +682,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
             from .vision import PreparedVision, VisionMetadata, VisionScratch
             from .vision_state import PreparedVisionGeneration
-            raw = json.loads((snapshot / "config.json").read_text())
+            vision_cfg_dict = (
+                raw_vision_config_for(model)
+                if importer is not None
+                else json.loads((snapshot / "config.json").read_text())["vision_config"]
+            )
             vision_scratch = VisionScratch.allocate(max(patches), device, hidden=model.text.hidden)
             for capacity in reversed(patches):
                 with torch.device("meta"):
                     module = Inkling2VisionModel(Inkling2VisionConfig.from_dict(
-                        raw["vision_config"], **(dict(text_hidden_size=model.text.hidden) if model.text.loop is not None else {})))
+                        vision_cfg_dict, **(dict(text_hidden_size=model.text.hidden) if model.text.loop is not None else {})))
                 name = f"vision{capacity}"
                 encoder = PreparedVision(module, vision_scratch.rows(capacity),
                     VisionMetadata.allocate(capacity, 1, device), weights.vision,
@@ -662,10 +722,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
+    asset_staging = None
+    if importer is not None:
+        assets, frontend, sampling_defaults, asset_staging = materialize_rebuild_frontend_and_assets(
+            importer,
+            vision_enabled=config.vision,
+            fallback_sampling_defaults=recipe.sampling_defaults.as_dict(),
+        )
+    else:
+        frontend = prepare_frontend(snapshot, vision=config.vision)
+        assets = runtime_assets(snapshot)
+        sampling_defaults = recipe.sampling_defaults.as_dict()
     server_config = dict(identity=identity, model_id=recipe.served_model_name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
-        page_tokens=PAGE_TOKENS, frontend=prepare_frontend(snapshot, vision=config.vision), assets=runtime_assets(snapshot),
-        sampling_defaults=recipe.sampling_defaults.as_dict(),
+        page_tokens=PAGE_TOKENS, frontend=frontend, assets=assets,
+        sampling_defaults=sampling_defaults,
         model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
             image_slots=config.image_concurrency, vision=config.vision, drafting=config.drafting))
     if config.drafting:
@@ -701,4 +772,5 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                    compiled, stream, graph_pool, coordinator, runtime, vocabulary_runtime, sampling_runtime, logprob_runtime, speculation, vision_state),
         # Ranks on separate hosts share one runtime across these roles; close it once.
         close_resources=tuple(dict.fromkeys(
-            r for r in (runtime, vocabulary_runtime, sampling_runtime, logprob_runtime) if r is not None)))
+            r for r in (runtime, vocabulary_runtime, sampling_runtime, logprob_runtime, asset_staging)
+            if r is not None)))

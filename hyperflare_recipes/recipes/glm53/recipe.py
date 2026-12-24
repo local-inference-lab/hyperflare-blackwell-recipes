@@ -322,6 +322,34 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
+            core_storage=None):
+    from ignition.preparation.rank_group import prepare_group
+    from .bootstrap import PreparationConfig, prepare_rank
+
+    if plan.world_size not in (1, 2, 4):
+        raise ValueError("GLM rebuild requires one, two, or four GPUs")
+    if plan.parameters.tiered_moe_offload.enabled:
+        raise ValueError("GLM-5.3 rebuild does not support --tiered-moe-offload")
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    config = PreparationConfig(
+        **prep_kwargs,
+        devices=tuple(range(plan.world_size)),
+        hosts=None,
+        minimum_pages=plan.minimum_pages,
+        expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
+        expand_expert_scales=(
+            plan.world_size >= 4 and not any(gpu.capability == (12, 1) for gpu in plan.gpus)
+        ),
+    )
+    if plan.world_size == 1:
+        return prepare_rank(importer, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    return prepare_group(importer, config, prepare_rank, progress=progress, core_storage=core_storage,
+                         checkpoint=plan.checkpoint)
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -331,6 +359,7 @@ RECIPE = Recipe(
     name="glm53",
     served_model_name="GLM-5.3-Flash",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     # Bounds span HLE, BabyVision, and coding presets: https://huggingface.co/zai-org/GLM-5.3-Flash#footnotes.
     sampling_defaults=SamplingDefaults(

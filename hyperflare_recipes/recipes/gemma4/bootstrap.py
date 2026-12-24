@@ -346,57 +346,77 @@ def _collective_runtimes(
 @with_autotune_effort
 @torch.no_grad()
 def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_storage=None):
+    from ignition.preparation.prepared_weights import PreparedWeightImporter
+    from hyperflare_recipes.components.prepared_weights import (
+        materialize_rebuild_frontend_and_assets,
+        rebuild_identity,
+    )
     from .recipe import RECIPE
 
     if config.packed_prefill or config.mixed_prefill:
         raise ValueError("Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill")
 
-    snapshot = Path(snapshot).resolve()
+    importer = snapshot if isinstance(snapshot, PreparedWeightImporter) else None
     shard = TensorParallelShard(rank, 1 if config.devices is None else len(config.devices))
     if (shard.world_size > 1) != (group is not None):
         raise ValueError("Gemma 4 tensor-parallel preparation requires an established control group")
     device_id = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_id)
     torch.cuda.set_device(device)
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
-    draft_checkpoint = None
-    if config.draft_checkpoint is not None:
-        from hyperflare_recipes.components.draft_snapshot import (
-            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-            resolve_draft_snapshot,
-        )
-        from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, ModelConfig
+    if importer is not None:
+        from .prepared_weights import load_prepared_model_weights
 
-        if config.draft_source is not None:
-            repo, rev = config.draft_source
-        else:
-            repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
-        draft_checkpoint = resolve_draft_snapshot(
-            config.draft_checkpoint,
-            repository=repo,
-            revision=rev,
-            rank=rank,
-            hosts=config.hosts,
-            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-            allow_sharded=True,
-            local_subdir=snapshot / DRAFT_DIRECTORY,
-            expect_local_subdir=config.draft_is_embedded,
-        ).resolve()
-    transient_weights = transient_storage_context(core_storage)
-    with transient_weights:
-        weights = ModelWeights.load(
-            manifest,
-            device,
-            shard=shard,
-            progress=progress,
-            draft_checkpoint=draft_checkpoint,
-            language_model_only=config.language_model_only or config.image_concurrency == 0,
-        )
-    if torch.cuda.get_device_properties(device).is_integrated:
-        from ignition.preparation.host_memory import release_page_cache
+        with phase(progress, "Load prepared weights"):
+            weights = load_prepared_model_weights(
+                importer,
+                device,
+                shard=shard,
+                drafting=config.parameters.speculation is not None,
+                language_model_only=config.language_model_only or config.image_concurrency == 0,
+                rank=rank,
+            )
+        manifest = None
+    else:
+        snapshot = Path(snapshot).resolve()
+        with phase(progress, "Inspect checkpoint"):
+            manifest = inspect_indexed_checkpoint(snapshot)
+        draft_checkpoint = None
+        if config.draft_checkpoint is not None:
+            from hyperflare_recipes.components.draft_snapshot import (
+                SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                resolve_draft_snapshot,
+            )
+            from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, ModelConfig
 
-        release_page_cache(manifest.shard_paths)
+            if config.draft_source is not None:
+                repo, rev = config.draft_source
+            else:
+                repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
+            draft_checkpoint = resolve_draft_snapshot(
+                config.draft_checkpoint,
+                repository=repo,
+                revision=rev,
+                rank=rank,
+                hosts=config.hosts,
+                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                allow_sharded=True,
+                local_subdir=snapshot / DRAFT_DIRECTORY,
+                expect_local_subdir=config.draft_is_embedded,
+            ).resolve()
+        transient_weights = transient_storage_context(core_storage)
+        with transient_weights:
+            weights = ModelWeights.load(
+                manifest,
+                device,
+                shard=shard,
+                progress=progress,
+                draft_checkpoint=draft_checkpoint,
+                language_model_only=config.language_model_only or config.image_concurrency == 0,
+            )
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.host_memory import release_page_cache
+
+            release_page_cache(manifest.shard_paths)
     if not (config.language_model_only or config.image_concurrency == 0) and weights.vision is None:
         raise ValueError(
             "Gemma 4 vision requires a checkpoint carrying the 27-layer 1152-dim standardized vision tower; "
@@ -472,19 +492,33 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "vocabulary_runtime": vocabulary_collective,
             "coordinator": coordinator,
         }
-        identity_payload = {
-            "architecture": weights.config.architecture,
-            "config": weights.config.text,
-            "draft": weights.config.draft.text if drafting else None,
-            "vision": weights.vision is not None,
-            "headers": [s.header_sha256 for s in manifest.shards],
-            "world_size": shard.world_size,
-            "sliding_storage": "circular",
-            "contract": "gemma4.graph-inputs.v1",
-        }
-        if config.kv_cache_dtype != "fp8":
-            identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
-        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+        if importer is not None:
+            identity = rebuild_identity(
+                importer,
+                "gemma4",
+                {
+                    "architecture": weights.config.architecture,
+                    "vision": weights.vision is not None,
+                    "drafting": drafting,
+                    "world_size": shard.world_size,
+                    "kv_cache_dtype": config.kv_cache_dtype,
+                    "contract": "gemma4.graph-inputs.v1",
+                },
+            )
+        else:
+            identity_payload = {
+                "architecture": weights.config.architecture,
+                "config": weights.config.text,
+                "draft": weights.config.draft.text if drafting else None,
+                "vision": weights.vision is not None,
+                "headers": [s.header_sha256 for s in manifest.shards],
+                "world_size": shard.world_size,
+                "sliding_storage": "circular",
+                "contract": "gemma4.graph-inputs.v1",
+            }
+            if config.kv_cache_dtype != "fp8":
+                identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
+            identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -969,44 +1003,56 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    assets = {
-        "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
-        "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
-    }
-    raw_eos = []
-    gen_path = snapshot / "generation_config.json"
-    if gen_path.is_file():
-        gen_eos = json.loads(gen_path.read_text()).get("eos_token_id")
-        if gen_eos is not None:
-            raw_eos.extend(gen_eos if isinstance(gen_eos, list) else [gen_eos])
-    text_eos = weights.config.text.get("eos_token_id")
-    if text_eos is not None:
-        raw_eos.extend(text_eos if isinstance(text_eos, list) else [text_eos])
-    tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
-    eos_text = tokenizer["eos_token"]
-    if isinstance(eos_text, dict):
-        eos_text = eos_text["content"]
-    from tokenizers import Tokenizer
+    asset_staging = None
+    if importer is not None:
+        assets, frontend, sampling_defaults, asset_staging = materialize_rebuild_frontend_and_assets(
+            importer,
+            vision_enabled=vision_state is not None,
+            fallback_sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        )
+        model_id = importer.model_identity
+    else:
+        assets = {
+            "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
+            "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
+        }
+        raw_eos = []
+        gen_path = snapshot / "generation_config.json"
+        if gen_path.is_file():
+            gen_eos = json.loads(gen_path.read_text()).get("eos_token_id")
+            if gen_eos is not None:
+                raw_eos.extend(gen_eos if isinstance(gen_eos, list) else [gen_eos])
+        text_eos = weights.config.text.get("eos_token_id")
+        if text_eos is not None:
+            raw_eos.extend(text_eos if isinstance(text_eos, list) else [text_eos])
+        tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
+        eos_text = tokenizer["eos_token"]
+        if isinstance(eos_text, dict):
+            eos_text = eos_text["content"]
+        from tokenizers import Tokenizer
 
-    tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
-    if tokenizer_eos is not None:
-        raw_eos.append(tokenizer_eos)
-    eos_ids = list(dict.fromkeys(raw_eos))
+        tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
+        if tokenizer_eos is not None:
+            raw_eos.append(tokenizer_eos)
+        eos_ids = list(dict.fromkeys(raw_eos))
+        frontend = prepare_frontend(
+            snapshot,
+            eos_token_ids=eos_ids,
+            image_spec=gemma4_image_spec(snapshot) if vision_state is not None else None,
+        )
+        sampling_defaults = RECIPE.sampling_defaults.as_dict()
+        model_id = snapshot.name
     server_config = dict(
         identity=identity,
-        model_id=snapshot.name,
+        model_id=model_id,
         max_sequence_tokens=effective_context,
         prefill_chunk_size=config.prefill_chunk_size,
         pages=pages,
         state_rows=state_rows,
         snapshots=snapshots,
         page_tokens=PAGE_TOKENS,
-        frontend=prepare_frontend(
-            snapshot,
-            eos_token_ids=eos_ids,
-            image_spec=gemma4_image_spec(snapshot) if vision_state is not None else None,
-        ),
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        frontend=frontend,
+        sampling_defaults=sampling_defaults,
         assets=assets,
         model_contract=prepare_contract(
             signatures,
@@ -1064,7 +1110,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         memory.update(scoring.memory_report())
     seen_ids = set()
     close_resources = []
-    for res in (scoring, prefill_collective, vocabulary_collective, collective):
+    for res in (scoring, asset_staging, prefill_collective, vocabulary_collective, collective):
         if res is not None and id(res) not in seen_ids:
             seen_ids.add(id(res))
             close_resources.append(res)

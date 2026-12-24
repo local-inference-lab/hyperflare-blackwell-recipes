@@ -88,6 +88,7 @@ class PreparationConfig(BasePreparationConfig):
     benchmark_selection: BenchmarkSelection | None = None
     nrv2_mock_mode: str | None = None
     draft_source: tuple[str, str, str | None] | None = None
+    from_prepared_core: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -200,7 +201,7 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_body_quantization not in (None, "mxfp8", "nvfp4"):
             raise ValueError(f"unsupported draft_body_quantization: {self.draft_body_quantization!r}")
-        if self.draft_body_quantization is not None and self.draft_checkpoint is None:
+        if self.draft_body_quantization is not None and self.draft_checkpoint is None and not self.from_prepared_core:
             raise ValueError("draft body quantization requires an enabled draft checkpoint")
 
     @property
@@ -357,9 +358,14 @@ def _preparation_identity(
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
+    from ignition.preparation.prepared_weights import PreparedWeightImporter
+    from hyperflare_recipes.components.prepared_weights import (
+        materialize_rebuild_frontend_and_assets,
+        rebuild_identity,
+    )
     from .recipe import RECIPE
 
-    snapshot = Path(snapshot).resolve()
+    importer = snapshot if isinstance(snapshot, PreparedWeightImporter) else None
     shard = TensorParallelShard(rank, 1 if config.devices is None else len(config.devices))
     if (shard.world_size > 1) != (group is not None):
         raise ValueError("tensor parallel preparation requires an established control group")
@@ -368,41 +374,57 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     torch.cuda.set_device(device)
     if config.kv_cache_dtype == "nvfp4" and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_nemotron_checkpoint(snapshot)
-    draft_checkpoint = None
-    if config.draft_checkpoint is not None:
-        from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
-        from .draft_config import DRAFT_DIRECTORY, draft_source
+    if importer is not None:
+        from .prepared_weights import load_prepared_model_weights
 
-        if config.draft_is_embedded:
-            repo, rev, subdir = "", "", None
-        else:
-            repo, rev, subdir = (
-                config.draft_source
-                if config.draft_source is not None
-                else draft_source("", snapshot=snapshot)
+        with phase(progress, "Load prepared weights"):
+            weights = load_prepared_model_weights(
+                importer,
+                device,
+                shard=shard,
+                drafting=config.parameters.speculation is not None,
+                expert_scale_compression=config.expert_scale_compression,
+                rank=rank,
             )
-        draft_checkpoint = resolve_draft_snapshot(
-            config.draft_checkpoint,
-            repository=repo,
-            revision=rev,
-            rank=rank,
-            hosts=config.hosts,
-            local_subdir=snapshot / DRAFT_DIRECTORY,
-            expect_local_subdir=config.draft_is_embedded,
-            repo_subdir=subdir,
-        ).resolve()
-    with core_storage.transient():
-        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-                                    draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,
-                                    draft_body_quantization=config.draft_body_quantization,
-                                    expert_scale_compression=config.expert_scale_compression)
+        manifest = None
+        draft_checkpoint = None
+    else:
+        snapshot = Path(snapshot).resolve()
+        with phase(progress, "Inspect checkpoint"):
+            manifest = inspect_nemotron_checkpoint(snapshot)
+        draft_checkpoint = None
+        if config.draft_checkpoint is not None:
+            from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+            from .draft_config import DRAFT_DIRECTORY, draft_source
+
+            if config.draft_is_embedded:
+                repo, rev, subdir = "", "", None
+            else:
+                repo, rev, subdir = (
+                    config.draft_source
+                    if config.draft_source is not None
+                    else draft_source("", snapshot=snapshot)
+                )
+            draft_checkpoint = resolve_draft_snapshot(
+                config.draft_checkpoint,
+                repository=repo,
+                revision=rev,
+                rank=rank,
+                hosts=config.hosts,
+                local_subdir=snapshot / DRAFT_DIRECTORY,
+                expect_local_subdir=config.draft_is_embedded,
+                repo_subdir=subdir,
+            ).resolve()
+        with core_storage.transient():
+            weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
+                                        draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,
+                                        draft_body_quantization=config.draft_body_quantization,
+                                        expert_scale_compression=config.expert_scale_compression)
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError(
             f"Nemotron-H context {config.context} exceeds checkpoint limit {weights.config.text['max_position_embeddings']}"
         )
-    if torch.cuda.get_device_properties(device).is_integrated:
+    if manifest is not None and torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
         release_page_cache(manifest.shard_paths)
@@ -453,13 +475,27 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             drafting=drafting,
             prefill_sizes=prefill_sizes,
         )
-        identity = _preparation_identity(
-            weights.config,
-            manifest,
-            world_size=shard.world_size,
-            drafting=drafting,
-            config=config,
-        )
+        if importer is not None:
+            identity = rebuild_identity(
+                importer,
+                "nemotron_h",
+                {
+                    "world_size": shard.world_size,
+                    "drafting": drafting,
+                    "kv_cache_dtype": config.kv_cache_dtype,
+                    "draft_body_quantization": config.draft_body_quantization,
+                    "expert_scale_compression": config.expert_scale_compression,
+                    "stream_overlap": config.stream_overlap,
+                },
+            )
+        else:
+            identity = _preparation_identity(
+                weights.config,
+                manifest,
+                world_size=shard.world_size,
+                drafting=drafting,
+                config=config,
+            )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -648,20 +684,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
-    assets["chat_template"] = chat_template_asset(snapshot)
-    eos = weights.config.eos_token
-    tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
-    eos_text = tokenizer["eos_token"]
-    if isinstance(eos_text, dict):
-        eos_text = eos_text["content"]
-    from tokenizers import Tokenizer
-    tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
-    eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
-    server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
+    asset_staging = None
+    if importer is not None:
+        assets, frontend, sampling_defaults, asset_staging = materialize_rebuild_frontend_and_assets(
+            importer,
+            vision_enabled=config.image_concurrency > 0,
+            fallback_sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        )
+        model_id = importer.model_identity
+    else:
+        assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
+        assets["chat_template"] = chat_template_asset(snapshot)
+        eos = weights.config.eos_token
+        tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
+        eos_text = tokenizer["eos_token"]
+        if isinstance(eos_text, dict):
+            eos_text = eos_text["content"]
+        from tokenizers import Tokenizer
+        tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
+        eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
+        frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=NEMOTRON_RADIO_IMAGE_SPEC)
+        sampling_defaults = RECIPE.sampling_defaults.as_dict()
+        model_id = snapshot.name
+    server_config = dict(identity=identity, model_id=model_id, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
-        page_tokens=PAGE_TOKENS, frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=NEMOTRON_RADIO_IMAGE_SPEC),
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(), assets=assets,
+        page_tokens=PAGE_TOKENS, frontend=frontend,
+        sampling_defaults=sampling_defaults, assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency, vocabulary=vocabulary, draft_lag=0 if drafting else None))
     if drafting:
         server_config.update(speculative_widths=tuple(sorted({width for _, width, _ in config.speculative_round_shapes})),
@@ -691,7 +739,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         benchmark_rounds=None if state is None else {name: forward for name, forward in forwards.items()
             if signatures[name].kind == "speculative"},
         close_resources=tuple(c for c in dict.fromkeys(
-            (scoring, prefill_collective, vocabulary_collective, result_collective, collective)) if c is not None),
+            (scoring, prefill_collective, vocabulary_collective, result_collective, collective, asset_staging)) if c is not None),
         graph_resources=(() if observers is None else (observers,)),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *(() if speculation is None or speculation.markov_state is None else speculation.markov_state.zero_ranges()),
