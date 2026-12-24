@@ -207,12 +207,35 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
+            core_storage=None):
+    """Rebuild Inkling 2 Mini or Small from an authenticated `PreparedWeightImporter`."""
+    from ignition.preparation.rank_group import prepare_group
+    from .bootstrap import PreparationConfig, prepare_rank
+
+    if plan.parameters.prompt_logprobs is not None and plan.parameters.prompt_logprobs.enabled:
+        raise ValueError("Inkling 2 preparation does not capture prompt scoring graphs")
+    config = PreparationConfig(
+        **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
+                                    kernel_cache=kernel_cache, retain_graphs=retain_graphs),
+        devices=tuple(range(plan.world_size)),
+        hosts=None,
+        draft_snapshot=None,
+        from_prepared_core=True,
+        benchmark_selection=plan.benchmark_selection,
+    )
+    if plan.world_size == 1:
+        return prepare_rank(importer, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    return prepare_group(importer, config, prepare_rank, progress=progress, core_storage=core_storage,
+                         checkpoint=plan.checkpoint)
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
-RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, usage=usage,
+RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, rebuild=rebuild, usage=usage,
     sampling_defaults=SAMPLING_DEFAULTS,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,

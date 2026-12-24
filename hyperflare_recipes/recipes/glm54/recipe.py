@@ -638,6 +638,50 @@ def prepare(
     )
 
 
+def rebuild(
+    importer,
+    plan,
+    *,
+    compile_forwards,
+    kernel_cache,
+    progress,
+    retain_graphs=False,
+    core_storage=None,
+):
+    from ignition.preparation.rank_group import prepare_group
+    from .bootstrap import PreparationConfig, prepare_rank
+
+    if plan.parameters.tiered_moe_offload.enabled:
+        raise ValueError("GLM-5.4 rebuild does not support --tiered-moe-offload")
+    prep_kwargs = common_preparation_kwargs(
+        plan,
+        compile_forwards=compile_forwards,
+        kernel_cache=kernel_cache,
+        retain_graphs=retain_graphs,
+    )
+    is_sm103 = any(gpu.capability == (10, 3) for gpu in plan.gpus)
+    config = PreparationConfig(
+        **prep_kwargs,
+        devices=tuple(range(plan.world_size)),
+        hosts=None,
+        minimum_pages=plan.minimum_pages,
+        expert_activation="a4" if is_sm103 else "a16",
+        expand_expert_scales=(not plan.parameters.compress_expert_scales) or is_sm103,
+    )
+    if plan.world_size == 1:
+        return prepare_rank(
+            importer, config, rank=0, group=None, progress=progress, core_storage=core_storage
+        )
+    return prepare_group(
+        importer,
+        config,
+        prepare_rank,
+        progress=progress,
+        core_storage=core_storage,
+        checkpoint=plan.checkpoint,
+    )
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -647,6 +691,7 @@ RECIPE = Recipe(
     name="glm54",
     served_model_name="GLM-5.4",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     # Model-card defaults from RadixArk/GLM-5.4-NVFP4 (zai-org/GLM-5.4).
     sampling_defaults=SamplingDefaults(temperature=1.0, top_p=0.95, top_k=-1),

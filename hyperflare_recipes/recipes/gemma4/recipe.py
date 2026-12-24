@@ -316,6 +316,45 @@ def prepare(
     )
 
 
+def rebuild(
+    importer,
+    plan,
+    *,
+    compile_forwards,
+    kernel_cache,
+    progress,
+    retain_graphs=False,
+    core_storage=None,
+):
+    from ignition.preparation.rank_group import prepare_group
+
+    from .bootstrap import PreparationConfig, prepare as prepare_model, prepare_rank
+
+    config = PreparationConfig(
+        **common_preparation_kwargs(
+            plan,
+            compile_forwards=compile_forwards,
+            kernel_cache=kernel_cache,
+            retain_graphs=retain_graphs,
+        ),
+        devices=tuple(range(plan.world_size)),
+        hosts=None,
+        minimum_pages=plan.minimum_pages,
+        hub_cache=plan.hub_cache,
+        draft_checkpoint=None,
+    )
+    if plan.world_size == 1:
+        return prepare_model(importer, config, progress=progress, core_storage=core_storage)
+    return prepare_group(
+        importer,
+        config,
+        prepare_rank,
+        progress=progress,
+        core_storage=core_storage,
+        checkpoint=plan.checkpoint,
+    )
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -325,6 +364,7 @@ RECIPE = Recipe(
     name="gemma4",
     served_model_name="Gemma-4",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     inspect_replacement=_inspect_replacement,
     max_images=VISION_MAX_IMAGES,

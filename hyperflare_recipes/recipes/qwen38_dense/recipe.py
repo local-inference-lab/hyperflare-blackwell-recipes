@@ -355,6 +355,27 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
 
 
+def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
+            core_storage=None):
+    from .bootstrap import PreparationConfig, rebuild as rebuild_model
+
+    if plan.world_size != 1:
+        raise ValueError("Qwen dense rebuild supports one local GPU")
+    kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    config = PreparationConfig(
+        **kwargs,
+        from_prepared_core=True,
+        sampling_defaults=(
+            dict(importer.sampling_defaults)
+            if importer.sampling_defaults is not None
+            else plan.recipe.sampling_defaults
+        ),
+    )
+    return rebuild_model(importer, config, progress=progress, core_storage=core_storage)
+
+
 def usage(prepared):
     return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
 
@@ -455,6 +476,7 @@ RECIPE = Recipe(
     name="qwen38_dense",
     served_model_name="Qwen3.8-27B",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     inspect_replacement=_inspect_replacement,
     # Thinking defaults; bounds span thinking/instruct presets: https://huggingface.co/Qwen/Qwen3.8-27B#best-practices.
@@ -522,6 +544,7 @@ QWEN35_DENSE_RECIPE = Recipe(
     name="qwen35_dense",
     served_model_name="Qwen3.5",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     inspect_replacement=_inspect_replacement,
     # Thinking-general defaults; bounds span thinking and instruct presets:
@@ -599,6 +622,7 @@ QWEN35_08B_RECIPE = Recipe(
     name="qwen35_08b",
     served_model_name="Qwen3.5-0.8B",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     inspect_replacement=_inspect_replacement,
     # Non-thinking text defaults; bounds span thinking/non-thinking/VL presets:

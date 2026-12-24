@@ -101,6 +101,7 @@ from ignition.preparation.compile_pool import worker_device_bytes_override
 from ignition.preparation.host_memory import release_page_cache, release_unused, tuning_growth_bytes_override
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.prepared_weights import PreparedWeightImporter
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -2942,7 +2943,7 @@ def _configure_tiered_moe(
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(
-    snapshot: Path,
+    snapshot: Path | PreparedWeightImporter,
     config: PreparationConfig,
     *,
     rank: int,
@@ -2951,7 +2952,8 @@ def prepare_rank(
     core_storage=None,
 ) -> PreparedModel:
     """Load, tune, and capture Mistral 5 vision and text graphs on one TP rank."""
-    snapshot = Path(snapshot).resolve()
+    importer = snapshot if isinstance(snapshot, PreparedWeightImporter) else None
+    snapshot_path = None if importer is not None else Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
     if (shard.world_size > 1) != (group is not None):
         raise ValueError("a Mistral 5 rank group exists exactly when more than one rank prepares")
@@ -2959,86 +2961,124 @@ def prepare_rank(
     device = torch.device("cuda", device_ordinal)
     torch.cuda.set_device(device)
 
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_mistral5_checkpoint(snapshot)
-        model_cfg: Mistral5Config = manifest.config
-        if config.context > model_cfg.max_position_embeddings:
-            raise ValueError(
-                f"Mistral 5 context {config.context} exceeds max_position_embeddings "
-                f"{model_cfg.max_position_embeddings}"
-            )
-        validate_checkpoint_inventory(
-            manifest,
-            include_mtp=config.mtp,
-            include_vision=not config.language_model_only,
-        )
-
     cleanup = _RankCleanup(device)
     try:
         is_low_vram_discrete = _is_low_vram_discrete_gpu(device)
-        tiered = _configure_tiered_moe(
-            config,
-            manifest,
-            shard=shard,
-            group=group,
-            is_low_vram_discrete=is_low_vram_discrete,
-        )
-        cleanup.tiered = tiered
+        if importer is not None:
+            if config.tiered_moe_offload.enabled:
+                raise ValueError(
+                    "Mistral 5 prepared-weight rebuild does not support --tiered-moe-offload"
+                )
+            if config.lm_head_quantization == "bf12":
+                raise ValueError(
+                    "Mistral 5 prepared-weight rebuild does not support --lm-head-quantization bf12"
+                )
+            from .prepared_weights import load_prepared_mistral5_weights
 
-        host_weight_allocator = (
-            core_storage.host_allocate
-            if (tiered.enabled and core_storage is not None and is_low_vram_discrete)
-            else None
-        )
-
-        with phase(progress, "Load model weights"):
-            weights = Mistral5Weights.load(
-                manifest,
+            tiered = TieredMoeAttachment(config.tiered_moe_offload)
+            cleanup.tiered = tiered
+            host_weight_allocator = (
+                core_storage.host_allocate
+                if (core_storage is not None and is_low_vram_discrete)
+                else None
+            )
+            model_cfg, weights, vision_weights = load_prepared_mistral5_weights(
+                importer,
                 device,
                 shard=shard,
                 include_mtp=config.mtp,
-                prepare_b12x_moe=True,
-                draft_head_quantization=config.draft_head_quantization,
-                gdp_quantization=config.gdp_quantization,
-                lm_head_quantization=config.lm_head_quantization,
-                steering_sidecar=config.steering_sidecar,
-                tiered_packer=tiered.packer,
+                include_vision=not config.language_model_only,
+                expected_gdp_quantization=config.gdp_quantization,
+                expected_draft_head_quantization=config.draft_head_quantization,
+                expected_mtp_local_window=config.mtp_local_window,
                 host_allocator=host_weight_allocator,
-                mtp_overlay=config.mtp_overlay,
-                load_mtp_indexer=(config.mtp_local_window is None),
-                core_storage=core_storage,
-                group=group,
                 progress=progress,
             )
-            if config.language_model_only:
-                vision_weights = None
-            else:
-                vision_spec = PixtralVisionSpec.from_config(model_cfg)
-                with transient_storage_context(core_storage):
-                    with DirectWeightLoader(
-                        manifest,
-                        device,
-                        prefixes=VISION_WEIGHT_PREFIXES,
-                        progress=progress,
-                    ) as vision_loader:
-                        vision_weights = PixtralVisionWeights.load(
-                            vision_loader,
-                            spec=vision_spec,
-                            shard=shard,
-                            host_allocator=host_weight_allocator,
-                        )
-        if _is_integrated_cuda(device):
-            paths_to_evict = list(manifest.shard_paths)
-            if config.mtp_overlay is not None:
-                paths_to_evict.append(Path(config.mtp_overlay).expanduser().resolve())
-            release_page_cache(paths_to_evict)
-        if tiered.enabled or tiered.shares_resident_slabs:
-            tiered.bind_weights(weights, device=device, core_storage=core_storage)
+            if config.context > model_cfg.max_position_embeddings:
+                raise ValueError(
+                    f"Mistral 5 context {config.context} exceeds max_position_embeddings "
+                    f"{model_cfg.max_position_embeddings}"
+                )
+            manifest = None
+        else:
+            assert snapshot_path is not None
+            with phase(progress, "Inspect checkpoint"):
+                manifest = inspect_mistral5_checkpoint(snapshot_path)
+                model_cfg = manifest.config
+                if config.context > model_cfg.max_position_embeddings:
+                    raise ValueError(
+                        f"Mistral 5 context {config.context} exceeds max_position_embeddings "
+                        f"{model_cfg.max_position_embeddings}"
+                    )
+                validate_checkpoint_inventory(
+                    manifest,
+                    include_mtp=config.mtp,
+                    include_vision=not config.language_model_only,
+                )
+
+            tiered = _configure_tiered_moe(
+                config,
+                manifest,
+                shard=shard,
+                group=group,
+                is_low_vram_discrete=is_low_vram_discrete,
+            )
+            cleanup.tiered = tiered
+
+            host_weight_allocator = (
+                core_storage.host_allocate
+                if (tiered.enabled and core_storage is not None and is_low_vram_discrete)
+                else None
+            )
+
+            with phase(progress, "Load model weights"):
+                weights = Mistral5Weights.load(
+                    manifest,
+                    device,
+                    shard=shard,
+                    include_mtp=config.mtp,
+                    prepare_b12x_moe=True,
+                    draft_head_quantization=config.draft_head_quantization,
+                    gdp_quantization=config.gdp_quantization,
+                    lm_head_quantization=config.lm_head_quantization,
+                    steering_sidecar=config.steering_sidecar,
+                    tiered_packer=tiered.packer,
+                    host_allocator=host_weight_allocator,
+                    mtp_overlay=config.mtp_overlay,
+                    load_mtp_indexer=(config.mtp_local_window is None),
+                    core_storage=core_storage,
+                    group=group,
+                    progress=progress,
+                )
+                if config.language_model_only:
+                    vision_weights = None
+                else:
+                    vision_spec = PixtralVisionSpec.from_config(model_cfg)
+                    with transient_storage_context(core_storage):
+                        with DirectWeightLoader(
+                            manifest,
+                            device,
+                            prefixes=VISION_WEIGHT_PREFIXES,
+                            progress=progress,
+                        ) as vision_loader:
+                            vision_weights = PixtralVisionWeights.load(
+                                vision_loader,
+                                spec=vision_spec,
+                                shard=shard,
+                                host_allocator=host_weight_allocator,
+                            )
+            if _is_integrated_cuda(device):
+                paths_to_evict = list(manifest.shard_paths)
+                if config.mtp_overlay is not None:
+                    paths_to_evict.append(Path(config.mtp_overlay).expanduser().resolve())
+                release_page_cache(paths_to_evict)
+            if tiered.enabled or tiered.shares_resident_slabs:
+                tiered.bind_weights(weights, device=device, core_storage=core_storage)
         release_unused()
         torch.cuda.empty_cache()
 
         return _prepare_rank_body(
-            snapshot,
+            snapshot_path,
             config,
             rank=rank,
             group=group,
@@ -3053,6 +3093,7 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            importer=importer,
         )
     except BaseException:
         cleanup.close()
@@ -3070,6 +3111,7 @@ class _RankCleanup:
         self.grammar_delivery: object | None = None
         self.collectives: list[object] = []
         self.tiered: TieredMoeAttachment | None = None
+        self.asset_staging: object | None = None
 
     def close(self) -> None:
         if torch.cuda.is_available() and self.device.type == "cuda":
@@ -3090,10 +3132,12 @@ class _RankCleanup:
                 resource.close()
         if self.tiered is not None:
             self.tiered.close()
+        if self.asset_staging is not None:
+            self.asset_staging.close()
 
 
 def _prepare_rank_body(
-    snapshot: Path,
+    snapshot: Path | None,
     config: PreparationConfig,
     *,
     rank: int,
@@ -3109,6 +3153,7 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    importer: PreparedWeightImporter | None = None,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
         has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
@@ -3250,15 +3295,49 @@ def _prepare_rank_body(
                 )
 
         dcp_shards = None if context is None else context.shards
-        tuning_identity, forward_namespace, identity = _preparation_identities(
-            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
-            [s.header_sha256 for s in manifest.shards],
-            config,
-            shard.world_size,
-            steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
-            tiered_identity=tiered.identity_fields(),
-            has_global_kv_tap=has_global_kv_tap,
-        )
+        if importer is not None:
+            from hyperflare_recipes.components.prepared_weights import rebuild_identity
+
+            tuning_payload = {
+                "contract": "mistral5.graph-inputs.v1",
+                "vision": not config.language_model_only,
+                "mtp": config.mtp,
+                **({"context_parallel": True} if config.context_parallel else {}),
+                **({"gdp_quantization": config.gdp_quantization} if config.gdp_quantization is not None else {}),
+                **({"has_global_kv_tap": True} if has_global_kv_tap else {}),
+                **({"mtp_local_window": config.mtp_local_window} if config.mtp_local_window is not None else {}),
+                **({"lm_head_quantization": config.lm_head_quantization} if config.lm_head_quantization is not None else {}),
+            }
+            forward_namespace = {
+                **({"mixed_prefill": True} if config.mixed_prefill else {}),
+                **({"draft_head_quantization": config.draft_head_quantization} if config.draft_head_quantization is not None else {}),
+                **({"gdp_quantization": config.gdp_quantization} if config.gdp_quantization is not None else {}),
+                **({"packed_prefill": True} if config.packed_prefill else {}),
+                **({"has_global_kv_tap": True} if has_global_kv_tap else {}),
+                **({"mtp_local_window": config.mtp_local_window} if config.mtp_local_window is not None else {}),
+                **({"lm_head_quantization": config.lm_head_quantization} if config.lm_head_quantization is not None else {}),
+            }
+            tuning_identity = rebuild_identity(
+                importer,
+                "mistral5",
+                extra={"world_size": shard.world_size, **tuning_payload},
+            )
+            identity = rebuild_identity(
+                importer,
+                "mistral5",
+                extra={"world_size": shard.world_size, **tuning_payload, **forward_namespace},
+            )
+        else:
+            assert snapshot is not None
+            tuning_identity, forward_namespace, identity = _preparation_identities(
+                json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+                [s.header_sha256 for s in manifest.shards],
+                config,
+                shard.world_size,
+                steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
+                tiered_identity=tiered.identity_fields(),
+                has_global_kv_tap=has_global_kv_tap,
+            )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort,
@@ -4085,13 +4164,28 @@ def _prepare_rank_body(
     if group is not None:
         torch.distributed.barrier(group=group)
 
-    converted = convert_with_config(snapshot)
-    frontend_settings = prepare_frontend_settings(
-        snapshot,
-        language_model_only=config.language_model_only,
-        converted=converted,
-    )
-    assets = runtime_assets(snapshot, tokenizer=converted[0])
+    asset_staging = None
+    if importer is not None:
+        from hyperflare_recipes.components.prepared_weights import materialize_rebuild_frontend_and_assets
+
+        assets, frontend_settings, sampling_defaults, asset_staging = materialize_rebuild_frontend_and_assets(
+            importer,
+            vision_enabled=not config.language_model_only,
+            fallback_sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        )
+        cleanup.asset_staging = asset_staging
+        model_id = importer.model_identity
+    else:
+        assert snapshot is not None
+        converted = convert_with_config(snapshot)
+        frontend_settings = prepare_frontend_settings(
+            snapshot,
+            language_model_only=config.language_model_only,
+            converted=converted,
+        )
+        assets = runtime_assets(snapshot, tokenizer=converted[0])
+        sampling_defaults = RECIPE.sampling_defaults.as_dict()
+        model_id = snapshot.name
     # MTP predicts token t+1 from (token_t, target_hidden_{t-1}), so committed MTP state
     # lags target consumed_tokens by one token in both paged KV and continuation-row local
     # ring-buffer modes. Local-window exports omit draft_page_tables while snapshotting
@@ -4110,7 +4204,7 @@ def _prepare_rank_body(
     )
     server_config: dict[str, object] = {
         "identity": identity,
-        "model_id": snapshot.name,
+        "model_id": model_id,
         "max_sequence_tokens": config.context,
         "prefill_chunk_size": config.prefill_chunk_size,
         "pages": pages,
@@ -4118,7 +4212,7 @@ def _prepare_rank_body(
         "snapshots": snapshots,
         "page_tokens": config.page_tokens,
         "frontend": frontend_settings,
-        "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
+        "sampling_defaults": sampling_defaults,
         "assets": assets,
         "model_contract": model_contract,
     }
@@ -4221,6 +4315,7 @@ def _prepare_rank_body(
         logprob_collective,
         vocabulary_collective,
         collective,
+        asset_staging,
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,
@@ -4280,7 +4375,7 @@ def _prepare_rank_body(
 
 
 def prepare(
-    snapshot: Path,
+    snapshot: Path | PreparedWeightImporter,
     config: PreparationConfig = PreparationConfig(),
     *,
     progress=None,

@@ -458,24 +458,18 @@ def prepare_rank(
             f"reserved={torch.cuda.memory_reserved(device) >> 20} MiB, rss={rss >> 20} MiB"
         )
 
-    snapshot = Path(snapshot).resolve()
-    # Only a rank that exports a server section needs the chat template: rank zero,
-    # or every rank when all ranks share one host. Remote worker ranks export weights only.
-    template = None
-    if rank == 0 or config.hosts is None:
-        template = config.chat_template or chat_template_asset(snapshot)
+    from ignition.preparation.prepared_weights import PreparedWeightImporter
+    from hyperflare_recipes.components.prepared_weights import (
+        materialize_rebuild_frontend_and_assets,
+        rebuild_identity,
+    )
 
+    importer = snapshot if isinstance(snapshot, PreparedWeightImporter) else None
     shard = TensorParallelShard(rank, len(config.devices))
     if (shard.world_size > 1) != (group is not None):
         raise ValueError("a GLM-5.4 rank group exists exactly when more than one rank prepares")
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
-
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
-    from hyperflare_recipes.components.model import validate_max_position_embeddings
-
-    validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="GLM-5.4")
 
     from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
@@ -485,65 +479,118 @@ def prepare_rank(
     if expert_activation == "auto":
         expert_activation = "a4" if is_sm103(device) else "a16"
 
-    snapshot_config = Glm54Config.load(snapshot)
-    snapshot_text = snapshot_config.text_config
-    num_moe_layers = snapshot_text.num_hidden_layers - snapshot_text.first_k_dense_replace
-    lcm_shards = core_snapshot.current_lcm_shards()
-    tiered = TieredMoeAttachment.configure(
-        config.tiered_moe_offload,
-        model_tag="glm54",
-        num_layers=num_moe_layers,
-        num_experts=snapshot_text.n_routed_experts,
-        hidden_size=snapshot_text.hidden_size,
-        intermediate_size=snapshot_text.moe_intermediate_size // shard.world_size,
-        top_k=snapshot_text.num_experts_per_tok,
-        kernel_cache=config.kernel_cache,
-        manifest=manifest,
-        group=group,
-        s_active_decode=64,
-        s_active_prefill=64,
-        is_sigmoid_router=True,
-        k_dma=1,
-        k_nvme=4,
-        rank=shard.rank,
-        world_size=shard.world_size,
-        lcm_shards=lcm_shards,
-    )
-
-    spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
-    host_allocator = None if core_storage is None else core_storage.host_allocate
-    peers = (
-        (group, core_storage.peer_storage)
-        if (group is not None and core_storage is not None and not spans_hosts)
-        else None
-    )
     draft_active = bool(config.mtp and config.parameters.speculation.draft_tokens > 0)
-    with transient_storage_context(core_storage):
-        weights = ModelWeights.load(
-            manifest,
-            device,
-            shard=shard,
-            progress=progress,
-            mtp=config.mtp,
-            expert_activation=expert_activation,
-            compress_expert_scales=config.compress_expert_scales,
-            expand_expert_scales=config.expand_expert_scales,
-            online_mxfp8=config.online_mxfp8,
-            host_embedding=config.host_embedding,
-            host_allocator=host_allocator,
-            draft_expert_quantization=config.draft_expert_quantization if config.mtp else None,
-            draft_projection_quantization=config.draft_projection_quantization if config.mtp else None,
-            draft_head_quantization=config.draft_head_quantization if draft_active else None,
-            language_model_only=config.language_model_only,
-            tiered_packer=tiered.packer,
-            peers=peers,
-        )
-    tiered.bind_weights(weights, device=device, core_storage=core_storage)
-    torch.cuda.empty_cache()
-    if torch.cuda.get_device_properties(device).is_integrated:
-        from ignition.preparation.host_memory import release_page_cache
+    if importer is not None:
+        if config.tiered_moe_offload.enabled:
+            raise ValueError("GLM-5.4 rebuild does not support --tiered-moe-offload")
+        from .prepared_weights import load_prepared_model_weights
 
-        release_page_cache(manifest.shard_paths)
+        template = None
+        manifest = None
+        tiered = TieredMoeAttachment.configure(
+            config.tiered_moe_offload,
+            model_tag="glm54",
+            num_layers=75,
+            num_experts=256,
+            hidden_size=6144,
+            intermediate_size=2048 // shard.world_size,
+            top_k=8,
+            kernel_cache=config.kernel_cache,
+            manifest=None,
+            group=group,
+            s_active_decode=64,
+            s_active_prefill=64,
+            is_sigmoid_router=True,
+            k_dma=1,
+            k_nvme=4,
+            rank=shard.rank,
+            world_size=shard.world_size,
+            lcm_shards=core_snapshot.current_lcm_shards(),
+        )
+        with phase(progress, "Load prepared weights"):
+            weights = load_prepared_model_weights(
+                importer,
+                device,
+                shard=shard,
+                mtp=config.mtp,
+                expert_activation=expert_activation,
+                host_embedding=config.host_embedding,
+                language_model_only=config.language_model_only,
+                core_storage=core_storage,
+                rank=rank,
+            )
+    else:
+        snapshot = Path(snapshot).resolve()
+        # Only a rank that exports a server section needs the chat template: rank zero,
+        # or every rank when all ranks share one host. Remote worker ranks export weights only.
+        template = None
+        if rank == 0 or config.hosts is None:
+            template = config.chat_template or chat_template_asset(snapshot)
+
+        with phase(progress, "Inspect checkpoint"):
+            manifest = inspect_indexed_checkpoint(snapshot)
+        from hyperflare_recipes.components.model import validate_max_position_embeddings
+
+        validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="GLM-5.4")
+
+        snapshot_config = Glm54Config.load(snapshot)
+        snapshot_text = snapshot_config.text_config
+        num_moe_layers = snapshot_text.num_hidden_layers - snapshot_text.first_k_dense_replace
+        lcm_shards = core_snapshot.current_lcm_shards()
+        tiered = TieredMoeAttachment.configure(
+            config.tiered_moe_offload,
+            model_tag="glm54",
+            num_layers=num_moe_layers,
+            num_experts=snapshot_text.n_routed_experts,
+            hidden_size=snapshot_text.hidden_size,
+            intermediate_size=snapshot_text.moe_intermediate_size // shard.world_size,
+            top_k=snapshot_text.num_experts_per_tok,
+            kernel_cache=config.kernel_cache,
+            manifest=manifest,
+            group=group,
+            s_active_decode=64,
+            s_active_prefill=64,
+            is_sigmoid_router=True,
+            k_dma=1,
+            k_nvme=4,
+            rank=shard.rank,
+            world_size=shard.world_size,
+            lcm_shards=lcm_shards,
+        )
+
+        spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
+        host_allocator = None if core_storage is None else core_storage.host_allocate
+        peers = (
+            (group, core_storage.peer_storage)
+            if (group is not None and core_storage is not None and not spans_hosts)
+            else None
+        )
+        with transient_storage_context(core_storage):
+            weights = ModelWeights.load(
+                manifest,
+                device,
+                shard=shard,
+                progress=progress,
+                mtp=config.mtp,
+                expert_activation=expert_activation,
+                compress_expert_scales=config.compress_expert_scales,
+                expand_expert_scales=config.expand_expert_scales,
+                online_mxfp8=config.online_mxfp8,
+                host_embedding=config.host_embedding,
+                host_allocator=host_allocator,
+                draft_expert_quantization=config.draft_expert_quantization if config.mtp else None,
+                draft_projection_quantization=config.draft_projection_quantization if config.mtp else None,
+                draft_head_quantization=config.draft_head_quantization if draft_active else None,
+                language_model_only=config.language_model_only,
+                tiered_packer=tiered.packer,
+                peers=peers,
+            )
+        tiered.bind_weights(weights, device=device, core_storage=core_storage)
+        torch.cuda.empty_cache()
+        if torch.cuda.get_device_properties(device).is_integrated:
+            from ignition.preparation.host_memory import release_page_cache
+
+            release_page_cache(manifest.shard_paths)
     memory("after weights")
 
     text_config = weights.config.text_config
@@ -689,19 +736,6 @@ def prepare_rank(
                     ipc=ipc,
                 )
 
-            tuning_payload = {
-                "config": json.loads((snapshot / "config.json").read_text()),
-                "headers": [s.header_sha256 for s in manifest.shards],
-                "world_size": shard.world_size,
-                "contract": "glm54.graph-inputs.v1",
-                "vision": has_vision,
-                "online_mxfp8": config.online_mxfp8,
-                "compress_expert_scales": config.compress_expert_scales,
-                "expand_expert_scales": config.expand_expert_scales,
-                "expert_activation": expert_activation,
-                "paged_swa": config.paged_swa,
-                "host_embedding": config.host_embedding,
-            }
             forward_namespace = dict(tiered.identity_fields())
             if config.mtp:
                 if config.draft_expert_quantization is not None:
@@ -714,12 +748,40 @@ def prepare_rank(
                 forward_namespace["host_embedding"] = True
             if config.paged_swa:
                 forward_namespace["paged_swa"] = True
-            tuning_identity = hashlib.sha256(
-                json.dumps(tuning_payload, sort_keys=True).encode()
-            ).hexdigest()
-            identity = hashlib.sha256(
-                json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
-            ).hexdigest()
+            if importer is not None:
+                base_extra = {
+                    "world_size": shard.world_size,
+                    "contract": "glm54.graph-inputs.v1",
+                    "vision": has_vision,
+                    "online_mxfp8": config.online_mxfp8,
+                    "compress_expert_scales": config.compress_expert_scales,
+                    "expand_expert_scales": config.expand_expert_scales,
+                    "expert_activation": expert_activation,
+                    "paged_swa": config.paged_swa,
+                    "host_embedding": config.host_embedding,
+                }
+                tuning_identity = rebuild_identity(importer, "glm54", base_extra)
+                identity = rebuild_identity(importer, "glm54", {**base_extra, **forward_namespace})
+            else:
+                tuning_payload = {
+                    "config": json.loads((snapshot / "config.json").read_text()),
+                    "headers": [s.header_sha256 for s in manifest.shards],
+                    "world_size": shard.world_size,
+                    "contract": "glm54.graph-inputs.v1",
+                    "vision": has_vision,
+                    "online_mxfp8": config.online_mxfp8,
+                    "compress_expert_scales": config.compress_expert_scales,
+                    "expand_expert_scales": config.expand_expert_scales,
+                    "expert_activation": expert_activation,
+                    "paged_swa": config.paged_swa,
+                    "host_embedding": config.host_embedding,
+                }
+                tuning_identity = hashlib.sha256(
+                    json.dumps(tuning_payload, sort_keys=True).encode()
+                ).hexdigest()
+                identity = hashlib.sha256(
+                    json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
+                ).hexdigest()
 
             session = RecordedPreparationSession(
                 compile_workers=config.compile_workers,
@@ -1330,36 +1392,48 @@ def prepare_rank(
         if config.mtp:
             memory_report.update(speculative_shapes=config.speculative_shapes)
 
-        assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
-        if template is not None:
-            assets["chat_template"] = template
-
-        generation_path = snapshot / "generation_config.json"
-        if generation_path.is_file():
-            generation = json.loads(generation_path.read_text())
-            eos_token_ids = generation.get("eos_token_id", list(weights.config.eos_token_id))
+        asset_staging = None
+        if importer is not None:
+            assets, frontend, sampling_defaults, asset_staging = materialize_rebuild_frontend_and_assets(
+                importer,
+                vision_enabled=vision_state is not None,
+                fallback_sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+            )
+            model_id = importer.model_identity
         else:
-            eos_token_ids = list(weights.config.eos_token_id)
+            assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
+            if template is not None:
+                assets["chat_template"] = template
+
+            generation_path = snapshot / "generation_config.json"
+            if generation_path.is_file():
+                generation = json.loads(generation_path.read_text())
+                eos_token_ids = generation.get("eos_token_id", list(weights.config.eos_token_id))
+            else:
+                eos_token_ids = list(weights.config.eos_token_id)
+            frontend = prepare_frontend(
+                snapshot,
+                eos_token_ids=eos_token_ids,
+                image_spec=GLM54_IMAGE_SPEC if vision_state is not None else None,
+                video_spec=GLM54_VIDEO_SPEC if vision_state is not None else None,
+                preprocessor=snapshot / "processor_config.json",
+            )
+            sampling_defaults = RECIPE.sampling_defaults.as_dict()
+            model_id = snapshot.name
 
         cache_regions = pool.history_regions(buffers, replicated=True)
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,
-            "model_id": snapshot.name,
+            "model_id": model_id,
             "max_sequence_tokens": config.context,
             "prefill_chunk_size": config.prefill_chunk_size,
             "pages": pages,
             "state_rows": state_rows,
             "snapshots": snapshots,
             "page_tokens": page_tokens,
-            "frontend": prepare_frontend(
-                snapshot,
-                eos_token_ids=eos_token_ids,
-                image_spec=GLM54_IMAGE_SPEC if vision_state is not None else None,
-                video_spec=GLM54_VIDEO_SPEC if vision_state is not None else None,
-                preprocessor=snapshot / "processor_config.json",
-            ),
-            "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
+            "frontend": frontend,
+            "sampling_defaults": sampling_defaults,
             "assets": assets,
             "model_contract": prepare_contract(
                 signatures,
@@ -1449,6 +1523,7 @@ def prepare_rank(
             ),
             close_resources=_dedupe_close_resources(
                 scoring,
+                asset_staging,
                 *tiered.close_resources(),
                 host_embed_close,
                 virtual_pages,
