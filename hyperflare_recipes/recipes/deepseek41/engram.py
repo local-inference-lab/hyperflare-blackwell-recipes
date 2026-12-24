@@ -32,6 +32,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedAllToAll,
     PreparedChunkedAllReduce,
     PreparedGatherShards,
+    _sm_p2p_all_gather,
     order_barrier,
     readiness_barrier,
     row_shard_surfaces,
@@ -3312,6 +3313,17 @@ class PreparedEngram:
             else (gather_runtime if isinstance(gather_runtime, pcie.DmaAllReduce) else None)
         )
         is_dma = dma_ag_runtime is not None
+        sm_ag_runtime = (
+            None
+            if is_dma
+            else (
+                runtime
+                if _sm_p2p_all_gather(runtime)
+                else (gather_runtime if _sm_p2p_all_gather(gather_runtime) else None)
+            )
+        )
+        is_sm_p2p = sm_ag_runtime is not None
+        is_pcie_ag = is_dma or is_sm_p2p
         self.use_projection_gather = bool(
             self.sharded
             and is_dma
@@ -3322,7 +3334,7 @@ class PreparedEngram:
         )
         use_roce_gather = (
             self.sharded
-            and not is_dma
+            and not is_pcie_ag
             and row_shard is not None
             and row_shard_surfaces(runtime)
             and "projection_full" in weights
@@ -3333,9 +3345,14 @@ class PreparedEngram:
             and ("projection_full" in weights or self.use_projection_gather)
             and tokens >= 512
             and not self.chunked
-            and (is_dma or use_roce_gather)
+            and (is_pcie_ag or use_roce_gather)
         )
-        ag_runtime = dma_ag_runtime if (self.use_all_gather and is_dma) else runtime
+        if self.use_all_gather and is_dma:
+            ag_runtime = dma_ag_runtime
+        elif self.use_all_gather and is_sm_p2p:
+            ag_runtime = sm_ag_runtime
+        else:
+            ag_runtime = runtime
         self.ag_is_dcp = False
         if self.use_all_gather and examples is not None and gathered.shape != (tokens, 6144):
             gathered = declaration_tensor(examples, "engram.gathered", (tokens, 6144), torch.bfloat16, device)
@@ -3479,8 +3496,8 @@ class PreparedEngram:
             if type(min_gather_chunks) is not int or min_gather_chunks < 1:
                 raise ValueError("Engram min_gather_chunks must be a positive integer")
             world = self.world_size
-            if is_dma:
-                if self.row_shard is not None and self.half_tokens > 0 and PreparedAllToAll is not None:
+            if is_pcie_ag:
+                if is_dma and self.row_shard is not None and self.half_tokens > 0 and PreparedAllToAll is not None:
                     total_a2a_rows = 2 * self.a2a_shard_rows
                     max_a2a_rows = min(
                         ag_runtime.shard_capacity // (local_cols * 2),
@@ -3513,7 +3530,8 @@ class PreparedEngram:
                 if not self.use_all_to_all:
                     max_rows = ag_runtime.shard_capacity // (local_cols * 2)
                     if max_rows < 1:
-                        raise ValueError("DMA runtime shard capacity is too small for Engram all-gather")
+                        runtime_label = "SM-P2P" if is_sm_p2p else "DMA"
+                        raise ValueError(f"{runtime_label} runtime shard capacity is too small for Engram all-gather")
                     chunks = max(min_gather_chunks, (tokens + max_rows - 1) // max_rows)
                     step = min(max_rows, (tokens + chunks - 1) // chunks)
                     self.gather_bounds = tuple((start, min(start + step, tokens)) for start in range(0, tokens, step))
@@ -4130,6 +4148,8 @@ class PreparedEngram:
             raise ValueError("the Engram side stream needs a graph that projects in one chunk (decode/verify)")
         if not self.sharded:
             raise ValueError("the Engram side stream is for tensor-parallel ranks")
+        if self.use_all_gather or self.reduce is None:
+            raise ValueError("the Engram side stream requires the sharded reduce path, not all-gather")
         if stage1_only:
             self.side_stage1_task = register(
                 self._run_side_stage1, self.SIDE_PURPOSE, self.columns.device, low_priority=low_priority
@@ -5090,10 +5110,12 @@ class PreparedEngram:
             return self.mix(source, projected, metadata, inplace=inplace)
         if self.use_all_gather:
             local = self.lookup_local(source, metadata)
-            chunks = [
-                part(self.slice_exchange_chunk(local, begin, end))
-                for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True)
-            ]
+            chunks = []
+            dependencies = ()
+            for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True):
+                chunk = part(self.slice_exchange_chunk(local, begin, end), dependencies=dependencies)
+                chunks.append(chunk)
+                dependencies = (chunk,)
             projected = self.project_gathered(chunks, prefetched_blk0=prefetched_blk0)
             return self.mix(source, projected, metadata, inplace=inplace)
         if self.chunked:

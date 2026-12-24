@@ -1059,3 +1059,27 @@
     pre-existing SM121 argmax tie `149507 == 7567` on unmodified `origin/main`
     for both `ring_swa` and `paged_swa`). Close once exported-core serving and
     SM120/SM103 CUDA runs pass.
+
+[ ] Qualify zero-DMA `SmP2PAllGather` prefill Engram under DeepSeek V4.1
+    tiered MoE offloading (`hyperflare_recipes/recipes/deepseek41/{bootstrap,decoder,engram}.py`)
+    through Layer-3 exported-core `ignition export` plus live `flare run` A/B
+    serving across single-host SM120 TP2/TP3/TP4/TP6 (both MXFP4 and TrellisMX
+    offload profiles, verifying `(AllReduce, PCIeSmP2PAllGather)` capture
+    interaction alongside Helios `AsyncTransfer` channels and served per-rank
+    VRAM deltas), and qualify SM103 and SM121. The export requires the raw
+    DeepSeek V4.1 checkpoint tensors; an exported core directory contains none.
+    An exported core is also the only path to whole-recipe replay with
+    offloading enabled: `qualify/gpu_replay.py` prepares only `qwen38`, and
+    in-process execution rejects `AsyncTransfer` channels. Run
+    `ignition export --enable-offload --offload-only --reuse-weights` against a
+    cached standalone offload core whose weight catalog lacks
+    `engram['projection_full']` and confirm that it publishes no core. The
+    manifest preflight accepts such a core because its target and draft weight
+    parameters match; weight mapping rejects it after preparation with
+    `cached weights lack view`. CPU contract tests, 2-GPU SM120 TP2
+    `tests/components/test_sm_p2p_allgather_collectives.py`, and isolated
+    compiled TP2 CUDA-graph `PreparedEngram` replay (prefill at 512 through
+    8,192 tokens, verify at 16 and 512 tokens, inactive rows, and poisoned
+    scratch) are verified; close once Layer-3 export and live A/B serving and
+    the end-to-end `--reuse-weights` check pass on supported SM120 offload
+    topologies and remaining architectures are qualified or explicitly rejected.

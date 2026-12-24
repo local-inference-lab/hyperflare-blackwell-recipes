@@ -1147,6 +1147,17 @@ def _is_dma_runtime(runtime) -> bool:
     return isinstance(runtime, pcie.DmaAllReduce)
 
 
+def _layer_engram_gather_runtime(engram_gather_runtime, *, mode: str, layer_runtime):
+    """Select the layer Engram gather channel, keeping SM-P2P all-gather prefill-only."""
+    if engram_gather_runtime is None:
+        return None
+    if mode == "prefill":
+        return None if _is_dma_runtime(layer_runtime) else engram_gather_runtime
+    if mode in ("decode", "verify") and not collectives._sm_p2p_all_gather(engram_gather_runtime):
+        return engram_gather_runtime
+    return None
+
+
 def _is_roce_overlap_runtime(runtime) -> bool:
     return runtime is not None and collectives._roce(runtime) and row_shard_surfaces(runtime)
 
@@ -3560,6 +3571,11 @@ class PreparedLayer:
                 engram_row_shard = (shard.rank, self.shard_tokens)
             else:
                 engram_row_shard = None
+            layer_engram_gather_runtime = (
+                None
+                if (mode != "prefill" and collectives._sm_p2p_all_gather(engram_gather_runtime))
+                else engram_gather_runtime
+            )
             self.engram = PreparedEngram(
                 index,
                 weights.engram,
@@ -3579,7 +3595,7 @@ class PreparedLayer:
                 row_shard=engram_row_shard,
                 min_gather_chunks=engram_min_gather_chunks,
                 policy=self.policy,
-                **({} if engram_gather_runtime is None else {"gather_runtime": engram_gather_runtime}),
+                **({} if layer_engram_gather_runtime is None else {"gather_runtime": layer_engram_gather_runtime}),
             )
             if (self.row_shard_dma or self.row_shard_roce) and self.engram.row_shard is None:
                 raise ValueError("row-sharded prefill requires full-projection Engram all-gather")
@@ -11729,13 +11745,10 @@ class PreparedDecoder:
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
                 steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
                 policy=self.policy,
-                engram_gather_runtime=(
-                    engram_gather_runtime
-                    if (
-                        mode in ("decode", "verify")
-                        or (mode == "prefill" and not _is_dma_runtime(layer_runtime))
-                    )
-                    else None
+                engram_gather_runtime=_layer_engram_gather_runtime(
+                    engram_gather_runtime,
+                    mode=mode,
+                    layer_runtime=layer_runtime,
                 ),
                 pace_mlp_b=pace_mlp_b,
                 encoder_only=self.encoder_only,
