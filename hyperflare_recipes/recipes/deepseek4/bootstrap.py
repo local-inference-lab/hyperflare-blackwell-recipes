@@ -102,6 +102,10 @@ class PreparationConfig(BasePreparationConfig):
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
+    @property
+    def bpe_shadow_guard(self):
+        return self.parameters.bpe_shadow_guard
+
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek4Parameters):
             raise TypeError("DeepSeek V4 PreparationConfig requires DeepSeek4Parameters")
@@ -263,7 +267,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
                                     draft_head_quantization=config.draft_head_quantization,
-                                    markov_head_quantization=config.markov_head_quantization)
+                                    markov_head_quantization=config.markov_head_quantization,
+                                    bpe_shadow_guard=config.bpe_shadow_guard)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -303,14 +308,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         coordinator = CollectivePreparation(group)
         collective, prefill_collective, vocabulary_collective, markov_collective = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage)
+        identity_payload = {
+            "config": json.loads((metadata_path / "config.json").read_text()),
+            "headers": [s.header_sha256 for s in manifest.shards],
+            "world_size": shard.world_size,
+            "contract": "deepseek4.graph-inputs.v1",
+        }
+        if weights.bpe_shadow_guard is not None and weights.bpe_shadow_guard.enabled:
+            identity_payload["bpe_shadow_guard"] = weights.bpe_shadow_guard.identity_descriptor()
         identity = hashlib.sha256(
             json.dumps(
-                {
-                    "config": json.loads((metadata_path / "config.json").read_text()),
-                    "headers": [s.header_sha256 for s in manifest.shards],
-                    "world_size": shard.world_size,
-                    "contract": "deepseek4.graph-inputs.v1",
-                },
+                identity_payload,
                 sort_keys=True,
             ).encode()
         ).hexdigest()
@@ -462,6 +470,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             context_factory=FORWARDS.context if enabled else None,
                             sample=sample,
                             absorb_context=enabled,
+                            bpe_shadow_guard=mode_weights.bpe_shadow_guard,
                         )
                         add(
                             name,
@@ -482,7 +491,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda shape: (shape[2], shape[0]), reverse=True):
                 name = f"speculative{batch}x{width}-tokens{packed}"
                 forward = PreparedParallelDraftRound(speculation, batch, width, name,
-                                                     target_token_capacity=packed)
+                                                     target_token_capacity=packed,
+                                                     bpe_shadow_guard=speculation.weights.bpe_shadow_guard)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True, packed_tokens=packed)
         for capacity in reversed(PATCH_CAPACITIES):
@@ -519,6 +529,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     session=session,
                     name=name,
                     workspace=arena,
+                    bpe_shadow_guard=mode_weights.bpe_shadow_guard,
                 )
                 add(
                     name,
@@ -674,7 +685,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'head_mix', 'draft', 'vision')),
+    weight_components = ('embedding', 'norm', 'head', 'head_mix', 'draft', 'vision')
+    if weights.bpe_shadow_guard is not None:
+        weight_components = (*weight_components, 'bpe_shadow_guard')
+    return PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components),
         device=config.devices[rank],
         graphs=graphs,
         buffers=buffers,

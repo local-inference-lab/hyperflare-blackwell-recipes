@@ -4,6 +4,10 @@
 
 """Collective text execution and request completion."""
 
+from hyperflare_recipes.components.bpe_shadow_guard import (
+    BpeShadowGuardScratch,
+    apply_bpe_shadow_guard_slots,
+)
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
@@ -11,6 +15,9 @@ from ignition.components.state import save_hidden
 
 
 class PreparedGeneration:
+    bpe_shadow_guard = None
+    _bpe_shadow_scratch = None
+
     def __init__(
         self,
         decoder,
@@ -27,12 +34,23 @@ class PreparedGeneration:
         context_factory=None,
         sample=True,
         absorb_context=None,
+        bpe_shadow_guard=None,
     ):
         self.decoder, self.batch = decoder, batch
         self.sequence = sequence
         self._rows = batch.rows
         self.sample = bool(sample)
         self.absorb_context = self.sample if absorb_context is None else bool(absorb_context)
+        self.bpe_shadow_guard = (
+            bpe_shadow_guard
+            if (self.sample and bpe_shadow_guard is not None and bpe_shadow_guard.enabled)
+            else None
+        )
+        self._bpe_shadow_scratch = (
+            BpeShadowGuardScratch.allocate(self._rows, decoder.scratch.logits.device)
+            if self.bpe_shadow_guard is not None
+            else None
+        )
         self.validation = PreparedAllReduce(
             batch.validation_input,
             batch.validation_sum,
@@ -114,6 +132,18 @@ class PreparedGeneration:
                 metadata.lengths > 0,
             )
             self.batch.finish(metadata)
+            if self.bpe_shadow_guard is not None:
+                b = self.batch.inputs
+                apply_bpe_shadow_guard_slots(
+                    logits,
+                    self.bpe_shadow_guard,
+                    self.batch.requests,
+                    b.row_slot_ids[: self._rows],
+                    b.row_generations[: self._rows],
+                    b.live_rows,
+                    sample_enabled=b.sample_enabled[: self._rows],
+                    scratch=self._bpe_shadow_scratch,
+                )
             self.completion.run(logits)
         else:
             self.batch.finish(metadata)

@@ -79,10 +79,11 @@ class ModelWeights:
     draft: DSparkWeights | None
     vision: dict
     allocated_bytes: int
+    bpe_shadow_guard: object = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=True,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, markov_head_quantization=None, bpe_shadow_guard=None):
         from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
         config = ModelConfig.load(manifest.metadata_path)
         before = allocated_tensor_bytes(device)
@@ -102,6 +103,19 @@ class ModelWeights:
                 for name in loader._sources
                 if name.startswith(("vision.", "aligner.", "image_"))
             }
+        shadow_guard = None
+        if bpe_shadow_guard is not None and bpe_shadow_guard.enabled:
+            from hyperflare_recipes.components.bpe_shadow_guard import BpeShadowGuardWeights
+
+            shadow_guard = BpeShadowGuardWeights.from_checkpoint(
+                manifest.metadata_path,
+                device,
+                vocab_size=129280,
+                penalty=bpe_shadow_guard.penalty,
+                gap_min=bpe_shadow_guard.gap_min,
+                max_tail_r=bpe_shadow_guard.max_tail_r,
+                top_p_ref=bpe_shadow_guard.top_p_ref,
+            )
         return cls(
             config,
             shard,
@@ -113,6 +127,7 @@ class ModelWeights:
             draft,
             vision,
             allocated_tensor_bytes(device) - before,
+            bpe_shadow_guard=shadow_guard,
         )
 
 

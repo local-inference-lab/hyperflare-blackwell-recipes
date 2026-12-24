@@ -25,6 +25,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    BpeShadowGuardParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
@@ -41,6 +42,7 @@ class DeepSeek4Parameters(RecipeParameters):
         draft_head_choices=("nvfp4",),
         markov_head_choices=("nvfp4",),
     )
+    bpe_shadow_guard: BpeShadowGuardParameters = BpeShadowGuardParameters()
 
 
 def prepare(
