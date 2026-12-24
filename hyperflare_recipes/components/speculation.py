@@ -340,9 +340,27 @@ def _fused_speculative_commit_kernel(
         tl.store(OutHistoryBefore + r * 2, zero_b, mask=rm)
         tl.store(OutHistoryBefore + r * 2 + 1, zero_b, mask=rm)
 
-    matches = selected[:, None] & selected[None, :] & (slot[:, None] == slot[None, :])
-    count = tl.sum(matches.to(tl.int32), axis=1)
-    src_row = tl.max(tl.where(matches, r[None, :], 0), axis=1)
+    if BLOCK_B <= 64:
+        matches = selected[:, None] & selected[None, :] & (slot[:, None] == slot[None, :])
+        count = tl.sum(matches.to(tl.int32), axis=1)
+        src_row = tl.max(tl.where(matches, r[None, :], 0), axis=1)
+    else:
+        count = tl.zeros((BLOCK_B,), dtype=tl.int32)
+        src_row = tl.zeros((BLOCK_B,), dtype=tl.int64)
+        zero_i64 = tl.full((), 0, dtype=tl.int64)
+        tile = tl.arange(0, 32).to(tl.int64)
+        live_ok = (live_cnt >= 0) & (live_cnt <= BATCH)
+        for base in range(0, BLOCK_B, 32):
+            other = base + tile
+            om = other < BATCH
+            o_slot = tl.load(Slots + other, mask=om, other=-1).to(tl.int64)
+            o_safe = tl.minimum(tl.maximum(o_slot, 0), CAPACITY - 1)
+            o_gen_req = tl.load(Generations + other, mask=om, other=0)
+            o_r_gen = tl.load(RGeneration + o_safe, mask=om, other=1)
+            o_sel = om & (other < live_cnt) & live_ok & (o_slot >= 0) & (o_slot < CAPACITY) & (o_r_gen == o_gen_req)
+            m_tile = selected[:, None] & o_sel[None, :] & (slot[:, None] == o_slot[None, :])
+            count += tl.sum(m_tile.to(tl.int32), axis=1)
+            src_row = tl.maximum(src_row, tl.max(tl.where(m_tile, other[None, :], zero_i64), axis=1))
     leader = selected & (src_row == r)
 
     proposed = tl.load(AccProposed + src_row, mask=rm, other=0).to(tl.int64)
@@ -545,7 +563,24 @@ def _fused_speculative_commit_kernel(
                 tl.store(Survival + surv_base + safe * SURV_COLS + c, neg1_fb, mask=leader)
     if HAS_RECORDS or HAS_SURVIVAL or STAGE_POOL_STATE:
         s = tl.arange(0, BLOCK_C).to(tl.int64)
-        slot_owned = tl.max((leader[None, :] & (safe[None, :] == s[:, None])).to(tl.int32), axis=1) != 0
+        if BLOCK_C * BLOCK_B <= 4096:
+            slot_owned = tl.max((leader[None, :] & (safe[None, :] == s[:, None])).to(tl.int32), axis=1) != 0
+        else:
+            # Slots, Generations, RGeneration, and LiveRows are read-only here, and a slot has a
+            # leader iff at least one selected row references it.
+            owned_acc = tl.zeros((BLOCK_C,), dtype=tl.int32)
+            tile = tl.arange(0, 32).to(tl.int64)
+            live_ok = (live_cnt >= 0) & (live_cnt <= BATCH)
+            for base in range(0, BLOCK_B, 32):
+                other = base + tile
+                om = other < BATCH
+                o_slot = tl.load(Slots + other, mask=om, other=-1).to(tl.int64)
+                o_safe = tl.minimum(tl.maximum(o_slot, 0), CAPACITY - 1)
+                o_gen_req = tl.load(Generations + other, mask=om, other=0)
+                o_r_gen = tl.load(RGeneration + o_safe, mask=om, other=1)
+                o_sel = om & (other < live_cnt) & live_ok & (o_slot >= 0) & (o_slot < CAPACITY) & (o_r_gen == o_gen_req)
+                owned_acc = owned_acc | tl.max((o_sel[None, :] & (o_slot[None, :] == s[:, None])).to(tl.int32), axis=1)
+            slot_owned = owned_acc != 0
         unowned = (s < CAPACITY) & (~slot_owned)
         if tl.max(unowned.to(tl.int32), axis=0) != 0:
             if STAGE_POOL_STATE:
@@ -1591,8 +1626,11 @@ class PreparedSpeculativeStateCommit:
         batch, width = inputs.shape
         block_w = 1 if width == 1 else max(8, triton.next_power_of_2(width))
         return (
-            inputs.is_cuda and batch <= 64 and state.capacity <= 64
-            and triton.next_power_of_2(batch) * block_w <= 1024
+            inputs.is_cuda and batch <= 256 and state.capacity <= 512
+            and (
+                triton.next_power_of_2(batch) * block_w <= 1024
+                or (block_w <= 8 and triton.next_power_of_2(batch) * block_w <= 2048)
+            )
             and state.consumed_tokens.ndim == 1 and state.consumed_tokens.shape == (state.capacity,)
             and state.consumed_tokens.dtype == torch.int64
             and state.rng_counter.ndim == 1 and state.rng_counter.numel() == state.capacity
@@ -1750,6 +1788,13 @@ class PreparedSpeculativeStateCommit:
                 num_warps = 4
             else:
                 num_warps = 8
+            if max(block_b, block_c) > 128:
+                num_warps = max(num_warps, 8)
+            elif max(block_b, block_c) > 64:
+                num_warps = max(num_warps, 4)
+            launch_kwargs = {"num_warps": num_warps, "num_stages": 1}
+            if max(block_b, block_c) > 64:
+                launch_kwargs["maxnreg"] = 255
             torch.library.wrap_triton(_fused_speculative_commit_kernel)[(1,)](
                 state.generation, state.status, state.error_code, state.consumed_tokens,
                 state.generated_tokens, state.pending_token, state.max_new_tokens,
@@ -1783,7 +1828,7 @@ class PreparedSpeculativeStateCommit:
                 RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED, ERROR_STATE=ERROR,
                 ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
                 ERR_INVALID_SPEC=INVALID_SPECULATION,
-                num_warps=num_warps, num_stages=1,
+                **launch_kwargs,
             )
             if stage_pool:
                 state.consumed_tokens.copy_(consumed_stage)
