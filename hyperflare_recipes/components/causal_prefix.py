@@ -14,6 +14,9 @@ import triton
 import triton.language as tl
 
 
+MAX_CAUSAL_PREFIX_CAPACITY = 512
+
+
 @triton.jit
 def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
               ROW_STRIDE: tl.constexpr, COLUMN_STRIDE: tl.constexpr,
@@ -25,8 +28,15 @@ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
     source_valid = tl.load(SourceValid + row, inside, other=False) != 0
     slot = tl.load(Slots + row, inside, other=-1)
     limit = tl.load(Limits + row, inside, other=0)
-    duplicates = tl.sum((submitted[:, None] & submitted[None, :]
-                         & (slot[:, None] == slot[None, :])).to(tl.int32), 1)
+    if BLOCK <= 64:
+        duplicates = tl.sum((submitted[:, None] & submitted[None, :]
+                             & (slot[:, None] == slot[None, :])).to(tl.int32), 1)
+    else:
+        duplicates = tl.zeros((BLOCK,), dtype=tl.int32)
+        for j in range(B):
+            sub_j = tl.load(Submitted + j) != 0
+            slot_j = tl.load(Slots + j)
+            duplicates += (submitted & sub_j & (slot == slot_j)).to(tl.int32)
     bad = submitted & (~source_valid | (slot < 0) | (slot >= CAPACITY)
                        | (limit < 1) | (limit > D + 1) | (duplicates != 1))
     for position in tl.static_range(D):
@@ -63,7 +73,8 @@ class PreparedCausalPrefixAllocation:
 
     ``submitted`` is the expected cohort, independent of proposal validation.
     Every submitted row must have ``source_valid`` set, a unique slot in
-    ``[0, request_capacity)``, a limit in ``[1, D + 1]``, and finite confidence
+    ``[0, request_capacity)`` (with ``request_capacity <= MAX_CAUSAL_PREFIX_CAPACITY``,
+    currently ``512``), a limit in ``[1, D + 1]``, and finite confidence
     in ``[0, 1]`` at all D positions. Padding is ignored. Any invalid submitted
     row, or more pending tokens than ``token_capacity``, clears both outputs
     for the entire cohort. Successful lengths include the pending token.
@@ -80,9 +91,14 @@ class PreparedCausalPrefixAllocation:
         if confidence.ndim != 2 or confidence.dtype != torch.float32:
             raise ValueError("prefix confidence requires a two-dimensional FP32 tensor")
         batch, depth = confidence.shape
-        if not 1 <= batch <= request_capacity <= 64 or not 1 <= depth < (1 << 31) - 1:
-            raise ValueError("prefix allocation requires 1 <= batch <= request_capacity <= 64 and positive depth within Int32 token lengths")
-        if not isinstance(token_capacity, int) or not 0 <= token_capacity <= 2147483647:
+        if (type(request_capacity) is not int
+                or not 1 <= batch <= request_capacity <= MAX_CAUSAL_PREFIX_CAPACITY
+                or not 1 <= depth < (1 << 31) - 1):
+            raise ValueError(
+                f"prefix allocation requires 1 <= batch <= request_capacity <= {MAX_CAUSAL_PREFIX_CAPACITY} "
+                "and positive depth within Int32 token lengths"
+            )
+        if type(token_capacity) is not int or not 0 <= token_capacity <= 2147483647:
             raise ValueError("prefix token capacity must be a nonnegative Int32 value")
         if confidence.stride(0) <= 0 or confidence.stride(1) <= 0:
             raise ValueError("prefix confidence requires positive strides")
