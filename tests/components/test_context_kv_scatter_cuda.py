@@ -12,9 +12,10 @@ import torch
 cuda = pytest.mark.skipif(os.getenv("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned CUDA device")
 
 
-def _build_backed_rings(rows, num_layers, window, kv_heads, head_dim, device, *, sentinel=0xA5):
+def _build_backed_rings(rows, num_layers, window, kv_heads, head_dim, device, *, sentinel=0xA5, dtype=torch.float8_e4m3fn):
     """Allocate a strided uint8 backing with sentinel guards around every layer's K/V ring."""
-    ring_bytes = window * kv_heads * head_dim
+    elem_bytes = 2 if dtype == torch.bfloat16 else 1
+    ring_bytes = window * kv_heads * head_dim * elem_bytes
     pad = 256
     stride_per_ring = ring_bytes + pad
     row_bytes = pad + num_layers * 2 * stride_per_ring
@@ -23,8 +24,8 @@ def _build_backed_rings(rows, num_layers, window, kv_heads, head_dim, device, *,
     for layer in range(num_layers):
         k_off = pad + (layer * 2) * stride_per_ring
         v_off = pad + (layer * 2 + 1) * stride_per_ring
-        k_rings.append(backing[:, k_off:k_off + ring_bytes].view(torch.float8_e4m3fn).view(rows, window, kv_heads, head_dim))
-        v_rings.append(backing[:, v_off:v_off + ring_bytes].view(torch.float8_e4m3fn).view(rows, window, kv_heads, head_dim))
+        k_rings.append(backing[:, k_off:k_off + ring_bytes].view(dtype).view(rows, window, kv_heads, head_dim))
+        v_rings.append(backing[:, v_off:v_off + ring_bytes].view(dtype).view(rows, window, kv_heads, head_dim))
         offsets.append((k_off, v_off))
     kv_offsets = torch.tensor(offsets, dtype=torch.int64, device=device)
     return backing, k_rings, v_rings, kv_offsets
@@ -187,7 +188,7 @@ def test_context_kv_scatter_zero_spills_mutation_and_validation():
             kv, k_weights, cos_sin, slots, backing, kv_offsets,
             kv.stride(0), cos_sin.stride(0),
             backing.stride(0), k_rings[0].stride(1), k_rings[0].stride(2), backing.shape[0] * window,
-            window, kv_heads, head_dim, half, half_block, 1e-6, h_per_cta,
+            window, kv_heads, head_dim, half, half_block, 1e-6, h_per_cta, False,
         )
         grid = (tokens, num_layers * (kv_heads // h_per_cta))
         compiled = _context_kv_qwen3_norm_rope_scatter[grid](*args, num_warps=num_warps, enable_fp_fusion=False)
@@ -196,6 +197,40 @@ def test_context_kv_scatter_zero_spills_mutation_and_validation():
             assert triton_mutated_tensors(_context_kv_qwen3_norm_rope_scatter, args) == {"CacheBase"}
             checked_mut = True
     assert checked_mut
+
+    # BF16 ring scatter parity and guard bytes check.
+    bf_backing, bf_k, bf_v, bf_offsets = _build_backed_rings(2, 2, 16, 4, 64, device, dtype=torch.bfloat16)
+    bf_kv = torch.randn((6, 2 * 2 * 4 * 64), dtype=torch.bfloat16, device=device)
+    bf_kw = torch.randn((2, 64), dtype=torch.bfloat16, device=device) + 1.0
+    bf_cs = torch.zeros((6, 64), dtype=torch.bfloat16, device=device)
+    bf_cs[:, :32] = 1.0
+    bf_slots = torch.tensor([-1, 0, 5, 16 + 3, 32, 2], dtype=torch.int64, device=device)
+    assert can_context_kv_qwen3_norm_rope_scatter(
+        bf_kv, bf_kw, bf_cs, bf_slots, bf_backing, bf_offsets,
+        kv_heads=4, head_dim=64, window=16,
+        cache_tok_stride=bf_k[0].stride(1), cache_head_stride=bf_k[0].stride(2),
+        eps=1e-6, cache_dtype=torch.bfloat16,
+    )
+    assert not can_context_kv_qwen3_norm_rope_scatter(
+        bf_kv, bf_kw, bf_cs, bf_slots, bf_backing, bf_offsets,
+        kv_heads=4, head_dim=64, window=16,
+        cache_tok_stride=bf_k[0].stride(1), cache_head_stride=bf_k[0].stride(2),
+        eps=1e-6, cache_dtype=torch.float16,
+    )
+    context_kv_qwen3_norm_rope_scatter(
+        bf_kv, bf_kw, bf_cs, bf_slots, bf_backing, bf_offsets,
+        kv_heads=4, head_dim=64, window=16,
+        cache_tok_stride=bf_k[0].stride(1), cache_head_stride=bf_k[0].stride(2),
+        eps=1e-6, cache_dtype=torch.bfloat16,
+    )
+    bf_chunks = bf_kv.view(6, 2, 2 * 4 * 64)
+    for layer in range(2):
+        v_src = bf_chunks[:, layer, 4 * 64:].view(6, 4, 64)
+        for tok_i, slot_i in ((1, 0), (2, 5), (3, 19), (5, 2)):
+            row_i, off_i = divmod(slot_i, 16)
+            assert torch.equal(bf_v[layer][row_i, off_i], v_src[tok_i])
+        # Untouched slot stays sentinel 0xA5.
+        assert bool((bf_v[layer][0, 1].view(torch.uint8) == 0xA5).all())
 
     # Validation guard checks.
     backing, k_rings, _, kv_offsets = _build_backed_rings(2, 2, 16, 4, 64, device)

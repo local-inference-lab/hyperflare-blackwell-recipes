@@ -1115,7 +1115,7 @@ class PreparedRoutedExperts:
                  a_scales=None, output=None, skip_zero_scatter: bool = False,
                  pre_phase2_stream: int = 0, pre_phase2_event_slot: int = 0,
                  scale_storage: list[torch.Tensor] | None = None, skip_w1_csf_decode: bool = False,
-                 return_scale_storage: bool = False):
+                 scales_expanded: bool = False, return_scale_storage: bool = False):
         if self.output is None:
             from b12x.moe.fused_moe import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
@@ -1148,6 +1148,18 @@ class PreparedRoutedExperts:
                 raise ValueError(
                     "skip_w1_csf_decode=True requires caller-provided pre-decoded scale_storage"
                 )
+            if scales_expanded and scale_storage is None:
+                raise ValueError(
+                    "scales_expanded=True requires caller-provided pre-decoded scale_storage"
+                )
+            if scales_expanded and not self.scale_layouts:
+                raise ValueError(
+                    "scales_expanded=True requires a CSF expert plan with scale_layouts"
+                )
+            if scales_expanded and skip_w1_csf_decode:
+                raise ValueError(
+                    "scales_expanded=True and skip_w1_csf_decode=True are mutually exclusive"
+                )
             scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
             if scale_storage is not None:
                 if len(scale_storage) != len(self.scale_layouts):
@@ -1168,7 +1180,7 @@ class PreparedRoutedExperts:
                             f"caller scale_storage[{idx}] must match prepared layout "
                             f"(shape={s_shape}, stride={s_stride}, dtype={s_dtype}, device={source.device})"
                         )
-                if skip_w1_csf_decode and getattr(self, "supports_w1_scale_reuse", False):
+                if scales_expanded or (skip_w1_csf_decode and getattr(self, "supports_w1_scale_reuse", False)):
                     call_scale_inputs = list(scale_storage)
                     call_scale_storage = []
                 else:
@@ -1201,22 +1213,22 @@ class PreparedRoutedExperts:
                 prepared_routed_moe_out(source, router_logits, selected_logits, weights, ids, output,
                     scratch, call_scale_inputs, call_scale_storage, self.plan.handle,
                     options.get("correction_bias"), options.get("image_correction_bias"),
-                    options.get("image_mask"), options.get("num_valid_tokens"), False)
+                    options.get("image_mask"), options.get("num_valid_tokens"), bool(scales_expanded))
             elif getattr(self, "prequantized_input", False):
                 if a_scales is None:
                     raise ValueError("prequantized functional experts require a_scales")
                 prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, call_scale_inputs,
-                    call_scale_storage, self.plan.handle, True, None, None, None, None, None, False,
+                    call_scale_storage, self.plan.handle, True, None, None, None, None, None, bool(scales_expanded),
                     self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None and prequant_a_scales is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, call_scale_inputs, call_scale_storage, self.plan.handle, True, None, None, None,
-                    None, None, False, self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
+                    None, None, bool(scales_expanded), self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             else:
                 prepared_moe_out(source, weights, ids, output, scratch, call_scale_inputs, call_scale_storage,
-                    self.plan.handle, True, None, None, None, None, None, False,
+                    self.plan.handle, True, None, None, None, None, None, bool(scales_expanded),
                     self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             result = output
             if self.grouped_output:
@@ -1233,6 +1245,7 @@ class PreparedRoutedExperts:
             output is not None
             or skip_zero_scatter
             or skip_w1_csf_decode
+            or scales_expanded
             or scale_storage is not None
             or pre_phase2_stream != 0
             or pre_phase2_event_slot != 0
@@ -1240,7 +1253,7 @@ class PreparedRoutedExperts:
         ):
             raise ValueError(
                 "bound PreparedRoutedExperts does not accept functional-only kwargs "
-                "(output, skip_zero_scatter, skip_w1_csf_decode, scale_storage, "
+                "(output, skip_zero_scatter, skip_w1_csf_decode, scales_expanded, scale_storage, "
                 "pre_phase2_stream, pre_phase2_event_slot, return_scale_storage)"
             )
         fused_moe.run(binding=self.binding)
