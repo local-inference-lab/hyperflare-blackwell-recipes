@@ -449,6 +449,7 @@ class Mistral5Weights:
         gdp_quantization: str | None = None,
         lm_head_quantization: str | None = None,
         expert_scale_compression: str | None = None,
+        k_shard_up_proj: bool | None = None,
         steering_sidecar: str | Path | None = None,
         tiered_packer: TieredExpertExtentPacker | None = None,
         host_allocator: HostWeightAllocator | None = None,
@@ -476,11 +477,16 @@ class Mistral5Weights:
             raise ValueError("expert_scale_compression requires prepare_b12x_moe=True")
         if expert_scale_compression is not None and tiered_packer is not None:
             raise ValueError("expert_scale_compression is not supported with tiered_packer")
+        use_k_shard_up = (
+            (shard.world_size > 1 and steering_sidecar is None)
+            if k_shard_up_proj is None
+            else bool(k_shard_up_proj)
+        )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
         before = allocated_tensor_bytes(device)
-        loader_kwargs = {}
+        loader_kwargs: dict[str, Any] = {}
         if expert_scale_compression is not None:
             loader_kwargs["expert_scale_compression"] = expert_scale_compression
         with Mistral5WeightLoader(
@@ -538,27 +544,31 @@ class Mistral5Weights:
             for block_group in block_groups:
                 with transient_storage_context(core_storage):
                     for block in block_group:
+                        block_kwargs: dict[str, Any] = dict(
+                            prepare_b12x=prepare_b12x_moe,
+                            gdp_quantization=gdp_quantization,
+                            tiered_packer=tiered_packer if block.is_moe else None,
+                            moe_layer_idx=moe_layer_idx if block.is_moe else None,
+                        )
+                        if use_k_shard_up and block.is_moe:
+                            block_kwargs["k_shard_up_proj"] = True
                         loaded_blocks.append(
-                            loader.load_block(
-                                block.block_idx,
-                                prepare_b12x=prepare_b12x_moe,
-                                gdp_quantization=gdp_quantization,
-                                tiered_packer=tiered_packer if block.is_moe else None,
-                                moe_layer_idx=moe_layer_idx if block.is_moe else None,
-                            )
+                            loader.load_block(block.block_idx, **block_kwargs)
                         )
                         if block.is_moe:
                             moe_layer_idx += 1
             blocks = tuple(loaded_blocks)
             if load_mtp:
                 with transient_storage_context(core_storage):
-                    mtp = loader.load_mtp(
-                        0,
+                    mtp_kwargs: dict[str, Any] = dict(
                         prepare_b12x=prepare_b12x_moe,
                         tiered_packer=tiered_packer if (manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
                         moe_layer_idx=moe_layer_idx if (tiered_packer is not None and manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
                         load_indexer=load_mtp_indexer,
                     )
+                    if use_k_shard_up and manifest.config.mtp is not None and manifest.config.mtp.is_moe:
+                        mtp_kwargs["k_shard_up_proj"] = True
+                    mtp = loader.load_mtp(0, **mtp_kwargs)
                     if draft_head_quantization is not None:
                         mtp = replace(
                             mtp,
@@ -690,6 +700,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         include_mtp: bool = True,
         include_vision: bool = False,
         validate_scales: bool = True,
+        expert_scale_compression: str | None = None,
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
@@ -703,6 +714,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self.include_mtp = bool(include_mtp)
         self.include_vision = bool(include_vision)
         self.validate_scales = bool(validate_scales)
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError(
+                f"expert_scale_compression must be None or 'csf', got {expert_scale_compression!r}"
+            )
+        self.expert_scale_compression = expert_scale_compression
+        self._scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
         self.host_allocator: HostWeightAllocator | None = host_allocator
         self.mapped_host_bytes: int = 0
         if mtp_overlay is not None and not self.include_mtp:
@@ -972,7 +989,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
             bf16_stage,
             scale_stage,
             allocate=allocate,
-            retain_scale_rows=True,
+            retain_scale_rows=False,
             validate_scales=self.validate_scales,
         )
 
@@ -1090,7 +1107,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 temporary=True,
             )
             wqkv_gate: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(
-                wqkv_bf16, allocate=alloc, rows_per_chunk=1024
+                wqkv_bf16, allocate=alloc, rows_per_chunk=1024, retain_scale_rows=False
             )
             del wqkv_bf16
         else:
@@ -1107,7 +1124,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
         if quantize_mxfp8:
             alloc = None if temporary else persistent_empty
             wo_bf16 = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
-            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(wo_bf16, allocate=alloc, rows_per_chunk=1024)
+            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(
+                wo_bf16, allocate=alloc, rows_per_chunk=1024, retain_scale_rows=False
+            )
             del wo_bf16
         else:
             wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
@@ -1280,6 +1299,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        scale_compression: str | None = None,
         temporary: bool = False,
     ) -> PreparedExperts | RoutedMXFP4Weights:
         """Load packed MXFP4 routed experts sharded along ``expert_hidden_dim / tp``."""
@@ -1296,9 +1316,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
         # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place,
         # so the buffers must reside in persistent storage unless the caller marks them temporary.
-        if self.expert_scale_compression is not None and not prepare_b12x:
+        effective_compression = (
+            self.expert_scale_compression if scale_compression is None else scale_compression
+        )
+        if effective_compression is not None and not prepare_b12x:
             raise ValueError("expert_scale_compression requires prepare_b12x=True")
-        use_csf = bool(prepare_b12x and self.expert_scale_compression == "csf")
+        use_csf = bool(prepare_b12x and effective_compression == "csf")
         if use_csf:
             from hyperflare_recipes.components.sm103 import is_sm103
 
@@ -1349,8 +1372,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if clamp_scale is not None
             else moe.ActivationSpec(mode="a8", nonlinearity="relu2", io_dtype=torch.bfloat16)
         )
-        plan_kwargs = {}
-        prepare_kwargs = {}
+        plan_kwargs: dict[str, Any] = {}
+        prepare_kwargs: dict[str, Any] = {}
         if use_csf:
             plan_kwargs["constraints"] = moe.WeightPlanConstraints(scale_compression="csf")
             prepare_kwargs["scale_scratch"] = self._get_expert_scale_scratch(
@@ -1388,6 +1411,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         with_shortcut: bool,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        k_shard_up_proj: bool = False,
         tiered_packer: TieredExpertExtentPacker | None = None,
         moe_layer_idx: int | None = None,
         temporary: bool = False,
@@ -1413,7 +1437,13 @@ class Mistral5WeightLoader(DirectWeightLoader):
         )
         down_proj = self.load_bf16_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
         latent_norm = self.load_tensor(f"{prefix}.routed_expert_norm.weight", temporary=temporary)
-        up_proj = self.load_bf16_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
+        if k_shard_up_proj and self.shard.world_size > 1:
+            up_cols = self.shard.partition(self.config.moe.expert_latent_dim, alignment=32)
+            up_proj = self.load_bf16_linear(
+                f"{prefix}.routed_expert_up_proj", columns=up_cols, temporary=temporary
+            )
+        else:
+            up_proj = self.load_bf16_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
         shared = self.load_dense_ffn(
             prefix,
             subpath="shared_experts",
@@ -1431,6 +1461,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                     prefix,
                     expert_ids=expert_ids,
                     prepare_b12x=True,
+                    scale_compression=None,
                     temporary=True,
                 ),
                 device=self.device,
@@ -1461,6 +1492,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
         gdp_quantization: str | None = None,
+        k_shard_up_proj: bool = False,
         tiered_packer: TieredExpertExtentPacker | None = None,
         moe_layer_idx: int | None = None,
         temporary: bool = False,
@@ -1500,6 +1532,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                     with_shortcut=spec.has_shortcut_moe,
                     expert_ids=expert_ids,
                     prepare_b12x=prepare_b12x,
+                    k_shard_up_proj=k_shard_up_proj,
                     tiered_packer=tiered_packer,
                     moe_layer_idx=moe_layer_idx,
                     temporary=temporary,
@@ -1565,6 +1598,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         *,
         expert_ids: Sequence[int] | None = None,
         prepare_b12x: bool = True,
+        k_shard_up_proj: bool = False,
         tiered_packer: TieredExpertExtentPacker | None = None,
         moe_layer_idx: int | None = None,
         draft_head: object | None = None,
@@ -1603,6 +1637,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 with_shortcut=mtp.shortcut_moe,
                 expert_ids=expert_ids,
                 prepare_b12x=prepare_b12x,
+                k_shard_up_proj=k_shard_up_proj,
                 tiered_packer=tiered_packer,
                 moe_layer_idx=moe_layer_idx,
                 temporary=temporary,

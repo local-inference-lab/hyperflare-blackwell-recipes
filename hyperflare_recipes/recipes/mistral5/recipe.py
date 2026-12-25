@@ -225,6 +225,7 @@ def _nano_checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_NANO_STORED_BYTES,
         device_bytes=_NANO_DEVICE_BYTES,
+        scale_compressed_device_bytes=MappingProxyType({"csf": _NANO_CSF_DEVICE_BYTES}),
         draft_bytes=_NANO_DRAFT_BYTES,
         scale_compressed_device_bytes={"csf": _NANO_CSF_DEVICE_BYTES},
         ranks=_NANO_RANKS,
@@ -241,6 +242,7 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_FLASH_STORED_BYTES,
         device_bytes=_FLASH_DEVICE_BYTES,
+        scale_compressed_device_bytes=MappingProxyType({"csf": _FLASH_CSF_DEVICE_BYTES}),
         draft_bytes=_FLASH_DRAFT_BYTES,
         scale_compressed_device_bytes={"csf": _FLASH_CSF_DEVICE_BYTES},
         ranks=_FLASH_RANKS,
@@ -698,6 +700,10 @@ class Mistral5Parameters(RecipeParameters):
                     "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
                 )
         if self.tiered_moe_offload.enabled:
+            if self.expert_scale_compression.encoding is not None:
+                raise UsageError(
+                    "--expert-scale-compression cannot be combined with tiered MoE offload"
+                )
             if self.tiered_moe_offload.predictor_weights is not None:
                 raise UsageError(
                     "--offload-predictor-weights is not supported for Mistral 5 "

@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import dsa_indexer
+from b12x.attention.dsa_indexer.fp8_prefill_fused import supports_fp8_prefill_fused
 from b12x.attention.qsa import write_fp8_block128_kv
 from b12x.preparation import (
     CompileJob,
@@ -621,6 +622,24 @@ class PreparedDSAIndexer:
         effective_supertile_k = (
             min(int(supertile_k), max_kv_tokens) if (indexer_mode == "prefill" and int(supertile_k) > 0) else 0
         )
+        dsa_route = "auto"
+        if (
+            indexer_mode == "prefill"
+            and context is None
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) in ((12, 0), (12, 1))
+            and self.tokens >= 2048
+            and max_kv_tokens >= 8192
+            and supports_fp8_prefill_fused(
+                num_heads=self.n_heads,
+                head_dim=self.head_dim,
+                page_size=PAGE_TOKENS,
+                topk=dsa.topk,
+                shared_page_table=True,
+                k_cache_row_stride=int(index_k_cache.stride(0)),
+            )
+        ):
+            dsa_route = "prefill_fused"
         caps = dsa_indexer.Caps(
             device=self.device,
             num_q_heads=self.n_heads,
@@ -628,6 +647,7 @@ class PreparedDSAIndexer:
             max_page_table_width=int(metadata.token_page_table.shape[1]),
             topk=dsa.topk,
             mode=indexer_mode,
+            route=dsa_route,
             page_size=PAGE_TOKENS,
             supertile_k=effective_supertile_k,
             cache_format="fp8",
@@ -1481,7 +1501,32 @@ class PreparedSparseMQA:
             local = self.proj_out(attn_out.view(self.tokens, self.q_size))
             return local if self.all_reduce is None else self.all_reduce(local)
 
-        assert self.scratch is not None
+        local = self.run_local(
+            source,
+            encoded_bases=encoded_bases,
+            metadata=metadata,
+            selected_positions=selected_positions,
+            _qkv=qkv,
+        )
+        return self.run_all_reduce(local)
+
+    def run_local(
+        self,
+        source: torch.Tensor,
+        *,
+        encoded_bases=None,
+        metadata: SparseMQAMetadata | None = None,
+        selected_positions: torch.Tensor | None = None,
+        _qkv: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run bound Sparse MQA through local ``proj_out`` without running TP all-reduce."""
+        assert not self._functional_mode and self.scratch is not None
+        meta = self.metadata if metadata is None else metadata
+        if _qkv is None:
+            qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
+            qkv = self.proj_qkv(source, **qkv_kwargs)
+        else:
+            qkv = _qkv
         q_strided = qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim)
 
         if self._dcp_pipelined and selected_positions is None:
@@ -1598,8 +1643,7 @@ class PreparedSparseMQA:
                     [self.scratch.attn_out[p_start:p_end]],
                 )
 
-            local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
-            return local if self.all_reduce is None else self.all_reduce(local)
+            return self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
 
         if selected_positions is None:
             if self.indexer is None:
@@ -1639,7 +1683,10 @@ class PreparedSparseMQA:
                 gather_q(q_loc.view(count, -1))
                 attn()
                 combine(self.scratch.partial_attn_out[slot, :count], self.scratch.partial_lse[slot, :count])
-        local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
+        return self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
+
+    def run_all_reduce(self, local: torch.Tensor) -> torch.Tensor:
+        """Run TP all-reduce on local Sparse MQA output (no-op when TP=1)."""
         return local if self.all_reduce is None else self.all_reduce(local)
 
 

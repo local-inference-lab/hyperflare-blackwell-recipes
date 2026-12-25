@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
+import triton
+import triton.language as tl
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import (
@@ -139,7 +141,7 @@ from .mixed import (
     PreparedMixedW1Core,
     PreparedMixedW1Round,
 )
-from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
+from .mtp import MTP_PAGE_SIZE, MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import (
     RECIPE,
@@ -171,6 +173,55 @@ if TYPE_CHECKING:
 # capture directly into CUDA graphs without TorchDynamo tracing.
 _COMPILED_KINDS = ("vision", "resume", "init", "restore", "snapshot")
 _SIDE_STREAM_PURPOSE = "mistral5-shortcut-moe"
+
+
+@triton.jit(do_not_specialize=("step", "raw_col"))
+def _prepare_mtp_decode_step_kernel(
+    active_u8_ptr,
+    limits_ptr,
+    before_ptr,
+    raw_tok_ptr,
+    pt_ptr,
+    out_tok_ptr,
+    out_pos_ptr,
+    out_slot_ptr,
+    out_clen_ptr,
+    step,
+    raw_col,
+    BATCH: tl.constexpr,
+    ROWS: tl.constexpr,
+    SRC_PAGES: tl.constexpr,
+    PT_STRIDE: tl.constexpr,
+    RAW_STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Fused 1-CTA MTP decode step metadata + token preparation (exact MTPMetadata.for_decode_batch parity)."""
+    r = tl.arange(0, BLOCK_R)
+    in_rows = r < ROWS
+    in_batch = r < BATCH
+    act = tl.load(active_u8_ptr + r, mask=in_batch, other=0) != 0
+    lim = tl.load(limits_ptr + r, mask=in_batch, other=0).to(tl.int64)
+    bef = tl.load(before_ptr + r, mask=in_batch, other=0).to(tl.int64)
+    raw = tl.load(raw_tok_ptr + r * RAW_STRIDE + raw_col, mask=in_batch, other=0).to(tl.int64)
+    proposing = in_batch & act & (step < (lim - 1))
+    tok = tl.where(proposing, raw, 0)
+    pos = tl.where(proposing, bef - 1 + step, -1)
+    pos_active = pos >= 0
+    page_col_raw = tl.where(pos_active, pos // PAGE_SIZE, 0)
+    page_col = tl.minimum(tl.maximum(page_col_raw, 0), SRC_PAGES - 1)
+    phys_page = tl.load(
+        pt_ptr + r * PT_STRIDE + page_col,
+        mask=in_batch & pos_active & (page_col_raw < SRC_PAGES),
+        other=-1,
+    ).to(tl.int64)
+    valid = pos_active & (page_col_raw < SRC_PAGES) & (phys_page >= 0)
+    slot = tl.where(valid, phys_page * PAGE_SIZE + (pos % PAGE_SIZE), -1)
+    clen = tl.where(valid, (pos + 1).to(tl.int32), 0)
+    tl.store(out_tok_ptr + r, tok, mask=in_rows)
+    tl.store(out_pos_ptr + r, pos, mask=in_rows)
+    tl.store(out_slot_ptr + r, slot, mask=in_rows)
+    tl.store(out_clen_ptr + r, clen, mask=in_rows)
 
 # Mistral 5 has no bounded suffix replay window cap, so packed text-only terminal_prefill graphs
 # extend the shared W_req=128 defaults with medium/long concurrent bursts (W_req=256, 512).
@@ -554,6 +605,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def lm_head_quantization(self) -> str | None:
         return self.parameters.lm_head_quantization.lm_head_quantization
+
+    @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
 
     @property
     def mtp(self) -> bool:
@@ -1759,6 +1814,8 @@ class _SpeculativeContext:
             shard=weights.shard,
             session=session,
             workspace=workspaces.main,
+            moe_workspace=workspaces.moe,
+            runtime=runtime,
             all_reduce=None if self.mtp_collectives is None else self.mtp_collectives.all_reduce,
             vocab_all_gather=(
                 None
@@ -2222,6 +2279,84 @@ class _PreparedSpeculativeRound:
                     **self._donor_opts,
                 ).compiled
 
+        self._mtp_step_prog_0 = None
+        self._mtp_step_prog_n = None
+        self._mtp_step_opts_0: dict[str, int] = {}
+        self._mtp_step_opts_n: dict[str, int] = {}
+        self._mtp_lim_dtype: torch.dtype | None = None
+        self._mtp_bef_dtype: torch.dtype | None = None
+        self._mtp_pend_dtype: torch.dtype | None = None
+        if (
+            device.type == "cuda"
+            and width > 1
+            and not ctx.mtp.is_local
+            and ctx.shards is None
+            and ctx.draft_tables is not None
+        ):
+            d_lane = ctx.mtp.decode_lane(batch)
+            assert d_lane.metadata is not None
+            src_pages = int(ctx.draft_tables.shape[1])
+            pt_stride = int(d_lane.metadata.page_table.stride(0))
+            block_r = max(1, int(triton.next_power_of_2(d_lane.rows)))
+            self._mtp_lim_dtype = ctx.inputs.query_lengths.dtype
+            self._mtp_bef_dtype = ctx.requests.consumed_tokens.dtype
+            self._mtp_pend_dtype = ctx.requests.pending_token.dtype
+            dummy_u8 = torch.zeros((batch,), dtype=torch.uint8, device=device)
+            dummy_lim = torch.zeros((batch,), dtype=self._mtp_lim_dtype, device=device)
+            dummy_bef = torch.zeros((batch,), dtype=self._mtp_bef_dtype, device=device)
+            dummy_pend = torch.zeros((batch,), dtype=self._mtp_pend_dtype, device=device)
+            base_opts = dict(
+                BATCH=batch,
+                ROWS=d_lane.rows,
+                SRC_PAGES=src_pages,
+                PT_STRIDE=pt_stride,
+                PAGE_SIZE=MTP_PAGE_SIZE,
+                BLOCK_R=block_r,
+                num_warps=1,
+            )
+            self._mtp_step_opts_0 = {**base_opts, "RAW_STRIDE": 1}
+            self._mtp_step_prog_0 = prepare_triton(
+                _prepare_mtp_decode_step_kernel,
+                (
+                    dummy_u8,
+                    dummy_lim,
+                    dummy_bef,
+                    dummy_pend,
+                    d_lane.metadata.page_table,
+                    d_lane.token_ids,
+                    d_lane.metadata.positions,
+                    d_lane.metadata.slot_mapping,
+                    d_lane.metadata.cache_lengths,
+                    0,
+                    0,
+                ),
+                (1, 1, 1),
+                **self._mtp_step_opts_0,
+            ).compiled
+            if width > 2:
+                self._mtp_step_opts_n = {**base_opts, "RAW_STRIDE": width - 1}
+                self._mtp_step_prog_n = prepare_triton(
+                    _prepare_mtp_decode_step_kernel,
+                    (
+                        dummy_u8,
+                        dummy_lim,
+                        dummy_bef,
+                        drafts_example,
+                        d_lane.metadata.page_table,
+                        d_lane.token_ids,
+                        d_lane.metadata.positions,
+                        d_lane.metadata.slot_mapping,
+                        d_lane.metadata.cache_lengths,
+                        1,
+                        0,
+                    ),
+                    (1, 1, 1),
+                    **self._mtp_step_opts_n,
+                ).compiled
+            else:
+                self._mtp_step_opts_n = self._mtp_step_opts_0
+                self._mtp_step_prog_n = self._mtp_step_prog_0
+
     def close(self) -> None:
         """Deregister post-verify side-stream task."""
         if self.commit_task is not None:
@@ -2484,46 +2619,133 @@ class _PreparedSpeculativeRound:
                     d_lane.local_decode_committed_lens[b:].zero_()
 
         draft_hidden = previous
-        for step in range(w - 1):
-            proposing = active & (step < limits - 1)
-            raw_token = pending if step == 0 else drafts[:, step - 1]
-            token = torch.where(proposing, raw_token, 0)
-            draft_pos = before - 1 + step
-            draft_hidden, draft_logits = self._run_mtp_draft_step(
-                token,
-                draft_hidden,
-                draft_pos,
-                None if ctx.draft_tables is None else ctx.draft_tables[safe],
-                proposing,
-                step_idx=step,
+        fused_mtp_step = self._mtp_step_prog_0 is not None and w > 1
+        if fused_mtp_step:
+            assert ctx.draft_tables is not None
+            d_lane = ctx.mtp.decode_lane(b)
+            assert d_lane.metadata is not None
+            src_pages = int(ctx.draft_tables.shape[1])
+            d_lane.metadata.page_table[:b, :src_pages].copy_(ctx.draft_tables[safe])
+            if src_pages < d_lane.max_pages:
+                d_lane.metadata.page_table[:b, src_pages:].fill_(-1)
+            if b < d_lane.rows:
+                d_lane.metadata.page_table[b:].fill_(-1)
+                d_lane.input_hidden[b:].zero_()
+            active_u8 = active.view(torch.uint8).contiguous()
+            assert (
+                limits.dtype == self._mtp_lim_dtype
+                and before.dtype == self._mtp_bef_dtype
+                and pending.dtype == self._mtp_pend_dtype
+                and drafts.dtype == torch.int64
+                and limits.is_contiguous()
+                and before.is_contiguous()
+                and pending.is_contiguous()
+                and drafts.is_contiguous()
             )
-            if self.vocabulary_parallel:
-                assert self.sharded_proposal is not None
-                self.sharded_proposal.run_step(
-                    step,
-                    draft_logits[:, None, :].expand(b, w - 1, -1),
-                    drafts,
-                    seeds=seed,
-                    offsets=base_offset,
-                    tokens=drafts,
-                    probabilities=probabilities,
-                    valid=valid,
-                    norm_stats=draft_norm_stats,
-                    token_limits=limits,
-                    step_gates=gates,
+            for step in range(w - 1):
+                raw_src = pending if step == 0 else drafts
+                raw_col = 0 if step == 0 else (step - 1)
+                prog = self._mtp_step_prog_0 if step == 0 else self._mtp_step_prog_n
+                opts = self._mtp_step_opts_0 if step == 0 else self._mtp_step_opts_n
+                assert prog is not None
+                launch_triton(
+                    _prepare_mtp_decode_step_kernel,
+                    prog,
+                    (
+                        active_u8,
+                        limits,
+                        before,
+                        raw_src,
+                        d_lane.metadata.page_table,
+                        d_lane.token_ids,
+                        d_lane.metadata.positions,
+                        d_lane.metadata.slot_mapping,
+                        d_lane.metadata.cache_lengths,
+                        step,
+                        raw_col,
+                    ),
+                    (1, 1, 1),
+                    **opts,
                 )
-            else:
-                self.proposals[step].run(
-                    scratch["proposal"],
-                    draft_logits.view(b, 1, vocab),
-                    candidates=drafts,
-                    seed=seed,
-                    offset=base_offset + 4 * step,
-                    sampled=sampled,
+                d_lane.input_hidden[:b].copy_(draft_hidden)
+                d_lane.run_full(compute_logits=True)
+                assert d_lane.logits is not None
+                if not self.vocabulary_parallel and ctx.mtp.vocab_all_gather is not None:
+                    draft_logits = ctx.mtp.vocab_all_gather(
+                        d_lane.logits, ctx.mtp.full_logits_buffer(d_lane.rows)
+                    )[:b]
+                else:
+                    draft_logits = d_lane.logits[:b]
+                draft_hidden = d_lane.output_hidden[:b]
+                if self.vocabulary_parallel:
+                    assert self.sharded_proposal is not None
+                    self.sharded_proposal.run_step(
+                        step,
+                        draft_logits[:, None, :].expand(b, w - 1, -1),
+                        drafts,
+                        seeds=seed,
+                        offsets=base_offset,
+                        tokens=drafts,
+                        probabilities=probabilities,
+                        valid=valid,
+                        norm_stats=draft_norm_stats,
+                        token_limits=limits,
+                        step_gates=gates,
+                    )
+                else:
+                    proposing = active & (step < limits - 1)
+                    self.proposals[step].run(
+                        scratch["proposal"],
+                        draft_logits.view(b, 1, vocab),
+                        candidates=drafts,
+                        seed=seed,
+                        offset=base_offset + 4 * step,
+                        sampled=sampled,
+                    )
+                    probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
+                    drafts[:, step].copy_(sampled)
+                    valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
+        else:
+            for step in range(w - 1):
+                proposing = active & (step < limits - 1)
+                raw_token = pending if step == 0 else drafts[:, step - 1]
+                token = torch.where(proposing, raw_token, 0)
+                draft_pos = before - 1 + step
+                draft_hidden, draft_logits = self._run_mtp_draft_step(
+                    token,
+                    draft_hidden,
+                    draft_pos,
+                    None if ctx.draft_tables is None else ctx.draft_tables[safe],
+                    proposing,
+                    step_idx=step,
                 )
-                probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
-                drafts[:, step].copy_(sampled)
-                valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
+                if self.vocabulary_parallel:
+                    assert self.sharded_proposal is not None
+                    self.sharded_proposal.run_step(
+                        step,
+                        draft_logits[:, None, :].expand(b, w - 1, -1),
+                        drafts,
+                        seeds=seed,
+                        offsets=base_offset,
+                        tokens=drafts,
+                        probabilities=probabilities,
+                        valid=valid,
+                        norm_stats=draft_norm_stats,
+                        token_limits=limits,
+                        step_gates=gates,
+                    )
+                else:
+                    self.proposals[step].run(
+                        scratch["proposal"],
+                        draft_logits.view(b, 1, vocab),
+                        candidates=drafts,
+                        seed=seed,
+                        offset=base_offset + 4 * step,
+                        sampled=sampled,
+                    )
+                    probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
+                    drafts[:, step].copy_(sampled)
+                    valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
 
         match = active[None, :] & (slots[None, :] == slot_ids[:, None])
         matched = match.any(1)
@@ -2731,6 +2953,8 @@ def _moe_workspace_required_bytes(decoders) -> int:
     for decoder in decoders:
         if not getattr(decoder, "stream_overlap", False):
             continue
+        if getattr(decoder, "_dual_mb", None) is not None:
+            continue
         for block in getattr(decoder, "blocks", ()):
             moe = getattr(block, "moe", None)
             if moe is None:
@@ -2824,6 +3048,9 @@ def _preparation_identities(
     if config.lm_head_quantization is not None:
         tuning_payload["lm_head_quantization"] = config.lm_head_quantization
         forward_namespace["lm_head_quantization"] = config.lm_head_quantization
+    if config.expert_scale_compression is not None:
+        tuning_payload["expert_scale_compression"] = config.expert_scale_compression
+        forward_namespace["expert_scale_compression"] = config.expert_scale_compression
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -3319,7 +3546,11 @@ def _prepare_rank_body(
         )
         session.register_scratch(workspaces.main)
         if config.stream_overlap:
-            aux_streams = [side_streams.side_stream(device, _SIDE_STREAM_PURPOSE)]
+            aux_streams = [
+                side_streams.side_stream(device, _SIDE_STREAM_PURPOSE),
+                side_streams.side_stream(device, _SIDE_STREAM_PURPOSE, low_priority=True),
+                side_streams.side_stream(device, "mistral5-prefill-dma", high_priority=True),
+            ]
             if context is not None and not context.remote:
                 aux_streams.append(
                     side_streams.side_stream(device, DCP_COMM_STREAM_PURPOSE, high_priority=True)
@@ -4215,6 +4446,7 @@ def _prepare_rank_body(
         workspaces.main.tensor,
         *([workspaces.moe.tensor] if workspaces.moe is not workspaces.main else ()),
         *([vision_state.arena] if vision_state is not None else ()),
+        *weights.scale_scratch,
         *zero_scratch_tensors,
         *(weights.expert_scale_scratch or ()),
     ]

@@ -61,6 +61,38 @@ class MXFP8Activation:
             scale_mma=self.scale_mma.view(-1)[:m_n].view(m_shape),
         )
 
+    def slice_rows(self, start: int, end: int) -> MXFP8Activation:
+        """Return a contiguous ``[start, end)`` row slice (128-row aligned for MMA scale tiles)."""
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or start < 0
+            or end <= start
+            or end > int(self.values.shape[0])
+            or start % 128 != 0
+            or (end - start) % 128 != 0
+        ):
+            raise ValueError(
+                f"MXFP8Activation.slice_rows requires 128-aligned [start, end) within [0, {self.values.shape[0]}], "
+                f"got [{start}, {end})"
+            )
+        from b12x.quantization import mxfp8
+
+        count = end - start
+        hidden = int(self.values.shape[1])
+        v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(count, hidden)
+        r_row = hidden // 32
+        m_tile_elems = (hidden // 128) * 512
+        r0 = start * r_row
+        r1 = end * r_row
+        m0 = (start // 128) * m_tile_elems
+        m1 = (end // 128) * m_tile_elems
+        return MXFP8Activation(
+            values=self.values[start:end].view(v_shape),
+            scale_rows=self.scale_rows.view(-1)[r0:r1].view(r_shape),
+            scale_mma=self.scale_mma.view(-1)[m0:m1].view(m_shape),
+        )
+
 
 def allocate_mxfp8_activation(
     tokens: int,
@@ -307,6 +339,7 @@ def _wide_write_read_rms_norm_kernel(
     QUANTIZE2: tl.constexpr,
     WRITE: tl.constexpr,
     EXTRA_UPDATE: tl.constexpr,
+    STORE_STREAMS: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_tokens:
@@ -340,7 +373,8 @@ def _wide_write_read_rms_norm_kernel(
             write = tl.sigmoid(w_logit) * 2.0
             retention = tl.fma(tl.sigmoid(-ret_logit), -max_forget, 1.0)
             x = tl.fma(update, write, x.to(tl.float32) * retention).to(x.dtype)
-            tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
+            if STORE_STREAMS:
+                tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
         logit1 = tl.load(read_logit1_ptr + s).to(tl.float32)
         factor1 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-logit1))
         mix1 = tl.fma(factor1.to(x.dtype).to(tl.float32), x.to(tl.float32), mix1)
@@ -529,6 +563,7 @@ def _launch_fused_wide(
     retention_logit: torch.Tensor | None = None,
     max_forget: float = 0.1,
     out_streams: torch.Tensor | None = None,
+    store_streams: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -677,6 +712,7 @@ def _launch_fused_wide(
         QUANTIZE2=quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
+        STORE_STREAMS=bool(store_streams),
         num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
     )
@@ -829,6 +865,7 @@ class PreparedWideWriteDualRead:
         eps_2: float = 1e-5,
         store_normed_2: bool = True,
         emit_mxfp8_2: bool = False,
+        store_streams: bool = True,
     ) -> None:
         tokens, num_streams, hidden, row_stride, stream_stride = _validate_streams(streams)
         self.tokens = tokens
@@ -836,6 +873,7 @@ class PreparedWideWriteDualRead:
         self.hidden = hidden
         self.write = update is not None
         self.extra_update = extra_update is not None
+        self.store_streams = bool(store_streams)
         self.read2 = read_logit_2 is not None
         self.max_forget = float(max_forget)
         self.eps_1 = float(eps_1)
@@ -868,6 +906,7 @@ class PreparedWideWriteDualRead:
             QUANTIZE2=self.emit_mxfp8_2,
             WRITE=self.write,
             EXTRA_UPDATE=self.extra_update,
+            STORE_STREAMS=self.store_streams,
             num_warps=_num_warps_for_block(block_size, tokens),
             enable_fp_fusion=False,
         )
