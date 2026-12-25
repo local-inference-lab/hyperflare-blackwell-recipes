@@ -12,12 +12,7 @@ from ignition.preparation.persistent import allocated_tensor_bytes, persistent_e
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .config import ModelConfig, PREFIX
-
-_FP4_E2M1_TABLE = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-)
+from .config import FP4_E2M1_TABLE as _FP4_E2M1_TABLE, ModelConfig, PREFIX
 
 
 @weight_container(("qkv", "output", "input_norm", "post_attention_norm", "pre_feedforward_norm",
@@ -58,6 +53,7 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         vision: bool = False,
+        host_allocator=None,
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
@@ -84,7 +80,9 @@ class ModelWeights:
             from .vision import VisionWeights
 
             with transient_storage_context(core_storage):
-                vision_weights = VisionWeights.load(manifest, config, device, progress=progress)
+                vision_weights = VisionWeights.load(
+                    manifest, config, device, progress=progress, host_allocator=host_allocator,
+                )
         return cls(
             config,
             shard,

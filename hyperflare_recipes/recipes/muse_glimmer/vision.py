@@ -6,19 +6,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn.functional as F
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from ignition.components.vision_delivery import PreparedFeaturePublication
-from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy
+from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import NumericStorage, record_numeric_tensor
+from ignition.preparation.tuning import register_finalizer
+
+from .config import FP4_E2M1_TABLE as _FP4_E2M1_TABLE
 
 PATCH_CAPACITIES = (1024, 4096, 16384)
 PIXEL_WIDTH = 1176
@@ -268,6 +277,107 @@ class VisionLayerWeights:
     fc2_bias: torch.Tensor
 
 
+def _dequantize_mxfp8(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Expand an MXFP8 vision weight and E8M0 scales to BF16 reference math."""
+    if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2:
+        raise ValueError("MXFP8 weight must be a 2D float8_e4m3fn tensor")
+    rows, columns = weight.shape
+    if columns % 32:
+        raise ValueError("MXFP8 weight columns must be divisible by 32")
+    if scales.dtype not in (torch.uint8, torch.float8_e8m0fnu) or scales.ndim != 2:
+        raise ValueError("MXFP8 scales must be a 2D uint8 or float8_e8m0fnu tensor")
+    if scales.shape[0] < rows or scales.shape[1] < columns // 32:
+        raise ValueError("MXFP8 scales must cover every 32-column weight block")
+    if scales.dtype == torch.float8_e8m0fnu:
+        scales = scales.view(torch.uint8)
+    scales = scales[:rows, : columns // 32]
+    if bool((scales == 255).any()):
+        raise ValueError("MXFP8 scale byte 255 encodes NaN")
+    multipliers = torch.ldexp(
+        torch.ones(scales.shape, dtype=torch.float32, device=scales.device),
+        scales.int() - 127,
+    )
+    return (
+        weight.float().reshape(rows, -1, 32) * multipliers[..., None]
+    ).flatten(-2).to(torch.bfloat16)
+
+
+def _dequantize_w4a16_nvfp4(
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    scale2: torch.Tensor,
+    *,
+    chunk_rows: int = 2048,
+) -> torch.Tensor:
+    """Expand a W4A16_NVFP4 vision weight, E4M3 block scales, and FP32 gain to BF16."""
+    if weight.dtype != torch.uint8 or weight.ndim != 2:
+        raise ValueError("W4A16_NVFP4 weight must be a 2D uint8 tensor")
+    rows, packed = weight.shape
+    if packed % 8:
+        raise ValueError("W4A16_NVFP4 packed columns must be divisible by 8")
+    if not isinstance(scales, torch.Tensor) or scales.dtype != torch.float8_e4m3fn or scales.ndim != 2:
+        raise ValueError("W4A16_NVFP4 scales must be a 2D float8_e4m3fn tensor")
+    if scales.shape[0] < rows or scales.shape[1] < packed // 8:
+        raise ValueError("W4A16_NVFP4 scales must cover every 16-column weight block")
+    if not isinstance(scale2, torch.Tensor) or scale2.dtype != torch.float32 or scale2.numel() != 1:
+        raise ValueError("W4A16_NVFP4 global scale must be a scalar float32 tensor")
+    if not bool((torch.isfinite(scale2) & (scale2 > 0)).all()):
+        raise ValueError("W4A16_NVFP4 global scale must be positive and finite")
+    if type(chunk_rows) is not int or chunk_rows <= 0:
+        raise ValueError("chunk_rows must be a positive integer")
+    hidden = packed * 2
+    scales = scales[:rows, : packed // 8]
+    gain = float(scale2.item())
+    lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=weight.device)
+    out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=weight.device)
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        block = weight[start:end]
+        lo = lut[(block & 0x0F).to(torch.int64)]
+        hi = lut[((block >> 4) & 0x0F).to(torch.int64)]
+        deq = torch.stack((lo, hi), dim=-1).view(end - start, hidden // 16, 16)
+        scale = scales[start:end].float() * gain
+        out[start:end].copy_(
+            (deq * scale.unsqueeze(-1)).reshape(end - start, hidden).to(torch.bfloat16)
+        )
+    return out
+
+
+def _host_region_nbytes(region: object) -> int:
+    extent = getattr(region, "extent", None)
+    if isinstance(extent, int) and extent > 0:
+        return extent
+    nbytes = getattr(region, "nbytes", None)
+    if isinstance(nbytes, int) and nbytes > 0:
+        return nbytes
+    host_view = getattr(region, "host_view", None)
+    if isinstance(host_view, torch.Tensor):
+        return host_view.numel() * host_view.element_size()
+    raise ValueError("vision host region exposes no extent, nbytes, or host_view")
+
+
+def _vision_weight_format(loader, prefix: str) -> tuple[str, tuple[int, ...]]:
+    """Resolve and validate one vision projection using the shared loader rules."""
+    fmt = loader.linear_format(prefix)
+    source = loader._sources[prefix + ".weight"]
+    if fmt in ("bfloat16", "float32"):
+        if source.ndim != 2:
+            raise ValueError(f"{prefix}: plain vision weight must be a 2D matrix")
+        return fmt, tuple(source.shape)
+    if fmt == "mxfp8":
+        if source.dtype != torch.float8_e4m3fn or source.ndim != 2 or source.shape[1] % 32:
+            raise ValueError(f"{prefix}: invalid MXFP8 vision weight storage")
+        return fmt, tuple(source.shape)
+    if fmt == "nvfp4":
+        quant = loader.quantization.get(prefix)
+        if not isinstance(quant, Mapping) or quant.get("quant_algo") != "W4A16_NVFP4":
+            raise ValueError(f"{prefix}: host vision requires W4A16_NVFP4, got {quant!r}")
+        if source.dtype != torch.uint8 or source.ndim != 2 or source.shape[1] % 8:
+            raise ValueError(f"{prefix}: invalid W4A16_NVFP4 vision weight storage")
+        return fmt, (source.shape[0], source.shape[1] * 2)
+    raise ValueError(f"{prefix}: unsupported host-vision quantization format {fmt!r}")
+
+
 @weight_container(
     ("patch_embedding", "position_embedding_table", "ln_pre", "ln_post",
      "layers", "adapter_fc1", "adapter_fc2", "projection")
@@ -286,11 +396,29 @@ class VisionWeights:
     adapter_fc2: torch.Tensor
     projection: torch.Tensor
     allocated_bytes: int
+    mapped_host_bytes: int = 0
+    host_regions: tuple[object, ...] = ()
 
     @classmethod
-    def load(cls, manifest, config, device, *, progress=None) -> VisionWeights:
+    def load(
+        cls,
+        manifest,
+        config,
+        device,
+        *,
+        progress=None,
+        host_allocator=None,
+    ) -> VisionWeights:
         if config.vision is None:
             raise ValueError("Muse-Glimmer VisionWeights requires vision_config in config.json")
+        if host_allocator is not None:
+            return cls._load_host(
+                manifest,
+                config,
+                device,
+                progress=progress,
+                host_allocator=host_allocator,
+            )
         v = config.vision
         before = allocated_tensor_bytes(device)
         with DirectWeightLoader(
@@ -381,6 +509,246 @@ class VisionWeights:
             allocated_bytes=allocated_tensor_bytes(device) - before,
         )
 
+    @classmethod
+    def _load_host(cls, manifest, config, device, *, progress, host_allocator) -> VisionWeights:
+        v = config.vision
+        device = torch.device(device)
+        cuda = device.type == "cuda"
+        before = allocated_tensor_bytes(device) if cuda else 0
+        host_regions: list[object] = []
+        with DirectWeightLoader(
+            manifest,
+            device,
+            prefixes=(TOWER_PREFIX, ADAPTER_PREFIX, PROJECTION_NAME + "."),
+            progress=progress,
+            progress_label="Load vision weights",
+        ) as loader:
+            def temporary(name):
+                source = loader._sources[name]
+                tensor = torch.empty(source.shape, dtype=source.dtype, device=loader.device)
+                loader._copy(tensor, source, numeric=False)
+                loader._session.flush()
+                return tensor
+
+            def temporary_bfloat16(name):
+                tensor = temporary(name)
+                if tensor.dtype != torch.bfloat16:
+                    converted = tensor.to(torch.bfloat16)
+                    del tensor
+                    return converted
+                return tensor
+
+            def weight_format(prefix):
+                return _vision_weight_format(loader, prefix)
+
+            def weight_shape(name):
+                return weight_format(name.removesuffix(".weight"))[1]
+
+            patch_prefix = TOWER_PREFIX + "patch_embedder.patch_embedding"
+            position_prefix = TOWER_PREFIX + "patch_embedder.position_embedding_table"
+            shapes = [weight_shape(patch_prefix + ".weight"), weight_shape(position_prefix + ".weight")]
+            layer_prefixes = []
+            for index in range(v["num_hidden_layers"]):
+                base = f"{TOWER_PREFIX}layers.{index}"
+                qkv = tuple(f"{base}.attn.{role}_proj" for role in ("q", "k", "v"))
+                qkv_shapes = [weight_shape(prefix + ".weight") for prefix in qkv]
+                if any(shape[1] != qkv_shapes[0][1] for shape in qkv_shapes):
+                    raise ValueError(f"{qkv[0]}: fused qkv projections must share input width")
+                layer_prefixes.append((
+                    qkv,
+                    (f"{base}.attn.proj",),
+                    (f"{base}.mlp.fc1",),
+                    (f"{base}.mlp.fc2",),
+                    f"{base}.norm1",
+                    f"{base}.norm2",
+                ))
+                shapes.append((sum(shape[0] for shape in qkv_shapes), qkv_shapes[0][1]))
+                shapes.extend(weight_shape(name) for name in (
+                    f"{base}.attn.proj.weight",
+                    f"{base}.mlp.fc1.weight",
+                    f"{base}.mlp.fc2.weight",
+                ))
+            tail_prefixes = (ADAPTER_PREFIX + "fc1", ADAPTER_PREFIX + "fc2", PROJECTION_NAME)
+            shapes.extend(weight_shape(prefix + ".weight") for prefix in tail_prefixes)
+
+            slab_bytes = 0
+            for shape in shapes:
+                start = (slab_bytes + 255) // 256 * 256
+                slab_bytes = start + math.prod(shape) * torch.bfloat16.itemsize
+            slab_bytes = max(256, slab_bytes)
+            region = host_allocator("vision_weights", (slab_bytes,), torch.uint8)
+            host_view = getattr(region, "host_view", None)
+            device_view = getattr(region, "device_view", None)
+            if not isinstance(host_view, torch.Tensor) or not isinstance(device_view, torch.Tensor):
+                raise ValueError("vision host allocator must return host_view and device_view tensors")
+            host_regions.append(region)
+            host_bytes = host_view.view(torch.uint8).reshape(-1)
+            device_bytes = device_view.view(torch.uint8).reshape(-1)
+            if host_bytes.numel() < slab_bytes or device_bytes.numel() < slab_bytes:
+                raise ValueError("vision host slab is smaller than its packed weight layout")
+            cursor = 0
+
+            def take_host(shape):
+                nonlocal cursor
+                nbytes = math.prod(shape) * torch.bfloat16.itemsize
+                start = (cursor + 255) // 256 * 256
+                end = start + nbytes
+                if end > device_bytes.numel():
+                    raise ValueError("vision host slab overflow")
+                cursor = end
+                return (
+                    host_bytes[start:end].view(torch.bfloat16).view(shape),
+                    device_bytes[start:end].view(torch.bfloat16).view(shape),
+                )
+
+            def store_host(tensor):
+                _, out = take_host(tuple(tensor.shape))
+                out.copy_(tensor)
+                record_numeric_tensor(out)
+                return out
+
+            def resident_tensor(name):
+                source = loader._sources[name]
+                if source.ndim != 1 or source.dtype not in (torch.bfloat16, torch.float32):
+                    raise ValueError(f"{name}: host vision expects a 1D plain BF16/FP32 tensor")
+                return loader.load_tensor(name, dtype=torch.bfloat16)
+
+            def fused_biases(prefixes):
+                sizes = []
+                for prefix in prefixes:
+                    source = loader._sources[prefix + ".bias"]
+                    if source.ndim != 1 or source.dtype not in (torch.bfloat16, torch.float32):
+                        raise ValueError(f"{prefix}.bias: host vision expects a 1D plain BF16/FP32 tensor")
+                    sizes.append(source.numel())
+                output = persistent_empty((sum(sizes),), torch.bfloat16, device)
+                offset = 0
+                for prefix, size in zip(prefixes, sizes, strict=True):
+                    loader._copy(output.narrow(0, offset, size), loader._sources[prefix + ".bias"])
+                    offset += size
+                loader._session.flush()
+                record_numeric_tensor(output)
+                return output
+
+            def scale_name(prefix, fmt):
+                if fmt == "mxfp8":
+                    for suffix in (".weight_scale_inv", ".weight_scale"):
+                        if prefix + suffix in loader._sources:
+                            return prefix + suffix
+                    raise ValueError(f"{prefix}: missing MXFP8 vision scale tensor")
+                if fmt == "nvfp4":
+                    if prefix + ".weight_scale" not in loader._sources:
+                        raise ValueError(f"{prefix}: missing W4A16_NVFP4 vision scale tensor")
+                    return prefix + ".weight_scale"
+                raise ValueError(f"{prefix}: {fmt} weights have no scale tensor")
+
+            def dequant_weight(prefix):
+                fmt, shape = weight_format(prefix)
+                if fmt in ("bfloat16", "float32"):
+                    tensor = temporary_bfloat16(prefix + ".weight")
+                    if tuple(tensor.shape) != shape:
+                        raise ValueError(f"{prefix}: plain vision weight shape mismatch")
+                    return tensor
+                if fmt == "mxfp8":
+                    weight = temporary(prefix + ".weight")
+                    scales = temporary(scale_name(prefix, fmt))
+                    try:
+                        out = _dequantize_mxfp8(weight, scales)
+                    finally:
+                        del weight, scales
+                elif fmt == "nvfp4":
+                    weight = temporary(prefix + ".weight")
+                    scales = temporary(scale_name(prefix, fmt))
+                    scale2_name = prefix + ".weight_scale_2"
+                    if scale2_name not in loader._sources:
+                        raise ValueError(f"{prefix}: missing W4A16_NVFP4 global scale")
+                    try:
+                        out = _dequantize_w4a16_nvfp4(weight, scales, loader._sources[scale2_name])
+                    finally:
+                        del weight, scales
+                else:
+                    raise ValueError(f"{prefix}: unsupported host-vision format {fmt!r}")
+                if tuple(out.shape) != shape:
+                    raise ValueError(f"{prefix}: dequantized vision weight shape mismatch")
+                return out
+
+            def load_weight_to_host(prefix):
+                tensor = dequant_weight(prefix)
+                out = store_host(tensor)
+                del tensor
+                return out
+
+            raw_patch = dequant_weight(patch_prefix)
+            raw_patch = permute_patch_embedding_weight(raw_patch)
+            patch_embedding = store_host(raw_patch)
+            del raw_patch
+            position_embedding_table = load_weight_to_host(position_prefix)
+
+            def norm_pair(prefix: str) -> tuple[torch.Tensor, torch.Tensor]:
+                return resident_tensor(prefix + ".weight"), resident_tensor(prefix + ".bias")
+
+            def linear_with_bias(prefixes: tuple[str, ...]):
+                if len(prefixes) == 1:
+                    prefix = prefixes[0]
+                    return load_weight_to_host(prefix), resident_tensor(prefix + ".bias")
+                formats = [weight_format(prefix)[0] for prefix in prefixes]
+                if len(set(formats)) != 1:
+                    raise ValueError(f"mixed vision quantization across fused group {prefixes!r}")
+                parts = [dequant_weight(prefix) for prefix in prefixes]
+                shape = (sum(part.shape[0] for part in parts), parts[0].shape[1])
+                _, weight = take_host(shape)
+                offset = 0
+                for part in parts:
+                    weight[offset:offset + part.shape[0]].copy_(part)
+                    offset += part.shape[0]
+                record_numeric_tensor(weight)
+                del parts
+                bias = fused_biases(prefixes)
+                return weight, bias
+
+            ln_pre = norm_pair(TOWER_PREFIX + "ln_pre")
+            ln_post = norm_pair(TOWER_PREFIX + "ln_post")
+            layers = []
+            for qkv, proj, fc1, fc2, norm1, norm2 in layer_prefixes:
+                qkv_weight, qkv_bias = linear_with_bias(qkv)
+                proj_weight, proj_bias = linear_with_bias(proj)
+                fc1_weight, fc1_bias = linear_with_bias(fc1)
+                fc2_weight, fc2_bias = linear_with_bias(fc2)
+                layers.append(
+                    VisionLayerWeights(
+                        norm1=norm_pair(norm1),
+                        norm2=norm_pair(norm2),
+                        qkv_weight=qkv_weight,
+                        qkv_bias=qkv_bias,
+                        proj_weight=proj_weight,
+                        proj_bias=proj_bias,
+                        fc1_weight=fc1_weight,
+                        fc1_bias=fc1_bias,
+                        fc2_weight=fc2_weight,
+                        fc2_bias=fc2_bias,
+                    )
+                )
+            adapter_fc1 = load_weight_to_host(tail_prefixes[0])
+            adapter_fc2 = load_weight_to_host(tail_prefixes[1])
+            projection = load_weight_to_host(tail_prefixes[2])
+        if cuda:
+            torch.cuda.synchronize(device)
+        return cls(
+            layer_types=tuple(v["layer_types"]),
+            layer_norm_eps=float(v["layer_norm_eps"]),
+            rope_theta=float(v["rope_parameters"]["rope_theta"]),
+            patch_embedding=patch_embedding,
+            position_embedding_table=position_embedding_table,
+            ln_pre=ln_pre,
+            ln_post=ln_post,
+            layers=tuple(layers),
+            adapter_fc1=adapter_fc1,
+            adapter_fc2=adapter_fc2,
+            projection=projection,
+            allocated_bytes=(allocated_tensor_bytes(device) - before) if cuda else 0,
+            mapped_host_bytes=sum(_host_region_nbytes(region) for region in host_regions),
+            host_regions=tuple(host_regions),
+        )
+
 
 def _apply_vision_rope(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
@@ -398,6 +766,12 @@ def _apply_vision_rope(
     )
 
 
+def _projection_with(projection, weight):
+    rebound = copy(projection)
+    rebound.weight = weight
+    return rebound
+
+
 class _VisionEncoderLayer(torch.nn.Module):
     def __init__(
         self,
@@ -409,15 +783,17 @@ class _VisionEncoderLayer(torch.nn.Module):
         session: PreparationSession,
         workspace: ScratchArena,
         name: str,
+        example_weights: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         self.norm1_weight, self.norm1_bias = weights.norm1
         self.norm2_weight, self.norm2_bias = weights.norm2
         self.eps = eps
         self.attention = attention
+        example_weights = {} if example_weights is None else example_weights
         self.qkv = prepare_projection(
             scratch.hidden,
-            weights.qkv_weight,
+            example_weights.get("qkv_weight", weights.qkv_weight),
             scratch.qkv,
             session=session,
             name=name + ".attn.qkv",
@@ -427,7 +803,7 @@ class _VisionEncoderLayer(torch.nn.Module):
         ).functional(session=session)
         self.proj = prepare_projection(
             scratch.attended,
-            weights.proj_weight,
+            example_weights.get("proj_weight", weights.proj_weight),
             scratch.projected,
             session=session,
             name=name + ".attn.proj",
@@ -437,7 +813,7 @@ class _VisionEncoderLayer(torch.nn.Module):
         ).functional(session=session)
         self.fc1 = prepare_projection(
             scratch.hidden,
-            weights.fc1_weight,
+            example_weights.get("fc1_weight", weights.fc1_weight),
             scratch.intermediate,
             session=session,
             name=name + ".mlp.fc1",
@@ -447,7 +823,7 @@ class _VisionEncoderLayer(torch.nn.Module):
         ).functional(session=session)
         self.fc2 = prepare_projection(
             scratch.intermediate,
-            weights.fc2_weight,
+            example_weights.get("fc2_weight", weights.fc2_weight),
             scratch.projected,
             session=session,
             name=name + ".mlp.fc2",
@@ -462,14 +838,22 @@ class _VisionEncoderLayer(torch.nn.Module):
         cu_seqlens: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        *,
+        staged_weights: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         normed = F.layer_norm(hidden, (VISION_HIDDEN,), self.norm1_weight, self.norm1_bias, self.eps)
-        qkv = self.qkv(normed).view(-1, 3, VISION_HEADS, VISION_HEAD_DIM)
+        weights = {} if staged_weights is None else staged_weights
+        qkv = self.qkv(normed, weight=weights.get("qkv_weight")).view(-1, 3, VISION_HEADS, VISION_HEAD_DIM)
         q, k = _apply_vision_rope(qkv[:, 0], qkv[:, 1], cos, sin)
         attended = self.attention(q.contiguous(), k.contiguous(), qkv[:, 2].contiguous(), cu_seqlens)
-        hidden = hidden + self.proj(attended.reshape(-1, VISION_HIDDEN))
+        hidden = hidden + self.proj(
+            attended.reshape(-1, VISION_HIDDEN), weight=weights.get("proj_weight")
+        )
         normed = F.layer_norm(hidden, (VISION_HIDDEN,), self.norm2_weight, self.norm2_bias, self.eps)
-        hidden = hidden + self.fc2(F.gelu(self.fc1(normed)))
+        hidden = hidden + self.fc2(
+            F.gelu(self.fc1(normed, weight=weights.get("fc1_weight"))),
+            weight=weights.get("fc2_weight"),
+        )
         return hidden
 
 
@@ -485,6 +869,8 @@ class PreparedVision:
         session: PreparationSession,
         workspace: ScratchArena,
         name: str = "vision",
+        stage_weights: bool = False,
+        kernel_copy: bool = True,
     ) -> None:
         self.weights = weights
         self.scratch = scratch
@@ -492,21 +878,24 @@ class PreparedVision:
         self.capacity = scratch.patches.shape[0]
         self.max_windows = window_capacity(self.capacity, 1)
         device = scratch.patches.device
+        self.staged = bool(stage_weights)
+        self.kernel_copy = bool(kernel_copy)
+        self._example_slab = None
+        if self.staged:
+            self.layer_sources, self.resident_sources, self.tail_sources, example_weight = (
+                self._prepare_staging(weights, device)
+            )
+        else:
+            self.layer_sources = self.resident_sources = self.tail_sources = None
+
+            def example_weight(tensor):
+                return tensor
 
         spatial_dim = VISION_HEAD_DIM // 2
         inv_freq = 1.0 / (
             weights.rope_theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32, device=device) / spatial_dim)
         )
         self.inv_freq = persistent_copy(inv_freq)
-
-        self.patch_embedding = prepare_projection(
-            scratch.patches,
-            weights.patch_embedding,
-            scratch.hidden,
-            session=session,
-            name=name + ".patch_embedding",
-            workspace=workspace,
-        ).functional(session=session)
 
         attentions = {}
         if "window_attention" in weights.layer_types:
@@ -534,42 +923,106 @@ class PreparedVision:
                 max_seqlen=self.capacity,
             ).functional(session=session)
 
-        self.layers = [
-            _VisionEncoderLayer(
-                layer_weights,
-                scratch,
-                attentions[kind],
-                weights.layer_norm_eps,
+        with NumericStorage() if self.staged else nullcontext():
+            self.patch_embedding = prepare_projection(
+                scratch.patches,
+                example_weight(weights.patch_embedding),
+                scratch.hidden,
                 session=session,
+                name=name + ".patch_embedding",
                 workspace=workspace,
-                name=f"{name}.layers.{index}",
-            )
-            for index, (layer_weights, kind) in enumerate(zip(weights.layers, weights.layer_types, strict=True))
+            ).functional(session=session)
+            self.layers = [
+                _VisionEncoderLayer(
+                    layer_weights,
+                    scratch,
+                    attentions[kind],
+                    weights.layer_norm_eps,
+                    session=session,
+                    workspace=workspace,
+                    name=f"{name}.layers.{index}",
+                    example_weights=(
+                        None if not self.staged
+                        else {
+                            key: example_weight(source)
+                            for key, source in self.layer_sources[index].items()
+                        }
+                    ),
+                )
+                for index, (layer_weights, kind) in enumerate(zip(weights.layers, weights.layer_types, strict=True))
+            ]
+            self.adapter_fc1 = prepare_projection(
+                scratch.merged,
+                example_weight(weights.adapter_fc1),
+                scratch.adapter_intermediate,
+                session=session,
+                name=name + ".adapter.fc1",
+                workspace=workspace,
+            ).functional(session=session)
+            self.adapter_fc2 = prepare_projection(
+                scratch.adapter_intermediate,
+                example_weight(weights.adapter_fc2),
+                scratch.adapted,
+                session=session,
+                name=name + ".adapter.fc2",
+                workspace=workspace,
+            ).functional(session=session)
+            self.projection = prepare_projection(
+                scratch.adapted,
+                example_weight(weights.projection),
+                scratch.output,
+                session=session,
+                name=name + ".projection",
+                workspace=workspace,
+            ).functional(session=session)
+        if self.staged:
+            register_finalizer(session, self._release_examples)
+
+    def _prepare_staging(self, weights: VisionWeights, device: torch.device):
+        layer_sources = tuple(
+            {
+                key: getattr(layer, key)
+                for key in ("qkv_weight", "proj_weight", "fc1_weight", "fc2_weight")
+            }
+            for layer in weights.layers
+        )
+        resident_sources = {
+            "patch_embedding": weights.patch_embedding,
+            "position_embedding_table": weights.position_embedding_table,
+        }
+        tail_sources = {
+            "adapter_fc1": weights.adapter_fc1,
+            "adapter_fc2": weights.adapter_fc2,
+            "projection": weights.projection,
+        }
+        tensors = [
+            *(tensor for sources in layer_sources for tensor in sources.values()),
+            *resident_sources.values(),
+            *tail_sources.values(),
         ]
-        self.adapter_fc1 = prepare_projection(
-            scratch.merged,
-            weights.adapter_fc1,
-            scratch.adapter_intermediate,
-            session=session,
-            name=name + ".adapter.fc1",
-            workspace=workspace,
-        ).functional(session=session)
-        self.adapter_fc2 = prepare_projection(
-            scratch.adapter_intermediate,
-            weights.adapter_fc2,
-            scratch.adapted,
-            session=session,
-            name=name + ".adapter.fc2",
-            workspace=workspace,
-        ).functional(session=session)
-        self.projection = prepare_projection(
-            scratch.adapted,
-            weights.projection,
-            scratch.output,
-            session=session,
-            name=name + ".projection",
-            workspace=workspace,
-        ).functional(session=session)
+        for tensor in tensors:
+            if (not isinstance(tensor, torch.Tensor) or tensor.device != device
+                    or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous()):
+                raise ValueError("host-vision staging requires contiguous BF16 vision weights on the rank device")
+        slab = torch.zeros((max(tensor.numel() for tensor in tensors),), dtype=torch.bfloat16, device=device)
+        self._example_slab = slab
+
+        def example_weight(tensor):
+            return slab[: tensor.numel()].view(tensor.shape)
+
+        return layer_sources, resident_sources, tail_sources, example_weight
+
+    def _release_examples(self):
+        self.patch_embedding = _projection_with(self.patch_embedding, None)
+        for layer in self.layers:
+            layer.qkv = _projection_with(layer.qkv, None)
+            layer.proj = _projection_with(layer.proj, None)
+            layer.fc1 = _projection_with(layer.fc1, None)
+            layer.fc2 = _projection_with(layer.fc2, None)
+        self.adapter_fc1 = _projection_with(self.adapter_fc1, None)
+        self.adapter_fc2 = _projection_with(self.adapter_fc2, None)
+        self.projection = _projection_with(self.projection, None)
+        self._example_slab = None
 
     def _rotary_embeddings(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         # Transformers MuseGlimmer flips (row, col) -> (col, row) and adds 1 before axial RoPE.
@@ -594,9 +1047,15 @@ class PreparedVision:
         grid_h = torch.where(live, positions[:, 0], 0).amax() + 1
         grid_w = torch.where(live, positions[:, 1], 0).amax() + 1
 
-        embeddings = self.patch_embedding(patches)
+        if self.staged:
+            staged = stage_copies(patches, self.resident_sources, kernel_copy=self.kernel_copy)
+            embeddings = self.patch_embedding(patches, weight=staged["patch_embedding"])
+            position_embedding_table = staged["position_embedding_table"]
+        else:
+            embeddings = self.patch_embedding(patches)
+            position_embedding_table = w.position_embedding_table
         pos_embeds = bilinear_position_embeddings(
-            w.position_embedding_table, positions, live, grid_h, grid_w
+            position_embedding_table, positions, live, grid_h, grid_w
         )
         hidden = F.layer_norm(
             embeddings + pos_embeds.to(embeddings.dtype),
@@ -610,16 +1069,34 @@ class PreparedVision:
         hidden = hidden[perm]
         cos, sin = self._rotary_embeddings(positions[perm], hidden.dtype)
         cu_map = {"window_attention": cu_window, "full_attention": cu_seqlens}
-        for kind, layer in zip(w.layer_types, self.layers, strict=True):
-            hidden = layer(hidden, cu_map[kind], cos, sin)
+        for index, (kind, layer) in enumerate(zip(w.layer_types, self.layers, strict=True)):
+            if self.staged:
+                staged = stage_copies(hidden, self.layer_sources[index], kernel_copy=self.kernel_copy)
+                hidden = layer(hidden, cu_map[kind], cos, sin, staged_weights=staged)
+            else:
+                hidden = layer(hidden, cu_map[kind], cos, sin)
 
         # Inv_perm restores Helios PatchMerge's 2x2 spatial-block order (bh, bw, 2, 2).
         restored = F.layer_norm(hidden[inv_perm], (VISION_HIDDEN,), w.ln_post[0], w.ln_post[1], w.layer_norm_eps)
         merged = restored.view(self.capacity // 4, 4, VISION_HIDDEN).permute(0, 2, 1).reshape(
             self.capacity // 4, MERGED_HIDDEN
         ).contiguous()
-        adapted = F.gelu(self.adapter_fc2(F.gelu(self.adapter_fc1(merged))))
-        projected = self.projection(adapted)
+        if self.staged:
+            staged = stage_copies(
+                merged, {"adapter_fc1": self.tail_sources["adapter_fc1"]}, kernel_copy=self.kernel_copy
+            )
+            first = F.gelu(self.adapter_fc1(merged, weight=staged["adapter_fc1"]))
+            staged = stage_copies(
+                first, {"adapter_fc2": self.tail_sources["adapter_fc2"]}, kernel_copy=self.kernel_copy
+            )
+            adapted = F.gelu(self.adapter_fc2(first, weight=staged["adapter_fc2"]))
+            staged = stage_copies(
+                adapted, {"projection": self.tail_sources["projection"]}, kernel_copy=self.kernel_copy
+            )
+            projected = self.projection(adapted, weight=staged["projection"])
+        else:
+            adapted = F.gelu(self.adapter_fc2(F.gelu(self.adapter_fc1(merged))))
+            projected = self.projection(adapted)
         # Weightless perception_emb_norm matches MuseGlimmerModel.get_image_features.
         normed = projected.float() * torch.rsqrt(projected.float().pow(2).mean(dim=-1, keepdim=True) + PERCEPTION_NORM_EPS)
         return normed.to(projected.dtype)

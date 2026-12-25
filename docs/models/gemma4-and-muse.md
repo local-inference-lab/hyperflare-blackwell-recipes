@@ -43,12 +43,25 @@
 
 - **Checkpoint and topology:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`
   (16.2 GiB stored / 19.8 GiB resident with vision + DFlash2 + BF16 embeddings),
-  qualified at TP1 on SM120 with FP8 KV, vision, and DFlash2 on exported cores
-  via `flare run --verify-weights`; `--native-dense-activations` is verified
-  through live uncompiled SM120 preparation plus CPU tests and
-  `--language-model-only` through `qualify/glimmer_text.py` text parity plus CPU
-  planning tests (neither has been served through `flare run`), while two-host
-  TP2 (`ignition export --ranks 2` and `ignition join`) and
+  qualified at TP1 on SM120 with FP8 KV, vision, DFlash2, and `--host-vision`
+  on the exported core `gb203-tp1-202612242357` via `flare run` (`1,597,440`
+  KV tokens at the 31G limit; 19.73 s for 20 local Keycloak screenshots), and
+  at single-host TP2 (`--gpus 0,1`) with `--host-vision` on the exported core
+  `gb203-tp2-202612250022` (`6,029,312` KV tokens; 23.23 s for the same
+  20-screenshot workload) using the single mapped-host slab and local-TP2
+  collective path, a runtime that includes the separate
+  `NVIDIA/hyperflare-inference#1215` change for hosts with PCIe relaxed
+  ordering disabled, and the isolated `local-inference-lab/flashinfer` main
+  commit `4c58f170` overlay required for the `include_tagged_storage` collective
+  signature (the base `flashinfer-python` 0.7.3 wheel lacks it; the TP1 export
+  used the base environment). The default GPU-resident quantized vision path
+  remains the recipe default; both qualification cores above use
+  `--host-vision`, and the GPU-resident path is not yet qualified at TP2.
+  `--native-dense-activations` is verified through
+  live uncompiled SM120 preparation plus CPU tests and `--language-model-only`
+  through `qualify/glimmer_text.py` text parity plus CPU planning tests
+  (neither has been served through `flare run`), while two-host TP2
+  (`ignition export --ranks 2` and `ignition join`) and
   `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
   GPU-qualified. Native context is 1,048,576 tokens (capped to available GPU KV
   pages during planning and serving), 128-token pages, concurrency 4 (up to 32),
@@ -69,6 +82,18 @@
   interpolation and 32×32-patch window partitioning across capacities
   `1024`, `4096`, and `16384` (up to 4 images of 4,096 merged tokens per
   request). Pass `--language-model-only` to omit the vision encoder and arena.
+  Pass `--host-vision` to dequantize the 2D vision tower, adapter, and
+  projection weights to BF16 in one mapped host slab (`~3.59 GiB` per rank)
+  instead of keeping the native MXFP8/W4A16_NVFP4 weights on the GPU; this
+  frees about `1.61 GiB` of device memory for KV pages while the small 1D
+  norms and biases stay in VRAM. Captured vision graphs stage each layer's
+  BF16 weights into transient VRAM before its matmuls, avoiding direct
+  host-memory GEMM reads, and stage the patch embedder and position table into
+  transient VRAM as well. It requires the vision encoder (`--host-vision`
+  cannot accompany `--language-model-only`) and discrete GPU memory
+  (`--host-vision` is rejected on unified-memory/integrated GPUs, where host
+  mapping does not free capacity). The default remains GPU-resident quantized
+  vision weights.
 - **Speculation (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`):**
   5-layer `W4A16_NVFP4` DFlash2 draft (resolved from a co-located `assistant/`
   directory when present, otherwise downloaded at its pinned revision) tapping

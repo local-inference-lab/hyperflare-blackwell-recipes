@@ -189,7 +189,7 @@ def create_all_reduce_runtime(
     nbytes = max_tokens * hidden_size * element_bytes
     if nbytes % 16:
         raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
-    return AllReduce.from_exchange_group(
+    kwargs = dict(
         exchange_group=group,
         device=device,
         single_channel=True,
@@ -201,6 +201,18 @@ def create_all_reduce_runtime(
         hierarchical_threads=hierarchical_threads,
         include_tagged_storage=include_tagged_storage,
     )
+    parameters = inspect.signature(AllReduce.from_exchange_group).parameters
+    if (
+        "include_tagged_storage" not in parameters
+        and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    ):
+        if include_tagged_storage is False:
+            raise RuntimeError(
+                "installed b12x AllReduce.from_exchange_group cannot honor include_tagged_storage=False; "
+                "update flashinfer/b12x to the pinned upstream main"
+            )
+        kwargs.pop("include_tagged_storage")
+    return AllReduce.from_exchange_group(**kwargs)
 
 
 def create_sm_all_gather_runtime(

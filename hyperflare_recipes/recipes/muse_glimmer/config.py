@@ -21,6 +21,10 @@ VISION_MAX_IMAGES = 4
 VISION_FEATURES = VISION_MAX_IMAGES * (VISION_PATCH_CAPACITIES[-1] // 4)
 VISION_WIDTH = 6656
 VISION_PIXEL_WIDTH = 1176
+FP4_E2M1_TABLE = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
 
 
 @dataclass(frozen=True)

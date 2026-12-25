@@ -1070,3 +1070,10 @@
     timings are verified. Close when exported-core multi-GPU decode, verify,
     and draft serving pass deadlock, numerical parity, and A/B throughput
     checks on target topologies.
+
+[ ] Qualify remaining `muse_glimmer` paths: two-host TP2 (`ignition export --ranks 2`
+    and `ignition join`), `--kv-cache-dtype bf16`, the GPU-resident quantized
+    vision path at TP2, and `--native-dense-activations` / `--language-model-only`
+    through exported-core `flare run` (their current checks are live preparation
+    and CPU planning). Close once exported-core serving and parity pass on SM120
+    and discrete SM121 hosts.
