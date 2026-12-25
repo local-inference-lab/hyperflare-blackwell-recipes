@@ -1984,13 +1984,33 @@ def _schedule_session_cache_key(
     )
 
 
+def _attach_compilation_variant(forward, variant: str):
+    tag = str(variant) if variant else "shared"
+    try:
+        setattr(forward, "compilation_variant", tag)
+        return forward
+    except (AttributeError, TypeError):
+        class _VariantForward:
+            def __init__(self, inner, compilation_variant: str) -> None:
+                self._inner = inner
+                self.compilation_variant = compilation_variant
+
+            def __call__(self):
+                return self._inner()
+
+        return _VariantForward(forward, tag)
+
+
 def _schedule_forward_names(
     key: SharedExpertScheduleKey,
     schedule_candidates: Sequence[str],
     *,
     plan_digest: str = "",
+    group_index: int = 0,
 ) -> dict[str, str]:
-    payload = {"geometry": key.to_geometry(), "plan_digest": str(plan_digest)}
+    payload: dict[str, object] = {"geometry": key.to_geometry(), "plan_digest": str(plan_digest)}
+    if group_index:
+        payload["group_index"] = int(group_index)
     key_digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:12]
@@ -2052,6 +2072,7 @@ def select_shared_expert_schedule(
     atol: float = 2e-2,
     _precompiled: tuple[dict[str, object], dict[str, object]] | None = None,
     _plan_digest: str | None = None,
+    _forward_names: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Select a ``ConcurrentSharedExpert`` overlap schedule via ``race_compositions``.
 
@@ -2106,11 +2127,19 @@ def select_shared_expert_schedule(
 
     reset_fn = partial(output_tensor.fill_, float("nan")) if reset_output is None else reset_output
     signature = _schedule_signature(key, signature_kind)
-    forward_names = _schedule_forward_names(key, schedule_candidates, plan_digest=eff_plan_digest)
+    # Keep catalog names rank-invariant across heterogeneous GPUs; isolate rank-specific
+    # child plan selections via ``compilation_variant`` so AOT cache never collides.
+    forward_names = (
+        _schedule_forward_names(key, schedule_candidates, plan_digest="")
+        if _forward_names is None
+        else dict(_forward_names)
+    )
     owns_compiled = _precompiled is None
     forwards = (
         {
-            forward_names[schedule]: build_candidate_forward(schedule)
+            forward_names[schedule]: _attach_compilation_variant(
+                build_candidate_forward(schedule), eff_plan_digest
+            )
             for schedule in schedule_candidates
         }
         if owns_compiled
@@ -2399,6 +2428,7 @@ class SharedExpertScheduleTuning:
         by_device_resident_bytes: dict[torch.device, int] = {}
         captured_by_device: dict[torch.device, tuple[dict[str, object], dict[str, object]]] = {}
 
+        key_group_counts: dict[SharedExpertScheduleKey, int] = {}
         try:
             for key, plan_sig, entries in grouped:
                 rep = entries[0]
@@ -2419,8 +2449,12 @@ class SharedExpertScheduleTuning:
                         (key, entries, None, {}, eff_plan_digest, cache_key, schedule_candidates)
                     )
                     continue
+                group_idx = key_group_counts.get(key, 0)
+                key_group_counts[key] = group_idx + 1
+                # Keep catalog names rank-invariant across heterogeneous GPUs; isolate rank-specific
+                # child plan selections via ``compilation_variant`` so AOT cache never collides.
                 forward_names = _schedule_forward_names(
-                    key, schedule_candidates, plan_digest=eff_plan_digest
+                    key, schedule_candidates, plan_digest="", group_index=group_idx
                 )
                 signature = _schedule_signature(key, trial.signature_kind)
                 device = trial.output_tensor.device
@@ -2446,7 +2480,9 @@ class SharedExpertScheduleTuning:
                 )
                 for schedule in schedule_candidates:
                     name = forward_names[schedule]
-                    dev_forwards[name] = trial.build_candidate_forward(schedule)
+                    dev_forwards[name] = _attach_compilation_variant(
+                        trial.build_candidate_forward(schedule), eff_plan_digest
+                    )
                     dev_signatures[name] = signature
                 prepared_groups.append(
                     (key, entries, trial, forward_names, eff_plan_digest, cache_key, schedule_candidates)
@@ -2522,6 +2558,7 @@ class SharedExpertScheduleTuning:
                             atol=trial.atol,
                             _precompiled=(group_graphs, group_compiled),
                             _plan_digest=eff_plan_digest,
+                            _forward_names=forward_names,
                         )
                     for entry in entries:
                         entry.apply_schedule(str(chosen["implementation"]))
