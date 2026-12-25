@@ -205,3 +205,123 @@ def test_estimate_ergo_exl3_bytes_matches_tp4_budget() -> None:
     assert 94.0 < routed_per_rank < 99.0, f"routed/rank={routed_per_rank:.2f} GiB"
     assert 2.0 < dense_per_rank < 4.0, f"dense/rank={dense_per_rank:.2f} GiB"
     assert 100.0 < total_per_rank < 108.0, f"total/rank={total_per_rank:.2f} GiB"
+
+
+def _write_ergoq_w7_fixture(tmp_path: Path, *, u: list[list[int]] | None = None, d: list[list[int]] | None = None) -> dict:
+    import numpy as np
+
+    layers = 3
+    num_dense = 1
+    num_experts = 4
+    dense_bits = [6] * layers
+    u_arr = np.array(u if u is not None else [[2, 3, 4, 3], [3, 4, 4, 3]], dtype=np.uint8)
+    d_arr = np.array(d if d is not None else [[3, 3, 4, 2], [4, 3, 4, 4]], dtype=np.uint8)
+    np.savez(
+        tmp_path / "recipe_widths.npz",
+        u=u_arr,
+        d=d_arr,
+        dense_bits_layer=np.array(dense_bits, dtype=np.uint8),
+    )
+    cfg = {
+        "architectures": ["ErgoForCausalLM"],
+        "model_type": "ergo",
+        "hidden_size": 256,
+        "num_hidden_layers": layers,
+        "num_dense_blocks": num_dense,
+        "first_dense_intermediate_size": 512,
+        "moe_intermediate_size": 256,
+        "shared_intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "num_experts": num_experts,
+        "num_experts_per_tok": 2,
+        "global_attention_every_n_layers": 2,
+        "local_attention_window": 256,
+        "max_position_embeddings": 4096,
+        "vocab_size": 512,
+        "moe_routed_scaling_factor": 1.0,
+        "moe_routing_method": "sigmoid_topk",
+        "moe_expert_output_rms_norm": True,
+        "moe_latent_size": 0,
+        "tie_word_embeddings": False,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "quantization_config": {
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "layout": "ergoq-w7-1",
+            "head_bits": 16,
+            "head_format": "bf16_exact",
+            "dense_bits_layer": dense_bits,
+            "per_expert_widths": True,
+            "widths_file": "recipe_widths.npz",
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg
+
+
+def test_ergoq_w7_validation_model_config_load_and_bytes(tmp_path: Path) -> None:
+    from hyperflare_recipes.recipes.ergo.exl3 import is_ergoq2_quantization
+
+    cfg = _write_ergoq_w7_fixture(tmp_path)
+    assert is_ergoq2_quantization(cfg["quantization_config"]) is True
+
+    widths = validate_ergoq2_quantization(cfg, snapshot=tmp_path)
+    assert widths["dense"] == [6, 6, 6]
+    assert widths["expert_up"] == [None, [2, 3, 4, 3], [3, 4, 4, 3]]
+    assert widths["expert_down"] == [None, [3, 3, 4, 2], [4, 3, 4, 4]]
+    assert widths["head"] == 16
+
+    loaded = ModelConfig.load(tmp_path)
+    assert loaded.expert_quantization == "exl3"
+    assert loaded.quantization is not None
+    assert loaded.quantization["widths"] == widths
+
+    est = estimate_ergo_exl3_bytes(cfg, snapshot=tmp_path, draft_bytes=1234)
+    assert est.draft_bytes == 1234
+    assert est.routed_bytes > 0
+    assert est.dense_bytes > 0
+    assert est.device_bytes == (
+        est.routed_bytes
+        + est.dense_bytes
+        + est.embedding_bytes
+        + est.head_bytes
+        + est.native_bytes
+        + est.draft_bytes
+    )
+
+
+def test_ergoq_w7_validation_fails_closed(tmp_path: Path) -> None:
+    import numpy as np
+
+    cfg = _write_ergoq_w7_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="requires snapshot path"):
+        validate_ergoq2_quantization(cfg)
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="missing widths file"):
+        validate_ergoq2_quantization(cfg, snapshot=empty_dir)
+
+    bad_path_cfg = json.loads(json.dumps(cfg))
+    bad_path_cfg["quantization_config"]["widths_file"] = "../recipe_widths.npz"
+    with pytest.raises(ValueError, match="invalid widths_file"):
+        validate_ergoq2_quantization(bad_path_cfg, snapshot=tmp_path)
+
+    bad_dense_cfg = json.loads(json.dumps(cfg))
+    bad_dense_cfg["quantization_config"]["dense_bits_layer"] = [5, 6, 6]
+    with pytest.raises(ValueError, match="does not match config.json"):
+        validate_ergoq2_quantization(bad_dense_cfg, snapshot=tmp_path)
+
+    bad_rate_dir = tmp_path / "bad_rate"
+    bad_rate_dir.mkdir()
+    np.savez(
+        bad_rate_dir / "recipe_widths.npz",
+        u=np.array([[2, 3, 7, 3], [3, 4, 4, 3]], dtype=np.uint8),
+        d=np.array([[3, 3, 4, 2], [4, 3, 4, 4]], dtype=np.uint8),
+    )
+    with pytest.raises(ValueError, match="invalid bitrate"):
+        validate_ergoq2_quantization(cfg, snapshot=bad_rate_dir)

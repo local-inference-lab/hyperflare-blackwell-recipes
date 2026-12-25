@@ -54,7 +54,11 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot, *, draft_snapshot=None) -> ModelConfig:
-        config = cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
+        snapshot_path = Path(snapshot)
+        config = cls.from_dict(
+            json.loads((snapshot_path / "config.json").read_text()),
+            snapshot=snapshot_path,
+        )
         if draft_snapshot is not None:
             from .dspark_config import DSparkConfig
 
@@ -62,7 +66,7 @@ class ModelConfig:
         return config
 
     @classmethod
-    def from_dict(cls, config: dict) -> ModelConfig:
+    def from_dict(cls, config: dict, *, snapshot: Path | None = None) -> ModelConfig:
         if not isinstance(config, dict):
             raise ValueError("Ergo configuration must be a JSON object")
         if (
@@ -126,9 +130,11 @@ class ModelConfig:
             raise ValueError("Ergo requires a positive finite rope_theta")
 
         quant = config.get("quantization_config")
+        quant_out = None
         if quant is None:
             expert_quantization = "bf16"
         elif isinstance(quant, dict):
+            quant_out = dict(quant)
             method = quant.get("quant_method")
             if method == "mxfp4":
                 expert_quantization = "mxfp4"
@@ -144,7 +150,7 @@ class ModelConfig:
             elif method == "exl3":
                 from .exl3 import validate_ergoq2_quantization
 
-                validate_ergoq2_quantization(config)
+                quant_out["widths"] = validate_ergoq2_quantization(config, snapshot=snapshot)
                 expert_quantization = "exl3"
             else:
                 raise ValueError(f"unsupported Ergo quantization_config quant_method: {method!r}")
@@ -170,7 +176,7 @@ class ModelConfig:
 
         return cls(
             text=dict(config),
-            quantization=None if quant is None else dict(quant),
+            quantization=quant_out,
             expert_quantization=expert_quantization,
         )
 

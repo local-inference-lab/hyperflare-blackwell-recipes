@@ -35,6 +35,7 @@ from ignition.preparation.persistent import (
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
+    "ERGO_EXL3_LAYOUTS",
     "EXACT_EXPONENTS_BLOCK",
     "ErgoExl3Bytes",
     "build_exact_exponents_tree",
@@ -50,49 +51,160 @@ __all__ = [
     "validate_ergoq2_quantization",
 ]
 
+ERGO_EXL3_LAYOUTS = ("ergoq-2", "ergoq-w7-1")
 EXACT_EXPONENTS_BLOCK = 256
 _CUDA_DECODE_CHUNK_ROWS = 4096
 _EXPERT_LOAD_BATCH = 64
 
 
 def is_ergoq2_quantization(quant: object) -> bool:
-    """Return True when ``quantization_config`` declares Ergo ``ergoq-2`` EXL3 MUL1."""
+    """Return True when ``quantization_config`` declares Ergo EXL3 MUL1 (``ergoq-2`` or ``ergoq-w7-1``)."""
     return (
         is_exl3_quantization(quant)
         and isinstance(quant, Mapping)
-        and str(quant.get("layout", "")).strip() == "ergoq-2"
+        and str(quant.get("layout", "")).strip() in ERGO_EXL3_LAYOUTS
     )
 
 
-def validate_ergoq2_quantization(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate Ergo ``ergoq-2`` ``quantization_config`` metadata fail-closed and return normalized widths."""
+def _load_ergoq_w7_widths(
+    quant: Mapping[str, Any],
+    *,
+    snapshot: Path | None,
+    layers: int,
+    num_dense: int,
+    num_experts: int,
+) -> dict[str, Any]:
+    """Validate and load ``ergoq-w7-1`` widths from ``dense_bits_layer`` and ``widths_file``."""
+    import numpy as np
+
+    dense_widths = quant.get("dense_bits_layer")
+    if not isinstance(dense_widths, list) or len(dense_widths) != layers:
+        raise ValueError(f"Ergo ergoq-w7-1 requires dense_bits_layer of length {layers}")
+    norm_dense: list[int | float] = []
+    for idx, b in enumerate(dense_widths):
+        try:
+            norm_dense.append(_normalize_exl3_bits(b, allowed=EXL3_DENSE_BITS))
+        except ValueError as exc:
+            raise ValueError(f"Ergo ergoq-w7-1 invalid dense_bits_layer[{idx}]={b!r}") from exc
+
+    widths_file = quant.get("widths_file", "recipe_widths.npz")
+    if (
+        not isinstance(widths_file, str)
+        or not widths_file
+        or widths_file in (".", "..")
+        or "/" in widths_file
+        or "\\" in widths_file
+        or Path(widths_file).name != widths_file
+    ):
+        raise ValueError(f"Ergo ergoq-w7-1 invalid widths_file: {widths_file!r}")
+    if snapshot is None:
+        raise ValueError(f"Ergo ergoq-w7-1 requires snapshot path to load {widths_file!r}")
+    widths_path = Path(snapshot) / widths_file
+    if not widths_path.is_file():
+        raise ValueError(f"Ergo ergoq-w7-1 missing widths file: {widths_path}")
+
+    moe_layers = layers - num_dense
+    with np.load(widths_path, allow_pickle=False) as npz:
+        for key in ("u", "d"):
+            if key not in npz:
+                raise ValueError(f"Ergo ergoq-w7-1 {widths_file} missing required key {key!r}")
+        u_arr = npz["u"]
+        d_arr = npz["d"]
+        if u_arr.ndim != 2 or u_arr.shape != (moe_layers, num_experts) or not np.issubdtype(u_arr.dtype, np.integer):
+            raise ValueError(
+                f"Ergo ergoq-w7-1 {widths_file} key 'u' must be integer[{moe_layers}, {num_experts}], "
+                f"got {u_arr.dtype}{tuple(u_arr.shape)}"
+            )
+        if d_arr.ndim != 2 or d_arr.shape != (moe_layers, num_experts) or not np.issubdtype(d_arr.dtype, np.integer):
+            raise ValueError(
+                f"Ergo ergoq-w7-1 {widths_file} key 'd' must be integer[{moe_layers}, {num_experts}], "
+                f"got {d_arr.dtype}{tuple(d_arr.shape)}"
+            )
+        if "dense_bits_layer" in npz:
+            file_dense = npz["dense_bits_layer"]
+            if file_dense.ndim != 1 or not np.issubdtype(file_dense.dtype, np.integer):
+                raise ValueError(
+                    f"Ergo ergoq-w7-1 {widths_file} key 'dense_bits_layer' must be 1D integer array"
+                )
+            if file_dense.tolist() != list(norm_dense):
+                raise ValueError(
+                    f"Ergo ergoq-w7-1 {widths_file} dense_bits_layer does not match config.json"
+                )
+        u_rows = u_arr.tolist()
+        d_rows = d_arr.tolist()
+
+    expert_up: list[list[int | float] | None] = [None] * num_dense
+    expert_down: list[list[int | float] | None] = [None] * num_dense
+    for offset in range(moe_layers):
+        layer_idx = num_dense + offset
+        try:
+            expert_up.append(
+                [_normalize_exl3_bits(int(b), allowed=EXL3_EXPERT_BITS) for b in u_rows[offset]]
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Ergo ergoq-w7-1 invalid bitrate in {widths_file} u[{offset}] (layer {layer_idx})"
+            ) from exc
+        try:
+            expert_down.append(
+                [_normalize_exl3_bits(int(b), allowed=EXL3_EXPERT_BITS) for b in d_rows[offset]]
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Ergo ergoq-w7-1 invalid bitrate in {widths_file} d[{offset}] (layer {layer_idx})"
+            ) from exc
+
+    return {
+        "dense": norm_dense,
+        "expert_up": expert_up,
+        "expert_down": expert_down,
+        "head": 16,
+    }
+
+
+def validate_ergoq2_quantization(
+    config: Mapping[str, Any], *, snapshot: Path | None = None
+) -> dict[str, Any]:
+    """Validate Ergo ``ergoq-2`` / ``ergoq-w7-1`` ``quantization_config`` metadata fail-closed and return normalized widths."""
     quant = config.get("quantization_config")
     if not is_exl3_quantization(quant):
         raise ValueError("Ergo EXL3 requires quantization_config with quant_method='exl3'")
     assert isinstance(quant, Mapping)
     if quant.get("codebook") != "mul1":
         raise ValueError(f"Ergo EXL3 requires codebook='mul1', got {quant.get('codebook')!r}")
-    if quant.get("layout") != "ergoq-2":
-        raise ValueError(f"Ergo EXL3 requires layout='ergoq-2', got {quant.get('layout')!r}")
+    layout = quant.get("layout")
+    if layout not in ERGO_EXL3_LAYOUTS:
+        raise ValueError(
+            f"Ergo EXL3 requires layout in {ERGO_EXL3_LAYOUTS!r}, got {layout!r}"
+        )
     if quant.get("head_bits") != 16 or quant.get("head_format") != "bf16_exact":
         raise ValueError(
-            "Ergo ergoq-2 requires head_bits=16 and head_format='bf16_exact', "
+            f"Ergo {layout} requires head_bits=16 and head_format='bf16_exact', "
             f"got head_bits={quant.get('head_bits')!r}, head_format={quant.get('head_format')!r}"
         )
     if quant.get("top_layout") not in (None, "exact_exponents_v1"):
-        raise ValueError(f"unsupported Ergo ergoq-2 top_layout: {quant.get('top_layout')!r}")
+        raise ValueError(f"unsupported Ergo {layout} top_layout: {quant.get('top_layout')!r}")
     if quant.get("embedding") not in (None, "fp32_exact"):
-        raise ValueError(f"unsupported Ergo ergoq-2 embedding: {quant.get('embedding')!r}")
+        raise ValueError(f"unsupported Ergo {layout} embedding: {quant.get('embedding')!r}")
+
+    layers = int(config["num_hidden_layers"])
+    num_dense = int(config["num_dense_blocks"])
+    num_experts = int(config["num_experts"])
+
+    if layout == "ergoq-w7-1":
+        return _load_ergoq_w7_widths(
+            quant,
+            snapshot=snapshot,
+            layers=layers,
+            num_dense=num_dense,
+            num_experts=num_experts,
+        )
 
     widths = quant.get("widths")
     if not isinstance(widths, Mapping):
         raise ValueError("Ergo ergoq-2 requires a quantization_config.widths mapping")
     if widths.get("head") != 16:
         raise ValueError(f"Ergo ergoq-2 requires widths.head=16, got {widths.get('head')!r}")
-
-    layers = int(config["num_hidden_layers"])
-    num_dense = int(config["num_dense_blocks"])
-    num_experts = int(config["num_experts"])
 
     dense_widths = widths.get("dense")
     if not isinstance(dense_widths, list) or len(dense_widths) != layers:
@@ -978,10 +1090,10 @@ class ErgoExl3Bytes:
 
 
 def estimate_ergo_exl3_bytes(
-    config: Mapping[str, Any], *, draft_bytes: int = 0
+    config: Mapping[str, Any], *, snapshot: Path | None = None, draft_bytes: int = 0
 ) -> ErgoExl3Bytes:
-    """Estimate total GPU-resident weight bytes across all TP ranks for ``ergoq-2``."""
-    widths = validate_ergoq2_quantization(config)
+    """Estimate total GPU-resident weight bytes across all TP ranks for ``ergoq-2`` / ``ergoq-w7-1``."""
+    widths = validate_ergoq2_quantization(config, snapshot=snapshot)
     layers = int(config["num_hidden_layers"])
     num_dense = int(config["num_dense_blocks"])
     hidden = int(config["hidden_size"])

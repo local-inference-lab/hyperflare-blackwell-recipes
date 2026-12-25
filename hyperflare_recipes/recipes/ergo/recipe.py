@@ -150,7 +150,7 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     raw = load_ergo_exl3_config_dict(metadata)
     if raw is None:
         return None
-    estimate = estimate_ergo_exl3_bytes(raw, draft_bytes=DSPARK_WEIGHT_BYTES)
+    estimate = estimate_ergo_exl3_bytes(raw, snapshot=metadata, draft_bytes=DSPARK_WEIGHT_BYTES)
     base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     base_fields.update(
         device_bytes=estimate.device_bytes,
