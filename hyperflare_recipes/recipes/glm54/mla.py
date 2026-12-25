@@ -9,8 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
 from b12x.attention import sparse_mla
-from b12x.attention._shared.mrope import compute_inv_freq, plan_mrope, run_mrope
+from b12x.attention._shared.mrope import compute_inv_freq, pack_mrope_axes_mask, plan_mrope, run_mrope
 from b12x.attention.dsa_indexer import glm_unpooled
 from b12x.gemm.blockscaled import NVFP4LinearWeight
 from b12x.preparation import PreparedCall
@@ -19,11 +22,14 @@ from flashinfer.triton.norm import rms_norm
 from hyperflare_recipes.components.linear import BatchedUnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.sparse_mla import PreparedGlmNsaLatentCacheWriter, PreparedSparseMLA
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
+from ignition.preparation.triton import warmup_triton
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS
+from .dcp import DCP_SWA_EXTRA_WIDTH, compute_dcp_local_visible
+from .dcp_ops import Dcp9HeadExchange, PreparedPdlKvBv
 from .indexer import (
     INDEX_HEAD_DIM,
     INDEX_K_NORM_EPS,
@@ -46,7 +52,337 @@ QK_HEAD_DIM = QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM
 V_HEAD_DIM = 256
 ABSORBED_HEAD_DIM = KV_LORA_RANK + QK_ROPE_HEAD_DIM
 QKV_A_WIDTH = Q_LORA_RANK + KV_LORA_RANK + QK_ROPE_HEAD_DIM
+QKV_A_WK_WIDTH = QKV_A_WIDTH + INDEX_HEAD_DIM
 SUPPORTED_LOCAL_HEADS = (8, 16, 32, 64)
+
+
+@triton.jit(do_not_specialize=("proj_stride", "q_out_stride", "kv_out_stride"))
+def _glm54_dual_rms_norm_kernel(
+    proj_ptr,
+    q_w_ptr,
+    kv_w_ptr,
+    q_out_ptr,
+    kv_out_ptr,
+    proj_stride,
+    q_out_stride,
+    kv_out_stride,
+    Q_EPS: tl.constexpr,
+    KV_EPS: tl.constexpr,
+    Q_N: tl.constexpr,
+    KV_N: tl.constexpr,
+):
+    """Fused q_a_layernorm (2048) + kv_a_layernorm (512) with 0-ULP round_before_weight=True."""
+    row = tl.program_id(0).to(tl.int64)
+    which = tl.program_id(1)
+    if which == 0:
+        q_offs = tl.arange(0, Q_N)
+        q_x = tl.load(proj_ptr + row * proj_stride + q_offs).to(tl.float32)
+        q_inv_rms = tl.rsqrt(tl.sum(q_x * q_x) / Q_N + Q_EPS)
+        q_w = tl.load(q_w_ptr + q_offs).to(tl.float32)
+        q_y = ((q_x * q_inv_rms).to(tl.bfloat16).to(tl.float32) * q_w).to(tl.bfloat16)
+        tl.store(q_out_ptr + row * q_out_stride + q_offs, q_y)
+    else:
+        kv_offs = tl.arange(0, KV_N)
+        kv_x = tl.load(proj_ptr + row * proj_stride + Q_N + kv_offs).to(tl.float32)
+        kv_inv_rms = tl.rsqrt(tl.sum(kv_x * kv_x) / KV_N + KV_EPS)
+        kv_w = tl.load(kv_w_ptr + kv_offs).to(tl.float32)
+        kv_y = ((kv_x * kv_inv_rms).to(tl.bfloat16).to(tl.float32) * kv_w).to(tl.bfloat16)
+        tl.store(kv_out_ptr + row * kv_out_stride + kv_offs, kv_y)
+
+
+@torch.library.custom_op(
+    "flare::glm54_dual_rms_norm",
+    mutates_args=("q_out", "kv_out"),
+)
+def _glm54_dual_rms_norm_op(
+    projected: torch.Tensor,
+    q_weight: torch.Tensor,
+    kv_weight: torch.Tensor,
+    q_out: torch.Tensor,
+    kv_out: torch.Tensor,
+    q_eps: float,
+    kv_eps: float,
+) -> None:
+    rows = int(projected.shape[0])
+    if rows <= 0:
+        return
+    with torch.cuda.device(projected.device):
+        _glm54_dual_rms_norm_kernel[(rows, 2)](
+            projected,
+            q_weight,
+            kv_weight,
+            q_out,
+            kv_out,
+            int(projected.stride(0)),
+            int(q_out.stride(0)),
+            int(kv_out.stride(0)),
+            Q_EPS=float(q_eps),
+            KV_EPS=float(kv_eps),
+            Q_N=Q_LORA_RANK,
+            KV_N=KV_LORA_RANK,
+            num_warps=8,
+        )
+
+
+@_glm54_dual_rms_norm_op.register_fake
+def _glm54_dual_rms_norm_fake(
+    projected: torch.Tensor,
+    q_weight: torch.Tensor,
+    kv_weight: torch.Tensor,
+    q_out: torch.Tensor,
+    kv_out: torch.Tensor,
+    q_eps: float,
+    kv_eps: float,
+) -> None:
+    pass
+
+
+@triton.jit
+def _round_fp32_to_bf16_mla(value):
+    bits = value.to(tl.uint32, bitcast=True)
+    rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    rounded_bits = (bits + rounding_bias) & 0xFFFF0000
+    return rounded_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "num_heads",
+        "nope_row_stride",
+        "nope_head_stride",
+        "q_rope_row_stride",
+        "q_rope_head_stride",
+        "k_in_row_stride",
+        "abs_row_stride",
+        "abs_head_stride",
+        "k_out_row_stride",
+        "pos_axis_stride",
+        "pos_tok_stride",
+    ]
+)
+def _glm54_mrope_assemble_kernel(
+    nope_ptr,
+    q_rope_ptr,
+    k_in_ptr,
+    pos_ptr,
+    inv_freq_ptr,
+    abs_out_ptr,
+    k_out_ptr,
+    num_tokens,
+    num_heads,
+    nope_row_stride,
+    nope_head_stride,
+    q_rope_row_stride,
+    q_rope_head_stride,
+    k_in_row_stride,
+    abs_row_stride,
+    abs_head_stride,
+    k_out_row_stride,
+    pos_axis_stride,
+    pos_tok_stride,
+    NOPE_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    POSITION_AXES: tl.constexpr,
+    AXES_MASK: tl.constexpr,
+):
+    """Fused absorbed_query assembly (512 nope copy + 64 MRoPE) + k_pe MRoPE with pos<0 zeroing.
+
+    Matches b12x mrope.py interleaved BF16 arithmetic to 0 ULP while replacing
+    ``zeros(q_rope) + zeros(k_pe) + run_mrope + torch.cat`` with a single launch.
+    """
+    HALF: tl.constexpr = ROPE_DIM // 2
+    tok = tl.program_id(0)
+    by = tl.program_id(1)
+    if tok >= num_tokens:
+        return
+    tok64 = tok.to(tl.int64)
+    p = tl.arange(0, HALF)
+
+    # First copy the 512-dim nope slice for head blocks (independent of pos<0).
+    if by < num_heads:
+        h64 = by.to(tl.int64)
+        n_offs = tl.arange(0, NOPE_DIM)
+        nope_vals = tl.load(nope_ptr + tok64 * nope_row_stride + h64 * nope_head_stride + n_offs)
+        tl.store(abs_out_ptr + tok64 * abs_row_stride + h64 * abs_head_stride + n_offs, nope_vals)
+
+    # Check active position; zero rotary outputs when inactive (pos < 0).
+    if POSITION_AXES == 1:
+        pos0 = tl.load(pos_ptr + tok64 * pos_tok_stride).to(tl.int64)
+        inactive = pos0 < 0
+        pos = tl.full((HALF,), 0.0, tl.float32) + pos0.to(tl.float32)
+    else:
+        pos_t = tl.load(pos_ptr + tok64 * pos_tok_stride).to(tl.int64)
+        pos_h = tl.load(pos_ptr + pos_axis_stride + tok64 * pos_tok_stride).to(tl.int64)
+        pos_w = tl.load(pos_ptr + 2 * pos_axis_stride + tok64 * pos_tok_stride).to(tl.int64)
+        inactive = (pos_t < 0) | (pos_h < 0) | (pos_w < 0)
+        mask_u64 = tl.full((), AXES_MASK, tl.uint64)
+        axis = ((mask_u64 >> (2 * p).to(tl.uint64)) & tl.full((), 3, tl.uint64)).to(tl.int32)
+        pos = tl.where(
+            axis == 0,
+            pos_t.to(tl.float32),
+            tl.where(axis == 1, pos_h.to(tl.float32), pos_w.to(tl.float32)),
+        )
+
+    if inactive:
+        zeros = tl.zeros((HALF,), dtype=tl.bfloat16)
+        if by < num_heads:
+            h64 = by.to(tl.int64)
+            dst = abs_out_ptr + tok64 * abs_row_stride + h64 * abs_head_stride + NOPE_DIM
+            tl.store(dst + p, zeros)
+            tl.store(dst + HALF + p, zeros)
+        else:
+            dst = k_out_ptr + tok64 * k_out_row_stride
+            tl.store(dst + p, zeros)
+            tl.store(dst + HALF + p, zeros)
+        return
+
+    inv_f = tl.load(inv_freq_ptr + p).to(tl.float32)
+    angle = pos * inv_f
+    c = _round_fp32_to_bf16_mla(libdevice.cos(angle))
+    s = _round_fp32_to_bf16_mla(libdevice.sin(angle))
+
+    if by < num_heads:
+        h64 = by.to(tl.int64)
+        src = q_rope_ptr + tok64 * q_rope_row_stride + h64 * q_rope_head_stride
+        dst = abs_out_ptr + tok64 * abs_row_stride + h64 * abs_head_stride + NOPE_DIM
+    else:
+        src = k_in_ptr + tok64 * k_in_row_stride
+        dst = k_out_ptr + tok64 * k_out_row_stride
+
+    x0 = tl.load(src + 2 * p).to(tl.float32)
+    x1 = tl.load(src + 2 * p + 1).to(tl.float32)
+    y0 = _round_fp32_to_bf16_mla(
+        _round_fp32_to_bf16_mla(x0 * c) - _round_fp32_to_bf16_mla(x1 * s)
+    ).to(tl.bfloat16)
+    y1 = _round_fp32_to_bf16_mla(
+        _round_fp32_to_bf16_mla(x1 * c) + _round_fp32_to_bf16_mla(x0 * s)
+    ).to(tl.bfloat16)
+    tl.store(dst + p, y0)
+    tl.store(dst + HALF + p, y1)
+
+
+@torch.library.custom_op(
+    "flare::glm54_mrope_assemble",
+    mutates_args=("absorbed_out", "k_pe_out"),
+)
+def _glm54_mrope_assemble_op(
+    q_absorbed_nope: torch.Tensor,
+    q_rope_in: torch.Tensor,
+    k_pe_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    absorbed_out: torch.Tensor,
+    k_pe_out: torch.Tensor,
+    position_axes: int,
+    axes_mask_lo: int,
+    axes_mask_hi: int,
+) -> None:
+    num_tokens = int(q_absorbed_nope.shape[0])
+    num_heads = int(q_absorbed_nope.shape[1])
+    if num_tokens <= 0 or num_heads <= 0:
+        return
+    axes_mask = ((int(axes_mask_hi) & 0xFFFFFFFF) << 32) | (int(axes_mask_lo) & 0xFFFFFFFF)
+    pos_axis_stride = int(pos_ids.stride(0)) if position_axes == 3 else 0
+    pos_tok_stride = int(pos_ids.stride(1)) if position_axes == 3 else int(pos_ids.stride(0))
+    with torch.cuda.device(q_absorbed_nope.device):
+        _glm54_mrope_assemble_kernel[(num_tokens, num_heads + 1)](
+            q_absorbed_nope,
+            q_rope_in,
+            k_pe_in,
+            pos_ids,
+            inv_freq,
+            absorbed_out,
+            k_pe_out,
+            num_tokens,
+            num_heads,
+            int(q_absorbed_nope.stride(0)),
+            int(q_absorbed_nope.stride(1)),
+            int(q_rope_in.stride(0)),
+            int(q_rope_in.stride(1)),
+            int(k_pe_in.stride(0)),
+            int(absorbed_out.stride(0)),
+            int(absorbed_out.stride(1)),
+            int(k_pe_out.stride(0)),
+            pos_axis_stride,
+            pos_tok_stride,
+            NOPE_DIM=KV_LORA_RANK,
+            ROPE_DIM=QK_ROPE_HEAD_DIM,
+            POSITION_AXES=int(position_axes),
+            AXES_MASK=axes_mask,
+            num_warps=4,
+        )
+
+
+@_glm54_mrope_assemble_op.register_fake
+def _glm54_mrope_assemble_fake(
+    q_absorbed_nope: torch.Tensor,
+    q_rope_in: torch.Tensor,
+    k_pe_in: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+    absorbed_out: torch.Tensor,
+    k_pe_out: torch.Tensor,
+    position_axes: int,
+    axes_mask_lo: int,
+    axes_mask_hi: int,
+) -> None:
+    pass
+
+
+def _warmup_mla_fused_ops(
+    device: torch.device,
+    *,
+    position_axes: int,
+    axes_mask: int,
+    q_eps: float,
+    kv_eps: float,
+    pos_dtype: torch.dtype,
+) -> None:
+    proj = torch.zeros((1, QKV_A_WIDTH), dtype=torch.bfloat16, device=device)
+    q_w = torch.ones((Q_LORA_RANK,), dtype=torch.bfloat16, device=device)
+    kv_w = torch.ones((KV_LORA_RANK,), dtype=torch.bfloat16, device=device)
+    q_out = torch.zeros((1, Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+    kv_out = torch.zeros((1, KV_LORA_RANK), dtype=torch.bfloat16, device=device)
+    nope = torch.zeros((1, 8, KV_LORA_RANK), dtype=torch.bfloat16, device=device)
+    q_rope = torch.zeros((1, 8, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    k_in = torch.zeros((1, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    pos = torch.zeros((3, 1) if position_axes == 3 else (1,), dtype=pos_dtype, device=device)
+    inv_f = torch.ones((QK_ROPE_HEAD_DIM // 2,), dtype=torch.float32, device=device)
+    abs_out = torch.zeros((1, 8, ABSORBED_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    k_out = torch.zeros((1, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    pos_axis_stride = int(pos.stride(0)) if position_axes == 3 else 0
+    pos_tok_stride = int(pos.stride(1)) if position_axes == 3 else int(pos.stride(0))
+    with torch.cuda.device(device):
+        warmup_triton(
+            _glm54_dual_rms_norm_kernel,
+            (proj, q_w, kv_w, q_out, kv_out, int(proj.stride(0)), int(q_out.stride(0)), int(kv_out.stride(0))),
+            (1, 2),
+            Q_EPS=float(q_eps),
+            KV_EPS=float(kv_eps),
+            Q_N=Q_LORA_RANK,
+            KV_N=KV_LORA_RANK,
+            num_warps=8,
+        )
+        warmup_triton(
+            _glm54_mrope_assemble_kernel,
+            (
+                nope, q_rope, k_in, pos, inv_f, abs_out, k_out,
+                1, 8,
+                int(nope.stride(0)), int(nope.stride(1)),
+                int(q_rope.stride(0)), int(q_rope.stride(1)),
+                int(k_in.stride(0)),
+                int(abs_out.stride(0)), int(abs_out.stride(1)),
+                int(k_out.stride(0)),
+                pos_axis_stride, pos_tok_stride,
+            ),
+            (1, 9),
+            NOPE_DIM=KV_LORA_RANK,
+            ROPE_DIM=QK_ROPE_HEAD_DIM,
+            POSITION_AXES=int(position_axes),
+            AXES_MASK=int(axes_mask),
+            num_warps=4,
+        )
 
 
 def _output_width(weight) -> int:
@@ -103,6 +439,7 @@ class MLAScratch:
         *,
         page_tokens: int = PAGE_RECORDS,
         loop_swa_window: int = LOOP_SWA_WINDOW,
+        dcp_size: int = 1,
         has_indexer: bool = True,
         has_swa: bool = True,
         empty: bool = False,
@@ -117,7 +454,7 @@ class MLAScratch:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive block capacity, got {blocks!r}")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA scratch requires mode 'decode' or 'prefill', got {mode!r}")
-        _validate_blocks_per_page(page_tokens)
+        _validate_blocks_per_page(page_tokens // dcp_size)
 
         alloc = torch.empty if empty else torch.zeros
 
@@ -126,7 +463,9 @@ class MLAScratch:
 
         projected = buf(tokens, QKV_A_WIDTH)
         index = (
-            IndexScratch.allocate(tokens, blocks, mode, device, page_tokens=page_tokens, empty=empty)
+            IndexScratch.allocate(
+                tokens, blocks, mode, device, page_tokens=page_tokens, dcp_size=dcp_size, empty=empty
+            )
             if has_indexer
             else None
         )
@@ -136,7 +475,8 @@ class MLAScratch:
         selected_lengths = (
             index.selected_lengths if index is not None else buf(tokens, dtype=torch.int32)
         )
-        swa_selected_indices = buf(tokens, loop_swa_window, dtype=torch.int32) if has_swa else None
+        swa_width = DCP_SWA_EXTRA_WIDTH if (dcp_size > 1 and mode == "decode") else loop_swa_window
+        swa_selected_indices = buf(tokens, swa_width, dtype=torch.int32) if has_swa else None
         swa_selected_lengths = buf(tokens, dtype=torch.int32) if has_swa else None
         return cls(
             projected_input=projected,
@@ -307,6 +647,8 @@ class PreparedGlm54MLA:
         mrope_section: tuple[int, int, int] | None = None,
         rope_theta: float | None = None,
         inv_freq: torch.Tensor | None = None,
+        dcp=None,
+        extra_prefetch_weights: tuple[torch.Tensor, ...] = (),
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA mode must be 'decode' or 'prefill', got {mode!r}")
@@ -315,7 +657,8 @@ class PreparedGlm54MLA:
         if dual_bank and cache_only:
             raise ValueError("GLM-5.4 MLA cannot combine dual_bank=True with cache_only=True")
 
-        blocks_per_page = _validate_blocks_per_page(page_tokens)
+        dcp_size = 1 if dcp is None else int(dcp.dcp_size)
+        blocks_per_page = _validate_blocks_per_page(page_tokens // dcp_size)
         rows, heads = int(scratch.query.shape[0]), int(scratch.query.shape[1])
         device = source.device
         if heads not in SUPPORTED_LOCAL_HEADS:
@@ -389,6 +732,8 @@ class PreparedGlm54MLA:
         )
 
         self.module = module
+        self.dcp = dcp
+        self.dcp_size = dcp_size
         self.state = state
         self.cache = state.cache
         self.extra_cache: torch.Tensor | None = state.loop.cache if dual_bank else None
@@ -455,12 +800,31 @@ class PreparedGlm54MLA:
 
         self.projections: dict[str, object] = {}
         qkv_a_weight = weights["qkv_a_proj"]
-        if _output_width(qkv_a_weight) != QKV_A_WIDTH:
-            raise ValueError(f"GLM-5.4 qkv_a_proj requires output width {QKV_A_WIDTH}, got {_output_width(qkv_a_weight)}")
+        qkv_a_width = _output_width(qkv_a_weight)
+        if qkv_a_width not in (QKV_A_WIDTH, QKV_A_WK_WIDTH):
+            raise ValueError(
+                f"GLM-5.4 qkv_a_proj requires output width {QKV_A_WIDTH} or {QKV_A_WK_WIDTH}, got {qkv_a_width}"
+            )
+        self._qkv_a_includes_wk = qkv_a_width == QKV_A_WK_WIDTH
+        self._mrope_axes_mask = pack_mrope_axes_mask(resolved_section) if position_axes == 3 else 0
+        if not cache_only:
+            _warmup_mla_fused_ops(
+                device,
+                position_axes=position_axes,
+                axes_mask=self._mrope_axes_mask,
+                q_eps=self.q_a_eps,
+                kv_eps=self.kv_a_eps,
+                pos_dtype=pos_tensor.dtype,
+            )
+        qkv_a_out_ex = (
+            torch.zeros((rows, QKV_A_WK_WIDTH), dtype=torch.bfloat16, device=device)
+            if self._qkv_a_includes_wk
+            else scratch.projected_input
+        )
         self.projections["qkv_a_proj"] = prepare_projection(
             source,
             qkv_a_weight,
-            scratch.projected_input,
+            qkv_a_out_ex,
             session=session,
             name=f"{name}.qkv_a_proj",
             workspace=workspace,
@@ -508,14 +872,18 @@ class PreparedGlm54MLA:
                     if scratch.index is not None
                     else torch.zeros((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device)
                 )
-                self._absorb_key_projection = prepare_projection(
-                    source,
-                    weights["indexer.wk"],
-                    key_buf,
-                    session=session,
-                    name=f"{name}.indexer.wk",
-                    workspace=workspace,
-                    activation_mode="auto",
+                self._absorb_key_projection = (
+                    None
+                    if self._qkv_a_includes_wk
+                    else prepare_projection(
+                        source,
+                        weights["indexer.wk"],
+                        key_buf,
+                        session=session,
+                        name=f"{name}.indexer.wk",
+                        workspace=workspace,
+                        activation_mode="auto",
+                    )
                 )
                 self._absorb_k_norm_weight = k_norm_weight
                 self._absorb_k_norm_bias = k_norm_bias
@@ -566,6 +934,55 @@ class PreparedGlm54MLA:
             )
         if _output_width(o_weight) != HIDDEN_SIZE:
             raise ValueError(f"GLM-5.4 o_proj requires output width {HIDDEN_SIZE}, got {_output_width(o_weight)}")
+        def _prefetch_tensors(weight_obj) -> tuple[torch.Tensor, ...]:
+            """Return original contiguous weight tensors directly (no uint8 view pollution)."""
+            if isinstance(weight_obj, torch.Tensor) and weight_obj.is_contiguous():
+                return (weight_obj,)
+            inner = getattr(weight_obj, "weight", None)
+            vals = getattr(inner, "values", None)
+            if isinstance(vals, torch.Tensor) and vals.is_contiguous():
+                return (vals,)
+            parts = getattr(weight_obj, "parts", None)
+            if parts is not None:
+                out_views: list[torch.Tensor] = []
+                for p in parts:
+                    out_views.extend(_prefetch_tensors(p))
+                return tuple(out_views)
+            return ()
+
+        kv_b = weights["kv_b_proj"]
+        if not isinstance(kv_b, torch.Tensor) or kv_b.dtype != torch.bfloat16 or kv_b.device != device:
+            raise ValueError("GLM-5.4 absorbed kv_b_proj must be a BF16 tensor on the MLA device")
+        kv_head_width = QK_NOPE_HEAD_DIM + V_HEAD_DIM
+        if kv_b.shape == (heads * kv_head_width, KV_LORA_RANK):
+            kv_b = kv_b.view(heads, kv_head_width, KV_LORA_RANK)
+        elif kv_b.shape != (heads, kv_head_width, KV_LORA_RANK):
+            raise ValueError(
+                f"GLM-5.4 kv_b_proj must have shape ({heads}, {kv_head_width}, {KV_LORA_RANK}), "
+                f"got {tuple(kv_b.shape)}"
+            )
+        self.absorb_weights = kv_b[:, :QK_NOPE_HEAD_DIM, :]
+        self.expand_weights = kv_b[:, QK_NOPE_HEAD_DIM:, :]
+        o_pf = _prefetch_tensors(o_weight) if (self.dcp is not None and mode == "decode") else ()
+        self._o_proj_prefetch_u8: torch.Tensor | None = o_pf[0] if o_pf else None
+        extra_pf: list[torch.Tensor] = []
+        if self.dcp is not None and mode == "decode":
+            extra_pf.extend(o_pf[1:])
+            for w in extra_prefetch_weights:
+                extra_pf.extend(_prefetch_tensors(w))
+        self._extra_prefetch_u8: tuple[torch.Tensor, ...] = tuple(extra_pf)
+        self.pdl_kv_b_v: PreparedPdlKvBv | None = (
+            PreparedPdlKvBv(max_rows=rows, device=device)
+            if (self.dcp is not None and mode == "decode" and rows <= 128)
+            else None
+        )
+        self._aux_stream_handle: int = (
+            int(workspace.auxiliary_stream.cuda_stream)
+            if (self.dcp is not None and mode == "decode" and getattr(workspace, "overlap", False))
+            else 0
+        )
+        self._overlap_qag: bool = self._aux_stream_handle != 0
+
         self.projections["q_b_proj"] = prepare_projection(
             scratch.query_residual,
             q_b_weight,
@@ -584,20 +1001,6 @@ class PreparedGlm54MLA:
             workspace=workspace,
             activation_mode=_projection_activation_mode(o_weight),
         )
-
-        kv_b = weights["kv_b_proj"]
-        if not isinstance(kv_b, torch.Tensor) or kv_b.dtype != torch.bfloat16 or kv_b.device != device:
-            raise ValueError("GLM-5.4 absorbed kv_b_proj must be a BF16 tensor on the MLA device")
-        kv_head_width = QK_NOPE_HEAD_DIM + V_HEAD_DIM
-        if kv_b.shape == (heads * kv_head_width, KV_LORA_RANK):
-            kv_b = kv_b.view(heads, kv_head_width, KV_LORA_RANK)
-        elif kv_b.shape != (heads, kv_head_width, KV_LORA_RANK):
-            raise ValueError(
-                f"GLM-5.4 kv_b_proj must have shape ({heads}, {kv_head_width}, {KV_LORA_RANK}), "
-                f"got {tuple(kv_b.shape)}"
-            )
-        self.absorb_weights = kv_b[:, :QK_NOPE_HEAD_DIM, :]
-        self.expand_weights = kv_b[:, QK_NOPE_HEAD_DIM:, :]
         self.query_absorption = BatchedUnquantizedProjection(
             scratch.query.reshape(-1)[: heads * rows * QK_NOPE_HEAD_DIM].view(heads, rows, QK_NOPE_HEAD_DIM),
             self.absorb_weights,
@@ -637,6 +1040,8 @@ class PreparedGlm54MLA:
                 mrope_section=resolved_section,
                 rope_theta=resolved_theta,
                 inv_freq=self.inv_freq,
+                skip_key_projection=self._qkv_a_includes_wk,
+                dcp=self.dcp,
             )
 
         self.attention, self.swa_slot_builder = self._init_attention(
@@ -664,12 +1069,66 @@ class PreparedGlm54MLA:
         swa_slot_builder: PreparedSwaSlotBuilder | None,
         max_cache_pages: int | None,
     ) -> tuple[PreparedSparseMLA, PreparedSwaSlotBuilder | None]:
-        max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
+        dcp_decode = self.dcp is not None and self.mode == "decode"
+        dcp_prefill = self.dcp is not None and self.mode == "prefill"
+        if dcp_prefill:
+            from ignition.preparation.examples import declaration_tensor
+
+            linear_pages = self.dcp.max_superpages * self.dcp_size
+            max_kv_rows = linear_pages * PAGE_RECORDS
+            attn_cache = declaration_tensor(
+                self.dcp.examples,
+                "glm54_dcp_linear_latent_ex",
+                (linear_pages, PAGE_RECORDS, LATENT_RECORD_BYTES),
+                torch.uint8,
+                self.device,
+            )
+            attn_heads = self.heads
+            attn_q = scratch.absorbed_query
+            attn_out = scratch.attended
+            attn_lse = None
+            return_lse = False
+        elif dcp_decode:
+            from ignition.preparation.examples import declaration_tensor
+
+            max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
+            attn_cache = state.cache
+            attn_heads = NUM_HEADS
+            attn_q = declaration_tensor(
+                self.dcp.examples,
+                f"glm54_dcp_q64_r{self.rows}",
+                (self.rows, NUM_HEADS, ABSORBED_HEAD_DIM),
+                torch.bfloat16,
+                self.device,
+            )
+            attn_out = declaration_tensor(
+                self.dcp.examples,
+                f"glm54_dcp_o64_r{self.rows}",
+                (self.rows, NUM_HEADS, KV_LORA_RANK),
+                torch.bfloat16,
+                self.device,
+            )
+            attn_lse = declaration_tensor(
+                self.dcp.examples,
+                f"glm54_dcp_lse64_r{self.rows}",
+                (self.rows, NUM_HEADS),
+                torch.float32,
+                self.device,
+            )
+            return_lse = True
+        else:
+            max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
+            attn_cache = state.cache
+            attn_heads = self.heads
+            attn_q = scratch.absorbed_query
+            attn_out = scratch.attended
+            attn_lse = None
+            return_lse = False
         sparse_mode = "decode" if self.mode == "decode" else "extend"
         if not dual_bank:
             caps = sparse_mla.Caps(
                 device=self.device,
-                num_q_heads=self.heads,
+                num_q_heads=attn_heads,
                 max_q_rows=self.rows,
                 max_width=INDEX_TOPK,
                 softmax_scale=self.module.scaling,
@@ -683,28 +1142,32 @@ class PreparedGlm54MLA:
                 cache_record_bytes=LATENT_RECORD_BYTES,
                 has_extra_cache=False,
                 mode=sparse_mode,
+                return_lse=return_lse,
+                lse_scale="base2",
             )
             attention = PreparedSparseMLA(
-                scratch.absorbed_query,
-                state.cache,
+                attn_q,
+                attn_cache,
                 scratch.selected_indices,
                 scratch.visible,
                 scratch.selected_lengths,
-                scratch.attended,
+                attn_out,
                 caps=caps,
                 session=session,
                 name=f"{name}.attention",
                 workspace=workspace,
+                lse=attn_lse,
             )
             return attention, None
 
         assert state.loop is not None
         assert scratch.swa_selected_indices is not None and scratch.swa_selected_lengths is not None
         window_tokens = int(state.loop.window_tokens)
+        extra_width = DCP_SWA_EXTRA_WIDTH if dcp_decode else window_tokens
         extra_page_size = self._extra_page_size
         caps = sparse_mla.Caps(
             device=self.device,
-            num_q_heads=self.heads,
+            num_q_heads=attn_heads,
             max_q_rows=self.rows,
             max_width=INDEX_TOPK,
             softmax_scale=self.module.scaling,
@@ -717,25 +1180,30 @@ class PreparedGlm54MLA:
             model_type=sparse_mla.ModelType.GLM_NSA,
             cache_record_bytes=LATENT_RECORD_BYTES,
             has_extra_cache=True,
-            max_extra_width=window_tokens,
+            max_extra_width=extra_width,
             extra_page_size=extra_page_size,
             mode=sparse_mode,
+            return_lse=return_lse,
+            lse_scale="base2",
         )
         attention = PreparedSparseMLA(
-            scratch.absorbed_query,
-            state.cache,
+            attn_q,
+            attn_cache,
             scratch.selected_indices,
             scratch.visible,
             scratch.selected_lengths,
-            scratch.attended,
+            attn_out,
             caps=caps,
             session=session,
             name=f"{name}.attention",
             workspace=workspace,
+            lse=attn_lse,
             extra_cache=state.loop.cache,
             extra_selected=scratch.swa_selected_indices,
             extra_selected_lengths=scratch.swa_selected_lengths,
         )
+        if dcp_decode:
+            return attention, None
         builder = (
             swa_slot_builder
             if swa_slot_builder is not None
@@ -800,6 +1268,8 @@ class PreparedGlm54MLA:
 
         view = object.__new__(PreparedGlm54MLA)
         view.module = self.module
+        view.dcp = self.dcp
+        view.dcp_size = self.dcp_size
         view.state = self.state
         view.cache = self.state.cache
         view.extra_cache = self.state.loop.cache
@@ -826,11 +1296,18 @@ class PreparedGlm54MLA:
         view.kv_a_eps = self.kv_a_eps
         view.inv_freq = self.inv_freq
         view.mrope_plan = self.mrope_plan
+        view._qkv_a_includes_wk = self._qkv_a_includes_wk
+        view._mrope_axes_mask = self._mrope_axes_mask
         view.projections = self.projections
         view.absorb_weights = self.absorb_weights
         view.expand_weights = self.expand_weights
         view.query_absorption = self.query_absorption
         view.value_expansion = self.value_expansion
+        view.pdl_kv_b_v = self.pdl_kv_b_v
+        view._o_proj_prefetch_u8 = self._o_proj_prefetch_u8
+        view._extra_prefetch_u8 = self._extra_prefetch_u8
+        view._aux_stream_handle = self._aux_stream_handle
+        view._overlap_qag = self._overlap_qag
         view.indexer = None
         view._absorb_key_projection = None
         view._absorb_key_plan = None
@@ -869,7 +1346,7 @@ class PreparedGlm54MLA:
         self.cache = cache
         if not self.dual_bank:
             self.writer.rebind_cache(cache)
-        if self.attention is not None:
+        if self.attention is not None and not (self.dcp is not None and self.mode == "prefill"):
             self.attention.rebind_cache(cache)
 
     def rebind_extra_cache(self, extra_cache: torch.Tensor) -> None:
@@ -942,7 +1419,7 @@ class PreparedGlm54MLA:
             k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=source.device)
             run_mrope(
                 self.mrope_plan,
-                projected[:, Q_LORA_RANK + KV_LORA_RANK :],
+                projected[:, Q_LORA_RANK + KV_LORA_RANK : QKV_A_WIDTH],
                 None,
                 pos_ids,
                 self.inv_freq,
@@ -950,9 +1427,17 @@ class PreparedGlm54MLA:
             )
             self.writer(latent, k_pe, slots)
             if self.indexer is not None:
-                self.indexer.write_keys(source, metadata)
-            elif self._absorb_key_projection is not None and self._absorb_key_plan is not None:
-                k_proj = self._absorb_key_projection(source)
+                self.indexer.write_keys(
+                    source,
+                    metadata,
+                    precomputed_key=(projected[:, QKV_A_WIDTH:] if self._qkv_a_includes_wk else None),
+                )
+            elif self._absorb_key_plan is not None:
+                k_proj = (
+                    projected[:, QKV_A_WIDTH:]
+                    if self._qkv_a_includes_wk
+                    else self._absorb_key_projection(source)
+                )
                 glm_unpooled.write_unpooled_keys(
                     k_proj,
                     self._absorb_k_norm_weight,
@@ -970,8 +1455,8 @@ class PreparedGlm54MLA:
         if s is None:
             raise RuntimeError("bound PreparedGlm54MLA requires active MLAScratch")
         projected = self.projections["qkv_a_proj"](source)
-        if projected is not s.projected_input:
-            s.projected_input.copy_(projected)
+        if projected[:, :QKV_A_WIDTH] is not s.projected_input:
+            s.projected_input.copy_(projected[:, :QKV_A_WIDTH])
         rms_norm(
             s.latent_input,
             self.kv_a_layernorm_weight,
@@ -990,9 +1475,17 @@ class PreparedGlm54MLA:
         )
         self.writer(s.latent, s.k_pe, slots)
         if self.indexer is not None:
-            self.indexer.write_keys(source, metadata)
-        elif self._absorb_key_projection is not None and self._absorb_key_plan is not None:
-            k_proj = self._absorb_key_projection(source)
+            self.indexer.write_keys(
+                source,
+                metadata,
+                precomputed_key=(projected[:, QKV_A_WIDTH:] if self._qkv_a_includes_wk else None),
+            )
+        elif self._absorb_key_plan is not None:
+            k_proj = (
+                projected[:, QKV_A_WIDTH:]
+                if self._qkv_a_includes_wk
+                else self._absorb_key_projection(source)
+            )
             glm_unpooled.write_unpooled_keys(
                 k_proj,
                 self._absorb_k_norm_weight,
@@ -1017,6 +1510,9 @@ class PreparedGlm54MLA:
         reuse_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         extra_cache: torch.Tensor | None = None,
         extra_slots: torch.Tensor | None = None,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             source,
@@ -1028,6 +1524,9 @@ class PreparedGlm54MLA:
             reuse_topk=reuse_topk,
             extra_cache=extra_cache,
             extra_slots=extra_slots,
+            linear_latent_cache=linear_latent_cache,
+            linear_index_cache=linear_index_cache,
+            dcp_visible=dcp_visible,
         )
 
     def forward(
@@ -1042,6 +1541,9 @@ class PreparedGlm54MLA:
         reuse_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         extra_cache: torch.Tensor | None = None,
         extra_slots: torch.Tensor | None = None,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
@@ -1063,47 +1565,177 @@ class PreparedGlm54MLA:
         if self._functional:
             projected = self.projections["qkv_a_proj"](source)
             query_residual = torch.empty((rows, Q_LORA_RANK), dtype=torch.bfloat16, device=device)
-            rms_norm(
-                projected[:, :Q_LORA_RANK],
-                self.q_a_layernorm_weight,
-                query_residual,
-                self.q_a_eps,
-                round_before_weight=True,
-            )
             latent = torch.empty((rows, KV_LORA_RANK), dtype=torch.bfloat16, device=device)
-            rms_norm(
-                projected[:, Q_LORA_RANK : Q_LORA_RANK + KV_LORA_RANK],
+            _glm54_dual_rms_norm_op(
+                projected,
+                self.q_a_layernorm_weight,
                 self.kv_a_layernorm_weight,
+                query_residual,
                 latent,
+                self.q_a_eps,
                 self.kv_a_eps,
-                round_before_weight=True,
             )
             query = self.projections["q_b_proj"](query_residual).view(rows, self.heads, QK_HEAD_DIM)
             # Contiguous [heads, rows, 192] avoids cuBLAS 13.2 strided-BMM segment-end overread on SM120.
             q_absorbed_nope = self.query_absorption(
                 query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
             ).transpose(0, 1)
-            # Zero rotary destinations so inactive rows (negative positions) remain finite
-            # and custom-op outputs remain whole contiguous tensors under torch.compile.
-            q_rope = torch.zeros((rows, self.heads, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
-            k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
-            run_mrope(
-                self.mrope_plan,
+            # Single fused Triton launch copies nope[512] + rotates q_rope[64] & k_pe[64]
+            # and zeros inactive rows (pos < 0), eliminating zeros() + run_mrope + torch.cat.
+            absorbed_query = torch.empty((rows, self.heads, ABSORBED_HEAD_DIM), dtype=torch.bfloat16, device=device)
+            k_pe = torch.empty((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
+            _glm54_mrope_assemble_op(
+                q_absorbed_nope,
                 query[:, :, QK_NOPE_HEAD_DIM:],
-                projected[:, Q_LORA_RANK + KV_LORA_RANK :],
+                projected[:, Q_LORA_RANK + KV_LORA_RANK : QKV_A_WIDTH],
                 pos_ids,
                 self.inv_freq,
-                q_out=q_rope,
-                k_out=k_pe,
+                absorbed_query,
+                k_pe,
+                self.position_axes,
+                self._mrope_axes_mask & 0xFFFFFFFF,
+                (self._mrope_axes_mask >> 32) & 0xFFFFFFFF,
             )
-            absorbed_query = torch.cat((q_absorbed_nope, q_rope), dim=-1)
 
             resolved_extra_cache = self.extra_cache if extra_cache is None else extra_cache
+            if self.dcp is not None and self.mode == "decode":
+                from hyperflare_recipes.components.collectives import order_barrier
+
+                # Pure DCP=9 Decode:
+                #   1. Launch 64-head Query AllGather on the auxiliary stream right after
+                #      mrope assembly so it overlaps KV writes (and indexer compute on
+                #      full-indexer layers).
+                #   2. Fuse SparseMLA and DcpAllToAll LSE reduce-scatter without intermediate copies.
+                #   3. Run register-preloaded W_v BMM with inline TMA o_proj L2 prefetch.
+                visible = (
+                    dcp_visible
+                    if dcp_visible is not None
+                    else compute_dcp_local_visible(
+                        metadata.positions,
+                        dcp_rank=self.dcp.rank_tensor,
+                        dcp_size=self.dcp_size,
+                    )
+                )
+                q_ag_pf = None
+                pending_q = None
+                if self._overlap_qag:
+                    pending_q = self.dcp.head_exchange.start_q_ag(
+                        absorbed_query,
+                        stream_handle=self._aux_stream_handle,
+                        prefetch_weight=q_ag_pf,
+                    )
+                    order_barrier(latent, [pending_q[2]])
+
+                if self.dual_bank:
+                    slots = metadata.swa_token_slots if extra_slots is None else extra_slots
+                    self.writer(latent, k_pe, slots, cache=resolved_extra_cache)
+                else:
+                    self.writer(latent, k_pe, metadata.token_slots)
+
+                if self.dual_bank:
+                    if prev_topk_indices is None or prev_selected_lengths is None:
+                        raise ValueError("dual-bank GLM-5.4 MLA requires cycle-0 top-k")
+                    topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    if swa_selected_indices is None or swa_selected_lengths is None:
+                        raise ValueError("DCP=9 dual-bank decode requires pre-filtered SWA indices")
+                    swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
+                    # Include resolved_extra_cache so FX schedules writer BEFORE finish_q_ag join!
+                    join_deps = (
+                        (latent, k_pe, resolved_extra_cache)
+                        if resolved_extra_cache is not None
+                        else (latent, k_pe)
+                    )
+                    gathered_q = (
+                        Dcp9HeadExchange.finish_q_ag(pending_q, join_deps)
+                        if pending_q is not None
+                        else self.dcp.head_exchange.q_ag(absorbed_query, prefetch_weight=q_ag_pf)
+                    )
+                elif self.indexer is not None and reuse_topk is None:
+                    pre_k = projected[:, QKV_A_WIDTH:] if self._qkv_a_includes_wk else None
+                    if pending_q is not None:
+                        order_barrier(query_residual, [pending_q[2]])
+                        local_ids, local_scores = self.indexer.score_local_dcp(
+                            source,
+                            query_residual,
+                            metadata,
+                            precomputed_key=pre_k,
+                            dcp_visible=visible,
+                        )
+                        topk_indices, selected_lengths = self.indexer.merge_dcp(
+                            local_ids, local_scores, metadata
+                        )
+                        gathered_q = Dcp9HeadExchange.finish_q_ag(
+                            pending_q, (topk_indices, selected_lengths, self.cache)
+                        )
+                    else:
+                        gathered_q = self.dcp.head_exchange.q_ag(absorbed_query, prefetch_weight=q_ag_pf)
+                        local_ids, local_scores = self.indexer.score_local_dcp(
+                            source,
+                            query_residual,
+                            metadata,
+                            precomputed_key=pre_k,
+                            dcp_visible=visible,
+                        )
+                        topk_indices, selected_lengths = self.indexer.merge_dcp(
+                            local_ids, local_scores, metadata, dependencies=(gathered_q,)
+                        )
+                    swa_indices = swa_lengths = None
+                else:
+                    if prev_topk_indices is None or prev_selected_lengths is None:
+                        raise ValueError("shared-indexer GLM-5.4 MLA requires cycle-0 top-k")
+                    topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    gathered_q = (
+                        Dcp9HeadExchange.finish_q_ag(pending_q, (latent, k_pe, self.cache))
+                        if pending_q is not None
+                        else self.dcp.head_exchange.q_ag(absorbed_query, prefetch_weight=q_ag_pf)
+                    )
+                    swa_indices = swa_lengths = None
+
+                assert self.attention is not None and self.value_expansion is not None
+                if self.dual_bank:
+                    attended = self.dcp.head_exchange.attend_and_lse_reduce_scatter(
+                        self.attention,
+                        gathered_q,
+                        topk_indices,
+                        visible,
+                        selected_lengths,
+                        cache=self.cache,
+                        extra_cache=resolved_extra_cache,
+                        extra_selected=swa_indices,
+                        extra_selected_lengths=swa_lengths,
+                        natural_log=False,
+                    )
+                else:
+                    attended = self.dcp.head_exchange.attend_and_lse_reduce_scatter(
+                        self.attention,
+                        gathered_q,
+                        topk_indices,
+                        visible,
+                        selected_lengths,
+                        cache=self.cache,
+                        natural_log=False,
+                    )
+                if self.pdl_kv_b_v is not None:
+                    expanded = self.pdl_kv_b_v(
+                        attended,
+                        self.expand_weights,
+                        prefetch_weight=self._o_proj_prefetch_u8,
+                        prefetch_extra=self._extra_prefetch_u8,
+                    )
+                else:
+                    expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
+                output = self.projections["o_proj"](expanded.reshape(rows, self.heads * V_HEAD_DIM))
+                return output, topk_indices, selected_lengths
+
             if self.dual_bank:
                 slots = metadata.swa_token_slots if extra_slots is None else extra_slots
                 self.writer(latent, k_pe, slots, cache=resolved_extra_cache)
             else:
                 self.writer(latent, k_pe, metadata.token_slots)
+                if self.dcp is not None and self.mode == "prefill":
+                    if linear_latent_cache is None:
+                        raise RuntimeError("DCP prefill MLA requires linear_latent_cache slab")
+                    self.writer(latent, k_pe, metadata.positions, cache=linear_latent_cache)
 
             if self.dual_bank:
                 if prev_topk_indices is None or prev_selected_lengths is None:
@@ -1119,7 +1751,13 @@ class PreparedGlm54MLA:
                 else:
                     swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
             elif self.indexer is not None and reuse_topk is None:
-                topk_indices, selected_lengths = self.indexer(source, query_residual, metadata)
+                topk_indices, selected_lengths = self.indexer(
+                    source,
+                    query_residual,
+                    metadata,
+                    precomputed_key=(projected[:, QKV_A_WIDTH:] if self._qkv_a_includes_wk else None),
+                    linear_index_cache=linear_index_cache,
+                )
                 swa_indices = swa_lengths = None
             else:
                 if prev_topk_indices is None or prev_selected_lengths is None:
@@ -1130,6 +1768,11 @@ class PreparedGlm54MLA:
                 swa_indices = swa_lengths = None
 
             visible = (metadata.positions + 1).clamp_min(0).to(torch.int32)
+            resolved_main_cache = (
+                linear_latent_cache
+                if (self.dcp is not None and self.mode == "prefill")
+                else self.cache
+            )
             assert self.attention is not None and self.value_expansion is not None
             if self.attention.output is None and not self.attention.return_lse:
                 if self.dual_bank:
@@ -1139,7 +1782,7 @@ class PreparedGlm54MLA:
                         visible,
                         selected_lengths,
                         self.value_expansion.weight,
-                        cache=self.cache,
+                        cache=resolved_main_cache,
                         extra_cache=resolved_extra_cache,
                         extra_selected=swa_indices,
                         extra_selected_lengths=swa_lengths,
@@ -1151,7 +1794,7 @@ class PreparedGlm54MLA:
                         visible,
                         selected_lengths,
                         self.value_expansion.weight,
-                        cache=self.cache,
+                        cache=resolved_main_cache,
                     )
             else:
                 if self.dual_bank:
@@ -1160,7 +1803,7 @@ class PreparedGlm54MLA:
                         topk_indices,
                         visible,
                         selected_lengths,
-                        cache=self.cache,
+                        cache=resolved_main_cache,
                         extra_cache=resolved_extra_cache,
                         extra_selected=swa_indices,
                         extra_selected_lengths=swa_lengths,
@@ -1171,7 +1814,7 @@ class PreparedGlm54MLA:
                         topk_indices,
                         visible,
                         selected_lengths,
-                        cache=self.cache,
+                        cache=resolved_main_cache,
                     )
                 expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
 
@@ -1179,27 +1822,24 @@ class PreparedGlm54MLA:
             return output, topk_indices, selected_lengths
 
         # Bound (non-functional) execution writes into caller-owned MLAScratch.
+        if self.dcp is not None:
+            raise RuntimeError("DCP-enabled PreparedGlm54MLA requires functional(session=...) before execution")
         if extra_cache is not None:
             raise ValueError("bound PreparedGlm54MLA does not support per-call extra_cache override; call functional()")
         s = self.scratch
         if s is None:
             raise RuntimeError("bound PreparedGlm54MLA requires active MLAScratch")
         projected = self.projections["qkv_a_proj"](source)
-        if projected is not s.projected_input:
-            s.projected_input.copy_(projected)
-        rms_norm(
-            s.query_input,
+        if projected[:, :QKV_A_WIDTH] is not s.projected_input:
+            s.projected_input.copy_(projected[:, :QKV_A_WIDTH])
+        _glm54_dual_rms_norm_op(
+            s.projected_input,
             self.q_a_layernorm_weight,
-            s.query_residual,
-            self.q_a_eps,
-            round_before_weight=True,
-        )
-        rms_norm(
-            s.latent_input,
             self.kv_a_layernorm_weight,
+            s.query_residual,
             s.latent,
+            self.q_a_eps,
             self.kv_a_eps,
-            round_before_weight=True,
         )
         q_flat = self.projections["q_b_proj"](s.query_residual)
         if q_flat.data_ptr() != s.query.data_ptr():
@@ -1207,17 +1847,17 @@ class PreparedGlm54MLA:
         q_abs_nope = self.query_absorption(
             s.query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
         ).transpose(0, 1)
-        s.absorbed_query[:, :, :KV_LORA_RANK].copy_(q_abs_nope)
-        s.absorbed_query[:, :, KV_LORA_RANK:].zero_()
-        s.k_pe.zero_()
-        run_mrope(
-            self.mrope_plan,
+        _glm54_mrope_assemble_op(
+            q_abs_nope,
             s.query[:, :, QK_NOPE_HEAD_DIM:],
             s.k_pe_input,
             pos_ids,
             self.inv_freq,
-            q_out=s.absorbed_query[:, :, KV_LORA_RANK:],
-            k_out=s.k_pe,
+            s.absorbed_query,
+            s.k_pe,
+            self.position_axes,
+            self._mrope_axes_mask & 0xFFFFFFFF,
+            (self._mrope_axes_mask >> 32) & 0xFFFFFFFF,
         )
 
         if self.dual_bank:
@@ -1250,7 +1890,13 @@ class PreparedGlm54MLA:
                 if swa_selected_lengths is not s.swa_selected_lengths:
                     s.swa_selected_lengths.copy_(swa_selected_lengths)
         elif self.indexer is not None and reuse_topk is None:
-            topk_indices, selected_lengths = self.indexer(source, s.query_residual, metadata, s.index)
+            topk_indices, selected_lengths = self.indexer(
+                source,
+                s.query_residual,
+                metadata,
+                s.index,
+                precomputed_key=(projected[:, QKV_A_WIDTH:] if self._qkv_a_includes_wk else None),
+            )
             if topk_indices is not s.selected_indices:
                 s.selected_indices.copy_(topk_indices)
             if selected_lengths is not s.selected_lengths:

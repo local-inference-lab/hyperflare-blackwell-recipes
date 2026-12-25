@@ -32,6 +32,12 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 
+from .parallel import (
+    local_attention_heads,
+    local_dense_intermediate,
+    local_moe_intermediate,
+)
+
 # GLM-5.4 text and vision geometry constants kept free of PyTorch imports.
 _VOCAB_SIZE = 154_880
 _HIDDEN_SIZE = 6_144
@@ -67,6 +73,9 @@ _LOOP_SWA_PAGE_BYTES = _NUM_LOOP_LAYERS * _LATENT_PAGE_BYTES  # 1,175,552
 # (replicated 64-token pages; each loop layer holds a full 128-record ring in state_pool).
 _PLAIN_STATE_ROW_BYTES = 5_816_064
 _MTP_STATE_ROW_BYTES = 5_917_184
+_DFLASH_STATE_ROW_BYTES_TP9 = 5 * 2 * 2048 * 2 * 64 * 2  # 5,242,880 B TP9 pure BF16 2-KV rings
+_DFLASH_WEIGHT_BYTES_TP9 = 811_190_768  # 0.76 GiB TP9 sharded BF16 GLM-5.4-DFlash2
+_VISION_TP9_BYTES = 290_000_000  # ~0.27 GiB per rank with TP9 sharded blocks + merger
 
 # Fixed VisionInputs upload buffers (32,768 patches) and per-slot 8,192-vector BF16 feature arenas.
 _VISION_INPUT_BYTES = 32_768 * 1_176 * 4 + 32_768 * 2 * 8 + 24
@@ -165,8 +174,8 @@ def _nvfp4_draft_head_bytes(world_size: int) -> int:
 
 
 def _expert_scale_scratch_bytes(world_size: int) -> int:
-    """Shared 1-layer NVFP4 CSF scale-expansion workspace per rank (144 MiB at TP4, 72 MiB at TP8)."""
-    local = _MOE_INTERMEDIATE_SIZE // world_size
+    """Shared 1-layer NVFP4 CSF scale-expansion workspace per rank (144 MiB at TP4, 72 MiB at TP8/TP9)."""
+    local = local_moe_intermediate(world_size, _MOE_INTERMEDIATE_SIZE)
     w13_rows = (2 * local + 127) // 128 * 128
     w2_cols = (local // 16 + 3) // 4 * 4
     return _NUM_EXPERTS * w13_rows * (_HIDDEN_SIZE // 16) + _NUM_EXPERTS * _HIDDEN_SIZE * w2_cols
@@ -358,6 +367,18 @@ class Glm54Parameters(RecipeParameters):
         help="store cycle-1 SWA=128 loop-layer caches in paged KV pools instead of fixed per-request rings",
         status_label=lambda v: "paged cycle-1 SWA" if v else None,
     )
+    dflash_draft: str | None = param(
+        None,
+        flag="--dflash-draft",
+        group="advanced options",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        manifest_key="speculation.dflash_draft",
+        dict_key="dflash_draft",
+        requires_speculation=True,
+        default_label="none (use MTP-78)",
+        help="local path to a GLM-5.4 DFlash2 draft checkpoint (replicated TP1 body + shared TP9 head)",
+        in_dict=False,
+    )
 
     def __post_init__(self):
         if type(self.compress_expert_scales) is not bool:
@@ -377,6 +398,7 @@ class Glm54Parameters(RecipeParameters):
             draft_quantization=self.draft_quantization.reset_speculation_fields(),
             draft_expert_quantization=None,
             draft_projection_quantization=None,
+            dflash_draft=None,
         )
 
     def validate(self, context: ParameterContext) -> None:
@@ -393,9 +415,46 @@ class Glm54Parameters(RecipeParameters):
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
+        world_size = context.world_size or 1
+        dcp_size = 9 if world_size == 9 else 1
+        if dcp_size > 1:
+            if self.paged_swa:
+                raise UsageError("--paged-swa is not supported with TP=9 Pure DCP=9 (use fixed 128-token ring SWA)")
+            if spec is not None and spec.draft_tokens > 0 and self.dflash_draft is None:
+                raise UsageError(
+                    "TP=9 Pure DCP=9 speculation requires --dflash-draft <path> (or --no-mtp); "
+                    "MTP-78 drafting is not wired for DCP=9"
+                )
+
+    def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_page_tokens(page_tokens, context)
+        world_size = context.world_size or 1
+        dcp_size = 9 if world_size == 9 else 1
+        if dcp_size > 1:
+            return _PAGE_RECORDS * dcp_size
+        return base
+
+    def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_context(context_tokens, context)
+        pt = self.adjust_page_tokens(_PAGE_RECORDS, context)
+        if base < pt:
+            raise UsageError(f"context ({base}) must be at least one page ({pt} tokens)")
+        return (base // pt) * pt
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
+        world_size = context.world_size or 1
+        dcp_size = 9 if world_size == 9 else 1
+        if dcp_size > 1:
+            costs = replace(costs, page_tokens=_PAGE_RECORDS * dcp_size)
+        if self.speculation is not None and self.dflash_draft is not None:
+            local_kv = -(-12 // world_size)
+            dflash_row_bytes = 5 * 2 * 2048 * local_kv * 64 * 2
+            costs = replace(
+                costs,
+                state_row_bytes=_PLAIN_STATE_ROW_BYTES + dflash_row_bytes,
+                page_bytes=_TARGET_PAGE_BYTES,
+            )
         if self.paged_swa:
             # Paged SWA moves the 28 cycle-1 banks into KV_PAGES and keeps one partial
             # 64-record page per loop layer in state_pool instead of a 128-record ring.
@@ -429,6 +488,86 @@ class Glm54Parameters(RecipeParameters):
         language_model_only = bool(
             self.vision is not None and self.vision.effective_image_concurrency(self.max_concurrency) == 0
         )
+
+        # For TP9 uniform zero-padding (H=8, Dense=1408, MoE=256), compute exact per-rank resident
+        # bytes directly so disk-CSF vs load-expanded scales and padding bytes are never miscounted.
+        if world_size == 9:
+            local_heads = local_attention_heads(world_size, _NUM_ATTENTION_HEADS)
+            local_dense = local_dense_intermediate(world_size, _DENSE_INTERMEDIATE_SIZE)
+            local_moe = local_moe_intermediate(world_size, _MOE_INTERMEDIATE_SIZE)
+            total = 0
+            if not offload_active:
+                total += _TARGET_EXPERT_WEIGHT_BYTES * local_moe // _MOE_INTERMEDIATE_SIZE
+                raw_scales = _TARGET_EXPERT_SCALE_BYTES * local_moe // _MOE_INTERMEDIATE_SIZE
+                if target_csf:
+                    total += raw_scales * (_CSF_SCALE_SAVING_DEN - _CSF_SCALE_SAVING_NUM) // _CSF_SCALE_SAVING_DEN
+                    total += _expert_scale_scratch_bytes(world_size)
+                    scratch_added = True
+                else:
+                    total += raw_scales
+                    scratch_added = False
+            else:
+                scratch_added = False
+
+            if not self.host_embedding:
+                # Column-sharded embed_tokens: [154880, 704] BF16 on TP9.
+                total += _VOCAB_SIZE * 704 * 2
+            total += _TARGET_REPLICATED_FIXED_BYTES
+            total += (
+                _mxfp8_bytes(_TARGET_REPLICATED_MXFP8_BF16_BYTES)
+                if online_mxfp8
+                else _TARGET_REPLICATED_MXFP8_BF16_BYTES
+            )
+            sharded_attn_bf16 = (
+                _NUM_LAYERS
+                * (
+                    local_heads * _QK_HEAD_DIM * _Q_LORA_RANK
+                    + _HIDDEN_SIZE * local_heads * _V_HEAD_DIM
+                )
+                * 2
+            )
+            sharded_dense_bf16 = _NUM_DENSE_LAYERS * 3 * _HIDDEN_SIZE * local_dense * 2
+            sharded_shared_bf16 = _NUM_MOE_LAYERS * 3 * _HIDDEN_SIZE * local_moe * 2
+            sharded_proj_bf16 = sharded_attn_bf16 + sharded_dense_bf16 + sharded_shared_bf16
+            total += _mxfp8_bytes(sharded_proj_bf16) if online_mxfp8 else sharded_proj_bf16
+            # Absorbed kv_b_proj always remains BF16.
+            total += _NUM_LAYERS * local_heads * (_QK_NOPE_HEAD_DIM + _V_HEAD_DIM) * _KV_LORA_RANK * 2
+            lm_bf16 = _padded_local_vocab_rows(world_size) * _HIDDEN_SIZE * 2
+            total += _mxfp8_bytes(lm_bf16) if online_mxfp8 else lm_bf16
+            if not language_model_only:
+                total += _VISION_TP9_BYTES
+
+            if speculating and self.dflash_draft is not None:
+                total += _DFLASH_WEIGHT_BYTES_TP9
+            elif speculating:
+                draft_proj = self.draft_projection_quantization
+                draft_exp = self.draft_expert_quantization
+                draft_head = self.draft_quantization.draft_head_quantization
+                total += _MTP_REPLICATED_FIXED_BYTES
+                total += _converted_bf16_bytes(_MTP_REPLICATED_PROJ_BF16_BYTES, draft_proj)
+                mtp_sharded_bf16 = (
+                    local_heads * _QK_HEAD_DIM * _Q_LORA_RANK
+                    + _HIDDEN_SIZE * local_heads * _V_HEAD_DIM
+                    + 3 * _HIDDEN_SIZE * local_moe
+                ) * 2
+                total += _converted_bf16_bytes(mtp_sharded_bf16, draft_proj)
+                total += local_heads * (_QK_NOPE_HEAD_DIM + _V_HEAD_DIM) * _KV_LORA_RANK * 2
+                if draft_exp == "nvfp4_w4a16":
+                    nvfp4_w = (_MTP_EXPERT_BF16_BYTES // 4) * local_moe // _MOE_INTERMEDIATE_SIZE
+                    nvfp4_s = (_MTP_EXPERT_BF16_BYTES // 32) * local_moe // _MOE_INTERMEDIATE_SIZE
+                    if mtp_csf:
+                        nvfp4_s -= nvfp4_s * _CSF_SCALE_SAVING_NUM // _CSF_SCALE_SAVING_DEN
+                        if not scratch_added:
+                            total += _expert_scale_scratch_bytes(world_size)
+                    total += nvfp4_w + nvfp4_s
+                else:
+                    total += _MTP_EXPERT_BF16_BYTES * local_moe // _MOE_INTERMEDIATE_SIZE
+                if draft_active:
+                    if draft_head == "nvfp4":
+                        total += _nvfp4_draft_head_bytes(world_size)
+                    elif draft_head == "mxfp8" and not online_mxfp8:
+                        total += _mxfp8_bytes(lm_bf16)
+            return max(1, total)
 
         # Base estimation divides every checkpoint tensor by world_size; adjust for replicated tensors,
         # load-time MXFP8/NVFP4/CSF conversions, optional mapped host embedding, and separable vision.
@@ -522,6 +661,7 @@ class Glm54Parameters(RecipeParameters):
                 not in (
                     "speculation.draft_expert_quantization",
                     "speculation.draft_projection_quantization",
+                    "speculation.dflash_draft",
                 )
             ]
         return entries
@@ -535,7 +675,7 @@ class Glm54Parameters(RecipeParameters):
                 if skip_next:
                     skip_next = False
                     continue
-                if arg in ("--draft-expert-quantization", "--draft-projection-quantization"):
+                if arg in ("--draft-expert-quantization", "--draft-projection-quantization", "--dflash-draft"):
                     skip_next = True
                     continue
                 filtered.append(arg)
@@ -550,6 +690,8 @@ class Glm54Parameters(RecipeParameters):
             and isinstance(result.get("speculation"), dict)
         ):
             spec_updates: dict[str, Any] = {}
+            if self.dflash_draft is not None:
+                spec_updates["dflash_draft"] = self.dflash_draft
             if self.draft_expert_quantization is not None:
                 spec_updates["draft_expert_quantization"] = self.draft_expert_quantization
             if self.draft_projection_quantization is not None:
@@ -561,10 +703,13 @@ class Glm54Parameters(RecipeParameters):
     def status_parts(self, context: ParameterContext) -> list[str]:
         parts = super().status_parts(context)
         if self.speculation is not None and self.speculation.draft_tokens > 0:
-            if self.draft_expert_quantization is not None:
-                parts.append(f"draft experts {self.draft_expert_quantization}")
-            if self.draft_projection_quantization is not None:
-                parts.append(f"draft projections {self.draft_projection_quantization.upper()}")
+            if self.dflash_draft is not None:
+                parts.append(f"DFlash2 ({Path(self.dflash_draft).name}, TP-sharded BF16)")
+            else:
+                if self.draft_expert_quantization is not None:
+                    parts.append(f"draft experts {self.draft_expert_quantization}")
+                if self.draft_projection_quantization is not None:
+                    parts.append(f"draft projections {self.draft_projection_quantization.upper()}")
         return parts
 
 
@@ -674,14 +819,22 @@ RECIPE = Recipe(
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    # b12x retains activation scales for A4 prefill launches in W4A16 expert paths when set.
-    b12x_environment=MappingProxyType({"B12X_W4A16_A4_PREFILL": "1"}),
+    # Retain upstream A4 prefill activation-scale support while keeping FP32 routing weights,
+    # FP32-accumulated fused TopK sum on W4A16 prefill, and wide DSA indexer supertiles.
+    b12x_environment=MappingProxyType({
+        "B12X_W4A16_A4_PREFILL": "1",
+        "B12X_W4A16_FP32_TOPK_WEIGHTS": "1",
+        "B12X_W4A16_PREFILL_FUSED_SUM": "1",
+        "B12X_PAGED_INDEX_SUPERTILE_K": "131072",
+    }),
     ranks=MappingProxyType({
         4: _costs(speculating=True),
         8: _costs(speculating=True),
+        9: _costs(speculating=True),
     }),
     plain_ranks=MappingProxyType({
         4: _costs(speculating=False),
         8: _costs(speculating=False),
+        9: _costs(speculating=False),
     }),
 )

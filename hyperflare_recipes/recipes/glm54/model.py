@@ -482,6 +482,7 @@ class Glm54Config:
     video_end_token_id: int = 154833
     tie_word_embeddings: bool = False
     eos_token_id: tuple[int, ...] = DEFAULT_EOS_TOKEN_IDS
+    draft: Any = None
 
     def __post_init__(self):
         if self.model_type != EXPECTED_MODEL_TYPE or self.architectures != (EXPECTED_ARCHITECTURE,):

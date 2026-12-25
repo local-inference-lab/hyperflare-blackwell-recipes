@@ -117,7 +117,7 @@ class PreparedGeneration:
         self.compilation_variant = (
             ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
             if self.sample
-            else ("record_feedback" if decoder.full_feedback else "record")
+            else ("record_feedback" if (decoder.full_feedback or decoder.context_capture is not None) else "record")
         )
 
     def rebind_pages(self, pages=None) -> None:

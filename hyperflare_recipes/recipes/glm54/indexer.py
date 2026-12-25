@@ -23,6 +23,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import INDEX_RECORD_BYTES, PAGE_RECORDS
+from .dcp import compute_dcp_local_visible
 from .model import DEFAULT_MROPE_SECTION, DEFAULT_TEXT_ROPE_THETA
 
 INDEX_HIDDEN_SIZE = 6144
@@ -32,7 +33,7 @@ INDEX_HEAD_DIM = 128
 INDEX_ROPE_DIM = 64
 INDEX_TOPK = 2048
 INDEX_K_NORM_EPS = 1e-6
-_SELECT_ROWS = 512
+_SELECT_ROWS = 1024
 
 
 def _validate_blocks_per_page(page_tokens: int) -> int:
@@ -143,6 +144,7 @@ class IndexScratch:
     topk_indices: torch.Tensor
     selected_lengths: torch.Tensor
     page_table: torch.Tensor
+    scores: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -153,16 +155,22 @@ class IndexScratch:
         device,
         *,
         page_tokens: int = PAGE_RECORDS,
+        dcp_size: int = 1,
         empty: bool = False,
     ) -> IndexScratch:
         if type(tokens) is not int or tokens <= 0 or type(blocks) is not int or blocks <= 0:
             raise ValueError("GLM-5.4 index scratch requires positive token and block capacities")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 index scratch requires mode 'decode' or 'prefill', got {mode!r}")
-        blocks_per_page = _validate_blocks_per_page(page_tokens)
-        index_blocks = blocks * blocks_per_page
+        blocks_per_page = _validate_blocks_per_page(page_tokens // dcp_size)
+        index_blocks = blocks * dcp_size if (mode == "prefill" and dcp_size > 1) else blocks * blocks_per_page
         alloc = torch.empty if empty else torch.zeros
         table_rows = 1 if mode == "prefill" else tokens
+        scores = (
+            alloc((tokens, INDEX_TOPK), dtype=torch.float32, device=device)
+            if (dcp_size > 1 and mode == "decode")
+            else None
+        )
         return cls(
             key=alloc((tokens, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device),
             query=alloc((tokens, INDEX_NUM_HEADS * INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device),
@@ -174,6 +182,7 @@ class IndexScratch:
             topk_indices=alloc((tokens, INDEX_TOPK), dtype=torch.int32, device=device),
             selected_lengths=alloc((tokens,), dtype=torch.int32, device=device),
             page_table=alloc((table_rows, index_blocks), dtype=torch.int32, device=device),
+            scores=scores,
         )
 
     def rows(self, tokens: int, mode: str) -> IndexScratch:
@@ -195,6 +204,7 @@ class IndexScratch:
             topk_indices=self.topk_indices[:tokens],
             selected_lengths=self.selected_lengths[:tokens],
             page_table=self.page_table[:table_rows],
+            scores=None if self.scores is None else self.scores[:tokens],
         )
 
 
@@ -238,6 +248,8 @@ class PreparedGlm54Indexer:
         apply_mrope: bool = True,
         power_of_two_scale: bool = True,
         select_chunk_rows: int = _SELECT_ROWS,
+        skip_key_projection: bool = False,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 indexer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -275,9 +287,14 @@ class PreparedGlm54Indexer:
                 "qk_rope_head_dim=64, and index_topk=2048"
             )
 
-        blocks_per_page = _validate_blocks_per_page(page_tokens)
+        dcp_size = 1 if dcp is None else int(dcp.dcp_size)
+        blocks_per_page = _validate_blocks_per_page(page_tokens // dcp_size)
+        if dcp_size > 1 and blocks_per_page != 1:
+            raise ValueError(
+                f"GLM-5.4 DCP={dcp_size} requires 1 local 64-record block per superpage, got {blocks_per_page}"
+            )
         logical_blocks = int(metadata.block_table.shape[1])
-        index_blocks = logical_blocks * blocks_per_page
+        index_blocks = logical_blocks * dcp_size if (mode == "prefill" and dcp_size > 1) else logical_blocks * blocks_per_page
         expected_table_rows = 1 if mode == "prefill" else rows
         if (
             scratch.key.shape != (rows, INDEX_HEAD_DIM)
@@ -307,6 +324,8 @@ class PreparedGlm54Indexer:
             )
 
         self.module = module
+        self.dcp = dcp
+        self.dcp_size = dcp_size
         self.scratch: IndexScratch | None = scratch
         self.state = state
         self.cache = state.cache
@@ -358,16 +377,21 @@ class PreparedGlm54Indexer:
             else None
         )
 
-        # Projections: wk (6144 -> 128 BF16), wq_b (2048 -> 4096 BF16),
+        # Projections: wk (6144 -> 128 BF16, optionally fused into qkv_a_proj),
+        # wq_b (2048 -> 4096 BF16),
         # weights_proj (6144 -> 32 FP32 accumulation matching GlmLoopIndexerWeightsProjection).
-        self.key_projection = prepare_projection(
-            source,
-            weights["indexer.wk"],
-            scratch.key,
-            session=session,
-            name=f"{name}.wk",
-            workspace=workspace,
-            activation_mode="auto",
+        self.key_projection = (
+            None
+            if skip_key_projection
+            else prepare_projection(
+                source,
+                weights["indexer.wk"],
+                scratch.key,
+                session=session,
+                name=f"{name}.wk",
+                workspace=workspace,
+                activation_mode="auto",
+            )
         )
         self.query_projection = prepare_projection(
             query_residual,
@@ -452,10 +476,31 @@ class PreparedGlm54Indexer:
             ),
         )
 
-        page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
-        flat_cache = state.cache.view(state.cache.shape[0], -1)
+        dcp_decode = self.dcp is not None and mode == "decode"
+        dcp_prefill = self.dcp is not None and mode == "prefill"
+        if dcp_prefill:
+            from ignition.preparation.examples import declaration_tensor
+
+            page_table = self.dcp.identity_page_table.expand(rows, -1)
+            linear_idx_ex = declaration_tensor(
+                self.dcp.examples,
+                "glm54_dcp_linear_index_ex",
+                (index_blocks, PAGE_RECORDS * INDEX_RECORD_BYTES),
+                torch.uint8,
+                device,
+            )
+            flat_cache = linear_idx_ex
+        else:
+            page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
+            flat_cache = state.cache.view(state.cache.shape[0], -1)
         self._sm103 = sm103.is_sm103(device)
         selector_cls = Sm103SparseIndexer if self._sm103 else PreparedSparseIndexer
+        self._use_active_width = bool(mode == "prefill" and not self._sm103)
+        active_width_ex = (
+            torch.full((1,), index_blocks * PAGE_RECORDS, dtype=torch.int32, device=device)
+            if self._use_active_width
+            else None
+        )
         self._slices = tuple(
             (start, min(start + self.select_step, rows))
             for start in range(0, rows, self.select_step)
@@ -467,7 +512,7 @@ class PreparedGlm54Indexer:
                 flat_cache,
                 page_table[start:end],
                 scratch.cache_lengths[start:end],
-                None,
+                active_width_ex,
                 scratch.topk_indices[start:end],
                 caps=None
                 if selector_cls is Sm103SparseIndexer
@@ -478,18 +523,55 @@ class PreparedGlm54Indexer:
                     max_page_table_width=index_blocks,
                     topk=INDEX_TOPK,
                     page_size=PAGE_RECORDS,
-                    output_index_space="physical",
+                    output_index_space="logical" if dcp_decode else "physical",
                     mode=mode,
                 ),
                 session=session,
                 name=f"{name}.select" if len(self._slices) == 1 else f"{name}.select{start}",
                 workspace=workspace,
-                scores=None,
+                scores=(
+                    scratch.scores[start:end]
+                    if (dcp_decode and scratch.scores is not None)
+                    else None
+                ),
             )
             for start, end in self._slices
         )
+        self.dcp_owner_topk = None
+        if dcp_decode:
+            from hyperflare_recipes.components.owner_topk import PreparedOwnerTopK
+            from ignition.preparation.examples import declaration_tensor
+
+            class _DeclBuf:
+                def __init__(self, ex_map, dev, pref):
+                    self._ex, self._dev, self._pref, self._i = ex_map, dev, pref, 0
+
+                def zeros(self, shape, dtype):
+                    self._i += 1
+                    return declaration_tensor(self._ex, f"{self._pref}{self._i}", tuple(shape), dtype, self._dev)
+
+            bufs = _DeclBuf(self.dcp.examples, device, f"glm54_idx_topk_r{rows}.")
+            local_ids_ex = bufs.zeros((rows, INDEX_TOPK), torch.int32)
+            local_scores_ex = bufs.zeros((rows, INDEX_TOPK), torch.float32)
+            active_ex = bufs.zeros((rows,), torch.bool)
+            out_global_ex = bufs.zeros((rows, INDEX_TOPK), torch.int32)
+            self.dcp_owner_topk = PreparedOwnerTopK(
+                local_ids_ex,
+                local_scores_ex,
+                active_ex,
+                self.dcp.rank_tensor,
+                out_global_ex,
+                owner_runtime=self.dcp.topk_owner,
+                allgather_runtime=self.dcp.topk_allgather,
+                fused=True,
+                group_records=1,
+                session=session,
+                coordinator=self.dcp.coordinator,
+                name=f"{name}.dcp_topk",
+                buffers=bufs,
+            )
         self.scratch_plans = (
-            self.key_projection.plan,
+            *((self.key_projection.plan,) if self.key_projection is not None else ()),
             self.query_projection.plan,
             *(s.plan for s in self.selectors if isinstance(s, PreparedSparseIndexer)),
         )
@@ -535,9 +617,10 @@ class PreparedGlm54Indexer:
                 f"replacement index cache must be uint8 [blocks, {PAGE_RECORDS}, {INDEX_RECORD_BYTES}]"
             )
         self.cache = resolved
-        flat_cache = resolved.view(resolved.shape[0], -1)
-        for selector in self.selectors:
-            selector.rebind_cache(flat_cache)
+        if not (self.dcp is not None and self.mode == "prefill"):
+            flat_cache = resolved.view(resolved.shape[0], -1)
+            for selector in self.selectors:
+                selector.rebind_cache(flat_cache)
 
     def rebind_pages(self) -> None:
         """Rebind selectors to ``self.state.cache`` after a KV pool resize."""
@@ -546,11 +629,14 @@ class PreparedGlm54Indexer:
     def functional(self, *, session) -> PreparedGlm54Indexer:
         """Release declaration scratch so forward invocations allocate intermediates locally."""
         if not self._functional:
-            self.key_projection.functional(session=session)
+            if self.key_projection is not None:
+                self.key_projection.functional(session=session)
             self.query_projection.functional(session=session)
             self.weight_projection.functional(session=session)
             for selector in self.selectors:
                 selector.functional(session=session)
+            if self.dcp_owner_topk is not None:
+                self.dcp_owner_topk.functional(session=session)
             self.scratch = None
             self.metadata = None
             self.source = None
@@ -564,10 +650,15 @@ class PreparedGlm54Indexer:
         metadata: IndexMetadata,
         *,
         cache: torch.Tensor | None = None,
+        precomputed_key: torch.Tensor | None = None,
     ) -> None:
         """Project, normalize, rotate, quantize, and store index keys without running top-k selection."""
         target_cache = self.cache if cache is None else cache
-        k_proj = self.key_projection(source)
+        if precomputed_key is not None:
+            k_proj = precomputed_key
+        else:
+            assert self.key_projection is not None
+            k_proj = self.key_projection(source)
         glm_unpooled.write_unpooled_keys(
             k_proj,
             self.k_norm_weight,
@@ -580,14 +671,133 @@ class PreparedGlm54Indexer:
             plan=self.key_plan,
         )
 
+    def score_local_dcp(
+        self,
+        source: torch.Tensor,
+        query_residual: torch.Tensor,
+        metadata: IndexMetadata,
+        *,
+        precomputed_key: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure-local DCP decode index key write + local top-2048 scoring (0 PCIe)."""
+        assert self._functional and self.dcp is not None and self.mode == "decode"
+        rows = int(source.shape[0])
+        device = source.device
+        pos_ids = self._position_ids(metadata)
+        inv_freq = self.inv_freq if self.apply_mrope else None
+        if precomputed_key is not None:
+            k_proj = precomputed_key
+        else:
+            assert self.key_projection is not None
+            k_proj = self.key_projection(source)
+        glm_unpooled.write_unpooled_keys(
+            k_proj,
+            self.k_norm_weight,
+            self.k_norm_bias,
+            self.cache,
+            metadata.token_slots,
+            position_ids=pos_ids,
+            inv_freq=inv_freq,
+            eps=self.k_norm_eps,
+            plan=self.key_plan,
+        )
+        q_proj = self.query_projection(query_residual).view(rows, INDEX_NUM_HEADS, INDEX_HEAD_DIM)
+        raw_weights = self.weight_projection(source)
+        q_fp8 = torch.empty((rows, INDEX_NUM_HEADS, INDEX_HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
+        q_scales = torch.empty((rows, INDEX_NUM_HEADS), dtype=torch.float32, device=device)
+        scaled_weights = torch.empty((rows, INDEX_NUM_HEADS), dtype=torch.float32, device=device)
+        glm_unpooled.prepare_unpooled_queries(
+            q_proj,
+            raw_weights,
+            q_fp8,
+            q_scales,
+            scaled_weights,
+            position_ids=pos_ids,
+            inv_freq=inv_freq,
+            plan=self.query_plan,
+        )
+        local_cache_lengths = (
+            dcp_visible
+            if dcp_visible is not None
+            else compute_dcp_local_visible(
+                metadata.positions,
+                dcp_rank=self.dcp.rank_tensor,
+                dcp_size=self.dcp_size,
+            )
+        )
+        page_table = self._build_page_table(metadata, rows)
+        flat_cache = self.cache.view(self.cache.shape[0], -1)
+        id_chunks = []
+        score_chunks = []
+        for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
+            sel_ids, sel_scores = selector(
+                q_fp8[start:end],
+                scaled_weights[start:end],
+                page_table[start:end],
+                local_cache_lengths[start:end],
+                None,
+                cache=flat_cache,
+            )
+            id_chunks.append(sel_ids)
+            score_chunks.append(sel_scores)
+        local_ids = id_chunks[0] if len(id_chunks) == 1 else torch.cat(id_chunks, dim=0)
+        local_scores = score_chunks[0] if len(score_chunks) == 1 else torch.cat(score_chunks, dim=0)
+        return local_ids, local_scores
+
+    def merge_dcp(
+        self,
+        local_ids: torch.Tensor,
+        local_scores: torch.Tensor,
+        metadata: IndexMetadata,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Merge rank-local top-2048 candidates across DCP ranks and filter to local physical slots."""
+        from .dcp_ops import dcp9_filter_global_topk_op
+
+        assert self.dcp is not None and self.dcp_owner_topk is not None
+        rows = int(local_ids.shape[0])
+        device = local_ids.device
+        active = (metadata.positions >= 0).contiguous()
+        global_topk = self.dcp_owner_topk(
+            local_ids.contiguous(),
+            local_scores.contiguous(),
+            active,
+            dependencies=dependencies,
+        )
+        out_phys = torch.empty((rows, INDEX_TOPK), dtype=torch.int32, device=device)
+        out_lengths = torch.empty((rows,), dtype=torch.int32, device=device)
+        dcp9_filter_global_topk_op(
+            global_topk,
+            metadata.positions,
+            metadata.requests,
+            metadata.block_table,
+            self.dcp.rank_tensor,
+            out_phys,
+            out_lengths,
+            self.dcp_size,
+        )
+        return out_phys, out_lengths
+
     def __call__(
         self,
         source: torch.Tensor,
         query_residual: torch.Tensor,
         metadata: IndexMetadata,
         scratch: IndexScratch | None = None,
+        *,
+        precomputed_key: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        result, _ = self.forward(source, query_residual, metadata, scratch)
+        result, _ = self.forward(
+            source,
+            query_residual,
+            metadata,
+            scratch,
+            precomputed_key=precomputed_key,
+            linear_index_cache=linear_index_cache,
+        )
         return result
 
     def forward(
@@ -596,6 +806,9 @@ class PreparedGlm54Indexer:
         query_residual: torch.Tensor,
         metadata: IndexMetadata,
         scratch: IndexScratch | None = None,
+        *,
+        precomputed_key: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], IndexScratch | None]:
         rows = int(source.shape[0])
         device = source.device
@@ -605,7 +818,17 @@ class PreparedGlm54Indexer:
         selected_lengths = cache_lengths.clamp_max(self.index_topk)
 
         if self._functional:
-            k_proj = self.key_projection(source)
+            if self.dcp is not None and self.mode == "decode":
+                local_ids, local_scores = self.score_local_dcp(
+                    source, query_residual, metadata, precomputed_key=precomputed_key
+                )
+                return self.merge_dcp(local_ids, local_scores, metadata), None
+
+            if precomputed_key is not None:
+                k_proj = precomputed_key
+            else:
+                assert self.key_projection is not None
+                k_proj = self.key_projection(source)
             glm_unpooled.write_unpooled_keys(
                 k_proj,
                 self.k_norm_weight,
@@ -617,6 +840,20 @@ class PreparedGlm54Indexer:
                 eps=self.k_norm_eps,
                 plan=self.key_plan,
             )
+            if self.dcp is not None and self.mode == "prefill":
+                if linear_index_cache is None:
+                    raise RuntimeError("DCP prefill indexer requires linear_index_cache slab")
+                glm_unpooled.write_unpooled_keys(
+                    k_proj,
+                    self.k_norm_weight,
+                    self.k_norm_bias,
+                    linear_index_cache,
+                    metadata.positions,
+                    position_ids=pos_ids,
+                    inv_freq=inv_freq,
+                    eps=self.k_norm_eps,
+                    plan=self.key_plan,
+                )
             q_proj = self.query_projection(query_residual).view(rows, INDEX_NUM_HEADS, INDEX_HEAD_DIM)
             raw_weights = self.weight_projection(source)
             q_fp8 = torch.empty((rows, INDEX_NUM_HEADS, INDEX_HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
@@ -632,8 +869,18 @@ class PreparedGlm54Indexer:
                 inv_freq=inv_freq,
                 plan=self.query_plan,
             )
-            page_table = self._build_page_table(metadata, rows)
-            flat_cache = self.cache.view(self.cache.shape[0], -1)
+            if self.dcp is not None and self.mode == "prefill":
+                assert linear_index_cache is not None
+                page_table = self.dcp.identity_page_table.expand(rows, -1)
+                flat_cache = linear_index_cache.view(linear_index_cache.shape[0], -1)
+            else:
+                page_table = self._build_page_table(metadata, rows)
+                flat_cache = self.cache.view(self.cache.shape[0], -1)
+            active_width = (
+                cache_lengths.max().reshape(1).to(torch.int32)
+                if self._use_active_width
+                else None
+            )
             chunks = []
             for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
                 selected = selector(
@@ -641,7 +888,7 @@ class PreparedGlm54Indexer:
                     scaled_weights[start:end],
                     page_table[start:end],
                     cache_lengths[start:end],
-                    None,
+                    active_width,
                     cache=flat_cache,
                 )
                 if self._sm103:
@@ -650,10 +897,16 @@ class PreparedGlm54Indexer:
             topk_indices = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
             return (topk_indices, selected_lengths), None
 
+        if self.dcp is not None:
+            raise RuntimeError("DCP-enabled PreparedGlm54Indexer requires functional(session=...) before execution")
         s = self.scratch if scratch is None else scratch
         if s is None:
             raise ValueError("bound PreparedGlm54Indexer requires an IndexScratch instance")
-        k_proj = self.key_projection(source)
+        if precomputed_key is not None:
+            k_proj = precomputed_key
+        else:
+            assert self.key_projection is not None
+            k_proj = self.key_projection(source)
         glm_unpooled.write_unpooled_keys(
             k_proj,
             self.k_norm_weight,

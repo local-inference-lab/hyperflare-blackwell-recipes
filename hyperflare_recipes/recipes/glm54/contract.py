@@ -135,6 +135,7 @@ def mla_history_regions(
     *,
     page_tokens: int,
     replicated: bool,
+    dcp_size: int = 1,
     loop_layers=None,
     mtp_layer=None,
     loop_start: int = 26,
@@ -157,12 +158,15 @@ def mla_history_regions(
         raise ValueError("MLA history region replicated flag must be a bool")
     if type(paged_swa) is not bool:
         raise ValueError("MLA history region paged_swa flag must be a bool")
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
+    if type(dcp_size) is not int or dcp_size <= 0:
+        raise ValueError(f"GLM-5.4 dcp_size must be a positive integer, got {dcp_size!r}")
+    stride = PAGE_RECORDS * dcp_size
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % stride != 0:
+        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {stride}, got {page_tokens!r}")
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
 
-    blocks_per_page = page_tokens // PAGE_RECORDS
+    blocks_per_page = (page_tokens // dcp_size) // PAGE_RECORDS
     cache_regions: list[dict] = []
 
     def register_latent(name: str, tensor: torch.Tensor) -> None:
@@ -173,7 +177,7 @@ def mla_history_regions(
                 name,
                 view,
                 p.PAGED_LATENT,
-                tokens_per_record=1,
+                tokens_per_record=dcp_size,
                 window_tokens=0,
                 replicated=replicated,
             )
@@ -187,7 +191,7 @@ def mla_history_regions(
                 name,
                 view,
                 p.PAGED_LATENT,
-                tokens_per_record=1,
+                tokens_per_record=dcp_size,
                 window_tokens=0,
                 replicated=replicated,
             )

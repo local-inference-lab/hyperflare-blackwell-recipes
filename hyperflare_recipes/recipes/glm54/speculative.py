@@ -83,6 +83,7 @@ class SpeculativePreparation:
         decode_tokens: int | None = None,
         sampling_runtime=None,
         logprob_runtime=None,
+        embedding_runtime=None,
         sampling_defaults=None,
     ) -> None:
         if weights.mtp is None or pool.draft is None:
@@ -136,6 +137,7 @@ class SpeculativePreparation:
         )
         self.sampling_runtime = sampling_runtime
         self.logprob_runtime = logprob_runtime
+        self.embedding_runtime = embedding_runtime
         self.vocabulary_parallel = sampling_runtime is not None
         self.sampling_defaults = sampling_defaults
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
@@ -171,6 +173,7 @@ class SpeculativePreparation:
             page_tokens=self.page_tokens,
             scratch=scratch,
             vocabulary_parallel=self.vocabulary_parallel,
+            embedding_runtime=self.embedding_runtime,
             **self.collectives,
         )
 
@@ -342,6 +345,7 @@ class PreparedSpeculativeDecode:
             record_swa=bool(w > 1 and not o.pool.paged_swa),
             verification_width=w,
             memory_capacity=o.pool.memory_capacity,
+            embedding_runtime=o.embedding_runtime,
             **o.collectives,
         )
 
