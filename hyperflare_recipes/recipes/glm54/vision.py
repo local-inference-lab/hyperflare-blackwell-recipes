@@ -11,9 +11,10 @@ import itertools
 
 import torch
 
+from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.rebuild_manifest import weight_container
 
 from .model import (
@@ -30,6 +31,38 @@ VISION_HEAD_DIM = 64
 VISION_OUT_HIDDEN_SIZE = 6144
 VISION_PROJECTION_INTERMEDIATE_SIZE = 10240
 VISION_SPATIAL_MERGE_SIZE = 2
+
+
+def _vision_tp_geometry(shard) -> tuple[int, int, int, int, int, int, int, int, int]:
+    """Return ``(h0, h1, local_heads, m0, m1_real, local_mlp, g0, g1_real, local_merger)``."""
+    if shard is None or shard.world_size == 1:
+        return (
+            0,
+            VISION_NUM_HEADS,
+            VISION_NUM_HEADS,
+            0,
+            VISION_INTERMEDIATE_SIZE,
+            VISION_INTERMEDIATE_SIZE,
+            0,
+            VISION_PROJECTION_INTERMEDIATE_SIZE,
+            VISION_PROJECTION_INTERMEDIATE_SIZE,
+        )
+    local_heads = -(-VISION_NUM_HEADS // shard.world_size)
+    h0 = min(shard.rank * local_heads, VISION_NUM_HEADS)
+    h1 = min((shard.rank + 1) * local_heads, VISION_NUM_HEADS)
+    m0, m1 = shard.padded_partition(VISION_INTERMEDIATE_SIZE, alignment=64)
+    g0, g1 = shard.padded_partition(VISION_PROJECTION_INTERMEDIATE_SIZE, alignment=128)
+    return (
+        h0,
+        h1,
+        local_heads,
+        m0,
+        min(m1, VISION_INTERMEDIATE_SIZE),
+        m1 - m0,
+        g0,
+        min(g1, VISION_PROJECTION_INTERMEDIATE_SIZE),
+        g1 - g0,
+    )
 
 
 def compute_mrope_axes(mrope_section: tuple[int, int, int] = DEFAULT_MROPE_SECTION) -> torch.Tensor:
@@ -213,43 +246,49 @@ class VisionScratch:
     value: torch.Tensor
     attention: torch.Tensor
     projected: torch.Tensor
+    reduced: torch.Tensor
     gate: torch.Tensor
     up: torch.Tensor
     merged: torch.Tensor
     merger_gate: torch.Tensor
     merger_up: torch.Tensor
     output: torch.Tensor
+    merger_reduced: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches: int, device) -> VisionScratch:
+    def allocate(cls, patches: int, device, *, shard=None) -> VisionScratch:
         if patches <= 0 or patches % 4:
             raise ValueError("GLM-5.4 vision patch capacity must be positive and divisible by four")
 
         def zeros(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 
+        _, _, local_heads, _, _, local_mlp, _, _, local_merger = _vision_tp_geometry(shard)
+        local_attn_dim = local_heads * VISION_HEAD_DIM
         merged_tokens = patches // 4
         return cls(
             zeros(patches, VISION_PATCH_WIDTH),
             zeros(patches, VISION_HIDDEN_SIZE),
-            zeros(patches, 3 * VISION_HIDDEN_SIZE),
-            zeros(patches, VISION_NUM_HEADS, VISION_HEAD_DIM),
-            zeros(patches, VISION_NUM_HEADS, VISION_HEAD_DIM),
-            zeros(patches, VISION_NUM_HEADS, VISION_HEAD_DIM),
+            zeros(patches, 3 * local_attn_dim),
+            zeros(patches, local_heads, VISION_HEAD_DIM),
+            zeros(patches, local_heads, VISION_HEAD_DIM),
+            zeros(patches, local_heads, VISION_HEAD_DIM),
+            zeros(patches, local_attn_dim),
             zeros(patches, VISION_HIDDEN_SIZE),
             zeros(patches, VISION_HIDDEN_SIZE),
-            zeros(patches, VISION_INTERMEDIATE_SIZE),
-            zeros(patches, VISION_INTERMEDIATE_SIZE),
+            zeros(patches, local_mlp),
+            zeros(patches, local_mlp),
             zeros(merged_tokens, VISION_OUT_HIDDEN_SIZE),
-            zeros(merged_tokens, VISION_PROJECTION_INTERMEDIATE_SIZE),
-            zeros(merged_tokens, VISION_PROJECTION_INTERMEDIATE_SIZE),
+            zeros(merged_tokens, local_merger),
+            zeros(merged_tokens, local_merger),
+            zeros(merged_tokens, VISION_OUT_HIDDEN_SIZE),
             zeros(merged_tokens, VISION_OUT_HIDDEN_SIZE),
         )
 
     def rows(self, patches: int) -> VisionScratch:
         if patches <= 0 or patches % 4 or patches > self.patches.shape[0]:
             raise ValueError("GLM-5.4 vision view exceeds its patch capacity")
-        merged = {"merged", "merger_gate", "merger_up", "output"}
+        merged = {"merged", "merger_gate", "merger_up", "output", "merger_reduced"}
         return type(self)(
             *(
                 getattr(self, name)[: patches // 4 if name in merged else patches]
@@ -261,23 +300,152 @@ class VisionScratch:
 @weight_container(("parameters", "projections", "downsample"))
 @dataclass(frozen=True)
 class VisionWeights:
-    """Replicated GLM-5.4 vision encoder weights retained in checkpoint precision."""
+    """GLM-5.4 vision encoder weights retained in checkpoint precision (TP-sharded blocks & merger)."""
 
     parameters: dict[str, torch.Tensor]
     projections: dict[str, object]
     downsample: object
+    local_heads: int = VISION_NUM_HEADS
 
     @classmethod
-    def load(cls, module, loader) -> VisionWeights:
+    def load(cls, module, loader, *, shard=None) -> VisionWeights:
         parameters: dict[str, torch.Tensor] = {}
         projections: dict[str, object] = {}
         raw_downsample: torch.Tensor | None = None
+        sharded = shard is not None and shard.world_size > 1
+        h0, h1, local_heads, m0, m1_real, local_mlp, g0, g1_real, local_merger = _vision_tp_geometry(shard)
+        device = loader.device
+
+        def _load_padded_2d(
+            full_name: str,
+            *,
+            r0: int,
+            r1: int,
+            padded_rows: int,
+            c0: int,
+            c1: int,
+            padded_cols: int,
+        ) -> torch.Tensor:
+            real_r = max(0, r1 - r0)
+            real_c = max(0, c1 - c0)
+            if real_r == padded_rows and real_c == padded_cols:
+                return loader.load_tensor(full_name, extent=(slice(r0, r1), slice(c0, c1)))
+            out = persistent_zeros((padded_rows, padded_cols), dtype=torch.bfloat16, device=device)
+            if real_r > 0 and real_c > 0:
+                part = loader.load_tensor(full_name, extent=(slice(r0, r1), slice(c0, c1)), temporary=True)
+                out[:real_r, :real_c].copy_(part)
+                del part
+            return out
+
+        def _load_padded_1d(full_name: str, *, r0: int, r1: int, padded_rows: int) -> torch.Tensor:
+            real_r = max(0, r1 - r0)
+            if real_r == padded_rows:
+                return loader.load_tensor(full_name, extent=(slice(r0, r1),))
+            out = persistent_zeros((padded_rows,), dtype=torch.bfloat16, device=device)
+            if real_r > 0:
+                part = loader.load_tensor(full_name, extent=(slice(r0, r1),), temporary=True)
+                out[:real_r].copy_(part)
+                del part
+            return out
+
+        def _load_qkv_weight(full_name: str) -> torch.Tensor:
+            q_width = local_heads * VISION_HEAD_DIM
+            out = persistent_zeros((3 * q_width, VISION_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+            real_q = max(0, (h1 - h0) * VISION_HEAD_DIM)
+            if real_q > 0:
+                for k in range(3):
+                    base = k * VISION_HIDDEN_SIZE
+                    part = loader.load_tensor(
+                        full_name,
+                        extent=(slice(base + h0 * VISION_HEAD_DIM, base + h1 * VISION_HEAD_DIM), slice(None)),
+                        temporary=True,
+                    )
+                    out[k * q_width : k * q_width + real_q].copy_(part)
+                    del part
+            return out
+
+        def _load_qkv_bias(full_name: str) -> torch.Tensor:
+            q_width = local_heads * VISION_HEAD_DIM
+            out = persistent_zeros((3 * q_width,), dtype=torch.bfloat16, device=device)
+            real_q = max(0, (h1 - h0) * VISION_HEAD_DIM)
+            if real_q > 0:
+                for k in range(3):
+                    base = k * VISION_HIDDEN_SIZE
+                    part = loader.load_tensor(
+                        full_name,
+                        extent=(slice(base + h0 * VISION_HEAD_DIM, base + h1 * VISION_HEAD_DIM),),
+                        temporary=True,
+                    )
+                    out[k * q_width : k * q_width + real_q].copy_(part)
+                    del part
+            return out
+
         for path, _ in module.named_parameters():
             full_name = "model.visual." + path
             prefix = full_name.removesuffix(".weight")
             parent, _, attribute = path.rpartition(".")
             if path == "downsample.weight":
                 raw_downsample = loader.load_tensor(full_name, temporary=True)
+            elif sharded and path.startswith("blocks.") and path.endswith(".attn.qkv.weight"):
+                projections[path.removesuffix(".weight")] = _load_qkv_weight(full_name)
+            elif sharded and path.startswith("blocks.") and path.endswith(".attn.qkv.bias"):
+                parameters[path] = _load_qkv_bias(full_name)
+            elif sharded and path.startswith("blocks.") and path.endswith(".attn.proj.weight"):
+                projections[path.removesuffix(".weight")] = _load_padded_2d(
+                    full_name,
+                    r0=0,
+                    r1=VISION_HIDDEN_SIZE,
+                    padded_rows=VISION_HIDDEN_SIZE,
+                    c0=h0 * VISION_HEAD_DIM,
+                    c1=h1 * VISION_HEAD_DIM,
+                    padded_cols=local_heads * VISION_HEAD_DIM,
+                )
+            elif sharded and path.startswith("blocks.") and (
+                path.endswith(".mlp.gate_proj.weight") or path.endswith(".mlp.up_proj.weight")
+            ):
+                projections[path.removesuffix(".weight")] = _load_padded_2d(
+                    full_name,
+                    r0=m0,
+                    r1=m1_real,
+                    padded_rows=local_mlp,
+                    c0=0,
+                    c1=VISION_HIDDEN_SIZE,
+                    padded_cols=VISION_HIDDEN_SIZE,
+                )
+            elif sharded and path.startswith("blocks.") and (
+                path.endswith(".mlp.gate_proj.bias") or path.endswith(".mlp.up_proj.bias")
+            ):
+                parameters[path] = _load_padded_1d(full_name, r0=m0, r1=m1_real, padded_rows=local_mlp)
+            elif sharded and path.startswith("blocks.") and path.endswith(".mlp.down_proj.weight"):
+                projections[path.removesuffix(".weight")] = _load_padded_2d(
+                    full_name,
+                    r0=0,
+                    r1=VISION_HIDDEN_SIZE,
+                    padded_rows=VISION_HIDDEN_SIZE,
+                    c0=m0,
+                    c1=m1_real,
+                    padded_cols=local_mlp,
+                )
+            elif sharded and path in ("merger.gate_proj.weight", "merger.up_proj.weight"):
+                projections[path.removesuffix(".weight")] = _load_padded_2d(
+                    full_name,
+                    r0=g0,
+                    r1=g1_real,
+                    padded_rows=local_merger,
+                    c0=0,
+                    c1=VISION_OUT_HIDDEN_SIZE,
+                    padded_cols=VISION_OUT_HIDDEN_SIZE,
+                )
+            elif sharded and path == "merger.down_proj.weight":
+                projections[path.removesuffix(".weight")] = _load_padded_2d(
+                    full_name,
+                    r0=0,
+                    r1=VISION_OUT_HIDDEN_SIZE,
+                    padded_rows=VISION_OUT_HIDDEN_SIZE,
+                    c0=g0,
+                    c1=g1_real,
+                    padded_cols=local_merger,
+                )
             elif attribute == "weight" and isinstance(module.get_submodule(parent), torch.nn.Linear):
                 projections[path.removesuffix(".weight")] = loader.load_linear(prefix)
             else:
@@ -305,7 +473,12 @@ class VisionWeights:
         del raw_downsample
         downsample = persistent_copy(reshaped)
         del reshaped
-        return cls(parameters=parameters, projections=projections, downsample=downsample)
+        return cls(
+            parameters=parameters,
+            projections=projections,
+            downsample=downsample,
+            local_heads=local_heads,
+        )
 
 
 class _Linear(torch.nn.Module):
@@ -321,6 +494,30 @@ class _Linear(torch.nn.Module):
         return result
 
 
+class _ReducedLinear(torch.nn.Module):
+    """Column-sharded linear followed by TP AllReduce and post-reduce bias."""
+
+    def __init__(self, projection, reduction=None, bias=None):
+        super().__init__()
+        self.projection = projection
+        self.reduction = reduction
+        self.bias = bias
+
+    def functional(self, *, session):
+        self.projection.functional(session=session)
+        if self.reduction is not None:
+            self.reduction.functional(session=session)
+        return self
+
+    def forward(self, source: torch.Tensor) -> torch.Tensor:
+        result = self.projection(source)
+        if self.reduction is not None:
+            result = self.reduction(result)
+        if self.bias is not None:
+            result = result + self.bias
+        return result
+
+
 class _Attention(torch.nn.Module):
     def __init__(
         self,
@@ -329,14 +526,18 @@ class _Attention(torch.nn.Module):
         metadata: VisionMetadata,
         weights: dict[str, object],
         *,
+        local_heads: int,
         session,
         name: str,
+        runtime=None,
+        coordinator=None,
         shared=None,
         projection_workspace=None,
         attention_workspace=None,
     ):
         super().__init__()
         self.scratch = scratch
+        self.local_heads = int(local_heads)
         self.q_norm = module.q_norm
         self.k_norm = module.k_norm
         self.qkv = prepare_projection(
@@ -349,15 +550,32 @@ class _Attention(torch.nn.Module):
             workspace=projection_workspace,
             activation_mode="auto",
         )
-        self.proj = prepare_projection(
+        proj_linear = prepare_projection(
             scratch.attention,
             weights["proj"],
             scratch.projected,
             session=session,
             name=f"{name}.proj",
-            bias=module.proj.bias,
+            bias=None if runtime is not None else module.proj.bias,
             workspace=projection_workspace,
             activation_mode="auto",
+        )
+        proj_reduce = (
+            PreparedChunkedAllReduce(
+                scratch.projected,
+                scratch.reduced,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.proj.reduce",
+            )
+            if runtime is not None
+            else None
+        )
+        self.proj = _ReducedLinear(
+            proj_linear,
+            reduction=proj_reduce,
+            bias=module.proj.bias if runtime is not None else None,
         )
         self.attention = (
             shared.attention
@@ -384,7 +602,7 @@ class _Attention(torch.nn.Module):
         return self
 
     def forward(self, hidden_states, cu_seqlens, position_embeddings=None, **kwargs):
-        projected = self.qkv(hidden_states).view(-1, 3, VISION_NUM_HEADS, VISION_HEAD_DIM)
+        projected = self.qkv(hidden_states).view(-1, 3, self.local_heads, VISION_HEAD_DIM)
         query, key = apply_rotary_pos_emb_vision(
             self.q_norm(projected[:, 0]),
             self.k_norm(projected[:, 1]),
@@ -396,7 +614,7 @@ class _Attention(torch.nn.Module):
             projected[:, 2].contiguous(),
             cu_seqlens,
         )
-        return self.proj(attended.view(hidden_states.shape[0], VISION_HIDDEN_SIZE))
+        return self.proj(attended.view(hidden_states.shape[0], self.local_heads * VISION_HEAD_DIM))
 
 
 class PreparedVision:
@@ -416,6 +634,8 @@ class PreparedVision:
         *,
         session,
         name: str = "vision",
+        runtime=None,
+        coordinator=None,
         projection_workspace=None,
         attention_workspace=None,
     ):
@@ -466,8 +686,11 @@ class PreparedVision:
                 scratch,
                 metadata,
                 {key: weights.projections[f"{prefix}.attn.{key}"] for key in ("qkv", "proj")},
+                local_heads=weights.local_heads,
                 session=session,
                 name=f"{name}.{prefix}.attn",
+                runtime=runtime,
+                coordinator=coordinator,
                 shared=module.blocks[0].attn if index else None,
                 projection_workspace=projection_workspace,
                 attention_workspace=attention_workspace,
@@ -475,7 +698,6 @@ class PreparedVision:
             for key, source, output in (
                 ("gate_proj", scratch.hidden, scratch.gate),
                 ("up_proj", scratch.hidden, scratch.up),
-                ("down_proj", scratch.gate, scratch.projected),
             ):
                 original = getattr(block.mlp, key)
                 setattr(
@@ -494,6 +716,34 @@ class PreparedVision:
                         )
                     ),
                 )
+            down_orig = block.mlp.down_proj
+            down_proj = prepare_projection(
+                scratch.gate,
+                weights.projections[f"{prefix}.mlp.down_proj"],
+                scratch.projected,
+                session=session,
+                name=f"{name}.{prefix}.mlp.down_proj",
+                activation_mode="auto",
+                bias=None if runtime is not None else down_orig.bias,
+                workspace=projection_workspace,
+            )
+            down_reduce = (
+                PreparedChunkedAllReduce(
+                    scratch.projected,
+                    scratch.reduced,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.{prefix}.mlp.down_proj.reduce",
+                )
+                if runtime is not None
+                else None
+            )
+            block.mlp.down_proj = _ReducedLinear(
+                down_proj,
+                reduction=down_reduce,
+                bias=down_orig.bias if runtime is not None else None,
+            )
 
         downsample_in = VISION_HIDDEN_SIZE * VISION_SPATIAL_MERGE_SIZE * VISION_SPATIAL_MERGE_SIZE
         self.downsample = _Linear(
@@ -512,7 +762,6 @@ class PreparedVision:
             ("proj", scratch.merged, scratch.output),
             ("gate_proj", scratch.output, scratch.merger_gate),
             ("up_proj", scratch.output, scratch.merger_up),
-            ("down_proj", scratch.merger_gate, scratch.output),
         ):
             original = getattr(module.merger, key)
             setattr(
@@ -531,17 +780,47 @@ class PreparedVision:
                     )
                 ),
             )
+        merger_down_orig = module.merger.down_proj
+        merger_down_proj = prepare_projection(
+            scratch.merger_gate,
+            weights.projections["merger.down_proj"],
+            scratch.output,
+            session=session,
+            name=f"{name}.merger.down_proj",
+            activation_mode="auto",
+            bias=None if runtime is not None else merger_down_orig.bias,
+            workspace=projection_workspace,
+        )
+        merger_down_reduce = (
+            PreparedChunkedAllReduce(
+                scratch.output,
+                scratch.merger_reduced,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.merger.down_proj.reduce",
+            )
+            if runtime is not None
+            else None
+        )
+        module.merger.down_proj = _ReducedLinear(
+            merger_down_proj,
+            reduction=merger_down_reduce,
+            bias=merger_down_orig.bias if runtime is not None else None,
+        )
         self.capacity = capacity
 
     def functional(self, *, session):
         self.patch_embed.projection.functional(session=session)
         for block in self.module.blocks:
             block.attn.functional(session=session)
-            for name in ("gate_proj", "up_proj", "down_proj"):
-                getattr(block.mlp, name).projection.functional(session=session)
+            block.mlp.gate_proj.projection.functional(session=session)
+            block.mlp.up_proj.projection.functional(session=session)
+            block.mlp.down_proj.functional(session=session)
         self.downsample.projection.functional(session=session)
-        for name in ("proj", "gate_proj", "up_proj", "down_proj"):
+        for name in ("proj", "gate_proj", "up_proj"):
             getattr(self.module.merger, name).projection.functional(session=session)
+        self.module.merger.down_proj.functional(session=session)
         self.scratch = self.metadata = None
         return self
 

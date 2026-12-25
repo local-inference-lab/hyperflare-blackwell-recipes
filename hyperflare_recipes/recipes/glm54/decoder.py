@@ -9,7 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 from b12x.gemm.blockscaled import NVFP4LinearWeight
+from b12x.moe._fused_router_topk import FUSED_ROUTER_TOPK_MAX_ROWS
 from flashinfer.triton.norm import rms_norm
 
 from hyperflare_recipes.components.collectives import (
@@ -24,13 +27,94 @@ from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS
+from .dcp_ops import pdl_l2_fill
 from .indexer import IndexMetadata
-from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA
+from .mla import HIDDEN_SIZE, MLAScratch, PreparedGlm54MLA
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
+from .parallel import local_attention_heads, local_dense_intermediate
 from .state import MLAState
-from .weights import LayerWeights, MoEWeights
+from .weights import BF16ExpertWeights, LayerWeights, MoEWeights
 
 DEFAULT_DENSE_INTERMEDIATE_SIZE = 12288
+
+
+@triton.jit
+def _glm54_add_rms_norm_kernel(
+    h_ptr,
+    a_ptr,
+    w_ptr,
+    r_out_ptr,
+    y_out_ptr,
+    h_stride,
+    a_stride,
+    r_stride,
+    y_stride,
+    N: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Single-pass fused BF16 residual add + RMSNorm with exact round_before_weight=True.
+
+    Matches `r = (h + a).to(bf16); y = rms_norm(r, w, eps, round_before_weight=True)` to 0 ULP.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SIZE)
+    mask = offs < N
+    h = tl.load(h_ptr + row * h_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + row * a_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    r_bf16 = (h + a).to(tl.bfloat16)
+    tl.store(r_out_ptr + row * r_stride + offs, r_bf16, mask=mask)
+    x = r_bf16.to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(x * x) / N + EPS)
+    w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    normed = (x * inv_rms).to(tl.bfloat16).to(tl.float32)
+    y = (normed * w).to(tl.bfloat16)
+    tl.store(y_out_ptr + row * y_stride + offs, y, mask=mask)
+
+
+@torch.library.custom_op(
+    "flare::glm54_add_rms_norm",
+    mutates_args=("residual_out", "norm_out"),
+)
+def _glm54_add_rms_norm_op(
+    hidden: torch.Tensor,
+    attended: torch.Tensor,
+    weight: torch.Tensor,
+    residual_out: torch.Tensor,
+    norm_out: torch.Tensor,
+    eps: float,
+) -> None:
+    rows, n = hidden.shape
+    block_size = triton.next_power_of_2(n)
+    num_warps = max(8, min(32, block_size // 256))
+    with torch.cuda.device(hidden.device):
+        _glm54_add_rms_norm_kernel[(rows,)](
+            hidden,
+            attended,
+            weight,
+            residual_out,
+            norm_out,
+            hidden.stride(0),
+            attended.stride(0),
+            residual_out.stride(0),
+            norm_out.stride(0),
+            N=n,
+            EPS=eps,
+            BLOCK_SIZE=block_size,
+            num_warps=num_warps,
+        )
+
+
+@_glm54_add_rms_norm_op.register_fake
+def _glm54_add_rms_norm_fake(
+    hidden: torch.Tensor,
+    attended: torch.Tensor,
+    weight: torch.Tensor,
+    residual_out: torch.Tensor,
+    norm_out: torch.Tensor,
+    eps: float,
+) -> None:
+    pass
 
 
 def _dense_mlp_activation_mode(weights: MLPWeights) -> str:
@@ -67,6 +151,7 @@ class LayerScratch:
         page_tokens: int = PAGE_RECORDS,
         intermediate_size: int = DEFAULT_DENSE_INTERMEDIATE_SIZE,
         loop_swa_window: int = LOOP_SWA_WINDOW,
+        dcp_size: int = 1,
         has_indexer: bool = True,
         has_swa: bool = True,
         empty: bool = False,
@@ -78,10 +163,11 @@ class LayerScratch:
             )
         if type(tokens) is not int or tokens <= 0:
             raise ValueError(f"GLM-5.4 decoder layer scratch requires positive token capacity, got {tokens!r}")
-        if not sparse and (intermediate_size <= 0 or intermediate_size % world_size != 0):
-            raise ValueError(
-                f"GLM-5.4 dense intermediate_size ({intermediate_size}) must be divisible by world_size ({world_size})"
-            )
+        local_dense = (
+            local_dense_intermediate(world_size, intermediate_size)
+            if not sparse
+            else 0
+        )
         alloc = torch.empty if empty else torch.zeros
 
         def buf() -> torch.Tensor:
@@ -89,12 +175,13 @@ class LayerScratch:
 
         attention = MLAScratch.allocate(
             tokens,
-            NUM_HEADS // world_size,
+            local_attention_heads(world_size),
             blocks,
             mode,
             device,
             page_tokens=page_tokens,
             loop_swa_window=loop_swa_window,
+            dcp_size=dcp_size,
             has_indexer=has_indexer,
             has_swa=has_swa,
             empty=empty,
@@ -102,7 +189,7 @@ class LayerScratch:
         mlp: MLPScratch | MoeScratch = (
             MoeScratch.allocate(tokens, world_size, device)
             if sparse
-            else MLPScratch.allocate(tokens, HIDDEN_SIZE, intermediate_size // world_size, device)
+            else MLPScratch.allocate(tokens, HIDDEN_SIZE, local_dense, device)
         )
         return cls(
             residual=buf(),
@@ -187,7 +274,12 @@ class PreparedGlm54DecoderLayer:
         inv_freq: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         reserve_sms: int = 0,
+        world_size: int | None = None,
         steering: LayerSteeringV2 | None = None,
+        next_input_layernorm: torch.Tensor | None = None,
+        next_input_eps: float | None = None,
+        next_prefetch_qkv_a: object | None = None,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 decoder layer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -221,6 +313,23 @@ class PreparedGlm54DecoderLayer:
         self._shared_functional = False
         self._shared_owner: PreparedGlm54DecoderLayer = self
 
+        extra_prefetch: tuple[object, ...] = ()
+        if dcp is not None and mode == "decode":
+            if isinstance(layer_weights.mlp, MoEWeights):
+                extra_prefetch = tuple(
+                    w
+                    for w in (
+                        layer_weights.mlp.shared.gate_up,
+                        layer_weights.mlp.shared.down,
+                        layer_weights.mlp.router,
+                    )
+                    if w is not None
+                )
+            elif isinstance(layer_weights.mlp, MLPWeights):
+                extra_prefetch = (
+                    (layer_weights.mlp.gate_up,) if layer_weights.mlp.gate_up is not None else ()
+                )
+
         self.attention = PreparedGlm54MLA(
             module.self_attn,
             layer_weights.attention,
@@ -238,12 +347,32 @@ class PreparedGlm54DecoderLayer:
             swa_slot_builder=swa_slot_builder,
             position_axes=position_axes,
             inv_freq=inv_freq,
+            dcp=dcp,
+            extra_prefetch_weights=extra_prefetch,
         )
 
+        self.is_moe = isinstance(layer_weights.mlp, MoEWeights)
+        rows = int(scratch.residual.shape[0])
+
+        will_use_fused_router = bool(
+            self.is_moe
+            and mode == "decode"
+            and not isinstance(layer_weights.mlp.experts, BF16ExpertWeights)
+            and rows <= FUSED_ROUTER_TOPK_MAX_ROWS
+            and layer_weights.mlp.router.dtype == torch.bfloat16
+            and layer_weights.mlp.correction.dtype in (torch.float32, torch.bfloat16)
+        )
         self.fused_attention_reduce = (
             steering is None and PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
         )
+        self._attn_l2_pf0: torch.Tensor | None = None
+        self._attn_l2_pf1: torch.Tensor | None = None
+        self._attn_l2_pf2: torch.Tensor | None = None
+        self._attn_l2_max_b0: int = 0
+        self._attn_l2_max_b1: int = 0
+        self._attn_l2_max_b2: int = 0
         if self.fused_attention_reduce:
+            attn_use_pdl = bool(will_use_fused_router)
             self.attention_reduce: PreparedAllReduceRMSNorm | PreparedAllReduce = PreparedAllReduceRMSNorm(
                 scratch.attention.output,
                 scratch.residual,
@@ -254,6 +383,8 @@ class PreparedGlm54DecoderLayer:
                 coordinator=coordinator,
                 session=session,
                 name=f"{name}.attention_reduce_norm",
+                round_before_weight=True,
+                use_pdl=attn_use_pdl,
             )
         else:
             self.attention_reduce = PreparedAllReduce(
@@ -265,7 +396,11 @@ class PreparedGlm54DecoderLayer:
                 name=f"{name}.attention_reduce",
             )
 
-        self.is_moe = isinstance(layer_weights.mlp, MoEWeights)
+        self._mlp_l2_pf0: torch.Tensor | None = None
+        self._mlp_l2_max_b0: int = 0
+        next_norm_pdl = False
+
+        self.fused_mlp_next_norm = False
         if self.is_moe:
             if not isinstance(scratch.mlp, MoeScratch):
                 raise TypeError("sparse GLM-5.4 decoder layer requires MoeScratch")
@@ -279,29 +414,56 @@ class PreparedGlm54DecoderLayer:
                 workspace=workspace,
                 prefill=mode == "prefill",
                 reserve_sms=reserve_sms,
+                world_size=world_size,
                 num_valid_tokens=num_valid_tokens,
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
-            if self.fused_mlp_reduce:
-                self.mlp_reduce: PreparedAllReduceAdd | PreparedAllReduce = PreparedAllReduceAdd(
-                    scratch.mlp.routed,
-                    scratch.residual,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.mlp_reduce_add",
-                    input_addend=scratch.mlp.shared.output,
+            can_fuse_next_norm = (
+                next_input_layernorm is not None
+                and next_input_eps is not None
+                and PreparedAllReduceRMSNorm.fits(runtime, scratch.mlp.routed)
+            )
+            if can_fuse_next_norm:
+                record_numeric_tensor(next_input_layernorm)
+                self.fused_mlp_reduce = True
+                self.fused_mlp_next_norm = True
+                self.mlp_reduce: PreparedAllReduceRMSNorm | PreparedAllReduceAdd | PreparedAllReduce = (
+                    PreparedAllReduceRMSNorm(
+                        scratch.mlp.routed,
+                        scratch.residual,
+                        next_input_layernorm,
+                        scratch.normalized,
+                        eps=float(next_input_eps),
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce_next_norm",
+                        round_before_weight=True,
+                        input_addend=scratch.mlp.shared.output,
+                        use_pdl=next_norm_pdl,
+                    )
                 )
             else:
-                self.mlp_reduce = PreparedAllReduce(
-                    scratch.mlp.routed,
-                    scratch.mlp_output,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.mlp_reduce",
-                    has_addend=True,
-                )
+                self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
+                if self.fused_mlp_reduce:
+                    self.mlp_reduce = PreparedAllReduceAdd(
+                        scratch.mlp.routed,
+                        scratch.residual,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce_add",
+                        input_addend=scratch.mlp.shared.output,
+                    )
+                else:
+                    self.mlp_reduce = PreparedAllReduce(
+                        scratch.mlp.routed,
+                        scratch.mlp_output,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce",
+                        has_addend=True,
+                    )
             if hasattr(self.mlp, "set_schedule_combine_output"):
                 self.mlp.set_schedule_combine_output(
                     session,
@@ -323,25 +485,48 @@ class PreparedGlm54DecoderLayer:
                 workspace=workspace,
                 activation_mode=_dense_mlp_activation_mode(layer_weights.mlp),
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.output)
-            if self.fused_mlp_reduce:
-                self.mlp_reduce = PreparedAllReduceAdd(
+            can_fuse_next_norm = (
+                next_input_layernorm is not None
+                and next_input_eps is not None
+                and PreparedAllReduceRMSNorm.fits(runtime, scratch.mlp.output)
+            )
+            if can_fuse_next_norm:
+                record_numeric_tensor(next_input_layernorm)
+                self.fused_mlp_reduce = True
+                self.fused_mlp_next_norm = True
+                self.mlp_reduce = PreparedAllReduceRMSNorm(
                     scratch.mlp.output,
                     scratch.residual,
+                    next_input_layernorm,
+                    scratch.normalized,
+                    eps=float(next_input_eps),
                     runtime=runtime,
                     coordinator=coordinator,
                     session=session,
-                    name=f"{name}.mlp_reduce_add",
+                    name=f"{name}.mlp_reduce_next_norm",
+                    round_before_weight=True,
+                    use_pdl=next_norm_pdl,
                 )
             else:
-                self.mlp_reduce = PreparedAllReduce(
-                    scratch.mlp.output,
-                    scratch.mlp_output,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.mlp_reduce",
-                )
+                self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.output)
+                if self.fused_mlp_reduce:
+                    self.mlp_reduce = PreparedAllReduceAdd(
+                        scratch.mlp.output,
+                        scratch.residual,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce_add",
+                    )
+                else:
+                    self.mlp_reduce = PreparedAllReduce(
+                        scratch.mlp.output,
+                        scratch.mlp_output,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce",
+                    )
 
     def prepare_cycle1(
         self,
@@ -391,10 +576,19 @@ class PreparedGlm54DecoderLayer:
         )
         view.fused_attention_reduce = self.fused_attention_reduce
         view.attention_reduce = self.attention_reduce
+        view._attn_l2_pf0 = self._attn_l2_pf0
+        view._attn_l2_pf1 = self._attn_l2_pf1
+        view._attn_l2_pf2 = self._attn_l2_pf2
+        view._attn_l2_max_b0 = self._attn_l2_max_b0
+        view._attn_l2_max_b1 = self._attn_l2_max_b1
+        view._attn_l2_max_b2 = self._attn_l2_max_b2
         view.is_moe = self.is_moe
         view.mlp = self.mlp
         view.fused_mlp_reduce = self.fused_mlp_reduce
+        view.fused_mlp_next_norm = self.fused_mlp_next_norm
         view.mlp_reduce = self.mlp_reduce
+        view._mlp_l2_pf0 = self._mlp_l2_pf0
+        view._mlp_l2_max_b0 = self._mlp_l2_max_b0
         return view
 
     def _functionalize_shared(self, *, session) -> None:
@@ -431,9 +625,14 @@ class PreparedGlm54DecoderLayer:
         reuse_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         extra_cache: torch.Tensor | None = None,
         extra_slots: torch.Tensor | None = None,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        pre_normed: torch.Tensor | None = None,
+        return_next_norm: bool = False,
+    ):
         return self.forward(
             hidden,
             metadata,
@@ -444,8 +643,13 @@ class PreparedGlm54DecoderLayer:
             reuse_topk=reuse_topk,
             extra_cache=extra_cache,
             extra_slots=extra_slots,
+            linear_latent_cache=linear_latent_cache,
+            linear_index_cache=linear_index_cache,
+            dcp_visible=dcp_visible,
             num_valid_tokens=num_valid_tokens,
             token_scale=token_scale,
+            pre_normed=pre_normed,
+            return_next_norm=return_next_norm,
         )
 
     def forward(
@@ -460,13 +664,22 @@ class PreparedGlm54DecoderLayer:
         reuse_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         extra_cache: torch.Tensor | None = None,
         extra_slots: torch.Tensor | None = None,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
+        dcp_visible: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths)``."""
+        pre_normed: torch.Tensor | None = None,
+        return_next_norm: bool = False,
+    ):
+        """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths[, next_norm])``."""
+        next_norm: torch.Tensor | None = None
         if self._functional:
-            norm_in = torch.empty_like(hidden)
-            rms_norm(hidden, self.input_layernorm_weight, norm_in, self.eps, round_before_weight=True)
+            if pre_normed is not None:
+                norm_in = pre_normed
+            else:
+                norm_in = torch.empty_like(hidden)
+                rms_norm(hidden, self.input_layernorm_weight, norm_in, self.eps, round_before_weight=True)
             attn_partial, topk_indices, selected_lengths = self.attention(
                 norm_in,
                 metadata,
@@ -477,11 +690,29 @@ class PreparedGlm54DecoderLayer:
                 reuse_topk=reuse_topk,
                 extra_cache=extra_cache,
                 extra_slots=extra_slots,
+                linear_latent_cache=linear_latent_cache,
+                linear_index_cache=linear_index_cache,
+                dcp_visible=dcp_visible,
             )
 
             if self.fused_attention_reduce:
                 residual = hidden
                 norm_mlp = self.attention_reduce(attn_partial, residual)
+                if (
+                    self._attn_l2_pf0 is not None
+                    or self._attn_l2_pf1 is not None
+                    or self._attn_l2_pf2 is not None
+                ):
+                    pdl_l2_fill(
+                        self._attn_l2_pf0,
+                        self._attn_l2_pf1,
+                        [norm_mlp, residual],
+                        t2=self._attn_l2_pf2,
+                        max_b0=self._attn_l2_max_b0,
+                        max_b1=self._attn_l2_max_b1,
+                        max_b2=self._attn_l2_max_b2,
+                        ctas=96,
+                    )
             else:
                 attended = (
                     attn_partial
@@ -490,18 +721,47 @@ class PreparedGlm54DecoderLayer:
                 )
                 if self.steering is not None:
                     attended = _apply_steering(attended, self.steering, token_scale)
-                residual = hidden + attended
-                norm_mlp = torch.empty_like(residual)
-                rms_norm(
-                    residual,
-                    self.post_attention_layernorm_weight,
-                    norm_mlp,
-                    self.post_eps,
-                    round_before_weight=True,
-                )
+                    residual = hidden + attended
+                    norm_mlp = torch.empty_like(residual)
+                    rms_norm(
+                        residual,
+                        self.post_attention_layernorm_weight,
+                        norm_mlp,
+                        self.post_eps,
+                        round_before_weight=True,
+                    )
+                else:
+                    residual = torch.empty_like(hidden)
+                    norm_mlp = torch.empty_like(hidden)
+                    _glm54_add_rms_norm_op(
+                        hidden,
+                        attended,
+                        self.post_attention_layernorm_weight,
+                        residual,
+                        norm_mlp,
+                        self.post_eps,
+                    )
 
             if self.is_moe:
-                if self.fused_mlp_reduce:
+                if self.fused_mlp_next_norm:
+                    routed, shared = self.mlp(
+                        norm_mlp,
+                        num_valid_tokens=num_valid_tokens,
+                        combine_output=False,
+                    )
+                    next_norm = self.mlp_reduce(routed, residual, input_addend=shared)
+                    if self._mlp_l2_pf0 is not None:
+                        pdl_l2_fill(
+                            self._mlp_l2_pf0,
+                            None,
+                            [next_norm, residual],
+                            max_b0=self._mlp_l2_max_b0,
+                            max_b1=0,
+                            max_b2=0,
+                            ctas=96,
+                        )
+                    out = residual
+                elif self.fused_mlp_reduce:
                     routed, shared = self.mlp(
                         norm_mlp,
                         num_valid_tokens=num_valid_tokens,
@@ -526,7 +786,20 @@ class PreparedGlm54DecoderLayer:
                     out = residual + mlp_out
             else:
                 mlp_partial = self.mlp(norm_mlp)
-                if self.fused_mlp_reduce:
+                if self.fused_mlp_next_norm:
+                    next_norm = self.mlp_reduce(mlp_partial, residual)
+                    if self._mlp_l2_pf0 is not None:
+                        pdl_l2_fill(
+                            self._mlp_l2_pf0,
+                            None,
+                            [next_norm, residual],
+                            max_b0=self._mlp_l2_max_b0,
+                            max_b1=0,
+                            max_b2=0,
+                            ctas=96,
+                        )
+                    out = residual
+                elif self.fused_mlp_reduce:
                     out = self.mlp_reduce(mlp_partial, residual)
                 else:
                     mlp_out = (
@@ -535,6 +808,8 @@ class PreparedGlm54DecoderLayer:
                         else self.mlp_reduce(mlp_partial)
                     )
                     out = residual + mlp_out
+            if return_next_norm:
+                return out, topk_indices, selected_lengths, next_norm
             return out, topk_indices, selected_lengths
 
         s = self.scratch
@@ -542,7 +817,11 @@ class PreparedGlm54DecoderLayer:
             raise RuntimeError("bound PreparedGlm54DecoderLayer requires active LayerScratch")
         if hidden is not s.residual:
             s.residual.copy_(hidden)
-        rms_norm(s.residual, self.input_layernorm_weight, s.normalized, self.eps, round_before_weight=True)
+        if pre_normed is not None:
+            if pre_normed is not s.normalized:
+                s.normalized.copy_(pre_normed)
+        else:
+            rms_norm(s.residual, self.input_layernorm_weight, s.normalized, self.eps, round_before_weight=True)
         attn_partial, topk_indices, selected_lengths = self.attention(
             s.normalized,
             metadata,
@@ -561,18 +840,34 @@ class PreparedGlm54DecoderLayer:
             attended = self.attention_reduce(attn_partial)
             if self.steering is not None:
                 attended = _apply_steering(attended, self.steering, token_scale)
-            s.residual.add_(attended)
-            rms_norm(
-                s.residual,
-                self.post_attention_layernorm_weight,
-                s.normalized,
-                self.post_eps,
-                round_before_weight=True,
-            )
+                s.residual.add_(attended)
+                rms_norm(
+                    s.residual,
+                    self.post_attention_layernorm_weight,
+                    s.normalized,
+                    self.post_eps,
+                    round_before_weight=True,
+                )
+            else:
+                _glm54_add_rms_norm_op(
+                    s.residual,
+                    attended,
+                    self.post_attention_layernorm_weight,
+                    s.residual,
+                    s.normalized,
+                    self.post_eps,
+                )
             norm_mlp = s.normalized
 
         if self.is_moe:
-            if self.fused_mlp_reduce:
+            if self.fused_mlp_next_norm:
+                routed, shared = self.mlp(
+                    norm_mlp,
+                    num_valid_tokens=num_valid_tokens,
+                    combine_output=False,
+                )
+                next_norm = self.mlp_reduce(routed, s.residual, input_addend=shared)
+            elif self.fused_mlp_reduce:
                 routed, shared = self.mlp(
                     norm_mlp,
                     num_valid_tokens=num_valid_tokens,
@@ -592,12 +887,16 @@ class PreparedGlm54DecoderLayer:
                 s.residual.add_(mlp_out)
         else:
             mlp_partial = self.mlp(norm_mlp)
-            if self.fused_mlp_reduce:
+            if self.fused_mlp_next_norm:
+                next_norm = self.mlp_reduce(mlp_partial, s.residual)
+            elif self.fused_mlp_reduce:
                 self.mlp_reduce(mlp_partial, s.residual)
             else:
                 mlp_out = self.mlp_reduce(mlp_partial)
                 s.residual.add_(mlp_out)
 
+        if return_next_norm:
+            return s.residual, topk_indices, selected_lengths, next_norm
         return s.residual, topk_indices, selected_lengths
 
 

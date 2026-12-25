@@ -9,6 +9,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from b12x.moe._fused_router_topk import (
+    FUSED_ROUTER_TOPK_MAX_ROWS,
+    FusedRouterTopKQuery,
+    fused_router_topk_counter_shape,
+    plan_fused_router_topk,
+)
+from b12x.preparation import plan_from_handle, require_prepared
 
 from hyperflare_recipes.components.bf16_experts import BF16ExpertScratch, PreparedBF16Experts
 from hyperflare_recipes.components.expert_overlap import (
@@ -30,18 +37,82 @@ from hyperflare_recipes.components.expert_overlap import (
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.tuning import declare, register_finalizer
 
+from .parallel import (
+    MOE_INTERMEDIATE_SIZE,
+    SUPPORTED_WORLD_SIZES,
+    local_moe_intermediate,
+)
 from .weights import BF16ExpertWeights, MoEWeights
 
 HIDDEN_SIZE = 6144
 NUM_EXPERTS = 256
 TOP_K = 8
-MOE_INTERMEDIATE_SIZE = 2048
 ROUTED_SCALING_FACTOR = 2.5
-SUPPORTED_WORLD_SIZES = (1, 2, 4, 8)
-SUPPORTED_LOCAL_INTERMEDIATES = tuple(MOE_INTERMEDIATE_SIZE // w for w in SUPPORTED_WORLD_SIZES)
+SUPPORTED_LOCAL_INTERMEDIATES = tuple(
+    dict.fromkeys(local_moe_intermediate(w) for w in SUPPORTED_WORLD_SIZES)
+)
+
+@torch.library.custom_op(
+    "flare::glm54_fused_router_topk",
+    mutates_args=(
+        "partials",
+        "arrive_counter",
+        "topk_logits",
+        "topk_ids",
+        "topk_weights",
+        "router_logits",
+    ),
+)
+def _glm54_fused_router_topk_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    partials: torch.Tensor,
+    arrive_counter: torch.Tensor,
+    topk_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    routed_scaling_factor: float,
+    handle: int,
+) -> None:
+    state = require_prepared(plan_from_handle(handle), "moe.fused_router_topk", x.device)
+    state.run(
+        x,
+        weight,
+        partials,
+        arrive_counter,
+        topk_logits,
+        topk_ids,
+        topk_weights,
+        router_logits=router_logits,
+        correction_bias=correction_bias,
+        num_valid_tokens=num_valid_tokens,
+        routed_scaling_factor=routed_scaling_factor,
+    )
+
+
+@_glm54_fused_router_topk_op.register_fake
+def _glm54_fused_router_topk_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    partials: torch.Tensor,
+    arrive_counter: torch.Tensor,
+    topk_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    routed_scaling_factor: float,
+    handle: int,
+) -> None:
+    pass
 
 
 def _expert_geometry(experts) -> tuple[int, int, int]:
@@ -85,7 +156,7 @@ class MoeScratch:
     @classmethod
     def allocate(cls, tokens: int, world_size: int, device, *, buffers=None) -> MoeScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
-            raise ValueError("GLM-5.4 experts require one, two, four, or eight tensor-parallel ranks")
+            raise ValueError(f"GLM-5.4 experts require world_size in {SUPPORTED_WORLD_SIZES}, got {world_size!r}")
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GLM-5.4 MoE scratch requires positive token capacity")
 
@@ -102,7 +173,7 @@ class MoeScratch:
             shared=MLPScratch.allocate(
                 tokens,
                 HIDDEN_SIZE,
-                MOE_INTERMEDIATE_SIZE // world_size,
+                local_moe_intermediate(world_size),
                 device,
                 buffers=buffers,
             ),
@@ -144,6 +215,7 @@ class PreparedGlm54Moe:
         workspace,
         prefill: bool = False,
         reserve_sms: int = 0,
+        world_size: int | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         combine_output: bool = True,
     ) -> None:
@@ -170,7 +242,7 @@ class PreparedGlm54Moe:
         ):
             raise ValueError(
                 f"GLM-5.4 MoE requires {NUM_EXPERTS} experts, hidden_size={HIDDEN_SIZE}, "
-                f"and TP1/TP2/TP4/TP8 intermediate partition in {SUPPORTED_LOCAL_INTERMEDIATES}, "
+                f"and TP1/TP2/TP4/TP8/TP9 intermediate partition in {SUPPORTED_LOCAL_INTERMEDIATES}, "
                 f"got ({num_experts}, {hidden_size}, {local_intermediate})"
             )
         if (
@@ -192,24 +264,139 @@ class PreparedGlm54Moe:
         gate.weight = torch.nn.Parameter(weights.router, requires_grad=False)
         gate.e_score_correction_bias = weights.correction
 
-        self.router_projection = UnquantizedProjection(
-            source,
-            weights.router,
-            scratch.router_logits,
-            session=session,
-            name=f"{name}.router",
+        self._tokens = int(source.shape[0])
+        self._device = source.device
+        self._has_num_valid_tokens = num_valid_tokens is not None
+        self._prefill = bool(prefill)
+        self._is_bf16_experts = isinstance(weights.experts, BF16ExpertWeights)
+        self._uses_fused_router = bool(
+            not self._is_bf16_experts
+            and not self._prefill
+            and self._tokens <= FUSED_ROUTER_TOPK_MAX_ROWS
+            and weights.router.dtype == torch.bfloat16
+            and weights.correction.dtype in (torch.float32, torch.bfloat16)
         )
-        self.routing = PreparedRouter(
-            scratch.router_logits,
-            scratch.router,
-            session=session,
-            name=f"{name}.route_topk",
-            score_func="sigmoid",
-            renormalize=True,
-            routed_scaling_factor=ROUTED_SCALING_FACTOR,
-            correction_bias=weights.correction,
-            num_valid_tokens=num_valid_tokens,
-        )
+        self._fused_router_handle: int = 0
+        self._fused_router_plan = None
+        self._fused_router_counter: torch.Tensor | None = None
+        self._fused_router_partials_shape: tuple[int, ...] = (1,)
+        self._fused_router_weight: torch.Tensor | None = None
+        self._fused_router_correction: torch.Tensor | None = None
+        self._fused_router_bound_valid: torch.Tensor | None = num_valid_tokens
+        if self._uses_fused_router:
+            record_numeric_tensor(weights.router)
+            record_numeric_tensor(weights.correction)
+            self._fused_router_weight = weights.router
+            self._fused_router_correction = weights.correction
+            self._fused_router_counter = persistent_zeros(
+                fused_router_topk_counter_shape(NUM_EXPERTS),
+                dtype=torch.int32,
+                device=self._device,
+            )
+            bias_dtype = "bfloat16" if weights.correction.dtype == torch.bfloat16 else "float32"
+            self._fused_router_plan = plan_fused_router_topk(
+                FusedRouterTopKQuery(
+                    hidden=HIDDEN_SIZE,
+                    experts=NUM_EXPERTS,
+                    top_k=TOP_K,
+                    max_rows=self._tokens,
+                    score_func="sigmoid",
+                    renormalize=True,
+                    has_correction_bias=True,
+                    has_image_bias=False,
+                    has_valid_tokens=self._has_num_valid_tokens,
+                    bias_dtype=bias_dtype,
+                    use_pdl=True,
+                )
+            )
+            self._fused_router_handle = self._fused_router_plan.handle
+            counter_ref = self._fused_router_counter
+            router_w_ref = weights.router
+            corr_ref = weights.correction
+            bound_valid_ref = num_valid_tokens
+
+            def _prepare_fused_router(state):
+                p_shape = state.partials_shape if state.partials_shape and state.partials_shape[0] > 0 else (1,)
+                partials_buf = torch.empty(p_shape, dtype=torch.float32, device=self._device)
+                return state.prepare_call(
+                    source,
+                    router_w_ref,
+                    partials_buf,
+                    counter_ref,
+                    scratch.router.selected_logits,
+                    scratch.router.ids,
+                    scratch.router.weights,
+                    router_logits=scratch.router_logits,
+                    correction_bias=corr_ref,
+                    num_valid_tokens=bound_valid_ref,
+                    routed_scaling_factor=ROUTED_SCALING_FACTOR,
+                )
+
+            def _benchmark_fused_router(state):
+                p_shape = state.partials_shape if state.partials_shape and state.partials_shape[0] > 0 else (1,)
+                partials_buf = torch.empty(p_shape, dtype=torch.float32, device=self._device)
+                bench_counter = torch.zeros_like(counter_ref)
+                bench_source = torch.empty_like(source)
+                bench_logits = torch.empty_like(scratch.router_logits)
+                bench_sel_logits = torch.empty_like(scratch.router.selected_logits)
+                bench_ids = torch.empty_like(scratch.router.ids)
+                bench_weights = torch.empty_like(scratch.router.weights)
+                bench_valid = (
+                    torch.full_like(bound_valid_ref, self._tokens)
+                    if bound_valid_ref is not None
+                    else None
+                )
+                return state.prepare_call(
+                    bench_source,
+                    router_w_ref,
+                    partials_buf,
+                    bench_counter,
+                    bench_sel_logits,
+                    bench_ids,
+                    bench_weights,
+                    router_logits=bench_logits,
+                    correction_bias=corr_ref,
+                    num_valid_tokens=bench_valid,
+                    routed_scaling_factor=ROUTED_SCALING_FACTOR,
+                )
+
+            def _finalize_fused_router():
+                state = require_prepared(self._fused_router_plan, "moe.fused_router_topk", self._device)
+                p_shape = state.partials_shape if state.partials_shape and state.partials_shape[0] > 0 else (1,)
+                self._fused_router_partials_shape = p_shape
+
+            declare(
+                session,
+                (
+                    self._fused_router_plan.request(
+                        name=f"{name}.fused_router_topk",
+                        prepare_call=_prepare_fused_router,
+                        benchmark_call=_benchmark_fused_router,
+                    ),
+                ),
+            )
+            register_finalizer(session, _finalize_fused_router)
+            self.router_projection = None
+            self.routing = None
+        else:
+            self.router_projection = UnquantizedProjection(
+                source,
+                weights.router,
+                scratch.router_logits,
+                session=session,
+                name=f"{name}.router",
+            )
+            self.routing = PreparedRouter(
+                scratch.router_logits,
+                scratch.router,
+                session=session,
+                name=f"{name}.route_topk",
+                score_func="sigmoid",
+                renormalize=True,
+                routed_scaling_factor=ROUTED_SCALING_FACTOR,
+                correction_bias=weights.correction,
+                num_valid_tokens=num_valid_tokens,
+            )
         self.shared = PreparedMLP(
             source,
             weights.shared,
@@ -222,10 +409,6 @@ class PreparedGlm54Moe:
             activation_mode=_shared_activation_mode(weights.shared),
         )
 
-        self._tokens = int(source.shape[0])
-        self._device = source.device
-        self._has_num_valid_tokens = num_valid_tokens is not None
-        self._prefill = bool(prefill)
         self._trial_combine_output = bool(combine_output)
         self._sh_intermediate = int(scratch.shared.intermediate.shape[1])
         self._schedule_handle = None
@@ -234,7 +417,6 @@ class PreparedGlm54Moe:
         self.concurrent_shared = None
         self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
 
-        self._is_bf16_experts = isinstance(weights.experts, BF16ExpertWeights)
         self._default_valid_tokens: torch.Tensor | None = None
         self._bf16_routes: torch.Tensor | None = None
         if self._is_bf16_experts:
@@ -283,7 +465,7 @@ class PreparedGlm54Moe:
             session=session,
             name=f"{name}.experts",
             workspace=workspace,
-            router_plan=self.routing.plan,
+            router_plan=None if self._uses_fused_router else self.routing.plan,
             a4_prefill=use_a4_prefill,
             a4_prefill_terms=2 if use_a4_prefill else None,
             reserve_sms=reserve_sms,
@@ -293,14 +475,22 @@ class PreparedGlm54Moe:
             or getattr(self.experts, "_is_offloaded_layer_scales", False)
             or getattr(self.experts, "_is_tiered_routed_experts", False)
         )
-        if self._tokens <= 256 and workspace is not None and getattr(workspace, "overlap", False):
+        if (
+            not self._prefill
+            and self._tokens <= 256
+            and workspace is not None
+            and getattr(workspace, "overlap", False)
+        ):
             default_schedule = default_shared_expert_schedule(
                 overlap=True,
                 defer_launch=self._tokens == 1,
             )
+            router_parallel_plan = (
+                self._fused_router_plan if self._uses_fused_router else self.routing.plan
+            )
             self._overlap_owner = ConcurrentSharedExpert(
                 self.shared,
-                parallel_plans=(self.routing.plan, self.experts.plan),
+                parallel_plans=(router_parallel_plan, self.experts.plan),
                 session=session,
                 workspace=workspace,
                 defer_launch=self._tokens == 1,
@@ -308,14 +498,18 @@ class PreparedGlm54Moe:
             self.concurrent_shared = self._overlap_owner
             self.shared_expert_schedule = default_schedule
             if session_autotune_enabled(session) and not is_offloaded:
-                world_size = MOE_INTERMEDIATE_SIZE // local_intermediate
+                resolved_world_size = (
+                    MOE_INTERMEDIATE_SIZE // local_intermediate
+                    if world_size is None
+                    else int(world_size)
+                )
                 self._schedule_base_sig = {
                     "recipe": "glm54",
                     "cls": "PreparedGlm54Moe",
                     "num_experts": NUM_EXPERTS,
                     "top_k": TOP_K,
                     "routed_intermediate": local_intermediate,
-                    "world_size": world_size,
+                    "world_size": resolved_world_size,
                     "prefill": bool(prefill),
                     "a4_prefill": bool(use_a4_prefill),
                     "reserve_sms": int(reserve_sms),
@@ -363,8 +557,10 @@ class PreparedGlm54Moe:
             )
 
     def functional(self, *, session) -> PreparedGlm54Moe:
-        self.router_projection.functional(session=session)
-        self.routing.functional(session=session)
+        if self.router_projection is not None:
+            self.router_projection.functional(session=session)
+        if self.routing is not None:
+            self.routing.functional(session=session)
         self.shared.functional(session=session)
         self.experts.functional(session=session)
         if self._overlap_owner is not None:
@@ -375,7 +571,49 @@ class PreparedGlm54Moe:
         self.scratch = None
         self.output = None
         self._bf16_routes = None
+        self._fused_router_bound_valid = None
         return self
+
+    def _run_fused_router(
+        self,
+        source: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None,
+        scratch: MoeScratch | None,
+    ) -> RouterScratch:
+        assert self._fused_router_weight is not None
+        assert self._fused_router_correction is not None
+        assert self._fused_router_counter is not None
+        partials = torch.empty(
+            self._fused_router_partials_shape, dtype=torch.float32, device=source.device
+        )
+        if scratch is not None:
+            router_logits = scratch.router_logits
+            routes = scratch.router
+        else:
+            rows = int(source.shape[0])
+            router_logits = torch.empty((rows, NUM_EXPERTS), dtype=torch.float32, device=source.device)
+            routes = RouterScratch(
+                selected_logits=torch.empty((rows, TOP_K), dtype=torch.float32, device=source.device),
+                ids=torch.empty((rows, TOP_K), dtype=torch.int32, device=source.device),
+                weights=torch.empty((rows, TOP_K), dtype=torch.float32, device=source.device),
+            )
+        valid = num_valid_tokens if self._has_num_valid_tokens else None
+        _glm54_fused_router_topk_op(
+            source,
+            self._fused_router_weight,
+            partials,
+            self._fused_router_counter,
+            routes.selected_logits,
+            routes.ids,
+            routes.weights,
+            router_logits,
+            self._fused_router_correction,
+            valid,
+            ROUTED_SCALING_FACTOR,
+            self._fused_router_handle,
+        )
+        return routes
 
     def __call__(
         self,
@@ -383,17 +621,32 @@ class PreparedGlm54Moe:
         *,
         num_valid_tokens: torch.Tensor | None = None,
         combine_output: bool = True,
+        scale_storage: list[torch.Tensor] | None = None,
+        scales_expanded: bool = False,
+        skip_w1_csf_decode: bool = False,
     ):
         if self.scratch is not None:
             if source is not self.source:
                 self.source.copy_(source)
-            logits = self.router_projection(self.source)
-            pending = (
-                None
-                if self.concurrent_shared is None
-                else self.concurrent_shared.start(self.source, anchors=(logits,))
-            )
-            self.routing(logits)
+            if self._uses_fused_router:
+                self._run_fused_router(
+                    self.source,
+                    num_valid_tokens=self._fused_router_bound_valid,
+                    scratch=self.scratch,
+                )
+                pending = (
+                    None
+                    if self.concurrent_shared is None
+                    else self.concurrent_shared.start(self.source, anchors=(self.scratch.router.ids,))
+                )
+            else:
+                logits = self.router_projection(self.source)
+                pending = (
+                    None
+                    if self.concurrent_shared is None
+                    else self.concurrent_shared.start(self.source, anchors=(logits,))
+                )
+                self.routing(logits)
             if self._is_bf16_experts:
                 raw_routes = self.experts()
                 routed = (
@@ -417,23 +670,43 @@ class PreparedGlm54Moe:
             torch.add(routed, shared, out=self.scratch.output)
             return self.scratch.output
 
-        logits = self.router_projection(source)
-        pending = (
-            None
-            if self.concurrent_shared is None
-            else self.concurrent_shared.start(source, anchors=(logits,))
-        )
-        routes = (
-            self.routing(logits)
-            if num_valid_tokens is None
-            else self.routing(logits, num_valid_tokens=num_valid_tokens)
-        )
+        if self._uses_fused_router:
+            routes = self._run_fused_router(
+                source,
+                num_valid_tokens=num_valid_tokens,
+                scratch=None,
+            )
+            pending = (
+                None
+                if self.concurrent_shared is None
+                else self.concurrent_shared.start(source, anchors=(routes.ids,))
+            )
+        else:
+            logits = self.router_projection(source)
+            pending = (
+                None
+                if self.concurrent_shared is None
+                else self.concurrent_shared.start(source, anchors=(logits,))
+            )
+            routes = (
+                self.routing(logits)
+                if num_valid_tokens is None
+                else self.routing(logits, num_valid_tokens=num_valid_tokens)
+            )
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
             routed = (raw_routes.float() * routes.weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
         else:
-            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+            routed = self.experts(
+                source,
+                routes.ids,
+                routes.weights,
+                num_valid_tokens=num_valid_tokens,
+                scale_storage=scale_storage,
+                scales_expanded=scales_expanded,
+                skip_w1_csf_decode=skip_w1_csf_decode,
+            )
         if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
             return self.shared(source, residual=routed)
         shared = (
@@ -456,6 +729,9 @@ class PreparedGlm54Moe:
         schedule: str,
         num_valid_tokens: torch.Tensor | None = None,
         combine_output: bool = True,
+        scale_storage: list[torch.Tensor] | None = None,
+        scales_expanded: bool = False,
+        skip_w1_csf_decode: bool = False,
     ):
         launch_order = schedule_launch_order(schedule)
         if launch_order is None:
@@ -466,23 +742,43 @@ class PreparedGlm54Moe:
                 raise ValueError(
                     f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
                 )
-        logits = self.router_projection(source)
-        pending = (
-            None
-            if overlap is None
-            else overlap.start(source, anchors=(logits,), launch_order=launch_order)
-        )
-        routes = (
-            self.routing(logits)
-            if num_valid_tokens is None
-            else self.routing(logits, num_valid_tokens=num_valid_tokens)
-        )
+        if self._uses_fused_router:
+            routes = self._run_fused_router(
+                source,
+                num_valid_tokens=num_valid_tokens,
+                scratch=None,
+            )
+            pending = (
+                None
+                if overlap is None
+                else overlap.start(source, anchors=(routes.ids,), launch_order=launch_order)
+            )
+        else:
+            logits = self.router_projection(source)
+            pending = (
+                None
+                if overlap is None
+                else overlap.start(source, anchors=(logits,), launch_order=launch_order)
+            )
+            routes = (
+                self.routing(logits)
+                if num_valid_tokens is None
+                else self.routing(logits, num_valid_tokens=num_valid_tokens)
+            )
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
             routed = (raw_routes.float() * routes.weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
         else:
-            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+            routed = self.experts(
+                source,
+                routes.ids,
+                routes.weights,
+                num_valid_tokens=num_valid_tokens,
+                scale_storage=scale_storage,
+                scales_expanded=scales_expanded,
+                skip_w1_csf_decode=skip_w1_csf_decode,
+            )
         if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
             return self.shared(source, residual=routed)
         shared = (
@@ -495,6 +791,18 @@ class PreparedGlm54Moe:
         return torch.add(routed, shared)
 
     def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
+        if self._uses_fused_router:
+            class _PlanHolder:
+                def __init__(self, plan):
+                    self.plan = plan
+
+            return collect_shared_expert_schedule_plans(
+                router_projection=None,
+                router_role="routing",
+                router=_PlanHolder(self._fused_router_plan),
+                experts=self.experts,
+                shared=self.shared,
+            )
         return collect_shared_expert_schedule_plans(
             router_projection=self.router_projection,
             router_role="routing",

@@ -12,16 +12,17 @@ import torch
 from flashinfer.triton.norm import rms_norm
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, PreparedAllReduceRMSNorm
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .contract import PAGE_RECORDS, VOCABULARY
 from .indexer import IndexMetadata
-from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
+from .mla import HIDDEN_SIZE, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
+from .parallel import local_attention_heads
 from .state import MLAState
 
 JOINED_WIDTH = 2 * HIDDEN_SIZE
@@ -93,7 +94,7 @@ class MTPScratch:
             hidden=buf(HIDDEN_SIZE),
             attention=MLAScratch.allocate(
                 tokens,
-                NUM_HEADS // world_size,
+                local_attention_heads(world_size),
                 blocks,
                 mode,
                 device,
@@ -375,6 +376,7 @@ class PreparedGlm54MTP:
         position_axes: int = 3,
         inv_freq: torch.Tensor | None = None,
         mask_position_zero: bool = True,
+        embedding_runtime=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MTP mode must be 'decode' or 'prefill', got {mode!r}")
@@ -447,6 +449,31 @@ class PreparedGlm54MTP:
         if getattr(weights, "host_embedding", False):
             self.host_embedding = weights.embedding_gather(rows=rows)
             self.embedding = None
+        elif getattr(weights, "embedding_sharded", False):
+            if embedding_runtime is None and weights.shard.world_size > 1:
+                raise ValueError("column-sharded GLM-5.4 MTP embedding requires embedding_runtime")
+            self.host_embedding = None
+            local_embed_width = int(weights.embedding.shape[1])
+            gathered_embed_width = local_embed_width * weights.shard.world_size
+            local_embed_ex = torch.empty(
+                (rows, local_embed_width), dtype=scratch.embedded.dtype, device=device
+            )
+            gathered_embed_ex = (
+                scratch.embedded
+                if gathered_embed_width == HIDDEN_SIZE
+                else torch.empty((rows, gathered_embed_width), dtype=scratch.embedded.dtype, device=device)
+            )
+            self.embedding = PreparedShardedEmbedding(
+                weights.embedding,
+                metadata.token_ids,
+                local_embed_ex,
+                gathered_embed_ex,
+                runtime=embedding_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.embedding",
+                num_rows=metadata.num_tokens,
+            )
         else:
             self.host_embedding = None
             self.embedding = PreparedEmbedding(
@@ -537,6 +564,7 @@ class PreparedGlm54MTP:
             name=f"{name}.moe",
             workspace=workspace,
             prefill=mode == "prefill",
+            world_size=world_size,
             num_valid_tokens=metadata.num_tokens,
         )
 
@@ -639,6 +667,8 @@ class PreparedGlm54MTP:
             else:
                 assert self.embedding is not None
                 embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.num_tokens)
+                if embedded.shape[-1] != HIDDEN_SIZE:
+                    embedded = embedded[:, :HIDDEN_SIZE].contiguous()
             joined = _draft_inputs(
                 embedded,
                 metadata.hidden,
@@ -660,6 +690,8 @@ class PreparedGlm54MTP:
         else:
             assert self.embedding is not None
             embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.num_tokens)
+            if embedded.shape[-1] != HIDDEN_SIZE:
+                embedded = embedded[:, :HIDDEN_SIZE].contiguous()
         joined = _draft_inputs(
             embedded,
             metadata.hidden,

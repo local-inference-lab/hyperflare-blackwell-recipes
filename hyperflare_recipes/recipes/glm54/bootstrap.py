@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -19,6 +20,7 @@ from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_prefill_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
     one_shot_all_reduce_tokens,
 )
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
@@ -38,7 +40,6 @@ from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.components.capacity import (
     batch_capacities,
-    prefill_capacities,
     request_capacity,
     serving_modes,
     speculative_token_capacity,
@@ -64,12 +65,19 @@ from ignition.progress import phase
 
 from .batch import BatchInputs, PreparedBatch
 from .contract import PAGE_RECORDS, prepare as prepare_contract
+from .dcp_ops import Glm54DcpContext
 from .frontend import chat_template_asset
 from .generation import PreparedGeneration
 from .maintenance import PreparedMaintenance
 from .mla import _projection_activation_mode
 from .model import Glm54Config, Glm54VisionModel
 from .moe import SUPPORTED_WORLD_SIZES
+from .parallel import (
+    glm54_prefill_capacities,
+    glm54_scored_prefill_capacities,
+    local_moe_intermediate,
+)
+from .prefill_multiwave import resolve_multiwave_geometry
 from .pool import ContinuationPool, page_bytes
 from .recipe import RECIPE, Glm54Parameters
 from .speculative import PreparedPrefill, PreparedSpeculativeDecode, SpeculativePreparation
@@ -183,6 +191,18 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculation is not None
 
     @property
+    def dflash_draft(self) -> str | None:
+        return self.parameters.dflash_draft
+
+    @property
+    def has_dflash(self) -> bool:
+        return bool(self.mtp and self.dflash_draft is not None)
+
+    @property
+    def has_mtp_layer(self) -> bool:
+        return bool(self.mtp and self.dflash_draft is None)
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -268,7 +288,15 @@ class PreparationConfig(BasePreparationConfig):
             )
             or any(type(d) is not int or d < 0 for d in self.devices)
         ):
-            raise ValueError("GLM-5.4 requires one, two, four, or eight distinct CUDA devices")
+            raise ValueError("GLM-5.4 requires one, two, four, eight, or nine distinct CUDA devices")
+        if self.dcp_size > 1:
+            if self.paged_swa:
+                raise ValueError("GLM-5.4 Pure DCP=9 does not support --paged-swa; use fixed 128-token ring SWA")
+            if self.has_mtp_layer:
+                raise ValueError(
+                    "GLM-5.4 Pure DCP=9 speculation requires --dflash-draft <path> (or --no-mtp); "
+                    "MTP-78 drafting is not wired for DCP=9"
+                )
 
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -313,10 +341,14 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self) -> tuple[int, ...]:
-        caps = prefill_capacities(self.prefill_chunk_size)
+        caps = glm54_prefill_capacities(self.prefill_chunk_size, len(self.devices))
         if self.tiered_moe_offload.enabled and 128 < self.prefill_chunk_size and 128 not in caps:
             return (128, *caps)
         return caps
+
+    @property
+    def scored_prefill_capacities(self) -> tuple[int, ...]:
+        return glm54_scored_prefill_capacities(self.prefill_chunk_size, len(self.devices))
 
     @property
     def batch_capacities(self) -> tuple[int, ...]:
@@ -327,16 +359,21 @@ class PreparationConfig(BasePreparationConfig):
         return request_capacity(self.max_active)
 
     @property
+    def dcp_size(self) -> int:
+        """Pure Interleaved DCP degree (9 on TP=9, 1 otherwise)."""
+        return 9 if len(self.devices) == 9 else 1
+
+    @property
     def page_tokens(self) -> int:
-        """Logical tokens per replicated rank-local KV page."""
-        return PAGE_RECORDS
+        """Logical tokens per KV superpage (576 for Pure DCP=9, 64 for DCP=1)."""
+        return PAGE_RECORDS * self.dcp_size
 
     @property
     def page_capacity(self) -> int:
         """Fixed KV pages, or the context of every active request when memory does not size them."""
         if self.pages is not None:
             return self.pages
-        return self.minimum_pages or (self.context // self.page_tokens + int(self.mtp)) * self.max_active
+        return self.minimum_pages or (self.context // self.page_tokens + int(self.has_mtp_layer)) * self.max_active
 
     @property
     def preparation_pages(self) -> int:
@@ -495,7 +532,7 @@ def prepare_rank(
         num_layers=num_moe_layers,
         num_experts=snapshot_text.n_routed_experts,
         hidden_size=snapshot_text.hidden_size,
-        intermediate_size=snapshot_text.moe_intermediate_size // shard.world_size,
+        intermediate_size=local_moe_intermediate(shard.world_size, snapshot_text.moe_intermediate_size),
         top_k=snapshot_text.num_experts_per_tok,
         kernel_cache=config.kernel_cache,
         manifest=manifest,
@@ -524,16 +561,17 @@ def prepare_rank(
             device,
             shard=shard,
             progress=progress,
-            mtp=config.mtp,
+            mtp=config.has_mtp_layer,
             expert_activation=expert_activation,
             compress_expert_scales=config.compress_expert_scales,
             expand_expert_scales=config.expand_expert_scales,
             online_mxfp8=config.online_mxfp8,
             host_embedding=config.host_embedding,
             host_allocator=host_allocator,
-            draft_expert_quantization=config.draft_expert_quantization if config.mtp else None,
-            draft_projection_quantization=config.draft_projection_quantization if config.mtp else None,
-            draft_head_quantization=config.draft_head_quantization if draft_active else None,
+            draft_expert_quantization=config.draft_expert_quantization if config.has_mtp_layer else None,
+            draft_projection_quantization=config.draft_projection_quantization if config.has_mtp_layer else None,
+            draft_head_quantization=config.draft_head_quantization if (draft_active and config.has_mtp_layer) else None,
+            dflash_draft=config.dflash_draft if config.has_dflash else None,
             language_model_only=config.language_model_only,
             tiered_packer=tiered.packer,
             peers=peers,
@@ -554,18 +592,27 @@ def prepare_rank(
 
     # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
     page_tokens = config.page_tokens
+    dcp_size = config.dcp_size
+    dcp_ctx: Glm54DcpContext | None = None
     virtual_pages = None
     session = None
     collective = prefill_collective = vocabulary_collective = None
+    shortlist_collective = result_collective = None
+    sampling_collective = logprob_collective = embed_ag_collective = None
     scoring = None
+    dflash_cfg = weights.config.draft if config.has_dflash else None
+    dflash_shard = weights.draft_shard if config.has_dflash else None
 
     try:
         with phase(progress, "Allocate model state and collectives"):
             layout = continuation_layout(
                 weights.config,
                 page_tokens=page_tokens,
-                mtp=config.mtp,
+                mtp=config.has_mtp_layer,
                 paged_swa=config.paged_swa,
+                dflash_config=dflash_cfg,
+                draft_shard=dflash_shard,
+                dcp_size=dcp_size,
             )
             # Native loading sizes a core's continuation rows and KV pages from the serving host's
             # memory within their virtual extents. A core backs only preparation rows and pages.
@@ -581,8 +628,9 @@ def prepare_rank(
             per_page_bytes = page_bytes(
                 weights.config,
                 page_tokens=page_tokens,
-                mtp=config.mtp,
+                mtp=config.has_mtp_layer,
                 paged_swa=config.paged_swa,
+                dcp_size=dcp_size,
             )
             total_device_bytes = torch.cuda.mem_get_info(device)[1]
             max_cache_pages = minimum_across_ranks(total_device_bytes // per_page_bytes, group)
@@ -597,8 +645,11 @@ def prepare_rank(
                 pages,
                 device,
                 page_tokens=page_tokens,
-                mtp=config.mtp,
+                mtp=config.has_mtp_layer,
                 paged_swa=config.paged_swa,
+                dcp_size=dcp_size,
+                dflash_config=dflash_cfg,
+                draft_shard=dflash_shard,
                 storage=core_storage,
                 maximum_pages=max_cache_pages,
                 maximum_rows=max_state_rows if core_storage is not None else None,
@@ -651,25 +702,51 @@ def prepare_rank(
                     ring_open=config.roce_chain,
                     core_storage=core_storage,
                 )
+                embed_ag_collective = collective
+                if config.mtp:
+                    sampling_collective = collective
+                    logprob_collective = collective
             elif group is not None:
+                dma_threshold = 576 if shard.world_size == 9 else DMA_PREFILL_TOKENS
+                dma_caps = list(config.prefill_capacities)
+                if config.prompt_logprobs:
+                    dma_caps.extend(config.scored_prefill_capacities)
+                dma_wave_tokens = []
+                for cap in dma_caps:
+                    if cap >= dma_threshold and (cap * hidden_size) % (shard.world_size * 8) == 0:
+                        geom = (
+                            resolve_multiwave_geometry(cap, world_size=shard.world_size)
+                            if (config.stream_overlap and not config.paged_swa)
+                            else None
+                        )
+                        dma_wave_tokens.append(geom[1] if geom is not None else cap)
+                dma_max_tokens = max(dma_wave_tokens) if dma_wave_tokens else 0
                 prefill_collective = (
                     create_prefill_dma_all_reduce_runtime(
                         group,
                         device,
-                        max_tokens=config.prefill_chunk_size,
+                        max_tokens=dma_max_tokens,
                         hidden_size=hidden_size,
                         ipc=ipc,
                         async_transfer_enabled=config.tiered_moe_offload.enabled,
                     )
-                    if config.prefill_chunk_size >= DMA_PREFILL_TOKENS
+                    if dma_max_tokens >= dma_threshold
                     else None
                 )
                 ar_tokens = (
                     one_shot_all_reduce_tokens(
                         decode_tokens=decode_rows,
                         prefill_capacities=config.prefill_capacities,
-                        dma_threshold=DMA_PREFILL_TOKENS,
+                        dma_threshold=dma_threshold,
+                        draft_tokens=(
+                            slots * dflash_cfg.block_size
+                            if (config.has_dflash and dflash_cfg is not None)
+                            else 0
+                        ),
                         prompt_logprobs=config.prompt_logprobs,
+                        scored_capacities=config.scored_prefill_capacities,
+                        hidden_size=hidden_size,
+                        world_size=shard.world_size,
                     )
                     if prefill_collective is not None
                     else config.token_capacity
@@ -681,19 +758,91 @@ def prepare_rank(
                     hidden_size=hidden_size,
                     ipc=ipc,
                 )
+                vocab_gather_rows = slots if config.mtp else sample_rows
                 vocabulary_collective = create_all_gather_runtime(
                     group,
                     device,
-                    max_rows=sample_rows,
+                    max_rows=vocab_gather_rows,
                     columns=local_vocab * shard.world_size,
                     ipc=ipc,
                 )
+                embed_first, embed_last = shard.padded_partition(hidden_size, alignment=64)
+                embed_local_cols = embed_last - embed_first
+                embed_ag_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=max(512, decode_rows),
+                    columns=embed_local_cols * shard.world_size,
+                    ipc=ipc,
+                )
+                if config.mtp:
+                    from hyperflare_recipes.components.vocabulary_sampling import (
+                        verification_summary_words,
+                    )
+
+                    max_width = max(config.speculative_widths)
+                    sampling_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=sample_rows,
+                        columns=2 * verification_summary_words(max_width) * shard.world_size,
+                        ipc=ipc,
+                    )
+                    logprob_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=sample_rows,
+                        columns=512 * shard.world_size,
+                        ipc=ipc,
+                    )
+                if config.has_dflash:
+                    from hyperflare_recipes.components.draft_sampling import (
+                        PreparedDraftBlockBroadcast,
+                        PreparedDraftDistribution,
+                    )
+                    from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+                    max_width = max(config.speculative_widths)
+                    result_layouts = (
+                        SpeculativeAcceptance.broadcast_layout(slots, max_width),
+                    )
+                    if max_width > 1:
+                        result_layouts += (
+                            PreparedDraftDistribution.broadcast_layout(slots),
+                            PreparedDraftBlockBroadcast.broadcast_layout(slots, max_width - 1),
+                        )
+                    result_collective = create_result_broadcast_runtime(
+                        group,
+                        device,
+                        layouts=result_layouts,
+                        ipc=ipc,
+                    )
+                    shortlist_top_k = dflash_cfg.text["dflash_config"]["selector_top_k"]
+                    shortlist_cols = ((shortlist_top_k * 4 + 63) // 64) * 64
+                    draft_rows = max(sample_rows, slots * dflash_cfg.block_size)
+                    shortlist_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=draft_rows,
+                        columns=shortlist_cols * shard.world_size,
+                        ipc=ipc,
+                    )
+                if dcp_size > 1:
+                    dcp_ctx = Glm54DcpContext.create(
+                        group=group,
+                        device=device,
+                        max_decode_rows=decode_rows,
+                        max_superpages=blocks,
+                        coordinator=coordinator,
+                        ipc=ipc,
+                    )
 
             tuning_payload = {
                 "config": json.loads((snapshot / "config.json").read_text()),
                 "headers": [s.header_sha256 for s in manifest.shards],
                 "world_size": shard.world_size,
-                "contract": "glm54.graph-inputs.v1",
+                "dcp_size": dcp_size,
+                "contract": "glm54.graph-inputs.v3-w34-dcp9",
                 "vision": has_vision,
                 "online_mxfp8": config.online_mxfp8,
                 "compress_expert_scales": config.compress_expert_scales,
@@ -703,7 +852,12 @@ def prepare_rank(
                 "host_embedding": config.host_embedding,
             }
             forward_namespace = dict(tiered.identity_fields())
-            if config.mtp:
+            forward_namespace["contract"] = "glm54.graph-inputs.v4-dcp9"
+            forward_namespace["multiwave"] = bool(config.stream_overlap and not config.paged_swa)
+            forward_namespace["prefill_min_mw"] = 3840
+            if config.has_dflash:
+                forward_namespace["dflash_draft"] = str(Path(config.dflash_draft).resolve())
+            elif config.mtp:
                 if config.draft_expert_quantization is not None:
                     forward_namespace["draft_expert_quantization"] = config.draft_expert_quantization
                 if config.draft_projection_quantization is not None:
@@ -775,7 +929,7 @@ def prepare_rank(
                     hidden=VISION_OUTPUT_HIDDEN,
                     image_slots=config.image_concurrency,
                 )
-                vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
+                vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device, shard=shard)
                 buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
             forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
@@ -790,6 +944,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
+                dcp_size=dcp_size,
             )
             decoder_storage = DecoderScratch.allocate(
                 decode_rows,
@@ -802,10 +957,41 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
+                dcp_size=dcp_size,
             )
 
             speculation = None
-            if config.mtp:
+            if config.has_dflash:
+                from .dflash import (
+                    DFlashSpeculativePreparation,
+                    PreparedDFlashPrefill,
+                    PreparedDFlashSpeculativeDecode,
+                )
+
+                speculation = DFlashSpeculativePreparation(
+                    weights,
+                    pool,
+                    requests,
+                    inputs,
+                    decoder_storage,
+                    session=session,
+                    workspace=arena,
+                    completion=completion,
+                    frame=frame,
+                    sequence=sequence,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    shortlist_runtime=shortlist_collective,
+                    result_runtime=result_collective,
+                    sampling_runtime=sampling_collective,
+                    logprob_runtime=logprob_collective,
+                    embedding_runtime=embed_ag_collective,
+                    sampling_defaults=RECIPE.sampling_defaults,
+                    max_cache_pages=max_cache_pages,
+                    dcp=dcp_ctx,
+                )
+            elif config.has_mtp_layer:
                 speculation = SpeculativePreparation(
                     weights,
                     pool,
@@ -824,6 +1010,9 @@ def prepare_rank(
                     max_cache_pages=max_cache_pages,
                     prefill_tokens=config.prefill_chunk_size,
                     decode_tokens=decode_rows,
+                    sampling_runtime=sampling_collective,
+                    logprob_runtime=logprob_collective,
+                    embedding_runtime=embed_ag_collective,
                     sampling_defaults=RECIPE.sampling_defaults,
                 )
                 buffers["draft_page_tables"] = speculation.draft_tables
@@ -849,7 +1038,12 @@ def prepare_rank(
         graph_count = (
             len(graph_modes)
             * (
-                prefill_graph_count(config.prefill_capacities, scoring, terminal=terminal_capacities)
+                prefill_graph_count(
+                    config.prefill_capacities,
+                    scoring,
+                    terminal=terminal_capacities,
+                    scored_capacities=config.scored_prefill_capacities,
+                )
                 + 4 * len(config.batch_capacities)
             )
             + (len(config.batch_capacities) if False in graph_modes else 0)
@@ -885,6 +1079,8 @@ def prepare_rank(
                         weights.vision,
                         session=session,
                         name=name,
+                        runtime=collective,
+                        coordinator=coordinator,
                         projection_workspace=arena,
                         attention_workspace=arena,
                     )
@@ -909,7 +1105,7 @@ def prepare_rank(
 
             prefill_feedback = (
                 torch.empty((config.prefill_chunk_size, hidden_size), dtype=torch.bfloat16, device=device)
-                if config.mtp
+                if config.has_mtp_layer
                 else None
             )
             for enabled in graph_modes:
@@ -921,6 +1117,7 @@ def prepare_rank(
                     config.prefill_capacities,
                     () if enabled else config.batch_capacities,
                     scoring,
+                    scored_capacities=config.scored_prefill_capacities,
                 ):
                     for capacity in capacities:
                         rows = 1 if mode == "prefill" else capacity
@@ -936,22 +1133,51 @@ def prepare_rank(
                             )
                             storage = prefill_storage if mode == "prefill" else decoder_storage
                             scratch[name] = storage.rows(capacity, mode, sample_rows=rows)
-                            # MTP prefill absorption consumes full post-norm hidden feedback across
-                            # prefill, terminal_prefill, and scored_prefill when speculation is enabled.
+                            # MTP prefill absorption consumes full post-norm hidden feedback;
+                            # DFlash2 prefill absorption captures trailing auxiliary taps.
                             feedback = (
                                 prefill_feedback[:capacity]
-                                if (enabled and mode == "prefill")
+                                if (enabled and mode == "prefill" and config.has_mtp_layer)
                                 else None
                             )
+                            context_capture = None
+                            aux_taps = ()
+                            if enabled and mode == "prefill" and config.has_dflash:
+                                from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+
+                                prefill_ctx_meta = SimpleNamespace(
+                                    positions=metadata[name].indexed.positions,
+                                    starts=torch.zeros((1,), dtype=torch.int64, device=device),
+                                    requests=metadata[name].indexed.requests,
+                                    state_rows=metadata[name].indexed.state_slots,
+                                    query_start_loc=metadata[name].indexed.query_start_loc,
+                                )
+                                aux_taps = tuple(dflash_cfg.target_layers)
+                                context_capture = PreparedContextCapture(
+                                    prefill_ctx_meta,
+                                    len(aux_taps) * hidden_size,
+                                    dflash_cfg.attention.window,
+                                    compact_prefill=True,
+                                )
                             layer_runtime = (
                                 prefill_collective
                                 if (
                                     prefill_collective is not None
                                     and mode == "prefill"
-                                    and capacity >= DMA_PREFILL_TOKENS
+                                    and capacity >= dma_threshold
+                                    and (capacity * hidden_size) % (shard.world_size * 8) == 0
                                 )
                                 else collective
                             )
+                            is_multiwave = (
+                                mode == "prefill"
+                                and layer_runtime is prefill_collective
+                                and prefill_collective is not None
+                                and config.stream_overlap
+                                and not config.paged_swa
+                                and resolve_multiwave_geometry(capacity, world_size=shard.world_size) is not None
+                            )
+                            reserve_sms = 4 if is_multiwave else 0
                             decoders[name] = PreparedGlm54Stack(
                                 weights,
                                 scratch[name],
@@ -971,6 +1197,11 @@ def prepare_rank(
                                 vision=vision_state if mode == "prefill" else None,
                                 sample=sample,
                                 memory_capacity=pool.memory_capacity,
+                                reserve_sms=reserve_sms,
+                                context_capture=context_capture,
+                                aux_taps=aux_taps,
+                                embedding_runtime=embed_ag_collective,
+                                dcp=dcp_ctx,
                             )
                             batch = PreparedBatch(
                                 inputs,
@@ -1000,7 +1231,12 @@ def prepare_rank(
                             )
                             if enabled and mode == "prefill":
                                 assert speculation is not None
-                                forward = PreparedPrefill(speculation, forward, name)
+                                if config.has_dflash:
+                                    forward = PreparedDFlashPrefill(
+                                        speculation, forward, name, metadata=metadata[name]
+                                    )
+                                else:
+                                    forward = PreparedPrefill(speculation, forward, name)
                             if mode == "prefill":
                                 fields = (
                                     (*mode_inputs, "vision_token_indices", "vision_feature_slot")
@@ -1033,7 +1269,11 @@ def prepare_rank(
                     reverse=True,
                 ):
                     name = f"speculative{batch_size}x{width}"
-                    operation = PreparedSpeculativeDecode(speculation, batch_size, width, name)
+                    operation = (
+                        PreparedDFlashSpeculativeDecode(speculation, batch_size, width, name)
+                        if config.has_dflash
+                        else PreparedSpeculativeDecode(speculation, batch_size, width, name)
+                    )
                     operation.prepare()
                     add(name, operation, "speculative", batch_size, width, spec_inputs, enabled=True)
 
@@ -1063,6 +1303,9 @@ def prepare_rank(
                     add(name, resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                     for mode in ("init", "restore", "snapshot"):
                         op_name = f"{mode}{capacity}" + suffix
+                        maint_draft_tables = (
+                            speculation.draft_tables if (enabled and speculation is not None) else None
+                        )
                         operation = PreparedMaintenance(
                             mode,
                             requests,
@@ -1078,7 +1321,7 @@ def prepare_rank(
                             name=op_name,
                             capacity=capacity,
                             admission_buffers=admission,
-                            draft_tables=speculation.draft_tables if enabled else None,
+                            draft_tables=maint_draft_tables,
                             page_tokens=page_tokens,
                         )
                         fields = (
@@ -1095,7 +1338,7 @@ def prepare_rank(
                             (
                                 *fields,
                                 "page_tables",
-                                *(("draft_page_tables",) if enabled else ()),
+                                *(("draft_page_tables",) if maint_draft_tables is not None else ()),
                                 *commands.buffers(),
                             ),
                             enabled=enabled,
@@ -1107,6 +1350,8 @@ def prepare_rank(
         storage = vision_metadata = feedback = prefill_feedback = None
         if speculation is not None:
             speculation.release_examples()
+        if dcp_ctx is not None:
+            dcp_ctx.examples.clear()
         torch.cuda.empty_cache()
         memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
 
@@ -1143,6 +1388,35 @@ def prepare_rank(
         )
         arena.release_preparation()
 
+        from contextlib import ExitStack, contextmanager
+
+        class _CompositeCapture:
+            def __init__(self, primary, extras: tuple[object, ...]) -> None:
+                self._primary = primary
+                self._extras = tuple(x for x in extras if x is not None and x is not primary)
+
+            def __getattr__(self, name: str):
+                return getattr(self._primary, name)
+
+            @contextmanager
+            def capture(self, stream=None):
+                with ExitStack() as stack:
+                    if self._primary is not None and hasattr(self._primary, "capture"):
+                        stack.enter_context(self._primary.capture(stream=stream))
+                    for item in self._extras:
+                        if hasattr(item, "capture"):
+                            stack.enter_context(item.capture(stream=stream))
+                    yield self._primary
+
+        capture_extras = (
+            *(dcp_ctx.capture_collectives() if dcp_ctx is not None else ()),
+        )
+        capture_collective = (
+            _CompositeCapture(collective, capture_extras)
+            if (collective is not None and capture_extras)
+            else collective
+        )
+
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
         trials = _capture_trial_graphs(
@@ -1152,7 +1426,7 @@ def prepare_rank(
             device=device,
             stream=stream,
             graph_pool=graph_pool,
-            collective=collective,
+            collective=capture_collective,
             coordinator=coordinator,
             progress=progress,
             core_storage=core_storage,
@@ -1239,7 +1513,7 @@ def prepare_rank(
             device=device,
             stream=stream,
             pool=graph_pool,
-            collective=collective,
+            collective=capture_collective,
             coordinator=coordinator,
             compile_decoder=config.compile_decoder,
             progress=progress,
@@ -1314,6 +1588,7 @@ def prepare_rank(
             "total_device_bytes": total,
             "headroom_bytes": config.headroom_bytes,
             "page_tokens": page_tokens,
+            "dcp_size": dcp_size,
             "allocated_bytes": torch.cuda.memory_allocated(device),
             "reserved_bytes": torch.cuda.memory_reserved(device),
             "tuning": tuning,
@@ -1341,7 +1616,7 @@ def prepare_rank(
         else:
             eos_token_ids = list(weights.config.eos_token_id)
 
-        cache_regions = pool.history_regions(buffers, replicated=True)
+        cache_regions = pool.history_regions(buffers, replicated=(dcp_size == 1))
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,
@@ -1366,7 +1641,7 @@ def prepare_rank(
                 buffers,
                 pool,
                 page_tokens=page_tokens,
-                draft_lag=1 if config.mtp else None,
+                draft_lag=0 if config.has_dflash else (1 if config.has_mtp_layer else None),
                 regions=cache_regions,
                 image_slots=config.image_concurrency,
                 steering=False,
@@ -1405,6 +1680,12 @@ def prepare_rank(
             collective,
             prefill_collective,
             vocabulary_collective,
+            shortlist_collective,
+            result_collective,
+            sampling_collective,
+            logprob_collective,
+            embed_ag_collective,
+            dcp_ctx,
             coordinator,
             speculation,
             vision_state,
@@ -1420,6 +1701,7 @@ def prepare_rank(
             "head": "head",
             "loop_gates": "loop_gates",
             "mtp": "mtp",
+            "draft": "draft",
             "vision": "vision",
         }
         host_embed_close = (
@@ -1454,6 +1736,12 @@ def prepare_rank(
                 virtual_pages,
                 prefill_collective,
                 vocabulary_collective,
+                shortlist_collective,
+                result_collective,
+                sampling_collective,
+                logprob_collective,
+                embed_ag_collective,
+                *(dcp_ctx.close_resources() if dcp_ctx is not None else ()),
                 collective,
             ),
             server_config=server_config,
@@ -1479,6 +1767,12 @@ def prepare_rank(
             virtual_pages,
             prefill_collective,
             vocabulary_collective,
+            shortlist_collective,
+            result_collective,
+            sampling_collective,
+            logprob_collective,
+            embed_ag_collective,
+            *(dcp_ctx.close_resources() if dcp_ctx is not None else ()),
             collective,
         ):
             try:

@@ -100,6 +100,45 @@ def _fake_attend_dual_and_expand(query, cache, selected, lengths, selected_lengt
     pass
 
 
+@torch.library.custom_op("flare::sparse_mla_raw_lse", mutates_args=("output", "lse", "scratch"))
+def _attend_raw_lse(query: torch.Tensor, cache: torch.Tensor, selected: torch.Tensor,
+                    lengths: torch.Tensor, selected_lengths: torch.Tensor, sink: torch.Tensor | None,
+                    output: torch.Tensor, lse: torch.Tensor, scratch: torch.Tensor, handle: int) -> None:
+    binding = sparse_mla.bind(plan_from_handle(handle), scratch=scratch, q=query, kv_cache=cache,
+        selected_indices=selected, cache_lengths=lengths, selected_lengths=selected_lengths, attention_sink=sink)
+    result = sparse_mla.run(binding)
+    output.copy_(result[0])
+    lse.copy_(result[1])
+
+
+@_attend_raw_lse.register_fake
+def _fake_attend_raw_lse(query, cache, selected, lengths, selected_lengths, sink, output, lse, scratch, handle):
+    pass
+
+
+@torch.library.custom_op("flare::sparse_mla_dual_raw_lse", mutates_args=("output", "lse", "scratch"))
+def _attend_dual_raw_lse(query: torch.Tensor, cache: torch.Tensor, selected: torch.Tensor,
+                         lengths: torch.Tensor, selected_lengths: torch.Tensor,
+                         extra_cache: torch.Tensor, extra_selected: torch.Tensor,
+                         extra_selected_lengths: torch.Tensor, sink: torch.Tensor | None,
+                         output: torch.Tensor, lse: torch.Tensor, scratch: torch.Tensor,
+                         handle: int) -> None:
+    binding = sparse_mla.bind(plan_from_handle(handle), scratch=scratch, q=query, kv_cache=cache,
+        selected_indices=selected, cache_lengths=lengths, selected_lengths=selected_lengths,
+        extra_kv_cache=extra_cache, extra_selected_indices=extra_selected,
+        extra_selected_lengths=extra_selected_lengths, attention_sink=sink)
+    result = sparse_mla.run(binding)
+    output.copy_(result[0])
+    lse.copy_(result[1])
+
+
+@_attend_dual_raw_lse.register_fake
+def _fake_attend_dual_raw_lse(query, cache, selected, lengths, selected_lengths,
+                              extra_cache, extra_selected, extra_selected_lengths, sink,
+                              output, lse, scratch, handle):
+    pass
+
+
 class PreparedLatentCacheWriter:
     """Write GLM_NEXT latent records into fixed paged storage.
 
@@ -304,6 +343,41 @@ class PreparedSparseMLA:
         else:
             self.output.copy_(result)
         return self.output
+
+    def attend_raw_lse(self, query, selected, cache_lengths, selected_lengths, *,
+                       cache=None, extra_cache=None, extra_selected=None, extra_selected_lengths=None):
+        """Attend and return ``(output, lse)`` without pre-zeroing output/lse buffers.
+
+        Safe on SM120 GLM_NSA sparse MLA because the kernel unconditionally writes
+        ``out = 0.0`` and ``lse = -inf`` for rows with ``selected_lengths == 0``.
+        Eliminates 2 memset CUDA Graph nodes per attention call.
+        """
+        if self.output is not None or not self.return_lse:
+            raise RuntimeError("attend_raw_lse requires functional sparse MLA with return_lse=True")
+        if not self.has_extra_cache and (
+            extra_cache is not None or extra_selected is not None or extra_selected_lengths is not None
+        ):
+            raise ValueError(
+                "extra_cache, extra_selected, and extra_selected_lengths require caps.has_extra_cache=True"
+            )
+        shape, stride, dtype = self.output_layout
+        output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        lse = torch.empty_strided(*self.lse_layout, dtype=torch.float32, device=query.device)
+        scratch, = (torch.empty(s_shape, dtype=s_dtype, device=query.device) for s_shape, s_dtype in self.scratch_layout)
+        resolved_cache = self.inputs["kv_cache"] if cache is None else cache
+        if self.has_extra_cache:
+            if extra_selected is None or extra_selected_lengths is None:
+                raise ValueError(
+                    "functional dual-bank sparse MLA requires extra_selected and extra_selected_lengths"
+                )
+            resolved_extra_cache = self.inputs["extra_kv_cache"] if extra_cache is None else extra_cache
+            _attend_dual_raw_lse(query, resolved_cache, selected, cache_lengths, selected_lengths,
+                                 resolved_extra_cache, extra_selected, extra_selected_lengths,
+                                 self.inputs["attention_sink"], output, lse, scratch, self.plan.handle)
+        else:
+            _attend_raw_lse(query, resolved_cache, selected, cache_lengths, selected_lengths,
+                            self.inputs["attention_sink"], output, lse, scratch, self.plan.handle)
+        return output, lse
 
     def attend_and_expand(self, query, selected, cache_lengths, selected_lengths, expand_weight, *,
                           cache=None, extra_cache=None, extra_selected=None, extra_selected_lengths=None):

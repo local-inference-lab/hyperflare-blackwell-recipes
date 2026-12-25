@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import isfinite
+from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,12 @@ from ignition.preparation.persistent import (
 from ignition.preparation.rebuild_manifest import weight_container
 
 from .model import Glm54Config, create_model_tree, is_full_indexer_layer
+from .parallel import (
+    attention_head_partition,
+    dense_intermediate_partition,
+    local_moe_intermediate,
+    moe_intermediate_partition,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -135,8 +142,7 @@ def allocate_expert_scale_scratch(
         raise ValueError("expert_count must be a positive integer")
     if hidden_size <= 0 or hidden_size % 128 != 0:
         raise ValueError(f"NVFP4 CSF scale scratch requires 128-aligned hidden_size, got {hidden_size}")
-    first, last = shard.partition(intermediate_size, alignment=32)
-    local = last - first
+    local = local_moe_intermediate(shard.world_size, intermediate_size)
     w13_rows = (2 * local + 127) // 128 * 128
     w2_cols = (local // 16 + 3) // 4 * 4
     device = torch.device(device)
@@ -207,9 +213,12 @@ class ModelWeights:
     expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None
     allocated_bytes: int
     mtp: MTPWeights | None = None
+    draft: object | None = None
+    draft_shard: TensorParallelShard | None = None
     vision: object | None = None
     host_embedding: bool = False
     host_embedding_owner: object | None = None
+    embedding_sharded: bool = False
 
     def embedding_gather(self, *, rows: int, max_ctas: int | None = None) -> HostRowGather | None:
         """Return a ``HostRowGather`` for host-resident embeddings, or ``None`` when GPU-resident."""
@@ -244,6 +253,7 @@ class ModelWeights:
         draft_expert_quantization: str | None = "nvfp4_w4a16",
         draft_projection_quantization: str | None = "nvfp4",
         draft_head_quantization: str | None = "nvfp4",
+        dflash_draft: str | Path | None = None,
         language_model_only: bool = False,
         tiered_packer=None,
         peers=None,
@@ -291,6 +301,7 @@ class ModelWeights:
             peers=peers,
         ) as loader:
             embed_name = f"{TEXT_PREFIX}.embed_tokens.weight"
+            embedding_sharded = False
             if host_embedding:
                 with transient_storage_context(active_core_storage()):
                     temp_embed = loader.load_tensor(embed_name, temporary=True)
@@ -299,6 +310,30 @@ class ModelWeights:
                     )
                     del temp_embed
                 torch.cuda.empty_cache()
+            elif shard.world_size > 1:
+                col0, col1 = shard.padded_partition(text.hidden_size, alignment=64)
+                padded_cols = col1 - col0
+                real_col1 = min(col1, text.hidden_size)
+                real_cols = max(0, real_col1 - col0)
+                if real_cols == padded_cols:
+                    embedding = loader.load_tensor(
+                        embed_name,
+                        extent=(slice(None), slice(col0, real_col1)),
+                    )
+                else:
+                    embedding = persistent_zeros(
+                        (text.vocab_size, padded_cols), dtype=torch.bfloat16, device=device
+                    )
+                    if real_cols > 0:
+                        part = loader.load_tensor(
+                            embed_name,
+                            extent=(slice(None), slice(col0, real_col1)),
+                            temporary=True,
+                        )
+                        embedding[:, :real_cols].copy_(part)
+                        del part
+                embedding_sharded = True
+                tree.model.language_model.embed_tokens.weight = torch.nn.Parameter(embedding, requires_grad=False)
             else:
                 embedding = loader.load_tensor(embed_name)
                 tree.model.language_model.embed_tokens.weight = torch.nn.Parameter(embedding, requires_grad=False)
@@ -337,6 +372,27 @@ class ModelWeights:
                 )
             draft = loader.load_mtp(scales, draft_head=draft_head) if mtp else None
 
+        dflash_weights = None
+        draft_shard = None
+        if dflash_draft is not None:
+            from dataclasses import replace as _replace
+            from pathlib import Path as _Path
+            from hyperflare_recipes.components.dflash2_weights import DraftWeights as DFlashWeights
+            from .dflash import load_dflash_config
+
+            dflash_path = _Path(dflash_draft).resolve()
+            dflash_cfg = load_dflash_config(dflash_path, text)
+            config = _replace(config, draft=dflash_cfg)
+            draft_shard = shard
+            dflash_weights = DFlashWeights.load(
+                dflash_path,
+                dflash_cfg,
+                device,
+                draft_shard,
+                progress=progress if shard.rank == 0 else None,
+                online_mxfp8=False,
+            )
+
         vision = None
         if not language_model_only:
             from .vision import VisionWeights
@@ -348,7 +404,7 @@ class ModelWeights:
                 progress=progress if shard.rank == 0 else None,
                 progress_label="Load vision weights",
             ) as vision_loader:
-                vision = VisionWeights.load(tree.model.visual, vision_loader)
+                vision = VisionWeights.load(tree.model.visual, vision_loader, shard=shard)
 
         torch.cuda.synchronize(device)
         return cls(
@@ -363,9 +419,12 @@ class ModelWeights:
             expert_scale_scratch=scales,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             mtp=draft,
+            draft=dflash_weights,
+            draft_shard=draft_shard,
             vision=vision,
             host_embedding=bool(host_embedding),
             host_embedding_owner=host_embedding_owner,
+            embedding_sharded=embedding_sharded,
         )
 
 
@@ -491,9 +550,8 @@ class Glm54WeightLoader(DirectWeightLoader):
         return f"{TEXT_PREFIX}.layers.{layer}"
 
     def _a4_prefill_enabled(self) -> bool:
-        from hyperflare_recipes.components.sm103 import is_sm103
-
-        return self.expert_activation == "a16" and not is_sm103(self.device)
+        # Pure W4A16 precision contract: retain BF16 activations in both prefill and decode.
+        return False
 
     def _convert_bf16_linear(self, weight: torch.Tensor, *, mode: str | None) -> object:
         """Convert a temporary BF16 projection to MXFP8 or NVFP4 when requested."""
@@ -513,11 +571,20 @@ class Glm54WeightLoader(DirectWeightLoader):
         *,
         rows: tuple[int, int] | None = None,
         columns: tuple[int, int] | None = None,
+        padded_rows: int | None = None,
+        padded_columns: int | None = None,
         convert: str | None = None,
     ) -> object:
         fmt = self.linear_format(prefix)
         will_convert = convert is not None and fmt == "bfloat16"
-        loaded = self.load_linear(prefix, rows=rows, columns=columns, temporary=will_convert)
+        loaded = self.load_linear(
+            prefix,
+            rows=rows,
+            columns=columns,
+            padded_rows=padded_rows,
+            padded_columns=padded_columns,
+            temporary=will_convert,
+        )
         if not will_convert:
             return loaded
         result = self._convert_bf16_linear(loaded, mode=convert)
@@ -530,6 +597,8 @@ class Glm54WeightLoader(DirectWeightLoader):
         *,
         row_ranges: Sequence[tuple[int, int] | None] | None = None,
         column_range: tuple[int, int] | None = None,
+        padded_rows: int | None = None,
+        padded_columns: int | None = None,
         convert: str | None = None,
     ) -> object:
         prefixes = tuple(prefixes)
@@ -538,6 +607,8 @@ class Glm54WeightLoader(DirectWeightLoader):
             prefixes,
             row_ranges=row_ranges,
             column_range=column_range,
+            padded_rows=padded_rows,
+            padded_columns=padded_columns,
             temporary=will_convert,
         )
         if not will_convert:
@@ -631,28 +702,60 @@ class Glm54WeightLoader(DirectWeightLoader):
             if projection_conversion is ...
             else projection_conversion
         )
-        h0, h1 = self.shard.partition(text.num_attention_heads)
-        local_heads = h1 - h0
+        h0, h1, local_heads = attention_head_partition(self.shard, text.num_attention_heads)
+        actual_heads = h1 - h0
+        padded_heads = actual_heads < local_heads
         q_rows = (h0 * text.qk_head_dim, h1 * text.qk_head_dim)
         v_cols = (h0 * text.v_head_dim, h1 * text.v_head_dim)
         kv_head_width = text.qk_nope_head_dim + text.v_head_dim
         kv_rows = (h0 * kv_head_width, h1 * kv_head_width)
 
+        full_indexer = is_full_indexer_layer(self.config, layer)
+        merge_qkv_wk = (
+            full_indexer
+            and not convert
+            and self.linear_format(f"{prefix}.q_a_proj") == "bfloat16"
+            and self.linear_format(f"{prefix}.kv_a_proj_with_mqa") == "bfloat16"
+            and self.linear_format(f"{prefix}.indexer.wk") == "bfloat16"
+        )
+        qkv_group = (
+            (f"{prefix}.q_a_proj", f"{prefix}.kv_a_proj_with_mqa", f"{prefix}.indexer.wk")
+            if merge_qkv_wk
+            else (f"{prefix}.q_a_proj", f"{prefix}.kv_a_proj_with_mqa")
+        )
         result: dict[str, object] = {
             "qkv_a_proj": self._load_projection_group(
-                (f"{prefix}.q_a_proj", f"{prefix}.kv_a_proj_with_mqa"),
+                qkv_group,
                 convert=convert,
             ),
-            "q_b_proj": self._load_projection(f"{prefix}.q_b_proj", rows=q_rows, convert=convert),
-            "o_proj": self._load_projection(f"{prefix}.o_proj", columns=v_cols, convert=convert),
+            "q_b_proj": self._load_projection(
+                f"{prefix}.q_b_proj",
+                rows=q_rows,
+                padded_rows=local_heads * text.qk_head_dim if padded_heads else None,
+                convert=convert,
+            ),
+            "o_proj": self._load_projection(
+                f"{prefix}.o_proj",
+                columns=v_cols,
+                padded_columns=local_heads * text.v_head_dim if padded_heads else None,
+                convert=convert,
+            ),
             "q_a_layernorm.weight": self.load_tensor(f"{prefix}.q_a_layernorm.weight"),
             "kv_a_layernorm.weight": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
         }
         # Absorbed kv_b_proj stays BF16 as [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
         if self.linear_format(f"{prefix}.kv_b_proj") != "bfloat16":
             raise ValueError(f"{prefix}.kv_b_proj: GLM-5.4 MLA absorption requires BF16 weights")
-        kv_b = self.load_tensor(f"{prefix}.kv_b_proj.weight", extent=slice(*kv_rows))
         expected_kv_shape = (local_heads * kv_head_width, text.kv_lora_rank)
+        if padded_heads:
+            kv_source = self._sources[f"{prefix}.kv_b_proj.weight"]
+            if kv_source.dtype != torch.bfloat16:
+                raise ValueError(f"{prefix}.kv_b_proj.weight: expected BF16, got {kv_source.dtype}")
+            kv_b = persistent_zeros(expected_kv_shape, dtype=torch.bfloat16, device=self.device)
+            self._copy(kv_b[: actual_heads * kv_head_width], kv_source[slice(*kv_rows)])
+            self._session.flush()
+        else:
+            kv_b = self.load_tensor(f"{prefix}.kv_b_proj.weight", extent=slice(*kv_rows))
         if kv_b.shape != expected_kv_shape or kv_b.dtype != torch.bfloat16:
             raise ValueError(
                 f"{prefix}.kv_b_proj.weight: expected BF16 {expected_kv_shape}, "
@@ -660,12 +763,29 @@ class Glm54WeightLoader(DirectWeightLoader):
             )
         result["kv_b_proj"] = kv_b.view(local_heads, kv_head_width, text.kv_lora_rank)
 
-        if is_full_indexer_layer(self.config, layer):
-            for key, expected_shape in (
-                ("indexer.wk", (text.index_head_dim, text.hidden_size)),
-                ("indexer.wq_b", (text.index_n_heads * text.index_head_dim, text.q_lora_rank)),
-                ("indexer.weights_proj", (text.index_n_heads, text.hidden_size)),
-            ):
+        if full_indexer:
+            if merge_qkv_wk:
+                qkv_t = result["qkv_a_proj"]
+                assert isinstance(qkv_t, torch.Tensor)
+                wk_view = qkv_t[qkv_t.shape[0] - text.index_head_dim :]
+                if wk_view.shape != (text.index_head_dim, text.hidden_size) or wk_view.dtype != torch.bfloat16:
+                    raise ValueError(
+                        f"{prefix}.indexer.wk merged view mismatch: got {tuple(wk_view.shape)} {wk_view.dtype}"
+                    )
+                result["indexer.wk"] = wk_view
+            idx_specs = (
+                (
+                    ("indexer.wq_b", (text.index_n_heads * text.index_head_dim, text.q_lora_rank)),
+                    ("indexer.weights_proj", (text.index_n_heads, text.hidden_size)),
+                )
+                if merge_qkv_wk
+                else (
+                    ("indexer.wk", (text.index_head_dim, text.hidden_size)),
+                    ("indexer.wq_b", (text.index_n_heads * text.index_head_dim, text.q_lora_rank)),
+                    ("indexer.weights_proj", (text.index_n_heads, text.hidden_size)),
+                )
+            )
+            for key, expected_shape in idx_specs:
                 weight = self.load_tensor(f"{prefix}.{key}.weight")
                 if weight.shape != expected_shape or weight.dtype != torch.bfloat16:
                     raise ValueError(
@@ -751,25 +871,41 @@ class Glm54WeightLoader(DirectWeightLoader):
             else projection_conversion
         )
         if layer < text.first_k_dense_replace:
-            extent = self.shard.partition(text.intermediate_size, alignment=32)
+            d0, d1, local_dense = dense_intermediate_partition(self.shard, text.intermediate_size)
+            extent = (d0, d1)
+            pad_dense = local_dense if (d1 - d0) < local_dense else None
             gate_up = self._load_projection_group(
                 (f"{prefix}.gate_proj", f"{prefix}.up_proj"),
                 row_ranges=(extent, extent),
+                padded_rows=pad_dense,
                 convert=convert,
             )
-            down = self._load_projection(f"{prefix}.down_proj", columns=extent, convert=convert)
+            down = self._load_projection(
+                f"{prefix}.down_proj",
+                columns=extent,
+                padded_columns=pad_dense,
+                convert=convert,
+            )
             return MLPWeights(gate_up=gate_up, down=down)
 
         shared_width = text.n_shared_experts * text.moe_intermediate_size
-        extent = self.shard.partition(shared_width, alignment=32)
+        s0, s1, local_shared = moe_intermediate_partition(self.shard, shared_width)
+        extent = (s0, s1)
+        pad_shared = local_shared if (s1 - s0) < local_shared else None
         shared_prefix = prefix + ".shared_experts"
         shared = MLPWeights(
             gate_up=self._load_projection_group(
                 (f"{shared_prefix}.gate_proj", f"{shared_prefix}.up_proj"),
                 row_ranges=(extent, extent),
+                padded_rows=pad_shared,
                 convert=convert,
             ),
-            down=self._load_projection(f"{shared_prefix}.down_proj", columns=extent, convert=convert),
+            down=self._load_projection(
+                f"{shared_prefix}.down_proj",
+                columns=extent,
+                padded_columns=pad_shared,
+                convert=convert,
+            ),
         )
         router = self.load_tensor(f"{prefix}.gate.weight")
         correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias", dtype=torch.float32)
@@ -931,6 +1067,7 @@ class Glm54WeightLoader(DirectWeightLoader):
         *,
         ids: tuple[int, ...],
         intermediate_range: tuple[int, int],
+        padded_intermediate_size: int | None = None,
     ) -> BF16ExpertWeights:
         """Load checkpoint-exact BF16 routed experts in ``[gate, up]`` order for ``PreparedBF16Experts``."""
         import torch
@@ -939,30 +1076,56 @@ class Glm54WeightLoader(DirectWeightLoader):
         hidden_size = text.hidden_size
         intermediate_size = text.moe_intermediate_size
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)
-        local = last - first
+        actual_local = last - first
+        local = actual_local if padded_intermediate_size is None else int(padded_intermediate_size)
+        if local < actual_local or local % 16:
+            raise ValueError(
+                f"BF16 expert padded_intermediate_size ({local}) must be 16-aligned and >= {actual_local}"
+            )
         count = len(ids)
 
-        gate_up = persistent_empty((count, 2 * local, hidden_size), dtype=torch.bfloat16, device=self.device)
-        down = persistent_empty((count, hidden_size, local), dtype=torch.bfloat16, device=self.device)
+        padded = local > actual_local
+        alloc = persistent_zeros if padded else persistent_empty
+        gate_up = alloc((count, 2 * local, hidden_size), dtype=torch.bfloat16, device=self.device)
+        down = alloc((count, hidden_size, local), dtype=torch.bfloat16, device=self.device)
+        down_stage = (
+            torch.empty((count, hidden_size, actual_local), dtype=torch.bfloat16, device=self.device)
+            if padded else None
+        )
         fused_gu = self._sources.get(f"{prefix}.gate_up_proj")
         fused_dn = self._sources.get(f"{prefix}.down_proj")
         if fused_gu is not None and fused_dn is not None:
             for out_index, expert in enumerate(ids):
-                self._copy(gate_up[out_index, :local], fused_gu[expert, first:last])
+                self._copy(gate_up[out_index, :actual_local], fused_gu[expert, first:last])
                 self._copy(
-                    gate_up[out_index, local:],
+                    gate_up[out_index, local : local + actual_local],
                     fused_gu[expert, intermediate_size + first : intermediate_size + last],
                 )
-                self._copy(down[out_index], fused_dn[expert, :, first:last])
+                self._copy(
+                    down_stage[out_index] if padded else down[out_index],
+                    fused_dn[expert, :, first:last],
+                    numeric=not padded,
+                )
         else:
             for out_index, expert in enumerate(ids):
                 gate_src = self._sources[f"{prefix}.{expert}.gate_proj.weight"]
                 up_src = self._sources[f"{prefix}.{expert}.up_proj.weight"]
                 down_src = self._sources[f"{prefix}.{expert}.down_proj.weight"]
-                self._copy(gate_up[out_index, :local], gate_src[first:last])
-                self._copy(gate_up[out_index, local:], up_src[first:last])
-                self._copy(down[out_index], down_src[:, first:last])
+                self._copy(gate_up[out_index, :actual_local], gate_src[first:last])
+                self._copy(gate_up[out_index, local : local + actual_local], up_src[first:last])
+                self._copy(
+                    down_stage[out_index] if padded else down[out_index],
+                    down_src[:, first:last],
+                    numeric=not padded,
+                )
         self._session.flush()
+        if down_stage is not None:
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            down[:, :, :actual_local].copy_(down_stage)
+            del down_stage
+            record_numeric_tensor(gate_up)
+            record_numeric_tensor(down)
         return BF16ExpertWeights(gate_up=gate_up, down=down)
 
     def load_experts(
@@ -987,14 +1150,20 @@ class Glm54WeightLoader(DirectWeightLoader):
         ):
             raise ValueError(f"GLM-5.4 expert IDs must be distinct integers in [0, {text.n_routed_experts})")
 
-        extent = self.shard.partition(text.moe_intermediate_size, alignment=32)
+        m0, m1, local_moe = moe_intermediate_partition(self.shard, text.moe_intermediate_size)
+        extent = (m0, m1)
+        pad_moe = local_moe if (m1 - m0) < local_moe else None
         fmt, mode = self._expert_format(prefix, ids)
 
         if fmt == "bfloat16":
             if draft and self.draft_expert_quantization == "bf16":
-                return self._load_bf16_experts(prefix, ids=ids, intermediate_range=extent)
+                return self._load_bf16_experts(
+                    prefix, ids=ids, intermediate_range=extent, padded_intermediate_size=pad_moe
+                )
             if not draft:
-                return self._load_bf16_experts(prefix, ids=ids, intermediate_range=extent)
+                return self._load_bf16_experts(
+                    prefix, ids=ids, intermediate_range=extent, padded_intermediate_size=pad_moe
+                )
             return self._load_per_expert_bf16_as_nvfp4(
                 prefix,
                 ids=ids,
@@ -1016,19 +1185,19 @@ class Glm54WeightLoader(DirectWeightLoader):
                 hidden_size=text.hidden_size,
                 intermediate_size=text.moe_intermediate_size,
                 intermediate_range=extent,
+                padded_intermediate_size=pad_moe,
                 scale_vectors=_expert_scales(self._sources, prefixes),
                 scale_scratch=scale_scratch,
                 activation_mode=self.expert_activation,
-                a4_prefill=True if self._a4_prefill_enabled() else None,
+                a4_prefill=bool(self._a4_prefill_enabled()),
             )
 
         from hyperflare_recipes.components.sm103 import is_sm103
 
         sm103 = is_sm103(self.device)
         use_csf = self.compress_expert_scales and scale_scratch is not None and not sm103
-        a4_prefill = True if (mode == "a4" and self._a4_prefill_enabled()) else None
+        a4_prefill = bool(mode == "a4" and self._a4_prefill_enabled())
         activation_mode = self.expert_activation if mode == "a4" else mode
-        needs_a4_scales = (activation_mode == "a4") or bool(a4_prefill)
         return self.load_fp4_experts(
             prefixes,
             hidden_size=text.hidden_size,
@@ -1036,7 +1205,8 @@ class Glm54WeightLoader(DirectWeightLoader):
             format=fmt,
             activation_mode=activation_mode,
             intermediate_range=extent,
-            scale_vectors=_expert_scales(self._sources, prefixes) if needs_a4_scales else None,
+            padded_intermediate_size=pad_moe,
+            scale_vectors=_expert_scales(self._sources, prefixes) if fmt == "nvfp4" else None,
             scale_compression="csf" if use_csf else None,
             scale_scratch=scale_scratch if use_csf else None,
             shared_columns=self._shared_reads() if use_shared_columns else None,
@@ -1075,6 +1245,40 @@ class Glm54WeightLoader(DirectWeightLoader):
 
 def _expert_scales(sources, prefixes: Sequence[str]):
     import torch
+
+    if prefixes and f"{prefixes[0]}.up_proj.weight_global_scale" in sources:
+        # Inferact / compressed-tensors NVFP4 convention: both weight_global_scale
+        # and input_global_scale store reciprocal global scales (448*6 / amax).
+        # b12x expects (w13_mult, w2_mult, a1_recip, a2_recip), so invert only wgs
+        # in FP64 -> FP32 and pass input_global_scale directly without re-inverting.
+        w13, w2, a1, a2 = [], [], [], []
+        for prefix in prefixes:
+            values = {}
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                for suffix in ("weight_global_scale", "input_global_scale"):
+                    name = f"{prefix}.{projection}.{suffix}"
+                    value = sources[name]
+                    if (
+                        value.device.type != "cpu"
+                        or value.dtype != torch.float32
+                        or value.numel() != 1
+                        or not isfinite(value.item())
+                        or value.item() <= 0.0
+                    ):
+                        raise ValueError(f"{name}: expected a finite positive CPU FP32 scalar")
+                    values[projection, suffix] = float(value.item())
+            if values["gate_proj", "weight_global_scale"] != values["up_proj", "weight_global_scale"]:
+                raise ValueError(f"{prefix}: gate_proj and up_proj weight_global_scale differ")
+            w13.append(1.0 / values["up_proj", "weight_global_scale"])
+            w2.append(1.0 / values["down_proj", "weight_global_scale"])
+            a1.append(min(values["gate_proj", "input_global_scale"], values["up_proj", "input_global_scale"]))
+            a2.append(values["down_proj", "input_global_scale"])
+        return (
+            torch.tensor(w13, dtype=torch.float64).to(torch.float32),
+            torch.tensor(w2, dtype=torch.float64).to(torch.float32),
+            torch.tensor(a1, dtype=torch.float32),
+            torch.tensor(a2, dtype=torch.float32),
+        )
 
     w13, w2, a1, a2 = [], [], [], []
     for prefix in prefixes:

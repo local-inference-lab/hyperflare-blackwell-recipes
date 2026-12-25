@@ -107,8 +107,13 @@ def test_glm54_registration_aliases_and_lazy_import():
     assert resolve(f"{ckpt.repository}@{ckpt.revision}").checkpoint is ckpt
     assert RECIPE.context == 1_048_576
     assert RECIPE.page_tokens == 64
-    assert RECIPE.tensor_parallel == (4, 8)
-    assert RECIPE.b12x_environment == {"B12X_W4A16_A4_PREFILL": "1"}
+    assert RECIPE.tensor_parallel == (4, 8, 9)
+    assert RECIPE.b12x_environment == {
+        "B12X_W4A16_A4_PREFILL": "1",
+        "B12X_W4A16_FP32_TOPK_WEIGHTS": "1",
+        "B12X_W4A16_PREFILL_FUSED_SUM": "1",
+        "B12X_PAGED_INDEX_SUPERTILE_K": "131072",
+    }
     assert RECIPE.sampling_defaults.as_dict() == {
         "temperature": 1.0,
         "top_p": 0.95,
@@ -227,6 +232,35 @@ def test_planner_accepts_tp8_resident_on_95g_sm120_and_tp4_resident_on_180g():
     assert tp8_plan.world_size == 8
     assert 52.5 * GIB < tp8_plan.weights_bytes < 53.5 * GIB
     assert tp8_plan.page_tokens == 64
+
+    # 9x 95.59 GiB SM120: TP9 Pure DCP=9 with DFlash2 auto-aligns context to 1,048,320 (576-aligned).
+    gpus_9x96 = tuple(_gpu(i, SM120_96G_BYTES, (12, 0), total_bytes=96 * GIB) for i in range(9))
+    tp9_sel = tuple(range(9))
+    tp9_params = _resolve_cli(["export", "glm-5.4-nvfp4", "--dflash-draft", "/tmp/fake-dflash"])
+    tp9_plan = planning.plan(model.recipe, model.checkpoint, gpus_9x96, selected=tp9_sel, parameters=tp9_params, reserve_bytes=0)
+    assert tp9_plan.fits
+    assert tp9_plan.world_size == 9
+    assert tp9_plan.page_tokens == 576
+    assert tp9_plan.context == 1_048_320
+    # TP9 Pure DCP=9 rejects --paged-swa and MTP-78 without --dflash-draft.
+    with pytest.raises(UsageError, match="paged-swa"):
+        planning.plan(
+            model.recipe,
+            model.checkpoint,
+            gpus_9x96,
+            selected=tp9_sel,
+            parameters=replace(tp9_params, paged_swa=True),
+            reserve_bytes=0,
+        )
+    with pytest.raises(UsageError, match="dflash-draft"):
+        planning.plan(
+            model.recipe,
+            model.checkpoint,
+            gpus_9x96,
+            selected=tp9_sel,
+            parameters=model.recipe.parameters,
+            reserve_bytes=0,
+        )
 
     # 4x 180 GiB SM120 and 4x 180 GiB SM103 both accept TP4 resident.
     for capability in ((12, 0), (10, 3)):
