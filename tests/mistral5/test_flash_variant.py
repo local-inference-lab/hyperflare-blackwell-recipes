@@ -337,7 +337,7 @@ def test_flash_params_config_blocks_and_tp_shards_cpu() -> None:
         shapes = planned_shard_shapes(cfg, shard)
         assert shapes["sparse_mqa.wo"] == (5632, (32 // world_size) * 256)
         assert shapes["gdp.A_log"] == (40 // world_size,)
-        assert shapes["moe.experts.w1_weight"] == (512, 7168 // world_size, 1536 // 2)
+        assert shapes["moe.experts.w1_weight"] == (512, cfg.local_expert_intermediate_for_block(None, shard), 1536 // 2)
         assert shapes["dense_ffn.w1"] == (22528 // world_size, 5632)
 
     resolved = resolve_recipe("nemochonk-flash")

@@ -738,7 +738,9 @@
 [ ] Qualify Mistral 5 (`mistral5`) on declared-but-untested topologies:
     single-host SM120 TP4 (resident) and TP2 (`--enable-offload`) for
     `nemochonk-nano`, single-host/multi-host TP8 for `nemochonk-flash`,
-    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants, and
+    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants,
+    `nemochonk-flash-pruned-mxfp4` (resident TP4, SM121 / RoCE TP2 unqualified,
+    tiered MoE offload blocked on per-layer expert widths), and
     SM103/SM121 resident and tiered MoE offload execution. Single-host SM120
     resident TP1/TP2 and TP1 tiered MoE offload for `nemochonk-nano`, plus
     resident TP4 and TP1/TP2 tiered MoE offload for `nemochonk-flash` (text,
