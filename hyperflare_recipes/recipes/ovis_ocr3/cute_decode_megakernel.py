@@ -60,7 +60,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_ge_i32, st_global_release_i32
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_active_sm_count,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _e4m3x4_scaled_to_bf16x2x2_sm120,
@@ -327,12 +331,50 @@ def _compiled_blocks_per_sm(compiled: object, *, block_threads: int = 128) -> in
     return int(blocks_per_sm)
 
 
+def _validate_megakernel_active_sms(
+    device: torch.device,
+    total_ctas: int,
+    *,
+    stream: cuda.CUstream | None = None,
+    compiled: object | None = None,
+    blocks_per_sm: int | None = None,
+) -> int:
+    """Validate active SM residency before cooperative launch without pinning capture to full SMs."""
+    from b12x._lib.utils import device as b12x_device
+
+    if getattr(b12x_device, "_compile_only_launches_active", lambda: False)():
+        return 1
+    bps = blocks_per_sm
+    if bps is None and compiled is not None:
+        bps = _compiled_blocks_per_sm(compiled, block_threads=128)
+    resolved_bps = max(1, int(bps) if bps is not None and int(bps) > 0 else 1)
+    required_sms = max(
+        int(MEGAKERNEL_MIN_COMPUTE_SMS),
+        (int(total_ctas) + resolved_bps - 1) // resolved_bps,
+    )
+    active_sms = int(get_active_sm_count(device, stream=stream))
+    if required_sms > active_sms:
+        raise ValueError(
+            f"OvisOCR3DecodeMegakernel requires {required_sms} co-resident SMs "
+            f"(grid={total_ctas}, blocks_per_sm={resolved_bps}), "
+            f"but active SM partition exposes {active_sms}"
+        )
+    require_min_compute_sms(
+        int(MEGAKERNEL_MIN_COMPUTE_SMS),
+        device=device,
+        stream=stream,
+        owner="OvisOCR3DecodeMegakernel",
+    )
+    return required_sms
+
+
 def _record_megakernel_cooperative_capture(
     compiled: object,
     total_ctas: int,
     *,
     min_compute_sms: int = MEGAKERNEL_MIN_COMPUTE_SMS,
     blocks_per_sm: int | None = None,
+    stream: cuda.CUstream | None = None,
 ) -> None:
     """Record cooperative grid-clamping policy and minimum SM floor during CUDA graph capture."""
     from b12x._lib.utils import device as b12x_device
@@ -341,18 +383,23 @@ def _record_megakernel_cooperative_capture(
     if getattr(b12x_device, "_compile_only_launches_active", lambda: False)():
         return
     policy_active = static_triton._has_active_cooperative_policy_tracker()
+    binding_active = getattr(
+        static_triton, "_has_active_kernel_sm_binding_tracker", lambda: False
+    )()
     min_sms_active = static_triton._has_active_min_compute_sms_tracker()
-    if not policy_active and not min_sms_active:
+    if not policy_active and not min_sms_active and not binding_active:
         return
     fn_handle = _compiled_cu_function_handle(compiled)
-    if policy_active:
-        static_triton.record_cooperative_kernel_capture(
-            fn_handle,
-            policy=COOPERATIVE_GRID_POLICY,
-            min_compute_sms=int(min_compute_sms),
-            total_ctas=int(total_ctas),
-            blocks_per_sm=blocks_per_sm,
-        )
+    if policy_active or binding_active:
+        kwargs = {
+            "policy": COOPERATIVE_GRID_POLICY,
+            "min_compute_sms": int(min_compute_sms),
+            "total_ctas": int(total_ctas),
+            "blocks_per_sm": blocks_per_sm,
+        }
+        if stream is not None and binding_active:
+            kwargs["stream"] = stream
+        static_triton.record_cooperative_kernel_capture(fn_handle, **kwargs)
     else:
         bps = blocks_per_sm if blocks_per_sm is not None else _compiled_blocks_per_sm(compiled)
         static_triton.record_cooperative_kernel_capture(
@@ -382,10 +429,12 @@ def optimal_num_ctas(
     device: torch.device,
     batch_size: int = 1,
     compiled: object | None = None,
+    *,
+    stream: object | None = None,
 ) -> int:
     """Size the cooperative grid to resident capacity on the active SM partition (up to 2 CTAs/SM)."""
     del batch_size
-    active_sms = max(1, int(get_active_sm_count(device)))
+    active_sms = max(1, int(get_active_sm_count(device, stream=stream)))
     bps = 2
     if compiled is not None:
         queried = _compiled_blocks_per_sm(compiled, block_threads=128)
@@ -1937,15 +1986,21 @@ def _op_decode_megakernel_24l(
         )
     pt_stride = int(page_table.stride(0))
     compiled = get_compiled_megakernel(residual.device, batch_size, is_mxfp8, kv_fp8, pt_stride)
-    launch_ctas = optimal_num_ctas(residual.device, batch_size, compiled) if num_ctas == 0 else int(num_ctas)
-    _record_megakernel_cooperative_capture(
-        compiled,
-        launch_ctas,
-        min_compute_sms=MEGAKERNEL_MIN_COMPUTE_SMS,
-    )
     w_t = Uint8 if is_mxfp8 else BFloat16
     kv_t = Uint8 if kv_fp8 else BFloat16
     with torch.cuda.device(residual.device):
+        stream = current_cuda_stream()
+        launch_ctas = (
+            optimal_num_ctas(residual.device, batch_size, compiled, stream=stream)
+            if num_ctas == 0
+            else int(num_ctas)
+        )
+        _validate_megakernel_active_sms(
+            residual.device,
+            launch_ctas,
+            stream=stream,
+            compiled=compiled,
+        )
         run_compiled(
             compiled,
             (
@@ -1989,8 +2044,14 @@ def _op_decode_megakernel_24l(
                 _ptr(v0, kv_t, 16), _ptr(v1, kv_t, 16), _ptr(v2, kv_t, 16),
                 _ptr(v3, kv_t, 16), _ptr(v4, kv_t, 16), _ptr(v5, kv_t, 16),
                 Int32(launch_ctas),
-                current_cuda_stream(),
+                stream,
             ),
+        )
+        _record_megakernel_cooperative_capture(
+            compiled,
+            launch_ctas,
+            min_compute_sms=MEGAKERNEL_MIN_COMPUTE_SMS,
+            stream=stream,
         )
 
 
