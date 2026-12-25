@@ -518,6 +518,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -665,6 +669,16 @@ class PreparationConfig(BasePreparationConfig):
         if self.lm_head_quantization not in (None, "bf12"):
             raise ValueError(
                 f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
+            )
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError(
+                f"expert_scale_compression must be None or 'csf', got {self.expert_scale_compression!r}"
+            )
+        if self.expert_scale_compression is not None and (
+            self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None
+        ):
+            raise ValueError(
+                "expert_scale_compression='csf' is incompatible with tiered MoE offload"
             )
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
@@ -2777,6 +2791,9 @@ def _preparation_identities(
     forward_namespace: dict[str, object] = {}
     if config.mixed_prefill:
         forward_namespace["mixed_prefill"] = True
+    if config.expert_scale_compression is not None:
+        tuning_payload["expert_scale_compression"] = config.expert_scale_compression
+        forward_namespace["expert_scale_compression"] = config.expert_scale_compression
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
     if config.gdp_quantization is not None:
@@ -3001,6 +3018,7 @@ def prepare_rank(
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
                 lm_head_quantization=config.lm_head_quantization,
+                expert_scale_compression=config.expert_scale_compression,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
@@ -4193,6 +4211,7 @@ def _prepare_rank_body(
         *([workspaces.moe.tensor] if workspaces.moe is not workspaces.main else ()),
         *([vision_state.arena] if vision_state is not None else ()),
         *zero_scratch_tensors,
+        *(weights.expert_scale_scratch or ()),
     ]
     if spec_ctx is not None:
         zero_tensors.append(spec_ctx.shared_conv_snapshot)

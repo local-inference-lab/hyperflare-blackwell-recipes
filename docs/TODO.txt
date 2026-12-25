@@ -869,6 +869,15 @@
     CUDA Green Context SM121 partitions. Close once Layer-3 exported-core
     serving and cross-architecture CUDA runs pass.
 
+[ ] Qualify Mistral 5 `--expert-scale-compression csf` on registered
+    `nemochonk-nano` and `nemochonk-flash` checkpoints with matched isolated
+    native-vs-`csf` exports (same TP, graph catalog, and flags). Reconcile
+    `_NANO_CSF_DEVICE_BYTES` and `_FLASH_CSF_DEVICE_BYTES` in
+    `hyperflare_recipes/recipes/mistral5/recipe.py` (currently conservative 29%
+    modelled estimates) against measured per-rank resident deltas. Close once
+    isolated native-vs-`csf` exports and budgets are recorded in
+    `docs/models/mistral.md`.
+
 [ ] Qualify preparation-time ConcurrentSharedExpert schedule selection
     (`select_shared_expert_schedule` / `tune_shared_expert_schedules` in
     `hyperflare_recipes/components/expert_overlap.py`, wired into

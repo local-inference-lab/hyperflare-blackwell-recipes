@@ -22,6 +22,7 @@ from hyperflare_recipes.components.weights import (
     _aligned_range,
     prepare_experts_weights,
     quantize_bf16_linear_as_mxfp8,
+    retained_storage_context,
     transient_storage_context,
 )
 from ignition.preparation.checkpoint import (
@@ -433,6 +434,7 @@ class Mistral5Weights:
     allocated_bytes: int
     steering: SteeringSidecarV2 | None = None
     mapped_host_bytes: int = 0
+    expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @classmethod
     def load(
@@ -446,6 +448,7 @@ class Mistral5Weights:
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
         lm_head_quantization: str | None = None,
+        expert_scale_compression: str | None = None,
         steering_sidecar: str | Path | None = None,
         tiered_packer: TieredExpertExtentPacker | None = None,
         host_allocator: HostWeightAllocator | None = None,
@@ -465,10 +468,21 @@ class Mistral5Weights:
             raise ValueError(
                 f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
             )
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError(
+                f"expert_scale_compression must be None or 'csf', got {expert_scale_compression!r}"
+            )
+        if expert_scale_compression is not None and not prepare_b12x_moe:
+            raise ValueError("expert_scale_compression requires prepare_b12x_moe=True")
+        if expert_scale_compression is not None and tiered_packer is not None:
+            raise ValueError("expert_scale_compression is not supported with tiered_packer")
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
         before = allocated_tensor_bytes(device)
+        loader_kwargs = {}
+        if expert_scale_compression is not None:
+            loader_kwargs["expert_scale_compression"] = expert_scale_compression
         with Mistral5WeightLoader(
             manifest,
             device,
@@ -478,6 +492,7 @@ class Mistral5Weights:
             mtp_overlay=mtp_overlay,
             load_mtp_indexer=load_mtp_indexer,
             progress=progress,
+            **loader_kwargs,
         ) as loader:
             draft_head: object | None = None
             with transient_storage_context(core_storage):
@@ -582,6 +597,7 @@ class Mistral5Weights:
             allocated_bytes=allocated_tensor_bytes(device) - before,
             steering=steering,
             mapped_host_bytes=loader.mapped_host_bytes,
+            expert_scale_scratch=getattr(loader, "_expert_scale_scratch", None),
         )
 
 
@@ -677,6 +693,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
+        expert_scale_compression: str | None = None,
         progress=None,
     ) -> None:
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
@@ -692,6 +709,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
             raise ValueError("mtp_overlay requires include_mtp=True")
         self.mtp_overlay = None if mtp_overlay is None else Path(mtp_overlay).expanduser().resolve()
         self.load_mtp_indexer = bool(load_mtp_indexer)
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError(
+                f"expert_scale_compression must be None or 'csf', got {expert_scale_compression!r}"
+            )
+        self.expert_scale_compression: str | None = expert_scale_compression
+        self._expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
         self._overlay_keys: set[str] = set()
         self._overlay_storage_ptrs: set[int] = set()
         self._overlay_copied_bytes: int = 0
@@ -1191,6 +1214,66 @@ class Mistral5WeightLoader(DirectWeightLoader):
         w2 = self.load_mxfp8_linear(f"{base}.w2", columns=inter_range, temporary=temporary)
         return UngatedMLPWeights(w1=w1, w2=w2)
 
+    @staticmethod
+    def _aligned_csf_scale_scratch_dims(local: int, latent: int) -> tuple[int, int, int, int]:
+        return (
+            (local + 127) // 128 * 128,
+            ((latent // 32) + 3) // 4 * 4,
+            (latent + 127) // 128 * 128,
+            ((local // 32) + 3) // 4 * 4,
+        )
+
+    def _get_expert_scale_scratch(
+        self, count: int, latent: int, local: int, *, temporary: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Allocate (once) and slice shared caller-owned MXFP4 CSF expansion buffers."""
+        w1_need_rows, w1_need_cols, w2_need_rows, w2_need_cols = (
+            self._aligned_csf_scale_scratch_dims(local, latent)
+        )
+        w1_shape = (count, w1_need_rows, w1_need_cols)
+        w2_shape = (count, w2_need_rows, w2_need_cols)
+        if temporary:
+            return (
+                torch.empty(w1_shape, dtype=torch.uint8, device=self.device),
+                torch.empty(w2_shape, dtype=torch.uint8, device=self.device),
+            )
+        if self._expert_scale_scratch is None:
+            moe_cfg = self.config.moe
+            max_experts = moe_cfg.num_experts
+            first, last = self.shard.partition(moe_cfg.expert_hidden_dim, alignment=128)
+            max_local = last - first
+            max_w1_rows, _, _, max_w2_cols = self._aligned_csf_scale_scratch_dims(
+                max_local, latent
+            )
+            # Allocate shared mutable expansion scratch inside retained_storage_context()
+            # so it lives outside both strict CoreStorage.transient() and
+            # PersistentTensorArena (no export_zero_ranges slab aliasing, safe for
+            # disposable-replay sentinel poisoning).
+            with retained_storage_context():
+                self._expert_scale_scratch = (
+                    torch.empty(
+                        (max_experts, max_w1_rows, w1_need_cols),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    ),
+                    torch.empty(
+                        (max_experts, w2_need_rows, max_w2_cols),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    ),
+                )
+        w1_buf, w2_buf = self._expert_scale_scratch
+        w1_need = count * w1_need_rows * w1_need_cols
+        w2_need = count * w2_need_rows * w2_need_cols
+        if w1_need > w1_buf.numel() or w2_need > w2_buf.numel():
+            raise ValueError(
+                f"expert_scale_scratch too small for (count={count}, latent={latent}, local={local})"
+            )
+        return (
+            w1_buf.reshape(-1)[:w1_need].view(w1_shape),
+            w2_buf.reshape(-1)[:w2_need].view(w2_shape),
+        )
+
     def load_routed_experts(
         self,
         prefix: str,
@@ -1213,11 +1296,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
         # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place,
         # so the buffers must reside in persistent storage unless the caller marks them temporary.
+        if self.expert_scale_compression is not None and not prepare_b12x:
+            raise ValueError("expert_scale_compression requires prepare_b12x=True")
+        use_csf = bool(prepare_b12x and self.expert_scale_compression == "csf")
+        if use_csf:
+            from hyperflare_recipes.components.sm103 import is_sm103
+
+            if is_sm103(self.device):
+                raise ValueError("SM103 FP4 experts do not support load-time scale compression")
         alloc = torch.empty if temporary else persistent_empty
+        scale_alloc = torch.empty if (temporary or use_csf) else persistent_empty
         w1 = alloc((count, local, latent // 2), dtype=torch.uint8, device=self.device)
-        s1 = alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
+        s1 = scale_alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
         w2 = alloc((count, latent, local // 2), dtype=torch.uint8, device=self.device)
-        s2 = alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
+        s2 = scale_alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
 
         flush_stride = 64
         for idx, expert in enumerate(ids):
@@ -1257,10 +1349,18 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if clamp_scale is not None
             else moe.ActivationSpec(mode="a8", nonlinearity="relu2", io_dtype=torch.bfloat16)
         )
+        plan_kwargs = {}
+        prepare_kwargs = {}
+        if use_csf:
+            plan_kwargs["constraints"] = moe.WeightPlanConstraints(scale_compression="csf")
+            prepare_kwargs["scale_scratch"] = self._get_expert_scale_scratch(
+                count, latent, local, temporary=temporary
+            )
         plan = moe.plan_weights(
             source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
             activation=activation,
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=latent, intermediate_size=local),
+            **plan_kwargs,
         )
         ones_cpu = torch.ones((count,), dtype=torch.float32, device=self.device)
         ones = ones_cpu if temporary else persistent_copy(ones_cpu)
@@ -1277,6 +1377,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
             plan=plan,
             weights=packed,
             allocate=None if temporary else persistent_empty,
+            **prepare_kwargs,
         )
 
     def load_latent_moe(
@@ -1302,6 +1403,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if with_shortcut
             else None
         )
+        if tiered_packer is not None and self.expert_scale_compression is not None:
+            raise ValueError("expert_scale_compression is not supported with tiered_packer")
         gate = self.load_bf16_linear(f"{prefix}.gate", temporary=temporary)
         router_biases = (
             self.load_tensor(f"{prefix}.router_biases", temporary=temporary)

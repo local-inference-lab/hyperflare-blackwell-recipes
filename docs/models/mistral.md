@@ -189,8 +189,10 @@
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
-  `--lm-head-quantization {bf12}`, `--mtp-overlay PATH`, `--mtp-local-window W`
-  (see [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
+  `--lm-head-quantization {bf12}`,
+  `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
+  `--mtp-overlay PATH`, `--mtp-local-window W` (see
+  [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
   `--offload-extents-dir`, `--offload-max-concurrency`,
   `--steering-sidecar PATH` (see [Runtime steering](#runtime-steering)), plus
   standard vision and speculation flags (`--language-model-only`,

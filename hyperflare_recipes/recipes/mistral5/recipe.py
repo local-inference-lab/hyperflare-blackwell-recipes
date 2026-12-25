@@ -33,6 +33,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     PackedPrefillParameters,
     StreamOverlapParameters,
@@ -75,6 +76,8 @@ _NANO_SERVED_NAME = "NemoChonk-Nano-95B-A7B-Preview"
 _NANO_STORED_BYTES = 63_283_851_710
 # Sharded text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _NANO_DEVICE_BYTES = 59_944_620_478
+# Conservative 29% lossless CSF savings across 29 * 512 MXFP4 routed-expert block scales (2,919,235,584 B raw).
+_NANO_CSF_DEVICE_BYTES = _NANO_DEVICE_BYTES - 846_578_319
 _NANO_DRAFT_BYTES = 1_878_470_656
 # 28 backbone MoE layers + 1 cold MTP MoE layer x 512 MXFP4 experts (d_lat=768, d_ff=4096).
 _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES = 47_915_728_896
@@ -99,6 +102,8 @@ _FLASH_SERVED_NAME = "NemoChonk-Flash-422B-A24B-Preview"
 _FLASH_STORED_BYTES = 258_257_436_246
 # Text backbone + MTP bytes; per-rank Pixtral vision weights (replicated front-end/adapter plus TP-sharded 30-layer tower) are tracked via RankCosts.vision_bytes.
 _FLASH_DEVICE_BYTES = 254_863_154_774
+# Conservative 29% lossless CSF savings across 37 * 512 MXFP4 routed-expert block scales (13,035,896,832 B raw).
+_FLASH_CSF_DEVICE_BYTES = _FLASH_DEVICE_BYTES - 3_780_410_081
 _FLASH_DRAFT_BYTES = 6_521_661_952
 # 36 backbone MoE layers + 1 cold MTP MoE layer x 512 MXFP4 experts (d_lat=1536, d_ff=7168).
 _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES = 215_620_780_032
@@ -221,6 +226,7 @@ def _nano_checkpoint(alias: str) -> Checkpoint:
         stored_bytes=_NANO_STORED_BYTES,
         device_bytes=_NANO_DEVICE_BYTES,
         draft_bytes=_NANO_DRAFT_BYTES,
+        scale_compressed_device_bytes={"csf": _NANO_CSF_DEVICE_BYTES},
         ranks=_NANO_RANKS,
         plain_ranks=_NANO_PLAIN_RANKS,
         served_model_name=_NANO_SERVED_NAME,
@@ -236,6 +242,7 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
         stored_bytes=_FLASH_STORED_BYTES,
         device_bytes=_FLASH_DEVICE_BYTES,
         draft_bytes=_FLASH_DRAFT_BYTES,
+        scale_compressed_device_bytes={"csf": _FLASH_CSF_DEVICE_BYTES},
         ranks=_FLASH_RANKS,
         plain_ranks=_FLASH_PLAIN_RANKS,
         served_model_name=_FLASH_SERVED_NAME,
@@ -623,6 +630,7 @@ class Mistral5Parameters(RecipeParameters):
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -681,6 +689,13 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError(
                     "--gdp-quantization mxfp8 requires 128-aligned per-rank GDP dimensions "
                     f"(hidden={hidden_size}, wqkv_gate_rows={qkv_rows}, wo_cols={o_cols} at TP{context.world_size})"
+                )
+        if self.expert_scale_compression.encoding is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
+            if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError(
+                    "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
                 )
         if self.tiered_moe_offload.enabled:
             if self.tiered_moe_offload.predictor_weights is not None:
