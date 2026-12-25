@@ -260,6 +260,7 @@ jobs:
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35_08b.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ovis_ocr3/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm54/chat_template.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm54_gb300/chat_template.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -279,6 +280,7 @@ jobs:
             tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_glm54_recipe.py \
             tests/recipes/test_glm54_swa_ring_ptx.py \
+            tests/recipes/test_glm54_gb300_sm103.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
