@@ -55,7 +55,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_ge_i32, st_global_release_i32
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_active_sm_count,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
@@ -477,12 +481,50 @@ def _compiled_blocks_per_sm(compiled: object, *, block_threads: int = 128) -> in
     return result
 
 
+def _validate_megakernel_active_sms(
+    device: torch.device,
+    total_ctas: int,
+    *,
+    stream: cuda.CUstream | None = None,
+    compiled: object | None = None,
+    blocks_per_sm: int | None = None,
+) -> int:
+    """Validate active SM residency before cooperative launch without pinning capture to full SMs."""
+    from b12x._lib.utils import device as b12x_device
+
+    if getattr(b12x_device, "_compile_only_launches_active", lambda: False)():
+        return 1
+    bps = blocks_per_sm
+    if bps is None and compiled is not None:
+        bps = _compiled_blocks_per_sm(compiled, block_threads=128)
+    resolved_bps = max(1, int(bps) if bps is not None and int(bps) > 0 else 1)
+    required_sms = max(
+        int(MEGAKERNEL_MIN_COMPUTE_SMS),
+        (int(total_ctas) + resolved_bps - 1) // resolved_bps,
+    )
+    active_sms = int(get_active_sm_count(device, stream=stream))
+    if required_sms > active_sms:
+        raise ValueError(
+            f"NemotronParseDecodeMegakernel requires {required_sms} co-resident SMs "
+            f"(grid={total_ctas}, blocks_per_sm={resolved_bps}), "
+            f"but active SM partition exposes {active_sms}"
+        )
+    require_min_compute_sms(
+        int(MEGAKERNEL_MIN_COMPUTE_SMS),
+        device=device,
+        stream=stream,
+        owner="NemotronParseDecodeMegakernel",
+    )
+    return required_sms
+
+
 def _record_megakernel_cooperative_capture(
     compiled: object,
     total_ctas: int,
     *,
     min_compute_sms: int = MEGAKERNEL_MIN_COMPUTE_SMS,
     blocks_per_sm: int | None = None,
+    stream: cuda.CUstream | None = None,
 ) -> None:
     """Record cooperative grid-clamping policy and minimum SM floor during CUDA graph capture."""
     from b12x._lib.utils import device as b12x_device
@@ -491,18 +533,38 @@ def _record_megakernel_cooperative_capture(
     min_sms_active = bool(getattr(min_sms_local, "stack", None))
     record_policy = None
     policy_active = False
+    binding_active = False
+    record_capture = None
     try:
         from ignition.runtime_patches import static_triton as _static_triton
 
         policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
         policy_active = bool(getattr(policy_local, "stack", None))
+        binding_active = getattr(
+            _static_triton, "_has_active_kernel_sm_binding_tracker", lambda: False
+        )()
         record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
+        record_capture = getattr(_static_triton, "record_cooperative_kernel_capture", None)
     except ImportError:
         pass
-    can_record_policy = policy_active and callable(record_policy)
+    can_record_policy = (policy_active and callable(record_policy)) or (
+        binding_active and callable(record_capture)
+    )
     if not min_sms_active and not can_record_policy:
         return
-    if can_record_policy:
+    if binding_active and callable(record_capture):
+        fn_handle = _compiled_cu_function_handle(compiled)
+        if fn_handle <= 0:
+            raise ValueError(f"cooperative function handle must be a positive integer, got {fn_handle!r}")
+        record_capture(
+            fn_handle,
+            policy=COOPERATIVE_GRID_POLICY,
+            min_compute_sms=int(min_compute_sms),
+            total_ctas=int(total_ctas),
+            blocks_per_sm=blocks_per_sm,
+            stream=stream,
+        )
+    elif policy_active and callable(record_policy):
         fn_handle = _compiled_cu_function_handle(compiled)
         if fn_handle <= 0:
             raise ValueError(f"cooperative function handle must be a positive integer, got {fn_handle!r}")
@@ -517,9 +579,14 @@ def _record_megakernel_cooperative_capture(
         b12x_device.record_min_compute_sms(required_sms)
 
 
-def optimal_num_ctas(device: torch.device, compiled: object | None = None) -> int:
+def optimal_num_ctas(
+    device: torch.device,
+    compiled: object | None = None,
+    *,
+    stream: object | None = None,
+) -> int:
     """Size the cooperative grid to resident capacity on the active SM partition (up to 2 CTAs/SM)."""
-    active_sms = max(1, int(get_active_sm_count(device)))
+    active_sms = max(1, int(get_active_sm_count(device, stream=stream)))
     bps = 2
     if compiled is not None:
         queried = _compiled_blocks_per_sm(compiled, block_threads=128)
@@ -1631,23 +1698,26 @@ def _op_decode_megakernel_10l(
         raise ValueError(f"num_ctas must be nonnegative (0 = auto), got {num_ctas}")
     pt_stride = int(page_table.stride(0))
     compiled = get_compiled_megakernel(out_hidden.device, batch_size, width, is_mxfp8, kv_fp8, pt_stride)
-    if num_ctas == 0:
-        dev_idx = out_hidden.device.index if out_hidden.device.index is not None else torch.cuda.current_device()
-        ctas_key = (dev_idx, id(compiled))
-        launch_ctas = _DEFAULT_CTAS_CACHE.get(ctas_key)
-        if launch_ctas is None:
-            launch_ctas = optimal_num_ctas(out_hidden.device, compiled)
-            _DEFAULT_CTAS_CACHE[ctas_key] = launch_ctas
-    else:
-        launch_ctas = int(num_ctas)
-    _record_megakernel_cooperative_capture(
-        compiled,
-        launch_ctas,
-        min_compute_sms=MEGAKERNEL_MIN_COMPUTE_SMS,
-    )
     w_t = Uint8 if is_mxfp8 else BFloat16
     kv_t = Uint8 if kv_fp8 else BFloat16
     with torch.cuda.device(out_hidden.device):
+        stream = current_cuda_stream()
+        if num_ctas == 0:
+            dev_idx = out_hidden.device.index if out_hidden.device.index is not None else torch.cuda.current_device()
+            active_sms = max(1, int(get_active_sm_count(out_hidden.device, stream=stream)))
+            ctas_key = (dev_idx, id(compiled), active_sms)
+            launch_ctas = _DEFAULT_CTAS_CACHE.get(ctas_key)
+            if launch_ctas is None:
+                launch_ctas = optimal_num_ctas(out_hidden.device, compiled, stream=stream)
+                _DEFAULT_CTAS_CACHE[ctas_key] = launch_ctas
+        else:
+            launch_ctas = int(num_ctas)
+        _validate_megakernel_active_sms(
+            out_hidden.device,
+            launch_ctas,
+            stream=stream,
+            compiled=compiled,
+        )
         run_compiled(
             compiled,
             (
@@ -1686,8 +1756,14 @@ def _op_decode_megakernel_10l(
                 _ptr(v0, kv_t, 16), _ptr(v1, kv_t, 16), _ptr(v2, kv_t, 16), _ptr(v3, kv_t, 16), _ptr(v4, kv_t, 16),
                 _ptr(v5, kv_t, 16), _ptr(v6, kv_t, 16), _ptr(v7, kv_t, 16), _ptr(v8, kv_t, 16), _ptr(v9, kv_t, 16),
                 Int32(launch_ctas),
-                current_cuda_stream(),
+                stream,
             ),
+        )
+        _record_megakernel_cooperative_capture(
+            compiled,
+            launch_ctas,
+            min_compute_sms=MEGAKERNEL_MIN_COMPUTE_SMS,
+            stream=stream,
         )
 
 

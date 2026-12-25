@@ -55,7 +55,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_ge_i32, st_global_release_i32
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_active_sm_count,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _e4m3x4_scaled_to_bf16x2x2_sm120,
@@ -1357,6 +1361,43 @@ def _compiled_blocks_per_sm(
     return int(blocks_per_sm)
 
 
+def _validate_megakernel_active_sms(
+    device: torch.device,
+    total_ctas: int,
+    *,
+    stream: cuda.CUstream | None = None,
+    compiled: object | None = None,
+    blocks_per_sm: int | None = None,
+) -> int:
+    """Validate active SM residency before cooperative launch without pinning capture to full SMs."""
+    from b12x._lib.utils import device as b12x_device
+
+    if getattr(b12x_device, "_compile_only_launches_active", lambda: False)():
+        return 1
+    bps = blocks_per_sm
+    if bps is None and compiled is not None:
+        bps = _compiled_blocks_per_sm(compiled)
+    resolved_bps = max(1, int(bps) if bps is not None and int(bps) > 0 else 1)
+    required_sms = max(
+        int(MEGAKERNEL_MIN_COMPUTE_SMS),
+        (int(total_ctas) + resolved_bps - 1) // resolved_bps,
+    )
+    active_sms = int(get_active_sm_count(device, stream=stream))
+    if required_sms > active_sms:
+        raise ValueError(
+            f"DotsOcrDecodeMegakernel requires {required_sms} co-resident SMs "
+            f"(grid={total_ctas}, blocks_per_sm={resolved_bps}), "
+            f"but active SM partition exposes {active_sms}"
+        )
+    require_min_compute_sms(
+        int(MEGAKERNEL_MIN_COMPUTE_SMS),
+        device=device,
+        stream=stream,
+        owner="DotsOcrDecodeMegakernel",
+    )
+    return required_sms
+
+
 def _record_megakernel_cooperative_capture(
     compiled: object,
     total_ctas: int,
@@ -1371,21 +1412,40 @@ def _record_megakernel_cooperative_capture(
     min_sms_active = bool(getattr(min_sms_local, "stack", None))
     record_policy = None
     policy_active = False
+    binding_active = False
+    record_capture = None
     try:
         from ignition.runtime_patches import static_triton as _static_triton
 
         policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
         policy_active = bool(getattr(policy_local, "stack", None))
+        binding_active = getattr(
+            _static_triton, "_has_active_kernel_sm_binding_tracker", lambda: False
+        )()
         record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
+        record_capture = getattr(_static_triton, "record_cooperative_kernel_capture", None)
     except ImportError:
         pass
-    can_record_policy = policy_active and callable(record_policy)
+    can_record_policy = (policy_active and callable(record_policy)) or (
+        binding_active and callable(record_capture)
+    )
     if not min_sms_active and not can_record_policy:
         return
     function = _captured_cooperative_function(stream)
     if function <= 0:
         function = _compiled_cu_function(compiled)
-    if can_record_policy:
+    if binding_active and callable(record_capture):
+        if function <= 0:
+            raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+        record_capture(
+            function,
+            policy="clamp_largest_axis",
+            min_compute_sms=MEGAKERNEL_MIN_COMPUTE_SMS,
+            total_ctas=int(total_ctas),
+            blocks_per_sm=blocks_per_sm,
+            stream=stream,
+        )
+    elif policy_active and callable(record_policy):
         if function <= 0:
             raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
         record_policy(function, "clamp_largest_axis")
@@ -1412,9 +1472,10 @@ def optimal_num_ctas(
     *,
     compiled: object | None = None,
     blocks_per_sm: int | None = None,
+    stream: object | None = None,
 ) -> int:
     """Size cooperative grid from active SM count and verified resident CTA occupancy."""
-    sms = int(get_active_sm_count(device))
+    sms = int(get_active_sm_count(device, stream=stream))
     if sms <= 0:
         return 0
     target_bps = 2 if int(batch_size) <= 8 else 1
@@ -1438,6 +1499,7 @@ def supports_decode_megakernel(
     *,
     compiled: object | None = None,
     blocks_per_sm: int | None = None,
+    stream: object | None = None,
 ) -> bool:
     """Return True on SM120/SM121 when active SM residency and occupancy satisfy the cooperative floor."""
     resolved = torch.device(device)
@@ -1447,7 +1509,7 @@ def supports_decode_megakernel(
         return False
     if not (1 <= int(batch_size) <= MEGAKERNEL_MAX_BATCH):
         return False
-    active_sms = int(get_active_sm_count(resolved))
+    active_sms = int(get_active_sm_count(resolved, stream=stream))
     if active_sms < MEGAKERNEL_MIN_COMPUTE_SMS:
         return False
     resolved_bps = blocks_per_sm
@@ -1465,6 +1527,8 @@ def get_compiled_megakernel(
     max_pos: int,
     page_table_stride: int,
     num_ctas: int | None = None,
+    *,
+    stream: object | None = None,
 ):
     """Compile the cooperative megakernel once per shape/dtype contract independent of grid size."""
     key = (
@@ -1517,7 +1581,7 @@ def get_compiled_megakernel(
                 )
             _CACHE[key] = compiled
     resolved_ctas = (
-        optimal_num_ctas(device, batch_size, compiled=compiled)
+        optimal_num_ctas(device, batch_size, compiled=compiled, stream=stream)
         if num_ctas is None
         else int(num_ctas)
     )
@@ -1561,41 +1625,53 @@ def _op_decode_megakernel(
     batch_size = int(residual.shape[0])
     max_pos = int(cos_table.shape[0])
     pt_stride = int(page_table.stride(0))
-    compiled, resolved_ctas = get_compiled_megakernel(
-        residual.device, batch_size, kv_fp8, max_pos, pt_stride, num_ctas=requested_ctas
-    )
-    if resolved_ctas < MEGAKERNEL_MIN_CTAS:
-        raise ValueError(
-            f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {resolved_ctas}"
-        )
     kv_ctype = Uint8 if kv_fp8 else BFloat16
-    stream = current_cuda_stream()
-    args = [
-        _ptr(residual, BFloat16, 16),
-        _ptr(positions, Int64, 16),
-        _ptr(slots, Int64, 16),
-        _ptr(page_table, Int32, 16),
-        _ptr(lengths, Int32, 16),
-        _ptr(cos_table, Float32, 16),
-        _ptr(sin_table, Float32, 16),
-        _ptr(norm1_all, BFloat16, 16),
-        _ptr(norm2_all, BFloat16, 16),
-        _ptr(w_qkv_all, Uint8, 32),
-        _ptr(s_qkv_all, Uint8, 16),
-        _ptr(b_qkv_all, BFloat16, 16),
-        _ptr(w_o_all, Uint8, 32),
-        _ptr(s_o_all, Uint8, 16),
-        _ptr(w_gu_all, Uint8, 32),
-        _ptr(s_gu_all, Uint8, 16),
-        _ptr(w_down_all, Uint8, 32),
-        _ptr(s_down_all, Uint8, 16),
-        _ptr(scratch, Uint8, 256),
-    ]
-    args.extend(_ptr(t, kv_ctype, 16) for t in k_caches)
-    args.extend(_ptr(t, kv_ctype, 16) for t in v_caches)
-    args.append(Int32(resolved_ctas))
-    args.append(stream)
     with torch.cuda.device(residual.device):
+        stream = current_cuda_stream()
+        compiled, resolved_ctas = get_compiled_megakernel(
+            residual.device,
+            batch_size,
+            kv_fp8,
+            max_pos,
+            pt_stride,
+            num_ctas=requested_ctas,
+            stream=stream,
+        )
+        if resolved_ctas < MEGAKERNEL_MIN_CTAS:
+            raise ValueError(
+                f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {resolved_ctas}"
+            )
+        _validate_megakernel_active_sms(
+            residual.device,
+            resolved_ctas,
+            stream=stream,
+            compiled=compiled,
+        )
+        args = [
+            _ptr(residual, BFloat16, 16),
+            _ptr(positions, Int64, 16),
+            _ptr(slots, Int64, 16),
+            _ptr(page_table, Int32, 16),
+            _ptr(lengths, Int32, 16),
+            _ptr(cos_table, Float32, 16),
+            _ptr(sin_table, Float32, 16),
+            _ptr(norm1_all, BFloat16, 16),
+            _ptr(norm2_all, BFloat16, 16),
+            _ptr(w_qkv_all, Uint8, 32),
+            _ptr(s_qkv_all, Uint8, 16),
+            _ptr(b_qkv_all, BFloat16, 16),
+            _ptr(w_o_all, Uint8, 32),
+            _ptr(s_o_all, Uint8, 16),
+            _ptr(w_gu_all, Uint8, 32),
+            _ptr(s_gu_all, Uint8, 16),
+            _ptr(w_down_all, Uint8, 32),
+            _ptr(s_down_all, Uint8, 16),
+            _ptr(scratch, Uint8, 256),
+        ]
+        args.extend(_ptr(t, kv_ctype, 16) for t in k_caches)
+        args.extend(_ptr(t, kv_ctype, 16) for t in v_caches)
+        args.append(Int32(resolved_ctas))
+        args.append(stream)
         run_compiled(compiled, tuple(args))
         _record_megakernel_cooperative_capture(compiled, int(resolved_ctas), stream=stream)
 

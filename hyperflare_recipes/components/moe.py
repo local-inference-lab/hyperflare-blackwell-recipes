@@ -454,32 +454,40 @@ def resolve_moe_reserve_sms(
     *,
     exact_reserve_sms: bool = False,
     allow_none: bool = False,
+    plan=None,
 ) -> int:
     """Resolve cooperative SM reservation for a routed-experts builder.
 
-    By default, inherits ``workspace.reserve_sms_floor`` (both arena-wide
-    ``min_reserve_sms`` and prior parallel overlaps). When
-    ``exact_reserve_sms=True``, callers with per-layer overlap schedules keep
-    their declared reservation above the arena-wide ``min_reserve_sms`` floor
-    (probing public ``min_reserve_sms`` before ``_min_reserve_sms``) without
-    inheriting unrelated layers' parallel overlaps; ``ScratchArena`` still
-    enforces bidirectional per-plan safety on ``register_cooperative_plan`` and
-    ``register_parallel``.
+    Scopes ``ScratchArena`` SM reservations to the arena-wide
+    ``min_reserve_sms`` floor plus any ``register_parallel(..., reserve_sms=...)``
+    edge actually touching ``plan`` (unless ``exact_reserve_sms=True``), without
+    inheriting unrelated layers' parallel overlaps from ``reserve_sms_floor``.
+    ``ScratchArena`` continues to enforce bidirectional per-plan safety on
+    ``register_cooperative_plan`` and ``register_parallel``.
     """
     if reserve_sms is None and allow_none:
         reserve_sms = 0
     if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
         raise ValueError("reserve_sms must be a non-negative integer")
     if isinstance(workspace, ScratchArena):
-        if exact_reserve_sms and workspace.overlap:
-            for attr in ("min_reserve_sms", "_min_reserve_sms"):
-                if hasattr(workspace, attr):
-                    return max(reserve_sms, int(getattr(workspace, attr)))
+        if not workspace.overlap:
+            return reserve_sms
+        floor = None
+        for attr in ("min_reserve_sms", "_min_reserve_sms"):
+            if hasattr(workspace, attr):
+                floor = int(getattr(workspace, attr))
+                break
+        if floor is None:
             raise AttributeError(
                 "ScratchArena exposes neither min_reserve_sms nor _min_reserve_sms; "
-                "cannot resolve exact_reserve_sms safely"
+                "cannot resolve reserve_sms safely"
             )
-        return workspace.resolve_reserve_sms(reserve_sms)
+        edge_floor = (
+            int(workspace.parallel_reserve_sms(plan))
+            if (plan is not None and not exact_reserve_sms and hasattr(workspace, "parallel_reserve_sms"))
+            else 0
+        )
+        return max(reserve_sms, floor, edge_floor)
     return reserve_sms
 
 
