@@ -61,9 +61,11 @@ _QUANTIZED_BACKENDS = ("cute-dsl", "cutlass")
 _LOW_LATENCY_BACKEND = "cutedsl_low_latency"
 _BF16_BACKENDS = ("cute-dsl", "tinygemm", "cutlass")
 _FP4_BACKENDS = ("cute-dsl",)
-# FlashInfer's CuTeDSL low-M BF16 kernel requires 1 <= M <= 32 and 128-element K tiles.
+# FlashInfer's CuTeDSL low-M BF16 kernel requires 1 <= M <= 32 and 128-element K tiles;
+# its TinyGEMM BF16 kernel requires N % 16 == 0.
 _CUTE_DSL_BF16_MAX_ROWS = 32
 _CUTE_DSL_BF16_CTA_K = 128
+_TINYGEMM_BF16_N_ALIGNMENT = 16
 # FlashInfer's MXFP8 GEMMs need at least one 128-row output tile.
 _MIN_QUANTIZED_N = 128
 # From this row capacity FlashInfer's CUDA activation quantizer is about twice as fast as b12x's
@@ -228,10 +230,24 @@ def _cute_dsl_bf16_supported(rows: int, in_features: int) -> bool:
     )
 
 
+def _expanded_bf16_backends(query):
+    # CuTe-DSL requires 1 <= M <= 32 and K % 128 == 0; TinyGEMM requires N % 16 == 0.
+    return tuple(
+        backend
+        for backend in _BF16_BACKENDS
+        if (backend != "cute-dsl" or _cute_dsl_bf16_supported(query.rows, query.in_features))
+        and (backend != "tinygemm" or query.out_features % _TINYGEMM_BF16_N_ALIGNMENT == 0)
+    )
+
+
 def _backends(query, device=None):
     if query.mode == "quantized":
         return _mxfp8_tactics(query, device)
-    return {"expanded": _BF16_BACKENDS, "fp4": _FP4_BACKENDS}[query.mode]
+    if query.mode == "expanded":
+        return _expanded_bf16_backends(query)
+    if query.mode == "fp4":
+        return _FP4_BACKENDS
+    raise ValueError(f"unsupported {COMPONENT} mode {query.mode!r}")
 
 
 def _validate_query(query, device):
@@ -274,7 +290,7 @@ TUNING = TuningContract(
     component_id=COMPONENT,
     query_schema_version=2,
     config_schema_version=2,
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     query_fields=frozenset(field.name for field in fields(PackedProjectionQuery)),
     config_fields=frozenset({"backend"}),
     encode_query=lambda query: {field.name: getattr(query, field.name)
