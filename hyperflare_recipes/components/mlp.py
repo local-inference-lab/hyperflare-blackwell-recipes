@@ -144,10 +144,22 @@ class PreparedMLP:
                     ),
                 ),))
         self._functional_layout = None
+        self._unquantized_addmm_residual = (
+            self.fused_swiglu_down is None
+            and self.fused_act_down is None
+            and isinstance(self.down_projection, UnquantizedProjection)
+            and not self.down_projection.fused
+            and not self.down_projection.dense
+            and self.down_projection.bias is None
+            and self.down_projection.alpha == 1.0
+            and tokens > 64
+        )
 
     @property
     def supports_residual(self) -> bool:
-        return self.fused_swiglu_down is not None and self.fused_swiglu_down.supports_residual
+        return (
+            self.fused_swiglu_down is not None and self.fused_swiglu_down.supports_residual
+        ) or self._unquantized_addmm_residual
 
     def functional(self, *, session):
         """Run the prepared MLP with compiler-local projection and activation outputs."""
@@ -179,12 +191,17 @@ class PreparedMLP:
             hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
                                       round_silu=self.round_silu, out=intermediate,
                                       plan=self.activation_plan)
+            if residual is not None and self._unquantized_addmm_residual:
+                return torch.addmm(residual, intermediate, self.down_projection.weight.T)
             result = self.down_projection(intermediate)
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
         hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
                                   round_silu=self.round_silu, out=self.intermediate,
                                   plan=self.activation_plan)
+        if residual is not None and self._unquantized_addmm_residual:
+            torch.addmm(residual, self.intermediate, self.down_projection.weight.T, out=self.output)
+            return self.output
         result = self.down_projection(self.intermediate)
         return result if residual is None else result + residual
 

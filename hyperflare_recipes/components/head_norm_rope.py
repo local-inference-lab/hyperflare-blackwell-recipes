@@ -1388,6 +1388,7 @@ def _context_kv_qwen3_norm_rope_scatter(
     CACHE_ROW_STRIDE, CACHE_TOK_STRIDE, CACHE_HEAD_STRIDE, SLOT_CAPACITY,
     WINDOW: tl.constexpr, KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr,
     HALF: tl.constexpr, HALF_BLOCK: tl.constexpr, EPS: tl.constexpr, H_PER_CTA: tl.constexpr,
+    CACHE_BF16: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     slot = tl.load(Slots + token).to(tl.int64)
@@ -1420,20 +1421,33 @@ def _context_kv_qwen3_norm_rope_scatter(
     inv = libdevice.rsqrt(tl.div_rn(tl.sum(x0 * x0 + x1 * x1, axis=1), float(HEAD_DIM)) + EPS)[:, None]
     y0 = _round(w0 * _round(x0 * inv).to(tl.float32)).to(tl.float32)
     y1 = _round(w1 * _round(x1 * inv).to(tl.float32)).to(tl.float32)
-    k0_u8 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32)).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    k1_u8 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32)).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    v0_u8 = tl.load(KV + v_src + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    v1_u8 = tl.load(KV + v_src + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    k0_bf16 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32))
+    k1_bf16 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32))
+    v0_bf16 = tl.load(KV + v_src + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first")
+    v1_bf16 = tl.load(KV + v_src + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first")
 
     page = slot // WINDOW
     offset = slot - page * WINDOW
     k_off = tl.load(KVOffsets + layer64 * 2)
     v_off = tl.load(KVOffsets + layer64 * 2 + 1)
-    row_base = page * CACHE_ROW_STRIDE + offset * CACHE_TOK_STRIDE + heads[:, None].to(tl.int64) * CACHE_HEAD_STRIDE
-    tl.store(CacheBase + row_base + k_off + cols[None, :], k0_u8, mask=valid)
-    tl.store(CacheBase + row_base + k_off + HALF + cols[None, :], k1_u8, mask=valid)
-    tl.store(CacheBase + row_base + v_off + cols[None, :], v0_u8, mask=valid)
-    tl.store(CacheBase + row_base + v_off + HALF + cols[None, :], v1_u8, mask=valid)
+    if CACHE_BF16:
+        elem_base = offset * CACHE_TOK_STRIDE + heads[:, None].to(tl.int64) * CACHE_HEAD_STRIDE
+        k_ptr = (CacheBase + page * CACHE_ROW_STRIDE + k_off).to(tl.pointer_type(tl.bfloat16))
+        v_ptr = (CacheBase + page * CACHE_ROW_STRIDE + v_off).to(tl.pointer_type(tl.bfloat16))
+        tl.store(k_ptr + elem_base + cols[None, :], k0_bf16, mask=valid)
+        tl.store(k_ptr + elem_base + HALF + cols[None, :], k1_bf16, mask=valid)
+        tl.store(v_ptr + elem_base + cols[None, :], v0_bf16, mask=valid)
+        tl.store(v_ptr + elem_base + HALF + cols[None, :], v1_bf16, mask=valid)
+    else:
+        k0_u8 = k0_bf16.to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        k1_u8 = k1_bf16.to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        v0_u8 = v0_bf16.to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        v1_u8 = v1_bf16.to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        row_base = page * CACHE_ROW_STRIDE + offset * CACHE_TOK_STRIDE + heads[:, None].to(tl.int64) * CACHE_HEAD_STRIDE
+        tl.store(CacheBase + row_base + k_off + cols[None, :], k0_u8, mask=valid)
+        tl.store(CacheBase + row_base + k_off + HALF + cols[None, :], k1_u8, mask=valid)
+        tl.store(CacheBase + row_base + v_off + cols[None, :], v0_u8, mask=valid)
+        tl.store(CacheBase + row_base + v_off + HALF + cols[None, :], v1_u8, mask=valid)
 
 
 def _context_kv_scatter_config(kv_heads: int, head_dim: int) -> tuple[int, int, int]:
@@ -1455,8 +1469,12 @@ def can_context_kv_qwen3_norm_rope_scatter(
     cache_head_stride: int,
     value_dim: int | None = None,
     eps: float = 1e-6,
+    cache_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> bool:
-    """Return whether operands satisfy fused multi-layer K Qwen3RMSNorm + NeoX RoPE + FP8 ring scatter."""
+    """Return whether operands satisfy fused multi-layer K Qwen3RMSNorm + NeoX RoPE + FP8/BF16 ring scatter."""
+    if cache_dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        return False
+    elem_bytes = 2 if cache_dtype == torch.bfloat16 else 1
     if (type(kv_heads) is not int or type(head_dim) is not int or type(window) is not int
             or type(cache_tok_stride) is not int or type(cache_head_stride) is not int
             or kv_heads <= 0 or not 2 <= head_dim <= _MAX_QKV_QWEN3_HEAD_DIM or head_dim % 2 != 0
@@ -1483,10 +1501,11 @@ def can_context_kv_qwen3_norm_rope_scatter(
             or cos_sin.ndim != 2 or cos_sin.shape != (tokens, head_dim)
             or cos_sin.stride(0) < 0 or cos_sin.stride(1) != 1):
         return False
-    ring_span = (window - 1) * cache_tok_stride + (kv_heads - 1) * cache_head_stride + head_dim
+    ring_span_bytes = ((window - 1) * cache_tok_stride + (kv_heads - 1) * cache_head_stride + head_dim) * elem_bytes
     if (not cache_base.is_cuda or cache_base.device != device or cache_base.dtype != torch.uint8
-            or cache_base.ndim != 2 or cache_base.shape[0] <= 0 or cache_base.shape[1] < ring_span
-            or cache_base.stride(0) <= 0 or cache_base.stride(1) != 1):
+            or cache_base.ndim != 2 or cache_base.shape[0] <= 0 or cache_base.shape[1] < ring_span_bytes
+            or cache_base.stride(0) <= 0 or cache_base.stride(1) != 1
+            or cache_base.stride(0) % elem_bytes != 0):
         return False
     if (not kv_offsets.is_cuda or kv_offsets.device != device or kv_offsets.dtype != torch.int64
             or kv_offsets.shape != (num_layers, 2) or not kv_offsets.is_contiguous()):
@@ -1509,8 +1528,9 @@ def context_kv_qwen3_norm_rope_scatter(
     cache_tok_stride: int,
     cache_head_stride: int,
     eps: float,
+    cache_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> None:
-    """Fused multi-layer K Qwen3RMSNorm, full NeoX RoPE, FP8 E4M3 saturation, and ring scatter.
+    """Fused multi-layer K Qwen3RMSNorm, full NeoX RoPE, optional FP8 saturation, and ring scatter.
 
     Writes directly into a shared ``uint8`` continuation backing tensor using per-layer byte
     offsets so Inductor mutation analysis and Heliopause ``STATE_ROWS`` relocation observe the
@@ -1519,7 +1539,8 @@ def context_kv_qwen3_norm_rope_scatter(
     if cos_sin is None or not can_context_kv_qwen3_norm_rope_scatter(
         projected_kv, k_weights, cos_sin, slots, cache_base, kv_offsets,
         kv_heads=kv_heads, head_dim=head_dim, window=window,
-        cache_tok_stride=cache_tok_stride, cache_head_stride=cache_head_stride, eps=eps,
+        cache_tok_stride=cache_tok_stride, cache_head_stride=cache_head_stride,
+        eps=eps, cache_dtype=cache_dtype,
     ):
         raise ValueError(
             "context_kv_qwen3_norm_rope_scatter requires matching CUDA BF16 packed context KV, "
@@ -1534,5 +1555,6 @@ def context_kv_qwen3_norm_rope_scatter(
         projected_kv.stride(0), cos_sin.stride(0),
         cache_base.stride(0), cache_tok_stride, cache_head_stride, cache_base.shape[0] * window,
         window, kv_heads, head_dim, half, half_block, float(eps), heads_per_cta,
+        cache_dtype == torch.bfloat16,
         num_warps=num_warps, enable_fp_fusion=False,
     )

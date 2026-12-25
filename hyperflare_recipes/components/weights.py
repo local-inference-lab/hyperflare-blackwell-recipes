@@ -685,10 +685,12 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
             w13_parameters['weight_pack'] = qmma_weight_pack
             w2_parameters['weight_pack'] = qmma_weight_pack
 
-    w13_native = (w13_ok and w13_stable
+    actual_local = last - first
+    is_padded = actual_local != local
+    w13_native = (w13_ok and w13_stable and not is_padded
                   and tuple(w13.shape) == (count, w1_rows, half)
                   and w13.stride(2) == 1)
-    w2_native = (w2_ok
+    w2_native = (w2_ok and not is_padded
                  and tuple(w2.shape) == (count, hidden_size, local_half)
                  and w2.stride(2) == 1)
     w13_sources = []
@@ -697,12 +699,12 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
         if w13 is not None and w13_stable:
             rotation = local if not gate_first else 0
             first_half = 0 if ungated else (1 if rotation else 0)
-            w4a16_tiles = (transformed and 'w4a16_packed' in transforms
+            w4a16_tiles = (transformed and 'w4a16_packed' in transforms and not is_padded
                            and hidden_size % 64 == 0 and local % 64 == 0
                            and first % 64 == 0 and w13.dtype == torch.int32
                            and tuple(w13.shape) == (count, hidden_size // 16,
                                                    (w1_rows // 64) * 128))
-            qmma13_tiles = (transformed and 'w4a8_qmma' in transforms
+            qmma13_tiles = (transformed and 'w4a8_qmma' in transforms and not is_padded
                             and hidden_size % 128 == 0 and local % 256 == 0
                             and first % 256 == 0 and w13.dtype == torch.int32
                             and tuple(w13.shape) == (count, w1_rows // 256,
@@ -762,8 +764,8 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                     source_strides=(_source_stride(source, 0),),
                     destination_strides=(w2.stride(1),)),)
             elif (transformed and 'w4a16_packed' in transforms
-                  and hidden_size % 64 == 0 and local % 16 == 0 and first % 16 == 0
-                  and w2.dtype == torch.int32
+                  and hidden_size % 64 == 0 and local % 16 == 0 and actual_local % 16 == 0
+                  and first % 16 == 0 and w2.dtype == torch.int32
                   and tuple(w2.shape) == (count, local // 16, (hidden_size // 64) * 128)):
                 full_ntiles = hidden_size // 64
                 entry['piece_encoding'] = 'w4a16_mma_k16_n64_v1'
@@ -771,10 +773,10 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                     source_offset=(first // 16) * full_ntiles * 512,
                     destination_offset=index * w2.stride(0) * 4,
                     contiguous_bytes=512,
-                    extents=(local // 16, full_ntiles),
+                    extents=(actual_local // 16, full_ntiles),
                     source_strides=(full_ntiles * 512, 512),
                     destination_strides=(w2.stride(1) * 4, 512)),)
-            elif (transformed and 'w4a8_qmma' in transforms
+            elif (transformed and 'w4a8_qmma' in transforms and not is_padded
                   and hidden_size % 256 == 0 and local % 128 == 0 and first % 128 == 0
                   and w2.dtype == torch.int32
                   and tuple(w2.shape) == (count, hidden_size // 256,
@@ -1080,11 +1082,19 @@ class DirectWeightLoader:
         raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
         return quantized_layers(raw) if raw.get("quantization_config") is not None else {}
 
-    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+    def load_linear(
+        self, prefix, *, rows=None, columns=None, padded_rows=None, padded_columns=None, temporary=False
+    ):
         """Load one projection using its checkpoint quantization declaration."""
         self._require_open()
-        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns,
-                                      **({"temporary": True} if temporary else {}))
+        kwargs = {}
+        if temporary:
+            kwargs["temporary"] = True
+        if padded_rows is not None:
+            kwargs["padded_rows"] = padded_rows
+        if padded_columns is not None:
+            kwargs["padded_columns"] = padded_columns
+        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns, **kwargs)
 
     def linear_format(self, prefix):
         """Require quantization metadata for packed weights and plain storage otherwise."""
@@ -1603,7 +1613,8 @@ class DirectWeightLoader:
 
     def load_linear_group(
         self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
-        row_alignment: int = 1, temporary=False,
+        row_alignment: int = 1, padded_rows: int | None = None, padded_columns: int | None = None,
+        temporary=False,
     ):
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
@@ -1652,7 +1663,43 @@ class DirectWeightLoader:
                     scale_sources.append(scale[extent])
             if any(source.shape[1] != sources[0].shape[1] for source in sources):
                 raise ValueError("packed projections must share input width")
-            rows, columns = sum(source.shape[0] for source in sources), sources[0].shape[1]
+            actual_columns = sources[0].shape[1]
+            if padded_rows is not None or padded_columns is not None:
+                if fmt == "block_fp8":
+                    raise ValueError("padded_rows/padded_columns is not supported for block_fp8 linear groups")
+                if padded_rows is not None and any(source.shape[0] > padded_rows for source in sources):
+                    raise ValueError(f"padded_rows ({padded_rows}) smaller than projection slice")
+                if padded_columns is not None and actual_columns > padded_columns:
+                    raise ValueError(f"padded_columns ({padded_columns}) smaller than column slice ({actual_columns})")
+                out_columns = actual_columns if padded_columns is None else int(padded_columns)
+                row_strides = [
+                    source.shape[0] if padded_rows is None else int(padded_rows)
+                    for source in sources
+                ]
+                out_rows = sum(row_strides)
+                values = zeros((out_rows, out_columns), dtype=dtype, device=self.device)
+                offset = 0
+                if out_columns > actual_columns:
+                    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+                    stages = []
+                    for source, stride in zip(sources, row_strides, strict=True):
+                        stage = torch.empty(source.shape, dtype=dtype, device=self.device)
+                        self._copy(stage, source, numeric=False)
+                        stages.append((offset, source.shape[0], stage))
+                        offset += stride
+                    self._session.flush()
+                    for start_row, row_count, stage in stages:
+                        values[start_row:start_row + row_count, :actual_columns].copy_(stage)
+                    del stages
+                    record_numeric_tensor(values)
+                else:
+                    for source, stride in zip(sources, row_strides, strict=True):
+                        self._copy(values[offset:offset + source.shape[0]], source)
+                        offset += stride
+                    self._session.flush()
+                return values
+            rows, columns = sum(source.shape[0] for source in sources), actual_columns
             values = empty((rows, columns), dtype=dtype, device=self.device)
             scales = (empty((rows // 128, columns // 128), dtype=torch.float32, device=self.device)
                       if scale_sources else None)
@@ -2016,7 +2063,7 @@ class DirectWeightLoader:
         return prepared, representation.value.trellis
 
     def load_fp4_experts(self, prefixes, *, hidden_size, intermediate_size, format, activation_mode,
-                         intermediate_range=None, scale_vectors=None, swiglu_limit=None,
+                         intermediate_range=None, padded_intermediate_size=None, scale_vectors=None, swiglu_limit=None,
                          swiglu_clamp_after_silu=False,
                          scale_compression=None, scale_scratch=None,
                          projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
@@ -2077,11 +2124,18 @@ class DirectWeightLoader:
         scale_dtype = torch.float8_e4m3fn if format == "nvfp4" else torch.uint8
         first, last = _aligned_range(intermediate_range, intermediate_size, group)
         local, count = last - first, len(prefixes)
-        # Pad ungated NVFP4 ReLU-squared intermediate widths to 128-channel MMA tiles.
-        # Because ReLU^2(0) == 0 and 16-element NVFP4 scale blocks do not cross the
-        # 16-aligned live boundary, zero-filled tail rows and columns preserve exact outputs.
-        padded_local = ((local + 127) // 128 * 128) if (ungated and format == "nvfp4" and not sm103) else local
-        w1_rows = padded_local if ungated else 2 * local
+        if padded_intermediate_size is not None:
+            padded_local = int(padded_intermediate_size)
+            if padded_local < local or padded_local % 32:
+                raise ValueError(
+                    f"padded_intermediate_size ({padded_local}) must be 32-aligned and >= {local}"
+                )
+        else:
+            # Pad ungated NVFP4 ReLU-squared intermediate widths to 128-channel MMA tiles.
+            # Because ReLU^2(0) == 0 and 16-element NVFP4 scale blocks do not cross the
+            # 16-aligned live boundary, zero-filled tail rows and columns preserve exact outputs.
+            padded_local = ((local + 127) // 128 * 128) if (ungated and format == "nvfp4" and not sm103) else local
+        w1_rows = padded_local if ungated else 2 * padded_local
         if not sm103:
             activation_options = {"a16_max_tokens": a16_max_tokens}
             if a4_prefill is not None:
@@ -2134,8 +2188,9 @@ class DirectWeightLoader:
                  (down_name, w2[index, :, :local // 2], s2[index, :, :local // group]))
                 if ungated else
                 ((up_name, w13[index, :local], s13[index, :local]),
-                 (gate_name, w13[index, local:], s13[index, local:]),
-                 (down_name, w2[index], s2[index]))
+                 (gate_name, w13[index, padded_local:padded_local + local],
+                  s13[index, padded_local:padded_local + local]),
+                 (down_name, w2[index, :, :local // 2], s2[index, :, :local // group]))
             )
             for projection, values, blocks in part_targets:
                 source = self._sources[f"{prefix}.{projection}.{weight_name}"]
@@ -2163,7 +2218,7 @@ class DirectWeightLoader:
                                else source[first:last])
                     self._copy(blocks, scale[:, first // group:last // group] if projection == down_name
                                else scale[first:last])
-                if format == "mxfp4":
+                if format == "mxfp4" or scale_vectors is not None:
                     continue
                 value = self._sources[f"{prefix}.{projection}.{global_scale_name}"]
                 if value.dtype != torch.float32 or value.numel() != 1 or not bool(torch.isfinite(value) & (value > 0)):
@@ -2176,7 +2231,7 @@ class DirectWeightLoader:
                         raise ValueError(f"{prefix}.{projection}: expected a positive FP32 input scale")
                     if activation_outer_scale == "token" and input_scale.item() != 1.:
                         raise ValueError(f"{prefix}.{projection}: per-token activation placeholder must be one")
-            if format == "mxfp4":
+            if format == "mxfp4" or scale_vectors is not None:
                 continue
             globals13.append(scales[up_name] if ungated else tuple(scales[p] for p in projection_names[:2]))
             globals2.append(scales[down_name])
@@ -2198,6 +2253,8 @@ class DirectWeightLoader:
             if scale_vectors is None or len(scale_vectors) != 4:
                 raise ValueError("NVFP4 A4 experts require weight and activation scale vectors")
             vectors = scale_vectors
+        elif format == "nvfp4" and scale_vectors is not None:
+            vectors = tuple(scale_vectors[:2])
         elif format == "nvfp4":
             first_scales = torch.tensor(globals13, dtype=torch.float32)
             if not ungated and bool((first_scales[:, 0] == first_scales[:, 1]).all()):
@@ -2245,7 +2302,7 @@ class DirectWeightLoader:
             value, prefixes=prefixes, sources=source_metadata,
             projection_names=projection_names, weight_name=weight_name,
             scale_name=scale_name, first=first, last=last, hidden_size=hidden_size,
-            local=local, group=group, format=format,
+            local=padded_local, group=group, format=format,
             scale_compression=scale_compression, w13_layout=w13_layout)
         recorder(prepared)
         _defer_fp4_expert_provenance(prepared, recorder)
@@ -2478,7 +2535,8 @@ class DirectWeightLoader:
 
     def load_nvfp4_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_vectors,
-        intermediate_range=None, scale_scratch=None, swiglu_limit=None, activation_mode="a4", a4_prefill=None,
+        intermediate_range=None, padded_intermediate_size=None, scale_scratch=None, swiglu_limit=None,
+        activation_mode="a4", a4_prefill=None,
     ):
         """Prepare routed NVFP4 experts from packed rank-local checkpoint views.
 
@@ -2499,7 +2557,13 @@ class DirectWeightLoader:
         if not prefixes or hidden_size <= 0 or hidden_size % 128:
             raise ValueError("NVFP4 experts require nonempty prefixes and 128-aligned hidden width")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
-        local = last - first
+        actual_local = last - first
+        local = actual_local if padded_intermediate_size is None else int(padded_intermediate_size)
+        if local < actual_local or local % 32:
+            raise ValueError(
+                f"NVFP4 padded_intermediate_size ({local}) must be 32-aligned and >= slice width ({actual_local})"
+            )
+        padded = local > actual_local
         count = len(prefixes)
         shapes = ((count, (2 * local + 127) // 128 * 128, hidden_size // 16),
                   (count, hidden_size, (local // 16 + 3) // 4 * 4))
@@ -2522,20 +2586,26 @@ class DirectWeightLoader:
         ):
             raise ValueError("expert scales require four positive finite CPU float32 vectors")
 
-        w13 = persistent_empty((count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
-        w2 = persistent_empty((count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
+        weight_alloc = persistent_zeros if padded else persistent_empty
+        w13 = weight_alloc((count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
+        w2 = weight_alloc((count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
+        w2_stage = (
+            torch.empty((count, hidden_size, actual_local // 2), dtype=torch.uint8, device=self.device)
+            if padded else None
+        )
         for index, prefix in enumerate(prefixes):
             for projection, destination, rows, columns, rr, cr in (
-                ("up_proj", w13[index, :local], intermediate_size, hidden_size, (first, last), None),
-                ("gate_proj", w13[index, local:], intermediate_size, hidden_size, (first, last), None),
-                ("down_proj", w2[index], hidden_size, intermediate_size, None, (first, last)),
+                ("up_proj", w13[index, :actual_local], intermediate_size, hidden_size, (first, last), None),
+                ("gate_proj", w13[index, local:local + actual_local], intermediate_size, hidden_size, (first, last), None),
+                ("down_proj", w2_stage[index] if padded else w2[index], hidden_size, intermediate_size, None, (first, last)),
             ):
                 source = self._sources[f"{prefix}.{projection}.weight"]
                 if source.dtype != torch.uint8 or source.shape != (rows, columns // 2):
                     raise ValueError(f"{prefix}.{projection}: packed NVFP4 weight geometry mismatch")
                 r0, r1 = (0, rows) if rr is None else rr
                 c0, c1 = (0, columns) if cr is None else cr
-                self._copy(destination, source[r0:r1, c0 // 2:c1 // 2])
+                self._copy(destination, source[r0:r1, c0 // 2:c1 // 2],
+                           numeric=not (padded and projection == "down_proj"))
         device_scales = []
         for index, scale in enumerate(scale_vectors):
             target = (persistent_empty if index >= 2 and not sm103 else torch.empty)(
@@ -2546,12 +2616,21 @@ class DirectWeightLoader:
             [f"{prefix}.{projection}.weight_scale" for prefix in prefixes
              for projection in ("up_proj", "gate_proj")],
             rows=intermediate_size, columns=hidden_size // 16, join=2, temporary=True,
-            row_range=(first, last))
+            row_range=(first, last),
+            **({"padded_rows": local} if padded else {}))
         scales2 = self._queue_csf_sources(
             [f"{prefix}.down_proj.weight_scale" for prefix in prefixes],
             rows=hidden_size, columns=intermediate_size // 16, temporary=True,
-            column_range=(first // 16, last // 16))
+            column_range=(first // 16, last // 16),
+            **({"padded_columns": local // 16} if padded else {}))
         self._session.flush()
+        if w2_stage is not None:
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            w2[:, :, :actual_local // 2].copy_(w2_stage)
+            del w2_stage
+            record_numeric_tensor(w13)
+            record_numeric_tensor(w2)
         if self._display is not None:
             self._display.update(self._session.payload_bytes)
         if not sm103:

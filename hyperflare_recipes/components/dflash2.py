@@ -135,6 +135,26 @@ class PreparedContextCapture:
 
 
 
+def _local_hidden(config, shard) -> int:
+    if hasattr(config, "local_hidden"):
+        return config.local_hidden(shard)
+    hidden = config.text["hidden_size"]
+    if hidden % shard.world_size == 0:
+        return hidden // shard.world_size
+    first, last = shard.padded_partition(hidden, alignment=64)
+    return last - first
+
+
+def _local_intermediate(config, shard) -> int:
+    if hasattr(config, "local_intermediate"):
+        return config.local_intermediate(shard)
+    inter = config.text["intermediate_size"]
+    if inter % shard.world_size == 0:
+        return inter // shard.world_size
+    first, last = shard.padded_partition(inter, alignment=128)
+    return last - first
+
+
 class PreparedContext:
     """Write accepted target features into independent draft KV rings.
 
@@ -153,16 +173,23 @@ class PreparedContext:
             if tokens != self.window:
                 raise ValueError("compact prefill context requires one retained window of auxiliary rows")
         self.compact = compact
-        _, kv_heads = a.local(weights.shard)
+        self.hidden_size = hidden
+        body_shard = getattr(weights, "draft_shard", None) or weights.shard
+        ctx_runtime = None if body_shard.world_size == 1 else runtime
+        _, kv_heads = a.local(body_shard)
         self.kv_heads, self.key_dim, self.value_dim = kv_heads, a.key_dim, a.value_dim
         self.inverse = _inverse(a, auxiliary.device)
+        local_hidden = _local_hidden(c, body_shard)
+        gathered_hidden = local_hidden * body_shard.world_size
         local = declaration_tensor(examples, "dflash.context.local",
-            (tokens, hidden // weights.shard.world_size), torch.bfloat16, auxiliary.device)
+            (tokens, local_hidden), torch.bfloat16, auxiliary.device)
+        gathered_ex = declaration_tensor(examples, "dflash.context.gathered",
+            (tokens, gathered_hidden), torch.bfloat16, auxiliary.device)
         projected = declaration_tensor(examples, "dflash.context.projected", (tokens, hidden), torch.bfloat16, auxiliary.device)
         self.project = prepare_projection(auxiliary, weights.draft.projection, local,
             session=session, name=name + ".project", workspace=workspace,
             activation_mode=_projection_activation_mode(weights.draft.projection)).functional(session=session)
-        self.gather = PreparedChunkedAllGather(local, projected, runtime=runtime,
+        self.gather = PreparedChunkedAllGather(local, gathered_ex, runtime=ctx_runtime,
             coordinator=coordinator, session=session, name=name + ".gather")
         self.gather.functional(session=session)
         self.norm = _norm(weights.draft.hidden_norm, c.text["rms_norm_eps"])
@@ -207,6 +234,7 @@ class PreparedContext:
         base_ptr, storage_ptr = base.data_ptr(), base.untyped_storage().data_ptr()
         expected_shape = (base.shape[0], self.window, self.kv_heads, self.key_dim)
         tok_stride = head_stride = None
+        cache_dtype = None
         k_weights_list, offset_pairs = [], []
         for norm, writer in self.layers:
             if (not isinstance(norm, Qwen3RMSNorm) or norm.variance_epsilon != eps
@@ -223,25 +251,33 @@ class PreparedContext:
                 return None
             pair = []
             for cache in (k_cache, v_cache):
-                if (not cache.is_cuda or cache.device != base.device or cache.dtype != torch.float8_e4m3fn
-                        or cache.shape != expected_shape or cache.stride(0) != base.stride(0)
+                if (not cache.is_cuda or cache.device != base.device
+                        or cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+                        or cache.shape != expected_shape
+                        or cache.stride(0) * cache.element_size() != base.stride(0)
                         or cache.stride(3) != 1 or cache.stride(1) < 0 or cache.stride(2) < 0
                         or cache.untyped_storage().data_ptr() != storage_ptr):
+                    return None
+                if cache_dtype is None:
+                    cache_dtype = cache.dtype
+                elif cache.dtype != cache_dtype:
                     return None
                 if tok_stride is None:
                     tok_stride, head_stride = cache.stride(1), cache.stride(2)
                 elif (cache.stride(1), cache.stride(2)) != (tok_stride, head_stride):
                     return None
-                ring_span = (self.window - 1) * tok_stride + (self.kv_heads - 1) * head_stride + self.key_dim
+                ring_span_bytes = (
+                    (self.window - 1) * tok_stride + (self.kv_heads - 1) * head_stride + self.key_dim
+                ) * cache.element_size()
                 offset = cache.data_ptr() - base_ptr
-                if offset < 0 or offset + ring_span > base.shape[1]:
+                if offset < 0 or offset + ring_span_bytes > base.shape[1] or offset % cache.element_size() != 0:
                     return None
                 pair.append(offset)
             k_weights_list.append(norm.weight)
             offset_pairs.append(pair)
         k_weights = persistent_copy(torch.stack(k_weights_list, dim=0).contiguous())
         kv_offsets = persistent_copy(torch.tensor(offset_pairs, dtype=torch.int64, device=base.device))
-        return (base, k_weights, kv_offsets, tok_stride, head_stride, eps,
+        return (base, k_weights, kv_offsets, tok_stride, head_stride, eps, cache_dtype,
                 tuple(norm for norm, _ in self.layers), tuple(writer for _, writer in self.layers))
 
     def _try_fused_kv_scatter(self, kv, rope, slots) -> bool:
@@ -251,7 +287,7 @@ class PreparedContext:
                 or rope.device != kv.device or self.inverse.device != kv.device
                 or rope.ndim not in (1, 2) or rope.shape[0] != kv.shape[0]):
             return False
-        cache_base, k_weights, kv_offsets, tok_stride, head_stride, eps, orig_norms, orig_writers = fused
+        cache_base, k_weights, kv_offsets, tok_stride, head_stride, eps, cache_dtype, orig_norms, orig_writers = fused
         if len(self.layers) != len(orig_norms):
             return False
         for (norm, writer), orig_norm, orig_writer in zip(self.layers, orig_norms, orig_writers, strict=True):
@@ -260,22 +296,42 @@ class PreparedContext:
         if not can_context_kv_qwen3_norm_rope_scatter(
             kv, k_weights, None, slots, cache_base, kv_offsets,
             kv_heads=self.kv_heads, head_dim=self.key_dim, window=self.window,
-            cache_tok_stride=tok_stride, cache_head_stride=head_stride, value_dim=self.value_dim, eps=eps,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride, value_dim=self.value_dim,
+            eps=eps, cache_dtype=cache_dtype,
         ):
             return False
         cos_sin = _rotary_cos_sin(rope, self.inverse, kv.dtype)
         context_kv_qwen3_norm_rope_scatter(
             kv, k_weights, cos_sin, slots, cache_base, kv_offsets,
             kv_heads=self.kv_heads, head_dim=self.key_dim, window=self.window,
-            cache_tok_stride=tok_stride, cache_head_stride=head_stride, eps=eps,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride,
+            eps=eps, cache_dtype=cache_dtype,
         )
         return True
 
     def functional(self):
         return self
 
-    def __call__(self, auxiliary, counts, metadata):
+    def project_local(self, auxiliary):
+        """Run the rank-local ``fc`` projection with zero collective communication."""
+        return self.project(auxiliary)
+
+    def finish_projection(self, local):
+        """All-gather projected context rows, apply ``hidden_norm``, and project layer KV."""
+        gathered = self.gather(local)
+        hidden_size = getattr(self, "hidden_size", None)
+        if hidden_size is not None and gathered.shape[-1] != hidden_size:
+            gathered = gathered[:, :hidden_size]
+        if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(gathered, self.norm.weight):
+            projected = qwen3_rmsnorm(gathered, self.norm.weight, self.norm.variance_epsilon)
+        else:
+            projected = self.norm(gathered)
+        return self.project_kv(projected)
+
+    def scatter(self, kv, counts, metadata):
+        """Apply K-norm, NeoX RoPE, and scatter accepted rows into the DFlash2 KV rings."""
         m = metadata
+        rows = kv.shape[0]
         if not self.compact:
             positions = m.positions
             offset = positions - m.starts[m.requests]
@@ -286,7 +342,7 @@ class PreparedContext:
         else:
             count = counts[0].long()
             kept = count.clamp(max=self.window)
-            offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)
+            offsets = torch.arange(rows, device=kv.device)
             indices = (m.query_start_loc[0] + count - kept + offsets).clamp(
                 0, m.positions.numel() - 1)
             positions = m.positions[indices]
@@ -297,21 +353,19 @@ class PreparedContext:
             # Metadata of a pool with a rotary offset region carries per-axis positions.
             rope = axes[indices] if self.compact else axes
         slots = torch.where(valid, states * self.window + positions.remainder(self.window), -1)
-        gathered = self.gather(self.project(auxiliary))
-        if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(gathered, self.norm.weight):
-            projected = qwen3_rmsnorm(gathered, self.norm.weight, self.norm.variance_epsilon)
-        else:
-            projected = self.norm(gathered)
-        kv = self.project_kv(projected)
         if self._try_fused_kv_scatter(kv, rope, slots):
             return
-        key_shape = (auxiliary.shape[0], self.kv_heads, self.key_dim)
+        key_shape = (rows, self.kv_heads, self.key_dim)
         width = self.kv_heads * self.key_dim
-        chunks = kv.view(auxiliary.shape[0], len(self.layers), width + self.kv_heads * self.value_dim)
+        chunks = kv.view(rows, len(self.layers), width + self.kv_heads * self.value_dim)
         for index, (norm, writer) in enumerate(self.layers):
             key = _rotary(norm(chunks[:, index, :width].view(key_shape)), rope, self.inverse)
-            value = chunks[:, index, width:].view(auxiliary.shape[0], self.kv_heads, self.value_dim).contiguous()
+            value = chunks[:, index, width:].view(rows, self.kv_heads, self.value_dim).contiguous()
             writer(key, value, slots)
+
+    def __call__(self, auxiliary, counts, metadata):
+        kv = self.finish_projection(self.project_local(auxiliary))
+        self.scatter(kv, counts, metadata)
 
     def scratch_tensors(self):
         return ()
@@ -328,13 +382,14 @@ class DraftScratch:
     window: int
 
     @classmethod
-    def allocate(cls, config, shard, tokens, device=None, *, block_size=None):
+    def allocate(cls, config, shard, tokens, device=None, *, block_size=None, body_shard=None):
         block_size = config.block_size if block_size is None else block_size
         if tokens <= 0 or tokens % block_size:
             raise ValueError("DFlash2 scratch requires complete proposal blocks")
+        b_shard = shard if body_shard is None else body_shard
         c, a = config.text, config.attention
         vocab_width = ((c["vocab_size"] + shard.world_size - 1) // shard.world_size + 63) // 64 * 64
-        return cls(tokens, c["hidden_size"], c["hidden_size"] // shard.world_size,
+        return cls(tokens, c["hidden_size"], _local_hidden(config, b_shard),
             vocab_width, c["vocab_size"], block_size, a.window)
 
     def rows(self, tokens, samples):
@@ -351,11 +406,16 @@ class DraftScratch:
         return ()
 
 
-def _draft_templates(config, shard, scratch, device, *, examples=None):
+def _draft_templates(config, shard, scratch, device, *, examples=None, head_shard=None,
+                     kv_dtype=torch.float8_e4m3fn, embed_local_hidden=None, embed_gathered_hidden=None):
     attention, text = config.attention, config.text
+    h_shard = shard if head_shard is None else head_shard
     tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
     coefficients_width = conv_channels(config)
     heads, kv_heads = attention.local(shard)
+    local_inter = _local_intermediate(config, shard)
+    e_local = scratch.local_hidden_size if embed_local_hidden is None else embed_local_hidden
+    e_gathered = hidden if embed_gathered_hidden is None else embed_gathered_hidden
     rows = tokens // block
     pages = rows * ((attention.window + block + PAGE_TOKENS - 1) // PAGE_TOKENS)
 
@@ -364,8 +424,8 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
 
     return SimpleNamespace(
         block_size=block,
-        local_embedding=empty("local_embedding", (tokens, scratch.local_hidden_size)),
-        embedding=empty("embedding", (tokens, hidden)),
+        local_embedding=empty("local_embedding", (tokens, e_local)),
+        embedding=empty("embedding", (tokens, e_gathered)),
         normalized=empty("normalized", (tokens, hidden)),
         qkv=empty("qkv", (tokens, heads * attention.key_dim + kv_heads * (attention.key_dim + attention.value_dim))),
         query=empty("query", (tokens, heads, attention.key_dim)),
@@ -374,16 +434,16 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
         attended=empty("attended", (tokens, heads, attention.value_dim)),
         partial=empty("partial", (tokens, hidden)),
         output=empty("output", (tokens, hidden)),
-        window_key=empty("window_key", (pages, PAGE_TOKENS, kv_heads, attention.key_dim), torch.float8_e4m3fn),
-        window_value=empty("window_value", (pages, PAGE_TOKENS, kv_heads, attention.value_dim), torch.float8_e4m3fn),
+        window_key=empty("window_key", (pages, PAGE_TOKENS, kv_heads, attention.key_dim), kv_dtype),
+        window_value=empty("window_value", (pages, PAGE_TOKENS, kv_heads, attention.value_dim), kv_dtype),
         mlp=SimpleNamespace(
-            gate_up=empty("mlp.gate_up", (tokens, 2 * text["intermediate_size"] // shard.world_size)),
-            intermediate=empty("mlp.intermediate", (tokens, text["intermediate_size"] // shard.world_size)),
+            gate_up=empty("mlp.gate_up", (tokens, 2 * local_inter)),
+            intermediate=empty("mlp.intermediate", (tokens, local_inter)),
             output=empty("mlp.output", (tokens, hidden)),
         ),
         hidden=empty("hidden", (tokens, hidden)),
         local_logits=empty("local_logits", (tokens, scratch.local_vocabulary_size)),
-        gathered_logits=empty("gathered_logits", (tokens, scratch.local_vocabulary_size * shard.world_size)),
+        gathered_logits=empty("gathered_logits", (tokens, scratch.local_vocabulary_size * h_shard.world_size)),
         convolution={
             "coefficients": empty("convolution.coefficients", (tokens, coefficients_width)),
             "before": empty("convolution.before", (tokens, hidden)),
@@ -526,10 +586,25 @@ class PreparedDraft:
         self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
         self.local_logit_shape = (head_rows, scratch.local_vocabulary_size)
         c = weights.config.draft
-        s = (_draft_templates(weights.config.draft, weights.shard, scratch, embedding.device, examples=examples)
+        body_shard = getattr(weights, "draft_shard", None) or weights.shard
+        head_shard = weights.shard
+        body_runtime = None if body_shard.world_size == 1 else runtime
+        embed_sharded = int(embedding.shape[1]) != scratch.hidden_size
+        embed_runtime = embedding_runtime if embed_sharded else None
+        embed_local_hidden = int(embedding.shape[1])
+        embed_gathered_hidden = embed_local_hidden * head_shard.world_size if embed_sharded else scratch.hidden_size
+        kv_dtype = (
+            pool.reserved_region("draft0.key").dtype
+            if weights.draft.layers
+            else torch.float8_e4m3fn
+        )
+        s = (_draft_templates(weights.config.draft, body_shard, scratch, embedding.device,
+                              examples=examples, head_shard=head_shard, kv_dtype=kv_dtype,
+                              embed_local_hidden=embed_local_hidden,
+                              embed_gathered_hidden=embed_gathered_hidden)
              if templates is None else templates)
         self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
-            runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
+            runtime=embed_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
             num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
         _, conv_group = conv_geometry(c)
@@ -545,8 +620,8 @@ class PreparedDraft:
             for operation in conv.values():
                 operation.functional(session=session)
             attention_kwargs = {"inverse": shared_inverse} if shared_inverse is not None else {}
-            attention = attention_factory(index, layer, attention_source, c, weights.shard, s, metadata, pool,
-                runtime=runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
+            attention = attention_factory(index, layer, attention_source, c, body_shard, s, metadata, pool,
+                runtime=body_runtime, coordinator=coordinator, session=session, name=prefix + ".attention",
                 workspace=workspace, **attention_kwargs)
             mlp_mode = (
                 "a16"
@@ -557,7 +632,7 @@ class PreparedDraft:
             mlp = PreparedMLP(mlp_source, layer.mlp, s.mlp.gate_up, s.mlp.intermediate, s.mlp.output,
                 session=session, name=prefix + ".mlp", workspace=workspace,
                 activation_mode=mlp_mode).functional(session=session)
-            reduction = PreparedAllReduce(s.mlp.output, s.output, runtime=runtime, coordinator=coordinator,
+            reduction = PreparedAllReduce(s.mlp.output, s.output, runtime=body_runtime, coordinator=coordinator,
                 session=session, name=prefix + ".mlp.reduce").functional(session=session)
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
                 _norm(layer.post_attention_norm, c.text["rms_norm_eps"]), conv["mlp_conv"], mlp, reduction))
@@ -685,6 +760,8 @@ class PreparedDraft:
     def forward(self, metadata):
         m = metadata
         embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
+        if embedding.shape[-1] != self.hidden_size:
+            embedding = embedding[:, :self.hidden_size].contiguous()
         if self.embedding_norm is not None:
             embedding = self.embedding_norm(embedding)
         sample_indices = m.sample_indices
