@@ -120,20 +120,6 @@ class BlockFP8ExpertsWeights:
     total_experts: int | None = None
 
 
-@weight_container(("w1_weight", "w2_weight"))
-@dataclass(frozen=True)
-class BF16ExpertsWeights:
-    """Stacked BF16 routed expert weights (used for BF16 tests and unquantized checkpoints).
-
-    ``w1_weight`` stores ``[E_local, 2 * I, H]`` with ``[:I] = gate_proj``, ``[I:2*I] = up_proj``.
-    """
-
-    w1_weight: torch.Tensor
-    w2_weight: torch.Tensor
-    expert_offset: int = 0
-    total_experts: int | None = None
-
-
 @weight_container(("router_weight", "expert_bias", "experts", "shared_expert"))
 @dataclass(frozen=True)
 class MoELayerWeights:
@@ -141,7 +127,7 @@ class MoELayerWeights:
 
     router_weight: torch.Tensor  # [E_total, H] FP32 (native router_dtype="fp32")
     expert_bias: torch.Tensor | None  # [E_total] FP32
-    experts: BlockFP8ExpertsWeights | BF16ExpertsWeights
+    experts: BlockFP8ExpertsWeights
     shared_expert: DenseMLPWeights | None = None
 
 
@@ -214,54 +200,6 @@ class PreparedLingDenseMLP:
         if self._valid_mask is not None:
             mid = torch.where(self._valid_mask, mid, 0)
         return self.down(mid)
-
-
-def _run_bf16_experts(
-    x: torch.Tensor,
-    topk_idx: torch.Tensor,
-    topk_weight: torch.Tensor,
-    weights: BF16ExpertsWeights,
-    *,
-    swiglu_limit: float | None = None,
-) -> torch.Tensor:
-    """Zero-host-sync, CUDA-graph-safe, compile-safe BF16 routed experts supporting EP sharding."""
-    tokens, hidden = x.shape
-    num_local = int(weights.w1_weight.shape[0])
-    half = int(weights.w1_weight.shape[1]) // 2
-    offset = int(weights.expert_offset)
-
-    local_idx = topk_idx.long() - offset
-    valid = (local_idx >= 0) & (local_idx < num_local)
-    safe_idx = local_idx.clamp(0, num_local - 1)
-    flat_e = safe_idx.reshape(-1)
-    flat_valid = valid.reshape(-1)
-    flat_w = torch.where(flat_valid, topk_weight.reshape(-1).float(), 0.0)
-    flat_x = (
-        x.unsqueeze(1).expand(tokens, topk_idx.shape[1], hidden).reshape(-1, hidden)
-    )
-
-    chunk = 64
-    y_parts: list[torch.Tensor] = []
-    for start in range(0, flat_e.shape[0], chunk):
-        end = min(start + chunk, flat_e.shape[0])
-        fe = flat_e[start:end]
-        w1_sel = weights.w1_weight.index_select(0, fe)
-        gu = torch.bmm(flat_x[start:end].unsqueeze(1), w1_sel.transpose(1, 2)).squeeze(
-            1
-        )
-        g, u = gu.split(half, dim=-1)
-        mid = swiglu_with_optional_limit(g, u, swiglu_limit=swiglu_limit)
-        w2_sel = weights.w2_weight.index_select(0, fe)
-        y = torch.bmm(mid.unsqueeze(1), w2_sel.transpose(1, 2)).squeeze(
-            1
-        ).float() * flat_w[start:end].unsqueeze(-1)
-        y_parts.append(y)
-    return (
-        torch.cat(y_parts, dim=0)
-        .view(tokens, topk_idx.shape[1], hidden)
-        .sum(dim=1)
-        .to(x.dtype)
-    )
 
 
 def _sm12x_moe_scratch_shapes(
@@ -419,28 +357,21 @@ class PreparedLingMoE:
         self.norm_topk_prob = bool(norm_topk_prob)
         self.expert_swiglu_limit = expert_swiglu_limit
         self.shared_swiglu_limit = shared_swiglu_limit
-        self._is_block_fp8 = isinstance(weights.experts, BlockFP8ExpertsWeights)
-        self._fp8_scratch_shapes: (
-            tuple[tuple[int, ...], tuple[int, ...], tuple[int, int], tuple[int, int]]
-            | None
-        ) = None
-        if self._is_block_fp8:
-            exp = weights.experts
-            assert isinstance(exp, BlockFP8ExpertsWeights)
-            intermediate = int(exp.w2_weight.shape[2])
-            num_experts = int(exp.w1_weight.shape[0])
-            self._fp8_scratch_shapes = _sm12x_moe_scratch_shapes(
-                rows, self.num_experts_per_tok, hidden, intermediate, num_experts
+        exp = weights.experts
+        intermediate = int(exp.w2_weight.shape[2])
+        num_experts = int(exp.w1_weight.shape[0])
+        self._fp8_scratch_shapes = _sm12x_moe_scratch_shapes(
+            rows, self.num_experts_per_tok, hidden, intermediate, num_experts
+        )
+        if session is not None and device.type == "cuda":
+            self._register_sm12x_warmup(
+                session,
+                rows=rows,
+                hidden=hidden,
+                intermediate=intermediate,
+                num_experts=num_experts,
+                device=device,
             )
-            if session is not None and device.type == "cuda":
-                self._register_sm12x_warmup(
-                    session,
-                    rows=rows,
-                    hidden=hidden,
-                    intermediate=intermediate,
-                    num_experts=num_experts,
-                    device=device,
-                )
 
         # Ling-3.3-flash specifies router_dtype="fp32"; run router GEMM directly in FP32.
         self.shared_expert = (
@@ -468,6 +399,8 @@ class PreparedLingMoE:
         device: torch.device,
     ) -> None:
         """Warm Triton + CuTeDSL SM12x MoE kernels once per shape before CUDA graph capture."""
+        exp = self.weights.experts
+        offset = int(exp.expert_offset)
         limit_val = (
             0.0 if self.expert_swiglu_limit is None else float(self.expert_swiglu_limit)
         )
@@ -477,6 +410,7 @@ class PreparedLingMoE:
             int(hidden),
             int(intermediate),
             int(num_experts),
+            offset,
             limit_val,
             str(device),
         )
@@ -485,16 +419,25 @@ class PreparedLingMoE:
             return
         seen.add(key)
 
-        exp = self.weights.experts
-        assert isinstance(exp, BlockFP8ExpertsWeights)
         shape13, shape2, q1_shape, sf1_shape = self._fp8_scratch_shapes
 
         def _warmup() -> None:
             x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
-            topk_idx = torch.arange(
-                self.num_experts_per_tok, dtype=torch.int32, device=device
-            ).remainder(num_experts)
-            topk_idx = topk_idx.unsqueeze(0).expand(rows, -1).contiguous()
+            # Include local expert IDs at the rank's real offset and, under EP, a peer
+            # expert ID so both local routing and the -1 non-local skip branch warm up.
+            base_ids = (
+                torch.arange(self.num_experts_per_tok, dtype=torch.int32, device=device)
+                .remainder(num_experts)
+                .add(offset)
+            )
+            total = (
+                int(exp.total_experts)
+                if exp.total_experts is not None
+                else int(self.weights.router_weight.shape[0])
+            )
+            if total > num_experts and self.num_experts_per_tok > 1:
+                base_ids[-1] = (offset + num_experts) % total
+            topk_idx = base_ids.unsqueeze(0).expand(rows, -1).contiguous()
             topk_w = torch.full(
                 (rows, self.num_experts_per_tok),
                 1.0 / max(self.num_experts_per_tok, 1),
@@ -519,7 +462,7 @@ class PreparedLingMoE:
                 q1,
                 sf1,
                 out,
-                0,
+                offset,
                 limit_val,
             )
 
@@ -536,53 +479,39 @@ class PreparedLingMoE:
             routed_scaling_factor=self.routed_scaling_factor,
             norm_topk_prob=self.norm_topk_prob,
         )
-        if self._is_block_fp8:
-            exp = self.weights.experts
-            assert isinstance(exp, BlockFP8ExpertsWeights)
-            tokens, hidden = int(source.shape[0]), int(source.shape[1])
-            num_experts = int(exp.w1_weight.shape[0])
-            intermediate = int(exp.w2_weight.shape[2])
-            if (
-                self._fp8_scratch_shapes is not None
-                and self._fp8_scratch_shapes[2][0] == tokens * self.num_experts_per_tok
-            ):
-                shape13, shape2, q1_shape, sf1_shape = self._fp8_scratch_shapes
-            else:
-                shape13, shape2, q1_shape, sf1_shape = _sm12x_moe_scratch_shapes(
-                    tokens, self.num_experts_per_tok, hidden, intermediate, num_experts
-                )
-            ws13 = torch.empty(shape13, dtype=torch.bfloat16, device=source.device)
-            ws2 = torch.empty(shape2, dtype=torch.bfloat16, device=source.device)
-            q1 = torch.empty(q1_shape, dtype=torch.float8_e4m3fn, device=source.device)
-            sf1 = torch.empty(sf1_shape, dtype=torch.float32, device=source.device)
-            routed = torch.empty_like(source)
-            _sm12x_block_fp8_moe_op(
-                source,
-                topk_idx,
-                topk_weight,
-                exp.w1_weight,
-                exp.w1_weight_sf,
-                exp.w2_weight,
-                exp.w2_weight_sf,
-                ws13,
-                ws2,
-                q1,
-                sf1,
-                routed,
-                int(exp.expert_offset),
-                0.0
-                if self.expert_swiglu_limit is None
-                else float(self.expert_swiglu_limit),
-            )
+        exp = self.weights.experts
+        tokens, hidden = int(source.shape[0]), int(source.shape[1])
+        num_experts = int(exp.w1_weight.shape[0])
+        intermediate = int(exp.w2_weight.shape[2])
+        if self._fp8_scratch_shapes[2][0] == tokens * self.num_experts_per_tok:
+            shape13, shape2, q1_shape, sf1_shape = self._fp8_scratch_shapes
         else:
-            assert isinstance(self.weights.experts, BF16ExpertsWeights)
-            routed = _run_bf16_experts(
-                source,
-                topk_idx,
-                topk_weight,
-                self.weights.experts,
-                swiglu_limit=self.expert_swiglu_limit,
+            shape13, shape2, q1_shape, sf1_shape = _sm12x_moe_scratch_shapes(
+                tokens, self.num_experts_per_tok, hidden, intermediate, num_experts
             )
+        ws13 = torch.empty(shape13, dtype=torch.bfloat16, device=source.device)
+        ws2 = torch.empty(shape2, dtype=torch.bfloat16, device=source.device)
+        q1 = torch.empty(q1_shape, dtype=torch.float8_e4m3fn, device=source.device)
+        sf1 = torch.empty(sf1_shape, dtype=torch.float32, device=source.device)
+        routed = torch.empty_like(source)
+        _sm12x_block_fp8_moe_op(
+            source,
+            topk_idx.to(torch.int32),
+            topk_weight,
+            exp.w1_weight,
+            exp.w1_weight_sf,
+            exp.w2_weight,
+            exp.w2_weight_sf,
+            ws13,
+            ws2,
+            q1,
+            sf1,
+            routed,
+            int(exp.expert_offset),
+            0.0
+            if self.expert_swiglu_limit is None
+            else float(self.expert_swiglu_limit),
+        )
         if self.shared_expert is not None:
             routed = routed + self.shared_expert(source)
         return routed

@@ -19,9 +19,6 @@ CSA_INDEX_TOPK = 2048
 CSA_POOL_TOPK = CSA_INDEX_TOPK // CSA_COMPRESS_RATIO  # 512
 CSA_MAX_SELECTED_TOKENS = CSA_INDEX_TOPK + (CSA_COMPRESS_RATIO - 1)  # 2051
 
-SUPPORTED_WORLD_SIZES = (1, 2, 4, 8, 16)
-SUPPORTED_DCP_SIZES = (1, 2, 4, 8, 16)
-
 
 @dataclass(frozen=True)
 class Ling33Config:
@@ -181,26 +178,6 @@ class Ling33Config:
 
     def is_moe_layer(self, layer_idx: int) -> bool:
         return self.num_experts > 0 and layer_idx >= self.first_k_dense_replace
-
-    def validate_shard(self, world_size: int, *, dcp_size: int = 1) -> None:
-        if world_size not in SUPPORTED_WORLD_SIZES:
-            raise ValueError(
-                f"Ling-3.3-flash supports world_size in {SUPPORTED_WORLD_SIZES}, got {world_size}"
-            )
-        if dcp_size not in SUPPORTED_DCP_SIZES:
-            raise ValueError(
-                f"Ling-3.3-flash supports dcp_size in {SUPPORTED_DCP_SIZES}, got {dcp_size}"
-            )
-        if dcp_size > world_size or world_size % dcp_size != 0:
-            raise ValueError(f"dcp_size={dcp_size} must divide world_size={world_size}")
-        if self.num_attention_heads % world_size != 0:
-            raise ValueError(
-                f"num_attention_heads={self.num_attention_heads} not divisible by world_size={world_size}"
-            )
-        if self.num_experts % world_size != 0:
-            raise ValueError(
-                f"num_experts={self.num_experts} not divisible by world_size={world_size}"
-            )
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Ling33Config:

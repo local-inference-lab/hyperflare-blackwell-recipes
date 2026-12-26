@@ -35,7 +35,6 @@ from .indexer import CSAIndexerWeights
 from .kda import KDALayerWeights
 from .mla import MLALayerWeights
 from .moe import (
-    BF16ExpertsWeights,
     BlockFP8ExpertsWeights,
     DenseMLPWeights,
     MoELayerWeights,
@@ -486,10 +485,11 @@ class Ling33WeightLoader:
                         (f"{ap}.q_proj", f"{ap}.k_proj", f"{ap}.v_proj"),
                         row_slice=(kda_r0, kda_r1),
                     )
-                    fg_proj = _load_fused_linears(
-                        loader,
-                        (f"{ap}.f_proj", f"{ap}.g_proj"),
-                        row_slice=(kda_r0, kda_r1),
+                    f_proj = _load_linear(
+                        loader, f"{ap}.f_proj", row_slice=(kda_r0, kda_r1)
+                    )
+                    g_proj = _load_linear(
+                        loader, f"{ap}.g_proj", row_slice=(kda_r0, kda_r1)
                     )
                     with transient_storage_context(active_core_storage()):
                         b_tmp = loader.load_rows(
@@ -538,7 +538,8 @@ class Ling33WeightLoader:
                     )
                     attention: KDALayerWeights | MLALayerWeights = KDALayerWeights(
                         qkv_proj=qkv_proj,
-                        fg_proj=fg_proj,
+                        f_proj=f_proj,
+                        g_proj=g_proj,
                         b_proj=b_proj,
                         convolution=convolution,
                         A_log=a_log,
@@ -734,77 +735,57 @@ class Ling33WeightLoader:
         e_start: int,
         e_local: int,
         total_experts: int,
-    ) -> BlockFP8ExpertsWeights | BF16ExpertsWeights:
-        """Stack ``e_local`` routed experts directly into persistent buffers (zero intermediate leaks)."""
+    ) -> BlockFP8ExpertsWeights:
+        """Stack ``e_local`` Block-FP8 routed experts directly into persistent buffers (zero intermediate leaks)."""
         cfg = self.config
         inter = cfg.moe_intermediate_size
         hidden = cfg.hidden_size
-        is_fp8 = loader.has(
-            f"{mlp_prefix}.experts.{e_start}.gate_proj.weight_scale_inv"
-        )
-
-        if is_fp8:
-            w1 = persistent_empty(
-                (e_local, 2 * inter, hidden), torch.float8_e4m3fn, self.device
-            )
-            w1_sf = persistent_empty(
-                (e_local, hidden // BLOCK_SIZE, (2 * inter) // BLOCK_SIZE),
-                torch.float32,
-                self.device,
-            )
-            w2 = persistent_empty(
-                (e_local, hidden, inter), torch.float8_e4m3fn, self.device
-            )
-            w2_sf = persistent_empty(
-                (e_local, inter // BLOCK_SIZE, hidden // BLOCK_SIZE),
-                torch.float32,
-                self.device,
-            )
-            for le in range(e_local):
-                ep = f"{mlp_prefix}.experts.{e_start + le}"
-                with transient_storage_context(active_core_storage()):
-                    # FlashInfer SM12x FC1 expects [:inter]=up_proj, [inter:2*inter]=gate_proj,
-                    # and K-major scales [K // 128, N // 128].
-                    uw = loader.load(f"{ep}.up_proj.weight")
-                    us = loader.load(f"{ep}.up_proj.weight_scale_inv").float()
-                    gw = loader.load(f"{ep}.gate_proj.weight")
-                    gs = loader.load(f"{ep}.gate_proj.weight_scale_inv").float()
-                    dw = loader.load(f"{ep}.down_proj.weight")
-                    ds = loader.load(f"{ep}.down_proj.weight_scale_inv").float()
-                    w1_sf_e = torch.cat((us, gs), dim=0).transpose(0, 1).contiguous()
-                    w2_sf_e = ds.transpose(0, 1).contiguous()
-                    w1[le, :inter].copy_(uw)
-                    w1[le, inter:].copy_(gw)
-                    w1_sf[le].copy_(w1_sf_e)
-                    w2[le].copy_(dw)
-                    w2_sf[le].copy_(w2_sf_e)
-                    del uw, us, gw, gs, dw, ds, w1_sf_e, w2_sf_e
-            return BlockFP8ExpertsWeights(
-                w1_weight=w1,
-                w1_weight_sf=w1_sf,
-                w2_weight=w2,
-                w2_weight_sf=w2_sf,
-                expert_offset=e_start,
-                total_experts=total_experts,
+        scale_key = f"{mlp_prefix}.experts.{e_start}.gate_proj.weight_scale_inv"
+        if not loader.has(scale_key):
+            raise ValueError(
+                f"Ling-3.3-flash routed experts require Block-FP8 weight_scale_inv (missing {scale_key})"
             )
 
-        w1_bf = persistent_empty(
-            (e_local, 2 * inter, hidden), torch.bfloat16, self.device
+        w1 = persistent_empty(
+            (e_local, 2 * inter, hidden), torch.float8_e4m3fn, self.device
         )
-        w2_bf = persistent_empty((e_local, hidden, inter), torch.bfloat16, self.device)
+        w1_sf = persistent_empty(
+            (e_local, hidden // BLOCK_SIZE, (2 * inter) // BLOCK_SIZE),
+            torch.float32,
+            self.device,
+        )
+        w2 = persistent_empty(
+            (e_local, hidden, inter), torch.float8_e4m3fn, self.device
+        )
+        w2_sf = persistent_empty(
+            (e_local, inter // BLOCK_SIZE, hidden // BLOCK_SIZE),
+            torch.float32,
+            self.device,
+        )
         for le in range(e_local):
             ep = f"{mlp_prefix}.experts.{e_start + le}"
             with transient_storage_context(active_core_storage()):
-                g = loader.load(f"{ep}.gate_proj.weight").to(torch.bfloat16)
-                u = loader.load(f"{ep}.up_proj.weight").to(torch.bfloat16)
-                d = loader.load(f"{ep}.down_proj.weight").to(torch.bfloat16)
-                w1_bf[le, :inter].copy_(g)
-                w1_bf[le, inter:].copy_(u)
-                w2_bf[le].copy_(d)
-                del g, u, d
-        return BF16ExpertsWeights(
-            w1_weight=w1_bf,
-            w2_weight=w2_bf,
+                # FlashInfer SM12x FC1 expects [:inter]=up_proj, [inter:2*inter]=gate_proj,
+                # and K-major scales [K // 128, N // 128].
+                uw = loader.load(f"{ep}.up_proj.weight")
+                us = loader.load(f"{ep}.up_proj.weight_scale_inv").float()
+                gw = loader.load(f"{ep}.gate_proj.weight")
+                gs = loader.load(f"{ep}.gate_proj.weight_scale_inv").float()
+                dw = loader.load(f"{ep}.down_proj.weight")
+                ds = loader.load(f"{ep}.down_proj.weight_scale_inv").float()
+                w1_sf_e = torch.cat((us, gs), dim=0).transpose(0, 1).contiguous()
+                w2_sf_e = ds.transpose(0, 1).contiguous()
+                w1[le, :inter].copy_(uw)
+                w1[le, inter:].copy_(gw)
+                w1_sf[le].copy_(w1_sf_e)
+                w2[le].copy_(dw)
+                w2_sf[le].copy_(w2_sf_e)
+                del uw, us, gw, gs, dw, ds, w1_sf_e, w2_sf_e
+        return BlockFP8ExpertsWeights(
+            w1_weight=w1,
+            w1_weight_sf=w1_sf,
+            w2_weight=w2,
+            w2_weight_sf=w2_sf,
             expert_offset=e_start,
             total_experts=total_experts,
         )

@@ -135,10 +135,29 @@ def test_ling33_recipe_registration_cli_and_sampling_defaults():
     assert RECIPE.context == 1_048_576
     assert RECIPE.speculation is None
     assert SUPPORTED_WORLD_SIZES == (4, 8, 16)
+    assert SUPPORTED_DCP_SIZES == (1, 2, 4, 8, 16)
     assert RECIPE.sampling_defaults.temperature == 1.0
     assert RECIPE.sampling_defaults.top_p == 0.95
     assert RECIPE.sampling_defaults.top_k == 20
 
+    # Default CLI invocation (omitting --dcp-size) resolves cleanly to DCP=1 (replicated KV).
+    default_args = parse_args(["export", "ling-3.3-flash"], recipes=recipes())
+    default_params = resolve_parameters(resolved, default_args)
+    assert default_params.effective_dcp_size(4) == 1
+    ctx4 = planning.ParameterContext(
+        recipe=RECIPE, checkpoint=resolved.checkpoint, world_size=4
+    )
+    assert default_params.context_parallel.graph_credits == ()
+    assert default_params.context_parallel.to_dict(ctx4) == {
+        "context_parallel": False,
+        "context_parallel_size": 1,
+    }
+    assert default_params.context_parallel.reproduction_args(ctx4) == []
+    assert dict(
+        (k, v) for k, _, v in default_params.context_parallel.manifest_parameters(ctx4)
+    ) == {"context_parallel": False, "context_parallel_size": 0}
+
+    # Explicit --dcp-size 4 enables DCP=4 cleanly through CLI resolution.
     args = parse_args(
         [
             "export",
@@ -150,26 +169,59 @@ def test_ling33_recipe_registration_cli_and_sampling_defaults():
         recipes=recipes(),
     )
     params = resolve_parameters(resolved, args)
+    assert params.context_parallel.enabled is True
     assert params.context_parallel.size == 4
+    assert params.effective_dcp_size(4) == 4
+    assert params.context_parallel.to_dict(ctx4) == {
+        "context_parallel": True,
+        "context_parallel_size": 4,
+    }
+    assert params.context_parallel.reproduction_args(ctx4) == ["--dcp-size", "4"]
+    assert dict(
+        (k, v) for k, _, v in params.context_parallel.manifest_parameters(ctx4)
+    ) == {"context_parallel": True, "context_parallel_size": 4}
     assert params.native_dense_activations.enabled is True
     assert params.speculation is None
 
+    # --no-context-parallel disables DCP cleanly and conflicts with --dcp-size > 1.
+    no_cp_args = parse_args(
+        ["export", "ling-3.3-flash", "--no-context-parallel"], recipes=recipes()
+    )
+    no_cp_params = resolve_parameters(resolved, no_cp_args)
+    assert no_cp_params.effective_dcp_size(4) == 1
+    assert no_cp_params.context_parallel.reproduction_args(ctx4) == [
+        "--no-context-parallel"
+    ]
+    conflict_args = parse_args(
+        ["export", "ling-3.3-flash", "--no-context-parallel", "--dcp-size", "4"],
+        recipes=recipes(),
+    )
+    with pytest.raises(UsageError, match="--no-context-parallel"):
+        resolve_parameters(resolved, conflict_args)
+
 
 @pytest.mark.parametrize(
-    "world_size,dcp_size",
-    [(4, 1), (4, 2), (4, 4), (8, 1), (8, 4), (8, 8), (16, 4)],
+    "world_size,cli_flags,expected_dcp",
+    [
+        (4, [], 1),
+        (4, ["--dcp-size", "1"], 1),
+        (4, ["--no-context-parallel"], 1),
+        (4, ["--dcp-size", "2"], 2),
+        (4, ["--dcp-size", "4"], 4),
+        (8, [], 1),
+        (8, ["--dcp-size", "4"], 4),
+        (8, ["--dcp-size", "8"], 8),
+        (16, ["--dcp-size", "4"], 4),
+        (16, ["--dcp-size", "16"], 16),
+    ],
 )
-def test_ling33_planning_and_dcp_page_scaling(world_size, dcp_size):
+def test_ling33_planning_and_dcp_page_scaling(world_size, cli_flags, expected_dcp):
     resolved = resolve("ling-3.3-flash")
-    params = replace(
-        resolved.recipe.parameters,
-        max_concurrency=1,
-        context_parallel=replace(
-            resolved.recipe.parameters.context_parallel,
-            enabled=(dcp_size > 1),
-            size=dcp_size if dcp_size > 1 else None,
-        ),
+    args = parse_args(
+        ["export", "ling-3.3-flash", "--max-concurrency", "1", *cli_flags],
+        recipes=recipes(),
     )
+    params = resolve_parameters(resolved, args)
     gpus = tuple(
         planning.Gpu(i, "SM120", f"GPU-{i}", 180 << 30, 178 << 30, (12, 0))
         for i in range(world_size)
@@ -178,12 +230,22 @@ def test_ling33_planning_and_dcp_page_scaling(world_size, dcp_size):
         resolved.recipe, resolved.checkpoint, gpus, parameters=params, reserve_bytes=0
     )
     assert plan.world_size == world_size
-    eff = (
-        plan.parameters.context_parallel.effective_size(world_size)
-        if plan.parameters.context_parallel.enabled
-        else 1
+    assert plan.parameters.effective_dcp_size(world_size) == expected_dcp
+    assert plan.page_tokens == 256 * expected_dcp
+    ctx = planning.ParameterContext(
+        recipe=RECIPE, checkpoint=resolved.checkpoint, world_size=world_size
     )
-    assert eff == dcp_size
+    expected_enabled = expected_dcp > 1
+    assert plan.parameters.context_parallel.to_dict(ctx) == {
+        "context_parallel": expected_enabled,
+        "context_parallel_size": expected_dcp,
+    }
+    assert dict(
+        (k, v) for k, _, v in plan.parameters.context_parallel.manifest_parameters(ctx)
+    ) == {
+        "context_parallel": expected_enabled,
+        "context_parallel_size": expected_dcp if expected_enabled else 0,
+    }
 
 
 def test_ling33_invalid_dcp_and_world_size_rejected():
@@ -224,10 +286,6 @@ def test_ling33_config_parsing_and_layout(tmp_path):
     assert all(cfg.expert_swiglu_limits[i] == 10.0 for i in range(64, 72))
     assert all(cfg.shared_swiglu_limits[i] is None for i in range(64))
     assert all(cfg.shared_swiglu_limits[i] == 10.0 for i in range(64, 72))
-    for w in SUPPORTED_WORLD_SIZES:
-        for d in SUPPORTED_DCP_SIZES:
-            if d <= w and w % d == 0:
-                cfg.validate_shard(w, dcp_size=d)
 
 
 def test_ling33_pool_and_contract_kv_replication_and_partial_page_codecs():
@@ -927,20 +985,76 @@ def test_init_collectives_and_dcp_pcie_and_roce_wiring(monkeypatch):
     assert by_name["head_ex"][1]["heads"] == (64 // 8) * 4
     assert by_name["head_ex"][1]["ipc"] == "ipc:sub:4-7"
 
-    # Case 2: Multi-host RoCE TP=8, DCP=4
+    from hyperflare_recipes.components.head_exchange import pack_width
+
+    # Case 2: Multi-host RoCE TP=8, DCP=8 (full-world DCP reuses single TP RoCE runtime).
     calls.clear()
 
-    class _FakeRoceCoord(_FakeCoord):
+    class _FakeRoceFullCoord(_FakeCoord):
         def __init__(self, group):
             super().__init__(group)
             self.spans_hosts = True
+            self.hosts = ("h0", "h0", "h0", "h0", "h1", "h1", "h1", "h1")
 
-    monkeypatch.setattr(bootstrap, "CollectivePreparation", _FakeRoceCoord)
+    monkeypatch.setattr(bootstrap, "CollectivePreparation", _FakeRoceFullCoord)
     monkeypatch.setattr(
         bootstrap,
         "create_roce_runtime",
         lambda *a, **kw: calls.append(("roce", a, kw)) or f"roce:{a[0]}",
     )
+    res_full = bootstrap._init_collectives_and_dcp(
+        cfg,
+        prep_pcie,
+        rank=5,
+        world_size=8,
+        dcp_size=8,
+        local_vocab=19648,
+        group="WORLD",
+        device=torch.device("cpu"),
+        core_storage=_FakeCore(),
+    )
+    assert res_full.dcp_ctx is not None
+    assert res_full.dcp_ctx.remote is True
+    assert res_full.dcp_ctx.heads == "roce:WORLD"
+    assert res_full.dcp_ctx.candidates == "roce:WORLD"
+    assert res_full.collective == "roce:WORLD"
+    roce_full_calls = [(a, kw) for name, a, kw in calls if name == "roce"]
+    assert len(roce_full_calls) == 1
+    expected_full_row_bytes = pack_width(8, 64, 512) * 2
+    assert (
+        roce_full_calls[0][1]["gather_bytes"]
+        >= prep_pcie.token_capacity * expected_full_row_bytes
+    )
+
+    # Case 3: Multi-host TP=8 across 2x4-GPU hosts with intra-host DCP=4 -> local PCIe DCP!
+    calls.clear()
+    res_intra = bootstrap._init_collectives_and_dcp(
+        cfg,
+        prep_pcie,
+        rank=5,
+        world_size=8,
+        dcp_size=4,
+        local_vocab=19648,
+        group="WORLD",
+        device=torch.device("cpu"),
+        core_storage=_FakeCore(),
+    )
+    assert res_intra.dcp_ctx is not None
+    assert res_intra.dcp_ctx.remote is False
+    assert res_intra.dcp_ctx.heads == "head_ex"
+    assert res_intra.dcp_ctx.candidates == "ag:8192"
+    assert len([c for c in calls if c[0] == "roce"]) == 1
+
+    # Case 4: Multi-host TP=8 with cross-host subgroup DCP=4 -> minimal gather-only RoCE runtime.
+    calls.clear()
+
+    class _FakeRoceSplitCoord(_FakeCoord):
+        def __init__(self, group):
+            super().__init__(group)
+            self.spans_hosts = True
+            self.hosts = ("h0", "h0", "h1", "h1", "h2", "h2", "h3", "h3")
+
+    monkeypatch.setattr(bootstrap, "CollectivePreparation", _FakeRoceSplitCoord)
     res_roce = bootstrap._init_collectives_and_dcp(
         cfg,
         prep_pcie,
@@ -961,10 +1075,91 @@ def test_init_collectives_and_dcp_pcie_and_roce_wiring(monkeypatch):
     for _, kw in roce_calls:
         for req in ("pipe_tokens", "gather_bytes", "ring", "ring_open", "core_storage"):
             assert req in kw
-    from hyperflare_recipes.components.head_exchange import pack_width
-
+    assert roce_calls[1][1]["max_tokens"] == 1
+    assert roce_calls[1][1]["pipe_tokens"] == 1
+    assert roce_calls[1][1]["hidden_size"] == 8
     expected_dcp_row_bytes = pack_width(4, (64 // 8) * 4, 512) * 2
     assert (
         roce_calls[1][1]["gather_bytes"]
         >= prep_pcie.token_capacity * expected_dcp_row_bytes
     )
+
+
+def test_pack_and_unpack_candidate_words_round_trip():
+    """Verify pack_candidate_words / unpack_candidate_words preserve -1 IDs and -inf scores across ranks."""
+    from hyperflare_recipes.recipes.ling33.dcp import (
+        pack_candidate_words,
+        unpack_candidate_words,
+    )
+
+    rows, dcp_world, pool_topk = 3, 4, 4
+    per_rank_pools = []
+    per_rank_scores = []
+    packed_chunks = []
+    for r in range(dcp_world):
+        pools = torch.tensor(
+            [
+                [r, r + dcp_world, -1, -1],
+                [r + 2 * dcp_world, -1, r + 4 * dcp_world, -1],
+                [-1, -1, -1, -1],
+            ],
+            dtype=torch.int32,
+        )
+        scores = torch.tensor(
+            [
+                [1.25 + r, -0.5 * (r + 1), float("-inf"), float("-inf")],
+                [3.5 - r, float("-inf"), 0.0, float("-inf")],
+                [float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+            ],
+            dtype=torch.float32,
+        )
+        per_rank_pools.append(pools)
+        per_rank_scores.append(scores)
+        packed = pack_candidate_words(pools, scores)
+        assert packed.shape == (rows, 2 * pool_topk)
+        assert packed.dtype == torch.float32
+        assert packed.is_contiguous()
+        packed_chunks.append(packed)
+
+    gathered = torch.cat(packed_chunks, dim=-1).contiguous()
+    unpacked_pools, unpacked_scores = unpack_candidate_words(
+        gathered, dcp_world=dcp_world, pool_topk=pool_topk
+    )
+    expected_pools = torch.cat(per_rank_pools, dim=-1)
+    expected_scores = torch.cat(per_rank_scores, dim=-1)
+    assert unpacked_pools.dtype == torch.int32
+    assert unpacked_scores.dtype == torch.float32
+    assert torch.equal(unpacked_pools, expected_pools)
+    assert torch.equal(unpacked_scores, expected_scores)
+
+
+def test_token_and_pool_slots_direct_request_lookup_matches_gathered_tables():
+    """Verify request-indexed token_slots/pool_slots match gathered [tokens, max_pages] tables."""
+    tables = torch.tensor(
+        [[10, 11, 12, 13], [20, 21, -1, 23], [30, 31, 32, 33]], dtype=torch.int32
+    )
+    requests = torch.tensor([0, 2, 1, 2, 0, 1], dtype=torch.int32)
+    positions = torch.tensor([0, 7, 260, 1025, -1, 513], dtype=torch.int64)
+    pools = torch.tensor([0, 1, 65, 256, -1, 128], dtype=torch.int64)
+
+    gathered = tables[requests.long()]
+    for world in (1, 2, 4):
+        for rank in range(world):
+            shards = ContextShards(
+                rank=rank,
+                world=world,
+                index=torch.tensor([rank], dtype=torch.int64),
+            )
+            direct_tok = shards.token_slots(positions, tables, requests=requests)
+            ref_tok = shards.token_slots(positions, gathered)
+            assert torch.equal(direct_tok, ref_tok)
+
+            direct_pool = shards.pool_slots(pools, tables, requests=requests)
+            ref_pool = shards.pool_slots(pools, gathered)
+            assert torch.equal(direct_pool, ref_pool)
+
+            # 2D positions [rows, K] with 1D requests [rows]
+            pos2d = torch.stack((positions, positions + 4, positions + 8), dim=-1)
+            direct_2d = shards.token_slots(pos2d, tables, requests=requests)
+            ref_2d = shards.token_slots(pos2d, gathered)
+            assert torch.equal(direct_2d, ref_2d)

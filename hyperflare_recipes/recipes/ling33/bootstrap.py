@@ -98,24 +98,25 @@ def _default_parameters() -> Ling33Parameters:
     return RECIPE.parameters
 
 
+def _flatten_collectives(*collectives) -> tuple:
+    unique = []
+    seen: set[int] = set()
+    for item in collectives:
+        if item is None:
+            continue
+        entries = item.items if isinstance(item, _CaptureCollectives) else (item,)
+        for entry in entries:
+            if id(entry) not in seen:
+                seen.add(id(entry))
+                unique.append(entry)
+    return tuple(unique)
+
+
 class _CaptureCollectives:
     """Combine multiple collective runtimes into one capture/warmup handle for ``capture_forwards``."""
 
     def __init__(self, *collectives) -> None:
-        seen: set[int] = set()
-        items = []
-        for item in collectives:
-            if item is None:
-                continue
-            if isinstance(item, _CaptureCollectives):
-                for sub in item.items:
-                    if id(sub) not in seen:
-                        seen.add(id(sub))
-                        items.append(sub)
-            elif id(item) not in seen:
-                seen.add(id(item))
-                items.append(item)
-        self.items = tuple(items)
+        self.items = _flatten_collectives(*collectives)
 
     def warmup(self, stream=None) -> None:
         for item in self.items:
@@ -143,19 +144,7 @@ class _CaptureCollectives:
 
 
 def _combine_capture_collectives(*collectives):
-    unique = []
-    seen: set[int] = set()
-    for item in collectives:
-        if item is None:
-            continue
-        if isinstance(item, _CaptureCollectives):
-            for sub in item.items:
-                if id(sub) not in seen:
-                    seen.add(id(sub))
-                    unique.append(sub)
-        elif id(item) not in seen:
-            seen.add(id(item))
-            unique.append(item)
+    unique = _flatten_collectives(*collectives)
     if not unique:
         return None
     if len(unique) == 1:
@@ -508,10 +497,33 @@ def _init_collectives_and_dcp(
     sample_rows = config.request_capacity
     peer_ipc = None if core_storage is None else core_storage.peer_storage
 
+    h_local = cfg.num_attention_heads // world_size
+    q_abs_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim
+    pool_topk = cfg.index_topk // cfg.index_compress_ratio
+    # Packed FP32 (score, global_pool_id) -> float32[rows, 2 * pool_topk] = 4 * pool_topk BF16 columns per rank.
+    cand_cols = pool_topk * 4
+    dcp_gather_bytes = (
+        config.token_capacity
+        * max(
+            h_local * q_abs_dim * 2,
+            cand_cols * 2,
+            pack_width(dcp_size, h_local * dcp_size, cfg.kv_lora_rank) * 2,
+        )
+        if dcp_size > 1
+        else 0
+    )
+
     if world_size > 1:
         coordinator = CollectivePreparation(group)
         if coordinator.spans_hosts:
-            gather_bytes = sample_rows * local_vocab * 2
+            vocab_gather_bytes = sample_rows * local_vocab * 2
+            # When DCP spans the full TP world on RoCE, reuse the TP RoCE runtime for
+            # DCP gathers instead of allocating a second transport (glm53 pattern).
+            gather_bytes = (
+                max(vocab_gather_bytes, dcp_gather_bytes)
+                if dcp_size == world_size
+                else vocab_gather_bytes
+            )
             collective = prefill_collective = vocabulary_collective = (
                 create_roce_runtime(
                     group,
@@ -563,6 +575,8 @@ def _init_collectives_and_dcp(
         dcp_group = group
         dcp_rank = rank
         dcp_ipc = peer_ipc
+        dcp_start = (rank // dcp_size) * dcp_size
+        dcp_ranks = tuple(range(dcp_start, dcp_start + dcp_size))
         if dcp_size < world_size:
             # Create contiguous DCP subgroups in identical order across every rank (kimi3 pattern).
             backend = dist.get_backend(group)
@@ -585,29 +599,28 @@ def _init_collectives_and_dcp(
             if dcp_ipc is not None:
                 dcp_ipc = dcp_ipc.for_group(dcp_group)
 
-        h_local = cfg.num_attention_heads // world_size
-        q_abs_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim
-        pool_topk = cfg.index_topk // cfg.index_compress_ratio
-        # Packed FP32 (score, global_pool_id) -> float32[rows, 2 * pool_topk] = 4 * pool_topk BF16 columns per rank.
-        cand_cols = pool_topk * 4
-        remote = bool(coordinator is not None and coordinator.spans_hosts)
+        hosts = getattr(coordinator, "hosts", None)
+        if hosts is not None and len(hosts) == world_size:
+            remote = len({hosts[r] for r in dcp_ranks}) > 1
+        else:
+            remote = bool(coordinator is not None and coordinator.spans_hosts)
         if remote:
-            dcp_gather_bytes = config.token_capacity * max(
-                h_local * q_abs_dim * 2,
-                cand_cols * 2,
-                pack_width(dcp_size, h_local * dcp_size, cfg.kv_lora_rank) * 2,
-            )
-            dcp_roce = create_roce_runtime(
-                dcp_group,
-                device,
-                max_tokens=config.token_capacity,
-                pipe_tokens=config.token_capacity,
-                hidden_size=max(h_local * dcp_size * q_abs_dim, cand_cols * dcp_size),
-                gather_bytes=dcp_gather_bytes,
-                ring=config.roce_ring,
-                ring_open=config.roce_chain,
-                core_storage=core_storage,
-            )
+            if dcp_size == world_size and collective is not None:
+                dcp_roce = collective
+            else:
+                # Separate multi-host DCP subgroup uses gather-only transport; size
+                # reduction staging minimally (16 B pipe, 2 MiB one-shot floor).
+                dcp_roce = create_roce_runtime(
+                    dcp_group,
+                    device,
+                    max_tokens=1,
+                    pipe_tokens=1,
+                    hidden_size=8,
+                    gather_bytes=dcp_gather_bytes,
+                    ring=config.roce_ring,
+                    ring_open=config.roce_chain,
+                    core_storage=core_storage,
+                )
             dcp_heads = dcp_roce
             dcp_candidates = dcp_roce
         else:

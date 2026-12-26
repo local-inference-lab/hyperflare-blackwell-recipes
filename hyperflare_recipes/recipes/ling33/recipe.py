@@ -20,8 +20,10 @@ from ignition.declaration import (
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
+    param,
 )
 
 from hyperflare_recipes.parameters import (
@@ -109,24 +111,69 @@ def _rank_costs(world_size: int) -> RankCosts:
 
 
 @dataclass(frozen=True)
+class Ling33ContextParallelParameters(HybridContextParallelParameters):
+    """Hybrid DCP for Ling-3.3-flash: defaults to DCP=1, enables KV sharding when --dcp-size > 1."""
+
+    allow_disable: bool = True
+    size: int | None = param(
+        1,
+        flag="--dcp-size",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        choices_attr="supported_sizes",
+        manifest_key="context_parallel_size",
+        dict_key="context_parallel_size",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1 (replicated KV)",
+        help="decode context-parallel ranks per group (1 keeps KV pages replicated)",
+    )
+    supported_sizes: tuple[int, ...] = _SUPPORTED_DCP_SIZES
+    hybrid_topologies: tuple[tuple[int, int], ...] = (
+        (4, 1),
+        (4, 2),
+        (8, 1),
+        (8, 2),
+        (8, 4),
+        (16, 1),
+        (16, 2),
+        (16, 4),
+        (16, 8),
+    )
+    graph_credits: tuple[tuple[tuple[int, int], tuple[int, int]], ...] = ()
+
+    def effective_size(self, world_size: int | None) -> int:
+        if not self.enabled:
+            return 1
+        return 1 if self.size is None else self.size
+
+    def _effective_enabled(self, context: ParameterContext | None) -> bool:
+        if not super()._effective_enabled(context):
+            return False
+        world = None if context is None else context.world_size
+        return self.effective_size(world) > 1
+
+    def validate(self, context: ParameterContext) -> None:
+        if not self.enabled and self.size is not None and self.size > 1:
+            raise UsageError(
+                f"--no-context-parallel cannot be combined with --dcp-size {self.size}"
+            )
+        super().validate(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return ["--no-context-parallel"]
+        if self.size is not None and self.size > 1:
+            return ["--dcp-size", str(self.size)]
+        return []
+
+
+@dataclass(frozen=True)
 class Ling33Parameters(RecipeParameters):
     """Preparation parameters for Ling-3.3-flash (supports general DCP = 1/2/4/8/16)."""
 
-    context_parallel: HybridContextParallelParameters = HybridContextParallelParameters(
-        enabled=False,
-        allow_disable=True,
-        supported_sizes=_SUPPORTED_DCP_SIZES,
-        hybrid_topologies=(
-            (4, 1),
-            (4, 2),
-            (8, 1),
-            (8, 2),
-            (8, 4),
-            (16, 1),
-            (16, 2),
-            (16, 4),
-            (16, 8),
-        ),
+    context_parallel: Ling33ContextParallelParameters = (
+        Ling33ContextParallelParameters()
     )
     native_dense_activations: NativeDenseActivationsParameters = (
         NativeDenseActivationsParameters()
@@ -134,8 +181,6 @@ class Ling33Parameters(RecipeParameters):
 
     def effective_dcp_size(self, world_size: int) -> int:
         """Resolved DCP degree (1 when disabled; otherwise validated divisor of world_size and 64)."""
-        if not self.context_parallel.enabled:
-            return 1
         dcp = self.context_parallel.effective_size(world_size)
         if (
             dcp not in _SUPPORTED_DCP_SIZES
@@ -151,10 +196,7 @@ class Ling33Parameters(RecipeParameters):
     def adjust_rank_costs(
         self, costs: RankCosts, context: ParameterContext
     ) -> RankCosts:
-        if context.world_size is None:
-            return costs
-        dcp = self.effective_dcp_size(context.world_size)
-        return replace(costs, page_tokens=_PAGE_RECORDS * dcp)
+        return super().adjust_rank_costs(costs, context)
 
     def adjust_weights_bytes(
         self, weights_bytes: int, context: ParameterContext

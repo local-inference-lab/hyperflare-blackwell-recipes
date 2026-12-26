@@ -33,7 +33,6 @@ from hyperflare_recipes.recipes.ling33.kda import (
 )
 from hyperflare_recipes.recipes.ling33.mla import MLALayerWeights, PreparedLingMLA
 from hyperflare_recipes.recipes.ling33.moe import (
-    BF16ExpertsWeights,
     BlockFP8ExpertsWeights,
     DenseMLPWeights,
     MoELayerWeights,
@@ -123,10 +122,15 @@ def _hf_kda_reference(
         if isinstance(w.qkv_proj, BlockFP8Weight)
         else w.qkv_proj
     )
-    fg_w = (
-        _dequantize_block_fp8_128(w.fg_proj.values, w.fg_proj.scales)
-        if isinstance(w.fg_proj, BlockFP8Weight)
-        else w.fg_proj
+    f_w = (
+        _dequantize_block_fp8_128(w.f_proj.values, w.f_proj.scales)
+        if isinstance(w.f_proj, BlockFP8Weight)
+        else w.f_proj
+    )
+    g_w = (
+        _dequantize_block_fp8_128(w.g_proj.values, w.g_proj.scales)
+        if isinstance(w.g_proj, BlockFP8Weight)
+        else w.g_proj
     )
     o_w = (
         _dequantize_block_fp8_128(w.o_proj.values, w.o_proj.scales)
@@ -144,8 +148,8 @@ def _hf_kda_reference(
     conv_out = F.silu(conv_out)
     q, k, v = (t.view(seq_len, heads, 128) for t in conv_out.split(width, dim=-1))
 
-    fg = F.linear(x, fg_w)
-    raw_g, g_out = (t.view(seq_len, heads, 128) for t in fg.split(width, dim=-1))
+    raw_g = F.linear(x, f_w).view(seq_len, heads, 128)
+    g_out = F.linear(x, g_w).view(seq_len, heads, 128)
     beta = torch.sigmoid(F.linear(x, w.b_proj).float())  # [T, H]
 
     # Exact safe_gate lower_bounded_kda recurrence in FP32.
@@ -275,21 +279,62 @@ def _hf_csa_mla_reference(
     return F.linear(attn_out.reshape(seq_len, heads * 128), dense_w)
 
 
+def _make_block_fp8_experts(
+    num_experts: int, inter: int, hidden: int, device: torch.device
+) -> BlockFP8ExpertsWeights:
+    w1_q = torch.empty(
+        (num_experts, 2 * inter, hidden), dtype=torch.float8_e4m3fn, device=device
+    )
+    w1_s = torch.empty(
+        (num_experts, hidden // 128, (2 * inter) // 128),
+        dtype=torch.float32,
+        device=device,
+    )
+    w2_q = torch.empty(
+        (num_experts, hidden, inter), dtype=torch.float8_e4m3fn, device=device
+    )
+    w2_s = torch.empty(
+        (num_experts, inter // 128, hidden // 128), dtype=torch.float32, device=device
+    )
+    for e in range(num_experts):
+        q1, s1 = _quantize_block_fp8_128(
+            torch.randn(2 * inter, hidden, dtype=torch.bfloat16, device=device) * 0.03
+        )
+        q2, s2 = _quantize_block_fp8_128(
+            torch.randn(hidden, inter, dtype=torch.bfloat16, device=device) * 0.03
+        )
+        w1_q[e].copy_(q1)
+        w1_s[e].copy_(s1.transpose(0, 1))
+        w2_q[e].copy_(q2)
+        w2_s[e].copy_(s2.transpose(0, 1))
+    return BlockFP8ExpertsWeights(
+        w1_weight=w1_q,
+        w1_weight_sf=w1_s,
+        w2_weight=w2_q,
+        w2_weight_sf=w2_s,
+        expert_offset=0,
+        total_experts=num_experts,
+    )
+
+
 def _make_kda_weights(
     heads: int, hidden: int, device: torch.device, *, block_fp8: bool = False
 ) -> KDALayerWeights:
     width = heads * 128
     qkv = torch.randn(3 * width, hidden, dtype=torch.bfloat16, device=device) * 0.02
-    fg = torch.randn(2 * width, hidden, dtype=torch.bfloat16, device=device) * 0.02
+    f_proj = torch.randn(width, hidden, dtype=torch.bfloat16, device=device) * 0.02
+    g_proj = torch.randn(width, hidden, dtype=torch.bfloat16, device=device) * 0.02
     b_proj = torch.randn(heads, hidden, dtype=torch.bfloat16, device=device) * 0.05
     o_proj = torch.randn(hidden, width, dtype=torch.bfloat16, device=device) * 0.02
     if block_fp8:
         qkv = BlockFP8Weight(*_quantize_block_fp8_128(qkv))
-        fg = BlockFP8Weight(*_quantize_block_fp8_128(fg))
+        f_proj = BlockFP8Weight(*_quantize_block_fp8_128(f_proj))
+        g_proj = BlockFP8Weight(*_quantize_block_fp8_128(g_proj))
         o_proj = BlockFP8Weight(*_quantize_block_fp8_128(o_proj))
     return KDALayerWeights(
         qkv_proj=qkv,
-        fg_proj=fg,
+        f_proj=f_proj,
+        g_proj=g_proj,
         b_proj=b_proj,
         o_proj=o_proj,
         convolution=torch.randn(3 * width, 4, dtype=torch.bfloat16, device=device)
@@ -576,6 +621,7 @@ def test_dcp4_csa_sparse_mla_matches_single_rank_exactly():
             mode="decode",
             shards=shards[r],
             pool_topk=pool_topk,
+            return_lse=True,
             session=session,
             name=f"dcp4_dec_r{r}",
             workspace=workspace,
@@ -734,7 +780,7 @@ def test_moe_block_fp8_sm12x_and_swiglu_limit_parity(swiglu_limit):
         torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 2.5
     )  # large activations to trigger clamp=10
     router_w = (
-        torch.randn(num_experts, hidden, dtype=torch.bfloat16, device=device) * 0.1
+        torch.randn(num_experts, hidden, dtype=torch.float32, device=device) * 0.1
     )
     bias = torch.randn(num_experts, dtype=torch.float32, device=device) * 0.1
 
@@ -901,19 +947,10 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
         ),
         attention=_make_mla_weights(heads, hidden, device, block_fp8=False),
         mlp=MoELayerWeights(
-            router_weight=torch.randn(16, hidden, dtype=torch.bfloat16, device=device)
+            router_weight=torch.randn(16, hidden, dtype=torch.float32, device=device)
             * 0.05,
             expert_bias=torch.zeros(16, dtype=torch.float32, device=device),
-            experts=BF16ExpertsWeights(
-                w1_weight=torch.randn(
-                    16, 512, hidden, dtype=torch.bfloat16, device=device
-                )
-                * 0.03,
-                w2_weight=torch.randn(
-                    16, hidden, 256, dtype=torch.bfloat16, device=device
-                )
-                * 0.03,
-            ),
+            experts=_make_block_fp8_experts(16, 256, hidden, device),
             shared_expert=DenseMLPWeights(
                 gate_up_proj=torch.randn(
                     512, hidden, dtype=torch.bfloat16, device=device
@@ -1085,7 +1122,7 @@ def test_moe_ep_rank0_and_tp_sharded_shared_expert_parity():
     tokens = 12
     x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.2
     router_w = (
-        torch.randn(total_experts, hidden, dtype=torch.bfloat16, device=device) * 0.05
+        torch.randn(total_experts, hidden, dtype=torch.float32, device=device) * 0.05
     )
     bias = torch.randn(total_experts, dtype=torch.float32, device=device) * 0.02
 

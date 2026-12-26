@@ -185,12 +185,22 @@ class PreparedLingCSAIndexer:
                 q_decl_3d[start:end],
                 w_decl[start:end],
                 flat_cache_decl,
-                shared_decl(
-                    session,
-                    f"indexer.4.{end - start}",
-                    (end - start, max_pages),
-                    torch.int32,
-                    device,
+                (
+                    shared_decl(
+                        session,
+                        "indexer.4.prefill",
+                        (1, max_pages),
+                        torch.int32,
+                        device,
+                    ).expand(end - start, -1)
+                    if mode == "prefill"
+                    else shared_decl(
+                        session,
+                        f"indexer.4.{end - start}",
+                        (end - start, max_pages),
+                        torch.int32,
+                        device,
+                    )
                 ),
                 shared_decl(
                     session,
@@ -284,9 +294,8 @@ class PreparedLingCSAIndexer:
         live = (positions >= 0) & (row_slots > 0)
         safe_slots = torch.where(live, row_slots, 0)
         sub_idx = (positions % CSA_COMPRESS_RATIO).clamp(0, CSA_COMPRESS_RATIO - 1)
-        token_tables = block_table[req_idx]
         pool_ids = (positions // CSA_COMPRESS_RATIO).clamp_min(0)
-        raw_phys = self.shards.pool_slots(pool_ids, token_tables)
+        raw_phys = self.shards.pool_slots(pool_ids, block_table, requests=req_idx)
         phys_slots = torch.where(
             live & (sub_idx == (CSA_COMPRESS_RATIO - 1)), raw_phys, -1
         )
@@ -404,8 +413,8 @@ class PreparedLingCSAIndexer:
         cos: torch.Tensor,
         sin: torch.Tensor,
         metadata: StepMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Update C4 index cache and return ``(selected_pools [T, pool_topk], token_tables [T, P])``."""
+    ) -> torch.Tensor:
+        """Update C4 index cache and return ``selected_pools [T, pool_topk]``."""
         rows = source.shape[0]
         raw_k = self.wk(source)
         gate_k = self.wk_gate(source)
@@ -417,7 +426,7 @@ class PreparedLingCSAIndexer:
         ).contiguous()
         weights = self.weights_proj(source)
 
-        if self.mode == "prefill" and metadata.block_table.shape[0] == 1:
+        if metadata.block_table.shape[0] == 1:
             token_tables = metadata.block_table[:1].expand(rows, -1)
         else:
             token_tables = metadata.block_table[metadata.requests.long()].contiguous()
@@ -484,7 +493,7 @@ class PreparedLingCSAIndexer:
             selected_pools = merge_dcp_candidates(
                 all_pools, all_scores, topk=self.pool_topk
             )
-        return selected_pools, token_tables
+        return selected_pools
 
     def __call__(
         self,
@@ -495,13 +504,12 @@ class PreparedLingCSAIndexer:
         metadata: StepMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Update C4 index cache and return ``(selected_slots [T, 2051], selected_lengths [T])``."""
-        selected_pools, token_tables = self.select_pools(
-            source, q_lora, cos, sin, metadata
-        )
+        selected_pools = self.select_pools(source, q_lora, cos, sin, metadata)
         return expand_selected_pools_to_local_slots(
             selected_pools,
             metadata.positions,
-            token_tables,
+            metadata.block_table,
             self.shards,
             pool_topk=self.pool_topk,
+            requests=metadata.requests,
         )

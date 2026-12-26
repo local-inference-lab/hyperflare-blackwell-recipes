@@ -8,22 +8,24 @@ KDA + CSA Sparse MLA + 512-expert MoE).
 
 - **72 hybrid decoder layers (`7:1` KDA : CSA Sparse MLA ratio):**
   - **63 KDA linear-attention layers** (`layer_idx % 8 != 7`):
-    `num_heads = 64`, `head_dim = 128`, `conv_kernel_size = 4`,
-    `no_kda_lora = True` (full-rank `a_proj` BF16/FP8 projection),
+    `num_heads = 64`, `head_dim = 128`, `short_conv_kernel_size = 4`,
+    `no_kda_lora = True` (separate full-rank `f_proj` and `g_proj` projections),
     `kda_safe_gate = True` with `kda_lower_bound = -5.0`
-    (`g = -exp(A_log) * softplus(a_proj(x) + dt_bias).clamp(max=5.0)`),
-    `linear_silu = True`, and `head_wise` BF16 output gate with
-    `FusedRMSNormGated(group_size=128)` (`b12x` native KDA kernels).
+    (`log_decay = kda_lower_bound * sigmoid(exp(A_log) * (raw_g + dt_bias))`),
+    `linear_silu = True`, and sigmoid-gated per-head RMSNorm (`o_norm`,
+    `group_norm_size = 1`) via `b12x` native KDA kernels.
   - **9 CSA Sparse MLA layers** (`layers 7, 15, 23, 31, 39, 47, 55, 63, 71`):
     - **MLA (`64` heads):** `q_lora_rank = 1536`, `kv_lora_rank = 512`,
       `qk_nope_head_dim = 128`, `qk_rope_head_dim = 64`, `v_head_dim = 128`,
-      interleaved RoPE (`rope_interleave = True`, `rope_theta = 10_000_000`),
-      head-wise `RMSNorm` on `q_nope` and `k_nope` (`use_qk_norm = True`).
+      interleaved RoPE (`rope_interleave = True`, `rope_theta = 20_000_000`),
+      and latent RMSNorms `q_a_layernorm` (`1536`) and `kv_a_layernorm` (`512`)
+      (no head-wise QK norm).
     - **CSA Indexer (`C4` weighted pooling):** `index_n_heads = 32`,
       `index_head_dim = 128`, `index_topk = 2048` (`512` 4-token blocks),
-      `index_compress_ratio = 4`, learned `k_pool_weights [4, 128]` weighted
-      pooling over 4-token groups, `LayerNorm` on keys, interleaved RoPE, and
-      per-head `weights_proj` with `1 / sqrt(128)` scaling.
+      `index_compress_ratio = 4`, `wk_gate` + learned `wk_gate_ape [4, 128]`
+      softmax-weighted pooling over 4-token groups, `LayerNorm` on keys
+      (`eps = 1e-6`), interleaved RoPE at block-start position, and per-head
+      `weights_proj` with `head_weight_scale = 1.0`.
   - **Feed-forward & MoE:**
     - Layers `0..3`: dense SwiGLU MLP (`intermediate_size = 10240 = 80 × 128`).
     - Layers `4..71`: `512` routed experts (`moe_intermediate_size = 1280`),
@@ -70,7 +72,7 @@ KDA + CSA Sparse MLA + 512-expert MoE).
 **Current qualification boundary:** Unit contracts, CLI resolution,
 `FakeTensorMode` tracing, and SM121 (`GB10`) CUDA numerical parity against
 `modeling_bailing_moe_v3_3.py` (KDA, CSA 4× indexer, Sparse MLA, group-limited
-MoE with `limit = 0` and `limit = 10` in both BF16 and native SM12x Block-FP8,
+MoE with `limit = 0` and `limit = 10` in native SM12x Block-FP8 against BF16 reference,
 DCP=2/4 candidate merge and LSE combine, end-to-end `prepare_rank()` + `usage()`
 with CUDA graph capture/replay, scratch poisoning, and `compile_decoder=True`) are
 validated. Full 72-layer multi-GPU (`TP4`/`TP8`) checkpoint export and live

@@ -28,11 +28,12 @@ from dataclasses import dataclass
 import torch
 from ignition.preparation.persistent import persistent_copy
 
+from .recipe import SUPPORTED_DCP_SIZES
+
 GROUP = 4
 PAGE_RECORDS = 256
 INDEX_POOLS_PER_PAGE = PAGE_RECORDS // GROUP
 POOL_TOPK = 512
-SUPPORTED_DCP_SIZES = (1, 2, 4, 8, 16)
 
 
 @dataclass(frozen=True)
@@ -79,30 +80,50 @@ class ContextShards:
         return PAGE_RECORDS * self.world
 
     def token_slots(
-        self, positions: torch.Tensor, tables: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        tables: torch.Tensor,
+        *,
+        requests: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Map global positions to local physical KV record indices, or -1 if owned by another rank."""
         owner = (positions // GROUP) % self.world
         local = (positions // (GROUP * self.world)) * GROUP + (positions % GROUP)
-        column = (local // PAGE_RECORDS).clamp(0, tables.shape[-1] - 1)
-        if column.ndim == tables.ndim - 1:
-            page = tables.gather(-1, column[..., None].long()).squeeze(-1).long()
+        column = (local // PAGE_RECORDS).clamp(0, tables.shape[-1] - 1).long()
+        if requests is not None:
+            req = requests.long().clamp(0, tables.shape[0] - 1)
+            if column.ndim > req.ndim:
+                req = req.unsqueeze(-1)
+            page = tables[req, column].long()
+        elif column.ndim == tables.ndim - 1:
+            page = tables.gather(-1, column[..., None]).squeeze(-1).long()
         else:
-            page = tables.gather(-1, column.long()).long()
+            page = tables.gather(-1, column).long()
         live = (positions >= 0) & (owner == self.owner) & (page >= 0)
         return torch.where(live, page * PAGE_RECORDS + (local % PAGE_RECORDS), -1)
 
     def pool_slots(
-        self, global_pools: torch.Tensor, tables: torch.Tensor
+        self,
+        global_pools: torch.Tensor,
+        tables: torch.Tensor,
+        *,
+        requests: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Map global C4 pool indices to local physical index cache slots, or -1 if non-local."""
         owner = global_pools % self.world
         local_pool = global_pools // self.world
-        column = (local_pool // INDEX_POOLS_PER_PAGE).clamp(0, tables.shape[-1] - 1)
-        if column.ndim == tables.ndim - 1:
-            page = tables.gather(-1, column[..., None].long()).squeeze(-1).long()
+        column = (
+            (local_pool // INDEX_POOLS_PER_PAGE).clamp(0, tables.shape[-1] - 1).long()
+        )
+        if requests is not None:
+            req = requests.long().clamp(0, tables.shape[0] - 1)
+            if column.ndim > req.ndim:
+                req = req.unsqueeze(-1)
+            page = tables[req, column].long()
+        elif column.ndim == tables.ndim - 1:
+            page = tables.gather(-1, column[..., None]).squeeze(-1).long()
         else:
-            page = tables.gather(-1, column.long()).long()
+            page = tables.gather(-1, column).long()
         live = (global_pools >= 0) & (owner == self.owner) & (page >= 0)
         return torch.where(
             live,
@@ -181,7 +202,7 @@ def unpack_candidate_words(
     """Unpack ``[R, dcp_world * 2 * K]`` fp32 gathered words into ``(pools [R, W*K] int32, scores [R, W*K] fp32)``."""
     pairs = gathered.view(gathered.shape[0], dcp_world * pool_topk, 2)
     scores = pairs[..., 0]
-    pools = pairs[..., 1].view(torch.int32)
+    pools = pairs.view(torch.int32)[..., 1]
     return pools, scores
 
 
@@ -219,6 +240,7 @@ def expand_selected_pools_to_local_slots(
     shards: ContextShards,
     *,
     pool_topk: int = POOL_TOPK,
+    requests: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Expand global selected C4 pools plus causal incomplete-block tail into compacted local KV slots.
 
@@ -266,7 +288,7 @@ def expand_selected_pools_to_local_slots(
     global_tokens = torch.where(
         (global_tokens >= 0) & (global_tokens <= pos[:, None]), global_tokens, -1
     )
-    local_slots = shards.token_slots(global_tokens, tables)
+    local_slots = shards.token_slots(global_tokens, tables, requests=requests)
     valid = local_slots >= 0
     order = torch.argsort((~valid).to(torch.int8), dim=-1, stable=True)
     compacted = local_slots.gather(-1, order).to(torch.int32)
@@ -281,6 +303,7 @@ def split_selected_blocks_and_tail(
     shards: ContextShards,
     *,
     pool_topk: int = POOL_TOPK,
+    requests: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split selected tokens into ``<= 2048`` complete-block slots and ``0..3`` incomplete-block tail slots.
 
@@ -310,7 +333,7 @@ def split_selected_blocks_and_tail(
     blk_tokens = torch.where(
         eff_pools.repeat_interleave(GROUP, dim=-1) >= 0, blk_tokens, -1
     )
-    blk_slots_raw = shards.token_slots(blk_tokens, tables)
+    blk_slots_raw = shards.token_slots(blk_tokens, tables, requests=requests)
     blk_valid = blk_slots_raw >= 0
     blk_order = torch.argsort((~blk_valid).to(torch.int8), dim=-1, stable=True)
     blk_slots = blk_slots_raw.gather(-1, blk_order).to(torch.int32).contiguous()
@@ -322,7 +345,11 @@ def split_selected_blocks_and_tail(
     tail_tokens = torch.where(
         (pos[:, None] >= 0) & (tail_tokens <= pos[:, None]), tail_tokens, -1
     )
-    tail_slots = shards.token_slots(tail_tokens, tables).to(torch.int32).contiguous()
+    tail_slots = (
+        shards.token_slots(tail_tokens, tables, requests=requests)
+        .to(torch.int32)
+        .contiguous()
+    )
     tail_valid = (tail_slots >= 0).contiguous()
     return blk_slots, blk_counts, tail_slots, tail_valid
 

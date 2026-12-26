@@ -122,6 +122,7 @@ class PreparedLingMLA:
         v_head_dim: int = 128,
         kv_lora_rank: int = 512,
         eps: float = 1e-6,
+        return_lse: bool | None = None,
         session,
         name: str,
         workspace: ScratchArena | None = None,
@@ -269,9 +270,18 @@ class PreparedLingMLA:
             else self.pool_topk * GROUP
         )
         attn_mode = "decode" if mode == "decode" else "extend"
-        return_lse = (mode == "prefill") or (dcp_world > 1)
+        effective_return_lse = (
+            ((mode == "prefill") or uses_dcp_collectives)
+            if return_lse is None
+            else bool(return_lse)
+        )
+        self._return_lse = effective_return_lse
         # PreparedLseReduceScatter requires natural-log LSE (is_lse_base_on_e=True).
-        self.lse_scale = "natural" if dcp_world > 1 else "base2"
+        self.lse_scale = (
+            "natural"
+            if (uses_dcp_collectives or (mode == "decode" and effective_return_lse))
+            else "base2"
+        )
 
         q_dim = self.kv_lora_rank + self.qk_rope_head_dim
         q_local_decl = shared_decl(
@@ -294,7 +304,7 @@ class PreparedLingMLA:
         )
         lse_decl = (
             shared_decl(session, "mla.14", (rows, attn_heads), torch.float32, device)
-            if return_lse
+            if effective_return_lse
             else None
         )
 
@@ -313,7 +323,7 @@ class PreparedLingMLA:
             mode=attn_mode,
             max_batch=rows,
             page_size=64,
-            return_lse=return_lse,
+            return_lse=effective_return_lse,
             lse_scale=self.lse_scale,
         )
         self.attention = PreparedSparseMLA(
@@ -382,8 +392,9 @@ class PreparedLingMLA:
         self, latent: torch.Tensor, k_rope: torch.Tensor, metadata: StepMetadata
     ) -> None:
         """Write packed 656-byte GLM_NSA records into rank-local physical paged slots (zero host sync)."""
-        token_tables = metadata.block_table[metadata.requests.long()]
-        slots = self.shards.token_slots(metadata.positions, token_tables).contiguous()
+        slots = self.shards.token_slots(
+            metadata.positions, metadata.block_table, requests=metadata.requests
+        ).contiguous()
         self.kv_writer(latent.contiguous(), k_rope.contiguous(), slots)
 
     def __call__(self, source: torch.Tensor, metadata: StepMetadata) -> torch.Tensor:
@@ -431,16 +442,17 @@ class PreparedLingMLA:
 
         lse_base2 = self.lse_scale == "base2"
         if self.mode == "prefill":
-            selected_pools, token_tables = self.indexer.select_pools(
+            selected_pools = self.indexer.select_pools(
                 source, q_lora, cos, sin, metadata
             )
             blk_slots, blk_counts, tail_slots, tail_valid = (
                 split_selected_blocks_and_tail(
                     selected_pools,
                     metadata.positions,
-                    token_tables,
+                    metadata.block_table,
                     self.shards,
                     pool_topk=self.pool_topk,
+                    requests=metadata.requests,
                 )
             )
             blk_out, blk_lse = self.attention(
@@ -462,11 +474,19 @@ class PreparedLingMLA:
             tail_logits = tail_logits.masked_fill(
                 ~tail_valid[:, None, :], float("-inf")
             )
+            tail_pos_inf = torch.isposinf(tail_logits) & tail_valid[:, None, :]
+            has_pos_inf = tail_pos_inf.any(dim=-1, keepdim=True)
             tail_max = tail_logits.max(dim=-1, keepdim=True).values
             tail_has = torch.isfinite(tail_max)
             tail_safe_max = torch.where(tail_has, tail_max, torch.zeros_like(tail_max))
             tail_exp = torch.where(
-                tail_valid[:, None, :], torch.exp(tail_logits - tail_safe_max), 0.0
+                has_pos_inf,
+                tail_pos_inf.to(tail_logits.dtype),
+                torch.where(
+                    tail_valid[:, None, :] & tail_has,
+                    torch.exp(tail_logits - tail_safe_max),
+                    0.0,
+                ),
             )
             tail_sum = tail_exp.sum(dim=-1, keepdim=True).clamp_min(1e-30)
             tail_probs = tail_exp / tail_sum
@@ -474,9 +494,13 @@ class PreparedLingMLA:
                 "thk,tkd->thd", tail_probs, tail_kv[..., : self.kv_lora_rank]
             ).to(query.dtype)
             tail_lse_nat = torch.where(
-                tail_has.squeeze(-1),
-                tail_safe_max.squeeze(-1) + torch.log(tail_sum.squeeze(-1)),
-                float("-inf"),
+                has_pos_inf.squeeze(-1),
+                float("inf"),
+                torch.where(
+                    tail_has.squeeze(-1),
+                    tail_safe_max.squeeze(-1) + torch.log(tail_sum.squeeze(-1)),
+                    float("-inf"),
+                ),
             )
             tail_lse = tail_lse_nat / math.log(2.0) if lse_base2 else tail_lse_nat
 
@@ -497,6 +521,8 @@ class PreparedLingMLA:
             if self.combine_heads is not None:
                 partial_out, partial_lse = attended
                 context = self.combine_heads(partial_out, partial_lse)
+            elif self._return_lse:
+                context, _ = attended
             else:
                 context = attended
 

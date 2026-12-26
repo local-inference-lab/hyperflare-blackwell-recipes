@@ -31,7 +31,8 @@ from ignition.preparation.tuning import register_finalizer
 @weight_container(
     (
         "qkv_proj",
-        "fg_proj",
+        "f_proj",
+        "g_proj",
         "b_proj",
         "o_proj",
         "convolution",
@@ -45,7 +46,8 @@ class KDALayerWeights:
     """One rank's head-sharded weights for a Ling-3.3-flash KDA layer (no_kda_lora=True)."""
 
     qkv_proj: object  # BlockFP8Weight or Tensor [3 * H_local * 128, 4096]
-    fg_proj: object  # BlockFP8Weight or Tensor [2 * H_local * 128, 4096]
+    f_proj: object  # BlockFP8Weight or Tensor [H_local * 128, 4096]
+    g_proj: object  # BlockFP8Weight or Tensor [H_local * 128, 4096]
     b_proj: torch.Tensor  # BF16 [H_local, 4096]
     o_proj: object  # BlockFP8Weight or Tensor [4096, H_local * 128]
     convolution: torch.Tensor  # BF16 [3 * H_local * 128, 4] (concatenated q/k/v_conv1d)
@@ -142,9 +144,8 @@ class PreparedLingKDA:
         qkv_decl = shared_decl(
             session, "kda.0", (tokens, 3 * width), torch.bfloat16, device
         )
-        fg_decl = shared_decl(
-            session, "kda.1", (tokens, 2 * width), torch.bfloat16, device
-        )
+        f_decl = shared_decl(session, "kda.1f", (tokens, width), torch.bfloat16, device)
+        g_decl = shared_decl(session, "kda.1g", (tokens, width), torch.bfloat16, device)
         beta_decl = shared_decl(
             session, "kda.2", (tokens, heads), torch.bfloat16, device
         )
@@ -169,12 +170,20 @@ class PreparedLingKDA:
             name=f"{name}.qkv",
             workspace=workspace,
         ).functional(session=session)
-        self.fg_proj = prepare_projection(
+        self.f_proj = prepare_projection(
             source,
-            weights.fg_proj,
-            fg_decl,
+            weights.f_proj,
+            f_decl,
             session=session,
-            name=f"{name}.fg",
+            name=f"{name}.f",
+            workspace=workspace,
+        ).functional(session=session)
+        self.g_proj = prepare_projection(
+            source,
+            weights.g_proj,
+            g_decl,
+            session=session,
+            name=f"{name}.g",
             workspace=workspace,
         ).functional(session=session)
         self.b_proj = UnquantizedProjection(
@@ -343,14 +352,9 @@ class PreparedLingKDA:
         heads, width = self.heads, self.width
 
         qkv = self.qkv_proj(source)
-        fg = self.fg_proj(source)
+        raw_g = self.f_proj(source).view(tokens, heads, 128)
+        gate = self.g_proj(source).view(tokens, heads, 128)
         beta = self.b_proj(source)
-        raw_g_buf = torch.empty((tokens, width), dtype=fg.dtype, device=device)
-        gate_buf = torch.empty((tokens, width), dtype=fg.dtype, device=device)
-        raw_g_buf.copy_(fg[:, :width])
-        gate_buf.copy_(fg[:, width:])
-        raw_g = raw_g_buf.view(tokens, heads, 128)
-        gate = gate_buf.view(tokens, heads, 128)
 
         mixed = torch.empty_like(qkv)
         conv_scratch = torch.empty(self.conv_bytes, dtype=torch.uint8, device=device)

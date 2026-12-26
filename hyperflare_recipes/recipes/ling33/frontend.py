@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import annotated_template_asset
 
 ASSETS = Path(__file__).with_name("assets")
@@ -25,14 +24,3 @@ def chat_template_asset(snapshot: str | Path, *, cache_dir=None) -> dict[str, st
     return annotated_template_asset(
         template_path.read_bytes(), ASSETS / "chat_template.patch.json"
     )
-
-
-def runtime_assets(
-    snapshot: str | Path, *, cache_dir=None
-) -> dict[str, dict[str, str]]:
-    """Return verified tokenizer and annotated chat template descriptors for native core export."""
-    root = Path(snapshot)
-    return {
-        "tokenizer": verified_file_asset(root / "tokenizer.json"),
-        "chat_template": chat_template_asset(root, cache_dir=cache_dir),
-    }
