@@ -4656,7 +4656,6 @@ def _prepare_rank_body(
         workspaces.main.tensor,
         *([workspaces.moe.tensor] if workspaces.moe is not workspaces.main else ()),
         *([vision_state.arena] if vision_state is not None else ()),
-        *weights.scale_scratch,
         *zero_scratch_tensors,
         *(weights.expert_scale_scratch or ()),
     ]
