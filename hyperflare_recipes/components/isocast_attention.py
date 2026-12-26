@@ -81,14 +81,7 @@ def _isocast_decode(
     handle: int,
 ) -> None:
     plan = plan_from_handle(handle)
-    pool = isocast.PagedIsoCastPool(
-        plane_p1=plane_p1,
-        cell_stats=cell_stats,
-        plane_mo=plane_mo,
-        plane_v=plane_v,
-        s_V=s_v,
-        plane_k_lsb=plane_k_lsb,
-    )
+    pool = pool_from_planes((plane_p1, cell_stats, plane_mo, plane_v, s_v, plane_k_lsb))
     binding = isocast.bind(
         plan,
         scratch=scratch,
@@ -169,11 +162,14 @@ class PreparedIsoCastAttention:
     ) -> None:
         self.caps = caps
         self.plan = isocast.plan(caps, override=override)
-        self.softmax_scale = (
+        resolved_scale = (
             float(softmax_scale)
             if softmax_scale is not None
             else 1.0 / math.sqrt(float(caps.head_dim))
         )
+        if not math.isfinite(resolved_scale) or resolved_scale <= 0.0:
+            raise ValueError(f"softmax_scale must be finite and positive, got {resolved_scale}")
+        self.softmax_scale = resolved_scale
         self.workspace = workspace
         self._bound_operands = None if bound_operands is None else dict(bound_operands)
         self.binding = None
@@ -246,6 +242,16 @@ class PreparedIsoCastAttention:
         if not self._functional:
             if self.binding is None:
                 raise RuntimeError("PreparedIsoCastAttention must be finalized before bound call")
+            if any(
+                arg is not None
+                for arg in (
+                    q, k_exact, v_exact, planes, page_table, num_cells_per_req, t_ex_per_req, signs,
+                    max_cells, k_new, v_new, signs_q, signs_k, omega_rms, k_ex_slot_ids, softmax_scale,
+                )
+            ):
+                raise ValueError(
+                    "PreparedIsoCastAttention bound calls do not accept replacement operands; call functional() first"
+                )
             return isocast.run(self.binding)
 
         if q is None or k_exact is None or v_exact is None or page_table is None:
@@ -261,6 +267,10 @@ class PreparedIsoCastAttention:
 
         query = self.plan.query
         batch = int(q.shape[0])
+        if batch > int(self.caps.max_batch):
+            raise ValueError(
+                f"IsoCast batch ({batch}) exceeds prepared max_batch ({self.caps.max_batch})"
+            )
         output = torch.empty(
             (batch, 1, query.num_q_heads, query.head_dim),
             dtype=torch.bfloat16,
@@ -280,7 +290,14 @@ class PreparedIsoCastAttention:
             if max_cells is not None
             else int(page_table.shape[1]) * isocast.PAGE_CELLS
         )
+        max_prepared_cells = int(self.caps.max_pages_per_req) * isocast.PAGE_CELLS
+        if resolved_cells < 0 or resolved_cells > max_prepared_cells:
+            raise ValueError(
+                f"IsoCast max_cells ({resolved_cells}) exceeds prepared capacity ({max_prepared_cells})"
+            )
         scale = self.softmax_scale if softmax_scale is None else float(softmax_scale)
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"softmax_scale must be finite and positive, got {scale}")
         plane_p1, cell_stats, plane_mo, plane_v, s_v, plane_k_lsb = planes
         _isocast_decode(
             q,

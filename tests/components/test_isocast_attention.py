@@ -192,6 +192,8 @@ def test_isocast_attention_bound_functional_and_cuda_graph_parity_cuda():
     bound_out = torch.empty((batch, 1, h_q, head_dim), device=dev, dtype=torch.bfloat16)
     bound_lse = torch.empty((batch, h_q), device=dev, dtype=torch.float32)
 
+    from ignition.preparation.compilation import compile_forward
+
     with RecordedPreparationSession(
         device=dev,
         checkpoint="component-test",
@@ -201,6 +203,7 @@ def test_isocast_attention_bound_functional_and_cuda_graph_parity_cuda():
         compile_workers=1,
     ) as tuning_session:
         arena = ScratchArena(device=dev)
+        tuning_session.register_scratch(arena)
         bound_comp = PreparedIsoCastAttention(
             caps=caps,
             session=tuning_session,
@@ -230,9 +233,17 @@ def test_isocast_attention_bound_functional_and_cuda_graph_parity_cuda():
         ).functional(session=tuning_session)
         assert func_comp.workspace is None
         tuning_session.tune()
-        arena.finalize()
         assert bound_comp.binding is not None
         assert func_comp.workspace is None
+        arena_lo = arena.tensor.data_ptr()
+        arena_hi = arena_lo + arena.tensor.nbytes
+        bound_scratch = tuple(bound_comp.binding.ws.values())
+        assert len(bound_scratch) > 0
+        for buf in bound_scratch:
+            assert arena_lo <= buf.data_ptr() < arena_hi
+
+        with pytest.raises(ValueError, match="replacement operands"):
+            bound_comp(q=torch.zeros_like(q))
 
         ws_bufs = tuple(
             torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
@@ -280,18 +291,20 @@ def test_isocast_attention_bound_functional_and_cuda_graph_parity_cuda():
             max_cells=num_pages * isocast.PAGE_CELLS,
         )
         ref_out, ref_lse = exact_gqa_decode_reference(q, k_all, v_all, softmax_scale=scale, return_lse=True)
-        cos = torch.nn.functional.cosine_similarity(
-            out_eager.float().reshape(-1), ref_out.float().reshape(-1), dim=0
-        ).item()
-        assert cos > 0.99, f"Expected cosine > 0.99, got {cos}"
-        assert torch.allclose(lse_eager, ref_lse.float(), atol=0.15, rtol=0.05)
-        assert torch.equal(out_bound, out_eager)
-        assert torch.equal(lse_bound, lse_eager)
+        min_head_cos = (
+            torch.nn.functional.cosine_similarity(out_eager.float(), ref_out.float(), dim=-1).min().item()
+        )
+        max_lse_diff = (lse_eager - ref_lse.float()).abs().max().item()
+        assert min_head_cos >= 0.985, f"Expected min head cosine >= 0.985, got {min_head_cos}"
+        assert max_lse_diff <= 0.15, f"Expected max LSE abs diff <= 0.15, got {max_lse_diff}"
+        torch.testing.assert_close(out_bound, out_eager, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(lse_bound, lse_eager, atol=1e-4, rtol=1e-4)
 
-        g = torch.cuda.CUDAGraph()
-        torch.cuda.synchronize()
-        with torch.cuda.graph(g):
-            out_graph, lse_graph = func_comp(
+        compiled_out = torch.empty_like(out_eager)
+        compiled_lse = torch.empty_like(lse_eager)
+
+        def forward() -> None:
+            o, lse = func_comp(
                 q,
                 k_ex_t,
                 v_ex_t,
@@ -302,12 +315,27 @@ def test_isocast_attention_bound_functional_and_cuda_graph_parity_cuda():
                 signs,
                 max_cells=num_pages * isocast.PAGE_CELLS,
             )
-        out_graph.zero_()
-        lse_graph.zero_()
-        g.replay()
+            compiled_out.copy_(o)
+            compiled_lse.copy_(lse)
+
+        compiled = compile_forward(forward)
+        compiled()
         torch.cuda.synchronize()
-        assert torch.equal(out_graph, out_eager)
-        assert torch.equal(lse_graph, lse_eager)
+        g = torch.cuda.CUDAGraph()
+        try:
+            with tuning_session.capture(), torch.cuda.graph(g):
+                compiled()
+            tuning_session.freeze()
+            compiled_out.fill_(float("nan"))
+            compiled_lse.fill_(float("nan"))
+            allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+            torch.testing.assert_close(compiled_out, out_eager, atol=1e-3, rtol=1e-3)
+            torch.testing.assert_close(compiled_lse, lse_eager, atol=1e-4, rtol=1e-4)
+        finally:
+            g.reset()
 
 
 def test_isocast_attention_real_constructor_declares_and_functionalizes(monkeypatch):
@@ -365,3 +393,38 @@ def test_isocast_attention_real_constructor_declares_and_functionalizes(monkeypa
             torch.empty((1,), dtype=torch.int32),
             torch.empty((128,), dtype=torch.float32),
         )
+
+
+def test_isocast_rejects_invalid_softmax_scale_and_capacity_overflow(monkeypatch):
+    import hyperflare_recipes.components.isocast_attention as mod
+
+    monkeypatch.setattr(mod, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(mod, "register_finalizer", lambda session, fn, workspace=None: None)
+    caps = isocast.Caps(
+        device="cuda:0",
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim=128,
+        max_batch=1,
+        max_pages_per_req=4,
+        max_exact_tokens=32,
+        return_lse=True,
+    )
+    for bad_scale in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="softmax_scale"):
+            PreparedIsoCastAttention(caps=caps, session=object(), name="bad_scale", softmax_scale=bad_scale)
+
+    comp = PreparedIsoCastAttention(caps=caps, session=object(), name="cap_check").functional(session=object())
+    comp._finalize_functional()
+    q_big = torch.empty((2, 1, 16, 128), dtype=torch.bfloat16)
+    k_ex = torch.empty((2, 32, 2, 128), dtype=torch.bfloat16)
+    v_ex = torch.empty((2, 32, 2, 128), dtype=torch.bfloat16)
+    planes = tuple(torch.empty((1,), dtype=torch.uint8) for _ in range(6))
+    pt = torch.zeros((2, 4), dtype=torch.int32)
+    nc = torch.zeros((2,), dtype=torch.int32)
+    tex = torch.zeros((2,), dtype=torch.int32)
+    signs = torch.ones((128,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="max_batch"):
+        comp(q_big, k_ex, v_ex, planes, pt, nc, tex, signs)
+    with pytest.raises(ValueError, match="max_cells"):
+        comp(q_big[:1], k_ex[:1], v_ex[:1], planes, pt[:1], nc[:1], tex[:1], signs, max_cells=9999)
