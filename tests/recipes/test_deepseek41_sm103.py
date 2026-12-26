@@ -1196,3 +1196,215 @@ def test_sm103_inline_csf_and_host_embed_config_and_numpy_packer(options, snapsh
         interleaved = np.stack([w1_exp[e].reshape(inter // 8, 8, l1_cols), w3_exp[e].reshape(inter // 8, 8, l1_cols)], axis=1).reshape(2 * inter, l1_cols)
         assert np.array_equal(got_l1[e], utccp(interleaved))
         assert np.array_equal(got_l2[e], utccp(w2_exp[e]))
+
+
+def test_sm103_deepgemm_preseed_includes_external_stream_wrappers(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        _preseed_streams_with_external,
+        _seed_reference_deepgemm_workspaces,
+    )
+
+    class _FakeNativeStream:
+        def __init__(self, name: str, handle: int):
+            self.name = name
+            self.cuda_stream = handle
+            self.sync_calls = 0
+
+        def synchronize(self):
+            self.sync_calls += 1
+
+        def __repr__(self):
+            return f"Native({self.name}, 0x{self.cuda_stream:x})"
+
+    class _FakeExternalStream:
+        def __init__(self, handle: int, *, device=None):
+            self.cuda_stream = int(handle)
+            self.device = device
+            self.sync_calls = 0
+
+        def synchronize(self):
+            self.sync_calls += 1
+
+        def __repr__(self):
+            return f"External(0x{self.cuda_stream:x}, device={self.device})"
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _FakeExternalStream, raising=False)
+
+    device = torch.device("cpu")
+    capture_stream = _FakeNativeStream("capture", 0x1000)
+    aux_stream = _FakeNativeStream("aux_mhc", 0x2000)
+    aux_kv_stream = _FakeNativeStream("aux_kv", 0x3000)
+    warm_stream = _FakeExternalStream(0x4000, device=device)
+    default_stream = _FakeNativeStream("default", 0)
+    alias_aux_stream = _FakeNativeStream("aux_mhc_alias", 0x2000)
+    existing_ext = _FakeExternalStream(0x5000, device=device)
+
+    expanded = _preseed_streams_with_external(
+        (None, capture_stream, capture_stream, aux_stream, alias_aux_stream, default_stream, existing_ext),
+        device,
+    )
+    assert expanded[0] is capture_stream
+    assert isinstance(expanded[1], _FakeExternalStream) and expanded[1].cuda_stream == 0x1000 and expanded[1].device == device
+    assert expanded[2] is aux_stream
+    assert isinstance(expanded[3], _FakeExternalStream) and expanded[3].cuda_stream == 0x2000 and expanded[3].device == device
+    assert expanded[4] is alias_aux_stream
+    assert expanded[5] is default_stream
+    assert expanded[6] is existing_ext
+    assert len(expanded) == 7
+
+    state = {"stream": None, "pool": None, "transient": False}
+    events = []
+    created_externals = []
+
+    def _make_external(handle: int, *, device=None):
+        ext = _FakeExternalStream(handle, device=device)
+        created_externals.append(ext)
+        return ext
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(s):
+        prev = state["stream"]
+        state["stream"] = s
+        try:
+            yield
+        finally:
+            state["stream"] = prev
+
+    @contextlib.contextmanager
+    def _fake_pool_ctx(pool, *, device=None):
+        prev = state["pool"]
+        state["pool"] = (pool, device)
+        try:
+            yield
+        finally:
+            state["pool"] = prev
+
+    class _FakeCoreStorage:
+        @contextlib.contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            assert allow_pinned is True
+            state["transient"] = True
+            try:
+                yield
+            finally:
+                state["transient"] = False
+
+    def _record(op_name):
+        def _fn(*args, **kwargs):
+            del args, kwargs
+            cur = state["stream"]
+            kind = "ext" if isinstance(cur, _FakeExternalStream) else "native"
+            events.append((op_name, kind, cur.cuda_stream, cur, state["pool"], state["transient"]))
+
+        return _fn
+
+    fake_dg = SimpleNamespace(
+        mega_mhc=_record("mega_mhc"),
+        bf16_mega_gate=_record("bf16_mega_gate"),
+        get_sparse_mqa_logits_metadata=_record("get_sparse_mqa_logits_metadata"),
+        cublaslt_gemm_nt=_record("cublaslt_gemm_nt"),
+    )
+    warm_pool = object()
+    model = SimpleNamespace(
+        cfg=SimpleNamespace(hidden_size=128, hc_mult=4),
+        _sm103_aux_stream=aux_stream,
+        _sm103_aux_kv_stream=aux_kv_stream,
+    )
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _make_external, raising=False)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", _fake_pool_ctx, raising=False)
+
+    _seed_reference_deepgemm_workspaces(
+        model,
+        device=device,
+        stream=capture_stream,
+        warm_stream=warm_stream,
+        warm_pool=warm_pool,
+        core_storage=_FakeCoreStorage(),
+        deep_gemm_mod=fake_dg,
+    )
+
+    mhc_calls = [(kind, handle, pool, tr) for op, kind, handle, _, pool, tr in events if op == "mega_mhc"]
+    assert mhc_calls == [
+        ("native", 0x1000, None, False),
+        ("ext", 0x1000, None, False),
+        ("native", 0x2000, None, False),
+        ("ext", 0x2000, None, False),
+        ("ext", 0x4000, (warm_pool, device), False),
+    ]
+
+    gate_streams = [cur for op, _, _, cur, _, tr in events if op == "bf16_mega_gate" and not tr]
+    meta_streams = [cur for op, _, _, cur, _, tr in events if op == "get_sparse_mqa_logits_metadata" and not tr]
+    assert gate_streams == [capture_stream, warm_stream]
+    assert meta_streams == [capture_stream, warm_stream]
+
+    cublaslt_calls = [(kind, handle, pool, tr) for op, kind, handle, _, pool, tr in events if op == "cublaslt_gemm_nt"]
+    assert cublaslt_calls == [
+        ("native", 0x3000, None, False),
+        ("ext", 0x3000, None, False),
+    ]
+
+    assert capture_stream.sync_calls == 1
+    assert aux_stream.sync_calls == 1
+    assert aux_kv_stream.sync_calls == 1
+    assert warm_stream.sync_calls == 1
+    assert [(ext.cuda_stream, ext.device, ext.sync_calls) for ext in created_externals] == [
+        (0x1000, device, 1),
+        (0x2000, device, 1),
+        (0x3000, device, 1),
+    ]
+
+    # When ExternalStream is unavailable, fall back cleanly to the native streams.
+    monkeypatch.delattr(torch.cuda, "ExternalStream", raising=False)
+    assert _preseed_streams_with_external((capture_stream, aux_stream, None), device) == (
+        capture_stream,
+        aux_stream,
+    )
+
+
+def test_restore_reference_process_globals_ignores_non_int_compute_sm_count(monkeypatch):
+    import types
+    import torch
+    from hyperflare_recipes.recipes.deepseek41.reference_model import (
+        ReferenceModel,
+        _restore_reference_process_globals,
+    )
+    from hyperflare_recipes.recipes.deepseek41.reference_vision import ReferenceVision
+
+    class _Missing:
+        """Sentinel matching PyTorch Dynamo's _GuardPickler missing-attribute placeholder."""
+
+    pdl_calls = []
+    sms_calls = []
+    fake_dg = types.ModuleType("deep_gemm")
+    fake_dg.set_pdl = lambda enabled: pdl_calls.append(enabled)
+    fake_dg.set_num_sms = lambda count: sms_calls.append(count)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "deep_gemm", fake_dg)
+
+    for sentinel in (_Missing(), None, True, False, 0, -4):
+        _restore_reference_process_globals(sentinel)
+    assert pdl_calls == [True] * 6
+    assert sms_calls == []
+
+    _restore_reference_process_globals(144)
+    assert sms_calls == [144]
+
+    # Unpickling ReferenceModel and ReferenceVision with a Dynamo _Missing sentinel must not raise TypeError.
+    pdl_calls.clear()
+    sms_calls.clear()
+    model = ReferenceModel.__new__(ReferenceModel)
+    model.__setstate__({"_compute_sm_count": _Missing()})
+    vision = ReferenceVision.__new__(ReferenceVision)
+    vision.__setstate__({"_compute_sm_count": _Missing()})
+    assert pdl_calls == [True, True]
+    assert sms_calls == []
+
+    model_valid = ReferenceModel.__new__(ReferenceModel)
+    model_valid.__setstate__({"_compute_sm_count": 132})
+    assert sms_calls == [132]

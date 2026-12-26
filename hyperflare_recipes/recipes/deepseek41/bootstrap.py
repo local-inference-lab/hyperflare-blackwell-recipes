@@ -1591,6 +1591,135 @@ def _restore_dynamic_regions(unbacked_dynamic):
         unbacked_dynamic.pop()
 
 
+def _preseed_streams_with_external(streams, device):
+    """Return each non-None CUDA stream alongside its ``ExternalStream`` wrapper.
+
+    PyTorch's ``c10::cuda::CUDAStream`` hashes and compares packed ``StreamId``
+    tags (``StreamIdType::EXT`` versus native ``DEFAULT``/``LOW``/``HIGH``) rather
+    than raw ``cudaStream_t`` handles. Custom ops that reconstruct an auxiliary
+    stream via ``torch.cuda.ExternalStream(handle, device=device)`` therefore
+    look up a distinct entry in DeepGEMM's per-stream barrier and cuBLASLt
+    workspace caches.
+    """
+    ext_cls = getattr(torch.cuda, "ExternalStream", None)
+    result = []
+    seen_native = set()
+    seen_ext_handles = set()
+    for s in streams:
+        if s is None:
+            continue
+        if id(s) not in seen_native:
+            seen_native.add(id(s))
+            result.append(s)
+        if ext_cls is None:
+            continue
+        handle = getattr(s, "cuda_stream", None)
+        if isinstance(ext_cls, type) and isinstance(s, ext_cls):
+            if handle is not None:
+                seen_ext_handles.add(int(handle))
+            continue
+        if handle is None:
+            continue
+        handle_int = int(handle)
+        if handle_int == 0 or handle_int in seen_ext_handles:
+            continue
+        seen_ext_handles.add(handle_int)
+        result.append(ext_cls(handle_int, device=device))
+    return tuple(result)
+
+
+def _seed_reference_deepgemm_workspaces(
+    model,
+    *,
+    device,
+    stream,
+    warm_stream,
+    warm_pool,
+    core_storage,
+    deep_gemm_mod=None,
+):
+    """Pre-seed DeepGEMM per-stream barrier and cuBLASLt workspace caches outside capture.
+
+    DeepGEMM lazily allocates per-stream barrier and cuBLASLt workspace tensors on
+    first use and asserts ``CaptureStatus::None``. Pre-seeding both native CUDA
+    streams and their ``ExternalStream`` wrappers in persistent storage prevents
+    cache misses inside ``core_storage.transient()`` during compiled warmup and
+    during CUDA graph capture.
+    """
+    if deep_gemm_mod is None:
+        import deep_gemm as deep_gemm_mod
+    _dg = deep_gemm_mod
+    _h = int(model.cfg.hidden_size)
+    _hc = int(getattr(model.cfg, "hc_mult", 4))
+    _e = 64
+    _k = 1
+    with core_storage.transient(allow_pinned=True):
+        _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
+        _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
+        _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
+        _cm = torch.zeros((1, _hc, _hc), dtype=torch.float32, device=device)
+        _fn = torch.zeros((_hc * (_hc + 2), _hc * _h), dtype=torch.float32, device=device)
+        _ms = torch.zeros((3,), dtype=torch.float32, device=device)
+        _mb = torch.zeros((_hc * (_hc + 2),), dtype=torch.float32, device=device)
+        _nw = torch.ones((_h,), dtype=torch.bfloat16, device=device)
+        _nres = torch.empty_like(_res)
+        _npm = torch.empty_like(_pm)
+        _ncm = torch.empty_like(_cm)
+        _y = torch.empty_like(_x)
+        _gw = torch.zeros((_e, _h), dtype=torch.bfloat16, device=device)
+        _gids = torch.empty((1, _k), dtype=torch.int64, device=device)
+        _gprob = torch.empty((1, _k), dtype=torch.float32, device=device)
+        _ks = torch.zeros((1,), dtype=torch.int32, device=device)
+        _ke = torch.zeros((1,), dtype=torch.int32, device=device)
+        _sblk = torch.zeros((1, 4), dtype=torch.int32, device=device)
+        _cb = torch.zeros((32, _h), dtype=torch.bfloat16, device=device)
+        _cd = torch.empty((1, 32), dtype=torch.bfloat16, device=device)
+    mhc_streams = _preseed_streams_with_external(
+        (stream, getattr(model, "_sm103_aux_stream", None)), device
+    )
+    cublaslt_streams = _preseed_streams_with_external(
+        (getattr(model, "_sm103_aux_kv_stream", None),), device
+    )
+    for _seed_stream in (*mhc_streams, warm_stream):
+        pool_ctx = (
+            torch.cuda.use_mem_pool(warm_pool, device=device)
+            if _seed_stream is warm_stream
+            else contextlib.nullcontext()
+        )
+        with pool_ctx, torch.cuda.stream(_seed_stream):
+            if hasattr(_dg, "mega_mhc"):
+                _dg.mega_mhc(
+                    _x, _res, None, _pm, _cm,
+                    fn=_fn, mix_scales=_ms, mix_bases=_mb, hc_mult=_hc,
+                    hc_norm_eps=1e-20, hc_pre_eps=1e-6, hc_post_scale=2.0,
+                    sinkhorn_eps=1e-6, num_sinkhorn_iters=20,
+                    rmsnorm_weight=_nw, rmsnorm_eps=1e-20, rmsnorm_scale=1.0,
+                    new_residual=_nres, new_prev_mix=None, new_post_mix=_npm,
+                    new_comb_res_mix=_ncm, y_bf16=_y,
+                )
+            if _seed_stream is stream or _seed_stream is warm_stream:
+                if hasattr(_dg, "bf16_mega_gate"):
+                    _dg.bf16_mega_gate(
+                        _x, _gw, num_topk=_k, use_shared_as_routed=False,
+                        num_shared_experts=0, routed_scaling_factor=1.0,
+                        ep_rank=0, scoring_func="sqrtsoftplus", out=(_gids, _gprob),
+                    )
+                if hasattr(_dg, "get_sparse_mqa_logits_metadata"):
+                    _dg.get_sparse_mqa_logits_metadata(
+                        _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
+                    )
+        _seed_stream.synchronize()
+    for _seed_stream in cublaslt_streams:
+        with torch.cuda.stream(_seed_stream):
+            if hasattr(_dg, "cublaslt_gemm_nt"):
+                _dg.cublaslt_gemm_nt(_x, _cb, _cd)
+        _seed_stream.synchronize()
+    del (_x, _res, _pm, _cm, _fn, _ms, _mb, _nw, _nres, _npm, _ncm, _y,
+         _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
+    if torch.device(device).type == "cuda":
+        torch.cuda.empty_cache()
+
+
 def _bind_reference_draft_heads(model, config):
     if model.draft is None or (config.draft_head_quantization is None and config.markov_head_quantization is None):
         return
@@ -2078,83 +2207,19 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             device,
             {"reorder_for_peak_memory": False} if expert_stagers else None,
         )
-        # DeepGEMM lazily allocates per-stream barrier/workspace tensors on first use and
-        # asserts CaptureStatus::None. Because capture_forwards warms on a separate stream,
-        # seed the capture stream once here in persistent storage before graph capture.
-        import deep_gemm as _dg
-        _h = int(model.cfg.hidden_size)
-        _hc = int(getattr(model.cfg, "hc_mult", 4))
-        _e = 64
-        _k = 1
-        with core_storage.transient(allow_pinned=True):
-            _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
-            _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
-            _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
-            _cm = torch.zeros((1, _hc, _hc), dtype=torch.float32, device=device)
-            _fn = torch.zeros((_hc * (_hc + 2), _hc * _h), dtype=torch.float32, device=device)
-            _ms = torch.zeros((3,), dtype=torch.float32, device=device)
-            _mb = torch.zeros((_hc * (_hc + 2),), dtype=torch.float32, device=device)
-            _nw = torch.ones((_h,), dtype=torch.bfloat16, device=device)
-            _nres = torch.empty_like(_res)
-            _npm = torch.empty_like(_pm)
-            _ncm = torch.empty_like(_cm)
-            _y = torch.empty_like(_x)
-            _gw = torch.zeros((_e, _h), dtype=torch.bfloat16, device=device)
-            _gids = torch.empty((1, _k), dtype=torch.int64, device=device)
-            _gprob = torch.empty((1, _k), dtype=torch.float32, device=device)
-            _ks = torch.zeros((1,), dtype=torch.int32, device=device)
-            _ke = torch.zeros((1,), dtype=torch.int32, device=device)
-            _sblk = torch.zeros((1, 4), dtype=torch.int32, device=device)
-            _cb = torch.zeros((32, _h), dtype=torch.bfloat16, device=device)
-            _cd = torch.empty((1, 32), dtype=torch.bfloat16, device=device)
         from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_pools, _warmup_stream
 
         warm_stream = _warmup_stream(device)
         _seed_warmup_workspaces(warm_stream, device)
         warm_pool = _warmup_pools[torch.cuda.current_device() if device.index is None else device.index]
-        mhc_streams = tuple(
-            s for s in (stream, getattr(model, "_sm103_aux_stream", None)) if s is not None
+        _seed_reference_deepgemm_workspaces(
+            model,
+            device=device,
+            stream=stream,
+            warm_stream=warm_stream,
+            warm_pool=warm_pool,
+            core_storage=core_storage,
         )
-        cublaslt_streams = tuple(
-            s for s in (getattr(model, "_sm103_aux_kv_stream", None),) if s is not None
-        )
-        for _seed_stream in (*mhc_streams, warm_stream):
-            pool_ctx = (
-                torch.cuda.use_mem_pool(warm_pool, device=device)
-                if _seed_stream is warm_stream
-                else contextlib.nullcontext()
-            )
-            with pool_ctx, torch.cuda.stream(_seed_stream):
-                if hasattr(_dg, "mega_mhc"):
-                    _dg.mega_mhc(
-                        _x, _res, None, _pm, _cm,
-                        fn=_fn, mix_scales=_ms, mix_bases=_mb, hc_mult=_hc,
-                        hc_norm_eps=1e-20, hc_pre_eps=1e-6, hc_post_scale=2.0,
-                        sinkhorn_eps=1e-6, num_sinkhorn_iters=20,
-                        rmsnorm_weight=_nw, rmsnorm_eps=1e-20, rmsnorm_scale=1.0,
-                        new_residual=_nres, new_prev_mix=None, new_post_mix=_npm,
-                        new_comb_res_mix=_ncm, y_bf16=_y,
-                    )
-                if _seed_stream in (stream, warm_stream):
-                    if hasattr(_dg, "bf16_mega_gate"):
-                        _dg.bf16_mega_gate(
-                            _x, _gw, num_topk=_k, use_shared_as_routed=False,
-                            num_shared_experts=0, routed_scaling_factor=1.0,
-                            ep_rank=0, scoring_func="sqrtsoftplus", out=(_gids, _gprob),
-                        )
-                    if hasattr(_dg, "get_sparse_mqa_logits_metadata"):
-                        _dg.get_sparse_mqa_logits_metadata(
-                            _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
-                        )
-            _seed_stream.synchronize()
-        for _seed_stream in cublaslt_streams:
-            with torch.cuda.stream(_seed_stream):
-                if hasattr(_dg, "cublaslt_gemm_nt"):
-                    _dg.cublaslt_gemm_nt(_x, _cb, _cd)
-            _seed_stream.synchronize()
-        del (_x, _res, _pm, _cm, _fn, _ms, _mb, _nw, _nres, _npm, _ncm, _y,
-             _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
-        torch.cuda.empty_cache()
         release_dynamic_regions()
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=None, coordinator=None, compile_decoder=config.compile_decoder,
