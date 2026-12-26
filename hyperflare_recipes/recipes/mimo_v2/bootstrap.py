@@ -51,9 +51,8 @@ from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.rank_group import minimum_across_ranks
-from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .recipe import MiMoV2Parameters, RECIPE
@@ -336,17 +335,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         # The recipe declares no stream overlap: every branch runs on the main stream.
         arena = ScratchArena(device, overlap=False)
         session.register_scratch(arena)
-        graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
-        prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, device,
-                                           buffers=graph_buffers.cursor())
+        prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, device)
         decoder_storage = Scratch.allocate(
-            weights.config, shard, config.decode_tokens, config.decode_samples, device, buffers=graph_buffers.cursor()
+            weights.config, shard, config.decode_tokens, config.decode_samples, device
         )
         vision_inputs = VisionInputs.allocate(device)
         vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
         vision_state = VisionState(inputs, vision_prefill, requests, image_slots=config.image_concurrency, image_token=weights.config.text["image_token_id"],
                                    features=FEATURES, hidden=hidden)
-        vision_storage = {}
+        vision_storage = VisionScratch.allocate(PATCH_CAPACITIES[-1], shard, device, hidden=hidden)
         environment = DecoderEnvironment.load(snapshot, vision_state)
         buffers = dict(
             inputs.buffers(),
@@ -474,20 +471,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True, packed_tokens=packed)
         for capacity in reversed(PATCH_CAPACITIES):
             name = f"vision{capacity}"
-            cursor = graph_buffers.cursor()
-            vision_storage[capacity] = VisionScratch.allocate(capacity, shard, device, hidden=hidden, buffers=cursor)
             encoder = PreparedVision(
                 weights.vision,
-                vision_storage[capacity],
+                vision_storage.rows(capacity),
                 vision_inputs,
                 runtime=vision_collective,
                 coordinator=coordinator,
                 session=session,
                 workspace=arena,
                 name=name,
-                buffers=cursor,
             )
-            forward = PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence, buffers=cursor)
+            forward = PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence)
             add(name, forward, "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
@@ -558,6 +552,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     # signatures only.
     scratch.clear()
     metadata.clear()
+    storage = decoder = batch = encoder = forward = None
+    prefill_storage = decoder_storage = vision_storage = None
+    if speculation is not None:
+        speculation.scratch = speculation.draft_scratch = None
     if progress is not None:
         progress(
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
@@ -566,9 +564,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     # Tuning finalized the arena's bindings; run the registered preparation
-    # releases (the staged-attention replay metadata) before capture. The arena
-    # stays retained as a resource: vision's varlen attention reads its serving
-    # scratch through capture, and the report cites its serving size.
+    # releases before capture. Every operator allocates its serving scratch as
+    # compiler-planned temporaries; the arena remains for its memory report.
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages
@@ -662,16 +659,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         memory.update(speculative_round_shapes=config.speculative_round_shapes,
                       speculative_graph_budget=config.speculative_graph_budget)
     disposable = [
-        prefill_storage,
-        decoder_storage,
         arena.tensor,
-        metadata,
-        vision_storage,
         vision_state.arena,
-        graph_buffers.chunks,
     ]
-    if speculation is not None:
-        disposable.append(speculation.draft_scratch)
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward
@@ -698,8 +688,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             vision_state,
             vision_inputs,
             vision_prefill,
-            vision_storage,
-            graph_buffers,
             pool,
             requests,
             inputs,
@@ -707,10 +695,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             commands,
             arena,
             forwards,
-            prefill_storage,
-            decoder_storage,
-            scratch,
-            metadata,
             compiled,
             stream,
             graph_pool,

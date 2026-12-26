@@ -58,9 +58,21 @@ def test_verify_accepted_prefix_then_decode(window):
         decode = PreparedAttention(0, weights, config, shard, source[:4], decode_scratch, decode_metadata, pool,
             mode='decode', runtime=None, coordinator=None, session=session, name='decode', workspace=arena)
         session.tune()
-        forwards = [compile_forward(lambda: attention(source)),
-                    compile_forward(lambda: attention.commit(accepted)),
-                    compile_forward(lambda: decode(source[:4]))]
+        verify_out = torch.empty_like(source)
+        retained_k = torch.empty_like(scratch.key)
+        retained_v = torch.empty_like(scratch.value)
+        decode_out = torch.empty_like(source[:4])
+
+        def run_verify():
+            out, rec = attention(source, metadata)
+            verify_out.copy_(out)
+            if rec is not None:
+                retained_k.copy_(rec[0])
+                retained_v.copy_(rec[1])
+
+        forwards = [compile_forward(run_verify),
+                    compile_forward(lambda: attention.commit(accepted, (retained_k, retained_v), metadata)),
+                    compile_forward(lambda: decode_out.copy_(decode(source[:4], decode_metadata)[0]))]
         graphs = []
         for index, forward in enumerate(forwards):
             forward()
@@ -76,11 +88,27 @@ def test_verify_accepted_prefix_then_decode(window):
             cache = pool.cache(0, kind)
             cache.copy_(torch.randn(cache.shape, device=device).clamp(-448, 448) * .3)
         before = {kind: pool.cache(0, kind).clone() for kind in ('key', 'value')}
+        scratch.key.fill_(float('nan'))
+        scratch.value.fill_(float('nan'))
+        scratch.output.fill_(float('nan'))
         graphs[0].replay()
         torch.cuda.synchronize()
-        produced = {kind: values.clamp(-448, 448).to(pool.cache(0, kind).dtype)
-                    for kind, values in (('key', scratch.key), ('value', scratch.value))}
         norm = MuseSparkRMSNorm(eps=1e-5, with_scale=False)
+        projected = source @ weights.qkv.T
+        q_all, k_all, v_all, gate_all = projected.split((1024, 128, 128, 1024), -1)
+        q_all = norm(q_all.view(32, 16, 64)) * config.text['qk_scale_factor']
+        k_all, v_all = norm(k_all.view(32, 2, 64)), v_all.view(32, 2, 64)
+        if window > 0:
+            from transformers.models.muse_spark.modeling_muse_spark import apply_rotary_pos_emb
+
+            inv = 1 / (500000 ** (torch.arange(0, 64, 2, device=device).float() / 64))
+            freq = metadata.positions.clamp_min(0).float()[:, None] * inv
+            cos, sin = torch.cat((freq, freq), -1).cos().bfloat16(), torch.cat((freq, freq), -1).sin().bfloat16()
+            q_ref, k_ref = apply_rotary_pos_emb(q_all.transpose(0, 1)[None], k_all.transpose(0, 1)[None], cos[None], sin[None])
+            q_all, k_all = q_ref[0].transpose(0, 1), k_ref[0].transpose(0, 1)
+        produced = {kind: values.clamp(-448, 448).to(pool.cache(0, kind).dtype)
+                    for kind, values in (('key', retained_k if window > 0 else k_all),
+                                         ('value', retained_v if window > 0 else v_all))}
         packed = 0
         for row, length in enumerate(lengths.tolist()):
             if not length:
@@ -99,17 +127,15 @@ def test_verify_accepted_prefix_then_decode(window):
             valid = positions[None] < ends[:, None]
             if window > 0:
                 valid &= positions[None] >= (ends - window)[:, None]
-            scores = torch.einsum('qhd,thd->hqt', scratch.query[packed:packed + length].float(), key) / 8
+            scores = torch.einsum('qhd,thd->hqt', q_all[packed:packed + length].float(), key) / 8
             attended = torch.einsum('hqt,thd->qhd', scores.masked_fill(~valid[None], -float('inf')).softmax(-1), value).bfloat16()
-            gate = scratch.projected[packed:packed + length, -1024:].view(length, 16, 64)
+            gate = gate_all[packed:packed + length].view(length, 16, 64)
             expected = (norm(attended) * gate.sigmoid()).flatten(1) @ weights.output.T
-            torch.testing.assert_close(scratch.output[packed:packed + length], expected, atol=.02, rtol=.04)
+            torch.testing.assert_close(verify_out[packed:packed + length], expected, atol=.02, rtol=.04)
             packed += length
         if window > 0:
             for kind in before:
                 assert torch.equal(pool.cache(0, kind), before[kind])
-            scratch.key.fill_(71)
-            scratch.value.fill_(73)
         if graphs[1] is not None:
             graphs[1].replay()
         torch.cuda.synchronize()
@@ -134,7 +160,6 @@ def test_verify_accepted_prefix_then_decode(window):
         after = torch.cuda.memory_stats()
         for key in ('allocation.all.allocated', 'allocation.all.freed', 'segment.all.allocated', 'segment.all.freed'):
             assert allocated[key] == after[key]
-        gate = decode_scratch.projected[:, -1024:].view(4, 16, 64)
         packed = 0
         for row, live in enumerate(decode_lengths.tolist()):
             if not live:
@@ -151,10 +176,20 @@ def test_verify_accepted_prefix_then_decode(window):
                 history = cache[row + 1] if window > 0 else cache[row * 20:(row + 1) * 20].flatten(0, 1)
                 histories.append(history[positions % window if window > 0 else positions].repeat_interleave(8, 1).float())
             key, value = histories
-            scores = torch.einsum('hd,thd->ht', decode_scratch.query[packed].float(), key) / 8
+            dec_proj = source[:4] @ weights.qkv.T
+            dec_q, _, _, dec_gate = dec_proj.split((1024, 128, 128, 1024), -1)
+            dec_q = norm(dec_q.view(4, 16, 64)) * config.text['qk_scale_factor']
+            if window > 0:
+                from transformers.models.muse_spark.modeling_muse_spark import apply_rotary_pos_emb
+
+                inv = 1 / (500000 ** (torch.arange(0, 64, 2, device=device).float() / 64))
+                freq = decode_metadata.positions.clamp_min(0).float()[:, None] * inv
+                cos, sin = torch.cat((freq, freq), -1).cos().bfloat16(), torch.cat((freq, freq), -1).sin().bfloat16()
+                dec_q = apply_rotary_pos_emb(dec_q.transpose(0, 1)[None], dec_q.transpose(0, 1)[None], cos[None], sin[None])[0][0].transpose(0, 1)
+            scores = torch.einsum('hd,thd->ht', dec_q[packed].float(), key) / 8
             attended = torch.einsum('ht,thd->hd', scores.softmax(-1), value).bfloat16()
-            expected = (norm(attended) * gate[packed].sigmoid()).flatten() @ weights.output.T
-            torch.testing.assert_close(decode_scratch.output[packed], expected, atol=.02, rtol=.04)
+            expected = (norm(attended) * dec_gate[packed].view(16, 64).sigmoid()).flatten() @ weights.output.T
+            torch.testing.assert_close(decode_out[packed], expected, atol=.02, rtol=.04)
             packed += 1
         for graph in graphs:
             if graph is not None:

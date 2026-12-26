@@ -150,10 +150,13 @@
     seeds 119 or 1234 and unchanged sampling defaults produce different text using
     step5-tp4-mtp3-c16-fp8kv-signed.safetensors, including prompt-cache hits.
 
-[ ] Validate compiler-owned temporaries in complete GLM and Kimi exports. Migrate
-    Step, Muse, and MiMo from graph-buffer pools, then validate complete exports.
-    Exercise native text/image transitions, speculative rollback, and full graph
-    catalogs with tensor parallelism. Measure fixed memory and KV capacity. See
+[ ] Validate compiler-owned temporaries in complete GLM, Kimi, MiMo V2, and Muse
+    Spark exports (MiMo V2 and Muse Spark are migrated off GraphBufferPool and
+    covered by CPU and non-checkpoint CUDA tests; checkpoint-gated CUDA and full
+    GPU export qualification remain). Migrate Step 5, Ergo Parallax, and Muse
+    Glimmer from graph-buffer pools, then validate complete exports. Exercise
+    native text/image transitions, speculative rollback, and full graph catalogs
+    with tensor parallelism. Measure fixed memory and KV capacity. See
     NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
 [ ] Fix Int32 partial-output address overflow in FlashInfer dense MLA split

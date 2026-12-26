@@ -132,10 +132,10 @@ class DraftScratch:
         heads, kv_heads = a.local(shard)
         rows = tokens // config.block_size
         pages = rows * ((a.window + config.block_size + 127) // 128)
-        # The draft scratch backs captured graphs, so its storage outlives the
-        # preparation transient pool and must be persistent-backed.
+        # Declaration examples only: DraftAttention and PreparedDraft allocate
+        # their runtime temporaries locally and drop this scratch before tuning.
         def zeros(*shape, dtype=torch.bfloat16):
-            return persistent_zeros(shape, dtype, device)
+            return torch.zeros(shape, dtype=dtype, device=device)
         hidden = c["hidden_size"]
         return cls(zeros(tokens, hidden), zeros(tokens, heads * a.key_dim + kv_heads * (a.key_dim + a.value_dim)),
             zeros(tokens, heads, a.key_dim), zeros(tokens, kv_heads, a.key_dim), zeros(tokens, kv_heads, a.value_dim),
@@ -173,22 +173,25 @@ class DraftAttention(torch.nn.Module):
         self.key_cache, self.value_cache = (pool.reserved_region(f"draft{index}.{kind}") for kind in ("key", "value"))
         rows = metadata.lengths.numel()
         count = (a.window + config.block_size + 127) // 128
-        self.staged_key = scratch.window_key[:rows * count]
-        self.staged_value = scratch.window_value[:rows * count]
+        staged_key = scratch.window_key[:rows * count]
+        staged_value = scratch.window_value[:rows * count]
+        self.staged_key_shape, self.staged_key_dtype = tuple(staged_key.shape), staged_key.dtype
+        self.staged_value_shape, self.staged_value_dtype = tuple(staged_value.shape), staged_value.dtype
         self.pages = persistent_copy(
             torch.arange(rows * count, device=scratch.embedding.device, dtype=torch.int32).view(rows, count))
-        self.lengths = torch.zeros_like(metadata.lengths)
+        lengths = torch.zeros_like(metadata.lengths)
         self.window = a.window
         query = torch.empty((scratch.embedding.shape[0], self.heads, self.key_dim),
                             dtype=torch.bfloat16, device=scratch.embedding.device)
         attended = torch.empty((scratch.embedding.shape[0], self.heads, self.value_dim),
                                dtype=torch.bfloat16, device=scratch.embedding.device)
-        self.attention = PreparedPagedAttention(query, self.staged_key, self.staged_value, self.pages, self.lengths,
+        self.attention = PreparedPagedAttention(query, staged_key, staged_value, self.pages, lengths,
             metadata.query_start_loc, attended, sink=weights.sink, mode="verify", width=config.block_size,
             window=a.window - 1, causal=False, session=session, workspace=workspace, name=name + ".attention")
-        # Query offsets are per-call request metadata; the kernel keeps its
-        # declaration shape bindings.
-        self.attention = self.attention.functional(session=session, cu_seqlens_q=None)
+        # Staged window KV, cache lengths, and query offsets are invocation-local.
+        self.attention = self.attention.functional(
+            session=session, k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None,
+        )
         # The o_proj weight spans hidden_size columns on every rank, so the
         # projection example and the all-reduce width follow the scratch, whose
         # width is hidden_size regardless of the rank's local head count.
@@ -223,10 +226,16 @@ class DraftAttention(torch.nn.Module):
         query.copy_(partial_rotary(self.q_norm(q.view_as(query)), m.positions, self.inverse))
         key.copy_(partial_rotary(self.k_norm(k.view_as(key)), m.positions, self.inverse))
         value.copy_(v.view_as(value) * self.value_scale)
-        stage_windows(self.key_cache, key, self.staged_key, m)
-        stage_windows(self.value_cache, value, self.staged_value, m)
-        self.lengths.copy_(m.starts.clamp(max=self.window).int() + m.lengths)
-        attended = self.attention(query, cache_seqlens=self.lengths, cu_seqlens_q=m.query_start_loc)
+        device = hidden_states.device
+        staged_key = torch.empty(self.staged_key_shape, dtype=self.staged_key_dtype, device=device)
+        staged_value = torch.empty(self.staged_value_shape, dtype=self.staged_value_dtype, device=device)
+        stage_windows(self.key_cache, key, staged_key, m)
+        stage_windows(self.value_cache, value, staged_value, m)
+        lengths = m.starts.clamp(max=self.window).int() + m.lengths
+        attended = self.attention(
+            query, k_cache=staged_key, v_cache=staged_value,
+            cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc,
+        )
         return self.reduce(self.output(attended.flatten(1))), None
 
 

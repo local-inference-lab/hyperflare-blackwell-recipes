@@ -268,6 +268,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_capture_graph_reset.py \
+            tests/recipes/test_compiler_owned_temporaries.py \
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \
             tests/recipes/test_steering_aot.py \
             tests/recipes/test_deepseek4_hosts.py \

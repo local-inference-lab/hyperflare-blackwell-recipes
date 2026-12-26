@@ -140,7 +140,7 @@ def test_forward_supplies_per_call_page_table_and_offsets(attention):
     attention.forward(hidden, first)
     attention.forward(hidden, second)
     kernel = attention.attention
-    assert kernel.unbound == {"page_table": None, "cu_seqlens_q": None}
+    assert kernel.unbound == {"cache_seqlens": None, "page_table": None, "cu_seqlens_q": None}
     assert kernel.invocations[0]["page_table"].data_ptr() == first.page_table.data_ptr()
     assert kernel.invocations[0]["cu_seqlens_q"].data_ptr() == first.query_start_loc.data_ptr()
     assert kernel.invocations[1]["page_table"].data_ptr() == second.page_table.data_ptr()

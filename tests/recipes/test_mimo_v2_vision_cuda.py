@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pooled MiMo image scratch preserves compiled encoder and publication results."""
+"""Compiler-owned MiMo image scratch preserves compiled encoder and publication results after poisoning."""
 
+from dataclasses import fields, is_dataclass
 import json
 import math
 import os
@@ -21,7 +22,7 @@ from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.compilation import compile_forward
 from ignition.preparation.graphs import PreparedGraphBundle
-from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+from ignition.preparation.scratch import ScratchArena
 from hyperflare_recipes.recipes.mimo_v2.vision import FEATURES, PreparedVision, VisionInputs, VisionScratch
 from hyperflare_recipes.recipes.mimo_v2.vision_state import PreparedVisionGeneration
 from hyperflare_recipes.recipes.mimo_v2.vision_weights import VisionWeights
@@ -41,15 +42,23 @@ def weights():
     return VisionWeights.load(inspect_indexed_checkpoint(path), config, "cuda:0", shard), config
 
 
+def _poison_scratch(value):
+    if is_dataclass(value):
+        for field in fields(value):
+            _poison_scratch(getattr(value, field.name))
+    else:
+        value.fill_(float("nan") if value.is_floating_point() else -37)
+
+
 @pytest.mark.parametrize("capacity", [256, 16384])
 @torch.no_grad()
-def test_pooled_encoder_publication_matches_unpooled_after_poisoning(weights, capacity):
+def test_compiled_encoder_publication_survives_declaration_scratch_poisoning(weights, capacity):
     from b12x.preparation import PreparationSession
 
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
     weights, config = weights
     device = torch.device("cuda:0")
-    pool, arena = GraphBufferPool(device, chunk_bytes=2 << 20), ScratchArena(device)
+    arena = ScratchArena(device)
     inputs = VisionInputs.allocate(device)
     side = math.isqrt(capacity)
     positions = torch.stack(torch.meshgrid(torch.arange(side, device=device),
@@ -70,20 +79,19 @@ def test_pooled_encoder_publication_matches_unpooled_after_poisoning(weights, ca
     records = torch.zeros((2, 2, 32), dtype=torch.int64, device=device)
     frame = torch.zeros(1, dtype=torch.int32, device=device)
     sequence = torch.ones(1, dtype=torch.int64, device=device)
-    graphs, owners, states = {}, [], []
+    graphs, owners, states, scratches = {}, [], [], []
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
-        for pooled in (False, True):
-            buffers = pool.cursor() if pooled else None
-            scratch = VisionScratch.allocate(capacity, weights.shard, device, hidden=config["hidden_size"], buffers=buffers)
+        for index in range(2):
+            scratch = VisionScratch.allocate(capacity, weights.shard, device, hidden=config["hidden_size"])
             encoder = PreparedVision(weights, scratch, inputs, runtime=None, coordinator=None,
-                session=session, workspace=arena, name=f"vision-{pooled}", buffers=buffers)
+                session=session, workspace=arena, name=f"vision-{index}")
             state = VisionState(batch, PrefillVisionInputs.allocate(capacity, device), requests,
                 image_token=config["image_token_id"], features=FEATURES, hidden=config["hidden_size"])
             state.feature_slot.fill_(0)
-            operation = PreparedVisionGeneration(encoder, state, completion_outputs(records), frame, sequence, buffers=buffers)
+            operation = PreparedVisionGeneration(encoder, state, completion_outputs(records), frame, sequence)
             states.append(state)
             owners.append(operation)
-        arena.finalize()
+            scratches.append(scratch)
         calls = [compile_forward(operation) for operation in owners]
         for call in calls:
             call()
@@ -94,17 +102,16 @@ def test_pooled_encoder_publication_matches_unpooled_after_poisoning(weights, ca
                 call()
             graphs[str(index)] = graph
         bundle = PreparedGraphBundle(device=0, graphs=graphs, buffers={},
-            resources=(owners, calls, states, weights, inputs, requests, pool, arena, session))
+            resources=(owners, calls, states, scratches, weights, inputs, requests, arena, session))
         worker = bundle.start_worker()
         try:
             for seed in (31, 72):
                 torch.manual_seed(seed)
                 inputs.vision_pixel_values[:capacity].normal_()
-                for chunks in pool.chunks.values():
-                    for tensor in chunks:
-                        tensor.fill_(float("nan") if tensor.is_floating_point() else -37)
                 for state in states:
                     state.arena.fill_(float("nan"))
+                for scratch in scratches:
+                    _poison_scratch(scratch)
                 torch.cuda.synchronize()
                 allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
                 for index in (0, 1):

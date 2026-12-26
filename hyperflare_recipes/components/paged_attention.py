@@ -641,7 +641,7 @@ class PreparedPagedKVWriter:
                     v_scale = persistent_empty((1,), torch.float32, value.device).fill_(1)
             self.arguments = dict(key=key, value=value, k_cache=key_cache, v_cache=value_cache, slot_mapping=slots,
                                   k_scale=k_scale, v_scale=v_scale)
-            if caller_owned_placeholders:
+            if caller_owned_placeholders and key_cache.dtype != torch.float8_e4m3fn:
                 self.arguments["dummy_scale"] = torch.empty((1,), dtype=torch.float32, device=key.device)
             kv_dtype = key_cache.dtype
         self.plan = paged_kv_write.plan(paged_kv_write.Caps(device=key.device, num_kv_heads=key.shape[1],
