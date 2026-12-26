@@ -5,6 +5,26 @@
 
 import torch
 
+DEFAULT_PREFILL_A16_MAX_TOKENS = 64
+SM121_PREFILL_A16_MAX_TOKENS = 2048
+
+
+def default_prefill_a16_max_tokens(device) -> int:
+    """Return the architecture default prefill token threshold for W4A16 experts.
+
+    SM121 (NVIDIA GB10) routes prefill capacities up to 2048 tokens through
+    W4A16 (A16) because 384 routed experts with top_k=8 average at most 42.7
+    tokens per expert and remain weight-bandwidth bound; SM120 and all other
+    architectures keep the 64-token default.
+    """
+    if (
+        device is not None
+        and getattr(device, "type", None) == "cuda"
+        and tuple(torch.cuda.get_device_capability(device)) == (12, 1)
+    ):
+        return SM121_PREFILL_A16_MAX_TOKENS
+    return DEFAULT_PREFILL_A16_MAX_TOKENS
+
 
 def _expert_scale_vectors(sources, prefixes):
     vectors = ([], [], [], [])
@@ -35,13 +55,17 @@ def _expert_scale_vectors(sources, prefixes):
     return result
 
 
-def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compression=None, scale_scratch=None):
+def load_experts(loader, layer_index, *, shard, a16_max_tokens=None, scale_compression=None, scale_scratch=None):
     """Load one layer's routed experts in its checkpoint precision and layout."""
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts
         return load_mini_experts(loader, layer_index, shard=shard, scale_compression=scale_compression)
     if type(layer_index) is not int or not 0 <= layer_index < 48:
         raise ValueError("Inkling2 expert layer index must be in [0, 48)")
+    if a16_max_tokens is None:
+        a16_max_tokens = default_prefill_a16_max_tokens(getattr(loader, "device", None))
+    if type(a16_max_tokens) is not int or a16_max_tokens < 0:
+        raise ValueError("a16_max_tokens must be a non-negative integer")
     prefixes = tuple(f"model.language_model.layers.{layer_index}.mlp.experts.{expert}" for expert in range(384))
     return loader.load_fp4_experts(
         prefixes, hidden_size=4608, intermediate_size=2304,

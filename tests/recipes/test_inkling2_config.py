@@ -42,6 +42,7 @@ def test_small_preparation_identity(small):
         dict(online_mxfp8=True, online_mxfp8_scope="with-vocabulary-head"),
         dict(expert_scale_compression="csf"),
         dict(row_shard_prefill=True),
+        dict(prefill_a16_max_tokens=2048),
     )
     digests = {base_digest}
     for kwargs in variants:
