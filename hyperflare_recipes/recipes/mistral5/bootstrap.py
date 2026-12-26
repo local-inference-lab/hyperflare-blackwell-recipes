@@ -368,6 +368,20 @@ def _vision_all_reduce_tokens(
     return -(-(max(PATCH_CAPACITIES) * vision_hidden) // model_cfg.dim)
 
 
+def _coalesced_moe_all_reduce_tokens(
+    tokens: int,
+    model_cfg: Mistral5Config,
+) -> int:
+    """Return the hidden-width row bound covering a coalesced ``[tokens, dim + d_lat]`` MoE reduction."""
+    if tokens <= 0:
+        return 0
+    moe_cfg = getattr(model_cfg, "moe", None)
+    latent_dim = 0 if moe_cfg is None else int(moe_cfg.expert_latent_dim)
+    if latent_dim <= 0:
+        return tokens
+    return -(-(tokens * (model_cfg.dim + latent_dim)) // model_cfg.dim)
+
+
 def _collective_runtimes(
     config: PreparationConfig,
     model_cfg: Mistral5Config,
@@ -387,9 +401,13 @@ def _collective_runtimes(
     sample_rows = _sample_rows(config, slots)
     vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
     max_tokens = max(config.prefill_chunk_size, sample_rows, config.packed_prefill_max_tokens, config.mixed_max_tokens)
+    coalesced_max_tokens = _coalesced_moe_all_reduce_tokens(max_tokens, model_cfg)
     vision_tokens = _vision_all_reduce_tokens(config, model_cfg)
     if coordinator is not None and coordinator.spans_hosts:
-        one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
+        one_shot_tokens = _coalesced_moe_all_reduce_tokens(
+            _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True),
+            model_cfg,
+        )
         gather_bytes = max(
             vocab_gather_rows * (VOCABULARY // world_size) * 4,
             sample_rows * 256 * 4,
@@ -407,7 +425,7 @@ def _collective_runtimes(
             group,
             device,
             max_tokens=one_shot_tokens,
-            pipe_tokens=max(max_tokens, vision_tokens),
+            pipe_tokens=max(coalesced_max_tokens, vision_tokens),
             hidden_size=model_cfg.dim,
             gather_bytes=gather_bytes,
             ring=config.roce_ring,
@@ -419,7 +437,7 @@ def _collective_runtimes(
         vision_collective = None if config.language_model_only else runtime
         return runtime, runtime, runtime, vision_collective
     uses_prefill_dma = _uses_prefill_dma(config)
-    dma_tokens = max(max_tokens if uses_prefill_dma else 0, vision_tokens)
+    dma_tokens = max(coalesced_max_tokens if uses_prefill_dma else 0, vision_tokens)
     dma_collective = (
         create_prefill_dma_all_reduce_runtime(
             group,
@@ -435,10 +453,13 @@ def _collective_runtimes(
     if cleanup is not None and dma_collective is not None:
         cleanup.collectives.append(dma_collective)
     prefill_collective = dma_collective if uses_prefill_dma else None
-    one_shot_tokens = _one_shot_all_reduce_tokens(
-        config,
-        slots,
-        uses_prefill_dma=prefill_collective is not None,
+    one_shot_tokens = _coalesced_moe_all_reduce_tokens(
+        _one_shot_all_reduce_tokens(
+            config,
+            slots,
+            uses_prefill_dma=prefill_collective is not None,
+        ),
+        model_cfg,
     )
     if vision_tokens > 0 and dma_collective is None:
         one_shot_tokens = max(one_shot_tokens, vision_tokens)

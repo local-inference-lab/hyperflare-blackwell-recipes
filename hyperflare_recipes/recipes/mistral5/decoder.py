@@ -671,7 +671,8 @@ class PreparedMistral5Decoder:
     backed by an isolated ``moe_workspace`` while the main stream concurrently runs
     the mixer, mixer-to-FFN wide-residual transition, and post-mixer shared expert.
     In TP > 1, the side stream executes the collective-free rank-local routed path
-    and joins before the latent-width routed all-reduce on the main stream.
+    and joins after the rank-local shared expert before the coalesced
+    ``[tokens, dim + d_lat]`` MoE all-reduce on the main stream.
     """
 
     def __init__(
@@ -1112,14 +1113,8 @@ class PreparedMistral5Decoder:
                                     moe_layer.experts.plan,
                                     reserve_sms=_collective_reserve_sms(mixer.all_reduce.runtime),
                                 )
-                            if moe_layer.shared_all_reduce is not None and not moe_layer.shared_all_reduce.single:
-                                moe_workspace.register_parallel(
-                                    moe_layer.shared_all_reduce.plan,
-                                    moe_layer.experts.plan,
-                                    reserve_sms=_collective_reserve_sms(moe_layer.shared_all_reduce.runtime),
-                                )
                         layer_ref = moe_layer
-                        if layer_ref.has_routed_collective:
+                        if layer_ref.has_combined_collective:
                             def _run_side(inputs, outputs, _layer=layer_ref):
                                 _layer.run_routed_local(inputs[0], output=outputs[0])
                         else:
@@ -1315,12 +1310,15 @@ class PreparedMistral5Decoder:
 
             if spec.is_moe:
                 assert block.moe is not None and shortcut_in is not None
+                has_combined = bool(getattr(block.moe, "has_combined_collective", False))
                 if block.routed_task is not None:
                     side_inputs = [shortcut_in, meta.gdp.num_tokens]
                     side_outputs = [
-                        scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
+                        scratch.moe.expert_out if has_combined else scratch.moe.routed_output
                     ]
                     block.routed_task.launch(streams, side_inputs, side_outputs)
+                elif has_combined:
+                    routed_local = block.moe.run_routed_local(shortcut_in)
                 else:
                     routed_out = block.moe.run_routed(shortcut_in)
 
@@ -1368,16 +1366,25 @@ class PreparedMistral5Decoder:
                     end_extra = None
                 else:
                     assert block.moe is not None
-                    shared_out = block.moe.run_shared(
-                        ffn_source,
-                        encoded_bases=None if ffn_mx is None else ffn_mx.bases,
-                    )
-                    if block.routed_task is not None:
-                        assert side_inputs is not None and side_outputs is not None
-                        block.routed_task.join(shared_out, side_inputs, side_outputs)
-                        if block.moe.has_routed_collective:
-                            routed_out = block.moe.finish_routed(side_outputs[0])
-                        else:
+                    if has_combined:
+                        shared_local = block.moe.run_shared_local(
+                            ffn_source,
+                            encoded_bases=None if ffn_mx is None else ffn_mx.bases,
+                        )
+                        if block.routed_task is not None:
+                            assert side_inputs is not None and side_outputs is not None
+                            block.routed_task.join(shared_local, side_inputs, side_outputs)
+                            routed_local = side_outputs[0]
+                        shared_out, reduced_latent = block.moe.reduce_combined(shared_local, routed_local)
+                        routed_out = block.moe.finish_routed_reduced(reduced_latent)
+                    else:
+                        shared_out = block.moe.run_shared(
+                            ffn_source,
+                            encoded_bases=None if ffn_mx is None else ffn_mx.bases,
+                        )
+                        if block.routed_task is not None:
+                            assert side_inputs is not None and side_outputs is not None
+                            block.routed_task.join(shared_out, side_inputs, side_outputs)
                             routed_out = side_outputs[0]
                     end_update = routed_out
                     end_extra = shared_out

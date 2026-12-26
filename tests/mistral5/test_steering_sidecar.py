@@ -1713,7 +1713,7 @@ def test_steering_closed_form_one_hot_and_stream_overlap_ordering_cpu(monkeypatc
             return mixer_buf
 
     class _StubMoE:
-        has_routed_collective = False
+        has_combined_collective = False
 
         def run_shared(self, ffn_source, *, encoded_bases=None):
             return shared_buf

@@ -194,6 +194,7 @@ class UngatedMLPScratch:
         buffers=None,
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
+        output: torch.Tensor | None = None,
     ) -> UngatedMLPScratch:
         if any(type(value) is not int or value <= 0 for value in (tokens, hidden, intermediate)):
             raise ValueError("UngatedMLPScratch dimensions must be positive integers")
@@ -206,6 +207,21 @@ class UngatedMLPScratch:
         def make(width: int) -> torch.Tensor:
             return make_tensor((tokens, width), torch.bfloat16)
 
+        projected = make(intermediate)
+        if output is not None:
+            if (
+                output.shape != (tokens, hidden)
+                or output.dtype != torch.bfloat16
+                or not output.is_contiguous()
+                or output.device != projected.device
+            ):
+                raise ValueError(
+                    "UngatedMLPScratch output override must be contiguous BF16 [tokens, hidden] on target device"
+                )
+            out_buf = output
+        else:
+            out_buf = make(hidden)
+
         w2_mx = (
             allocate_mxfp8_activation(tokens, intermediate, device, allocator=make_tensor)
             if allocate_w2_mx and intermediate % 128 == 0
@@ -213,7 +229,7 @@ class UngatedMLPScratch:
         )
         need_inter = (w2_mx is None) if allocate_intermediate is None else bool(allocate_intermediate)
         inter = make(intermediate) if need_inter else None
-        return cls(make(intermediate), inter, make(hidden), w2_mx=w2_mx)
+        return cls(projected, inter, out_buf, w2_mx=w2_mx)
 
     def rows(self, tokens: int) -> UngatedMLPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:

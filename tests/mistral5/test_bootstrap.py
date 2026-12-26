@@ -2432,7 +2432,11 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
     slots = cfg.request_capacity
     sample_rows = m5_bootstrap._sample_rows(cfg, slots)
     vocab_gather_rows = m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
-    model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+    model_cfg = SimpleNamespace(
+        dim=3072,
+        unemb_logits_in_fp32=True,
+        moe=SimpleNamespace(expert_latent_dim=768),
+    )
     vision_tokens = m5_bootstrap._vision_all_reduce_tokens(cfg, model_cfg)
     assert vision_tokens == (0 if language_model_only else 8067)
     ipc = object()
@@ -2481,7 +2485,10 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
         {"max_rows": vocab_gather_rows, "columns": 2 * frontend.VOCABULARY, "ipc": ipc}
     ]
     uses_prefill_dma = prefill_chunk >= DMA_PREFILL_TOKENS
-    expected_dma_tokens = max(max(prefill_chunk, sample_rows) if uses_prefill_dma else 0, vision_tokens)
+    coalesced_prefill_tokens = m5_bootstrap._coalesced_moe_all_reduce_tokens(
+        max(prefill_chunk, sample_rows), model_cfg
+    )
+    expected_dma_tokens = max(coalesced_prefill_tokens if uses_prefill_dma else 0, vision_tokens)
     if expected_dma_tokens > 0:
         assert dma_calls == [
             {
@@ -2499,18 +2506,21 @@ def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
         assert prefill_collective is dma_rt
         if not language_model_only:
             assert vision_collective is prefill_collective
-        assert oneshot_calls == [{"max_tokens": 512, "hidden_size": 3072, "ipc": ipc}]
+        expected_oneshot_tokens = m5_bootstrap._coalesced_moe_all_reduce_tokens(512, model_cfg)
+        assert oneshot_calls == [{"max_tokens": expected_oneshot_tokens, "hidden_size": 3072, "ipc": ipc}]
         for cap in cfg.prefill_capacities:
             routed = m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective)
             if cap >= DMA_PREFILL_TOKENS:
                 assert routed is dma_rt
             else:
                 assert routed is oneshot_rt
-                assert cap <= int(oneshot_calls[0]["max_tokens"])
+                assert m5_bootstrap._coalesced_moe_all_reduce_tokens(cap, model_cfg) <= int(
+                    oneshot_calls[0]["max_tokens"]
+                )
     else:
         assert prefill_collective is None
         assert oneshot_calls == [
-            {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
+            {"max_tokens": coalesced_prefill_tokens, "hidden_size": 3072, "ipc": ipc}
         ]
         for cap in cfg.prefill_capacities:
             assert m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective) is oneshot_rt
@@ -2531,7 +2541,11 @@ def test_collective_runtimes_disables_prefill_dma_under_tiered_offload_cpu(monke
     cfg = m5_bootstrap.PreparationConfig(parameters=offload_params, devices=(0, 1))
     slots = cfg.request_capacity
     sample_rows = m5_bootstrap._sample_rows(cfg, slots)
-    model_cfg = SimpleNamespace(dim=5632, unemb_logits_in_fp32=True)
+    model_cfg = SimpleNamespace(
+        dim=5632,
+        unemb_logits_in_fp32=True,
+        moe=SimpleNamespace(expert_latent_dim=1536),
+    )
     ipc = object()
     group = object()
     oneshot_rt = SimpleNamespace(close=lambda: None)
@@ -2569,7 +2583,8 @@ def test_collective_runtimes_disables_prefill_dma_under_tiered_offload_cpu(monke
     )
 
     vision_tokens = m5_bootstrap._vision_all_reduce_tokens(cfg, model_cfg)
-    expected_tokens = max(4096, sample_rows, vision_tokens)
+    coalesced_tokens = m5_bootstrap._coalesced_moe_all_reduce_tokens(max(4096, sample_rows), model_cfg)
+    expected_tokens = max(coalesced_tokens, vision_tokens)
     assert collective is oneshot_rt
     assert prefill_collective is None
     assert vocabulary_collective is gather_rt
@@ -2595,7 +2610,11 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
     slots = cfg.request_capacity
     sample_rows = m5_bootstrap._sample_rows(cfg, slots)
     vocab_gather_rows = m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)
-    model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+    model_cfg = SimpleNamespace(
+        dim=3072,
+        unemb_logits_in_fp32=True,
+        moe=SimpleNamespace(expert_latent_dim=768),
+    )
 
     # TP1 returns no collectives.
     assert m5_bootstrap._collective_runtimes(
@@ -2632,10 +2651,10 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
     assert c is roce_rt and p_c is roce_rt and v_c is roce_rt and vis_c is roce_rt
     assert roce_cleanup.collectives == [roce_rt]
     assert len(roce_calls) == 1
-    assert roce_calls[0]["max_tokens"] == 512
+    assert roce_calls[0]["max_tokens"] == 640
     assert roce_calls[0]["pipe_tokens"] == 8067
 
-    # With language_model_only=True, RoCE omits the vision collective and keeps pipe_tokens=4096.
+    # With language_model_only=True, RoCE omits the vision collective and sizes pipe_tokens for coalesced MoE (5120 rows).
     lm_only_cfg = PreparationConfig(
         parameters=replace(params, vision=replace(params.vision, language_model_only=True)),
         devices=(0, 1),
@@ -2657,7 +2676,7 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
         core_storage=None,
     )
     assert c_lm is roce_rt and p_lm is roce_rt and v_lm is roce_rt and vis_lm is None
-    assert lm_calls[0]["pipe_tokens"] == 4096
+    assert lm_calls[0]["pipe_tokens"] == 5120
     assert roce_calls[0]["hidden_size"] == 3072
     assert roce_calls[0]["gather_bytes"] == max(
         m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=2)

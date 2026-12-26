@@ -75,11 +75,13 @@
   cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
   gated intermediates when fused MXFP8 activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
-  multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
-  dedicated side stream concurrently with the paired mixer and shared-expert TP
-  all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
-  SMs during decode/verify) and registering each concurrent collective/expert
-  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
+  multi-rank (`TP > 1`) Shortcut MoE blocks launch rank-local routed experts on
+  a dedicated side stream concurrently with the paired mixer (and its TP
+  collectives) plus the rank-local shared-expert MLP, reserving collective SMs
+  (and at least `max(4, sm_count // 4)` SMs during decode/verify) and
+  registering each concurrent mixer collective/expert pair with the shared MoE
+  workspace, then join before a single coalesced `[tokens, dim + expert_latent_dim]`
+  MoE TP all-reduce on the main stream. On `TP1`, prefill and tiny-batch
   speculative verify (`batch * width < 16`) serialize routed experts on the
   main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
   while decode and larger verify batches (`batch * width >= 16`) retain
@@ -89,13 +91,14 @@
   indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
   stream everywhere. On single-host tensor-parallel topologies, prefill
   all-reduces at or above 1,024 tokens and TP-sharded Pixtral vision all-reduces
-  (sized to 8,067 hidden-width rows / 47.27 MiB max payload whenever vision is
-  enabled, including `prefill_chunk < 1024`) share the copy-engine PCIe DMA ring,
-  while decode, speculative verification, validation, and smaller text prefill
-  chunks use the right-sized one-shot PCIe all-reduce channel; on multi-host
-  RoCE topologies (declared, unqualified), the shared RoCE runtime likewise
-  widens `pipe_tokens` to cover vision rows (`bootstrap.py`) when vision is
-  enabled.
+  (sized to 8,067 hidden-width rows / 47.27 MiB max payload on Nano whenever
+  vision is enabled, including `prefill_chunk < 1024`) share the copy-engine
+  PCIe DMA ring, while decode, speculative verification, validation, and smaller
+  text prefill chunks use the right-sized one-shot PCIe all-reduce channel;
+  single-host PCIe one-shot/DMA and multi-host RoCE (declared, unqualified)
+  all-reduce capacities widen their hidden-width token bounds via
+  `ceil(tokens * (dim + expert_latent_dim) / dim)` (`bootstrap.py`) to cover
+  coalesced Shortcut MoE payloads alongside hidden-width and vision reductions.
 - **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and

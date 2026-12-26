@@ -263,7 +263,14 @@ class _PreparedLogitBiasRouter:
 
 @dataclass(frozen=True)
 class LatentMoEScratch:
-    """Caller-owned graph scratch reusable across serialized Shortcut Latent MoE layers."""
+    """Caller-owned graph scratch reusable across serialized Shortcut Latent MoE layers.
+
+    For tensor-parallel execution (``world_size > 1``), ``shared.output``
+    (``[tokens, hidden]``) and ``expert_out`` (``[tokens, expert_latent_dim]``)
+    alias contiguous, non-overlapping slices of ``combined_ar_in``, and
+    ``reduced_shared_output`` / ``reduced_expert_out`` alias the matching slices
+    of ``combined_ar_out``, allowing both branches to reduce in one collective.
+    """
 
     router_logits: torch.Tensor
     routes: RouterScratch
@@ -274,6 +281,8 @@ class LatentMoEScratch:
     routed_output: torch.Tensor
     shared: UngatedMLPScratch
     reduced_shared_output: torch.Tensor
+    combined_ar_in: torch.Tensor | None = None
+    combined_ar_out: torch.Tensor | None = None
     tiered_local_ids: torch.Tensor | None = None
     tiered_local_weights: torch.Tensor | None = None
     tiered_prefill_acc: torch.Tensor | None = None
@@ -311,20 +320,45 @@ class LatentMoEScratch:
                 return torch.zeros(shape, dtype=dtype, device=device)
             return shared_buffers.zeros(shape, dtype)
 
-        expert_out = make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
-        reduced_expert_out = (
-            expert_out if world_size == 1 else make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
-        )
-        shared = UngatedMLPScratch.allocate(
-            tokens,
-            hidden,
-            moe.shared_intermediate_dim // world_size,
-            device,
-            buffers=shared_buffers,
-            allocate_w2_mx=allocate_w2_mx,
-            allocate_intermediate=allocate_intermediate,
-        )
-        reduced_shared_output = shared.output if world_size == 1 else make_shared((tokens, hidden), torch.bfloat16)
+        if world_size > 1:
+            combined_width = hidden + moe.expert_latent_dim
+            # combined_ar_in holds expert_out (written on the routed side stream while
+            # the mixer runs), so allocate it from routed_buffers to stay disjoint from
+            # any main-stream shared_buffers overlay.
+            combined_ar_in: torch.Tensor | None = make_routed((tokens, combined_width), torch.bfloat16)
+            combined_ar_out: torch.Tensor | None = make_shared((tokens, combined_width), torch.bfloat16)
+            split = tokens * hidden
+            flat_in = combined_ar_in.view(-1)
+            flat_out = combined_ar_out.view(-1)
+            shared_output = flat_in[:split].view(tokens, hidden)
+            expert_out = flat_in[split:].view(tokens, moe.expert_latent_dim)
+            reduced_shared_output = flat_out[:split].view(tokens, hidden)
+            reduced_expert_out = flat_out[split:].view(tokens, moe.expert_latent_dim)
+            shared = UngatedMLPScratch.allocate(
+                tokens,
+                hidden,
+                moe.shared_intermediate_dim // world_size,
+                device,
+                buffers=shared_buffers,
+                allocate_w2_mx=allocate_w2_mx,
+                allocate_intermediate=allocate_intermediate,
+                output=shared_output,
+            )
+        else:
+            combined_ar_in = None
+            combined_ar_out = None
+            expert_out = make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
+            reduced_expert_out = expert_out
+            shared = UngatedMLPScratch.allocate(
+                tokens,
+                hidden,
+                moe.shared_intermediate_dim // world_size,
+                device,
+                buffers=shared_buffers,
+                allocate_w2_mx=allocate_w2_mx,
+                allocate_intermediate=allocate_intermediate,
+            )
+            reduced_shared_output = shared.output
         return cls(
             router_logits=make_routed((tokens, moe.num_experts), torch.float32),
             routes=RouterScratch.allocate(
@@ -341,6 +375,8 @@ class LatentMoEScratch:
             routed_output=make_routed((tokens, hidden), torch.bfloat16),
             shared=shared,
             reduced_shared_output=reduced_shared_output,
+            combined_ar_in=combined_ar_in,
+            combined_ar_out=combined_ar_out,
             tiered_local_ids=(
                 make_routed((tokens, moe.num_experts_per_tok), torch.int32) if allocate_tiered_scratch else None
             ),
@@ -355,16 +391,46 @@ class LatentMoEScratch:
     def rows(self, tokens: int) -> LatentMoEScratch:
         if type(tokens) is not int or not 0 < tokens <= self.router_logits.shape[0]:
             raise ValueError("LatentMoEScratch rows exceed allocated capacity")
+        shared_sub = self.shared.rows(tokens)
+        if self.combined_ar_in is not None:
+            assert self.combined_ar_out is not None
+            hidden = int(self.shared.output.shape[1])
+            latent_dim = int(self.expert_out.shape[1])
+            # Serialized graph variants never execute concurrently, so slicing
+            # from offset 0 preserves a contiguous gap-free [tokens, hidden + latent_dim]
+            # buffer without allocating extra storage.
+            sub_in: torch.Tensor | None = self.combined_ar_in[:tokens]
+            sub_out: torch.Tensor | None = self.combined_ar_out[:tokens]
+            flat_in = sub_in.view(-1)
+            flat_out = sub_out.view(-1)
+            split = tokens * hidden
+            shared_sub = UngatedMLPScratch(
+                shared_sub.projected,
+                shared_sub.intermediate,
+                flat_in[:split].view(tokens, hidden),
+                w2_mx=shared_sub.w2_mx,
+            )
+            expert_out = flat_in[split:].view(tokens, latent_dim)
+            reduced_shared_output = flat_out[:split].view(tokens, hidden)
+            reduced_expert_out = flat_out[split:].view(tokens, latent_dim)
+        else:
+            sub_in = None
+            sub_out = None
+            expert_out = self.expert_out[:tokens]
+            reduced_expert_out = self.reduced_expert_out[:tokens]
+            reduced_shared_output = self.reduced_shared_output[:tokens]
         return LatentMoEScratch(
             router_logits=self.router_logits[:tokens],
             routes=self.routes.rows(tokens),
             latent=self.latent[:tokens],
-            expert_out=self.expert_out[:tokens],
-            reduced_expert_out=self.reduced_expert_out[:tokens],
+            expert_out=expert_out,
+            reduced_expert_out=reduced_expert_out,
             normed_latent=self.normed_latent[:tokens],
             routed_output=self.routed_output[:tokens],
-            shared=self.shared.rows(tokens),
-            reduced_shared_output=self.reduced_shared_output[:tokens],
+            shared=shared_sub,
+            reduced_shared_output=reduced_shared_output,
+            combined_ar_in=sub_in,
+            combined_ar_out=sub_out,
             tiered_local_ids=None if self.tiered_local_ids is None else self.tiered_local_ids[:tokens],
             tiered_local_weights=None if self.tiered_local_weights is None else self.tiered_local_weights[:tokens],
             tiered_prefill_acc=None if self.tiered_prefill_acc is None else self.tiered_prefill_acc[:tokens],
@@ -382,12 +448,12 @@ class PreparedLatentMoE:
       ``gate [num_experts, dim]`` (FP32 logits) -> normalized sigmoid with
       score-space or logit-space ``router_biases`` (``top_k``, ``routed_scale``);
       ``routed_expert_down_proj [d_lat, dim]`` -> ``b12x.moe.fused_moe`` W4A8
-      ``clamped_relu2`` -> TP all-reduce (``d_lat``-wide when TP > 1)
+      ``clamped_relu2`` -> coalesced TP all-reduce with shared output (when TP > 1)
       -> ``routed_expert_norm`` RMSNorm(``d_lat``) -> ``routed_expert_up_proj [dim, d_lat]``.
 
     Shared path:
       ``PreparedUngatedMLP`` (``shared_intermediate_dim // tp``, MXFP8 or BF16,
-      ``clamped_relu2``) -> TP all-reduce (when TP > 1).
+      ``clamped_relu2``) -> coalesced TP all-reduce with routed latent (when TP > 1).
     """
 
     def __init__(
@@ -499,18 +565,6 @@ class PreparedLatentMoE:
             **tiered_kwargs,
         )
         self._is_tiered_experts = bool(getattr(self.experts, "_is_tiered_routed_experts", False))
-        self.routed_all_reduce = (
-            PreparedAllReduce(
-                scratch.expert_out,
-                scratch.reduced_expert_out,
-                runtime=runtime,
-                coordinator=coordinator,
-                session=session,
-                name=f"{name}.routed_all_reduce",
-            )
-            if has_tp
-            else None
-        )
         self.routed_norm = (
             PreparedTorchRMSNorm(
                 scratch.reduced_expert_out,
@@ -549,24 +603,52 @@ class PreparedLatentMoE:
             encoded=shared_encoded,
             w2_mx=scratch.shared.w2_mx,
         )
-        self.shared_all_reduce = (
-            PreparedAllReduce(
-                scratch.shared.output,
-                scratch.reduced_shared_output,
+        if has_tp:
+            combined_width = self.hidden + int(moe.expert_latent_dim)
+            combined_in = scratch.combined_ar_in
+            combined_out = scratch.combined_ar_out
+            if combined_in is None or combined_out is None:
+                raise ValueError(
+                    "PreparedLatentMoE with TP runtime requires LatentMoEScratch allocated with world_size > 1"
+                )
+            for label, buf in (("combined_ar_in", combined_in), ("combined_ar_out", combined_out)):
+                if (
+                    buf.shape != (self.tokens, combined_width)
+                    or buf.dtype != torch.bfloat16
+                    or buf.device != self.device
+                    or not buf.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"LatentMoEScratch.{label} must be contiguous BF16 "
+                        f"[{(self.tokens, combined_width)}] on {self.device}"
+                    )
+            shared_nbytes = self.tokens * self.hidden * torch.bfloat16.itemsize
+            if (
+                scratch.shared.output.data_ptr() != combined_in.data_ptr()
+                or scratch.expert_out.data_ptr() != combined_in.data_ptr() + shared_nbytes
+                or scratch.reduced_shared_output.data_ptr() != combined_out.data_ptr()
+                or scratch.reduced_expert_out.data_ptr() != combined_out.data_ptr() + shared_nbytes
+            ):
+                raise ValueError(
+                    "LatentMoEScratch shared and routed collective slices must partition combined_ar_in/out contiguously"
+                )
+            self.combined_all_reduce: PreparedAllReduce | None = PreparedAllReduce(
+                combined_in,
+                combined_out,
                 runtime=runtime,
                 coordinator=coordinator,
                 session=session,
-                name=f"{name}.shared_all_reduce",
+                name=f"{name}.combined_all_reduce",
             )
-            if has_tp
-            else None
-        )
+        else:
+            self.combined_all_reduce = None
         self._routed_functional = False
         self._shared_functional = False
+        self._combined_functional = False
 
     @property
-    def has_routed_collective(self) -> bool:
-        return self.routed_all_reduce is not None
+    def has_combined_collective(self) -> bool:
+        return self.combined_all_reduce is not None
 
     def functional(
         self,
@@ -582,16 +664,15 @@ class PreparedLatentMoE:
             self.router.functional(session=session)
             self.proj_down.functional(session=session)
             self.experts.functional(session=session)
-            if self.routed_all_reduce is not None:
-                self.routed_all_reduce.functional(session=session)
             if self.routed_norm is not None:
                 self.routed_norm.functional(session=session)
             self.proj_up.functional(session=session)
         if shared and not self._shared_functional:
             self._shared_functional = True
             self.shared_mlp.functional(session=session)
-            if self.shared_all_reduce is not None:
-                self.shared_all_reduce.functional(session=session)
+        if (routed or shared) and self.combined_all_reduce is not None and not self._combined_functional:
+            self._combined_functional = True
+            self.combined_all_reduce.functional(session=session)
         if self._routed_functional and self._shared_functional:
             self.scratch = None
         return self
@@ -659,16 +740,29 @@ class PreparedLatentMoE:
             return output
         return local
 
+    def finish_routed_reduced(
+        self,
+        reduced_latent: torch.Tensor,
+        *,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Normalize and up-project already-reduced routed latent outputs."""
+        normed = reduced_latent if self.routed_norm is None else self.routed_norm(reduced_latent)
+        return self.proj_up(normed) if output is None else self.proj_up(normed, output=output)
+
     def finish_routed(
         self,
         local_latent: torch.Tensor,
         *,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """All-reduce (if TP > 1), normalize, and up-project routed latent outputs."""
-        reduced = local_latent if self.routed_all_reduce is None else self.routed_all_reduce(local_latent)
-        normed = reduced if self.routed_norm is None else self.routed_norm(reduced)
-        return self.proj_up(normed) if output is None else self.proj_up(normed, output=output)
+        """Normalize and up-project routed latent outputs on single-rank execution."""
+        if self.combined_all_reduce is not None:
+            raise RuntimeError(
+                "PreparedLatentMoE with TP runtime coalesces shared and routed reductions; "
+                "use reduce_combined followed by finish_routed_reduced"
+            )
+        return self.finish_routed_reduced(local_latent, output=output)
 
     def run_routed(
         self,
@@ -677,9 +771,51 @@ class PreparedLatentMoE:
         num_valid_tokens: torch.Tensor | None = None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Execute the full routed branch (router -> latent down -> experts -> norm -> up)."""
+        """Execute the full routed branch on single-rank execution (router -> latent down -> experts -> norm -> up)."""
         local = self.run_routed_local(shortcut_source, num_valid_tokens=num_valid_tokens)
         return self.finish_routed(local, output=output)
+
+    def run_shared_local(
+        self,
+        ffn_source: torch.Tensor,
+        *,
+        encoded_bases=None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Execute rank-local shared expert MLP without collective reduction."""
+        return self.shared_mlp(ffn_source, encoded_bases=encoded_bases, output=output)
+
+    def reduce_combined(
+        self,
+        shared_local: torch.Tensor,
+        expert_local: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """All-reduce shared ``[M, dim]`` and routed latent ``[M, d_lat]`` partials in one collective."""
+        if self.combined_all_reduce is None:
+            return shared_local, expert_local
+        split = self.tokens * self.hidden
+        if (
+            self.scratch is not None
+            and self.scratch.combined_ar_in is not None
+            and shared_local is self.scratch.shared.output
+            and expert_local is self.scratch.expert_out
+        ):
+            # Pass the pre-sliced views as dependencies so Inductor orders the
+            # collective after both the main-stream shared MLP and the side-stream join.
+            combined_out = self.combined_all_reduce(
+                self.scratch.combined_ar_in,
+                dependencies=(shared_local, expert_local),
+            )
+        else:
+            combined_in = torch.cat(
+                (shared_local.reshape(-1), expert_local.reshape(-1)),
+                dim=0,
+            ).view(self.tokens, self.hidden + int(self.moe.expert_latent_dim))
+            combined_out = self.combined_all_reduce(combined_in)
+        flat_out = combined_out.view(-1)
+        reduced_shared = flat_out[:split].view(self.tokens, self.hidden)
+        reduced_expert = flat_out[split:].view(self.tokens, int(self.moe.expert_latent_dim))
+        return reduced_shared, reduced_expert
 
     def run_shared(
         self,
@@ -688,15 +824,13 @@ class PreparedLatentMoE:
         encoded_bases=None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Execute the post-mixer shared expert MLP and optional TP all-reduce."""
-        if self.shared_all_reduce is None:
-            return self.shared_mlp(ffn_source, encoded_bases=encoded_bases, output=output)
-        local = self.shared_mlp(ffn_source, encoded_bases=encoded_bases)
-        reduced = self.shared_all_reduce(local)
-        if output is not None and output is not reduced:
-            output.copy_(reduced)
-            return output
-        return reduced
+        """Execute the post-mixer shared expert MLP on single-rank execution."""
+        if self.combined_all_reduce is not None:
+            raise RuntimeError(
+                "PreparedLatentMoE with TP runtime coalesces shared and routed reductions; "
+                "use run_shared_local followed by reduce_combined"
+            )
+        return self.run_shared_local(ffn_source, encoded_bases=encoded_bases, output=output)
 
     def __call__(
         self,
@@ -707,6 +841,12 @@ class PreparedLatentMoE:
         shared_encoded_bases=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run both routed and shared branches serially and return ``(routed_out, shared_out)``."""
+        if self.combined_all_reduce is not None:
+            expert_local = self.run_routed_local(shortcut_source, num_valid_tokens=num_valid_tokens)
+            shared_local = self.run_shared_local(ffn_source, encoded_bases=shared_encoded_bases)
+            reduced_shared, reduced_expert = self.reduce_combined(shared_local, expert_local)
+            routed = self.finish_routed_reduced(reduced_expert)
+            return routed, reduced_shared
         routed = self.run_routed(shortcut_source, num_valid_tokens=num_valid_tokens)
         shared = self.run_shared(ffn_source, encoded_bases=shared_encoded_bases)
         return routed, shared
