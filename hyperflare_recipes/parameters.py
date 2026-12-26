@@ -1217,3 +1217,154 @@ class KvCacheDtypeParameters(ParameterGroup):
             state_row_bytes=costs.state_row_bytes - saved,
             page_bytes=costs.page_bytes - saved,
         )
+
+
+def kivi_bms_kv_block_bytes(
+    *,
+    kv_heads: int,
+    head_dim: int,
+    block_size: int = 64,
+    value_group_size: int | None = 64,
+    bms_mean_bits: int = 4,
+    enable_bms: bool = True,
+) -> int:
+    """Device bytes for one packed KIVI 3-bit + SealKV BMS KV block in one attention layer."""
+    if type(kv_heads) is not int or kv_heads <= 0:
+        raise ValueError(f"kv_heads must be a positive integer, got {kv_heads!r}")
+    if type(head_dim) is not int or head_dim <= 0 or head_dim % 8 != 0:
+        raise ValueError(f"head_dim must be a positive multiple of 8, got {head_dim!r}")
+    if type(block_size) is not int or block_size <= 0 or block_size % 8 != 0:
+        raise ValueError(f"block_size must be a positive multiple of 8, got {block_size!r}")
+    v_group = head_dim if value_group_size is None else value_group_size
+    if type(v_group) is not int or v_group <= 0 or v_group % 8 != 0 or head_dim % v_group != 0:
+        raise ValueError(f"value_group_size ({value_group_size!r}) must divide head_dim ({head_dim}) in multiples of 8")
+    if bms_mean_bits not in (4, 16):
+        raise ValueError(f"bms_mean_bits must be 4 or 16, got {bms_mean_bits!r}")
+    num_v_groups = head_dim // v_group
+    key_code_bytes = kv_heads * head_dim * (block_size // 8) * 3
+    value_code_bytes = kv_heads * block_size * (head_dim // 8) * 3
+    key_meta_bytes = kv_heads * head_dim * 2 * 2
+    value_meta_bytes = kv_heads * block_size * num_v_groups * 2 * 2
+    if not enable_bms:
+        bms_bytes = 0
+    elif bms_mean_bits == 4:
+        bms_bytes = 2 * (kv_heads * (head_dim // 2) + kv_heads * 2)
+    else:
+        bms_bytes = 2 * (kv_heads * head_dim * 2)
+    return key_code_bytes + key_meta_bytes + value_code_bytes + value_meta_bytes + bms_bytes
+
+
+@dataclass(frozen=True)
+class KiviBmsKvParameters(ParameterGroup):
+    """Packed KIVI 3-bit + SealKV Block-Mean Subtraction (BMS) KV cache controls."""
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+
+    enabled: bool = param(
+        False,
+        flag="--kivi-bms-kv",
+        manifest_key="kivi_bms_kv",
+        dict_key="kivi_bms_kv",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="enable packed 3-bit KIVI KV quantization with SealKV Block-Mean Subtraction (BMS)"
+             " for draft VRAM compression (~4.5-4.7x smaller than BF16)",
+        status_label=lambda v: "KIVI 3-bit + BMS KV" if v else None,
+    )
+    block_size: int = param(
+        64,
+        flag="--kivi-bms-block-size",
+        metavar="TOKENS",
+        value_type=int,
+        manifest_key="kivi_bms_block_size",
+        dict_key="kivi_bms_block_size",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="64",
+        help="sequence block length for SealKV BMS mean subtraction and per-channel key quantization",
+    )
+    residual_length: int = param(
+        64,
+        flag="--kivi-bms-residual-length",
+        metavar="TOKENS",
+        value_type=int,
+        manifest_key="kivi_bms_residual_length",
+        dict_key="kivi_bms_residual_length",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="64",
+        help="recent BF16 residual token window retained before flushing full blocks into packed 3-bit storage",
+    )
+    bms_mean_bits: int = param(
+        4,
+        flag="--kivi-bms-mean-bits",
+        metavar="BITS",
+        value_type=int,
+        choices=(4, 16),
+        manifest_key="kivi_bms_mean_bits",
+        dict_key="kivi_bms_mean_bits",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="4",
+        help="precision of per-channel BMS block-mean records (4-bit offset-binary with FP16 scale, or FP16)",
+    )
+    value_group_size: int | None = param(
+        64,
+        flag="--kivi-bms-value-group-size",
+        metavar="DIM",
+        value_type=int,
+        manifest_key="kivi_bms_value_group_size",
+        dict_key="kivi_bms_value_group_size",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="64",
+        help="per-token value quantization group size along head_dim (must divide head_dim in multiples of 8)",
+    )
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise TypeError("kivi_bms_kv enabled must be a boolean")
+        if type(self.block_size) is not int or self.block_size <= 0 or self.block_size % 8 != 0:
+            raise ValueError(f"kivi_bms_block_size must be a positive multiple of 8, got {self.block_size!r}")
+        if type(self.residual_length) is not int or self.residual_length < 0:
+            raise ValueError(f"kivi_bms_residual_length must be non-negative, got {self.residual_length!r}")
+        if self.bms_mean_bits not in (4, 16):
+            raise ValueError(f"kivi_bms_mean_bits must be 4 or 16, got {self.bms_mean_bits!r}")
+        if self.value_group_size is not None and (
+            type(self.value_group_size) is not int
+            or self.value_group_size <= 0
+            or self.value_group_size % 8 != 0
+        ):
+            raise ValueError(
+                f"kivi_bms_value_group_size must be None or a positive multiple of 8, got {self.value_group_size!r}"
+            )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled:
+            explicit = context.explicit_flags
+            for flag in (
+                "--kivi-bms-block-size",
+                "--kivi-bms-residual-length",
+                "--kivi-bms-mean-bits",
+                "--kivi-bms-value-group-size",
+            ):
+                if flag in explicit:
+                    raise UsageError(f"{flag} requires --kivi-bms-kv")
+            return
+        if context.recipe is not None and context.recipe.page_tokens is not None:
+            if context.recipe.page_tokens % self.block_size != 0:
+                raise UsageError(
+                    f"--kivi-bms-block-size {self.block_size} must divide"
+                    f" {context.alias} page_tokens ({context.recipe.page_tokens})"
+                )
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        args = ["--kivi-bms-kv"]
+        if self.block_size != 64:
+            args.extend(["--kivi-bms-block-size", str(self.block_size)])
+        if self.residual_length != 64:
+            args.extend(["--kivi-bms-residual-length", str(self.residual_length)])
+        if self.bms_mean_bits != 4:
+            args.extend(["--kivi-bms-mean-bits", str(self.bms_mean_bits)])
+        if self.value_group_size is not None and self.value_group_size != 64:
+            args.extend(["--kivi-bms-value-group-size", str(self.value_group_size)])
+        return args
