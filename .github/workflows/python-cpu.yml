@@ -326,6 +326,7 @@ jobs:
             tests/recipes/test_gemma4_functional.py \
             tests/recipes/test_gemma4_vision.py \
             tests/frontend/test_gemma4_images.py \
+            tests/recipes/test_gemma4_nvfp4.py \
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/nemotron_h/test_litetree_contracts.py \
             tests/recipes/nemotron_h/test_overlap_tuning.py \

@@ -342,6 +342,31 @@ def _collective_runtimes(
     return collective, prefill_collective, vocabulary_collective
 
 
+def validate_nvfp4_readers(model, shard, *, prefill_tokens, widths):
+    """Check the local GQA geometry of paged global layers against each b12x reader before allocating KV.
+
+    Sliding-window layers read FP8 circular continuation rings, so only full-context layers read NVFP4 pages.
+    """
+    from b12x.attention import paged_decode, paged_nvfp4
+
+    geometries = {
+        (model.layer_head_dim(i), model.local_kv_heads(i, shard))
+        for i in range(model.num_layers)
+        if not model.is_sliding(i)
+    }
+    for dim, kv_heads in sorted(geometries):
+        geometry = dict(num_q_heads=model.local_heads(shard), num_kv_heads=kv_heads,
+                        head_dim_qk=dim, head_dim_vo=dim, page_size=PAGE_TOKENS,
+                        window_left=-1, causal=True)
+        if prefill_tokens and not paged_nvfp4.supports(
+            kv_format="nvfp4_4o6k", max_q_per_req=prefill_tokens, **geometry
+        ):
+            raise ValueError(f"Gemma 4 requires b12x NVFP4 prefill/extend reads for D={dim}, {geometry}")
+        for width in widths:
+            if not paged_decode.supports(kv_dtype="nvfp4_4o6k", max_q_per_req=width, **geometry):
+                raise ValueError(f"Gemma 4 requires b12x NVFP4 decode/verify reads for D={dim}, width={width}, {geometry}")
+
+
 @with_autotune_effort
 @torch.no_grad()
 def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_storage=None):
@@ -356,21 +381,34 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         raise ValueError("Gemma 4 tensor-parallel preparation requires an established control group")
     device_id = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_id)
-    torch.cuda.set_device(device)
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
+    kv_cache_dtype = config.kv_cache_dtype
+    target_config = None
+    if kv_cache_dtype == "nvfp4" or (config.draft_checkpoint is not None and config.draft_source is None):
+        from .config import ModelConfig
+
+        target_config = ModelConfig.load(snapshot)
+    if kv_cache_dtype == "nvfp4":
+        assert target_config is not None
+        validate_nvfp4_readers(
+            target_config, shard,
+            prefill_tokens=max(config.prefill_chunk_size, config.mixed_max_tokens, config.packed_prefill_max_tokens),
+            widths=config.speculative_widths if config.draft_checkpoint is not None else (1,),
+        )
+        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+            raise ValueError("Gemma 4 --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
     draft_checkpoint = None
     if config.draft_checkpoint is not None:
         from hyperflare_recipes.components.draft_snapshot import (
             SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
             resolve_draft_snapshot,
         )
-        from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, ModelConfig
+        from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, DraftConfig
 
         if config.draft_source is not None:
             repo, rev = config.draft_source
         else:
-            repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
+            assert target_config is not None
+            repo, rev = ASSISTANT_REPOSITORIES[target_config.hidden]
         draft_checkpoint = resolve_draft_snapshot(
             config.draft_checkpoint,
             repository=repo,
@@ -382,6 +420,17 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             local_subdir=snapshot / DRAFT_DIRECTORY,
             expect_local_subdir=config.draft_is_embedded,
         ).resolve()
+        if kv_cache_dtype == "nvfp4":
+            assert target_config is not None
+            validate_nvfp4_readers(
+                DraftConfig.load(draft_checkpoint, target_config),
+                shard,
+                prefill_tokens=0,
+                widths=(1,),
+            )
+    torch.cuda.set_device(device)
+    with phase(progress, "Inspect checkpoint"):
+        manifest = inspect_indexed_checkpoint(snapshot)
     transient_weights = transient_storage_context(core_storage)
     with transient_weights:
         weights = ModelWeights.load(
@@ -403,6 +452,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         if config.prefill_chunk_size < needed:
             raise ValueError(f"Gemma 4 images need a prefill chunk of at least {needed} tokens")
     drafting = weights.draft is not None
+    if kv_cache_dtype != "fp8":
+        weights = replace(weights, config=replace(weights.config, kv_cache_dtype=kv_cache_dtype))
     release_unused()
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
@@ -1042,8 +1093,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         pages=pages,
         page_bytes=bytes_per_page,
         page_tokens=PAGE_TOKENS,
+        kv_dtype={"nvfp4": "nvfp4_4o6k", "bf16": "bfloat16", "fp8": "float8_e4m3fn"}[kv_cache_dtype],
         kv_bytes=pages * bytes_per_page,
-        kv_dtype="bfloat16" if kv_dtype == torch.bfloat16 else "float8_e4m3fn",
         completion_output_bytes=completion.nbytes,
         operator_scratch_bytes=arena.nbytes,
         graphs=len(graphs),

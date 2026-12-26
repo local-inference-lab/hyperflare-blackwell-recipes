@@ -33,6 +33,14 @@
   directory). Default target-token capacity derives from
   `max(padded_concurrency, draft_tokens + 1)` (6 rows at default concurrency 4:
   5 drafts at batch 1, 1 at batch 2, width-one at batch 4).
+- **KV storage:** FP8 by default, independent of checkpoint weight precision.
+  `--kv-cache-dtype nvfp4` selects SM120/SM121 block-16 `nvfp4_4o6k` for
+  paged global KV pages and their saved partial pages; circular sliding-window
+  rings stay FP8. Each 16 values use eight data bytes and one scale byte, so a
+  fixed page budget holds up to 16/9 as many tokens before whole-page
+  rounding. Preparation requires b12x prefill and decode/verify readers for
+  512-wide global heads (target and Assistant draft) and rejects unsupported
+  shapes before loading weights. NVFP4 execution requires GPU qualification.
 - **Templates:** Always fetches Google's canonical templates by hidden size
   rather than publisher-bundled templates (see
   [sampling and frontend assets](../model-development.md#sampling-and-frontend-assets)).
@@ -40,8 +48,8 @@
   history in fixed-size per-continuation circular rings (`405 MiB`/row in FP8
   E4M3 or `810 MiB`/row in BF16 on 31B TP1), keeping paged KV storage
   global-only (`5 MiB`/page in FP8 E4M3 or `10 MiB`/page in BF16 on 31B TP1).
-  `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default) or native 16-bit
-  BF16 KV storage, avoiding FP8 KV quantization error at 2× KV byte cost and
+  `--kv-cache-dtype` defaults to FP8 E4M3. In addition to the NVFP4 mode above,
+  `bf16` selects native 16-bit BF16, avoiding FP8 KV quantization error at 2× KV byte cost and
   reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
   (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
   `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).

@@ -89,8 +89,16 @@ def test_nvfp4_state_validation_rejects_invalid_inputs():
         validate_kv_cache_dtype("int4")
     with pytest.raises(ValueError, match="page_tokens=128"):
         list(nvfp4_kv_page_specs("layer0", page_tokens=64, kv_heads=8, head_dim=128))
-    with pytest.raises(ValueError, match="head_dim=128"):
-        list(nvfp4_kv_page_specs("layer0", page_tokens=128, kv_heads=8, head_dim=256))
+    for head_dim in (128, 256, 512):
+        specs = list(nvfp4_kv_page_specs("layer0", page_tokens=128, kv_heads=2, head_dim=head_dim))
+        assert [shape[0] for _, shape in specs] == [
+            128 * 2 * (head_dim // 2),
+            128 * 2 * (head_dim // 16),
+            128 * 2 * (head_dim // 2),
+            128 * 2 * (head_dim // 16),
+        ]
+    with pytest.raises(ValueError, match="head_dim in"):
+        list(nvfp4_kv_page_specs("layer0", page_tokens=128, kv_heads=8, head_dim=192))
     with pytest.raises(ValueError, match="kv_heads"):
         list(nvfp4_kv_page_specs("layer0", page_tokens=128, kv_heads=0, head_dim=128))
 
@@ -633,3 +641,49 @@ def test_inkling2_small_and_mini_nvfp4_pool_identity_and_codec_layout():
             devices=(0,),
             parameters=replace(MINI_RECIPE.parameters, kv_cache_dtype=KvCacheDtypeParameters(dtype="int4")),
         )
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("softmax_scale", [None, 1.0])
+def test_nvfp4_softmax_scale_forwarding_omits_none_and_forwards_explicit(monkeypatch, decode, softmax_scale):
+    from types import SimpleNamespace
+    import hyperflare_recipes.components.paged_attention as pa
+
+    bound_kwargs = []
+    fake_plan = SimpleNamespace(handle=123, workspace_bytes=0, scratch_specs=lambda: [])
+
+    class _FakeBackend:
+        def supports(self, **kwargs):
+            return True
+
+        def bind(self, plan, **kwargs):
+            bound_kwargs.append(dict(kwargs))
+            return ("bound", plan, kwargs)
+
+        def run(self, bound):
+            return None
+
+    fake_backend = _FakeBackend()
+    monkeypatch.setattr(pa, "paged_decode", fake_backend)
+    monkeypatch.setattr(pa, "paged_nvfp4", fake_backend)
+    monkeypatch.setattr(pa, "plan_from_handle", lambda handle: fake_plan)
+
+    q = torch.empty((2, 8, 128), dtype=torch.bfloat16)
+    key = torch.empty((2, 128, 2, 64), dtype=torch.uint8)
+    val = torch.empty((2, 128, 2, 64), dtype=torch.uint8)
+    ks = torch.empty((2, 128, 2, 8), dtype=torch.uint8)
+    vs = torch.empty((2, 128, 2, 8), dtype=torch.uint8)
+    pages = torch.zeros((2, 2), dtype=torch.int32)
+    lengths = torch.ones((2,), dtype=torch.int32)
+    cu = torch.tensor([0, 1, 2], dtype=torch.int32)
+    out = torch.empty_like(q)
+
+    pa._attend_nvfp4(
+        q, key, ks, val, vs, pages, lengths, cu, None, out, [],
+        123, decode, None, None, None, softmax_scale,
+    )
+    assert len(bound_kwargs) == 1
+    if softmax_scale is None:
+        assert "softmax_scale" not in bound_kwargs[0]
+    else:
+        assert bound_kwargs[0]["softmax_scale"] == softmax_scale

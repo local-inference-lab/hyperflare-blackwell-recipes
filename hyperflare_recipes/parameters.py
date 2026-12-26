@@ -1146,6 +1146,8 @@ class KvCacheDtypeParameters(ParameterGroup):
     nvfp4_global_page_bytes: tuple[tuple[int, int], ...] = ()
     # Picklable callback mapping (fp8_costs, ParameterContext) -> (bf16_state_row_bytes, bf16_page_bytes).
     bf16_rank_costs_fn: Callable[[Any, ParameterContext], tuple[int, int]] | None = None
+    # When True, every paged KV plane (and each saved partial page) is quantized to nvfp4_4o6k.
+    all_pages: bool = False
 
     def __post_init__(self):
         if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
@@ -1201,7 +1203,7 @@ class KvCacheDtypeParameters(ParameterGroup):
                 f"--kv-cache-dtype nvfp4 requires 128-token KV pages"
                 f" ({context.alias} uses {context.recipe.page_tokens})"
             )
-        if context.world_size is not None:
+        if not self.all_pages and context.world_size is not None:
             self._global_fp8_page_bytes(context)
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
@@ -1209,9 +1211,18 @@ class KvCacheDtypeParameters(ParameterGroup):
         if self.dtype == "bf16":
             bf16_row, bf16_page = self._bf16_costs_for(costs, context)
             return replace(costs, state_row_bytes=bf16_row, page_bytes=bf16_page)
-        if self.dtype != "nvfp4" or context.world_size is None:
+        if self.dtype != "nvfp4":
             return costs
-        saved = self._global_fp8_page_bytes(context) * 7 // 16
+        if self.all_pages:
+            if costs.page_bytes % 16:
+                raise UsageError(
+                    f"--kv-cache-dtype nvfp4 requires 16-aligned page_bytes, got {costs.page_bytes}"
+                )
+            saved = costs.page_bytes * 7 // 16
+        else:
+            if context.world_size is None:
+                return costs
+            saved = self._global_fp8_page_bytes(context) * 7 // 16
         return replace(
             costs,
             state_row_bytes=costs.state_row_bytes - saved,

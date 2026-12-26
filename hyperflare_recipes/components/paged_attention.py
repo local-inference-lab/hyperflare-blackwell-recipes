@@ -76,37 +76,41 @@ def _attend_nvfp4(q: torch.Tensor, key: torch.Tensor, k_scales: torch.Tensor,
                   relative_bias: torch.Tensor | None,
                   relative_bias_factors: torch.Tensor | None,
                   relative_bias_projection: torch.Tensor | None,
+                  softmax_scale: float | None = None,
                   tree_mask: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
+    bind_kwargs = dict(
+        q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
+        page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu,
+        attention_sink_bias=sink, output=output, scratch=scratch,
+    )
+    if softmax_scale is not None:
+        bind_kwargs["softmax_scale"] = softmax_scale
     if decode:
         extra = {"tree_mask": tree_mask} if tree_mask is not None else {}
         paged_decode.run(paged_decode.bind(
-            plan, q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
-            page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu,
-            attention_sink_bias=sink, output=output, scratch=scratch,
-            relative_attention_bias=relative_bias, **extra,
+            plan, relative_attention_bias=relative_bias, **bind_kwargs, **extra,
         ))
     else:
         paged_nvfp4.run(paged_nvfp4.bind(
-            plan, q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
-            page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu,
-            attention_sink_bias=sink, output=output, scratch=scratch,
+            plan,
             relative_bias_factors=relative_bias_factors,
             relative_bias_projection=relative_bias_projection,
+            **bind_kwargs,
         ))
 
 
 @_attend_nvfp4.register_fake
 def _fake_attend_nvfp4(q, key, k_scales, value, v_scales, pages, lengths, cu, sink, output, scratch,
                        handle, decode, relative_bias, relative_bias_factors, relative_bias_projection,
-                       tree_mask=None):
+                       softmax_scale=None, tree_mask=None):
     pass
 
 
 class PreparedPagedAttention:
     def __init__(self, q, key, value, pages, lengths, cu, output, *, sink=None, mode,
                  window=-1, width=1, causal=True, k_descale=None, v_descale=None,
-                 k_scales=None, v_scales=None,
+                 k_scales=None, v_scales=None, nvfp4_softmax_scale=None,
                  selected_blocks=None, session, workspace, name, schedules=None, tuning_page_count=None, output_gate=None,
                  caller_owned_placeholders=False, relative_bias=None, relative_bias_factors=None,
                  relative_bias_projection=None, tail_key=None, tail_value=None, tree_mask=None):
@@ -114,6 +118,8 @@ class PreparedPagedAttention:
             raise ValueError("nvfp4_4o6k paged attention requires both k_scales and v_scales")
         self.nvfp4 = k_scales is not None
         self.nvfp4_prefill = False
+        if nvfp4_softmax_scale is not None and not self.nvfp4:
+            raise ValueError("nvfp4_softmax_scale requires NVFP4 cache planes")
         if (tail_key is None) != (tail_value is None):
             raise ValueError("private tail key and value must be supplied together")
         tail_pages = 0
@@ -237,6 +243,8 @@ class PreparedPagedAttention:
             self.arguments = dict(q=q, k_cache=key, k_scales=k_scales, v_cache=value, v_scales=v_scales,
                 page_table=pages, cache_seqlens=lengths, cu_seqlens_q=cu, output=output,
                 attention_sink_bias=sink)
+            if nvfp4_softmax_scale is not None:
+                self.arguments["softmax_scale"] = nvfp4_softmax_scale
             if self.decode:
                 self.arguments["relative_attention_bias"] = relative_bias
             else:
@@ -455,7 +463,7 @@ class PreparedPagedAttention:
                 a["attention_sink_bias"], a["output"], self.scratch,
                 self.plan.handle, self.decode,
                 a.get("relative_attention_bias"), a.get("relative_bias_factors"), a.get("relative_bias_projection"),
-                a.get("tree_mask"))
+                a.get("softmax_scale"), a.get("tree_mask"))
             return a["output"]
         if self.compact_decode is not None:
             source, destination, cu, selected = self.compact_decode
@@ -584,7 +592,7 @@ class _FunctionalPagedAttention:
                 optional_operands["relative_attention_bias"],
                 optional_operands["relative_bias_factors"],
                 optional_operands["relative_bias_projection"],
-                optional_operands["tree_mask"])
+                a.get("softmax_scale"), optional_operands["tree_mask"])
             return output
         selected = self.selected_blocks if selected_blocks is None else selected_blocks
         if self.compact_decode is not None:

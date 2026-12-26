@@ -212,7 +212,8 @@ class Gemma4Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
-        supported_dtypes=("fp8", "bf16"),
+        supported_dtypes=("fp8", "bf16", "nvfp4"),
+        all_pages=True,
         bf16_rank_costs_fn=_gemma4_bf16_rank_costs,
     )
 

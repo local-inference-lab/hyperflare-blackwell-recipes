@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
@@ -7,7 +8,10 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from hyperflare_recipes.components.paged_state import PagedStateStorage
+from hyperflare_recipes.components.paged_state import (
+    PagedStateStorage,
+    nvfp4_kv_page_specs,
+)
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.state import StateLayout
 
@@ -15,6 +19,7 @@ from .config import PAGE_TOKENS
 
 _KV_NAME_TO_DTYPE = {
     "fp8": torch.float8_e4m3fn,
+    "nvfp4": torch.float8_e4m3fn,  # Sliding rings stay FP8; only global pages are packed.
     "bf16": torch.bfloat16,
 }
 
@@ -27,7 +32,7 @@ def resolve_kv_dtype(kv_dtype: torch.dtype | str = torch.float8_e4m3fn) -> torch
             return mapped
     elif kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
         return kv_dtype
-    raise ValueError(f"Gemma 4 KV cache dtype must be fp8 or bf16, got {kv_dtype!r}")
+    raise ValueError(f"Gemma 4 unsupported kv_cache_dtype: {kv_dtype!r}; expected fp8, bf16 or nvfp4")
 
 
 def page_specs(
@@ -43,6 +48,11 @@ def page_specs(
             continue
         kv_heads = config.local_kv_heads(index, shard)
         dim = config.layer_head_dim(index)
+        if config.kv_cache_dtype == "nvfp4":
+            yield from nvfp4_kv_page_specs(
+                f"layer{index}", page_tokens=PAGE_TOKENS, kv_heads=kv_heads, head_dim=dim
+            )
+            continue
         key_size = PAGE_TOKENS * kv_heads * dim * elem_bytes
         half_value_size = PAGE_TOKENS * kv_heads * (dim // 2) * elem_bytes
         yield f"layer{index}.key", (key_size,)
@@ -86,6 +96,7 @@ def continuation_layout(
 @dataclass(frozen=True)
 class ContinuationPool(PagedStateStorage):
     kv_dtype: torch.dtype = torch.float8_e4m3fn
+    kv_cache_dtype: str = "fp8"
 
     @classmethod
     def for_model(
@@ -110,7 +121,11 @@ class ContinuationPool(PagedStateStorage):
                 **kwargs,
             ),
             kv_dtype=dtype,
+            kv_cache_dtype=config.kv_cache_dtype,
         )
+
+    def has_packed_kv(self, layer, config):
+        return f"layer{config.kv_source_layer(layer)}.key_scales" in self.pages
 
     def attention(self, layer, config, shard: TensorParallelShard = TensorParallelShard(0, 1)):
         donor = config.kv_source_layer(layer)
@@ -122,6 +137,10 @@ class ContinuationPool(PagedStateStorage):
         kv_dtype = self.kv_dtype
         kv_heads = config.local_kv_heads(layer, shard)
         dim = config.layer_head_dim(layer)
+        if self.has_packed_kv(layer, config):
+            return self.nvfp4_kv_views(
+                f"layer{donor}", page_tokens=PAGE_TOKENS, kv_heads=kv_heads, head_dim=dim
+            )
         key_shape = (-1, PAGE_TOKENS, kv_heads, dim)
         value_shape = (-1, PAGE_TOKENS, kv_heads, dim // 2)
         return (

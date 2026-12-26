@@ -526,6 +526,7 @@ def test_prepared_global_bf16_attention_constructor_wires_wide_decode_and_split_
     }
     pool = SimpleNamespace(
         kv_dtype=torch.bfloat16,
+        has_packed_kv=lambda layer, config: False,
         memory_capacity=torch.tensor([0, 4]),
         attention=lambda layer, cfg, shard=None: (
             torch.zeros(4, 16, 1, 8, dtype=torch.bfloat16),

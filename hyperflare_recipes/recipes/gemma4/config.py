@@ -351,6 +351,8 @@ class ModelConfig:
     draft: DraftConfig | None = None
     vision_config: dict | None = None
 
+    kv_cache_dtype: str = "fp8"
+
     @classmethod
     def load(cls, snapshot):
         return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))

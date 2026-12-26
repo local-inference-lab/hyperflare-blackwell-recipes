@@ -13,6 +13,7 @@ from ignition.components.state import StateStorage
 KV_CACHE_DTYPES = ("fp8", "nvfp4")
 NVFP4_PAGE_TOKENS = 128
 NVFP4_HEAD_DIM = 128
+NVFP4_HEAD_DIMS = (128, 256, 512)
 NVFP4_BLOCK_SIZE = 16
 
 
@@ -27,8 +28,8 @@ def nvfp4_kv_page_specs(prefix: str, *, page_tokens: int, kv_heads: int, head_di
     """Yield the four byte-plane page specs of one block-16 ``nvfp4_4o6k`` KV layer."""
     if page_tokens != NVFP4_PAGE_TOKENS:
         raise ValueError(f"nvfp4_4o6k paged KV requires page_tokens={NVFP4_PAGE_TOKENS}, got {page_tokens}")
-    if head_dim != NVFP4_HEAD_DIM:
-        raise ValueError(f"nvfp4_4o6k paged KV requires head_dim={NVFP4_HEAD_DIM}, got {head_dim}")
+    if head_dim not in NVFP4_HEAD_DIMS:
+        raise ValueError(f"nvfp4_4o6k paged KV requires head_dim in {NVFP4_HEAD_DIMS}, got {head_dim}")
     if type(kv_heads) is not int or kv_heads <= 0:
         raise ValueError(f"nvfp4_4o6k paged KV requires positive integer kv_heads, got {kv_heads!r}")
     data_bytes = page_tokens * kv_heads * (head_dim // 2)
@@ -114,9 +115,9 @@ class PagedStateStorage(StateStorage):
         self, prefix: str, *, page_tokens: int, kv_heads: int, head_dim: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(k_cache, k_scales, v_cache, v_scales)`` token-major uint8 views of one layer."""
-        if page_tokens != NVFP4_PAGE_TOKENS or head_dim != NVFP4_HEAD_DIM:
+        if page_tokens != NVFP4_PAGE_TOKENS or head_dim not in NVFP4_HEAD_DIMS:
             raise ValueError(
-                f"nvfp4_4o6k paged KV requires page_tokens={NVFP4_PAGE_TOKENS} and head_dim={NVFP4_HEAD_DIM}"
+                f"nvfp4_4o6k paged KV requires page_tokens={NVFP4_PAGE_TOKENS} and head_dim in {NVFP4_HEAD_DIMS}"
             )
         data_shape = (-1, page_tokens, kv_heads, head_dim // 2)
         scale_shape = (-1, page_tokens, kv_heads, head_dim // NVFP4_BLOCK_SIZE)

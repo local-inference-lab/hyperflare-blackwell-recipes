@@ -1409,9 +1409,8 @@ def test_bf16_kv_cli_parse_args():
     bf16_params = preparation.resolve_parameters(resolved_31b, bf16_args)
     assert bf16_params.kv_cache_dtype.dtype == "bf16"
 
-    with pytest.raises(SystemExit) as bad_31b:
-        parse_args(["export", "gemma-4-31b", "--kv-cache-dtype", "nvfp4"], recipes=official_recipes())
-    assert bad_31b.value.code == 2
+    packed_args = parse_args(["export", "gemma-4-31b", "--kv-cache-dtype", "nvfp4"], recipes=official_recipes())
+    assert preparation.resolve_parameters(resolved_31b, packed_args).kv_cache_dtype.dtype == "nvfp4"
 
     with pytest.raises(SystemExit) as bad_nvfp4_only:
         parse_args(["export", "nemotron-bolt-24gb", "--kv-cache-dtype", "bf16"], recipes=official_recipes())
@@ -1423,15 +1422,15 @@ def test_preparation_config_validates_kv_cache_dtype_eagerly():
     from hyperflare_recipes.recipes.gemma4 import bootstrap
     from hyperflare_recipes.recipes.gemma4.pool import resolve_kv_dtype
 
-    for bad in ("nvfp4", "int4", "bfloat16", "float8_e4m3fn"):
+    for bad in ("int4", "bfloat16", "float8_e4m3fn"):
         bad_params = replace(
             RECIPE.parameters,
             kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype=bad),
         )
-        with pytest.raises(ValueError, match="Gemma 4 KV cache dtype must be fp8 or bf16"):
+        with pytest.raises(ValueError, match="Gemma 4 unsupported kv_cache_dtype"):
             bootstrap.PreparationConfig(parameters=bad_params)
 
-    for good in ("fp8", "bf16"):
+    for good in ("fp8", "bf16", "nvfp4"):
         good_params = replace(
             RECIPE.parameters,
             speculation=None,
