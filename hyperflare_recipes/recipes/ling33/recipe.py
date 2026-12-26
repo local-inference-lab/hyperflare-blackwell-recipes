@@ -46,6 +46,8 @@ _HEADS = 64
 _HEAD_DIM = 128
 _KDA_LAYERS = 63
 _MLA_LAYERS = 9
+_MOE_LAYERS = 68  # 72 layers minus first_k_dense_replace (4)
+_NUM_EXPERTS = 512
 _CONV_HISTORY = 3
 _PAGE_LAYER_BYTES = (
     _PAGE_RECORDS * _LATENT_RECORD_BYTES + _INDEX_POOLS_PER_PAGE * _INDEX_RECORD_BYTES
@@ -59,13 +61,29 @@ _STORED_BYTES = 566_654_500_960
 #   - model.word_embeddings.weight (BF16; lm_head is vocabulary-sharded)
 #   - 9 CSA indexers (BF16)
 #   - 9 MLA q_a_proj (FP8) + kv_a_proj_with_mqa (FP8, padded 576->640)
+#   - 68 MoE routers: gate.weight stored BF16 [512, 4096] and promoted to FP32 at
+#     load time (router_dtype="fp32"), plus gate.expert_bias stored/loaded FP32 [512]
 _EMBEDDING_BYTES = _VOCAB_SIZE * _HIDDEN_SIZE * 2
 _INDEXER_LAYER_BYTES = 2 * (
     4096 * 1536 + 128 * 4096 + 128 * 4096 + 32 * 4096 + 4 * 128 + 2 * 128
 )
 _MLA_QA_KVA_LAYER_BYTES = 1536 * 4096 + 640 * 4096
-_REPLICATED_TEXT_BYTES = _EMBEDDING_BYTES + _MLA_LAYERS * (
-    _INDEXER_LAYER_BYTES + _MLA_QA_KVA_LAYER_BYTES
+_ROUTER_STORED_BYTES = _MOE_LAYERS * (
+    _NUM_EXPERTS * _HIDDEN_SIZE * 2 + _NUM_EXPERTS * 4
+)
+_ROUTER_DEVICE_BYTES = _MOE_LAYERS * (
+    _NUM_EXPERTS * _HIDDEN_SIZE * 4 + _NUM_EXPERTS * 4
+)
+_ROUTER_PROMOTION_BYTES = _ROUTER_DEVICE_BYTES - _ROUTER_STORED_BYTES
+_REPLICATED_STORED_BYTES = (
+    _EMBEDDING_BYTES
+    + _MLA_LAYERS * (_INDEXER_LAYER_BYTES + _MLA_QA_KVA_LAYER_BYTES)
+    + _ROUTER_STORED_BYTES
+)
+_REPLICATED_TEXT_BYTES = (
+    _EMBEDDING_BYTES
+    + _MLA_LAYERS * (_INDEXER_LAYER_BYTES + _MLA_QA_KVA_LAYER_BYTES)
+    + _ROUTER_DEVICE_BYTES
 )
 
 # Planning allowance for graph storage, collectives, scratch, and CUDA context per rank.
@@ -203,10 +221,11 @@ class Ling33Parameters(RecipeParameters):
         self, weights_bytes: int, context: ParameterContext
     ) -> int:
         if context.world_size is None or context.world_size <= 1:
-            return weights_bytes
+            return weights_bytes + _ROUTER_PROMOTION_BYTES
         return (
             weights_bytes
-            + ((context.world_size - 1) * _REPLICATED_TEXT_BYTES) // context.world_size
+            + _REPLICATED_TEXT_BYTES
+            - _REPLICATED_STORED_BYTES // context.world_size
         )
 
     def validate(self, context: ParameterContext) -> None:

@@ -1712,3 +1712,38 @@ def test_dedupe_close_resources_filters_non_closeable_objects():
     a = _Closeable()
     b = object()
     assert _dedupe_close_resources(None, b, a, a) == (a,)
+
+
+def test_adjust_weights_bytes_accounts_for_68_replicated_fp32_moe_routers():
+    """Verify Round-6 Should-Fix #1: 68 replicated FP32 MoE routers + BF16->FP32 promotion are budgeted per rank."""
+    from ignition.parameters import ParameterContext
+
+    from hyperflare_recipes.recipes.ling33 import recipe as rec
+
+    expected_router_stored = 68 * (512 * 4096 * 2 + 512 * 4)
+    expected_router_device = 68 * (512 * 4096 * 4 + 512 * 4)
+    assert rec._ROUTER_STORED_BYTES == expected_router_stored
+    assert rec._ROUTER_DEVICE_BYTES == expected_router_device
+    assert rec._ROUTER_PROMOTION_BYTES == 68 * 512 * 4096 * 2
+
+    params = rec.Ling33Parameters()
+    sharded_stored = rec._STORED_BYTES - rec._REPLICATED_STORED_BYTES
+    for world_size in (4, 8, 16):
+        ctx = ParameterContext(
+            checkpoint=rec.RECIPE.checkpoints[0],
+            world_size=world_size,
+            gpus=(),
+        )
+        base = rec._STORED_BYTES // world_size
+        adjusted = params.adjust_weights_bytes(base, ctx)
+        expected = (
+            base
+            + rec._REPLICATED_TEXT_BYTES
+            - rec._REPLICATED_STORED_BYTES // world_size
+        )
+        assert adjusted == expected
+        # Exact sharded slice + full replicated device weights (including 544.13 MiB FP32 routers)
+        assert (
+            abs(adjusted - (sharded_stored // world_size + rec._REPLICATED_TEXT_BYTES))
+            <= 1
+        )
