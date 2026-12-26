@@ -1086,17 +1086,27 @@ class DirectWeightLoader:
         return quantized_layers(raw) if raw.get("quantization_config") is not None else {}
 
     def _resolve_scale_name(self, prefix: str, scale_name: str) -> str:
+        """Resolve the default ``"weight_scale"`` sentinel from checkpoint metadata when present.
+
+        Explicit non-default ``scale_name`` values pass through unchanged; ``"weight_scale"``
+        remains the auto-resolve sentinel so ``load_mxfp8_experts`` keeps its pinned default
+        signature while still resolving ``weight_scale_inv`` on ``quant_method="mxfp8"`` checkpoints.
+        """
         if scale_name != "weight_scale":
             return scale_name
         if "quantization" in self.__dict__ or getattr(self.manifest, "metadata_path", None) is not None:
             return weight_scale_name(self.quantization, prefix)
         return scale_name
 
-    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False, retain_scale_rows=True):
         """Load one projection using its checkpoint quantization declaration."""
         self._require_open()
-        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns,
-                                      **({"temporary": True} if temporary else {}))
+        options = {}
+        if temporary:
+            options["temporary"] = True
+        if not retain_scale_rows:
+            options["retain_scale_rows"] = False
+        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns, **options)
 
     def linear_format(self, prefix):
         """Require quantization metadata for packed weights and plain storage otherwise."""
@@ -1615,7 +1625,7 @@ class DirectWeightLoader:
 
     def load_linear_group(
         self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
-        row_alignment: int = 1, temporary=False,
+        row_alignment: int = 1, temporary=False, retain_scale_rows: bool = True,
     ):
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
@@ -1751,7 +1761,7 @@ class DirectWeightLoader:
         stored_columns = (columns + 255) // 256 * 256 if fp4 else columns
         values = (torch.zeros if not fp4 and stored_columns % 128 else zeros)(
             (padded_rows, stored_columns // pack), dtype=dtype, device=self.device)
-        scales = (torch.empty if fp4 or stored_columns % 128 else empty)(
+        scales = (torch.empty if fp4 or stored_columns % 128 or not retain_scale_rows else empty)(
             (padded_rows, stored_columns // 32), dtype=torch.uint8, device=self.device).fill_(127)
         offset = 0
         for weight, scale in zip(weights, block_scales, strict=True):
@@ -1765,7 +1775,10 @@ class DirectWeightLoader:
 
             return replace(pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="mxfp4", allocate=allocate),
                            in_features=columns)
-        return pack_weight(values, scales, recipe="mxfp8", allocate=allocate)
+        options = {"allocate": allocate}
+        if not retain_scale_rows:
+            options["retain_scale_rows"] = False
+        return pack_weight(values, scales, recipe="mxfp8", **options)
 
     def load_block_quant_experts(self, prefixes, *, hidden_size, intermediate_size,
                                  intermediate_range=None, projection_names=("up_proj", "down_proj"),

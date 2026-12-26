@@ -674,3 +674,139 @@ def test_mixed_nvfp4_group_preserves_unequal_calibration(tmp_path, difference):
         assert torch.equal(part.values.cpu(), tensors[name + ".weight"])
         assert torch.equal(part.global_scale.cpu(), tensors[name + ".weight_scale_2"])
         assert torch.equal(part.activation_global_scale.cpu(), tensors[name + ".input_scale"].reciprocal())
+
+
+@torch.no_grad()
+def test_native_mxfp8_weight_scale_inv_linear_and_experts_cuda(tmp_path):
+    """Native HF quant_method='mxfp8' with weight_scale_inv loads linears (retain_scale_rows=False/True) and experts."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.linear import QuantizedProjection
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.parameters import mxfp8_linear_bytes
+    from hyperflare_recipes.reference.qwen38_quant import quantize_mxfp8_activation
+    from ignition.preparation.persistent import allocated_tensor_bytes
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    gen = torch.Generator().manual_seed(749)
+    tensors: dict[str, torch.Tensor] = {}
+
+    # Two linear projections with weight_scale_inv (concatenated 256 x 256) + one excluded BF16 projection.
+    proj_a_data, proj_a_ref = packed(128, 256, "mxfp8", gen)
+    proj_b_data, proj_b_ref = packed(128, 256, "mxfp8", gen)
+    for prefix, data in (("proj_a", proj_a_data), ("proj_b", proj_b_data)):
+        tensors[f"{prefix}.weight"] = data["weight"]
+        tensors[f"{prefix}.weight_scale_inv"] = data["weight_scale"]
+    plain_ref = (torch.randn((64, 256), generator=gen) * 0.25).to(torch.bfloat16)
+    tensors["plain_proj.weight"] = plain_ref
+
+    # Two routed MXFP8 experts using weight_scale_inv.
+    expert_refs: list[list[torch.Tensor]] = []
+    for expert in range(2):
+        ref_parts = []
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            data, logical = packed(256, 256, "mxfp8", gen)
+            tensors[f"experts.{expert}.{proj}.weight"] = data["weight"]
+            tensors[f"experts.{expert}.{proj}.weight_scale_inv"] = data["weight_scale"]
+            ref_parts.append(logical)
+        expert_refs.append(ref_parts)
+
+    save_file(tensors, str(tmp_path / "weights.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.numel() * t.element_size() for t in tensors.values())},
+        "weight_map": {name: "weights.safetensors" for name in tensors},
+    }))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "quant_method": "mxfp8",
+            "scale_fmt": "ue8m0",
+            "weight_block_size": [1, 32],
+            "modules_to_not_convert": ["plain_proj"],
+        },
+    }))
+    manifest = inspect_indexed_checkpoint(tmp_path)
+
+    device = torch.device("cuda:0")
+    with DirectWeightLoader(manifest, device) as loader:
+        assert loader.linear_format("plain_proj") == "bfloat16"
+        assert loader.linear_format("proj_a") == "mxfp8"
+        plain = loader.load_linear("plain_proj")
+        assert torch.equal(plain.cpu(), plain_ref)
+
+        before_keep = allocated_tensor_bytes(device)
+        packed_keep = loader.load_linear_group(("proj_a", "proj_b"), retain_scale_rows=True)
+        keep_bytes = allocated_tensor_bytes(device) - before_keep
+
+        before_drop = allocated_tensor_bytes(device)
+        packed_drop = loader.load_linear_group(("proj_a", "proj_b"), retain_scale_rows=False)
+        drop_bytes = allocated_tensor_bytes(device) - before_drop
+
+        experts = loader.load_mxfp8_experts(
+            ("experts.0", "experts.1"),
+            hidden_size=256,
+            intermediate_size=256,
+            intermediate_range=(128, 256),
+        )
+        assert loader._session.torch_copy_bytes == 0
+
+    assert packed_keep.weight.scale_rows is not None
+    assert packed_drop.weight.scale_rows is None
+    assert keep_bytes == mxfp8_linear_bytes(256, 256, retain_scale_rows=True)
+    assert drop_bytes == mxfp8_linear_bytes(256, 256, retain_scale_rows=False)
+    assert keep_bytes - drop_bytes == 256 * (256 // 32)
+
+    # Verify QuantizedProjection CUDA graph parity for retain_scale_rows=False.
+    cpu_x = (torch.randn(17, 256, generator=gen) * 0.5).to(torch.bfloat16)
+    x = cpu_x.to(device)
+    out = torch.empty((17, 256), device=device, dtype=torch.bfloat16)
+    expected_linear = quantize_mxfp8_activation(cpu_x.float()) @ torch.cat((proj_a_ref, proj_b_ref), dim=0).T
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="native-mxfp8-linear",
+        workload_schema="native-mxfp8-linear",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        proj = QuantizedProjection(x, packed_drop, out, session=session, name="mxfp8_drop", workspace=arena)
+        session.tune(show_progress=False)
+        proj(x)
+        session.freeze()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            proj(x)
+        allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+        rel = torch.linalg.vector_norm(out.float().cpu() - expected_linear) / torch.linalg.vector_norm(expected_linear)
+        assert rel < 0.025, float(rel)
+        graph.reset()
+
+    # Verify PreparedRoutedExperts CUDA graph parity for weight_scale_inv MXFP8 experts.
+    moe_cpu = (torch.randn(2, 256, generator=gen) * 0.1).to(torch.bfloat16)
+    moe_x, moe_out = moe_cpu.to(device), torch.empty((2, 256), device=device, dtype=torch.bfloat16)
+    ids = torch.tensor([[0], [1]], dtype=torch.int32, device=device)
+    probs = torch.ones((2, 1), dtype=torch.float32, device=device)
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        op = PreparedRoutedExperts(moe_x, experts, ids, probs, moe_out, session=session, name="native_mxfp8_moe")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            op()
+        allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+        expected_rows = []
+        for row, expert in enumerate((0, 1)):
+            gate, up, down = expert_refs[expert]
+            src = quantize_mxfp8_activation(moe_cpu[row : row + 1].float())
+            mid = (torch.nn.functional.silu(src @ gate[128:256].T) * (src @ up[128:256].T)).to(torch.bfloat16).float()
+            expected_rows.append(quantize_mxfp8_activation(mid) @ down[:, 128:256].T)
+        expected_moe = torch.cat(expected_rows, dim=0)
+        rel_moe = torch.linalg.vector_norm(moe_out.float().cpu() - expected_moe) / torch.linalg.vector_norm(expected_moe)
+        assert rel_moe < 0.035, float(rel_moe)
+        graph.reset()

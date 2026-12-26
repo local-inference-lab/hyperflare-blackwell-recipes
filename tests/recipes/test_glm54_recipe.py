@@ -998,19 +998,50 @@ def test_glm54_mxfp8_registration_inspect_replacement_and_planner(tmp_path):
     assert resolve(ckpt.repository).checkpoint is ckpt
     assert resolve(f"{ckpt.repository}@{ckpt.revision}").checkpoint is ckpt
 
-    # status_parts suppresses NVFP4 draft-expert status for native MXFP8 checkpoints while keeping it for NVFP4.
-    nvfp4_status = RECIPE.parameters.status_parts(ParameterContext(checkpoint=RECIPE.checkpoints[0], world_size=8))
-    mxfp8_status = RECIPE.parameters.status_parts(ParameterContext(checkpoint=ckpt, world_size=8))
+    # status_parts, to_dict, and manifest_parameters omit draft_expert_quantization on native MXFP8
+    # checkpoints (MTP experts stay native MXFP8) while keeping them on NVFP4 checkpoints.
+    nvfp4_ctx = ParameterContext(checkpoint=RECIPE.checkpoints[0], world_size=8)
+    mxfp8_ctx = ParameterContext(checkpoint=ckpt, world_size=8)
+    nvfp4_status = RECIPE.parameters.status_parts(nvfp4_ctx)
+    mxfp8_status = RECIPE.parameters.status_parts(mxfp8_ctx)
     assert "draft experts nvfp4_w4a16" in nvfp4_status
+    assert "draft projections NVFP4" in nvfp4_status
     assert not any(part.startswith("draft experts ") for part in mxfp8_status)
-    assert "draft projections NVFP4" in mxfp8_status
+    assert "draft eh_proj NVFP4" in mxfp8_status
 
-    # Local directory inspection classifies quant_method="mxfp8" as native MXFP8.
+    nvfp4_dict = RECIPE.parameters.to_dict(nvfp4_ctx)
+    mxfp8_dict = RECIPE.parameters.to_dict(mxfp8_ctx)
+    assert nvfp4_dict["speculation"]["draft_expert_quantization"] == "nvfp4_w4a16"
+    assert "draft_expert_quantization" not in mxfp8_dict["speculation"]
+    assert mxfp8_dict["speculation"]["draft_projection_quantization"] == "nvfp4"
+
+    nvfp4_manifest_keys = {entry[0] for entry in RECIPE.parameters.manifest_parameters(nvfp4_ctx)}
+    mxfp8_manifest_keys = {entry[0] for entry in RECIPE.parameters.manifest_parameters(mxfp8_ctx)}
+    assert "speculation.draft_expert_quantization" in nvfp4_manifest_keys
+    assert "speculation.draft_expert_quantization" not in mxfp8_manifest_keys
+    assert "speculation.draft_projection_quantization" in mxfp8_manifest_keys
+
+    # Local config-only directory inspection classifies quant_method="mxfp8" as native MXFP8 and
+    # sets stored/device/draft bytes to the native MXFP8 reference sizes instead of NVFP4's 466 GB.
     (tmp_path / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
     inspected = inspect_replacement(tmp_path, RECIPE.checkpoints[0])
     assert isinstance(inspected, Glm54Checkpoint)
     assert inspected.native_mxfp8 is True
+    assert inspected.stored_bytes == _MXFP8_STORED_BYTES
+    assert inspected.device_bytes == _MXFP8_STORED_BYTES
     assert inspected.draft_bytes == _MXFP8_DRAFT_BYTES
+
+    # When an index file is present on disk, inspect_replacement preserves the measured stored/device sizes.
+    indexed_dir = tmp_path / "indexed_mxfp8"
+    indexed_dir.mkdir()
+    (indexed_dir / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
+    (indexed_dir / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 777_000_000_000}}))
+    measured = replace(RECIPE.checkpoints[0], stored_bytes=777_000_000_000, device_bytes=777_000_000_000)
+    inspected_indexed = inspect_replacement(indexed_dir, measured)
+    assert isinstance(inspected_indexed, Glm54Checkpoint)
+    assert inspected_indexed.stored_bytes == 777_000_000_000
+    assert inspected_indexed.device_bytes == 777_000_000_000
+    assert inspected_indexed.draft_bytes == _MXFP8_DRAFT_BYTES
 
     # Invalid local MXFP8 quantization metadata fails fast with UsageError at resolution time.
     for bad_name, mutation in (
@@ -1101,6 +1132,18 @@ def test_glm54_mxfp8_adjust_weights_bytes_tracks_native_mxfp8_layout(world_size)
 
     no_mtp = RECIPE.weights_bytes(ckpt, world_size, base.without_speculation())
     assert no_mtp < default_bytes
+
+    # Resident budget includes 128-row scale_mma padding on qkv_a_proj (78*12288 target + 12288 MTP)
+    # and lm_head (12288 B at TP4/TP8) rather than raw 33/32 stored bytes.
+    from hyperflare_recipes.recipes.glm54.recipe import (
+        _MXFP8_MTP_REPLICATED_FIXED_BYTES,
+        _MXFP8_MTP_REPLICATED_LOADED_BYTES,
+        _MXFP8_TARGET_REPLICATED_BYTES,
+        _MXFP8_TARGET_REPLICATED_LOADED_BYTES,
+    )
+
+    assert _MXFP8_TARGET_REPLICATED_LOADED_BYTES - _MXFP8_TARGET_REPLICATED_BYTES == 78 * 12_288
+    assert _MXFP8_MTP_REPLICATED_LOADED_BYTES - _MXFP8_MTP_REPLICATED_FIXED_BYTES == 12_288
 
 
 def test_glm54_zai_chat_template_patch_metadata():
@@ -1396,13 +1439,18 @@ def test_glm54_mxfp8_full_geometry_fake_tensor_tp_slicing(tmp_path, monkeypatch,
         assert tuple(attn0["qkv_a_proj"].values.shape) == (2624, 6144)
         assert tuple(attn0["qkv_a_proj"].scales.shape) == (2624, 192)
         assert attn0["qkv_a_proj"].kwargs["recipe"] == "mxfp8"
+        assert attn0["qkv_a_proj"].kwargs["retain_scale_rows"] is False
         assert tuple(attn0["q_b_proj"].values.shape) == (local_heads * 256, 2048)
+        assert attn0["q_b_proj"].kwargs["retain_scale_rows"] is False
         assert tuple(attn0["o_proj"].values.shape) == (6144, local_heads * 256)
         assert tuple(attn0["o_proj"].scales.shape) == (6144, (local_heads * 256) // 32)
+        assert attn0["o_proj"].kwargs["retain_scale_rows"] is False
         assert tuple(attn0["kv_b_proj"].shape) == (local_heads, 448, 512)
         assert attn0["kv_b_proj"].dtype == torch.bfloat16
         assert tuple(attn0["indexer.wk"].values.shape) == (128, 6144)
+        assert attn0["indexer.wk"].kwargs["retain_scale_rows"] is False
         assert tuple(attn0["indexer.wq_b"].values.shape) == (4096, 2048)
+        assert attn0["indexer.wq_b"].kwargs["retain_scale_rows"] is False
         assert tuple(attn0["indexer.weights_proj"].shape) == (32, 6144)
         assert attn0["indexer.k_norm.weight"].dtype == torch.float32
 
@@ -1410,8 +1458,10 @@ def test_glm54_mxfp8_full_geometry_fake_tensor_tp_slicing(tmp_path, monkeypatch,
         local_dense = 12288 // world_size
         assert tuple(dense_mlp.gate_up.values.shape) == (2 * local_dense, 6144)
         assert tuple(dense_mlp.gate_up.scales.shape) == (2 * local_dense, 192)
+        assert dense_mlp.gate_up.kwargs["retain_scale_rows"] is False
         assert tuple(dense_mlp.down.values.shape) == (6144, local_dense)
         assert tuple(dense_mlp.down.scales.shape) == (6144, local_dense // 32)
+        assert dense_mlp.down.kwargs["retain_scale_rows"] is False
 
         # Layer 3 MoE MLP (shared experts + router + all 256 routed MXFP8 experts).
         populate_moe_mlp(3)

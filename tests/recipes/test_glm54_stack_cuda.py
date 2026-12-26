@@ -3223,3 +3223,553 @@ def test_tp4_looped_stack_collective_parity(tmp_path: Path):
         nprocs=4,
         join=True,
     )
+
+
+def _quantize_mxfp8_pair(weight_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D BF16 matrix into CPU (float8_e4m3fn values, uint8 UE8M0 weight_scale_inv)."""
+    rows, cols = weight_bf16.shape
+    packed = quantize_bf16_linear_as_mxfp8(weight_bf16.contiguous(), retain_scale_rows=True)
+    vals = packed.weight.values.cpu().contiguous()
+    scales = packed.weight.scale_rows.view(torch.uint8).reshape(rows, cols // 32).cpu().contiguous()
+    return vals, scales
+
+
+def _build_mxfp8_experts(
+    spec: _SyntheticWeightSpec,
+    layer_idx: int,
+    *,
+    shard: TensorParallelShard,
+) -> object:
+    """Quantize 256 routed experts on the rank's shard into native b12x W8A8 MXFP8 PreparedExperts."""
+    first, last = shard.partition(MOE_INTERMEDIATE_SIZE, alignment=32)
+    local = last - first
+    device = spec.device
+
+    w13 = torch.empty((NUM_EXPERTS, 2 * local, HIDDEN_SIZE), dtype=torch.float8_e4m3fn, device=device)
+    w2 = torch.empty((NUM_EXPERTS, HIDDEN_SIZE, local), dtype=torch.float8_e4m3fn, device=device)
+    s13 = torch.empty((NUM_EXPERTS, 2 * local, HIDDEN_SIZE // 32), dtype=torch.uint8, device=device)
+    s2 = torch.empty((NUM_EXPERTS, HIDDEN_SIZE, local // 32), dtype=torch.uint8, device=device)
+
+    for e in range(NUM_EXPERTS):
+        up_full, gate_full, down_full = spec.expert_bf16(layer_idx, e)
+        q_up = quantize_bf16_linear_as_mxfp8(up_full[first:last].contiguous(), retain_scale_rows=True)
+        q_gate = quantize_bf16_linear_as_mxfp8(gate_full[first:last].contiguous(), retain_scale_rows=True)
+        q_down = quantize_bf16_linear_as_mxfp8(down_full[:, first:last].contiguous(), retain_scale_rows=True)
+        w13[e, :local].copy_(q_up.weight.values)
+        s13[e, :local].copy_(q_up.weight.scale_rows.view(torch.uint8).reshape(local, HIDDEN_SIZE // 32))
+        w13[e, local:].copy_(q_gate.weight.values)
+        s13[e, local:].copy_(q_gate.weight.scale_rows.view(torch.uint8).reshape(local, HIDDEN_SIZE // 32))
+        w2[e].copy_(q_down.weight.values)
+        s2[e].copy_(q_down.weight.scale_rows.view(torch.uint8).reshape(HIDDEN_SIZE, local // 32))
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="mxfp8_e8m0_k32", w13_layout="w13"),
+        activation=moe.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=NUM_EXPERTS, hidden_size=HIDDEN_SIZE, intermediate_size=local),
+    )
+    ones = torch.ones((NUM_EXPERTS,), dtype=torch.float32, device=device)
+    return prepare_experts_weights(
+        plan=plan,
+        weights=moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=s13,
+            w2_block_scales=s2,
+            w13_global_scales=ones,
+            w2_global_scales=ones,
+        ),
+    )
+
+
+@torch.no_grad()
+def test_native_mxfp8_glm54_loader_stack_and_mtp_cuda_parity(tmp_path: Path):
+    """Exercise real Glm54WeightLoader (quant_method='mxfp8', weight_scale_inv, retain_scale_rows=False,
+    CUDA kv_b_proj dequant, MXFP8 indexer/experts) through PreparedGlm54Stack and PreparedGlm54MTP."""
+    import json
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.parameters import mxfp8_linear_bytes
+    from hyperflare_recipes.recipes.glm54.weights import (
+        Glm54WeightLoader,
+        TEXT_PREFIX,
+        _dequantize_mxfp8_to_bf16,
+    )
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.persistent import allocated_tensor_bytes
+
+    _release_cached_bundle()
+    device = torch.device("cuda:0")
+    config = _make_glm54_config(
+        num_layers=2,
+        prelude=1,
+        loop_layers=1,
+        coda=0,
+        first_k_dense_replace=1,
+        indexer_types=("full", "shared"),
+        num_nextn_predict_layers=1,
+    )
+    spec = _SyntheticWeightSpec(config=config, base_seed=5474, device=device)
+    shard = TensorParallelShard(0, 1)
+
+    tensors: dict[str, torch.Tensor] = {}
+
+    def add_mxfp8(prefix: str, weight_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        vals, scales = _quantize_mxfp8_pair(weight_bf16)
+        tensors[f"{prefix}.weight"] = vals
+        tensors[f"{prefix}.weight_scale_inv"] = scales
+        return vals, scales
+
+    def save_attention(
+        spec_layer: int,
+        ckpt_layer: int,
+        *,
+        full_indexer: bool,
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        attn = spec.attention_full(spec_layer, full_indexer=full_indexer)
+        lp = f"{TEXT_PREFIX}.layers.{ckpt_layer}.self_attn"
+        add_mxfp8(f"{lp}.q_a_proj", attn["q_a_proj"])
+        add_mxfp8(f"{lp}.kv_a_proj_with_mqa", attn["kv_a_proj_with_mqa"])
+        add_mxfp8(f"{lp}.q_b_proj", attn["q_b_proj"])
+        kv_pair = add_mxfp8(f"{lp}.kv_b_proj", attn["kv_b_proj"].reshape(-1, KV_LORA_RANK))
+        add_mxfp8(f"{lp}.o_proj", attn["o_proj"])
+        tensors[f"{lp}.q_a_layernorm.weight"] = attn["q_a_layernorm.weight"].cpu()
+        tensors[f"{lp}.kv_a_layernorm.weight"] = attn["kv_a_layernorm.weight"].cpu()
+        if full_indexer:
+            add_mxfp8(f"{lp}.indexer.wk", attn["indexer.wk"])
+            add_mxfp8(f"{lp}.indexer.wq_b", attn["indexer.wq_b"])
+            tensors[f"{lp}.indexer.weights_proj.weight"] = attn["indexer.weights_proj"].cpu()
+            tensors[f"{lp}.indexer.k_norm.weight"] = attn["indexer.k_norm.weight"].to(torch.bfloat16).cpu()
+            tensors[f"{lp}.indexer.k_norm.bias"] = attn["indexer.k_norm.bias"].to(torch.bfloat16).cpu()
+        return {"kv_b": kv_pair}
+
+    # Save canonical checkpoint indices: layer 0 (dense + full indexer), layer 3 (MoE + shared indexer),
+    # and layer 78 (MTP + full indexer) under the canonical 78-layer Glm54Config expected by Glm54WeightLoader.
+    l0_pairs = save_attention(0, 0, full_indexer=True)
+    in0, post0 = spec.layer_norms(0)
+    tensors[f"{TEXT_PREFIX}.layers.0.input_layernorm.weight"] = in0.cpu()
+    tensors[f"{TEXT_PREFIX}.layers.0.post_attention_layernorm.weight"] = post0.cpu()
+    d_gate, d_up, d_down = spec.dense_mlp_full(0)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.0.mlp.gate_proj", d_gate)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.0.mlp.up_proj", d_up)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.0.mlp.down_proj", d_down)
+
+    save_attention(1, 3, full_indexer=False)
+    in1, post1 = spec.layer_norms(1)
+    tensors[f"{TEXT_PREFIX}.layers.3.input_layernorm.weight"] = in1.cpu()
+    tensors[f"{TEXT_PREFIX}.layers.3.post_attention_layernorm.weight"] = post1.cpu()
+    sh1_g, sh1_u, sh1_d = spec.shared_mlp_full(1)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.3.mlp.shared_experts.gate_proj", sh1_g)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.3.mlp.shared_experts.up_proj", sh1_u)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.3.mlp.shared_experts.down_proj", sh1_d)
+    r1, c1 = spec.router_full(1)
+    tensors[f"{TEXT_PREFIX}.layers.3.mlp.gate.weight"] = r1.cpu()
+    tensors[f"{TEXT_PREFIX}.layers.3.mlp.gate.e_score_correction_bias"] = c1.cpu()
+    for e_idx in range(4):
+        up_e, gate_e, down_e = spec.expert_bf16(1, e_idx)
+        add_mxfp8(f"{TEXT_PREFIX}.layers.3.mlp.experts.{e_idx}.up_proj", up_e)
+        add_mxfp8(f"{TEXT_PREFIX}.layers.3.mlp.experts.{e_idx}.gate_proj", gate_e)
+        add_mxfp8(f"{TEXT_PREFIX}.layers.3.mlp.experts.{e_idx}.down_proj", down_e)
+
+    save_attention(2, 78, full_indexer=True)
+    sh2_g, sh2_u, sh2_d = spec.shared_mlp_full(2)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.78.mlp.shared_experts.gate_proj", sh2_g)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.78.mlp.shared_experts.up_proj", sh2_u)
+    add_mxfp8(f"{TEXT_PREFIX}.layers.78.mlp.shared_experts.down_proj", sh2_d)
+    r2, c2 = spec.router_full(2)
+    tensors[f"{TEXT_PREFIX}.layers.78.mlp.gate.weight"] = r2.cpu()
+    tensors[f"{TEXT_PREFIX}.layers.78.mlp.gate.e_score_correction_bias"] = c2.cpu()
+    mtp_raw = spec.mtp_tensors_full()
+    tensors[f"{TEXT_PREFIX}.layers.78.eh_proj.weight"] = mtp_raw["eh_proj"].cpu()
+    for norm_name in ("enorm", "hnorm", "input_layernorm", "post_attention_layernorm", "shared_head.norm"):
+        tensors[f"{TEXT_PREFIX}.layers.78.{norm_name}.weight"] = mtp_raw[norm_name].cpu()
+
+    for cycle in range(2):
+        gw, gb = spec.loop_gate(cycle)
+        tensors[f"{TEXT_PREFIX}.loop_damp_gates.{cycle}.weight"] = gw.cpu()
+        tensors[f"{TEXT_PREFIX}.loop_damp_gates.{cycle}.bias"] = gb.cpu()
+    tensors[f"{TEXT_PREFIX}.norm.weight"] = spec.final_norm().cpu()
+
+    cfg_dict = Glm54Config().to_dict()
+    cfg_dict["quantization_config"] = {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "mxfp8",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": [
+            "lm_head",
+            f"{TEXT_PREFIX}.embed_tokens",
+            f"{TEXT_PREFIX}.layers.78.eh_proj",
+            f"{TEXT_PREFIX}.layers.0.self_attn.indexer.weights_proj",
+            f"{TEXT_PREFIX}.layers.78.self_attn.indexer.weights_proj",
+            f"{TEXT_PREFIX}.layers.3.mlp.gate",
+            f"{TEXT_PREFIX}.layers.3.mlp.gate.e_score_correction_bias",
+            f"{TEXT_PREFIX}.layers.78.mlp.gate",
+            f"{TEXT_PREFIX}.layers.78.mlp.gate.e_score_correction_bias",
+            f"{TEXT_PREFIX}.norm",
+            "model.visual",
+            f"{TEXT_PREFIX}.loop_damp_gates.0",
+            f"{TEXT_PREFIX}.loop_damp_gates.1",
+        ],
+    }
+    save_file(tensors, str(tmp_path / "weights.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.numel() * t.element_size() for t in tensors.values())},
+        "weight_map": {name: "weights.safetensors" for name in tensors},
+    }))
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict))
+    manifest = inspect_indexed_checkpoint(tmp_path)
+
+    with Glm54WeightLoader(
+        manifest,
+        device,
+        shard=shard,
+        mtp=True,
+        draft_projection_quantization="nvfp4",
+    ) as loader:
+        # Warm session staging state on a small norm tensor before measuring layer deltas.
+        final_norm = loader.load_tensor(f"{TEXT_PREFIX}.norm.weight")
+        torch.cuda.synchronize(device)
+        before_attn0 = allocated_tensor_bytes(device)
+        attn0 = loader.load_attention(0)
+        torch.cuda.synchronize(device)
+        attn0_bytes = allocated_tensor_bytes(device) - before_attn0
+
+        before_mlp0 = allocated_tensor_bytes(device)
+        mlp0 = loader.load_mlp(0)
+        torch.cuda.synchronize(device)
+        mlp0_bytes = allocated_tensor_bytes(device) - before_mlp0
+
+        # Verify real safetensors load_experts path on native MXFP8 weight_scale_inv tensors.
+        sample_experts = loader.load_experts(3, expert_ids=(0, 1, 2, 3))
+        assert sample_experts.num_experts == 4
+        del sample_experts
+
+        attn1 = loader.load_attention(3)
+        sh1_loaded = MLPWeights(
+            gate_up=loader._load_projection_group(
+                (f"{TEXT_PREFIX}.layers.3.mlp.shared_experts.gate_proj", f"{TEXT_PREFIX}.layers.3.mlp.shared_experts.up_proj"),
+                convert="mxfp8",
+            ),
+            down=loader._load_projection(f"{TEXT_PREFIX}.layers.3.mlp.shared_experts.down_proj", convert="mxfp8"),
+        )
+        router1 = loader.load_tensor(f"{TEXT_PREFIX}.layers.3.mlp.gate.weight")
+        corr1 = loader.load_tensor(f"{TEXT_PREFIX}.layers.3.mlp.gate.e_score_correction_bias", dtype=torch.float32)
+
+        mtp_attn = loader.load_attention(78, projection_conversion="nvfp4")
+        mtp_sh_loaded = MLPWeights(
+            gate_up=loader._load_projection_group(
+                (f"{TEXT_PREFIX}.layers.78.mlp.shared_experts.gate_proj", f"{TEXT_PREFIX}.layers.78.mlp.shared_experts.up_proj"),
+                convert="nvfp4",
+            ),
+            down=loader._load_projection(f"{TEXT_PREFIX}.layers.78.mlp.shared_experts.down_proj", convert="nvfp4"),
+        )
+        mtp_router = loader.load_tensor(f"{TEXT_PREFIX}.layers.78.mlp.gate.weight")
+        mtp_corr = loader.load_tensor(f"{TEXT_PREFIX}.layers.78.mlp.gate.e_score_correction_bias", dtype=torch.float32)
+        mtp_tensors: dict[str, object] = {
+            "eh_proj": loader._load_projection(f"{TEXT_PREFIX}.layers.78.eh_proj", convert="nvfp4"),
+        }
+        for norm_name in ("enorm", "hnorm", "input_layernorm", "post_attention_layernorm", "shared_head.norm"):
+            mtp_tensors[norm_name] = loader.load_tensor(f"{TEXT_PREFIX}.layers.78.{norm_name}.weight")
+
+        in0_dev = loader.load_tensor(f"{TEXT_PREFIX}.layers.0.input_layernorm.weight")
+        post0_dev = loader.load_tensor(f"{TEXT_PREFIX}.layers.0.post_attention_layernorm.weight")
+        in1_dev = loader.load_tensor(f"{TEXT_PREFIX}.layers.3.input_layernorm.weight")
+        post1_dev = loader.load_tensor(f"{TEXT_PREFIX}.layers.3.post_attention_layernorm.weight")
+        loop_gates = loader.load_loop_gates()
+        assert loader._session.torch_copy_bytes == 0
+
+    # Verify retain_scale_rows=False on every MXFP8 projection and exact allocated_bytes agreement.
+    for key in ("qkv_a_proj", "q_b_proj", "o_proj", "indexer.wk", "indexer.wq_b"):
+        assert attn0[key].weight.scale_rows is None, f"attn0[{key}] unexpectedly retained scale_rows"
+    assert mlp0.gate_up.weight.scale_rows is None
+    assert mlp0.down.weight.scale_rows is None
+    for key in ("qkv_a_proj", "q_b_proj", "o_proj", "indexer.wk", "indexer.wq_b"):
+        assert mtp_attn[key].weight.scale_rows is None
+
+    def _live_weight_bytes(obj: object) -> int:
+        if isinstance(obj, torch.Tensor):
+            return int(obj.numel() * obj.element_size())
+        inner = getattr(obj, "weight", obj)
+        return sum(
+            int(p.numel() * p.element_size())
+            for p in (
+                getattr(inner, "values", None),
+                getattr(inner, "scale_rows", None),
+                getattr(inner, "scale_mma", None),
+            )
+            if p is not None
+        )
+
+    expected_attn0_bytes = (
+        mxfp8_linear_bytes(Q_LORA_RANK + KV_LORA_RANK + QK_ROPE_HEAD_DIM, HIDDEN_SIZE, retain_scale_rows=False)
+        + mxfp8_linear_bytes(NUM_HEADS * QK_HEAD_DIM, Q_LORA_RANK, retain_scale_rows=False)
+        + mxfp8_linear_bytes(HIDDEN_SIZE, NUM_HEADS * V_HEAD_DIM, retain_scale_rows=False)
+        + mxfp8_linear_bytes(INDEX_HEAD_DIM, HIDDEN_SIZE, retain_scale_rows=False)
+        + mxfp8_linear_bytes(INDEX_NUM_HEADS * INDEX_HEAD_DIM, Q_LORA_RANK, retain_scale_rows=False)
+        + Q_LORA_RANK * 2
+        + KV_LORA_RANK * 2
+        + NUM_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM) * KV_LORA_RANK * 2
+        + INDEX_NUM_HEADS * HIDDEN_SIZE * 2
+        + 2 * INDEX_HEAD_DIM * 4
+    )
+    actual_attn0_bytes = sum(_live_weight_bytes(v) for v in attn0.values())
+    assert actual_attn0_bytes == expected_attn0_bytes
+    # torch.cuda.memory_allocated rounds 16,121,856 B (qkv_a values) up to a 16 MiB allocator block (+655,360 B).
+    assert attn0_bytes >= expected_attn0_bytes and attn0_bytes - expected_attn0_bytes <= 1 << 20
+
+    expected_mlp0_bytes = (
+        mxfp8_linear_bytes(2 * config.text_config.intermediate_size, HIDDEN_SIZE, retain_scale_rows=False)
+        + mxfp8_linear_bytes(HIDDEN_SIZE, config.text_config.intermediate_size, retain_scale_rows=False)
+    )
+    assert _live_weight_bytes(mlp0.gate_up) + _live_weight_bytes(mlp0.down) == expected_mlp0_bytes
+    assert mlp0_bytes == expected_mlp0_bytes
+
+    # Bit-exact CUDA kv_b_proj dequantization parity against CPU reference.
+    expected_kv0 = _dequantize_mxfp8_to_bf16(l0_pairs["kv_b"][0], l0_pairs["kv_b"][1], name="ref_kv0").view(
+        NUM_HEADS, QK_NOPE_HEAD_DIM + V_HEAD_DIM, KV_LORA_RANK
+    )
+    assert torch.equal(attn0["kv_b_proj"].cpu(), expected_kv0)
+
+    # Assemble full 2-layer looped stack + MTP with 256 native MXFP8 routed experts and run parity.
+    experts1 = _build_mxfp8_experts(spec, 1, shard=shard)
+    experts_mtp = _build_mxfp8_experts(spec, 2, shard=shard)
+    embed_dev = spec.embedding()
+    lm_head_bf16 = spec.lm_head_full()
+    lm_head_mxfp8 = quantize_bf16_linear_as_mxfp8(lm_head_bf16, retain_scale_rows=False)
+    draft_head = nvfp4_draft_head(lm_head_bf16)
+    del lm_head_bf16
+
+    with torch.device("meta"):
+        tree = Glm54ForConditionalGeneration(config).eval()
+
+    weights = ModelWeights(
+        tree=tree,
+        config=config,
+        shard=shard,
+        embedding=embed_dev,
+        norm=final_norm,
+        head=lm_head_mxfp8,
+        loop_gates=loop_gates,
+        allocated_bytes=0,
+        layers=(
+            LayerWeights(
+                input_layernorm=in0_dev,
+                post_attention_layernorm=post0_dev,
+                attention=attn0,
+                mlp=mlp0,
+            ),
+            LayerWeights(
+                input_layernorm=in1_dev,
+                post_attention_layernorm=post1_dev,
+                attention=attn1,
+                mlp=MoEWeights(
+                    router=router1,
+                    correction=corr1,
+                    experts=experts1,
+                    shared=sh1_loaded,
+                    experts_a4_prefill=False,
+                ),
+            ),
+        ),
+        mtp=MTPWeights(
+            attention=mtp_attn,
+            mlp=MoEWeights(
+                router=mtp_router,
+                correction=mtp_corr,
+                experts=experts_mtp,
+                shared=mtp_sh_loaded,
+                experts_a4_prefill=False,
+            ),
+            tensors=mtp_tensors,
+            draft_head=draft_head,
+        ),
+        vision=None,
+        expert_scale_scratch=None,
+        host_embedding=False,
+        host_embedding_owner=None,
+    )
+
+    ref_target = _ReferenceGlmLoopTextModel(spec, snap_experts_to_nvfp4=False)
+    ref_mtp = _ReferenceGlmLoopMTP(spec, snap_experts_to_nvfp4=False)
+
+    seq_len = 160
+    blocks = 8
+    block_table = _permuted_block_table(blocks, seed=5475, device=device)
+    draft_table = _permuted_block_table(blocks, seed=5476, device=device)
+    prompt = _random_tokens(seq_len, seed=5477, device=device)
+
+    state = DecoderState.allocate(config, pages=blocks, device=device, slots=3, paged_swa=False)
+    draft_state = MLAState.allocate(blocks, device, full_indexer=True)
+    arena = ScratchArena(device)
+    graphs: dict[str, torch.cuda.CUDAGraph] = {}
+
+    try:
+        with PreparationSession(device=device, autotune=False) as session:
+            meta_prefill = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=1)
+            meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
+            feedback_buf = torch.empty((seq_len, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+
+            prefill_stack = PreparedGlm54Stack(
+                weights,
+                DecoderScratch.allocate(seq_len, blocks, "prefill", device, shard=shard, sample_rows=1),
+                state, meta_prefill, mode="prefill",
+                runtime=None, vocabulary_runtime=None, coordinator=None,
+                session=session, name="mxfp8_prefill", workspace=arena, feedback=feedback_buf,
+            )
+            decode_stack = PreparedGlm54Stack(
+                weights,
+                DecoderScratch.allocate(1, blocks, "decode", device, shard=shard, sample_rows=1),
+                state, meta_decode, mode="decode",
+                runtime=None, vocabulary_runtime=None, coordinator=None,
+                session=session, name="mxfp8_decode", workspace=arena,
+            )
+
+            absorb_meta = DraftMetadata(seq_len, 1, blocks, device)
+            draft_meta = DraftMetadata(1, 1, blocks, device)
+            mtp_absorb = PreparedGlm54MTP(
+                weights, draft_state, absorb_meta, mode="prefill",
+                session=session, name="mxfp8_mtp_absorb", workspace=arena, cache_only=True,
+            )
+            mtp_draft = PreparedGlm54MTP(
+                weights, draft_state, draft_meta, mode="decode",
+                session=session, name="mxfp8_mtp_draft", workspace=arena,
+                runtime=None, vocabulary_runtime=None, coordinator=None,
+            )
+
+            prefill_stack.functional(session=session)
+            decode_stack.functional(session=session)
+            mtp_absorb.functional(session=session)
+            mtp_draft.functional(session=session)
+            arena.finalize()
+            arena.freeze()
+            arena.release_preparation()
+            session.freeze()
+
+            # Warm and capture prefill + decode graphs, checking zero steady-state allocator delta.
+            state.clear_for_preparation()
+            _populate_single_seq_metadata(meta_prefill, prompt, start_pos=0, block_table=block_table, state_slot=1, paged_swa=False)
+            h_prefill_out, l_prefill_out, full_hidden_out, _ = prefill_stack(meta_prefill)
+            torch.cuda.synchronize(device)
+            g_prefill = torch.cuda.CUDAGraph()
+            with session.capture(), torch.cuda.graph(g_prefill):
+                h_prefill_out, l_prefill_out, full_hidden_out, _ = prefill_stack(meta_prefill)
+            graphs["prefill"] = g_prefill
+
+            dummy_tok = torch.tensor([10], dtype=torch.int64, device=device)
+            _populate_single_seq_metadata(meta_decode, dummy_tok, start_pos=seq_len, block_table=block_table, state_slot=1, paged_swa=False)
+            h_dec_out, l_dec_out, _, _ = decode_stack(meta_decode)
+            torch.cuda.synchronize(device)
+            g_decode = torch.cuda.CUDAGraph()
+            with session.capture(), torch.cuda.graph(g_decode):
+                h_dec_out, l_dec_out, _, _ = decode_stack(meta_decode)
+            graphs["decode"] = g_decode
+
+            state.clear_for_preparation()
+            draft_state.cache.zero_()
+            assert draft_state.index is not None
+            draft_state.index.cache.zero_()
+
+            _populate_single_seq_metadata(meta_prefill, prompt, start_pos=0, block_table=block_table, state_slot=1, paged_swa=False)
+            before = torch.cuda.memory_stats(device)
+            g_prefill.replay()
+            torch.cuda.synchronize(device)
+            after = torch.cuda.memory_stats(device)
+            _assert_zero_allocator_delta(before, after, label="mxfp8_prefill")
+
+            ref_h_all, ref_l_all = ref_target.forward(prompt)
+            assert h_prefill_out is not None and l_prefill_out is not None and full_hidden_out is not None
+            assert torch.isfinite(h_prefill_out).all() and torch.isfinite(l_prefill_out).all()
+            assert _cosine_similarity(h_prefill_out, ref_h_all[-1:]) >= 0.985
+            assert _cosine_similarity(l_prefill_out, ref_l_all[-1:]) >= 0.985
+            assert int(l_prefill_out.argmax().item()) == int(ref_l_all[-1:].argmax().item())
+
+            next_tok = int(ref_l_all[-1:].argmax().item())
+            for step in range(2):
+                pos = seq_len + step
+                tok = torch.tensor([next_tok], dtype=torch.int64, device=device)
+                _populate_single_seq_metadata(meta_decode, tok, start_pos=pos, block_table=block_table, state_slot=1, paged_swa=False)
+                before = torch.cuda.memory_stats(device)
+                g_decode.replay()
+                torch.cuda.synchronize(device)
+                after = torch.cuda.memory_stats(device)
+                _assert_zero_allocator_delta(before, after, label=f"mxfp8_decode{step}")
+                ref_hd, ref_ld = ref_target.forward(tok)
+                assert h_dec_out is not None and l_dec_out is not None
+                assert torch.isfinite(h_dec_out).all() and torch.isfinite(l_dec_out).all()
+                assert _cosine_similarity(h_dec_out, ref_hd) >= 0.985
+                assert _cosine_similarity(l_dec_out, ref_ld) >= 0.985
+                assert int(l_dec_out.argmax().item()) == int(ref_ld.argmax().item())
+                next_tok = int(ref_ld.argmax().item())
+
+            # MTP absorb + 2 draft steps with native MXFP8 attention/indexer/experts + NVFP4 eh_proj/draft_head.
+            absorb_tokens = torch.zeros((1, seq_len), dtype=torch.int64, device=device)
+            absorb_tokens[0, : seq_len - 1].copy_(prompt[1:])
+            absorb_hidden = torch.zeros((1, seq_len, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+            absorb_hidden[0, : seq_len - 1].copy_(full_hidden_out[:-1])
+            state_rows = torch.tensor([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.int64, device=device)
+            absorb_meta.set(
+                torch.tensor([0], dtype=torch.int32, device=device),
+                torch.tensor([seq_len - 1], dtype=torch.int64, device=device),
+                torch.tensor([0], dtype=torch.int64, device=device),
+                absorb_tokens,
+                absorb_hidden,
+                draft_table.unsqueeze(0),
+                capacity=seq_len,
+                state_rows=state_rows,
+            )
+            mtp_absorb.absorb(absorb_meta)
+            ref_mtp.absorb(prompt[1:], ref_h_all[:-1], torch.arange(0, seq_len - 1, dtype=torch.int64, device=device))
+
+            step0_tok = int(ref_l_all[-1:].argmax().item())
+            draft_meta.set(
+                torch.tensor([0], dtype=torch.int32, device=device),
+                torch.tensor([1], dtype=torch.int64, device=device),
+                torch.tensor([seq_len - 1], dtype=torch.int64, device=device),
+                torch.tensor([[step0_tok]], dtype=torch.int64, device=device),
+                ref_h_all[-1:].unsqueeze(0),
+                draft_table.unsqueeze(0),
+                capacity=1,
+                state_rows=state_rows,
+            )
+            mtp_h0, mtp_l0, (topk_idx0, topk_len0) = mtp_draft(draft_meta, return_topk=True)
+            ref_mtp_h0, ref_mtp_l0, ref_topk0 = ref_mtp.step(
+                torch.tensor([step0_tok], dtype=torch.int64, device=device),
+                ref_h_all[-1:],
+                torch.tensor([seq_len - 1], dtype=torch.int64, device=device),
+            )
+            assert torch.isfinite(mtp_h0).all() and torch.isfinite(mtp_l0).all()
+            assert _cosine_similarity(mtp_h0, ref_mtp_h0) >= 0.985
+            assert _cosine_similarity(mtp_l0, ref_mtp_l0) >= 0.98
+
+            step1_tok = int(ref_mtp_l0.argmax().item())
+            draft_meta.set(
+                torch.tensor([0], dtype=torch.int32, device=device),
+                torch.tensor([1], dtype=torch.int64, device=device),
+                torch.tensor([seq_len], dtype=torch.int64, device=device),
+                torch.tensor([[step1_tok]], dtype=torch.int64, device=device),
+                mtp_h0.unsqueeze(0),
+                draft_table.unsqueeze(0),
+                capacity=1,
+                state_rows=state_rows,
+            )
+            new_slot = draft_meta.indexed.token_slots[0].to(torch.int32)
+            idx1 = topk_idx0.clone()
+            idx1[0, int(topk_len0[0].item())] = new_slot
+            len1 = topk_len0 + 1
+            mtp_h1, mtp_l1 = mtp_draft(draft_meta, reuse_topk=(idx1, len1))
+            ref_topk1 = torch.cat((ref_topk0, torch.tensor([[seq_len]], dtype=torch.int64, device=device)), dim=1)
+            ref_mtp_h1, ref_mtp_l1, _ = ref_mtp.step(
+                torch.tensor([step1_tok], dtype=torch.int64, device=device),
+                ref_mtp_h0,
+                torch.tensor([seq_len], dtype=torch.int64, device=device),
+                reuse_topk=ref_topk1,
+            )
+            assert torch.isfinite(mtp_h1).all() and torch.isfinite(mtp_l1).all()
+            assert _cosine_similarity(mtp_h1, ref_mtp_h1) >= 0.98
+            assert _cosine_similarity(mtp_l1, ref_mtp_l1) >= 0.975
+    finally:
+        for g in graphs.values():
+            g.reset()
+        gc.collect()
+        torch.cuda.empty_cache()

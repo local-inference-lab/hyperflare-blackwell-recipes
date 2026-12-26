@@ -560,7 +560,13 @@ class Glm54WeightLoader(DirectWeightLoader):
     ) -> object:
         fmt = self.linear_format(prefix)
         will_convert = convert is not None and fmt == "bfloat16"
-        loaded = self.load_linear(prefix, rows=rows, columns=columns, temporary=will_convert)
+        loaded = self.load_linear(
+            prefix,
+            rows=rows,
+            columns=columns,
+            temporary=will_convert,
+            retain_scale_rows=False,
+        )
         if not will_convert:
             return loaded
         result = self._convert_bf16_linear(loaded, mode=convert)
@@ -582,6 +588,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             row_ranges=row_ranges,
             column_range=column_range,
             temporary=will_convert,
+            retain_scale_rows=False,
         )
         if not will_convert:
             return loaded

@@ -248,7 +248,7 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Six parametrizations require canonical template bytes that are not available offline:
+          # Seven parametrizations require canonical template bytes that are not available offline:
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
           # - Qwen3.5 dense, Qwen3.5-0.8B, OvisOCR3, and GLM-5.4 patches are absent from the pinned fixture generator.
