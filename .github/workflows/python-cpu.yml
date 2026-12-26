@@ -293,6 +293,9 @@ jobs:
             tests/recipes/test_deepseek41_trellismx.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
+            tests/recipes/test_deepseek41_prefill_inplace_steering.py \
+            tests/recipes/test_deepseek41_shared_expert_inplace_steering.py \
+            tests/recipes/test_deepseek41_steering_scale_views.py \
             tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
             tests/recipes/test_deepseek41_main_export_fixes.py \
             tests/recipes/test_deepseek41_vram_diet_policy.py \

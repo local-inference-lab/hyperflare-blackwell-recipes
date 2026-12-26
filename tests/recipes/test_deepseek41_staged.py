@@ -35,6 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from ignition.preparation.aot import (
     BoundForward,
@@ -71,6 +72,7 @@ from hyperflare_recipes.recipes.deepseek41.attention import (
     CompressionGeometry,
 )
 from hyperflare_recipes.recipes.deepseek41.decoder import (
+    PreparedDecoder,
     _PacedPendingMlpB,
     _mean_four_streams_bf16,
     initial_mix,
@@ -82,7 +84,17 @@ from hyperflare_recipes.recipes.deepseek41.staged import (
     StagedParallelDraftForward,
     StagedRowShardPrefillForward,
     StagedVisionForward,
+    _RowShardBoundaryStage,
+    _RowShardEncoderOnlyTailStage,
+    _RowShardMonolithicEncoderBoundaryStage,
     wrap_staged_forward,
+)
+from hyperflare_recipes.recipes.deepseek41.steering import (
+    LayerSteering,
+    half_steering_scales,
+    shard_steering_scale,
+    steer_attention,
+    steer_shared_expert,
 )
 from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
     DeepSeek41TP3Policy,
@@ -159,19 +171,17 @@ def _compile_templates_cpu(stages: tuple[CompiledStage, ...]) -> dict[object, Bo
     return templates
 
 
-def _run_composite_with_aliasing_audit(
+def _run_stage_schedule(
     stages: tuple[CompiledStage, ...],
-    templates: dict[object, BoundForward],
-    *,
-    owner=None,
-) -> None:
-    """Execute ``stages`` through real ``BoundForward`` guards while auditing zero storage aliasing."""
+    templates: dict[object, BoundForward] | None = None,
+) -> dict[str, tuple[torch.Tensor, ...]]:
+    """Check carry layout and lifetimes in eager execution or with bound AOT templates."""
     slots: dict[str, tuple[torch.Tensor, ...]] = {}
     last = len(stages) - 1
     for index, stage in enumerate(stages):
-        bound = templates[stage.template_key]
+        bound = None if templates is None else templates[stage.template_key]
         if stage.example_args is None:
-            output = bound.run_for(stage.forward)
+            output = stage.forward() if bound is None else bound.run_for(stage.forward)
         else:
             if stage.reads is None:
                 args = slots["carry"]
@@ -195,7 +205,7 @@ def _run_composite_with_aliasing_audit(
             assert len(ptrs) == len(set(ptrs)), (
                 f"stage {stage.key} (index {index}) has aliased storages in runtime args!"
             )
-            output = bound.run_for(stage.forward, args)
+            output = stage.forward(*args) if bound is None else bound.run_for(stage.forward, args)
         for drop_name in stage.drop_slots:
             slots.pop(drop_name, None)
         if index < last:
@@ -217,6 +227,18 @@ def _run_composite_with_aliasing_audit(
                     else:
                         slots[slot_name] = rebased[pos : pos + count]
                         pos += count
+                assert pos == len(rebased)
+    return slots
+
+
+def _run_composite_with_aliasing_audit(
+    stages: tuple[CompiledStage, ...],
+    templates: dict[object, BoundForward],
+    *,
+    owner=None,
+) -> None:
+    """Execute the schedule through bound forward guards and the compiled composite."""
+    _run_stage_schedule(stages, templates)
     composite = CompiledCompositeForward(
         owner=owner,
         stages=stages,
@@ -720,12 +742,22 @@ class _FakeHead:
 
 
 class _FakeBatch:
-    def __init__(self, tokens: int, rows: int, blocks: int = 4, *, steering: bool = False):
+    def __init__(
+        self,
+        tokens: int,
+        rows: int,
+        blocks: int = 4,
+        *,
+        steering: bool = False,
+        signed_zero_scales: bool = False,
+    ):
         self.tokens = int(tokens)
         self.rows = int(rows)
         self.sample_count = int(rows)
         self.max_query_tokens = int(tokens // rows)
         self.metadata = None
+        self.last_metadata: Metadata | None = None
+        self.signed_zero_scales = bool(signed_zero_scales)
         self.finish_count = torch.zeros((1,), dtype=torch.int32)
         self.last_finished = torch.zeros((rows,), dtype=torch.int32)
         self.inputs = SimpleNamespace(
@@ -758,7 +790,14 @@ class _FakeBatch:
         meta.query_start_loc[1:].copy_(torch.arange(1, self.rows + 1, dtype=torch.int32) * (self.tokens // self.rows))
         meta.sample_indices.copy_(torch.arange(self.sample_count, dtype=torch.int64))
         if meta.steering_scale is not None:
-            meta.steering_scale.fill_(0.5)
+            if self.signed_zero_scales:
+                scale = torch.linspace(0.05, 0.95, self.tokens, dtype=torch.float32).reshape(self.tokens, 1)
+                scale[0::5] = 0.0
+                scale[1::5] = -0.0
+                meta.steering_scale.copy_(scale)
+            else:
+                meta.steering_scale.fill_(0.5)
+        self.last_metadata = meta
         return meta
 
     def finish(self, metadata: Metadata):
@@ -798,6 +837,7 @@ class _FakeBoundary:
         self.row_shard_dma = bool(row_shard_dma)
         self.deferred_mlp_reduce = deferred_mlp_reduce
         self.encoder_called = torch.zeros((1,), dtype=torch.int32)
+        self.encoder_output = None
 
     def __call__(self, incoming, pre_mix, metadata: Metadata, indices, indexer=None):
         del pre_mix, indices
@@ -811,6 +851,8 @@ class _FakeBoundary:
                 base_res = incoming[0][: self.window]
             if indexer is None:
                 self.encoder_called.add_(1)
+                if self.encoder_output is not None:
+                    self.encoder_output.copy_(base_res)
                 return None, None, None
         else:
             res = incoming[1] if len(incoming) == 4 else incoming[0]
@@ -1263,7 +1305,7 @@ class _FakeRowShardLayer:
         defer_mlp_b: bool = True,
         pace_mlp_b: bool = True,
         pace_mlp_b_zero_copy: bool = True,
-        steering: _FakeSteering | None = None,
+        steering: LayerSteering | None = None,
         hidden: int = 5120,
     ):
         self.layer_handle = 2000 + layer_idx
@@ -1376,8 +1418,12 @@ class _FakeRowShardLayer:
         out_mlp_a=None,
         out_mlp_b_src=None,
         out_mlp_b_dst=None,
+        token_scale=None,
+        steer_views=None,
         **kwargs,
     ):
+        if token_scale is None:
+            token_scale = getattr(metadata, "steering_scale", None)
         del metadata, indices, shard_inputs, pending_attn_weights, weight_channel_token, kwargs
         pre_mix_a, pre_mix_b = pre_mix
         if len(incoming) == 2:
@@ -1456,6 +1502,18 @@ class _FakeRowShardLayer:
 
         delta_a = res_a.mean(dim=1) * self.scale_weight
         delta_b = res_b.mean(dim=1) * self.scale_weight
+        if self.steering is not None:
+            if token_scale is None:
+                raise ValueError("steering-enabled decoder layer requires per-token scale")
+            scale_a = shard_steering_scale(steer_views, token_scale, self.shard_rows_a)
+            scale_b = shard_steering_scale(steer_views, token_scale, self.shard_rows_b)
+            half_a, half_b = half_steering_scales(steer_views, token_scale, self.half_tokens)
+            attn_a = steer_attention(delta_a, self.steering, scale_a)
+            attn_b = steer_attention(delta_b, self.steering, scale_b)
+            shared_in_a = attn_a.repeat(self.half_tokens // self.shard_tokens, 1)
+            shared_in_b = attn_b.repeat(self.half_tokens // self.shard_tokens, 1)
+            delta_a = attn_a + steer_shared_expert(shared_in_a, self.steering, half_a)[: self.shard_tokens]
+            delta_b = attn_b + steer_shared_expert(shared_in_b, self.steering, half_b)[: self.shard_tokens]
         mlp_a = delta_a if out_mlp_a is None else out_mlp_a.copy_(delta_a)
         partial_b = (
             torch.zeros((self.half_tokens, self.hidden), dtype=delta_b.dtype, device=delta_b.device)
@@ -1570,6 +1628,9 @@ class _FakeRowShardDecoder:
         self.engram_projects = {}
         self.engram_overlaps = {}
 
+    def _steering_scale_views(self, token_scale):
+        return PreparedDecoder._steering_scale_views(self, token_scale)
+
     def _embed_incoming(self, metadata: Metadata):
         dev = metadata.token_ids.device
         tok_a = metadata.token_ids[self.shard_rows_a]
@@ -1590,6 +1651,7 @@ class _FakeRowShardDecoder:
         eng_states = {c: {"chunks": []} for c in self.engram_consumers}
         suffix = None
         aux_buf = torch.zeros((len(self.aux_layers), 128, self.hidden), dtype=torch.bfloat16) if self.aux_layers else None
+        token_scale = getattr(metadata, "steering_scale", None)
 
         for idx, layer in enumerate(self.layers):
             bndry = None
@@ -1597,6 +1659,8 @@ class _FakeRowShardDecoder:
                 suffix, state, attn_mix = layer.boundary(incoming, pre_mix, metadata, indices, layer.attention.selectors[0])
                 metadata = suffix.metadata
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
+                if token_scale is not None:
+                    token_scale = suffix.gather(token_scale)
                 bndry = (state, attn_mix)
                 sel = (None, None, None)
             if idx in self.aux_layers:
@@ -1628,7 +1692,7 @@ class _FakeRowShardDecoder:
             else:
                 kw["boundary"] = bndry
                 kw["residual_handoff"] = res_ho
-            incoming, pre_mix, _, sel = layer(incoming, pre_mix, metadata, indices, sel, **kw)
+            incoming, pre_mix, _, sel = layer(incoming, pre_mix, metadata, indices, sel, token_scale=token_scale, **kw)
             if deferred:
                 fb = torch.where(suffix.live[:, None], _mean_four_streams_bf16(res_ho[0]), 0)
                 aux_buf[self.aux_layers.index(idx)].copy_(fb)
@@ -1662,6 +1726,8 @@ def _build_ds41_row_shard_decoder(
     hidden: int = 5120,
     phased_wg: bool = True,
     policy: DeepSeek41TP3Policy | None = None,
+    steered_layers: tuple[int, ...] = (),
+    signed_zero_scales: bool = False,
 ):
     world = 3
     half_tokens = tokens // 2
@@ -1677,6 +1743,11 @@ def _build_ds41_row_shard_decoder(
         has_eng = i in engram_layers
         next_has_eng = (i + 1) in engram_layers
         pace = (i < decoder_start - 1)
+        steering = None
+        if i in steered_layers:
+            direction = torch.zeros(hidden)
+            direction[0] = 1.0
+            steering = LayerSteering(torch.tensor([0.65 + 0.01 * i]), direction, torch.linspace(-0.25, 0.25, hidden))
         enc_layers.append(
             _FakeRowShardLayer(
                 i,
@@ -1692,6 +1763,7 @@ def _build_ds41_row_shard_decoder(
                 defer_mlp_b=True,
                 pace_mlp_b=pace,
                 pace_mlp_b_zero_copy=True,
+                steering=steering,
                 hidden=hidden,
             )
         )
@@ -1736,7 +1808,7 @@ def _build_ds41_row_shard_decoder(
     wg = _FakeWeightGatherer(num_layers=decoder_start, hidden=hidden, phased=phased_wg)
     cr_eng_l1 = _FakeCollective(4001, 9002, (shard_tokens, 64))
     cr_eng_l14 = _FakeCollective(4002, 9002, (shard_tokens, 64))
-    return _FakeRowShardDecoder(
+    dec = _FakeRowShardDecoder(
         tokens=tokens,
         world=world,
         half_tokens=half_tokens,
@@ -1754,6 +1826,21 @@ def _build_ds41_row_shard_decoder(
         hidden=hidden,
         policy=policy,
     )
+    dec.batch = _FakeBatch(
+        tokens=tokens,
+        rows=1,
+        steering=bool(steered_layers),
+        signed_zero_scales=signed_zero_scales,
+    )
+    if steered_layers:
+        dec.weights.steering = SimpleNamespace()
+        if encoder_only:
+            rows = min(shard_tokens, dec.encoder_boundary.window)
+            dec.encoder_boundary.encoder_output = torch.empty((rows, 4, hidden), dtype=torch.bfloat16)
+    for layer in enc_layers:
+        layer.shard_rows_a = dec.shard_rows_a
+        layer.shard_rows_b = dec.shard_rows_b
+    return dec
 
 
 # ---------------------------------------------------------------------------
@@ -2317,6 +2404,241 @@ def test_family3_row_shard_dma_collapse_sharing_guards_vram_and_parity():
     torch.testing.assert_close(gen_term_st.completion.last_logits, gen_term_ref.completion.last_logits, atol=0, rtol=0)
     torch.testing.assert_close(gen_term_st.context.last_aux, gen_term_ref.context.last_aux, atol=0, rtol=0)
     torch.testing.assert_close(dec_term_st.pool.last_hidden, dec_term_ref.pool.last_hidden, atol=0, rtol=0)
+
+
+# ---------------------------------------------------------------------------
+# Row-shard prefill per-pass steering scale views (hoisted stem gathers)
+# ---------------------------------------------------------------------------
+
+
+class _TokenScaleGatherCounter(TorchDispatchMode):
+    """Counts ATen gathers and slices dispatched on the batch's per-token steering scale tensor."""
+
+    def __init__(self, batch: _FakeBatch):
+        super().__init__()
+        self.batch = batch
+        self.index_select = 0
+        self.slice = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        meta = self.batch.last_metadata
+        source = None if meta is None else meta.steering_scale
+        if source is not None and args and args[0] is source:
+            if func is torch.ops.aten.index_select.default:
+                self.index_select += 1
+            elif func is torch.ops.aten.slice.Tensor:
+                self.slice += 1
+        return func(*args, **(kwargs or {}))
+
+
+def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("encoder_only", [True, False])
+@pytest.mark.parametrize("signed_zero_scales", [False, True])
+def test_row_shard_staged_steering_scale_views_match_unstaged_per_layer_gathers(
+    encoder_only: bool, signed_zero_scales: bool
+):
+    cap = 768
+    steered = (0, 3, 7, 12, 13, 14, 19)
+    dec_ref = _build_ds41_row_shard_decoder(
+        tokens=cap,
+        encoder_only=encoder_only,
+        with_suffix128=True,
+        hidden=64,
+        steered_layers=steered,
+        signed_zero_scales=signed_zero_scales,
+    )
+    dec_st = _build_ds41_row_shard_decoder(
+        tokens=cap,
+        encoder_only=encoder_only,
+        with_suffix128=True,
+        hidden=64,
+        steered_layers=steered,
+        signed_zero_scales=signed_zero_scales,
+    )
+    gen_ref = _FakePreparedGeneration(dec_ref, dec_ref.batch, sample=not encoder_only, with_context=not encoder_only)
+    gen_st = _FakePreparedGeneration(dec_st, dec_st.batch, sample=not encoder_only, with_context=not encoder_only)
+    kind = "prefill" if encoder_only else "terminal_prefill"
+    name = f"prefill{cap}" if encoder_only else f"terminal_prefill{cap}"
+    staged = wrap_staged_forward(gen_st, kind=kind, name=name)
+    assert isinstance(staged, StagedRowShardPrefillForward)
+    assert staged._steer_layout is not None
+
+    stages = staged.compiled_stages()
+    assert stages is not None
+    assert ("rs_steer", 2) in stages[0].writes
+    enc_boundary_idx = next(
+        i
+        for i, s in enumerate(stages)
+        if isinstance(
+            s.forward,
+            (_RowShardEncoderOnlyTailStage, _RowShardBoundaryStage, _RowShardMonolithicEncoderBoundaryStage),
+        )
+    )
+    for body_stage in stages[1:enc_boundary_idx]:
+        assert "rs_steer" in body_stage.reads
+    assert "rs_steer" in stages[enc_boundary_idx].drop_slots
+
+    gen_ref()
+    templates = _compile_templates_cpu(stages)
+    _run_composite_with_aliasing_audit(stages, templates, owner=staged)
+
+    if encoder_only:
+        assert int(dec_ref.encoder_boundary.encoder_called.item()) == 1
+        assert int(dec_st.encoder_boundary.encoder_called.item()) >= 1
+        _assert_bitwise_equal(dec_st.encoder_boundary.encoder_output, dec_ref.encoder_boundary.encoder_output)
+    else:
+        _assert_bitwise_equal(gen_st.completion.last_logits, gen_ref.completion.last_logits)
+        _assert_bitwise_equal(gen_st.context.last_aux, gen_ref.context.last_aux)
+        _assert_bitwise_equal(dec_st.pool.last_hidden, dec_ref.pool.last_hidden)
+
+
+def test_row_shard_staged_steering_scale_gather_counts_per_pass():
+    cap = 768
+    steered = (0, 3, 7, 12, 13, 14, 19)
+    dec_ref = _build_ds41_row_shard_decoder(tokens=cap, encoder_only=True, with_suffix128=False, hidden=64, steered_layers=steered)
+    gen_ref = _FakePreparedGeneration(dec_ref, dec_ref.batch, sample=False, with_context=False)
+    ref_counter = _TokenScaleGatherCounter(dec_ref.batch)
+    with ref_counter:
+        gen_ref()
+    assert ref_counter.index_select == 2 * len(steered)
+    assert ref_counter.slice == 2 * len(steered)
+
+    dec_st = _build_ds41_row_shard_decoder(tokens=cap, encoder_only=True, with_suffix128=False, hidden=64, steered_layers=steered)
+    gen_st = _FakePreparedGeneration(dec_st, dec_st.batch, sample=False, with_context=False)
+    staged = wrap_staged_forward(gen_st, kind="prefill", name=f"prefill{cap}")
+    stages = staged.compiled_stages()
+    assert stages is not None
+    stem_counter = _TokenScaleGatherCounter(dec_st.batch)
+    with stem_counter:
+        stem_slots = _run_stage_schedule(stages[:2])
+    assert stem_counter.index_select == 2
+    assert stem_counter.slice == 4  # 2 half views in the stem + 2 in the first body stage
+    assert "rs_steer" in stem_slots
+
+    body_stages = stages[1:-1]
+    body_counter = _TokenScaleGatherCounter(dec_st.batch)
+    with body_counter:
+        slots = _run_stage_schedule(stages)
+    assert body_counter.index_select == 2
+    assert body_counter.slice >= 2 * len(body_stages)
+    assert "rs_steer" not in slots
+    _assert_bitwise_equal(dec_st.encoder_boundary.encoder_output, dec_ref.encoder_boundary.encoder_output)
+
+    unsteered_dec = _build_ds41_row_shard_decoder(tokens=cap, encoder_only=True, with_suffix128=False, hidden=64)
+    unsteered_gen = _FakePreparedGeneration(unsteered_dec, unsteered_dec.batch, sample=False, with_context=False)
+    unsteered_staged = wrap_staged_forward(unsteered_gen, kind="prefill", name=f"prefill{cap}")
+    assert unsteered_staged._steer_layout is None
+    unsteered_stages = unsteered_staged.compiled_stages()
+    assert unsteered_stages is not None
+    for s in unsteered_stages:
+        assert "rs_steer" not in (s.reads or ())
+        assert all(not (isinstance(w, tuple) and w[0] == "rs_steer") for w in (s.writes or ()))
+    unsteered_counter = _TokenScaleGatherCounter(unsteered_dec.batch)
+    with unsteered_counter:
+        _run_stage_schedule(unsteered_stages)
+    assert unsteered_counter.index_select == 0
+    assert unsteered_counter.slice == 0
+
+
+def test_row_shard_monolithic_encoder_boundary_builds_steering_views_once():
+    cap = 768
+    steered = (0, 3, 7, 12, 13, 14, 19)
+    policy = DeepSeek41TP3Policy(
+        world_size=3,
+        prefill_chunk_size=cap,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        prefill=PrefillSchedulePolicy(staged_row_shard_max_tokens=512),
+    )
+    dec_ref = _build_ds41_row_shard_decoder(
+        tokens=cap, encoder_only=False, with_suffix128=True, hidden=64, steered_layers=steered, policy=policy
+    )
+    gen_ref = _FakePreparedGeneration(dec_ref, dec_ref.batch, sample=True, with_context=True)
+    ref_counter = _TokenScaleGatherCounter(dec_ref.batch)
+    with ref_counter:
+        gen_ref()
+    assert ref_counter.index_select == 2 * len(steered)
+
+    dec_st = _build_ds41_row_shard_decoder(
+        tokens=cap, encoder_only=False, with_suffix128=True, hidden=64, steered_layers=steered, policy=policy
+    )
+    gen_st = _FakePreparedGeneration(dec_st, dec_st.batch, sample=True, with_context=True)
+    staged = wrap_staged_forward(gen_st, kind="terminal_prefill", name=f"terminal_prefill{cap}", policy=policy)
+    assert isinstance(staged, StagedRowShardPrefillForward)
+    stages = staged.compiled_stages()
+    assert stages is not None
+    assert isinstance(stages[0].forward, _RowShardMonolithicEncoderBoundaryStage)
+    assert stages[0].example_args is None
+
+    st_counter = _TokenScaleGatherCounter(dec_st.batch)
+    with st_counter:
+        _run_stage_schedule(stages)
+    assert st_counter.index_select == 2
+    _assert_bitwise_equal(gen_st.completion.last_logits, gen_ref.completion.last_logits)
+    _assert_bitwise_equal(dec_st.pool.last_hidden, dec_ref.pool.last_hidden)
+
+
+def test_row_shard_staged_steering_scale_views_fail_closed_on_missing_or_mismatched_views():
+    token_scale = torch.linspace(0.1, 0.9, 12, dtype=torch.float32).reshape(12, 1)
+    rows_a = torch.arange(6, dtype=torch.int64)
+    rows_b = torch.arange(6, 12, dtype=torch.int64)
+    views = PreparedDecoder._steering_scale_views(
+        SimpleNamespace(row_shard_dma=True, shard_rows_a=rows_a, shard_rows_b=rows_b),
+        token_scale,
+    )
+    assert views is not None
+
+    expected_a = torch.index_select(token_scale, 0, rows_a)
+    expected_b = torch.index_select(token_scale, 0, rows_b)
+    assert torch.equal(shard_steering_scale(views, token_scale, rows_a), expected_a)
+    assert torch.equal(shard_steering_scale(views, token_scale, rows_b), expected_b)
+
+    # Missing views or non-identical row index tensors fall back to per-layer gathers.
+    other_rows = rows_a.clone()
+    for bad_views in (None, views._replace(rows_a=other_rows), views._replace(scale_a=views.scale_a.to(torch.float64))):
+        with _TokenScaleGatherCounter(SimpleNamespace(last_metadata=SimpleNamespace(steering_scale=token_scale))) as counter:
+            got = shard_steering_scale(bad_views, token_scale, rows_a)
+        assert counter.index_select == 1
+        assert torch.equal(got, expected_a)
+
+    # Mismatched half length falls back to slicing token_scale.
+    short_half = views._replace(half=5, half_a=views.half_a[:5], half_b=views.half_b[:5])
+    got_a, got_b = half_steering_scales(short_half, token_scale, 6)
+    assert got_a.data_ptr() == token_scale.data_ptr()
+    assert got_b.data_ptr() == token_scale[6:].data_ptr()
+
+    # A non-DMA decoder cannot pack DMA steering gathers.
+    cap = 768
+    dec = _build_ds41_row_shard_decoder(tokens=cap, encoder_only=True, with_suffix128=False, hidden=64, steered_layers=(0,))
+    dec.row_shard_dma = False
+    gen = _FakePreparedGeneration(dec, dec.batch, sample=False, with_context=False)
+    staged = StagedRowShardPrefillForward(gen, name=f"prefill{cap}")
+    assert staged._steer_layout is None
+
+
+def test_row_shard_stages_regather_when_layer_indices_differ_from_stem():
+    cap = 768
+    steered = (0, 3, 7, 12, 13, 14, 19)
+    dec = _build_ds41_row_shard_decoder(tokens=cap, encoder_only=True, with_suffix128=False, hidden=64, steered_layers=steered)
+    gen = _FakePreparedGeneration(dec, dec.batch, sample=False, with_context=False)
+    staged = StagedRowShardPrefillForward(gen, name=f"prefill{cap}")
+    stages = staged.compiled_stages()
+    assert stages is not None
+    assert ("rs_steer", 2) in stages[0].writes
+    _run_stage_schedule(stages)
+    expected = dec.encoder_boundary.encoder_output.clone()
+
+    dec.layers[3].shard_rows_a = dec.shard_rows_a.clone()
+    separate = StagedRowShardPrefillForward(gen, name=f"prefill{cap}").compiled_stages()
+    assert all("rs_steer" not in (s.reads or ()) for s in separate)
+    with _TokenScaleGatherCounter(dec.batch) as counter:
+        _run_stage_schedule(separate)
+    assert counter.index_select == 2 * len(steered)
+    _assert_bitwise_equal(dec.encoder_boundary.encoder_output, expected)
 
 
 # ---------------------------------------------------------------------------

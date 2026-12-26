@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
@@ -21,8 +22,11 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from safetensors.torch import load as load_safetensors
 import torch
+from torch._subclasses.functional_tensor import mb_unwrap_functional_tensor
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components.side_streams import _spans_may_overlap, _tensor_byte_span
 
 T = TypeVar("T")
 
@@ -434,12 +438,37 @@ def _fixed_rows(output: torch.Tensor) -> bool:
     return output.is_cuda or torch.compiler.is_compiling() or isinstance(output, torch._subclasses.FakeTensor)
 
 
+def steering_output_overlaps(output: torch.Tensor, operand: torch.Tensor) -> bool:
+    """Compare occupied byte spans, not storage identity, in mixed-dtype compiler pools."""
+    # AOT functionalization wraps FakeTensors in storage without an address.
+    left = _tensor_byte_span(mb_unwrap_functional_tensor(output))
+    right = _tensor_byte_span(mb_unwrap_functional_tensor(operand))
+    return (
+        left is not None and right is not None and left[0] == right[0]
+        and _spans_may_overlap(left[1], left[2], right[1], right[2])
+    )
+
+
 @torch.compiler.allow_in_graph
 def check_projection_storage(output: torch.Tensor, inputs: tuple[torch.Tensor, ...], message: str) -> None:
-    # Dynamo cannot represent the Python bool returned by _overlaps. Check the bound
-    # storage during tracing, before the mutating operation, without reading tensor data.
-    if any(torch._C._overlaps(output, source) for source in inputs):
+    # Check storage during tracing without exposing pointer queries to Dynamo.
+    if any(steering_output_overlaps(output, source) for source in inputs):
         raise ValueError(message)
+
+
+def _check_inplace_layout(output: torch.Tensor) -> None:
+    rows, cols = output.shape
+    rs, cs = output.stride()
+    if (rows > 1 and rs <= 0) or (cols > 1 and cs <= 0):
+        raise ValueError("in-place steering requires positive strides on non-singleton dimensions")
+    if output.is_cuda:
+        if cs != 1 or (rows > 1 and rs < cols):
+            raise ValueError("in-place CUDA steering requires disjoint rows with unit column stride")
+    elif rows > 1 and cols > 1 and rs < cols * cs:
+        # The smallest collision moves cs/g rows forward and rs/g columns back.
+        g = math.gcd(rs, cs)
+        if cs // g < rows and rs // g < cols:
+            raise ValueError("in-place steering requires non-overlapping output elements")
 
 
 def _check_read_input(output, read_input, width, inplace):
@@ -544,8 +573,8 @@ def project_subspace_steering(
         addend.shape != output.shape or addend.dtype != output.dtype or addend.device != output.device
     ):
         raise ValueError("addend must match output shape, dtype, and device")
-    if inplace and len(output) > 1 and output.stride(0) < output.shape[1] * output.stride(1):
-        raise ValueError("in-place steering requires non-overlapping output rows")
+    if inplace and not output.is_contiguous():
+        _check_inplace_layout(output)
     if basis_2d.device != output.device or token_scale.device != output.device or (
         gain_delta is not None and gain_delta.device != output.device
     ):
@@ -617,4 +646,21 @@ def project_subspace_steering(
     return _project_subspace_steering_torch(
         output, basis_2d, strength, token_scale, gain_delta=gain_delta,
         read_input=read_input, read_basis=read_basis, addend=addend, inplace=inplace,
+    )
+
+
+def project_subspace_steering_(
+    output: torch.Tensor,
+    basis: torch.Tensor,
+    strength: float | torch.Tensor,
+    token_scale: torch.Tensor,
+    *,
+    gain_delta: torch.Tensor | None = None,
+    read_input: torch.Tensor | None = None,
+    read_basis: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Steer an exclusively owned activation and return the same tensor."""
+    return project_subspace_steering(
+        output, basis, strength, token_scale, gain_delta=gain_delta,
+        read_input=read_input, read_basis=read_basis, inplace=True,
     )

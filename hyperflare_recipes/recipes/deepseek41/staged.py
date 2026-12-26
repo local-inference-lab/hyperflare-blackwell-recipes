@@ -99,6 +99,7 @@ from .decoder import (
 )
 from .draft_feedback import concatenate_stream_means
 from .engram import _engram_order_after
+from .steering import SteeringScaleViews
 from .tp3_policy import DeepSeek41TP3Policy
 
 
@@ -613,6 +614,58 @@ def _unpack_shard_inputs(args: tuple, pos: int, layout: _ShardInputsLayout) -> t
         ),
         cur,
     )
+
+
+@dataclass(frozen=True)
+class _SteeringScaleLayout:
+    """Two FP32 shard gathers cross encoder stages; the FFN halves alias metadata."""
+
+    shard_tokens: int
+    device: torch.device
+
+    @property
+    def tensor_count(self) -> int:
+        return 2
+
+    def specs(self) -> tuple[StageTensorSpec, ...]:
+        return tuple(StageTensorSpec((self.shard_tokens, 1), torch.float32, self.device) for _ in range(self.tensor_count))
+
+
+def _pack_steering_scales(views: SteeringScaleViews | None) -> tuple[torch.Tensor, ...]:
+    if views is None or views.scale_a is None or views.scale_b is None:
+        raise ValueError("row-shard steering scale layout requires DMA shard gathers")
+    return views.scale_a.contiguous(), views.scale_b.contiguous()
+
+
+def _unpack_steering_views(
+    args: tuple,
+    pos: int,
+    layout: _SteeringScaleLayout | None,
+    metadata: Metadata,
+    rows_a: torch.Tensor | None,
+    rows_b: torch.Tensor | None,
+) -> tuple[SteeringScaleViews | None, int]:
+    """Pair the stem's gathers with zero-copy halves of this stage's token scales."""
+    if layout is None:
+        return None, pos
+    scale_a, scale_b = args[pos], args[pos + 1]
+    pos += layout.tensor_count
+    token_scale = metadata.steering_scale
+    if token_scale is None or rows_a is None or rows_b is None:
+        return None, pos
+    half = token_scale.shape[0] // 2
+    return SteeringScaleViews(
+        token_scale=token_scale,
+        half=half,
+        half_a=token_scale[:half],
+        half_b=token_scale[half:],
+        rows_a=rows_a,
+        scale_a=scale_a,
+        rows_b=rows_b,
+        scale_b=scale_b,
+        rows=None,
+        scale=None,
+    ), pos
 
 
 # ---------------------------------------------------------------------------
@@ -5505,6 +5558,7 @@ class _RowShardStemStage:
         meta_layout: _MetadataLayout,
         geom_layout: _GeometryLayout,
         shard_layout: _ShardInputsLayout | None,
+        steer_layout: _SteeringScaleLayout | None = None,
         l0_out_mode: str,
         has_wg: bool,
         wg_alloc_woa: bool,
@@ -5529,6 +5583,7 @@ class _RowShardStemStage:
         self.meta_layout = meta_layout
         self.geom_layout = geom_layout
         self.shard_layout = shard_layout
+        self.steer_layout = steer_layout
         self.l0_out_mode = l0_out_mode
         self.has_wg = bool(has_wg)
         self.wg_alloc_woa = bool(wg_alloc_woa)
@@ -5577,6 +5632,7 @@ class _RowShardStemStage:
         token_scale = getattr(metadata, "steering_scale", None)
         if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
+        steer_views = decoder._steering_scale_views(token_scale) if self.steer_layout is not None else None
         dev = metadata.token_ids.device
 
         defer_l15_publish = bool(getattr(decoder, "defer_l15_engram_publish", False))
@@ -5758,6 +5814,7 @@ class _RowShardStemStage:
             ((None, None), None, None),
             image_mask=image_mask,
             token_scale=token_scale,
+            steer_views=steer_views,
             **layer0_kw,
         )
         _rs_store_outgoing(incoming, pre_mix, cf, out_mode=self.l0_out_mode)
@@ -5784,6 +5841,8 @@ class _RowShardStemStage:
         out.extend(_pack_geometry(indices, image_mask, self.geom_layout))
         if self.shard_layout is not None and shard_inputs is not None:
             out.extend(_pack_shard_inputs(shard_inputs, self.shard_layout))
+        if self.steer_layout is not None:
+            out.extend(_pack_steering_scales(steer_views))
         if self.has_raw_history and raw_history is not None:
             out.append(raw_history)
         out.extend(rs_sel)
@@ -5814,6 +5873,7 @@ class _RowShardLayerStage:
         meta_layout: _MetadataLayout,
         geom_layout: _GeometryLayout,
         shard_layout: _ShardInputsLayout | None,
+        steer_layout: _SteeringScaleLayout | None = None,
         in_mode: str,
         out_mode: str,
         prev_defer_mlp_b: bool,
@@ -5837,6 +5897,7 @@ class _RowShardLayerStage:
         self.meta_layout = meta_layout
         self.geom_layout = geom_layout
         self.shard_layout = shard_layout
+        self.steer_layout = steer_layout
         self.in_mode = in_mode
         self.out_mode = out_mode
         self.prev_defer_mlp_b = bool(prev_defer_mlp_b)
@@ -5863,6 +5924,10 @@ class _RowShardLayerStage:
         shard_inputs = None
         if self.shard_layout is not None:
             shard_inputs, pos = _unpack_shard_inputs(args, pos, self.shard_layout)
+        steer_views, pos = _unpack_steering_views(
+            args, pos, self.steer_layout, metadata,
+            getattr(self.layer, "shard_rows_a", None), getattr(self.layer, "shard_rows_b", None),
+        )
 
         sel_a_dst, sel_b_dst = args[pos], args[pos + 1]
         pos += 2
@@ -5953,6 +6018,7 @@ class _RowShardLayerStage:
             ((sel_a_dst, sel_b_dst), None, None),
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
+            steer_views=steer_views,
             **layer_kw,
         )
         _rs_store_outgoing(out_incoming, out_mix, cf, out_mode=self.out_mode)
@@ -5983,6 +6049,7 @@ class _RowShardEngramPairStage:
         meta_layout: _MetadataLayout,
         geom_layout: _GeometryLayout,
         shard_layout: _ShardInputsLayout | None,
+        steer_layout: _SteeringScaleLayout | None = None,
         in_mode_a: str,
         out_mode_b: str,
         prev_defer_mlp_b: bool,
@@ -6014,6 +6081,7 @@ class _RowShardEngramPairStage:
         self.meta_layout = meta_layout
         self.geom_layout = geom_layout
         self.shard_layout = shard_layout
+        self.steer_layout = steer_layout
         self.in_mode_a = in_mode_a
         self.out_mode_b = out_mode_b
         self.prev_defer_mlp_b = bool(prev_defer_mlp_b)
@@ -6046,6 +6114,10 @@ class _RowShardEngramPairStage:
         shard_inputs = None
         if self.shard_layout is not None:
             shard_inputs, pos = _unpack_shard_inputs(args, pos, self.shard_layout)
+        steer_views, pos = _unpack_steering_views(
+            args, pos, self.steer_layout, metadata,
+            getattr(self.layer_a, "shard_rows_a", None), getattr(self.layer_a, "shard_rows_b", None),
+        )
 
         sel_a_dst, sel_b_dst = args[pos], args[pos + 1]
         pos += 2
@@ -6155,6 +6227,7 @@ class _RowShardEngramPairStage:
             ((sel_a_dst, sel_b_dst), None, None),
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
+            steer_views=steer_views,
             **kw_a,
         )
 
@@ -6218,6 +6291,7 @@ class _RowShardEngramPairStage:
             selection,
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
+            steer_views=steer_views,
             **kw_b,
         )
         _rs_store_outgoing(out_incoming, out_mix, cf, out_mode=self.out_mode_b)
@@ -6437,6 +6511,9 @@ class _RowShardMonolithicEncoderBoundaryStage:
         dev = source_metadata.token_ids.device
 
         token_scale = getattr(source_metadata, "steering_scale", None)
+        if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
+            raise ValueError("steering-enabled decoder requires per-token scale metadata")
+        steer_views = decoder._steering_scale_views(token_scale)
         defer_l15_publish = bool(getattr(decoder, "defer_l15_engram_publish", False))
         raw_history = (
             decoder.table_requests.publish_first_layer(source_metadata)
@@ -6541,6 +6618,7 @@ class _RowShardMonolithicEncoderBoundaryStage:
                 engram_gathered=engram_gathered,
                 engram_project=engram_project,
                 token_scale=token_scale,
+                steer_views=steer_views,
                 **layer_kw,
             )
             if defer_l15_publish and index == 0:
@@ -6634,6 +6712,15 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 has_page_table=bool(has_r2 and not _compressed_mla_supports_request_ids()),
                 device=self._meta_layout.device,
             )
+        self._steer_layout = None
+        if self._meta_layout.has_steering_scale and getattr(decoder, "row_shard_dma", False):
+            enc_layers = decoder.layers[:enc_count_init]
+            # Only label stem gathers with a layer's indices if they are the decoder's own.
+            if any(layer.steering is not None for layer in enc_layers) and all(
+                layer.shard_rows_a is decoder.shard_rows_a and layer.shard_rows_b is decoder.shard_rows_b
+                for layer in enc_layers
+            ):
+                self._steer_layout = _SteeringScaleLayout(int(decoder.shard_tokens), self._meta_layout.device)
         self._has_packing = decoder.packing is not None
         self._suffix_meta_layout = None
         self._suffix_geom_layout = None
@@ -6815,6 +6902,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         ]
         if self._shard_layout is not None:
             stem_writes.append(("rs_shard", self._shard_layout.tensor_count))
+        if self._steer_layout is not None:
+            stem_writes.append(("rs_steer", self._steer_layout.tensor_count))
         if raw_hist_spec is not None:
             stem_writes.append(("rs_raw_hist", 1))
         stem_writes.append(("rs_sel", 2))
@@ -6835,6 +6924,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             rs_carry_layout.shard_tokens,
             rs_carry_layout.uses_non_zero_copy_paced,
             self._shard_layout is not None,
+            self._steer_layout is not None,
             getattr(decoder, "vision", None) is not None,
             l0_out_mode,
             has_wg,
@@ -6870,6 +6960,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     meta_layout=self._meta_layout,
                     geom_layout=self._geom_layout,
                     shard_layout=self._shard_layout,
+                    steer_layout=self._steer_layout,
                     l0_out_mode=l0_out_mode,
                     has_wg=has_wg,
                     wg_alloc_woa=wg_alloc_woa,
@@ -6890,6 +6981,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         meta_specs = self._meta_layout.specs()
         geom_specs = self._geom_layout.specs()
         shard_specs = () if self._shard_layout is None else self._shard_layout.specs()
+        steer_specs = () if self._steer_layout is None else self._steer_layout.specs()
         sel_rows = _rs_sel_rows(decoder, rs_carry_layout)
         sel_specs = (
             StageTensorSpec((sel_rows, 512), torch.int32, dev),
@@ -6934,6 +7026,9 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 if self._shard_layout is not None:
                     reads.append("rs_shard")
                     ex_args.extend(shard_specs)
+                if self._steer_layout is not None:
+                    reads.append("rs_steer")
+                    ex_args.extend(steer_specs)
                 reads.append("rs_sel")
                 ex_args.extend(sel_specs)
                 drop_slots: list[str] = []
@@ -6989,6 +7084,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     rs_dcp_kv_shape,
                     rs_dcp_idx_shape,
                     self._shard_layout is not None,
+                    self._steer_layout is not None,
                     wg_alloc_woa,
                     sig_a,
                     sig_b,
@@ -7026,6 +7122,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                             meta_layout=self._meta_layout,
                             geom_layout=self._geom_layout,
                             shard_layout=self._shard_layout,
+                            steer_layout=self._steer_layout,
                             in_mode_a=prev_out_mode,
                             out_mode_b=out_mode_b,
                             prev_defer_mlp_b=bool(getattr(prev_layer, "defer_mlp_b", False)),
@@ -7072,6 +7169,9 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             if self._shard_layout is not None:
                 reads.append("rs_shard")
                 ex_args.extend(shard_specs)
+            if self._steer_layout is not None:
+                reads.append("rs_steer")
+                ex_args.extend(steer_specs)
             reads.append("rs_sel")
             ex_args.extend(sel_specs)
             drop_slots = []
@@ -7121,6 +7221,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 rs_dcp_kv_shape,
                 rs_dcp_idx_shape,
                 self._shard_layout is not None,
+                self._steer_layout is not None,
                 wg_alloc_woa,
             )
             role = _layer_role_label(layer, is_aux=False, has_next_wg=(next_idx is not None), row_shard=True)
@@ -7137,6 +7238,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                         meta_layout=self._meta_layout,
                         geom_layout=self._geom_layout,
                         shard_layout=self._shard_layout,
+                        steer_layout=self._steer_layout,
                         in_mode=prev_out_mode,
                         out_mode=out_mode,
                         prev_defer_mlp_b=bool(getattr(prev_layer, "defer_mlp_b", False)),
@@ -7173,6 +7275,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         drop_all_enc = ["rs_carry", "rs_meta", "rs_geom", "rs_sel"]
         if self._shard_layout is not None:
             drop_all_enc.append("rs_shard")
+        if self._steer_layout is not None:
+            drop_all_enc.append("rs_steer")
         if raw_hist_spec is not None:
             drop_all_enc.append("rs_raw_hist")
         if rs_dcp_kv_spec is not None:

@@ -17,6 +17,8 @@ from hyperflare_recipes.recipes.deepseek41.steering import (
     SteeringSidecar,
     steer_attention,
     steer_shared_expert,
+    steer_shared_expert_,
+    steering_scale_views,
 )
 from hyperflare_recipes.recipes.glm53.steering import (
     LayerSteering as GlmLayerSteering,
@@ -139,6 +141,36 @@ def test_compiled_stage_rebinds_layer_alpha(tmp_path):
 
     wrong_shape = replace(layers[1], alpha_tensor=layers[1].alpha_tensor.squeeze(0))
     assert not compiled.guard_check(_SteeringStage(wrong_shape), args)
+
+
+class _ShardSteeringStage(_SteeringStage):
+    def __call__(self, x, scale, rows):
+        views = steering_scale_views(scale, dma_rows=None, roce_rows=rows)
+        attention = steer_attention(x.clone(), self.layer.steering, views.scale, inplace=True)
+        shared = steer_shared_expert_(x.neg(), self.layer.steering, views.scale)
+        return attention, shared
+
+
+@torch.no_grad()
+def test_combined_pool_rebinds_inplace_shard_steering(tmp_path):
+    layers = SteeringSidecar.load(_write_sidecar(tmp_path, hidden=16), torch.device("cpu"), hidden_size=16).layers
+    first, second = (_ShardSteeringStage(layers[i]) for i in (0, 1))
+    x = torch.arange(1, 33, dtype=torch.bfloat16).reshape(2, 16)
+    scale = torch.tensor([[-0.0], [1.0], [0.0], [0.5]])
+    rows = torch.tensor([3, 0])
+    args = (x, scale, rows)
+    compiled = aot_forward(first, example_args=args, options={
+        "compile_threads": 1, "max_autotune": False, "memory_planning": True, "memory_pool": "combined",
+    })
+    for stage in (first, second, first):
+        assert compiled.guard_check(stage, args)
+        attention, shared = compiled(stage, args)
+        expected_scale = scale[rows]
+        expected_attention = steer_attention(x, stage.layer.steering, expected_scale)
+        expected_shared = steer_shared_expert(-x, stage.layer.steering, expected_scale)
+        assert torch.equal(attention.view(torch.uint16), expected_attention.view(torch.uint16))
+        assert torch.equal(shared.view(torch.uint16), expected_shared.view(torch.uint16))
+        rows.copy_(rows.flip(0))
 
 
 class _CudaSteeringStage(_SteeringStage):
