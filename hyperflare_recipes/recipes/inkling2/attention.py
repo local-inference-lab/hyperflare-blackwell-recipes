@@ -32,7 +32,7 @@ from hyperflare_recipes.components.inkling2_relative_prefill_ops import (
     supports_relative_prefill,
 )
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
-from hyperflare_recipes.components.native_operator import is_sm120
+from hyperflare_recipes.components.native_operator import is_sm121, is_sm12x
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.weights import quantize_bf16_linear_as
@@ -431,7 +431,7 @@ class PreparedAttention(torch.nn.Module):
         scale_arguments = {}
         if self.local and (cache.key_scales is not None or cache.value_scales is not None):
             raise ValueError("Inkling 2 local sliding-window layers require FP8 KV caches")
-        self.sm120 = is_sm120(device)
+        self.sm120 = is_sm12x(device)
         self.use_sm120_decode = False
         self.use_sm120_prefill = False
         self.relative_projection = None
@@ -506,7 +506,11 @@ class PreparedAttention(torch.nn.Module):
                         examples=examples,
                     ).functional(session=session)
                     return
-            elif mode == "prefill" and tokens * self.heads * extent * 2 <= _SM120_MAX_PREFILL_BIAS_BYTES:
+            elif (
+                mode == "prefill"
+                and not (self.local and is_sm121(device))
+                and tokens * self.heads * extent * 2 <= _SM120_MAX_PREFILL_BIAS_BYTES
+            ):
                 staged_cap = (
                     -(-(self.window + max(metadata.max_query_tokens, tokens)) // PREFILL_BLOCK_ALIGN)
                     * PREFILL_BLOCK_ALIGN

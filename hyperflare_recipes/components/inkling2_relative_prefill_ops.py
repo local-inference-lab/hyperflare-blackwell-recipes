@@ -15,7 +15,7 @@ from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from .native_operator import (
-    is_sm120,
+    is_sm12x,
     load_b12x_symbol,
     operand_aligned,
     persistent_zero_buffer,
@@ -101,8 +101,8 @@ def supports_relative_prefill(
     num_kv_heads: int | None = None,
     staged_cap: int | None = None,
 ) -> bool:
-    """Whether SM120 4D-TMA relative prefill attention supports this layer."""
-    if not is_sm120(query.device) or query.dtype != torch.bfloat16:
+    """Whether SM120/SM121 4D-TMA relative prefill attention supports this layer."""
+    if not is_sm12x(query.device) or query.dtype != torch.bfloat16:
         return False
     relative_prefill = load_b12x_symbol("b12x.attention.relative_prefill")
     if relative_prefill is None:

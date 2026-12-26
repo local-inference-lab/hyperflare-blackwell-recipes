@@ -34,6 +34,24 @@ def is_sm120(device) -> bool:
     return torch.cuda.get_device_capability(index) == (12, 0)
 
 
+def is_sm121(device) -> bool:
+    """Whether ``device`` is a CUDA device of compute capability 12.1 (GB10)."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return torch.cuda.get_device_capability(index) == (12, 1)
+
+
+def is_sm12x(device) -> bool:
+    """Whether ``device`` is a Blackwell consumer/desktop CUDA device (SM120 or SM121)."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return torch.cuda.get_device_capability(index) in ((12, 0), (12, 1))
+
+
 def load_b12x_symbol(module: str, symbol: str | None = None):
     """Lazily import a b12x module or attribute, returning ``None`` when unavailable."""
     try:

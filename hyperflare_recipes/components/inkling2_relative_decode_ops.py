@@ -15,7 +15,7 @@ from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from .native_operator import (
-    is_sm120,
+    is_sm12x,
     load_b12x_symbol,
     operand_aligned,
     persistent_zero_buffer,
@@ -116,8 +116,8 @@ def supports_relative_decode(
     sink=None,
     gated=None,
 ) -> bool:
-    """Whether SM120 TMA direct relative decode/verify attention supports this layer."""
-    if not is_sm120(query.device) or query.dtype != torch.bfloat16:
+    """Whether SM120/SM121 TMA direct relative decode/verify attention supports this layer."""
+    if not is_sm12x(query.device) or query.dtype != torch.bfloat16:
         return False
     relative_decode = load_b12x_symbol("b12x.attention.relative_decode")
     if relative_decode is None:
@@ -289,7 +289,11 @@ class PreparedRelativeDecodeAttention:
                 else:
                     b_sk = torch.zeros((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=device)
                     b_sv = torch.zeros((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=device)
-                b_pt = self.dummy_pt if self.is_window else torch.zeros((batch, 2), dtype=torch.int32, device=device)
+                b_pt = (
+                    self.dummy_pt
+                    if self.is_window
+                    else torch.arange(batch * 2, dtype=torch.int32, device=device).view(batch, 2)
+                )
                 b_sr = (
                     torch.arange(1, batch + 1, dtype=torch.int64, device=device)
                     if self.is_window
