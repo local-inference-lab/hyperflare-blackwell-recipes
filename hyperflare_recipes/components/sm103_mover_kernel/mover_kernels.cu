@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 
@@ -28,6 +29,20 @@ static constexpr uint32_t kStageSlotMask = kNumStageSlots - 1u;
 static constexpr uint32_t kPredictRingSize = 64u;
 static constexpr uint32_t kPredictRingMask = kPredictRingSize - 1u;
 static constexpr uint32_t kMaxPredictRoutes = 2048u; // covers up to 256 rows x 8 topk
+static constexpr uint32_t kLayerFlagGlobalPool = 1u;
+static constexpr uint32_t kUrgentCountShadowAdmit = 0x80000000u;
+
+__device__ __forceinline__ int32_t pack_global_owner(uint32_t layer_idx, int32_t expert) {
+    return static_cast<int32_t>((layer_idx << 16) | (static_cast<uint32_t>(expert) & 0xFFFFu));
+}
+
+__device__ __forceinline__ uint32_t unpack_global_layer(int32_t owner) {
+    return static_cast<uint32_t>(owner) >> 16;
+}
+
+__device__ __forceinline__ int32_t unpack_global_expert(int32_t owner) {
+    return owner & 0xFFFF;
+}
 
 struct alignas(64) LayerMoverDesc {
     uint64_t host_planes[4];     // HOST_NUMA base pointers: gate_up, gate_up_sf, down, down_sf
@@ -48,12 +63,18 @@ struct alignas(64) LayerMoverDesc {
     uint32_t scale_rows2;        // hidden_size (multiple of 128)
     uint32_t scale_cols2;        // intermediate_size / 16 (multiple of 4)
     uint64_t csf_scratch_mode;   // 1 if hbm_planes[3] is a 1-row scratch buffer (dst_row = 0 on swap)
-    uint64_t _pad_tail;          // preserves 192-byte descriptor alignment
+    uint32_t pool_flags;         // bit 0: kLayerFlagGlobalPool (shared cross-layer HBM slot arena)
+    uint32_t reserved_spares;    // 0 = 1-for-1 swap; > 0 = pure growth when free spares below limit > reserved_spares
+    uint64_t warm_order;         // optional const int32_t[num_host_experts] priority list for idle elastic warm-fill (0 = off)
+    uint64_t _reserved[7];
 };
 
-static_assert(sizeof(LayerMoverDesc) == 192, "LayerMoverDesc layout mismatch");
+static_assert(sizeof(LayerMoverDesc) == 256, "LayerMoverDesc layout mismatch");
 static_assert(offsetof(LayerMoverDesc, predictor_state) == 136, "LayerMoverDesc predictor_state offset mismatch");
 static_assert(offsetof(LayerMoverDesc, hbm_w13_scale) == 144, "LayerMoverDesc hbm_w13_scale offset mismatch");
+static_assert(offsetof(LayerMoverDesc, pool_flags) == 184, "LayerMoverDesc pool_flags offset mismatch");
+static_assert(offsetof(LayerMoverDesc, reserved_spares) == 188, "LayerMoverDesc reserved_spares offset mismatch");
+static_assert(offsetof(LayerMoverDesc, warm_order) == 192, "LayerMoverDesc warm_order offset mismatch");
 
 struct alignas(16) MoverRequest {
     uint32_t layer_idx;
@@ -105,7 +126,7 @@ struct alignas(64) MoverQueueHeader {
     int32_t  active_spare_slot;
     int32_t  active_victim_expert;
     int32_t  active_victim_slot;
-    uint32_t _pad0;
+    uint32_t active_victim_layer; // victim's owning layer (== active_layer in per-layer mode)
     uint64_t predict_hits;
     uint64_t predict_misses;
     uint64_t predict_enqueues;
@@ -117,7 +138,10 @@ struct alignas(64) MoverQueueHeader {
     uint32_t active_cmd;         // 0 = stop, 1 = decode swap, 2 = prefill stage
     uint32_t active_stage_slot;  // active slot index in stage_slots[0..3]
     uint32_t active_cold_count;  // active cold row count in stage_cold_rows[]
-    uint32_t _pad2[5];
+    uint32_t global_victim_cursor; // clock-hand cursor in [0, global_total_slots)
+    uint32_t global_pool_mode;     // 1 when layers participate in shared cross-layer HBM slot pools
+    uint32_t global_total_slots;   // shared slot count when all layers share one pool (else max pool slots)
+    uint32_t _pad2[2];
     StageRequest stage_slots[kNumStageSlots];
     int32_t stage_cold_rows[kMaxPredictExperts];
     uint32_t predict_head;       // consumer head for worker-offloaded predictor ring
@@ -132,10 +156,14 @@ struct alignas(64) MoverQueueHeader {
 };
 
 static_assert(sizeof(MoverQueueHeader) == 270784, "MoverQueueHeader layout mismatch");
+static_assert(offsetof(MoverQueueHeader, active_victim_layer) == 44, "MoverQueueHeader active_victim_layer offset mismatch");
 static_assert(offsetof(MoverQueueHeader, worker_running) == 80, "MoverQueueHeader worker_running offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_req_seq) == 84, "MoverQueueHeader stage_req_seq offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_head_seq) == 88, "MoverQueueHeader stage_head_seq offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_in_flight) == 92, "MoverQueueHeader stage_in_flight offset mismatch");
+static_assert(offsetof(MoverQueueHeader, global_victim_cursor) == 108, "MoverQueueHeader global_victim_cursor offset mismatch");
+static_assert(offsetof(MoverQueueHeader, global_pool_mode) == 112, "MoverQueueHeader global_pool_mode offset mismatch");
+static_assert(offsetof(MoverQueueHeader, global_total_slots) == 116, "MoverQueueHeader global_total_slots offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_slots) == 128, "MoverQueueHeader stage_slots offset mismatch");
 static_assert(offsetof(MoverQueueHeader, stage_cold_rows) == 384, "MoverQueueHeader stage_cold_rows offset mismatch");
 static_assert(offsetof(MoverQueueHeader, predict_ring) == 4544, "MoverQueueHeader predict_ring offset mismatch");
@@ -157,11 +185,17 @@ struct alignas(64) PredictorLayerState {
     uint32_t max_predict_rows;      // skip scoring/enqueueing when num_rows > max_predict_rows
     uint32_t num_host_experts;      // movable host-backed experts [0, num_host_experts); >= num_host_experts are pinned HBM-only
     uint32_t max_score_multiplier;  // 0 = uncapped TinyLFU (fb = sc >> 9); > 0 = bounded decayed-LRU (cap = mult * promote_threshold)
-    uint32_t _pad[12];
+    uint64_t best_vic_keys[4];      // cached top-4 coldest eligible victim keys in this layer (~0ull = empty)
+    uint32_t cur_resident_slots;    // live movable HBM slots currently owned by this layer (global-pool mode)
+    uint32_t min_resident_slots;    // per-layer resident slot floor in global-pool mode (default 1)
+    uint32_t _pad_tail[2];
 };
 
 static_assert(sizeof(PredictorLayerState) == 128, "PredictorLayerState layout mismatch");
 static_assert(offsetof(PredictorLayerState, max_score_multiplier) == 76, "PredictorLayerState max_score_multiplier offset mismatch");
+static_assert(offsetof(PredictorLayerState, best_vic_keys) == 80, "PredictorLayerState best_vic_keys offset mismatch");
+static_assert(offsetof(PredictorLayerState, cur_resident_slots) == 112, "PredictorLayerState cur_resident_slots offset mismatch");
+static_assert(offsetof(PredictorLayerState, min_resident_slots) == 116, "PredictorLayerState min_resident_slots offset mismatch");
 
 __device__ __forceinline__ uint32_t predictor_max_score(uint32_t promote_threshold, uint32_t max_score_mult) {
     if (max_score_mult == 0u) return 0x7FFFFFFFu;
@@ -1090,17 +1124,26 @@ __global__ void sm103_layer_enter_predict_kernel(
                         }
                     }
 
-                    const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
                     uint32_t n_valid = 0u;
-                    for (uint32_t p = 0u; p < pairs; ++p) {
-                        const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
-                        const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
-                        const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
-                        const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
-                        if (v_fb == 0u || c_sc >= scores[ve]) {
+                    if (queue_hdr->global_pool_mode != 0u) {
+                        for (uint32_t p = 0u; p < n_cold; ++p) {
+                            const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
                             s_enq_cold[n_valid] = ce;
-                            s_enq_vic[n_valid] = ve;
+                            s_enq_vic[n_valid] = -1;
                             n_valid += 1u;
+                        }
+                    } else {
+                        const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
+                        for (uint32_t p = 0u; p < pairs; ++p) {
+                            const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
+                            const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
+                            const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
+                            const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
+                            if (v_fb == 0u || c_sc >= scores[ve]) {
+                                s_enq_cold[n_valid] = ce;
+                                s_enq_vic[n_valid] = ve;
+                                n_valid += 1u;
+                            }
                         }
                     }
 
@@ -1406,17 +1449,26 @@ __global__ void sm103_predict_only_kernel(
                         }
                     }
                 }
-                const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
                 uint32_t n_valid = 0u;
-                for (uint32_t p = 0u; p < pairs; ++p) {
-                    const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
-                    const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
-                    const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
-                    const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
-                    if (v_fb == 0u || c_sc >= scores[ve]) {
+                if (queue_hdr->global_pool_mode != 0u) {
+                    for (uint32_t p = 0u; p < n_cold; ++p) {
+                        const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
                         s_enq_cold[n_valid] = ce;
-                        s_enq_vic[n_valid] = ve;
+                        s_enq_vic[n_valid] = -1;
                         n_valid += 1u;
+                    }
+                } else {
+                    const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
+                    for (uint32_t p = 0u; p < pairs; ++p) {
+                        const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
+                        const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
+                        const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
+                        const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
+                        if (v_fb == 0u || c_sc >= scores[ve]) {
+                            s_enq_cold[n_valid] = ce;
+                            s_enq_vic[n_valid] = ve;
+                            n_valid += 1u;
+                        }
                     }
                 }
                 uint32_t base_idx = 0u;
@@ -1497,6 +1549,287 @@ __global__ void sm103_enqueue_swap_batch_kernel(
     }
 }
 
+__device__ __forceinline__ void refresh_layer_best_victims(
+    const LayerMoverDesc& L,
+    PredictorLayerState* pred
+) {
+    const uint32_t host_limit =
+        (L.num_host_experts > 0u && L.num_host_experts <= L.num_experts)
+            ? L.num_host_experts
+            : L.num_experts;
+    const int32_t* live_map = reinterpret_cast<const int32_t*>(L.live_slot_map);
+    const uint32_t* scores = reinterpret_cast<const uint32_t*>(pred->scores);
+    const uint32_t* last_seen = reinterpret_cast<const uint32_t*>(pred->last_seen);
+    const uint32_t* born = reinterpret_cast<const uint32_t*>(pred->born);
+    const uint32_t step_now = pred->step_clock;
+    const uint32_t min_age = pred->min_age_steps;
+    const uint32_t promote_threshold = pred->promote_threshold;
+    const uint32_t max_score_mult = pred->max_score_multiplier;
+
+    uint64_t top4[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+    for (uint32_t e = 0u; e < host_limit; ++e) {
+        if (live_map[e] < 0) continue;
+        const uint32_t b = born[e];
+        if ((b & 0x80000000u) == 0u) continue;
+        const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
+        if (age < min_age) continue;
+        const uint32_t fb = predictor_victim_bucket(scores[e], promote_threshold, max_score_mult);
+        const uint32_t idle = (step_now - last_seen[e]) & 0x7FFFFFFFu;
+        const uint32_t rec_key = 0x7FFFFFFFu - idle;
+        const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
+                            (static_cast<uint64_t>(rec_key) << 16) |
+                            static_cast<uint64_t>(e);
+        if (vk < top4[3]) {
+            uint32_t pos = 3u;
+            while (pos > 0u && vk < top4[pos - 1u]) {
+                top4[pos] = top4[pos - 1u];
+                pos -= 1u;
+            }
+            top4[pos] = vk;
+        }
+    }
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        pred->best_vic_keys[i] = top4[i];
+    }
+    pred->_pad_tail[0] = step_now;
+    pred->_pad_tail[1] = (top4[0] == ~0ull) ? 1u : 0u;
+}
+
+__device__ __forceinline__ bool find_global_victim_predictor(
+    LayerMoverDesc* layers,
+    uint32_t num_layers,
+    uint32_t target_layer,
+    uint32_t cand_sc,
+    int32_t spare_slot,
+    const int32_t* urgent_exps,
+    uint32_t urgent_cnt,
+    bool shadow_admit,
+    uint32_t& out_vic_layer,
+    int32_t& out_vic_expert,
+    int32_t& out_vic_slot
+) {
+    uint64_t best_idle_vk = ~0ull;
+    uint32_t best_idle_vl = 0u;
+    int32_t best_idle_ve = -1;
+    int32_t best_idle_vs = -1;
+    uint32_t best_idle_vsc = 0u;
+
+    uint64_t best_act_vk = ~0ull;
+    uint32_t best_act_vl = 0u;
+    int32_t best_act_ve = -1;
+    int32_t best_act_vs = -1;
+    uint32_t best_act_vsc = 0u;
+
+    const uint64_t target_owner_ptr = layers[target_layer].slot_owner;
+    for (uint32_t vl = 0u; vl < num_layers; ++vl) {
+        const LayerMoverDesc& Lv = layers[vl];
+        if ((Lv.pool_flags & kLayerFlagGlobalPool) == 0u ||
+            Lv.slot_owner != target_owner_ptr ||
+            Lv.predictor_state == 0ull) {
+            continue;
+        }
+        PredictorLayerState* pv = reinterpret_cast<PredictorLayerState*>(Lv.predictor_state);
+        if (vl != target_layer && pv->cur_resident_slots <= pv->min_resident_slots) continue;
+
+        const uint32_t host_limit =
+            (Lv.num_host_experts > 0u && Lv.num_host_experts <= Lv.num_experts)
+                ? Lv.num_host_experts
+                : Lv.num_experts;
+        const int32_t* live_map_v = reinterpret_cast<const int32_t*>(Lv.live_slot_map);
+        const uint32_t* scores_v = reinterpret_cast<const uint32_t*>(pv->scores);
+        const uint32_t* last_seen_v = reinterpret_cast<const uint32_t*>(pv->last_seen);
+        const uint32_t* born_v = reinterpret_cast<const uint32_t*>(pv->born);
+        const uint32_t step_v = pv->step_clock;
+        const uint32_t min_age_v = pv->min_age_steps;
+
+        auto pick_cached = [&](uint64_t& layer_vk, int32_t& layer_ve, int32_t& layer_vs, uint32_t& layer_vsc) -> bool {
+            layer_vk = ~0ull;
+            layer_ve = -1;
+            layer_vs = -1;
+            layer_vsc = 0u;
+            bool any_valid_slot = false;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint64_t key = pv->best_vic_keys[i];
+                if (key == ~0ull) continue;
+                const uint32_t e = static_cast<uint32_t>(key & 0xFFFFull);
+                if (e >= host_limit) continue;
+                const int32_t s_val = live_map_v[e];
+                if (s_val < 0 || s_val == spare_slot) {
+                    pv->best_vic_keys[i] = ~0ull;
+                    continue;
+                }
+                const uint32_t b = born_v[e];
+                if ((b & 0x80000000u) == 0u) {
+                    pv->best_vic_keys[i] = ~0ull;
+                    continue;
+                }
+                const uint32_t age = (step_v - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
+                if (age < min_age_v) continue;
+                any_valid_slot = true;
+                if (vl == target_layer && urgent_exps != nullptr && urgent_cnt > 0u) {
+                    bool in_urgent = false;
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        if (k < urgent_cnt && urgent_exps[k] == static_cast<int32_t>(e)) in_urgent = true;
+                    }
+                    if (in_urgent) continue;
+                }
+                const uint32_t sc_e = scores_v[e];
+                const uint32_t fb = predictor_victim_bucket(sc_e, pv->promote_threshold, pv->max_score_multiplier);
+                const uint32_t idle = (step_v - last_seen_v[e]) & 0x7FFFFFFFu;
+                const uint32_t rec_key = 0x7FFFFFFFu - idle;
+                const uint64_t fresh_vk = (static_cast<uint64_t>(fb) << 48) |
+                                          (static_cast<uint64_t>(rec_key) << 16) |
+                                          static_cast<uint64_t>(e);
+                if (fresh_vk < layer_vk) {
+                    layer_vk = fresh_vk;
+                    layer_ve = static_cast<int32_t>(e);
+                    layer_vs = s_val;
+                    layer_vsc = sc_e;
+                }
+            }
+            return any_valid_slot;
+        };
+
+        uint64_t l_vk = ~0ull;
+        int32_t l_ve = -1;
+        int32_t l_vs = -1;
+        uint32_t l_vsc = 0u;
+        bool had_cache = pick_cached(l_vk, l_ve, l_vs, l_vsc);
+        if (!had_cache && !(pv->_pad_tail[1] == 1u && pv->_pad_tail[0] == step_v)) {
+            refresh_layer_best_victims(Lv, pv);
+            pick_cached(l_vk, l_ve, l_vs, l_vsc);
+        }
+        if (l_vs < 0) continue;
+
+        uint32_t ep_v = 0u;
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                     : "=r"(ep_v) : "l"(reinterpret_cast<const uint32_t*>(Lv.layer_epoch)) : "memory");
+        if ((ep_v & 1u) == 0u) {
+            if (l_vk < best_idle_vk) {
+                best_idle_vk = l_vk;
+                best_idle_vl = vl;
+                best_idle_ve = l_ve;
+                best_idle_vs = l_vs;
+                best_idle_vsc = l_vsc;
+            }
+        } else {
+            if (l_vk < best_act_vk) {
+                best_act_vk = l_vk;
+                best_act_vl = vl;
+                best_act_ve = l_ve;
+                best_act_vs = l_vs;
+                best_act_vsc = l_vsc;
+            }
+        }
+    }
+
+    uint64_t chosen_vk = ~0ull;
+    uint32_t chosen_vl = 0u;
+    int32_t chosen_ve = -1;
+    int32_t chosen_vs = -1;
+    uint32_t chosen_vsc = 0u;
+    if (best_idle_vs >= 0) {
+        chosen_vk = best_idle_vk;
+        chosen_vl = best_idle_vl;
+        chosen_ve = best_idle_ve;
+        chosen_vs = best_idle_vs;
+        chosen_vsc = best_idle_vsc;
+    } else if (best_act_vs >= 0) {
+        chosen_vk = best_act_vk;
+        chosen_vl = best_act_vl;
+        chosen_ve = best_act_ve;
+        chosen_vs = best_act_vs;
+        chosen_vsc = best_act_vsc;
+    } else {
+        return false;
+    }
+
+    const uint32_t vic_fb = static_cast<uint32_t>(chosen_vk >> 48);
+    if (shadow_admit) {
+        // Shadow lookahead admits freely into cold/stale slots (fb <= 1), while protecting hotter core experts.
+        if (vic_fb > 1u && cand_sc < chosen_vsc) {
+            return false;
+        }
+    } else {
+        // Strict TinyLFU hysteresis: incoming cold expert must beat the global coldest victim
+        // by >= 25% + 1 miss (256) so transient bursts do not thrash resident working sets.
+        const uint32_t req_sc = chosen_vsc + (chosen_vsc >> 2) + 256u;
+        if (cand_sc < req_sc) {
+            return false;
+        }
+    }
+    out_vic_layer = chosen_vl;
+    out_vic_expert = chosen_ve;
+    out_vic_slot = chosen_vs;
+    return true;
+}
+
+__device__ __forceinline__ bool find_global_victim_clock(
+    LayerMoverDesc* layers,
+    uint32_t num_layers,
+    uint64_t pool_owner_ptr,
+    const int32_t* global_slot_owner,
+    uint32_t total_slots,
+    uint32_t& cursor_ref,
+    int32_t spare_slot,
+    uint32_t& out_vic_layer,
+    int32_t& out_vic_expert,
+    int32_t& out_vic_slot
+) {
+    if (total_slots < 2u) return false;
+    const uint32_t cursor = cursor_ref % total_slots;
+    // Pass 0 prefers an idle victim layer (even layer_epoch -> 0 RCU wait); pass 1 accepts any active layer.
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t step = 0u; step < total_slots; ++step) {
+            const uint32_t cand = (cursor + step) % total_slots;
+            if (static_cast<int32_t>(cand) == spare_slot) continue;
+            const int32_t packed = global_slot_owner[cand];
+            if (packed < 0) continue;
+            const uint32_t vl = unpack_global_layer(packed);
+            const int32_t ve = unpack_global_expert(packed);
+            if (vl >= num_layers) continue;
+            const LayerMoverDesc& Lv = layers[vl];
+            if (Lv.slot_owner != pool_owner_ptr) continue;
+            const uint32_t host_limit =
+                (Lv.num_host_experts > 0u && Lv.num_host_experts <= Lv.num_experts)
+                    ? Lv.num_host_experts
+                    : Lv.num_experts;
+            if (ve < 0 || static_cast<uint32_t>(ve) >= host_limit) continue;
+            const int32_t* live_map_v = reinterpret_cast<const int32_t*>(Lv.live_slot_map);
+            if (live_map_v[ve] != static_cast<int32_t>(cand)) continue;
+            if (pass == 0u) {
+                uint32_t ep_v = 0u;
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                             : "=r"(ep_v) : "l"(reinterpret_cast<const uint32_t*>(Lv.layer_epoch)) : "memory");
+                if ((ep_v & 1u) != 0u) continue;
+            }
+            cursor_ref = (cand + 1u) % total_slots;
+            out_vic_layer = vl;
+            out_vic_expert = ve;
+            out_vic_slot = static_cast<int32_t>(cand);
+            return true;
+        }
+    }
+    return false;
+}
+
+__device__ __forceinline__ void invalidate_layer_victim_entry(
+    PredictorLayerState* pred,
+    int32_t evicted_expert
+) {
+    if (pred == nullptr || evicted_expert < 0) return;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint64_t k = pred->best_vic_keys[i];
+        if (k != ~0ull && static_cast<int32_t>(k & 0xFFFFull) == evicted_expert) {
+            pred->best_vic_keys[i] = ~0ull;
+        }
+    }
+}
+
 __global__ void sm103_persistent_mover_kernel(
     LayerMoverDesc* __restrict__ layers,
     uint32_t num_layers,
@@ -1545,6 +1878,8 @@ __global__ void sm103_persistent_mover_kernel(
     uint32_t pred_offload_count = 0u;
     uint32_t urgent_active_seq = 0u;
     uint32_t urgent_next_idx = 0u;
+    uint32_t warm_layer_cursor = 0u;
+    bool warm_idle_done = false;
 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         asm volatile("st.release.gpu.global.u32 [%0], 1;"
@@ -1572,6 +1907,7 @@ __global__ void sm103_persistent_mover_kernel(
     };
 
     while (true) {
+        bool step_is_warm_fill = false;
         // Step 1: CTA 0 polls stop_flag, high-priority prefill stage slots, and lock-free MPSC swap ring.
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             uint32_t should_stop = 0u;
@@ -1579,10 +1915,12 @@ __global__ void sm103_persistent_mover_kernel(
             uint32_t chosen_layer = 0u;
             int32_t chosen_expert_in = -1;
             int32_t chosen_spare_slot = -1;
+            uint32_t chosen_victim_layer = 0u;
             int32_t chosen_victim_expert = -1;
             int32_t chosen_victim_slot = -1;
             uint32_t chosen_stage_slot = 0u;
             uint32_t chosen_cold_count = 0u;
+            const bool global_pool_mode = (hdr->global_pool_mode != 0u);
 
             // Step 1 uses TMA smem[0..127] exclusively on CTA 0 thread 0 (all other threads wait at Step 2 barrier)
             // to eliminate .local stack spills for small sorting/enqueue scratch arrays.
@@ -1712,11 +2050,22 @@ __global__ void sm103_persistent_mover_kernel(
                                 urgent_active_seq = u_seq;
                                 urgent_next_idx = 0u;
                             }
-                            const uint32_t u_layer = hdr->urgent_layer;
-                            const uint32_t u_cnt_raw = hdr->urgent_count;
+                            uint32_t u_layer = 0u;
+                            uint32_t u_cnt_field = 0u;
+                            asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                                         : "=r"(u_layer) : "l"(&hdr->urgent_layer) : "memory");
+                            asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                                         : "=r"(u_cnt_field) : "l"(&hdr->urgent_count) : "memory");
+                            const bool u_shadow_admit = (u_cnt_field & kUrgentCountShadowAdmit) != 0u;
+                            const uint32_t u_cnt_raw = u_cnt_field & ~kUrgentCountShadowAdmit;
                             const uint32_t u_cnt = u_cnt_raw <= 4u ? u_cnt_raw : 4u;
                             #pragma unroll
-                            for (uint32_t k = 0u; k < 4u; ++k) s_u_exps[k] = hdr->urgent_experts[k];
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                int32_t ue = -1;
+                                asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                                             : "=r"(ue) : "l"(&hdr->urgent_experts[k]) : "memory");
+                                s_u_exps[k] = ue;
+                            }
                             asm volatile("fence.acq_rel.gpu;" ::: "memory");
                             uint32_t u_seq2 = 0u;
                             asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
@@ -1728,6 +2077,7 @@ __global__ void sm103_persistent_mover_kernel(
                             if (u_layer < num_layers && u_cnt > 0u && layers[u_layer].num_hbm_slots >= 2u &&
                                 layers[u_layer].predictor_state != 0ull) {
                                 LayerMoverDesc& Lu = layers[u_layer];
+                                const bool u_is_global = global_pool_mode && ((Lu.pool_flags & kLayerFlagGlobalPool) != 0u);
                                 uint32_t ep_now = 0u;
                                 asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
                                              : "=r"(ep_now) : "l"(reinterpret_cast<const uint32_t*>(Lu.layer_epoch)) : "memory");
@@ -1746,15 +2096,18 @@ __global__ void sm103_persistent_mover_kernel(
                                     const uint32_t step_now = pred->step_clock;
                                     const uint32_t min_age = pred->min_age_steps;
                                     const uint32_t cd_steps = pred->cooldown_steps;
-                                    const uint32_t urgent_min_score = pred->promote_threshold >> 1;
+                                    const uint32_t urgent_min_score = pred->promote_threshold;
+                                    const uint32_t scan_slots = Lu.num_hbm_slots;
 
                                     int32_t spare_slot = -1;
-                                    for (uint32_t s = 0u; s < Lu.num_hbm_slots; ++s) {
+                                    uint32_t free_spares = 0u;
+                                    for (uint32_t s = 0u; s < scan_slots; ++s) {
                                         if (slot_owner[s] < 0) {
-                                            spare_slot = static_cast<int32_t>(s);
-                                            break;
+                                            if (spare_slot < 0) spare_slot = static_cast<int32_t>(s);
+                                            free_spares += 1u;
                                         }
                                     }
+                                    const bool pure_grow = (Lu.reserved_spares > 0u) && (free_spares > Lu.reserved_spares);
                                     if (spare_slot >= 0) {
                                         while (urgent_next_idx < u_cnt) {
                                             const int32_t cand_e = s_u_exps[urgent_next_idx++];
@@ -1762,15 +2115,49 @@ __global__ void sm103_persistent_mover_kernel(
                                                 live_map[cand_e] >= 0) {
                                                 continue;
                                             }
-                                            // TinyLFU + cooldown admission guard: never thrash on 1-hit wonders.
+                                            // Cooldown admission guard: never thrash on repeated urgent triggers.
                                             if ((step_now - cooldown[cand_e]) < cd_steps) {
                                                 continue;
                                             }
                                             const uint32_t cand_sc = scores[cand_e];
-                                            if (cand_sc < urgent_min_score) {
+                                            if (!u_shadow_admit && cand_sc < urgent_min_score) {
                                                 continue;
                                             }
-                                            // Pick best TinyLFU resident movable victim (protected by min_age_steps).
+                                            if (pure_grow) {
+                                                cooldown[cand_e] = step_now;
+                                                chosen_cmd = 1u;
+                                                chosen_layer = u_layer;
+                                                chosen_expert_in = cand_e;
+                                                chosen_spare_slot = spare_slot;
+                                                chosen_victim_layer = u_layer;
+                                                chosen_victim_expert = -1;
+                                                chosen_victim_slot = -1;
+                                                found_urgent = true;
+                                                break;
+                                            }
+                                            if (u_is_global) {
+                                                uint32_t g_vl = u_layer;
+                                                int32_t g_ve = -1;
+                                                int32_t g_vs = -1;
+                                                if (find_global_victim_predictor(
+                                                        layers, num_layers, u_layer, cand_sc, spare_slot,
+                                                        s_u_exps, u_cnt, u_shadow_admit,
+                                                        g_vl, g_ve, g_vs)) {
+                                                    cooldown[cand_e] = step_now;
+                                                    chosen_cmd = 1u;
+                                                    chosen_layer = u_layer;
+                                                    chosen_expert_in = cand_e;
+                                                    chosen_spare_slot = spare_slot;
+                                                    chosen_victim_layer = g_vl;
+                                                    chosen_victim_expert = g_ve;
+                                                    chosen_victim_slot = g_vs;
+                                                    found_urgent = true;
+                                                    break;
+                                                }
+                                                urgent_next_idx = u_cnt;
+                                                break;
+                                            }
+                                            // Per-layer mode: pick best TinyLFU resident movable victim (protected by min_age_steps).
                                             uint64_t best_vk = ~0ull;
                                             int32_t best_ve = -1;
                                             int32_t best_vs = -1;
@@ -1803,7 +2190,11 @@ __global__ void sm103_persistent_mover_kernel(
                                             }
                                             if (best_vs >= 0) {
                                                 const uint32_t vic_fb = static_cast<uint32_t>(best_vk >> 48);
-                                                if (vic_fb != 0u && cand_sc < scores[best_ve]) {
+                                                if (u_shadow_admit) {
+                                                    if (vic_fb > 1u && cand_sc < scores[best_ve]) {
+                                                        continue;
+                                                    }
+                                                } else if (vic_fb != 0u && cand_sc < scores[best_ve]) {
                                                     continue;
                                                 }
                                                 cooldown[cand_e] = step_now;
@@ -1811,6 +2202,7 @@ __global__ void sm103_persistent_mover_kernel(
                                                 chosen_layer = u_layer;
                                                 chosen_expert_in = cand_e;
                                                 chosen_spare_slot = spare_slot;
+                                                chosen_victim_layer = u_layer;
                                                 chosen_victim_expert = best_ve;
                                                 chosen_victim_slot = best_vs;
                                                 found_urgent = true;
@@ -1911,6 +2303,8 @@ __global__ void sm103_persistent_mover_kernel(
 
                                 const uint32_t max_score_mult = pred->max_score_multiplier;
                                 const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
+                                const bool p_is_global = global_pool_mode && ((Lp.pool_flags & kLayerFlagGlobalPool) != 0u);
+                                const uint32_t k_vic_cap = p_is_global ? 4u : k_max;
                                 for (uint32_t e = 0u; e < host_limit; ++e) {
                                     const int32_t slot_val = live_map[e];
                                     const uint32_t hits = static_cast<uint32_t>(s_pred_hits[e]);
@@ -1935,7 +2329,7 @@ __global__ void sm103_persistent_mover_kernel(
                                             ls = step_now;
                                             last_seen[e] = ls;
                                         }
-                                        if (eval_swap && hits == 0u) {
+                                        if ((eval_swap || p_is_global) && hits == 0u) {
                                             const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                                             if (age >= min_age_steps) {
                                                 const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
@@ -1945,12 +2339,12 @@ __global__ void sm103_persistent_mover_kernel(
                                                                     (static_cast<uint64_t>(rec_key) << 16) |
                                                                     static_cast<uint64_t>(e);
                                                 uint32_t pos = n_vic;
-                                                if (pos < k_max) {
+                                                if (pos < k_vic_cap) {
                                                     n_vic += 1u;
-                                                } else if (vk >= s_top_vic[k_max - 1u]) {
+                                                } else if (vk >= s_top_vic[k_vic_cap - 1u]) {
                                                     pos = 4u;
                                                 } else {
-                                                    pos = k_max - 1u;
+                                                    pos = k_vic_cap - 1u;
                                                 }
                                                 if (pos < 4u) {
                                                     while (pos > 0u && vk < s_top_vic[pos - 1u]) {
@@ -1984,6 +2378,14 @@ __global__ void sm103_persistent_mover_kernel(
                                         }
                                     }
                                 }
+                                if (p_is_global) {
+                                    #pragma unroll
+                                    for (uint32_t p = 0u; p < 4u; ++p) {
+                                        pred->best_vic_keys[p] = (p < n_vic) ? s_top_vic[p] : ~0ull;
+                                    }
+                                    pred->_pad_tail[0] = step_now;
+                                    pred->_pad_tail[1] = (n_vic == 0u) ? 1u : 0u;
+                                }
 
                                 const uint64_t tot_hits = hdr->predict_hits + static_cast<uint64_t>(p_hbm_hits);
                                 const uint64_t tot_misses = hdr->predict_misses + static_cast<uint64_t>(p_host_misses);
@@ -1992,18 +2394,48 @@ __global__ void sm103_persistent_mover_kernel(
                                 asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
                                              :: "l"(&hdr->predict_misses), "l"(tot_misses) : "memory");
 
-                                const uint32_t pairs = n_cold < n_vic ? n_cold : n_vic;
-                                if (eval_swap && pairs > 0u) {
+                                if (eval_swap) {
                                     uint32_t n_valid = 0u;
-                                    for (uint32_t p = 0u; p < pairs; ++p) {
-                                        const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
-                                        const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[p] >> 48);
-                                        const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
-                                        const int32_t ve = static_cast<int32_t>(s_top_vic[p] & 0xFFFFull);
-                                        if (v_fb == 0u || c_sc >= scores[ve]) {
+                                    if (p_is_global) {
+                                        // Global-pool mode: enqueue hot cold misses with victim=-1 so Priority 3
+                                        // chooses the true global coldest victim across all layers at swap time.
+                                        for (uint32_t p = 0u; p < n_cold; ++p) {
+                                            const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
                                             s_enq_cold[n_valid] = ce;
-                                            s_enq_vic[n_valid] = ve;
+                                            s_enq_vic[n_valid] = -1;
                                             n_valid += 1u;
+                                        }
+                                    } else {
+                                        uint32_t p_grow_slots = 0u;
+                                        if (Lp.reserved_spares > 0u && n_cold > 0u) {
+                                            const uint32_t p_scan_slots = Lp.num_hbm_slots;
+                                            const int32_t* p_owner = reinterpret_cast<const int32_t*>(Lp.slot_owner);
+                                            uint32_t p_free = 0u;
+                                            for (uint32_t s = 0u; s < p_scan_slots; ++s) {
+                                                if (p_owner[s] < 0) p_free += 1u;
+                                            }
+                                            if (p_free > Lp.reserved_spares) {
+                                                p_grow_slots = p_free - Lp.reserved_spares;
+                                            }
+                                        }
+                                        uint32_t v_idx = 0u;
+                                        for (uint32_t p = 0u; p < n_cold; ++p) {
+                                            const int32_t ce = static_cast<int32_t>((s_top_cold[p] & 0xFFFFFFFFull) - 1ull);
+                                            if (p < p_grow_slots) {
+                                                s_enq_cold[n_valid] = ce;
+                                                s_enq_vic[n_valid] = -1;
+                                                n_valid += 1u;
+                                            } else if (v_idx < n_vic) {
+                                                const uint32_t c_sc = static_cast<uint32_t>(s_top_cold[p] >> 32);
+                                                const uint32_t v_fb = static_cast<uint32_t>(s_top_vic[v_idx] >> 48);
+                                                const int32_t ve = static_cast<int32_t>(s_top_vic[v_idx] & 0xFFFFull);
+                                                v_idx += 1u;
+                                                if (v_fb == 0u || c_sc >= scores[ve]) {
+                                                    s_enq_cold[n_valid] = ce;
+                                                    s_enq_vic[n_valid] = ve;
+                                                    n_valid += 1u;
+                                                }
+                                            }
                                         }
                                     }
                                     uint32_t base_idx = 0u;
@@ -2060,6 +2492,80 @@ __global__ void sm103_persistent_mover_kernel(
                              : "=r"(tail) : "l"(&hdr->tail) : "memory");
                 const uint32_t head = hdr->head;
                 if (tail == head) {
+                    // Priority 4: idle background warm-fill into free slots above reserved_spares
+                    // (zero eviction, zero RCU wait). Pass 0 fills calibrated hot experts (score > 0)
+                    // across layers to reproduce exact global top-K residency; pass 1 falls back to
+                    // round-robin warm_order when scores are uncalibrated.
+                    bool found_warm = false;
+                    if (!warm_idle_done && num_layers > 0u) {
+                        for (uint32_t score_pass = 0u; score_pass < 2u && !found_warm; ++score_pass) {
+                            for (uint32_t step = 0u; step < num_layers; ++step) {
+                                const uint32_t wl = (warm_layer_cursor + step) % num_layers;
+                                const LayerMoverDesc& Lw = layers[wl];
+                                if (Lw.warm_order == 0ull || Lw.reserved_spares == 0u ||
+                                    Lw.num_hbm_slots <= Lw.reserved_spares) {
+                                    continue;
+                                }
+                                const uint32_t w_scan_slots = Lw.num_hbm_slots;
+                                const int32_t* w_owner = reinterpret_cast<const int32_t*>(Lw.slot_owner);
+                                int32_t w_spare = -1;
+                                uint32_t w_free = 0u;
+                                for (uint32_t s = 0u; s < w_scan_slots; ++s) {
+                                    if (w_owner[s] < 0) {
+                                        if (w_spare < 0) w_spare = static_cast<int32_t>(s);
+                                        w_free += 1u;
+                                    }
+                                }
+                                if (w_spare < 0 || w_free <= Lw.reserved_spares) {
+                                    continue;
+                                }
+                                const uint32_t w_host_limit =
+                                    (Lw.num_host_experts > 0u && Lw.num_host_experts <= Lw.num_experts)
+                                        ? Lw.num_host_experts
+                                        : Lw.num_experts;
+                                const int32_t* w_live = reinterpret_cast<const int32_t*>(Lw.live_slot_map);
+                                const int32_t* w_order = reinterpret_cast<const int32_t*>(Lw.warm_order);
+                                const uint32_t* w_scores = (Lw.predictor_state != 0ull)
+                                    ? reinterpret_cast<const uint32_t*>(
+                                          reinterpret_cast<const PredictorLayerState*>(Lw.predictor_state)->scores)
+                                    : nullptr;
+                                int32_t best_e = -1;
+                                uint32_t best_sc = 0u;
+                                for (uint32_t idx = 0u; idx < w_host_limit; ++idx) {
+                                    const int32_t e = w_order[idx];
+                                    if (e < 0 || static_cast<uint32_t>(e) >= w_host_limit) continue;
+                                    if (w_live[e] >= 0) continue;
+                                    const uint32_t sc = (w_scores != nullptr) ? w_scores[e] : 0u;
+                                    if (score_pass == 0u && sc == 0u) continue;
+                                    if (best_e < 0 || sc > best_sc) {
+                                        best_e = e;
+                                        best_sc = sc;
+                                        if (w_scores == nullptr) break;
+                                    }
+                                }
+                                if (best_e >= 0) {
+                                    warm_layer_cursor = (wl + 1u) % num_layers;
+                                    chosen_cmd = 1u;
+                                    chosen_layer = wl;
+                                    chosen_expert_in = best_e;
+                                    chosen_spare_slot = w_spare;
+                                    chosen_victim_layer = wl;
+                                    chosen_victim_expert = -1;
+                                    chosen_victim_slot = -1;
+                                    step_is_warm_fill = true;
+                                    found_warm = true;
+                                    idle_iters = 0u;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!found_warm) {
+                            warm_idle_done = true;
+                        }
+                    }
+                    if (found_warm) {
+                        break;
+                    }
                     asm volatile("nanosleep.u32 384;");
                     idle_iters += 1u;
                     continue;
@@ -2107,48 +2613,76 @@ __global__ void sm103_persistent_mover_kernel(
                 }
 
                 // Locate an unmapped spare HBM slot.
+                const bool l_is_global = global_pool_mode && ((L.pool_flags & kLayerFlagGlobalPool) != 0u);
+                const uint32_t scan_slots = L.num_hbm_slots;
                 int32_t spare_slot = -1;
-                for (uint32_t s = 0; s < L.num_hbm_slots; ++s) {
+                uint32_t free_spares = 0u;
+                for (uint32_t s = 0u; s < scan_slots; ++s) {
                     if (slot_owner[s] < 0) {
-                        spare_slot = static_cast<int32_t>(s);
-                        break;
+                        if (spare_slot < 0) spare_slot = static_cast<int32_t>(s);
+                        free_spares += 1u;
                     }
                 }
                 if (spare_slot < 0) {
                     continue;
                 }
 
-                // Choose resident movable victim (< host_limit): explicit request if valid, else clock hand.
+                // Pure-growth promotion into free elastic slots (no eviction, 0 RCU waits) when spares exceed reserve.
+                const bool pure_grow = (L.reserved_spares > 0u) && (free_spares > L.reserved_spares);
+                uint32_t victim_layer = layer_idx;
                 int32_t victim_expert = -1;
                 int32_t victim_slot = -1;
-                if (req_victim >= 0 && static_cast<uint32_t>(req_victim) < host_limit) {
-                    int32_t s = live_map[req_victim];
-                    if (s >= 0 && s != spare_slot) {
-                        victim_expert = req_victim;
-                        victim_slot = s;
-                    }
-                }
-                if (victim_slot < 0) {
-                    uint32_t cursor = L.victim_cursor % L.num_hbm_slots;
-                    for (uint32_t step = 0; step < L.num_hbm_slots; ++step) {
-                        const uint32_t cand = (cursor + step) % L.num_hbm_slots;
-                        const int32_t owner = slot_owner[cand];
-                        if (owner >= 0 && static_cast<uint32_t>(owner) < host_limit && static_cast<int32_t>(cand) != spare_slot) {
-                            victim_expert = owner;
-                            victim_slot = static_cast<int32_t>(cand);
-                            L.victim_cursor = (cand + 1u) % L.num_hbm_slots;
-                            break;
+                if (!pure_grow) {
+                    if (req_victim >= 0 && static_cast<uint32_t>(req_victim) < host_limit) {
+                        int32_t s = live_map[req_victim];
+                        if (s >= 0 && s != spare_slot && static_cast<uint32_t>(s) < scan_slots) {
+                            victim_layer = layer_idx;
+                            victim_expert = req_victim;
+                            victim_slot = s;
                         }
                     }
-                }
-                if (victim_slot < 0) {
-                    continue;
+                    if (victim_slot < 0) {
+                        if (l_is_global) {
+                            if (L.predictor_state != 0ull) {
+                                const PredictorLayerState* p_in = reinterpret_cast<const PredictorLayerState*>(L.predictor_state);
+                                const uint32_t cand_sc = reinterpret_cast<const uint32_t*>(p_in->scores)[expert_in];
+                                find_global_victim_predictor(
+                                    layers, num_layers, layer_idx, cand_sc, spare_slot,
+                                    nullptr, 0u, false,
+                                    victim_layer, victim_expert, victim_slot
+                                );
+                            } else {
+                                find_global_victim_clock(
+                                    layers, num_layers, L.slot_owner, slot_owner, scan_slots,
+                                    L.victim_cursor, spare_slot,
+                                    victim_layer, victim_expert, victim_slot
+                                );
+                            }
+                        } else if (scan_slots >= 2u) {
+                            uint32_t cursor = L.victim_cursor % scan_slots;
+                            for (uint32_t step = 0u; step < scan_slots; ++step) {
+                                const uint32_t cand = (cursor + step) % scan_slots;
+                                const int32_t owner = slot_owner[cand];
+                                if (owner >= 0 && static_cast<uint32_t>(owner) < host_limit && static_cast<int32_t>(cand) != spare_slot) {
+                                    victim_layer = layer_idx;
+                                    victim_expert = owner;
+                                    victim_slot = static_cast<int32_t>(cand);
+                                    L.victim_cursor = (cand + 1u) % scan_slots;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (victim_slot < 0) {
+                        continue;
+                    }
                 }
 
                 chosen_cmd = 1u;
                 chosen_layer = layer_idx;
                 chosen_expert_in = expert_in;
                 chosen_spare_slot = spare_slot;
+                chosen_victim_layer = victim_layer;
                 chosen_victim_expert = victim_expert;
                 chosen_victim_slot = victim_slot;
                 break;
@@ -2159,6 +2693,7 @@ __global__ void sm103_persistent_mover_kernel(
             hdr->active_layer = chosen_layer;
             hdr->active_expert_in = chosen_expert_in;
             hdr->active_spare_slot = chosen_spare_slot;
+            hdr->active_victim_layer = chosen_victim_layer;
             hdr->active_victim_expert = chosen_victim_expert;
             hdr->active_victim_slot = chosen_victim_slot;
             hdr->active_stage_slot = chosen_stage_slot;
@@ -2343,46 +2878,90 @@ __global__ void sm103_persistent_mover_kernel(
             } else {
                 const int32_t expert_in = hdr->active_expert_in;
                 const int32_t spare_slot = hdr->active_spare_slot;
+                const bool step_global = (hdr->global_pool_mode != 0u) && ((L.pool_flags & kLayerFlagGlobalPool) != 0u);
+                const uint32_t victim_layer = step_global ? hdr->active_victim_layer : layer_idx;
                 const int32_t victim_expert = hdr->active_victim_expert;
                 const int32_t victim_slot = hdr->active_victim_slot;
-                int32_t* live_map = reinterpret_cast<int32_t*>(L.live_slot_map);
+                const LayerMoverDesc& Lv = layers[victim_layer];
+                int32_t* live_map_in = reinterpret_cast<int32_t*>(L.live_slot_map);
+                int32_t* live_map_vic = reinterpret_cast<int32_t*>(Lv.live_slot_map);
                 int32_t* slot_owner = reinterpret_cast<int32_t*>(L.slot_owner);
-                uint32_t* epoch_ptr = reinterpret_cast<uint32_t*>(L.layer_epoch);
+                uint32_t* vic_epoch_ptr = reinterpret_cast<uint32_t*>(Lv.layer_epoch);
 
                 asm volatile("fence.proxy.async.global;" ::: "memory");
                 asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                if (victim_slot >= 0 && victim_expert >= 0) {
+                    asm volatile("st.release.gpu.global.s32 [%0], %1;"
+                                 :: "l"(live_map_vic + victim_expert), "r"(-1) : "memory");
+                }
                 asm volatile("st.release.gpu.global.s32 [%0], %1;"
-                             :: "l"(live_map + victim_expert), "r"(-1) : "memory");
-                asm volatile("st.release.gpu.global.s32 [%0], %1;"
-                             :: "l"(live_map + expert_in), "r"(spare_slot) : "memory");
-                // Dekker half 2: order unmap of victim_expert before reading layer_epoch.
-                asm volatile("fence.sc.gpu;" ::: "memory");
+                             :: "l"(live_map_in + expert_in), "r"(spare_slot) : "memory");
+                if (victim_slot >= 0 && victim_expert >= 0) {
+                    // Dekker half 2: order unmap of victim_expert before reading victim layer's layer_epoch.
+                    asm volatile("fence.sc.gpu;" ::: "memory");
 
-                uint32_t ep = 0u;
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                             : "=r"(ep) : "l"(epoch_ptr) : "memory");
-                if (ep & 1u) {
-                    rcu_waits += 1ull;
-                    uint32_t cur = ep;
-                    uint32_t rcu_iters = 0u;
-                    while (cur == ep) {
-                        if ((rcu_iters & 1023u) == 0u) {
-                            uint32_t stop = 0u;
-                            asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
-                                         : "=r"(stop) : "l"(stop_flag) : "memory");
-                            if (stop != 0u) break;
+                    uint32_t ep = 0u;
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                 : "=r"(ep) : "l"(vic_epoch_ptr) : "memory");
+                    if (ep & 1u) {
+                        rcu_waits += 1ull;
+                        uint32_t cur = ep;
+                        uint32_t rcu_iters = 0u;
+                        while (cur == ep) {
+                            if ((rcu_iters & 1023u) == 0u) {
+                                uint32_t stop = 0u;
+                                asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+                                             : "=r"(stop) : "l"(stop_flag) : "memory");
+                                if (stop != 0u) break;
+                            }
+                            rcu_iters += 1u;
+                            asm volatile("nanosleep.u32 32;");
+                            asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                                         : "=r"(cur) : "l"(vic_epoch_ptr) : "memory");
                         }
-                        rcu_iters += 1u;
-                        asm volatile("nanosleep.u32 32;");
-                        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
-                                     : "=r"(cur) : "l"(epoch_ptr) : "memory");
+                        asm volatile("fence.acq_rel.gpu;" ::: "memory");
                     }
-                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
                 }
 
-                // Victim slot is now guaranteed unused by any active MegaMoE invocation.
-                slot_owner[spare_slot] = expert_in;
-                slot_owner[victim_slot] = -1;
+                // Victim slot (if any) is now guaranteed unused by any active invocation on victim_layer.
+                slot_owner[spare_slot] = step_global
+                    ? pack_global_owner(layer_idx, expert_in)
+                    : expert_in;
+                if (victim_slot >= 0) {
+                    slot_owner[victim_slot] = -1;
+                }
+
+                if (L.predictor_state != 0ull) {
+                    PredictorLayerState* pred_in = reinterpret_cast<PredictorLayerState*>(L.predictor_state);
+                    if (step_global && ((victim_slot < 0) || (victim_layer != layer_idx))) {
+                        pred_in->cur_resident_slots += 1u;
+                    }
+                    uint32_t* born_in = reinterpret_cast<uint32_t*>(pred_in->born);
+                    uint32_t* ls_in = reinterpret_cast<uint32_t*>(pred_in->last_seen);
+                    if (step_is_warm_fill) {
+                        // Speculative idle warm-fills start immediately evictable (matching initial
+                        // base residency) so live TinyLFU demand is never blocked for min_age_steps.
+                        const uint32_t warm_born = (pred_in->step_clock > pred_in->min_age_steps)
+                            ? (pred_in->step_clock - pred_in->min_age_steps)
+                            : 0u;
+                        born_in[expert_in] = 0x80000000u | (warm_born & 0x7FFFFFFFu);
+                        ls_in[expert_in] = 0u;
+                    } else {
+                        born_in[expert_in] = 0x80000000u | (pred_in->step_clock & 0x7FFFFFFFu);
+                        ls_in[expert_in] = pred_in->step_clock;
+                    }
+                }
+                if (victim_slot >= 0 && victim_expert >= 0 && Lv.predictor_state != 0ull) {
+                    PredictorLayerState* pred_vic = reinterpret_cast<PredictorLayerState*>(Lv.predictor_state);
+                    if (step_global && victim_layer != layer_idx && pred_vic->cur_resident_slots > 0u) {
+                        pred_vic->cur_resident_slots -= 1u;
+                    }
+                    uint32_t* born_vic = reinterpret_cast<uint32_t*>(pred_vic->born);
+                    born_vic[victim_expert] = 0u;
+                    if (step_global) {
+                        invalidate_layer_victim_entry(pred_vic, victim_expert);
+                    }
+                }
 
                 swaps_completed += 1ull;
                 bytes_copied += L.plane_row_bytes[0] + L.plane_row_bytes[1] + L.plane_row_bytes[2] + L.plane_row_bytes[3];
@@ -2864,6 +3443,355 @@ int queue_header_bytes() { return static_cast<int>(sizeof(MoverQueueHeader)); }
 int queue_request_bytes() { return static_cast<int>(sizeof(MoverRequest)); }
 int predictor_state_bytes() { return static_cast<int>(sizeof(PredictorLayerState)); }
 
+template <typename LogitT>
+__device__ __forceinline__ float load_shadow_logit(const LogitT* ptr, uint64_t idx);
+
+template <>
+__device__ __forceinline__ float load_shadow_logit<float>(const float* ptr, uint64_t idx) {
+    return ptr[idx];
+}
+
+template <>
+__device__ __forceinline__ float load_shadow_logit<__nv_bfloat16>(const __nv_bfloat16* ptr, uint64_t idx) {
+    return __bfloat162float(ptr[idx]);
+}
+
+// Model-agnostic shadow-router lookahead publisher (1 CTA x 256 threads, CUDA-graph-capturable).
+// Consumes BF16 or FP32 logits predicted for target_layer_idx (e.g. L+1 or L+2), filters to
+// cold movable experts via target_live_slot_map, and publishes top max_prefetch (<= 4) cold
+// experts into MoverQueueHeader's lock-free urgent seqlock.
+// Specialized by MAX_CHUNKS (8/16/32 for <=256/<=512/<=1024 experts) so per-thread arrays stay
+// register-resident without local-memory stack spills.
+template <typename LogitT, uint32_t MAX_CHUNKS>
+__global__ void sm103_shadow_lookahead_publish_kernel(
+    const LogitT* __restrict__ shadow_logits,
+    const float* __restrict__ correction_bias,
+    const int32_t* __restrict__ target_live_slot_map,
+    const int64_t* __restrict__ positions,
+    const bool* __restrict__ valid_mask,
+    MoverQueueHeader* __restrict__ queue_hdr,
+    uint32_t target_layer_idx,
+    uint32_t num_rows,
+    uint32_t num_experts,
+    uint32_t num_host_experts,
+    uint32_t top_k,
+    uint32_t max_prefetch,
+    uint32_t router_kind,   // 0 = sigmoid(x) + bias, 1 = raw/softmax(x) + optional bias, 2 = sqrt(softplus(x)) + bias
+    uint32_t shadow_admit   // 1 = set kUrgentCountShadowAdmit for proactive topic-shift prefetch
+) {
+    if (blockIdx.x != 0) return;
+
+    static constexpr uint32_t kMaxLocalExperts = MAX_CHUNKS * 32u;
+    __shared__ uint32_t s_active;
+    __shared__ int32_t  s_slot[kMaxLocalExperts];
+    __shared__ float    s_bias[kMaxLocalExperts];
+    __shared__ uint32_t s_cold_score[kMaxLocalExperts];
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        uint32_t running = 0u, in_flight = 0u;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                     : "=r"(running) : "l"(&queue_hdr->worker_running) : "memory");
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                     : "=r"(in_flight) : "l"(&queue_hdr->stage_in_flight) : "memory");
+        s_active = (running != 0u && in_flight == 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_active == 0u) return;
+
+    for (uint32_t e = tid; e < kMaxLocalExperts; e += blockDim.x) {
+        s_cold_score[e] = 0u;
+        if (e < num_host_experts) {
+            int32_t slot = -1;
+            asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                         : "=r"(slot) : "l"(target_live_slot_map + e) : "memory");
+            s_slot[e] = slot;
+        } else {
+            s_slot[e] = 0;
+        }
+        s_bias[e] = (correction_bias != nullptr && e < num_experts) ? correction_bias[e] : 0.0f;
+    }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t eff_topk = top_k <= 32u ? top_k : 32u;
+
+    for (uint32_t t = warp; t < num_rows; t += 8u) {
+        if ((positions != nullptr && positions[t] < 0) ||
+            (valid_mask != nullptr && !valid_mask[t])) continue;
+        float choices[MAX_CHUNKS];
+        float raw_x[MAX_CHUNKS];
+        uint32_t alive_mask = 0u;
+        const uint64_t row_off = static_cast<uint64_t>(t) * static_cast<uint64_t>(num_experts);
+        #pragma unroll
+        for (uint32_t i = 0u; i < MAX_CHUNKS; ++i) {
+            const uint32_t e = lane + (i << 5);
+            if (e < num_experts) {
+                const float x = load_shadow_logit<LogitT>(shadow_logits, row_off + e);
+                float base;
+                if (router_kind == 0u) {
+                    base = 1.0f / (1.0f + expf(-x));
+                } else if (router_kind == 2u) {
+                    const float sp = x > 20.0f ? x : log1pf(expf(x));
+                    base = sqrtf(sp);
+                } else {
+                    base = x;
+                }
+                choices[i] = base + s_bias[e];
+                raw_x[i] = x;
+                alive_mask |= 1u << i;
+            } else {
+                choices[i] = -1e30f;
+                raw_x[i] = -1e30f;
+            }
+        }
+
+        uint32_t my_top_id = 0xFFFFFFFFu;
+        float my_top_val = 0.0f;
+        for (uint32_t k = 0u; k < eff_topk; ++k) {
+            float v = -1e30f;
+            float rx = -1e30f;
+            uint32_t idx = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint32_t i = 0u; i < MAX_CHUNKS; ++i) {
+                if ((alive_mask & (1u << i)) != 0u) {
+                    const uint32_t e = lane + (i << 5);
+                    if (idx == 0xFFFFFFFFu || choices[i] > v ||
+                        (choices[i] == v && (raw_x[i] > rx || (raw_x[i] == rx && e < idx)))) {
+                        v = choices[i];
+                        rx = raw_x[i];
+                        idx = e;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                const float orx = __shfl_xor_sync(0xFFFFFFFFu, rx, off);
+                const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
+                if (oi != 0xFFFFFFFFu &&
+                    (idx == 0xFFFFFFFFu || ov > v ||
+                     (ov == v && (orx > rx || (orx == rx && oi < idx))))) {
+                    v = ov;
+                    rx = orx;
+                    idx = oi;
+                }
+            }
+            if (idx == 0xFFFFFFFFu) break;
+            if (lane == (idx & 31u)) {
+                alive_mask &= ~(1u << (idx >> 5));
+            }
+            if (lane == k) {
+                my_top_id = idx;
+                my_top_val = v;
+            }
+        }
+
+        if (lane < eff_topk && my_top_id < num_host_experts && s_slot[my_top_id] < 0) {
+            // Rank-weighted + probability-weighted score so top-ranked cold experts beat tail candidates.
+            const float rank_bonus = static_cast<float>(eff_topk - lane) * 64.0f;
+            float prob_approx;
+            if (router_kind == 0u) {
+                prob_approx = fminf(fmaxf(my_top_val - s_bias[my_top_id], 0.0f), 1.0f);
+            } else if (router_kind == 2u) {
+                const float u = fmaxf(my_top_val - s_bias[my_top_id], 0.0f);
+                prob_approx = u / (1.0f + u);
+            } else {
+                prob_approx = 1.0f / (1.0f + expf(-fminf(fmaxf(my_top_val, -10.0f), 10.0f)));
+            }
+            const uint32_t sc_q = 1024u + static_cast<uint32_t>(rank_bonus) +
+                                  static_cast<uint32_t>(prob_approx * 1023.0f);
+            atomicAdd(&s_cold_score[my_top_id], sc_q);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const uint32_t k_cap = max_prefetch <= 4u ? max_prefetch : 4u;
+        uint32_t best_sc[4] = {0u, 0u, 0u, 0u};
+        int32_t best_e[4] = {-1, -1, -1, -1};
+        uint32_t cnt = 0u;
+        for (uint32_t e = 0u; e < num_host_experts; ++e) {
+            const uint32_t sc = s_cold_score[e];
+            if (sc == 0u) continue;
+            uint32_t pos = cnt;
+            if (pos < k_cap) {
+                cnt += 1u;
+            } else if (sc <= best_sc[k_cap - 1u]) {
+                continue;
+            } else {
+                pos = k_cap - 1u;
+            }
+            while (pos > 0u && sc > best_sc[pos - 1u]) {
+                best_sc[pos] = best_sc[pos - 1u];
+                best_e[pos] = best_e[pos - 1u];
+                pos -= 1u;
+            }
+            best_sc[pos] = sc;
+            best_e[pos] = static_cast<int32_t>(e);
+        }
+        if (cnt > 0u) {
+            uint32_t raw_seq = 0u;
+            asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                         : "=r"(raw_seq) : "l"(&queue_hdr->urgent_seq) : "memory");
+            const uint32_t cur = raw_seq & ~1u;
+            const uint32_t writing = cur + 1u;
+            const uint32_t published = cur + 2u;
+            asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                         :: "l"(&queue_hdr->urgent_seq), "r"(writing) : "memory");
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            const uint32_t cnt_field = cnt | (shadow_admit != 0u ? kUrgentCountShadowAdmit : 0u);
+            asm volatile("st.relaxed.gpu.global.u32 [%0], %1;"
+                         :: "l"(&queue_hdr->urgent_layer), "r"(target_layer_idx) : "memory");
+            asm volatile("st.relaxed.gpu.global.u32 [%0], %1;"
+                         :: "l"(&queue_hdr->urgent_count), "r"(cnt_field) : "memory");
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const int32_t ue = i < cnt ? best_e[i] : -1;
+                asm volatile("st.relaxed.gpu.global.s32 [%0], %1;"
+                             :: "l"(&queue_hdr->urgent_experts[i]), "r"(ue) : "memory");
+            }
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                         :: "l"(&queue_hdr->urgent_seq), "r"(published) : "memory");
+        }
+    }
+}
+
+template <typename LogitT>
+static void dispatch_shadow_lookahead_publish(
+    const LogitT* shadow_logits,
+    const float* bias_ptr,
+    const int32_t* target_live_slot_map,
+    const int64_t* pos_ptr,
+    const bool* valid_ptr,
+    MoverQueueHeader* queue_hdr,
+    uint32_t target_layer_idx,
+    uint32_t num_rows,
+    uint32_t num_experts,
+    uint32_t num_host_experts,
+    uint32_t top_k,
+    uint32_t max_prefetch,
+    uint32_t router_kind,
+    uint32_t shadow_admit,
+    cudaStream_t stream
+) {
+    if (num_experts <= 256u) {
+        sm103_shadow_lookahead_publish_kernel<LogitT, 8u><<<1u, 256u, 0u, stream>>>(
+            shadow_logits, bias_ptr, target_live_slot_map, pos_ptr, valid_ptr, queue_hdr,
+            target_layer_idx, num_rows, num_experts, num_host_experts, top_k, max_prefetch,
+            router_kind, shadow_admit
+        );
+    } else if (num_experts <= 512u) {
+        sm103_shadow_lookahead_publish_kernel<LogitT, 16u><<<1u, 256u, 0u, stream>>>(
+            shadow_logits, bias_ptr, target_live_slot_map, pos_ptr, valid_ptr, queue_hdr,
+            target_layer_idx, num_rows, num_experts, num_host_experts, top_k, max_prefetch,
+            router_kind, shadow_admit
+        );
+    } else {
+        sm103_shadow_lookahead_publish_kernel<LogitT, 32u><<<1u, 256u, 0u, stream>>>(
+            shadow_logits, bias_ptr, target_live_slot_map, pos_ptr, valid_ptr, queue_hdr,
+            target_layer_idx, num_rows, num_experts, num_host_experts, top_k, max_prefetch,
+            router_kind, shadow_admit
+        );
+    }
+}
+
+void launch_shadow_lookahead_publish(
+    torch::Tensor shadow_logits,
+    c10::optional<torch::Tensor> correction_bias,
+    torch::Tensor target_live_slot_map,
+    torch::Tensor queue_header,
+    int target_layer_idx,
+    int num_host_experts,
+    int top_k,
+    int max_prefetch,
+    int router_kind,
+    bool shadow_admit,
+    c10::optional<torch::Tensor> positions = c10::nullopt,
+    c10::optional<torch::Tensor> valid_mask = c10::nullopt
+) {
+    TORCH_CHECK(shadow_logits.is_cuda() && shadow_logits.is_contiguous() && shadow_logits.dim() == 2);
+    TORCH_CHECK(shadow_logits.scalar_type() == torch::kBFloat16 || shadow_logits.scalar_type() == torch::kFloat,
+                "shadow_logits must be BF16 or FP32");
+    const auto dev = shadow_logits.device();
+    const int64_t num_rows = shadow_logits.size(0);
+    const int64_t num_experts = shadow_logits.size(1);
+    TORCH_CHECK(num_rows > 0 && num_experts > 0 && num_experts <= static_cast<int64_t>(kMaxPredictExperts));
+    TORCH_CHECK(target_layer_idx >= 0 && num_host_experts > 0 && num_host_experts <= num_experts);
+    TORCH_CHECK(top_k >= 1 && top_k <= 32 && top_k <= num_experts);
+    TORCH_CHECK(max_prefetch >= 1 && max_prefetch <= 4);
+    TORCH_CHECK(router_kind == 0 || router_kind == 1 || router_kind == 2,
+                "router_kind must be 0 (sigmoid+bias), 1 (softmax/raw), or 2 (sqrtsoftplus+bias)");
+    TORCH_CHECK(target_live_slot_map.is_cuda() && target_live_slot_map.device() == dev &&
+                target_live_slot_map.scalar_type() == torch::kInt &&
+                target_live_slot_map.is_contiguous() && target_live_slot_map.numel() >= num_experts);
+    TORCH_CHECK(queue_header.is_cuda() && queue_header.device() == dev && queue_header.is_contiguous() &&
+                queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+    const float* bias_ptr = nullptr;
+    if (correction_bias.has_value()) {
+        TORCH_CHECK(correction_bias->is_cuda() && correction_bias->device() == dev &&
+                    correction_bias->scalar_type() == torch::kFloat &&
+                    correction_bias->is_contiguous() && correction_bias->numel() >= num_experts);
+        bias_ptr = correction_bias->data_ptr<float>();
+    }
+    const int64_t* pos_ptr = nullptr;
+    if (positions.has_value()) {
+        TORCH_CHECK(positions->is_cuda() && positions->device() == dev &&
+                    positions->scalar_type() == torch::kLong &&
+                    positions->is_contiguous() && positions->numel() >= num_rows);
+        pos_ptr = positions->data_ptr<int64_t>();
+    }
+    const bool* valid_ptr = nullptr;
+    if (valid_mask.has_value()) {
+        TORCH_CHECK(valid_mask->is_cuda() && valid_mask->device() == dev &&
+                    valid_mask->scalar_type() == torch::kBool &&
+                    valid_mask->is_contiguous() && valid_mask->numel() >= num_rows);
+        valid_ptr = valid_mask->data_ptr<bool>();
+    }
+    const c10::cuda::CUDAGuard device_guard(dev);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    if (shadow_logits.scalar_type() == torch::kBFloat16) {
+        dispatch_shadow_lookahead_publish<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(shadow_logits.data_ptr()),
+            bias_ptr,
+            target_live_slot_map.data_ptr<int32_t>(),
+            pos_ptr,
+            valid_ptr,
+            reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr()),
+            static_cast<uint32_t>(target_layer_idx),
+            static_cast<uint32_t>(num_rows),
+            static_cast<uint32_t>(num_experts),
+            static_cast<uint32_t>(num_host_experts),
+            static_cast<uint32_t>(top_k),
+            static_cast<uint32_t>(max_prefetch),
+            static_cast<uint32_t>(router_kind),
+            shadow_admit ? 1u : 0u,
+            stream
+        );
+    } else {
+        dispatch_shadow_lookahead_publish<float>(
+            shadow_logits.data_ptr<float>(),
+            bias_ptr,
+            target_live_slot_map.data_ptr<int32_t>(),
+            pos_ptr,
+            valid_ptr,
+            reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr()),
+            static_cast<uint32_t>(target_layer_idx),
+            static_cast<uint32_t>(num_rows),
+            static_cast<uint32_t>(num_experts),
+            static_cast<uint32_t>(num_host_experts),
+            static_cast<uint32_t>(top_k),
+            static_cast<uint32_t>(max_prefetch),
+            static_cast<uint32_t>(router_kind),
+            shadow_admit ? 1u : 0u,
+            stream
+        );
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void store_stop_flag_release(uint64_t stop_flag_ptr, uint32_t value) {
     TORCH_CHECK(stop_flag_ptr != 0);
     __atomic_store_n(reinterpret_cast<uint32_t*>(stop_flag_ptr), value, __ATOMIC_RELEASE);
@@ -2905,6 +3833,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_enqueue_swap", &flare::sm103_mover::launch_enqueue_swap);
     m.def("launch_enqueue_swap_batch", &flare::sm103_mover::launch_enqueue_swap_batch);
     m.def("launch_persistent_mover", &flare::sm103_mover::launch_persistent_mover);
+    m.def("launch_shadow_lookahead_publish", &flare::sm103_mover::launch_shadow_lookahead_publish,
+          py::arg("shadow_logits"), py::arg("correction_bias"),
+          py::arg("target_live_slot_map"), py::arg("queue_header"),
+          py::arg("target_layer_idx"), py::arg("num_host_experts"),
+          py::arg("top_k") = 16, py::arg("max_prefetch") = 2,
+          py::arg("router_kind") = 0, py::arg("shadow_admit") = true,
+          py::arg("positions") = py::none(), py::arg("valid_mask") = py::none());
     m.def("layer_desc_bytes", &flare::sm103_mover::layer_desc_bytes);
     m.def("queue_header_bytes", &flare::sm103_mover::queue_header_bytes);
     m.def("queue_request_bytes", &flare::sm103_mover::queue_request_bytes);

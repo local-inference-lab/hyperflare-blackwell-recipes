@@ -335,7 +335,7 @@ class Nvfp4CsfLayerWeights:
 
     @property
     def is_full_hbm(self) -> bool:
-        return self.hbm_slots >= self.num_experts
+        return self.host_tier is None and self.hbm_slots >= self.num_experts
 
     @property
     def effective_mover_layer_idx(self) -> int:

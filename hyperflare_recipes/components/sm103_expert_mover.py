@@ -9,6 +9,7 @@ import ctypes as C
 from dataclasses import dataclass, fields
 from pathlib import Path
 import struct
+import time
 from typing import TYPE_CHECKING
 
 import torch
@@ -23,11 +24,36 @@ if TYPE_CHECKING:
 
     from ignition.preparation.execution import PersistentWorker
 
-LAYER_DESC_BYTES = 192
+LAYER_DESC_BYTES = 256
 LAYER_DESC_PREDICTOR_OFFSET = 136
+LAYER_DESC_WARM_ORDER_OFFSET = 192
+LAYER_FLAG_GLOBAL_POOL = 1
 QUEUE_HEADER_BYTES = 270784
+QUEUE_HEADER_GLOBAL_CURSOR_OFFSET = 108
+QUEUE_HEADER_GLOBAL_MODE_OFFSET = 112
+QUEUE_HEADER_GLOBAL_SLOTS_OFFSET = 116
 QUEUE_REQUEST_BYTES = 16
 PREDICTOR_STATE_BYTES = 128
+PREDICTOR_STATE_BEST_VIC_OFFSET = 80
+PREDICTOR_STATE_CUR_SLOTS_OFFSET = 112
+PREDICTOR_STATE_MIN_SLOTS_OFFSET = 116
+PREDICTOR_STATE_TAIL_OFFSET = 120
+
+
+def pack_global_slot_owner(layer_idx: int, expert: int) -> int:
+    """Encode ``(layer_idx, expert)`` into a nonnegative int32 global slot owner entry."""
+    if type(layer_idx) is not int or not 0 <= layer_idx < 32768:
+        raise ValueError(f"global slot owner layer_idx must be in [0, 32767], got {layer_idx}")
+    if type(expert) is not int or not 0 <= expert < 65536:
+        raise ValueError(f"global slot owner expert must be in [0, 65535], got {expert}")
+    return (layer_idx << 16) | expert
+
+
+def unpack_global_slot_owner(packed: int) -> tuple[int, int]:
+    """Decode a nonnegative int32 global slot owner entry into ``(layer_idx, expert)``."""
+    if type(packed) is not int or packed < 0:
+        raise ValueError(f"packed global slot owner must be a nonnegative int, got {packed}")
+    return (packed >> 16) & 0x7FFF, packed & 0xFFFF
 
 
 @dataclass(frozen=True)
@@ -145,10 +171,17 @@ def pack_layer_mover_desc(
     scale_rows2: int = 0,
     scale_cols2: int = 0,
     csf_scratch_mode: int = 0,
+    pool_flags: int = 0,
+    reserved_spares: int = 0,
+    warm_order_ptr: int = 0,
 ) -> bytes:
-    """Pack one 192-byte LayerMoverDesc matching mover_kernels.cu."""
+    """Pack one 256-byte LayerMoverDesc matching mover_kernels.cu."""
+    if type(reserved_spares) is not int or reserved_spares < 0:
+        raise ValueError(f"reserved_spares must be a nonnegative int, got {reserved_spares}")
+    if type(warm_order_ptr) is not int or warm_order_ptr < 0:
+        raise ValueError(f"warm_order_ptr must be a nonnegative int, got {warm_order_ptr}")
     entry = struct.pack(
-        "<4Q4Q4Q3Q4IQ2Q4I2Q",
+        "<4Q4Q4Q3Q4IQ2Q4IQ2I8Q",
         *host_plane_ptrs,
         *hbm_plane_ptrs,
         *plane_row_bytes,
@@ -167,6 +200,15 @@ def pack_layer_mover_desc(
         scale_rows2,
         scale_cols2,
         csf_scratch_mode,
+        pool_flags,
+        reserved_spares,
+        warm_order_ptr,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0,
     )
     assert len(entry) == LAYER_DESC_BYTES, len(entry)
@@ -184,8 +226,15 @@ def pack_predictor_layer_state(
     config: PredictorConfig,
     num_host_experts: int,
     last_enqueue_step: int = 0,
+    global_pool: bool = False,
+    cur_resident_slots: int = 0,
+    min_resident_slots: int = 1,
 ) -> bytes:
     """Pack one 128-byte PredictorLayerState matching mover_kernels.cu."""
+    if type(cur_resident_slots) is not int or cur_resident_slots < 0:
+        raise ValueError(f"cur_resident_slots must be a nonnegative int, got {cur_resident_slots}")
+    if type(min_resident_slots) is not int or min_resident_slots < 0:
+        raise ValueError(f"min_resident_slots must be a nonnegative int, got {min_resident_slots}")
     raw = struct.pack(
         "<4Q12I",
         scores_ptr,
@@ -206,7 +255,22 @@ def pack_predictor_layer_state(
         config.max_score_multiplier,
     )
     assert len(raw) == 80, len(raw)
-    return raw + b"\x00" * (PREDICTOR_STATE_BYTES - len(raw))
+    if not global_pool:
+        return raw + b"\x00" * (PREDICTOR_STATE_BYTES - len(raw))
+    tail = struct.pack(
+        "<4Q4I",
+        0xFFFFFFFFFFFFFFFF,
+        0xFFFFFFFFFFFFFFFF,
+        0xFFFFFFFFFFFFFFFF,
+        0xFFFFFFFFFFFFFFFF,
+        cur_resident_slots,
+        min_resident_slots,
+        0,
+        0,
+    )
+    out = raw + tail
+    assert len(out) == PREDICTOR_STATE_BYTES, len(out)
+    return out
 
 
 def build_persistent_worker(
@@ -220,7 +284,7 @@ def build_persistent_worker(
 ) -> PersistentWorker:
     """Construct a core Ignition PersistentWorker for Execution.persistent_workers export.
 
-    Populates the mapped-host counter metadata (``metrics_buffer``, ``metrics_offset``,
+    Populates mapped-host counter metadata (``metrics_buffer``, ``metrics_offset``,
     ``metrics_count``) when the installed core ``PersistentWorker`` schema declares them.
     """
     if worker_cls is None:
@@ -256,14 +320,15 @@ def attach_worker_metrics_to_export_manifest(
         return None
     ctrl_addr = int(prepared.buffers[control_buffer_name].data_ptr())
     host_alloc_name = None
-    host_metrics_off = None
+    host_base_off = None
     for idx, region in enumerate(getattr(storage, "host_regions", ())):
         if not region.closed and region.address <= ctrl_addr < region.address + region.extent:
             host_alloc_name = f"host-{idx}"
-            host_metrics_off = (ctrl_addr - region.address) + metrics_offset
+            host_base_off = ctrl_addr - region.address
             break
-    if host_alloc_name is None or host_metrics_off is None:
+    if host_alloc_name is None or host_base_off is None:
         return None
+    host_metrics_off = host_base_off + metrics_offset
 
     orig_export_manifest = prepared.export_manifest
 
@@ -347,6 +412,9 @@ class SM103ExpertMoverRuntime:
         worker_sm_count: int = 8,
         queue_capacity: int = 1024,
         control_buffer_name: str = "sm103_mover_control",
+        global_pool: bool = False,
+        elastic_reserved_spares: int = 0,
+        warm_orders: list[torch.Tensor | None] | tuple[torch.Tensor | None, ...] | None = None,
     ):
         layers = tuple(layers)
         if not layers:
@@ -357,6 +425,16 @@ class SM103ExpertMoverRuntime:
             raise ValueError("queue_capacity must be a power of two >= 16")
         if not isinstance(control_buffer_name, str) or not control_buffer_name.strip():
             raise ValueError("control_buffer_name must be a nonempty string")
+        if type(global_pool) is not bool:
+            raise ValueError("global_pool must be a bool")
+        if type(elastic_reserved_spares) is not int or elastic_reserved_spares < 0:
+            raise ValueError("elastic_reserved_spares must be a nonnegative integer")
+        if warm_orders is not None:
+            warm_orders = tuple(warm_orders)
+            if len(warm_orders) != len(layers):
+                raise ValueError(
+                    f"warm_orders length ({len(warm_orders)}) must match dynamic layers ({len(layers)})"
+                )
 
         self.layers = layers
         self.storage = storage
@@ -364,6 +442,10 @@ class SM103ExpertMoverRuntime:
         self.worker_sm_count = worker_sm_count
         self.queue_capacity = queue_capacity
         self.control_buffer_name = control_buffer_name
+        self.global_pool = global_pool
+        self.elastic_reserved_spares = elastic_reserved_spares
+        self.warm_orders = warm_orders
+        self.global_total_slots = 0
         self.kernel_cache = Path(kernel_cache)
         self.binding = prepare_mover(kernel_cache)
         with torch.cuda.device(self.device):
@@ -387,6 +469,7 @@ class SM103ExpertMoverRuntime:
         self.control_region = storage.host_allocate(control_buffer_name, (self.CONTROL_BYTES,), torch.uint8)
         self.control_region.host_view.zero_()
         self.stop_flag_ptr = int(self.control_region.device_view.data_ptr())
+        self.host_control_ptr = int(self.control_region.host_view.data_ptr())
         self.metrics_ptr = self.stop_flag_ptr + self.METRICS_OFFSET
 
         # Allocate a single shared 1-row CSF swap scratch buffer when any layer expands CSF into HBM scales on swap.
@@ -406,7 +489,9 @@ class SM103ExpertMoverRuntime:
 
         # Pack immutable per-layer descriptors into persistent HBM storage.
         packed = bytearray()
-        for tier, hbm_weights in layers:
+        owner_groups: dict[int, tuple[tuple[int, ...], tuple[int, ...], int]] = {}
+        max_pool_slots = 0
+        for layer_idx, (tier, hbm_weights) in enumerate(layers):
             if not (hasattr(tier, "live_slot_map") and hasattr(tier, "slot_owner") and hasattr(tier, "layer_epoch")):
                 raise TypeError("SM103ExpertMoverRuntime requires dynamic host tier layers")
             w13_scale_hbm = None
@@ -461,6 +546,51 @@ class SM103ExpertMoverRuntime:
                 s2_ptr = int(w2_scale_hbm.data_ptr())
                 r13, c13 = int(w13_scale_hbm.shape[1]), int(w13_scale_hbm.shape[2])
                 r2, c2 = int(w2_scale_hbm.shape[1]), int(w2_scale_hbm.shape[2])
+            if self.global_pool:
+                owner_ptr = int(tier.slot_owner.data_ptr())
+                hbm_row_bytes_tuple = tuple(
+                    0 if (p == 0 or (p_idx == 3 and csf_scratch_mode == 1)) else int(b)
+                    for p_idx, (b, p) in enumerate(zip(tier.plane_row_bytes, hbm_ptrs, strict=True))
+                )
+                hbm_tuple = tuple(hbm_ptrs)
+                scale_tuple = (s13_ptr, s2_ptr, r13, c13, r2, c2)
+                pool_slots = int(tier.hbm_slots)
+                if owner_ptr not in owner_groups:
+                    if tier.slot_owner.numel() != pool_slots or pool_slots < 2:
+                        raise ValueError("shared pool requires slot_owner with >= 2 slots")
+                    if not bool((tier.slot_owner < 0).any().item()):
+                        raise ValueError("shared pool requires at least one unmapped spare slot in slot_owner")
+                    owner_groups[owner_ptr] = (hbm_tuple, hbm_row_bytes_tuple, scale_tuple, pool_slots)
+                    if pool_slots > max_pool_slots:
+                        max_pool_slots = pool_slots
+                else:
+                    ref_hbm, ref_rb, ref_scale, ref_slots = owner_groups[owner_ptr]
+                    if (
+                        hbm_tuple != ref_hbm
+                        or hbm_row_bytes_tuple != ref_rb
+                        or scale_tuple != ref_scale
+                        or pool_slots != ref_slots
+                    ):
+                        raise ValueError(
+                            f"shared pool layer {layer_idx} must share identical HBM planes, row bytes, and hbm_slots "
+                            f"(hbm={hbm_tuple} vs {ref_hbm}, rb={hbm_row_bytes_tuple} vs {ref_rb}, "
+                            f"scale={scale_tuple} vs {ref_scale}, slots={pool_slots} vs {ref_slots})"
+                        )
+            warm_order_ptr = 0
+            if self.warm_orders is not None and self.warm_orders[layer_idx] is not None:
+                wo = self.warm_orders[layer_idx]
+                assert wo is not None
+                if (
+                    not isinstance(wo, torch.Tensor)
+                    or not wo.is_cuda
+                    or wo.dtype != torch.int32
+                    or not wo.is_contiguous()
+                    or wo.numel() < int(tier.rows)
+                ):
+                    raise ValueError(
+                        f"warm_orders[{layer_idx}] must be a contiguous int32 CUDA tensor with >= {tier.rows} elements"
+                    )
+                warm_order_ptr = int(wo.data_ptr())
             packed.extend(
                 pack_layer_mover_desc(
                     host_plane_ptrs=tuple(host_ptrs),
@@ -479,42 +609,97 @@ class SM103ExpertMoverRuntime:
                     scale_rows2=r2,
                     scale_cols2=c2,
                     csf_scratch_mode=csf_scratch_mode,
+                    pool_flags=LAYER_FLAG_GLOBAL_POOL if self.global_pool else 0,
+                    reserved_spares=self.elastic_reserved_spares,
+                    warm_order_ptr=warm_order_ptr,
                 )
             )
 
+        if self.global_pool:
+            self.global_total_slots = max_pool_slots
         self.layer_descs = persistent_copy(torch.tensor(list(packed), dtype=torch.uint8, device=self.device))
         header_init = bytearray(hdr_bytes)
         struct.pack_into("<III", header_init, 0, 0, 0, queue_capacity - 1)
+        struct.pack_into(
+            "<III",
+            header_init,
+            QUEUE_HEADER_GLOBAL_CURSOR_OFFSET,
+            0,
+            1 if self.global_pool else 0,
+            self.global_total_slots,
+        )
         self.queue_header = persistent_copy(torch.tensor(list(header_init), dtype=torch.uint8, device=self.device))
         self.queue_ring = persistent_zeros((queue_capacity * req_bytes,), dtype=torch.uint8, device=self.device)
         self.predictor_bindings: list[PredictorLayerBinding] = []
+        self._initial_scores_cpu: list[torch.Tensor | None] = []
+        self._protect_initial_residents: bool = False
         # Omit self.layer_descs: it stores 64-bit host/HBM/table pointers that export_core must scan.
         for tensor in (self.queue_header, self.queue_ring, self.control_region.device_view):
             record_numeric_tensor(tensor)
 
-    def _initial_born_tensor(self, tier: Any) -> torch.Tensor:
-        # Bit 31 (0x80000000 == -2**31 in int32) marks initially resident movable experts born at step 0.
+    def _initial_born_tensor(self, tier: Any, *, birth_step: int = 0) -> torch.Tensor:
+        # Bit 31 (0x80000000) marks initially resident movable experts born at birth_step.
         resident = tier.live_slot_map[:tier.rows] >= 0
+        born_val = int(struct.unpack("<i", struct.pack("<I", 0x80000000 | (int(birth_step) & 0x7FFFFFFF)))[0])
         return torch.where(
             resident,
-            torch.full((tier.rows,), -(1 << 31), dtype=torch.int32, device=self.device),
+            torch.full((tier.rows,), born_val, dtype=torch.int32, device=self.device),
             torch.zeros((tier.rows,), dtype=torch.int32, device=self.device),
         )
 
-    def attach_predictors(self, config: PredictorConfig | None = None) -> tuple[PredictorLayerBinding, ...]:
+    def _initial_last_seen_tensor(self, tier: Any, *, init_clock: int = 0) -> torch.Tensor:
+        if init_clock <= 0:
+            return torch.zeros((tier.rows,), dtype=torch.int32, device=self.device)
+        resident = tier.live_slot_map[:tier.rows] >= 0
+        return torch.where(
+            resident,
+            torch.full((tier.rows,), int(init_clock), dtype=torch.int32, device=self.device),
+            torch.zeros((tier.rows,), dtype=torch.int32, device=self.device),
+        )
+
+    def attach_predictors(
+        self,
+        config: PredictorConfig | None = None,
+        *,
+        min_resident_slots: int = 1,
+        initial_scores: list[torch.Tensor | None] | tuple[torch.Tensor | None, ...] | None = None,
+        protect_initial_residents: bool = False,
+    ) -> tuple[PredictorLayerBinding, ...]:
         """Allocate per-layer GPU predictor tables and bind them to each MegaMoeDynamicHostTier."""
         if self.predictor_bindings:
             raise RuntimeError("predictors have already been attached to this mover runtime")
+        if type(min_resident_slots) is not int or min_resident_slots < 0:
+            raise ValueError(f"min_resident_slots must be a nonnegative int, got {min_resident_slots}")
+        if initial_scores is not None and len(initial_scores) != len(self.layers):
+            raise ValueError(
+                f"initial_scores length ({len(initial_scores)}) must match dynamic layers ({len(self.layers)})"
+            )
         cfg = PredictorConfig() if config is None else config
         bindings = []
         init_clock = max(1, cfg.cooldown_steps, cfg.min_age_steps, cfg.interval_steps)
+        birth_step = init_clock if protect_initial_residents else 0
+        last_seen_step = init_clock if protect_initial_residents else 0
+        self._protect_initial_residents = bool(protect_initial_residents)
+        self._initial_scores_cpu = []
         for layer_idx, (tier, _) in enumerate(self.layers):
             if tier.experts > 1024:
                 raise ValueError(f"inline GPU predictor supports up to 1024 experts, got {tier.experts}")
-            scores = persistent_zeros((tier.rows,), dtype=torch.int32, device=self.device)
-            last_seen = persistent_zeros((tier.rows,), dtype=torch.int32, device=self.device)
-            born = persistent_copy(self._initial_born_tensor(tier))
+            init_sc = None if initial_scores is None else initial_scores[layer_idx]
+            if init_sc is not None:
+                sc_cpu = init_sc.detach().cpu().to(dtype=torch.int32).contiguous()[: tier.rows].clone()
+                if sc_cpu.numel() != tier.rows:
+                    raise ValueError(
+                        f"initial_scores[{layer_idx}] requires {tier.rows} elements, got {sc_cpu.numel()}"
+                    )
+                self._initial_scores_cpu.append(sc_cpu)
+                scores = persistent_copy(sc_cpu.to(device=self.device))
+            else:
+                self._initial_scores_cpu.append(None)
+                scores = persistent_zeros((tier.rows,), dtype=torch.int32, device=self.device)
+            last_seen = persistent_copy(self._initial_last_seen_tensor(tier, init_clock=last_seen_step))
+            born = persistent_copy(self._initial_born_tensor(tier, birth_step=birth_step))
             cooldown = persistent_zeros((tier.rows,), dtype=torch.int32, device=self.device)
+            cur_resident = int((tier.live_slot_map[:tier.rows] >= 0).sum().item())
             packed_state = pack_predictor_layer_state(
                 scores_ptr=int(scores.data_ptr()),
                 last_seen_ptr=int(last_seen.data_ptr()),
@@ -524,6 +709,9 @@ class SM103ExpertMoverRuntime:
                 layer_idx=layer_idx,
                 config=cfg,
                 num_host_experts=int(tier.rows),
+                global_pool=self.global_pool,
+                cur_resident_slots=cur_resident,
+                min_resident_slots=min_resident_slots,
             )
             state = persistent_copy(torch.tensor(list(packed_state), dtype=torch.uint8, device=self.device))
             # Bind predictor_state pointer inside LayerMoverDesc[layer_idx] at byte offset 136
@@ -578,7 +766,11 @@ class SM103ExpertMoverRuntime:
         )
 
     def capture_worker_graph(
-        self, *, name: str = "sm103_expert_mover", retain_graphs: bool = True, stream=None
+        self,
+        *,
+        name: str = "sm103_expert_mover",
+        retain_graphs: bool = True,
+        stream=None,
     ) -> PersistentWorker:
         """Capture the persistent mover kernel into a dedicated CUDA graph without executing it."""
         graph = torch.cuda.CUDAGraph(keep_graph=True) if retain_graphs else capture_graph(retain_graphs=False)
@@ -607,26 +799,52 @@ class SM103ExpertMoverRuntime:
         """Reset mutable queue, epoch, predictor, and metric state after preparation warmup."""
         header_init = bytearray(self.binding.queue_header_bytes())
         struct.pack_into("<III", header_init, 0, 0, 0, self.queue_capacity - 1)
+        struct.pack_into(
+            "<III",
+            header_init,
+            QUEUE_HEADER_GLOBAL_CURSOR_OFFSET,
+            0,
+            1 if self.global_pool else 0,
+            self.global_total_slots,
+        )
         self.queue_header.copy_(torch.tensor(list(header_init), dtype=torch.uint8, device=self.device))
         self.queue_ring.zero_()
         self.control_region.host_view.zero_()
         for tier, _ in self.layers:
             tier.layer_epoch.zero_()
         if self.predictor_bindings:
-            for (tier, _), binding in zip(self.layers, self.predictor_bindings, strict=True):
-                binding.scores.zero_()
-                binding.last_seen.zero_()
-                binding.born.copy_(self._initial_born_tensor(tier))
-                binding.cooldown.zero_()
+            for layer_idx, ((tier, _), binding) in enumerate(zip(self.layers, self.predictor_bindings, strict=True)):
                 # Restore step_clock at [32:36] and last_enqueue_step = 0 at [36:40] from
                 # (min_age_steps, interval_steps, cooldown_steps) at [52:64].
                 min_age_steps, interval_steps, cooldown_steps = struct.unpack_from(
                     "<3I", bytes(binding.state[52:64].cpu().tolist()), 0
                 )
                 init_clock = max(1, cooldown_steps, min_age_steps, interval_steps)
+                birth_step = init_clock if self._protect_initial_residents else 0
+                last_seen_step = init_clock if self._protect_initial_residents else 0
+                init_sc = (
+                    self._initial_scores_cpu[layer_idx]
+                    if layer_idx < len(self._initial_scores_cpu)
+                    else None
+                )
+                if init_sc is not None:
+                    binding.scores.copy_(init_sc.to(device=self.device))
+                else:
+                    binding.scores.zero_()
+                binding.last_seen.copy_(self._initial_last_seen_tensor(tier, init_clock=last_seen_step))
+                binding.born.copy_(self._initial_born_tensor(tier, birth_step=birth_step))
+                binding.cooldown.zero_()
                 binding.state[32:40].copy_(
                     torch.tensor(list(struct.pack("<2I", init_clock, 0)), dtype=torch.uint8, device=self.device)
                 )
+                if self.global_pool:
+                    # Clear cached victim keys [80:112], refresh cur_resident_slots [112:116], keep min_resident_slots [116:120].
+                    cur_resident = int((tier.live_slot_map[:tier.rows] >= 0).sum().item())
+                    binding.state[PREDICTOR_STATE_BEST_VIC_OFFSET:PREDICTOR_STATE_CUR_SLOTS_OFFSET].fill_(0xFF)
+                    binding.state[PREDICTOR_STATE_CUR_SLOTS_OFFSET:PREDICTOR_STATE_MIN_SLOTS_OFFSET].copy_(
+                        torch.tensor(list(struct.pack("<I", cur_resident)), dtype=torch.uint8, device=self.device)
+                    )
+                    binding.state[PREDICTOR_STATE_TAIL_OFFSET:PREDICTOR_STATE_BYTES].zero_()
         torch.cuda.synchronize(self.device)
 
     def reset_stop_flag(self) -> None:

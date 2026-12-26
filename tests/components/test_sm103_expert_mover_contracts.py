@@ -26,7 +26,11 @@ from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier
 from hyperflare_recipes.components.sm103_expert_mover import (
     LAYER_DESC_BYTES,
     LAYER_DESC_PREDICTOR_OFFSET,
+    LAYER_FLAG_GLOBAL_POOL,
+    PREDICTOR_STATE_BEST_VIC_OFFSET,
     PREDICTOR_STATE_BYTES,
+    PREDICTOR_STATE_CUR_SLOTS_OFFSET,
+    PREDICTOR_STATE_MIN_SLOTS_OFFSET,
     QUEUE_HEADER_BYTES,
     QUEUE_REQUEST_BYTES,
     MoverMetrics,
@@ -35,9 +39,15 @@ from hyperflare_recipes.components.sm103_expert_mover import (
     attach_worker_metrics_to_export_manifest,
     build_persistent_worker,
     decode_mover_metrics,
+    pack_global_slot_owner,
     pack_layer_mover_desc,
     pack_predictor_layer_state,
     query_green_context_compute_sms,
+    unpack_global_slot_owner,
+)
+from hyperflare_recipes.components.sm103_shadow_lookahead import (
+    ShadowLookaheadConfig,
+    fit_residual_ridge_shadow_head,
 )
 
 
@@ -111,7 +121,7 @@ def test_mover_metrics_decoding_and_hit_rate():
 
 
 def test_binary_descriptor_and_predictor_state_layouts():
-    assert LAYER_DESC_BYTES == 192
+    assert LAYER_DESC_BYTES == 256
     assert LAYER_DESC_PREDICTOR_OFFSET == 136
     assert QUEUE_HEADER_BYTES == 270784
     assert QUEUE_REQUEST_BYTES == 16
@@ -403,3 +413,254 @@ def test_attach_worker_metrics_to_export_manifest():
     manifest = prepared.export_manifest()
     assert manifest["persistent_workers"][0]["metrics"] == {"allocation": "host-1", "offset": 72}
     assert manifest["persistent_workers"][0]["metrics_count"] == 8
+
+
+def test_global_pool_descriptor_and_owner_packing_contracts():
+    packed = pack_global_slot_owner(39, 383)
+    assert packed >= 0
+    assert unpack_global_slot_owner(packed) == (39, 383)
+    assert unpack_global_slot_owner(pack_global_slot_owner(0, 0)) == (0, 0)
+    for bad_l, bad_e in ((-1, 0), (32768, 0), (0, -1), (0, 65536)):
+        with pytest.raises(ValueError):
+            pack_global_slot_owner(bad_l, bad_e)
+    with pytest.raises(ValueError):
+        unpack_global_slot_owner(-1)
+
+    desc = pack_layer_mover_desc(
+        host_plane_ptrs=(0x1000, 0x2000, 0x3000, 0x4000),
+        hbm_plane_ptrs=(0x5000, 0x6000, 0x7000, 0x8000),
+        plane_row_bytes=(1024, 64, 512, 32),
+        live_slot_map_ptr=0x9000,
+        slot_owner_ptr=0xA000,
+        layer_epoch_ptr=0xB000,
+        num_experts=384,
+        num_hbm_slots=11680,
+        num_host_experts=384,
+        pool_flags=LAYER_FLAG_GLOBAL_POOL,
+    )
+    assert len(desc) == LAYER_DESC_BYTES
+    assert struct.unpack_from("<2I", desc, 184) == (LAYER_FLAG_GLOBAL_POOL, 0)
+
+    desc_elastic = pack_layer_mover_desc(
+        host_plane_ptrs=(0x1000, 0x2000, 0x3000, 0x4000),
+        hbm_plane_ptrs=(0x5000, 0x6000, 0x7000, 0x8000),
+        plane_row_bytes=(1024, 64, 512, 32),
+        live_slot_map_ptr=0x9000,
+        slot_owner_ptr=0xA000,
+        layer_epoch_ptr=0xB000,
+        num_experts=384,
+        num_hbm_slots=500,
+        num_host_experts=384,
+        pool_flags=LAYER_FLAG_GLOBAL_POOL,
+        reserved_spares=4,
+        warm_order_ptr=0xD000,
+    )
+    assert len(desc_elastic) == LAYER_DESC_BYTES
+    assert struct.unpack_from("<2IQ", desc_elastic, 184) == (LAYER_FLAG_GLOBAL_POOL, 4, 0xD000)
+
+    state = pack_predictor_layer_state(
+        scores_ptr=0x1100,
+        last_seen_ptr=0x2200,
+        born_ptr=0x3300,
+        cooldown_ptr=0x4400,
+        init_clock=64,
+        layer_idx=5,
+        config=PredictorConfig(),
+        num_host_experts=384,
+        global_pool=True,
+        cur_resident_slots=292,
+        min_resident_slots=16,
+    )
+    assert len(state) == PREDICTOR_STATE_BYTES
+    assert struct.unpack_from("<4Q", state, PREDICTOR_STATE_BEST_VIC_OFFSET) == (0xFFFFFFFFFFFFFFFF,) * 4
+    assert struct.unpack_from("<I", state, PREDICTOR_STATE_CUR_SLOTS_OFFSET) == (292,)
+    assert struct.unpack_from("<I", state, PREDICTOR_STATE_MIN_SLOTS_OFFSET) == (16,)
+
+
+def test_shadow_lookahead_config_and_residual_ridge_folding():
+    cfg = ShadowLookaheadConfig(target_layer_idx=3, num_host_experts=64)
+    assert cfg.router_kind_code == 0
+    assert ShadowLookaheadConfig(target_layer_idx=1, num_host_experts=64, router_kind="softmax").router_kind_code == 1
+    assert ShadowLookaheadConfig(target_layer_idx=2, num_host_experts=64, router_kind="sqrtsoftplus").router_kind_code == 2
+    for kwargs in (
+        {"target_layer_idx": -1, "num_host_experts": 64},
+        {"target_layer_idx": 0, "num_host_experts": 0},
+        {"target_layer_idx": 0, "num_host_experts": 64, "top_k": 0},
+        {"target_layer_idx": 0, "num_host_experts": 64, "top_k": 33},
+        {"target_layer_idx": 0, "num_host_experts": 64, "max_prefetch": 0},
+        {"target_layer_idx": 0, "num_host_experts": 64, "max_prefetch": 5},
+        {"target_layer_idx": 0, "num_host_experts": 64, "router_kind": "invalid"},
+    ):
+        with pytest.raises(ValueError):
+            ShadowLookaheadConfig(**kwargs)
+
+
+def test_knapsack_layer_placement_beats_uniform_and_handles_heterogeneous_weights():
+    from hyperflare_recipes.components.expert_placement import (
+        ExpertPlacement,
+        estimate_placement_hit_rate,
+        plan_knapsack_layer_placements,
+    )
+
+    # Layer 0 has flat high-entropy routing across 16 experts; layer 1 is concentrated in 4 experts.
+    counts = {
+        "layers.0.ffn": [100] * 16,
+        "layers.1.ffn": [300, 300, 300, 300] + [5] * 12,
+    }
+    # Total physical HBM budget = 24 slots (spare_slots=2).
+    # Uniform (10 active + 2 spares each = 24): L0 hits 1000/1600, L1 hits 1230/1260 -> 2230/2860.
+    # Knapsack promotes L0 to full-HBM (16 slots, 0 spares, 1600/1600) and gives L1 6 active + 2 spares = 8 slots (1210/1260) -> 2810/2860.
+    placements = dict(
+        plan_knapsack_layer_placements(
+            counts,
+            total_hbm_slots=24,
+            min_slots_per_layer=4,
+            spare_slots=2,
+            all_movable=True,
+            require_dynamic_layer=True,
+        )
+    )
+    assert placements["layers.0.ffn"] == ExpertPlacement(16, (), tuple(range(16)))
+    assert len(placements["layers.1.ffn"].hbm) == 6
+    assert placements["layers.1.ffn"].host == tuple(range(16))
+    assert set(placements["layers.1.ffn"].hbm[:4]) == {0, 1, 2, 3}
+
+    physical_used = sum(
+        p.experts if not p.host else len(p.hbm) + 2
+        for p in placements.values()
+    )
+    assert physical_used == 24
+
+    uniform = {
+        "layers.0.ffn": ExpertPlacement(16, tuple(range(16)), tuple(range(10))),
+        "layers.1.ffn": ExpertPlacement(16, tuple(range(16)), tuple(range(10))),
+    }
+    assert estimate_placement_hit_rate(placements, counts) > estimate_placement_hit_rate(uniform, counts)
+
+    # Heterogeneous precision weights (e.g. NVFP4=1 vs MXFP8=2): same raw counts favor cheaper NVFP4 layer.
+    het_counts = {
+        "layers.0.ffn": [100] * 8,
+        "layers.1.ffn": [100] * 8,
+    }
+    het = dict(
+        plan_knapsack_layer_placements(
+            het_counts,
+            total_hbm_slots=16,
+            min_slots_per_layer=2,
+            spare_slots=2,
+            all_movable=False,
+            layer_slot_weights={"layers.0.ffn": 1, "layers.1.ffn": 2},
+            require_dynamic_layer=True,
+        )
+    )
+    assert het["layers.0.ffn"].host == ()
+    assert len(het["layers.0.ffn"].hbm) == 8
+    assert len(het["layers.1.ffn"].hbm) == 2
+    assert len(het["layers.1.ffn"].host) == 6
+
+    for bad_kwargs in (
+        {"layer_route_counts": {}, "total_hbm_slots": 16},
+        {"layer_route_counts": counts, "total_hbm_slots": 0},
+        {"layer_route_counts": counts, "total_hbm_slots": 8, "min_slots_per_layer": 4, "spare_slots": 2},
+        {"layer_route_counts": counts, "total_hbm_slots": 24, "pinned_full_layers": ("layers.99.ffn",)},
+        {"layer_route_counts": {"l0": [-1, 2]}, "total_hbm_slots": 2},
+        {"layer_route_counts": {"l0": [True, 2]}, "total_hbm_slots": 2},
+        {"layer_route_counts": counts, "total_hbm_slots": 32, "pinned_full_layers": ("layers.0.ffn", "layers.1.ffn"), "require_dynamic_layer": True},
+    ):
+        with pytest.raises(ValueError):
+            plan_knapsack_layer_placements(**bad_kwargs)
+
+    # Verify residual ridge exactly recovers an affine cross-layer residual transform in a single folded GEMV.
+    gen = torch.Generator().manual_seed(123)
+    n_samples, hidden, experts = 128, 32, 16
+    x_src = torch.randn((n_samples, hidden), generator=gen)
+    w_dst = torch.randn((experts, hidden), generator=gen)
+    true_shift = torch.randn((hidden, hidden), generator=gen) * 0.2
+    true_bias = torch.randn((hidden,), generator=gen) * 0.1
+    x_dst = x_src + x_src @ true_shift + true_bias
+
+    w_eff, b_eff = fit_residual_ridge_shadow_head(x_src, x_dst, w_dst, ridge_lambda=1e-4)
+    assert w_eff.shape == (experts, hidden) and w_eff.dtype == torch.bfloat16
+    assert b_eff.shape == (experts,) and b_eff.dtype == torch.float32
+
+    x_test = torch.randn((32, hidden), generator=gen)
+    y_true = (x_test + x_test @ true_shift + true_bias) @ w_dst.T
+    y_direct = x_test @ w_dst.T
+    y_pred = torch.nn.functional.linear(x_test.to(torch.bfloat16), w_eff, b_eff.to(torch.bfloat16)).float()
+    err_direct = (y_direct - y_true).abs().mean().item()
+    err_ridge = (y_pred - y_true).abs().mean().item()
+    assert err_direct > 0.0
+    assert err_ridge < err_direct * 0.05
+
+
+def test_control_offsets_and_nvfp4_csf_buddy_full_hbm_contract():
+    from hyperflare_recipes.components.sm103_nvfp4_csf_moe import Nvfp4CsfLayerWeights
+
+    assert SM103ExpertMoverRuntime.METRICS_OFFSET + SM103ExpertMoverRuntime.METRICS_COUNT * 8 == 72
+    assert SM103ExpertMoverRuntime.METRICS_OFFSET + SM103ExpertMoverRuntime.METRICS_COUNT * 8 <= SM103ExpertMoverRuntime.CONTROL_BYTES
+
+    # Buddy pools have hbm_slots > num_experts (e.g. 466 > 384) yet still use a host tier, so is_full_hbm must be False.
+    dummy = torch.empty((1,), dtype=torch.uint8)
+    buddy_layer = Nvfp4CsfLayerWeights(
+        layer_idx=0,
+        num_experts=384,
+        hbm_slots=466,
+        hidden_size=4608,
+        intermediate_size=2304,
+        csf_row_bytes=1024,
+        w13_hbm=dummy,
+        w2_hbm=dummy,
+        scalars_hbm=dummy,
+        csf_hbm=None,
+        cold_o1=dummy,
+        cold_o1g=dummy,
+        cold_o2=dummy,
+        gate_alpha_hbm=dummy,
+        gate_alpha_cold=dummy,
+        gate_beta_hbm=dummy,
+        gate_beta_cold=dummy,
+        input_global_scale=dummy,
+        host_tier=SimpleNamespace(),
+    )
+    assert buddy_layer.is_full_hbm is False
+
+    full_layer = Nvfp4CsfLayerWeights(
+        layer_idx=0,
+        num_experts=384,
+        hbm_slots=384,
+        hidden_size=4608,
+        intermediate_size=2304,
+        csf_row_bytes=0,
+        w13_hbm=dummy,
+        w2_hbm=dummy,
+        scalars_hbm=dummy,
+        csf_hbm=None,
+        cold_o1=dummy,
+        cold_o1g=dummy,
+        cold_o2=dummy,
+        gate_alpha_hbm=dummy,
+        gate_alpha_cold=dummy,
+        gate_beta_hbm=dummy,
+        gate_beta_cold=dummy,
+        input_global_scale=dummy,
+        host_tier=None,
+    )
+    assert full_layer.is_full_hbm is True
+
+
+def test_sm103_prefill_indexer_window_layout_reserves_causal_tail_headroom():
+    from hyperflare_recipes.components.sm103_indexer_prefill import Sm103PrefillIndexer
+
+    # At max_seq_len == 262144, win_cols must strictly exceed win_stride_toks by at least page_size
+    # so every lane of a virt_next_n-row virtual group scores all keys without causal tail truncation.
+    for avail_floats in (512 * 262144, 512 * (262144 + 64), 128 * 262144):
+        win_cols, win_stride_toks, num_windows, chunk_q = Sm103PrefillIndexer._plan_window_layout(
+            rows=8192,
+            max_seq_len=262144,
+            page_size=64,
+            avail_floats=avail_floats,
+            padded_seq_len_fn=lambda n: ((n + 63) // 64) * 64,
+            virt_next_n=32,
+        )
+        assert win_cols >= win_stride_toks + 64
+        assert num_windows >= 1 and chunk_q >= 32

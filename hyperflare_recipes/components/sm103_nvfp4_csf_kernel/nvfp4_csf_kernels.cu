@@ -396,6 +396,7 @@ struct RouteSplitParams {
     uint32_t max_active_hbm;
     uint32_t max_active_cold;
     uint32_t selective_stage;
+    int32_t* active_slot_map_out;
 };
 
 // Thread zero reserves the ring entry before any warp writes its routes.
@@ -450,18 +451,23 @@ __device__ __forceinline__ void route_snapshot(const RouteSplitParams& p, int32_
     const bool slot_vec4 =
         ((p.num_experts & 3u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(p.live_slot_map) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(slot_map) & 15u) == 0u);
+        ((reinterpret_cast<uintptr_t>(slot_map) & 15u) == 0u) &&
+        (p.active_slot_map_out == nullptr || ((reinterpret_cast<uintptr_t>(p.active_slot_map_out) & 15u) == 0u));
     if (slot_vec4) {
         constexpr uint32_t kMaxVec4 = kRouteMaxExperts >> 2;
         const uint32_t num_vec4 = p.num_experts >> 2;
         const int4* live4 = reinterpret_cast<const int4*>(p.live_slot_map);
         int4* slot4 = reinterpret_cast<int4*>(slot_map);
+        int4* out4 = reinterpret_cast<int4*>(p.active_slot_map_out);
         for (uint32_t v = tid; v < kMaxVec4; v += blockDim.x) {
             int4 vals = make_int4(-1, -1, -1, -1);
             if (v < num_vec4) {
                 asm volatile("ld.relaxed.gpu.global.v4.s32 {%0, %1, %2, %3}, [%4];"
                              : "=r"(vals.x), "=r"(vals.y), "=r"(vals.z), "=r"(vals.w)
                              : "l"(live4 + v) : "memory");
+                if (out4 != nullptr) {
+                    out4[v] = vals;
+                }
             }
             slot4[v] = vals;
         }
@@ -471,6 +477,9 @@ __device__ __forceinline__ void route_snapshot(const RouteSplitParams& p, int32_
             if (e < p.num_experts) {
                 asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
                              : "=r"(slot) : "l"(p.live_slot_map + e) : "memory");
+                if (p.active_slot_map_out != nullptr) {
+                    p.active_slot_map_out[e] = slot;
+                }
             }
             slot_map[e] = slot;
         }
@@ -545,7 +554,9 @@ __device__ __forceinline__ void route_token(
     const uint64_t out_off = static_cast<uint64_t>(t) * top_k + lane;
     if (p.positions != nullptr && p.positions[t] < 0) {
         if (lane < top_k) {
-            p.hbm_ids[out_off] = static_cast<int32_t>(p.num_hbm_slots);
+            p.hbm_ids[out_off] = static_cast<int32_t>(
+                p.active_slot_map_out != nullptr ? p.num_experts : p.num_hbm_slots
+            );
             p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
             p.hbm_weights[out_off] = 0.0f;
             p.cold_weights[out_off] = 0.0f;
@@ -620,7 +631,12 @@ __device__ __forceinline__ void route_token(
         const uint32_t e = my_top_id;
         const int32_t slot = slot_map[e];
         if (pentry != nullptr) pentry->routes[out_off] = static_cast<int16_t>(e);
-        if (slot >= 0) {
+        if (p.active_slot_map_out != nullptr) {
+            p.hbm_ids[out_off] = static_cast<int32_t>(e);
+            p.hbm_weights[out_off] = w;
+            p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
+            p.cold_weights[out_off] = 0.0f;
+        } else if (slot >= 0) {
             p.hbm_ids[out_off] = slot;
             p.hbm_weights[out_off] = w;
             p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
@@ -1077,7 +1093,9 @@ sm103_inkling2_router_topk_split_kernel(
             return;
         }
         if (lane < TOPK) {
-            p.hbm_ids[out_off] = static_cast<int32_t>(p.num_hbm_slots);
+            p.hbm_ids[out_off] = static_cast<int32_t>(
+                p.active_slot_map_out != nullptr ? p.num_experts : p.num_hbm_slots
+            );
             p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
             p.hbm_weights[out_off] = 0.0f;
             p.cold_weights[out_off] = 0.0f;
@@ -1155,7 +1173,8 @@ sm103_inkling2_router_topk_split_kernel(
             __syncwarp();
         }
 
-        const float sel_u = (lane < TOPK) ? s_u[sel_expert] : 0.0f;
+        const bool valid_sel = (lane < TOPK && sel_expert >= 0 && sel_expert < E);
+        const float sel_u = valid_sel ? s_u[sel_expert] : 0.0f;
         // Preserve sequential FP32 denominator reduction order matching route_token<8u>.
         float denom = 0.0f;
         #pragma unroll
@@ -1163,35 +1182,50 @@ sm103_inkling2_router_topk_split_kernel(
             denom += __shfl_sync(0xffffffffu, sel_u, k);
         }
         if (lane < TOPK) {
-            const float w = (sel_u / (denom + 1.0e-20f)) * p.scaling_factor;
-            const uint32_t e = static_cast<uint32_t>(sel_expert);
-            const int32_t slot = scratch[e];
-            if (pentry != nullptr) pentry->routes[out_off] = static_cast<int16_t>(e);
-            if (slot >= 0) {
-                p.hbm_ids[out_off] = slot;
-                p.hbm_weights[out_off] = w;
+            if (!valid_sel) {
+                p.hbm_ids[out_off] = static_cast<int32_t>(
+                    p.active_slot_map_out != nullptr ? p.num_experts : p.num_hbm_slots
+                );
                 p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
-                p.cold_weights[out_off] = 0.0f;
-                atomicOr(words + kRouteScratchHbmMask + (e >> 5), 1u << (e & 31u));
-            } else {
-                p.hbm_ids[out_off] = static_cast<int32_t>(p.num_hbm_slots);
                 p.hbm_weights[out_off] = 0.0f;
-                if (p.staged_mask != nullptr) {
-                    const int32_t sm = scratch[kRouteScratchStaged + e];
-                    if (sm > 0 && static_cast<uint32_t>(sm - 1) < p.num_cold_local_experts) {
-                        p.cold_ids[out_off] = sm - 1;
+                p.cold_weights[out_off] = 0.0f;
+                if (pentry != nullptr) pentry->routes[out_off] = static_cast<int16_t>(-1);
+            } else {
+                const float w = (sel_u / (denom + 1.0e-20f)) * p.scaling_factor;
+                const uint32_t e = static_cast<uint32_t>(sel_expert);
+                const int32_t slot = scratch[e];
+                if (pentry != nullptr) pentry->routes[out_off] = static_cast<int16_t>(e);
+                if (p.active_slot_map_out != nullptr) {
+                    p.hbm_ids[out_off] = static_cast<int32_t>(e);
+                    p.hbm_weights[out_off] = w;
+                    p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
+                    p.cold_weights[out_off] = 0.0f;
+                } else if (slot >= 0) {
+                    p.hbm_ids[out_off] = slot;
+                    p.hbm_weights[out_off] = w;
+                    p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
+                    p.cold_weights[out_off] = 0.0f;
+                    atomicOr(words + kRouteScratchHbmMask + (e >> 5), 1u << (e & 31u));
+                } else {
+                    p.hbm_ids[out_off] = static_cast<int32_t>(p.num_hbm_slots);
+                    p.hbm_weights[out_off] = 0.0f;
+                    if (p.staged_mask != nullptr) {
+                        const int32_t sm = scratch[kRouteScratchStaged + e];
+                        if (sm > 0 && static_cast<uint32_t>(sm - 1) < p.num_cold_local_experts) {
+                            p.cold_ids[out_off] = sm - 1;
+                            p.cold_weights[out_off] = w;
+                            atomicOr(words + kRouteScratchColdMask + (e >> 5), 1u << (e & 31u));
+                        } else {
+                            p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
+                            p.cold_weights[out_off] = 0.0f;
+                        }
+                    } else {
+                        p.cold_ids[out_off] = (p.selective_stage != 0u)
+                            ? (-static_cast<int32_t>(e) - 1)
+                            : static_cast<int32_t>(e);
                         p.cold_weights[out_off] = w;
                         atomicOr(words + kRouteScratchColdMask + (e >> 5), 1u << (e & 31u));
-                    } else {
-                        p.cold_ids[out_off] = static_cast<int32_t>(p.num_cold_local_experts);
-                        p.cold_weights[out_off] = 0.0f;
                     }
-                } else {
-                    p.cold_ids[out_off] = (p.selective_stage != 0u)
-                        ? (-static_cast<int32_t>(e) - 1)
-                        : static_cast<int32_t>(e);
-                    p.cold_weights[out_off] = w;
-                    atomicOr(words + kRouteScratchColdMask + (e >> 5), 1u << (e & 31u));
                 }
             }
         }
@@ -1866,6 +1900,40 @@ __global__ void sm103_selective_cold_fallback_copy_kernel(
     );
 }
 
+__global__ void sm103_scatter_active_alphas_kernel(
+    const int32_t* __restrict__ active_count_ptr,
+    const int32_t* __restrict__ src_experts,
+    const int32_t* __restrict__ dst_slots,
+    const float* __restrict__ all_w13_alpha,
+    const float* __restrict__ all_w2_alpha,
+    float* __restrict__ hbm_w13_alpha,
+    float* __restrict__ hbm_w2_alpha,
+    const float* __restrict__ all_norm_const,
+    float* __restrict__ hbm_norm_const,
+    uint32_t num_experts,
+    uint32_t num_hbm_slots,
+    uint32_t max_active_hbm
+) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    const int32_t raw_cnt = *active_count_ptr;
+    const uint32_t cnt = (raw_cnt > 0)
+        ? (static_cast<uint32_t>(raw_cnt) <= max_active_hbm ? static_cast<uint32_t>(raw_cnt) : max_active_hbm)
+        : 0u;
+    for (uint32_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+        const int32_t e = src_experts[i];
+        const int32_t s = dst_slots[i];
+        if (e >= 0 && static_cast<uint32_t>(e) < num_experts &&
+            s >= 0 && static_cast<uint32_t>(s) < num_hbm_slots) {
+            hbm_w13_alpha[s] = all_w13_alpha[e];
+            hbm_w2_alpha[s] = all_w2_alpha[e];
+            if (all_norm_const != nullptr && hbm_norm_const != nullptr) {
+                hbm_norm_const[s] = all_norm_const[e];
+            }
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
 // -----------------------------------------------------------------------------
 // Host Launch Wrappers
 // -----------------------------------------------------------------------------
@@ -2110,7 +2178,8 @@ static RouteSplitParams build_route_split_params(
     c10::optional<torch::Tensor> cold_o1g,
     c10::optional<torch::Tensor> cold_o2,
     int num_cold_local_experts,
-    bool selective_stage
+    bool selective_stage,
+    c10::optional<torch::Tensor> active_slot_map_out = c10::nullopt
 ) {
     if (selective_stage) {
         TORCH_CHECK(!staged_mask.has_value(), "selective_stage requires staged_mask to be None");
@@ -2123,8 +2192,8 @@ static RouteSplitParams build_route_split_params(
                 "routing requires 1 <= top_k <= min(16, E) and E <= 512");
     TORCH_CHECK(host_E >= 1u && host_E <= E, "num_host_experts must be in [1, E]");
     TORCH_CHECK(cold_local_E >= 1u && cold_local_E <= E, "num_cold_local_experts must be in [1, E]");
-    TORCH_CHECK(num_hbm_slots >= 0 && static_cast<uint32_t>(num_hbm_slots) <= E,
-                "num_hbm_slots must be in [0, E]");
+    TORCH_CHECK(num_hbm_slots >= 0 && static_cast<uint32_t>(num_hbm_slots) <= 65535u,
+                "num_hbm_slots must be in [0, 65535]");
     TORCH_CHECK(correction_bias.numel() == E && live_slot_map.numel() == E &&
                 correction_bias.device() == dev && live_slot_map.device() == dev,
                 "correction_bias and live_slot_map must contain E elements on the router device");
@@ -2154,7 +2223,7 @@ static RouteSplitParams build_route_split_params(
     check_output(cold_weights, torch::kFloat, routes, "cold_weights");
     check_output(hbm_active_count, torch::kInt, 1, "hbm_active_count");
     check_output(cold_active_count, torch::kInt, 1, "cold_active_count");
-    check_output(hbm_src_experts, torch::kInt, std::min<int64_t>(routes, num_hbm_slots), "hbm_src_experts");
+    check_output(hbm_src_experts, torch::kInt, std::min<int64_t>(routes, std::min<int64_t>(E, num_hbm_slots)), "hbm_src_experts");
     check_output(cold_src_experts, torch::kInt, std::min<int64_t>(routes, cold_local_E), "cold_src_experts");
     check_output(hbm_dst_slots, torch::kInt, hbm_src_experts.numel(), "hbm_dst_slots");
     check_output(cold_dst_slots, torch::kInt, cold_src_experts.numel(), "cold_dst_slots");
@@ -2195,6 +2264,9 @@ static RouteSplitParams build_route_split_params(
                     reinterpret_cast<uintptr_t>(queue_header->data_ptr()) % 64 == 0,
                     "queue_header must hold a 64-byte-aligned mover queue header on the router device");
     }
+    if (active_slot_map_out.has_value()) {
+        check_output(*active_slot_map_out, torch::kInt, E, "active_slot_map_out");
+    }
 
     return RouteSplitParams{
         router_logits_ptr,
@@ -2232,7 +2304,8 @@ static RouteSplitParams build_route_split_params(
         static_cast<float>(scaling_factor),
         max_active_hbm,
         max_active_cold,
-        selective_stage ? 1u : 0u
+        selective_stage ? 1u : 0u,
+        active_slot_map_out.has_value() ? active_slot_map_out->data_ptr<int32_t>() : nullptr
     };
 }
 
@@ -2269,7 +2342,8 @@ void launch_glm_route_split(
     c10::optional<torch::Tensor> cold_o1g = c10::nullopt,
     c10::optional<torch::Tensor> cold_o2 = c10::nullopt,
     int num_cold_local_experts = -1,
-    bool selective_stage = false
+    bool selective_stage = false,
+    c10::optional<torch::Tensor> active_slot_map_out = c10::nullopt
 ) {
     TORCH_CHECK(router_logits.is_cuda() && router_logits.scalar_type() == torch::kFloat && router_logits.is_contiguous());
     TORCH_CHECK(router_logits.dim() == 2 && router_logits.size(0) >= 1 &&
@@ -2286,7 +2360,7 @@ void launch_glm_route_split(
         queue_header, layer_idx, num_hbm_slots, top_k, scaling_factor,
         positions, route_scratch, M >= 32u, min_scratch,
         num_host_experts, staged_mask, scalars_cold, cold_o1, cold_o1g, cold_o2,
-        num_cold_local_experts, selective_stage
+        num_cold_local_experts, selective_stage, active_slot_map_out
     );
     const c10::cuda::CUDAGuard guard(router_logits.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -2401,7 +2475,8 @@ void launch_inkling2_bf16_router_split(
     c10::optional<torch::Tensor> cold_o1g = c10::nullopt,
     c10::optional<torch::Tensor> cold_o2 = c10::nullopt,
     int num_cold_local_experts = -1,
-    bool selective_stage = false
+    bool selective_stage = false,
+    c10::optional<torch::Tensor> active_slot_map_out = c10::nullopt
 ) {
     TORCH_CHECK(x_bf16.is_cuda() && x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.is_contiguous());
     TORCH_CHECK(router_weight.is_cuda() && router_weight.scalar_type() == torch::kBFloat16 && router_weight.is_contiguous());
@@ -2429,7 +2504,7 @@ void launch_inkling2_bf16_router_split(
         queue_header, layer_idx, num_hbm_slots, top_k, scaling_factor,
         positions, route_scratch, true, 1059,
         num_host_experts, staged_mask, scalars_cold, cold_o1, cold_o1g, cold_o2,
-        num_cold_local_experts, selective_stage
+        num_cold_local_experts, selective_stage, active_slot_map_out
     );
     const c10::cuda::CUDAGuard guard(x_bf16.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -2445,6 +2520,148 @@ void launch_inkling2_bf16_router_split(
         launch_inkling2_fused_router_tile<16>(x_ptr, w_ptr, pb_ptr, params, scratch_ptr, stream);
     } else {
         launch_inkling2_fused_router_tile<32>(x_ptr, w_ptr, pb_ptr, params, scratch_ptr, stream);
+    }
+}
+
+template <int M_MAX_TILE>
+static void configure_glm54_gemm_tile() {
+    constexpr size_t smem = inkling2_router_smem_bytes<256, 6144, 32, 12, M_MAX_TILE>();
+    if constexpr (smem > 48 * 1024) {
+        cudaError_t err = cudaFuncSetAttribute(
+            sm103_inkling2_router_gemm_enter_kernel<256, 6144, 32, 12, M_MAX_TILE>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(smem)
+        );
+        TORCH_CHECK(err == cudaSuccess, "sm103 glm54 router smem opt-in failed: ", cudaGetErrorString(err));
+    }
+}
+
+void configure_glm54_fused_router() {
+    configure_glm54_gemm_tile<8>();
+    configure_glm54_gemm_tile<16>();
+    configure_glm54_gemm_tile<32>();
+}
+
+template <int M_MAX_TILE>
+static void launch_glm54_fused_router_tile(
+    const __nv_bfloat16* x_ptr,
+    const __nv_bfloat16* w_ptr,
+    float* part_buf_ptr,
+    const RouteSplitParams& params,
+    int32_t* scratch_ptr,
+    cudaStream_t stream
+) {
+    constexpr int E = 256;
+    constexpr int K = 6144;
+    constexpr int TOPK = 8;
+    constexpr int N_TILE = 32;
+    constexpr int K_SPLIT = 12;
+    constexpr size_t smem = inkling2_router_smem_bytes<E, K, N_TILE, K_SPLIT, M_MAX_TILE>();
+    constexpr unsigned int grid1 = (E / N_TILE) * K_SPLIT + 1u;
+
+    cudaLaunchAttribute attr1;
+    cudaLaunchConfig_t cfg1 = make_pdl_launch_config(dim3(grid1, 1u, 1u), dim3(256u, 1u, 1u), smem, stream, attr1);
+    cudaError_t e1 = cudaLaunchKernelEx(
+        &cfg1,
+        sm103_inkling2_router_gemm_enter_kernel<E, K, N_TILE, K_SPLIT, M_MAX_TILE>,
+        x_ptr, w_ptr, part_buf_ptr, params, scratch_ptr
+    );
+    TORCH_CHECK(e1 == cudaSuccess, "launch_glm54_bf16_router_split GEMM+enter failed: ", cudaGetErrorString(e1));
+
+    cudaLaunchAttribute attr2;
+    cudaLaunchConfig_t cfg2 = make_pdl_launch_config(
+        dim3(params.num_tokens, 1u, 1u),
+        dim3(static_cast<unsigned int>((E / 128) * 32), 1u, 1u),
+        0u, stream, attr2
+    );
+    cudaError_t e2 = cudaLaunchKernelEx(
+        &cfg2,
+        sm103_inkling2_router_topk_split_kernel<E, TOPK, K_SPLIT>,
+        part_buf_ptr, params, scratch_ptr
+    );
+    TORCH_CHECK(e2 == cudaSuccess, "launch_glm54_bf16_router_split topk+split failed: ", cudaGetErrorString(e2));
+}
+
+void launch_glm54_bf16_router_split(
+    torch::Tensor x_bf16,
+    torch::Tensor router_weight,
+    torch::Tensor correction_bias,
+    torch::Tensor live_slot_map,
+    c10::optional<torch::Tensor> scalars_hbm,
+    c10::optional<torch::Tensor> hbm_o1,
+    c10::optional<torch::Tensor> hbm_o1g,
+    c10::optional<torch::Tensor> hbm_o2,
+    c10::optional<torch::Tensor> layer_epoch,
+    torch::Tensor hbm_ids,
+    torch::Tensor hbm_weights,
+    torch::Tensor cold_ids,
+    torch::Tensor cold_weights,
+    torch::Tensor hbm_active_count,
+    torch::Tensor hbm_src_experts,
+    torch::Tensor hbm_dst_slots,
+    torch::Tensor cold_active_count,
+    torch::Tensor cold_src_experts,
+    torch::Tensor cold_dst_slots,
+    c10::optional<torch::Tensor> queue_header,
+    torch::Tensor part_buf,
+    torch::Tensor route_scratch,
+    int layer_idx,
+    int num_hbm_slots,
+    int top_k,
+    double scaling_factor,
+    c10::optional<torch::Tensor> positions = c10::nullopt,
+    int num_host_experts = -1,
+    c10::optional<torch::Tensor> staged_mask = c10::nullopt,
+    c10::optional<torch::Tensor> scalars_cold = c10::nullopt,
+    c10::optional<torch::Tensor> cold_o1 = c10::nullopt,
+    c10::optional<torch::Tensor> cold_o1g = c10::nullopt,
+    c10::optional<torch::Tensor> cold_o2 = c10::nullopt,
+    int num_cold_local_experts = -1,
+    bool selective_stage = false,
+    c10::optional<torch::Tensor> active_slot_map_out = c10::nullopt
+) {
+    TORCH_CHECK(x_bf16.is_cuda() && x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.is_contiguous());
+    TORCH_CHECK(router_weight.is_cuda() && router_weight.scalar_type() == torch::kBFloat16 && router_weight.is_contiguous());
+    TORCH_CHECK(x_bf16.dim() == 2 && router_weight.dim() == 2);
+    const uint32_t M = static_cast<uint32_t>(x_bf16.size(0));
+    const uint32_t K = static_cast<uint32_t>(x_bf16.size(1));
+    const uint32_t E = static_cast<uint32_t>(router_weight.size(0));
+    TORCH_CHECK(M >= 1u && M <= 32u && K == 6144u && E == 256u && router_weight.size(1) == 6144 && top_k == 8,
+                "glm54 fused BF16 router requires 1 <= M <= 32, K=6144, E=256, top_k=8");
+    TORCH_CHECK(router_weight.device() == x_bf16.device(), "router_weight and x_bf16 must share the CUDA device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(x_bf16.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(router_weight.data_ptr()) % 16 == 0,
+                "x_bf16 and router_weight must be 16-byte aligned");
+    TORCH_CHECK(part_buf.is_cuda() && part_buf.device() == x_bf16.device() &&
+                part_buf.scalar_type() == torch::kFloat && part_buf.is_contiguous() &&
+                part_buf.numel() >= 12LL * static_cast<int64_t>(M) * 256LL,
+                "part_buf must hold at least 12 * M * 256 float32 elements");
+
+    RouteSplitParams params = build_route_split_params(
+        x_bf16.device(), M, E, nullptr,
+        correction_bias, live_slot_map, scalars_hbm, hbm_o1, hbm_o1g, hbm_o2, layer_epoch,
+        hbm_ids, hbm_weights, cold_ids, cold_weights,
+        hbm_active_count, hbm_src_experts, hbm_dst_slots,
+        cold_active_count, cold_src_experts, cold_dst_slots,
+        queue_header, layer_idx, num_hbm_slots, top_k, scaling_factor,
+        positions, route_scratch, true, 1059,
+        num_host_experts, staged_mask, scalars_cold, cold_o1, cold_o1g, cold_o2,
+        num_cold_local_experts, selective_stage, active_slot_map_out
+    );
+    const c10::cuda::CUDAGuard guard(x_bf16.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr());
+    const auto* w_ptr = reinterpret_cast<const __nv_bfloat16*>(router_weight.data_ptr());
+    float* pb_ptr = part_buf.data_ptr<float>();
+    int32_t* scratch_ptr = route_scratch.data_ptr<int32_t>();
+
+    if (M <= 8u) {
+        launch_glm54_fused_router_tile<8>(x_ptr, w_ptr, pb_ptr, params, scratch_ptr, stream);
+    } else if (M <= 16u) {
+        launch_glm54_fused_router_tile<16>(x_ptr, w_ptr, pb_ptr, params, scratch_ptr, stream);
+    } else {
+        launch_glm54_fused_router_tile<32>(x_ptr, w_ptr, pb_ptr, params, scratch_ptr, stream);
     }
 }
 
@@ -2901,6 +3118,68 @@ void launch_selective_cold_fallback_copy(
         static_cast<uint32_t>(max_rows)
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_scatter_active_alphas(
+    torch::Tensor active_count,
+    torch::Tensor src_experts,
+    torch::Tensor dst_slots,
+    torch::Tensor all_w13_alpha,
+    torch::Tensor all_w2_alpha,
+    torch::Tensor hbm_w13_alpha,
+    torch::Tensor hbm_w2_alpha,
+    int num_experts,
+    int num_hbm_slots,
+    int max_active_hbm,
+    c10::optional<torch::Tensor> all_norm_const = c10::nullopt,
+    c10::optional<torch::Tensor> hbm_norm_const = c10::nullopt
+) {
+    TORCH_CHECK(active_count.is_cuda() && active_count.is_contiguous() && active_count.scalar_type() == torch::kInt &&
+                active_count.numel() >= 1);
+    const auto dev = active_count.device();
+    TORCH_CHECK(num_experts > 0 && num_hbm_slots > 0 && max_active_hbm >= 1);
+    auto check_t = [&](const torch::Tensor& t, torch::ScalarType dt, int64_t n, const char* name) {
+        TORCH_CHECK(t.is_cuda() && t.device() == dev && t.is_contiguous() &&
+                    t.scalar_type() == dt && t.numel() >= n, name);
+    };
+    check_t(src_experts, torch::kInt, max_active_hbm, "src_experts");
+    check_t(dst_slots, torch::kInt, max_active_hbm, "dst_slots");
+    check_t(all_w13_alpha, torch::kFloat, num_experts, "all_w13_alpha");
+    check_t(all_w2_alpha, torch::kFloat, num_experts, "all_w2_alpha");
+    check_t(hbm_w13_alpha, torch::kFloat, num_hbm_slots, "hbm_w13_alpha");
+    check_t(hbm_w2_alpha, torch::kFloat, num_hbm_slots, "hbm_w2_alpha");
+    TORCH_CHECK(all_norm_const.has_value() == hbm_norm_const.has_value(),
+                "all_norm_const and hbm_norm_const must both be provided or both omitted");
+    const float* all_nc_ptr = nullptr;
+    float* hbm_nc_ptr = nullptr;
+    if (all_norm_const.has_value()) {
+        check_t(*all_norm_const, torch::kFloat, num_experts, "all_norm_const");
+        check_t(*hbm_norm_const, torch::kFloat, num_hbm_slots, "hbm_norm_const");
+        all_nc_ptr = all_norm_const->data_ptr<float>();
+        hbm_nc_ptr = hbm_norm_const->data_ptr<float>();
+    }
+
+    const c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    cudaLaunchAttribute attr = {};
+    cudaLaunchConfig_t cfg = make_pdl_launch_config(dim3(1u), dim3(128u), 0, stream, attr);
+    cudaError_t err = cudaLaunchKernelEx(
+        &cfg,
+        sm103_scatter_active_alphas_kernel,
+        active_count.data_ptr<int32_t>(),
+        src_experts.data_ptr<int32_t>(),
+        dst_slots.data_ptr<int32_t>(),
+        all_w13_alpha.data_ptr<float>(),
+        all_w2_alpha.data_ptr<float>(),
+        hbm_w13_alpha.data_ptr<float>(),
+        hbm_w2_alpha.data_ptr<float>(),
+        all_nc_ptr,
+        hbm_nc_ptr,
+        static_cast<uint32_t>(num_experts),
+        static_cast<uint32_t>(num_hbm_slots),
+        static_cast<uint32_t>(max_active_hbm)
+    );
+    TORCH_CHECK(err == cudaSuccess, "sm103_scatter_active_alphas_kernel failed: ", cudaGetErrorString(err));
 }
 
 // -----------------------------------------------------------------------------
@@ -3541,14 +3820,16 @@ __device__ __forceinline__ void hybrid_route_snapshot(
             staged_map[tid] = sm;
         }
     }
-    if (p.scalars_hbm != nullptr && tid < p.num_hbm_slots) {
-        float4 sv;
-        asm volatile("ld.relaxed.gpu.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-                     : "=f"(sv.x), "=f"(sv.y), "=f"(sv.z), "=f"(sv.w)
-                     : "l"(reinterpret_cast<const float4*>(p.scalars_hbm) + tid) : "memory");
-        p.hbm_o1[tid] = sv.x;
-        p.hbm_o1g[tid] = sv.y;
-        p.hbm_o2[tid] = sv.z;
+    if (p.scalars_hbm != nullptr) {
+        for (uint32_t s = tid; s < p.num_hbm_slots; s += blockDim.x) {
+            float4 sv;
+            asm volatile("ld.relaxed.gpu.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+                         : "=f"(sv.x), "=f"(sv.y), "=f"(sv.z), "=f"(sv.w)
+                         : "l"(reinterpret_cast<const float4*>(p.scalars_hbm) + s) : "memory");
+            p.hbm_o1[s] = sv.x;
+            p.hbm_o1g[s] = sv.y;
+            p.hbm_o2[s] = sv.z;
+        }
     }
     if (p.scalars_cold != nullptr && tid < p.num_cold_local_experts) {
         float4 scv;
@@ -4788,7 +5069,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("staged_mask") = pybind11::none(), pybind11::arg("scalars_cold") = pybind11::none(),
           pybind11::arg("cold_o1") = pybind11::none(), pybind11::arg("cold_o1g") = pybind11::none(),
           pybind11::arg("cold_o2") = pybind11::none(), pybind11::arg("num_cold_local_experts") = -1,
-          pybind11::arg("selective_stage") = false);
+          pybind11::arg("selective_stage") = false,
+          pybind11::arg("active_slot_map_out") = pybind11::none());
     m.def("launch_glm_route_split_kuiper", &flare::sm103_nvfp4_csf::launch_glm_route_split_kuiper,
           pybind11::arg("x_bf16"), pybind11::arg("router_logits"), pybind11::arg("correction_bias"),
           pybind11::arg("tier_slot_map"), pybind11::arg("frame"), pybind11::arg("sequence"),
@@ -4842,6 +5124,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("dst_w13"), pybind11::arg("dst_w2"), pybind11::arg("dst_csf"),
           pybind11::arg("csf_row_bytes"), pybind11::arg("num_host_experts"), pybind11::arg("max_rows"),
           pybind11::arg("dst_offset") = pybind11::none());
+    m.def("launch_scatter_active_alphas", &flare::sm103_nvfp4_csf::launch_scatter_active_alphas,
+          pybind11::arg("active_count"), pybind11::arg("src_experts"), pybind11::arg("dst_slots"),
+          pybind11::arg("all_w13_alpha"), pybind11::arg("all_w2_alpha"),
+          pybind11::arg("hbm_w13_alpha"), pybind11::arg("hbm_w2_alpha"),
+          pybind11::arg("num_experts"), pybind11::arg("num_hbm_slots"), pybind11::arg("max_active_hbm"),
+          pybind11::arg("all_norm_const") = pybind11::none(),
+          pybind11::arg("hbm_norm_const") = pybind11::none());
     m.def("configure_inkling2_fused_router", &flare::sm103_nvfp4_csf::configure_inkling2_fused_router);
     m.def("launch_inkling2_bf16_router_split", &flare::sm103_nvfp4_csf::launch_inkling2_bf16_router_split,
           pybind11::arg("x_bf16"), pybind11::arg("router_weight"), pybind11::arg("correction_bias"),
@@ -4856,7 +5145,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("num_host_experts") = -1, pybind11::arg("staged_mask") = pybind11::none(),
           pybind11::arg("scalars_cold") = pybind11::none(), pybind11::arg("cold_o1") = pybind11::none(),
           pybind11::arg("cold_o1g") = pybind11::none(), pybind11::arg("cold_o2") = pybind11::none(),
-          pybind11::arg("num_cold_local_experts") = -1, pybind11::arg("selective_stage") = false);
+          pybind11::arg("num_cold_local_experts") = -1, pybind11::arg("selective_stage") = false,
+          pybind11::arg("active_slot_map_out") = pybind11::none());
+    m.def("configure_glm54_fused_router", &flare::sm103_nvfp4_csf::configure_glm54_fused_router);
+    m.def("launch_glm54_bf16_router_split", &flare::sm103_nvfp4_csf::launch_glm54_bf16_router_split,
+          pybind11::arg("x_bf16"), pybind11::arg("router_weight"), pybind11::arg("correction_bias"),
+          pybind11::arg("live_slot_map"), pybind11::arg("scalars_hbm"), pybind11::arg("hbm_o1"),
+          pybind11::arg("hbm_o1g"), pybind11::arg("hbm_o2"), pybind11::arg("layer_epoch"),
+          pybind11::arg("hbm_ids"), pybind11::arg("hbm_weights"), pybind11::arg("cold_ids"),
+          pybind11::arg("cold_weights"), pybind11::arg("hbm_active_count"), pybind11::arg("hbm_src_experts"),
+          pybind11::arg("hbm_dst_slots"), pybind11::arg("cold_active_count"), pybind11::arg("cold_src_experts"),
+          pybind11::arg("cold_dst_slots"), pybind11::arg("queue_header"), pybind11::arg("part_buf"),
+          pybind11::arg("route_scratch"), pybind11::arg("layer_idx"), pybind11::arg("num_hbm_slots"),
+          pybind11::arg("top_k"), pybind11::arg("scaling_factor"), pybind11::arg("positions") = pybind11::none(),
+          pybind11::arg("num_host_experts") = -1, pybind11::arg("staged_mask") = pybind11::none(),
+          pybind11::arg("scalars_cold") = pybind11::none(), pybind11::arg("cold_o1") = pybind11::none(),
+          pybind11::arg("cold_o1g") = pybind11::none(), pybind11::arg("cold_o2") = pybind11::none(),
+          pybind11::arg("num_cold_local_experts") = -1, pybind11::arg("selective_stage") = false,
+          pybind11::arg("active_slot_map_out") = pybind11::none());
     m.def("configure_grace_cold_situ_tma", &flare::sm103_nvfp4_csf::configure_grace_cold_situ_tma);
     m.def("launch_grace_cold_situ_tma", &flare::sm103_nvfp4_csf::launch_grace_cold_situ_tma,
           pybind11::arg("x_bf16"), pybind11::arg("cold_ids"), pybind11::arg("cold_weights"),
