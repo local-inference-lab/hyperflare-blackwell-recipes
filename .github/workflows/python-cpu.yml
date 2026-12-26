@@ -234,7 +234,8 @@ jobs:
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_candidate_rows.py \
-            tests/recipes/test_qwen38_public_qsa_api.py
+            tests/recipes/test_qwen38_public_qsa_api.py \
+            tests/components/test_sampling_grammar_contract.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""

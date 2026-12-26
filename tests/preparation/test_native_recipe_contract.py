@@ -118,6 +118,7 @@ def _recipe_metadata(
     buffers.update(state_pool=storage.backing, memory_capacity=storage.memory_capacity,
         request_pending_token=torch.zeros(capacity, dtype=torch.int64),
         sampling_grammar_mask=torch.zeros((capacity, (vocabulary + 31) // 32), dtype=torch.int32),
+        sampling_grammar_enabled=torch.zeros((capacity,), dtype=torch.int32),
         frame_index=torch.zeros(1, dtype=torch.int32),
         submission_sequence=torch.zeros(1, dtype=torch.int64),
         draft_page_tables=torch.zeros_like(inputs.page_tables))
@@ -139,6 +140,9 @@ def _recipe_metadata(
             if kind != "vision"
             else list(vision_buffers)
         )
+        if kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
+            if "sampling_grammar_enabled" not in fields:
+                fields.append("sampling_grammar_enabled")
         if recipe == "deepseek41" and kind != "vision":
             row_fields = ["request_state_rows", "row_slot_ids", "row_generations", "live_rows"]
             if kind in ("init", "restore", "snapshot"):
@@ -146,9 +150,9 @@ def _recipe_metadata(
                     ["request_state_rows", *admission.__dataclass_fields__])
                 fields = [*fields, "page_tables", *StateCommands.allocate("cpu", capacity=capacity).buffers()]
             elif kind == "resume":
-                fields = [*row_fields, "sampling_grammar_mask"]
+                fields = [*row_fields, "sampling_grammar_mask", "sampling_grammar_enabled"]
             else:
-                fields = [*inputs.buffers(), "sampling_grammar_mask"]
+                fields = [*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled"]
                 if kind in ("prefill", "scored_prefill"):
                     fields.extend(("vision_token_indices", "vision_feature_slot"))
                 if kind == "scored_prefill":

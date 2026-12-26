@@ -480,7 +480,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
                                      runtime=collective, coordinator=coordinator)
@@ -562,7 +562,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             ),
                             sample=sample, absorb_context=enabled)
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
-                            (*inputs.buffers(), "sampling_grammar_mask", *(vision_prefill.buffers() if mode == "prefill" else ())), enabled=enabled)
+                            (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled", *(vision_prefill.buffers() if mode == "prefill" else ())), enabled=enabled)
         if speculation is not None:
             if weights.config.draft.is_litetree:
                 from .litetree import PreparedLiteTreeRound as RoundClass
@@ -575,7 +575,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 forward = RoundClass(speculation, batch, width, name,
                     target_token_capacity=packed)
                 forward.prepare()
-                add(name, forward, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
+                add(name, forward, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled"),
                     enabled=True, packed_tokens=packed)
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
@@ -587,7 +587,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                         rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator, session=session, name=name, activation_mode="auto", workspace=arena)
-                    add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                    add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled=enabled)
                 for mode in (("init",) if config.benchmark_selection is not None else ("init", "restore", "snapshot")):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,

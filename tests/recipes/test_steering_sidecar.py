@@ -629,9 +629,13 @@ def _build_deepseek_bootstrap_signatures(steering: bool) -> tuple[dict[str, Simp
     buffers["cache.layer0.kv"] = torch.zeros((4, 16), dtype=torch.uint8)
     buffers["vision_patches"] = torch.zeros((256, 64), dtype=torch.float32)
 
-    forward_inputs = (*inp.buffers(), "sampling_grammar_mask")
+    forward_inputs = (*inp.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-    resume_inputs = (*row_inputs, "steering_scales", "sampling_grammar_mask") if steering else (*row_inputs, "sampling_grammar_mask")
+    resume_inputs = (
+        (*row_inputs, "steering_scales", "sampling_grammar_mask", "sampling_grammar_enabled")
+        if steering
+        else (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled")
+    )
     maintenance_base = tuple(c.text_inputs("init").keys())
 
     sigs: dict[str, SimpleNamespace] = {}
@@ -672,10 +676,12 @@ def _build_qwen_bootstrap_signatures(steering: bool) -> tuple[dict[str, SimpleNa
         buffers[k] = torch.zeros(4, dtype=torch.int32)
     buffers["vision_patches"] = torch.zeros((256, 64), dtype=torch.float32)
 
-    forward_fields = (*inp.buffers(), "sampling_grammar_mask")
+    forward_fields = (*inp.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
     state_fields = ("state_source_slots", "state_destination_slots", "state_qsa_slots", "state_accepted_tokens")
     admission_fields = tuple(k for k in c.text_inputs("init") if k not in state_fields)
-    snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
+    snapshot_fields = tuple(
+        f for f in forward_fields if f not in ("steering_scales", "sampling_grammar_enabled")
+    )
 
     sigs: dict[str, SimpleNamespace] = {}
     for k in EXPECTED_TEXT_FORWARD_KINDS:

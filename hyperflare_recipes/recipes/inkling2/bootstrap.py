@@ -478,7 +478,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             **({} if vision_prefill is None else vision_prefill.buffers()),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
-            request_pending_token=requests.pending_token, sampling_grammar_mask=requests.grammar_mask,
+            request_pending_token=requests.pending_token, sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame, submission_sequence=sequence, **completion.buffers())
     forwards, signatures = {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
@@ -518,7 +518,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields),
                 speculation_enabled=enabled, packed_token_capacity=packed)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         terminal_capacities = set(_terminal_prefill_capacities(
             prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
         ))
@@ -613,7 +613,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 forward = InklingResume(weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
                     session=session, name=name, workspace=arena)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,

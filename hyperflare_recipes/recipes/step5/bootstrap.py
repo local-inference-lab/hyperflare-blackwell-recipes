@@ -234,7 +234,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         buffers = dict(inputs.buffers(), **vision_inputs.buffers(), **vision_prefill.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity, request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame, submission_sequence=sequence, **completion.buffers())
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame, submission_sequence=sequence, **completion.buffers())
         collectives = {"runtime": collective, "embedding_runtime": embedding_collective,
                            "vocabulary_runtime": vocabulary_collective, "coordinator": coordinator}
         speculation = None
@@ -259,7 +259,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         for enabled in modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -305,7 +305,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
                     session=session, name=name, buffers=private_buffers.cursor())
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,

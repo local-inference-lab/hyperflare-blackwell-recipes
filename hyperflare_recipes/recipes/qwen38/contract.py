@@ -6,6 +6,8 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from hyperflare_recipes.components.steering import bind_steering_contract
 
 VOCABULARY = 248320
@@ -54,6 +56,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
     if "vision" in kinds and not vision_enabled:
         raise ValueError("vision graphs require the image frontend and feature storage")
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     core_parameters = bind_steering_contract(inputs, enabled=steering)
     if vision_enabled:
         inputs["vision"] = c.vision_inputs(

@@ -46,7 +46,7 @@ def test_registering_packed_rounds_preserves_the_graph_catalog(monkeypatch, repl
         name = f"speculative{batch}x{width}-tokens{packed}"
         signature = signatures[name]
         assert (signature.batch_capacity, signature.token_capacity, signature.packed_token_capacity) == (batch, width, packed)
-        assert signature.inputs == ("input_token_ids", "sampling_grammar_mask")
+        assert signature.inputs == ("input_token_ids", "sampling_grammar_mask", "sampling_grammar_enabled")
         count = packed - 1 if replicated and batch == 1 and 1 < packed < width else 7
         assert torch.equal(catalog[name].logits, logits[:count])
 

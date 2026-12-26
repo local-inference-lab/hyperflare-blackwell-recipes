@@ -191,9 +191,9 @@ _ROW_INPUTS = ("request_state_rows", "row_slot_ids", "row_generations", "live_ro
 
 def _forward_inputs(inputs: BatchInputs, *, resume=False):
     if not resume:
-        return (*inputs.buffers(), "sampling_grammar_mask")
+        return (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
     scales = (STEERING_BUFFER,) if inputs.steering_scales is not None else ()
-    return (*_ROW_INPUTS, *scales, "sampling_grammar_mask")
+    return (*_ROW_INPUTS, *scales, "sampling_grammar_mask", "sampling_grammar_enabled")
 
 
 @with_autotune_effort
@@ -385,7 +385,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),

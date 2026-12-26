@@ -68,6 +68,7 @@ def fixture(snapshot):
         ("page_tables", "int32", [4, context // 64]),
         ("sample_enabled", "int32", [4]),
         ("sampling_grammar_mask", "int32", [4, vocabulary // 32]),
+        ("sampling_grammar_enabled", "int32", [4]),
         ("vision_token_indices", "int32", [512]),
         ("vision_pixel_values", "float32", [16384, 1536]),
         ("vision_interpolation_indices", "int64", [16384, 4]),
@@ -125,6 +126,8 @@ def fixture(snapshot):
                          and b["buffer_name"] != "vision_token_indices"} if kind == "vision" else set(text_inputs(kind)))
             if kind in ("init", "restore", "snapshot"):
                 selected.update(("state_qsa_slots", "state_accepted_tokens"))
+            if kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
+                selected.add("sampling_grammar_enabled")
             if kind == "resume":
                 selected.update(("sample_enabled", "page_tables"))
             fields = tuple(b["buffer_name"] for b in bindings if b["buffer_name"] in selected)

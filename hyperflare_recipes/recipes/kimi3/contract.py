@@ -7,6 +7,8 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import PAGE_TOKENS
 from .vision import PATCH_CAPACITIES, FEATURES
 
@@ -56,6 +58,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens
         raise ValueError("Kimi history region replicated flag must be a bool or None")
     is_replicated = (page_tokens == PAGE_TOKENS) if replicated is None else replicated
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

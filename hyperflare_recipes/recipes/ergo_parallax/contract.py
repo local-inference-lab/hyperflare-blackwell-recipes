@@ -6,6 +6,8 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import PAGE_TOKENS
 from .frontend import FRONTEND
 
@@ -22,6 +24,7 @@ def prepare(
 ):
     """Assemble the v3 Ignition serving contract for Ergo."""
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    bind_sampling_grammar_contract(inputs)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
     cursor = (

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
 from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
@@ -59,6 +60,7 @@ def prepare(
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
     mixed_contract_inputs(inputs, world_size=1)
     core_parameters = bind_steering_contract(inputs, enabled=steering)
+    bind_sampling_grammar_contract(inputs)
     has_vision_graphs = "vision" in kinds
     vision_enabled = has_vision_graphs if include_vision is None else bool(include_vision)
     if vision_enabled and has_vision_graphs:

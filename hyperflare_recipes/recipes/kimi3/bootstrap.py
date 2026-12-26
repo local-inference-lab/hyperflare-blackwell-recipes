@@ -356,7 +356,7 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
         operation = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed,
                                               forwards=round_forwards)
         operation.prepare()
-        register(name, operation, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
+        register(name, operation, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled"),
                  enabled=True, packed_tokens=packed)
         gc.collect()
         torch.cuda.empty_cache()
@@ -693,7 +693,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
@@ -760,7 +760,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     packed_token_capacity=packed_tokens)
                 stage.update(advance=1)
 
-            forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+            forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
             for enabled in modes:
                 mode_weights = weights if enabled else replace(weights, draft=None)
                 suffix = "-no-mtp" if drafting and not enabled else ""
@@ -815,7 +815,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                             rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator, session=session, name=name, activation_mode="auto")
-                        add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                        add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled=enabled)
                     for mode in (("init",) if config.benchmark_selection is not None else ("init", "restore", "snapshot")):
                         name = f"{mode}{capacity}" + suffix
                         forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,

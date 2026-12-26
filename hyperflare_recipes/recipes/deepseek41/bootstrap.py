@@ -1843,7 +1843,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         buffers = dict(inputs.buffers(), **delivery.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         if vision_state is not None:
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
@@ -1928,7 +1928,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for kind, mode, capacities in prefill_modes(
@@ -2014,7 +2014,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 name = f"resume{capacity}" + suffix
                 forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask", "sampling_grammar_enabled"), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -3461,7 +3461,7 @@ def _prepare_rank_impl(
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
         lookahead_inputs = (
@@ -3575,7 +3575,7 @@ def _prepare_rank_impl(
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask", "sampling_grammar_enabled")
         glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
@@ -3753,7 +3753,7 @@ def _prepare_rank_impl(
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask", "sampling_grammar_enabled")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
