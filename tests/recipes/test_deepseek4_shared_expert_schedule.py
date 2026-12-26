@@ -223,7 +223,7 @@ def test_serving_uses_bound_order_and_reduces_distinct_branches(session):
     operands = []
 
     def observe_reduce(actual, *, addend):
-        operands.append((actual, addend))
+        operands.append((actual.clone(), addend.clone()))
         return reduce(actual, addend=addend)
 
     layer.mlp_reduce = observe_reduce

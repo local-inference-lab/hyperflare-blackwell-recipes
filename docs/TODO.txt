@@ -215,9 +215,11 @@
     pin and matched TP4 SM120 PCIe export and serving pass parity and
     timing checks.
 
-[ ] Measure direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE;
-    pooled add-then-copy expressions can retain an extra device copy. Check
-    Step 5 separately because its expert sum uses FP32 intermediates.
+[ ] Qualify direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE
+    (in-place routed-sum writes in DeepSeek V4 and Qwen3.8 MoE plus Step 5
+    FP32 precision audit are implemented; complete DeepSeek V4 CUDA-graph,
+    Layer 2/3 qualification, and matched before/after GPU memory/step-time
+    measurements).
 
 [ ] Qualify overlap of sparse selection with query projection in complete
     DeepSeek V4.1 exports. Compare exact selected IDs and attention output

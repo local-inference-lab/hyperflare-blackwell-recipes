@@ -367,6 +367,34 @@ def _non_none(*plans) -> tuple:
     return tuple(plan for plan in plans if plan is not None)
 
 
+def _start_concurrent_reduce_scatter(collective, source: torch.Tensor, *, dependencies=(), anchors=()):
+    """PendingReduceScatter keeps this fresh result live until the join."""
+    from hyperflare_recipes.components.collectives import ConcurrentReduceScatter
+
+    if isinstance(collective, ConcurrentReduceScatter):
+        return collective.start(source, dependencies=dependencies, clone=False, anchors=anchors)
+    if anchors:
+        return collective.start(source, dependencies=dependencies, anchors=anchors)
+    return collective.start(source, dependencies=dependencies)
+
+
+def _add_local_shared_direct(
+    mlp_shard: torch.Tensor,
+    shared_shard: torch.Tensor | None,
+) -> torch.Tensor:
+    """Write the row-local expert sum directly into the dedicated shared-expert shard buffer."""
+    if shared_shard is None:
+        return mlp_shard
+    if (
+        shared_shard is not mlp_shard
+        and shared_shard.is_contiguous()
+        and shared_shard.shape == mlp_shard.shape
+        and shared_shard.dtype == mlp_shard.dtype
+    ):
+        return torch.add(mlp_shard, shared_shard, out=shared_shard)
+    return mlp_shard + shared_shard
+
+
 @dataclass(frozen=True)
 class _RowShardAttPack:
     mode: str = "bf16"
@@ -2019,8 +2047,7 @@ class PreparedDecoder:
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
-                    if prev_shared_b_sh is not None:
-                        prev_mlp_b = prev_mlp_b + prev_shared_b_sh
+                    prev_mlp_b = _add_local_shared_direct(prev_mlp_b, prev_shared_b_sh)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
@@ -2047,8 +2074,7 @@ class PreparedDecoder:
                         prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
                         prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
                         gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(prev_mlp_b,))
-                        if prev_shared_b_sh is not None:
-                            prev_mlp_b = prev_mlp_b + prev_shared_b_sh
+                        prev_mlp_b = _add_local_shared_direct(prev_mlp_b, prev_shared_b_sh)
                         res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                         if not self.capture_mixed_input and (index - 1) in self.context_layers:
                             self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
@@ -2073,8 +2099,7 @@ class PreparedDecoder:
                     if pending_prev_b is not None:
                         prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
                         prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
-                        if prev_shared_b_sh is not None:
-                            prev_mlp_b = prev_mlp_b + prev_shared_b_sh
+                        prev_mlp_b = _add_local_shared_direct(prev_mlp_b, prev_shared_b_sh)
                         res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                         if not self.capture_mixed_input and (index - 1) in self.context_layers:
                             self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
@@ -2158,8 +2183,7 @@ class PreparedDecoder:
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, proj_a[0])
-                    if prev_shared_b_sh is not None:
-                        prev_mlp_b = prev_mlp_b + prev_shared_b_sh
+                    prev_mlp_b = _add_local_shared_direct(prev_mlp_b, prev_shared_b_sh)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
@@ -2210,8 +2234,7 @@ class PreparedDecoder:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
                     gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(prev_mlp_b,))
-                    if prev_shared_b_sh is not None:
-                        prev_mlp_b = prev_mlp_b + prev_shared_b_sh
+                    prev_mlp_b = _add_local_shared_direct(prev_mlp_b, prev_shared_b_sh)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
@@ -2255,8 +2278,7 @@ class PreparedDecoder:
                 if pending_prev_b is not None:
                     prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b, prev_shared_b_sh = pending_prev_b
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
-                    if prev_shared_b_sh is not None:
-                        prev_mlp_b = prev_mlp_b + prev_shared_b_sh
+                    prev_mlp_b = _add_local_shared_direct(prev_mlp_b, prev_shared_b_sh)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                     if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
@@ -2291,7 +2313,7 @@ class PreparedDecoder:
             moe_a = self._run_layer_ffn_gathered(index, moe, ffn_a_full)
             att_b = cr_att_1.finish(p_att_b, moe_a)
             # Step 6: overlap half-A MoE RS with half-B FFN shard preparation.
-            p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,), anchors=(att_b,))
+            p_mlp_a = _start_concurrent_reduce_scatter(cr_mlp_0, moe_a, dependencies=(att_b,), anchors=(att_b,))
             if layer_steering is not None:
                 att_b = steer_attention(att_b, layer_steering, scale_b)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
@@ -2304,8 +2326,7 @@ class PreparedDecoder:
                 # Step 7: overlap half-B FFN gather with half-B row-local shared expert + next layer's half-A attention shard prep.
                 ffn1_anchors = (mlp_a,) if shared_src_b is None else (mlp_a, shared_src_b[0])
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,), anchors=ffn1_anchors)
-                if shared_a_sh is not None:
-                    mlp_a = mlp_a + shared_a_sh
+                mlp_a = _add_local_shared_direct(mlp_a, shared_a_sh)
                 shared_b_sh = self._run_local_shared(moe, shared_src_b)
                 res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                 next_mixed_a_sh, next_attn_inj_a, next_ctx_a_sh = self._mix_att_shard(index + 1, res_a, norm_a)
@@ -2318,15 +2339,14 @@ class PreparedDecoder:
                 moe_b = self._run_layer_ffn_gathered(index, moe, ffn_b_full)
                 attn_a_full = next_cr_ag_0.finish(p_next_ag_a, moe_b)
 
-                p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(attn_a_full,), anchors=(attn_a_full,))
+                p_mlp_b = _start_concurrent_reduce_scatter(cr_mlp_1, moe_b, dependencies=(attn_a_full,), anchors=(attn_a_full,))
                 ctx_a_sh = next_ctx_a_sh if (self.capture_mixed_input and index in self.context_layers) else None
                 attn_inj_a = next_attn_inj_a
                 pending_prev_b = (cr_mlp_1, mlp_hc, p_mlp_b, res_b, mlp_inj_b, shared_b_sh)
             else:
                 ffn1_anchors = (mlp_a,) if shared_src_b is None else (mlp_a, shared_src_b[0])
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,), anchors=ffn1_anchors)
-                if shared_a_sh is not None:
-                    mlp_a = mlp_a + shared_a_sh
+                mlp_a = _add_local_shared_direct(mlp_a, shared_a_sh)
                 shared_b_sh = self._run_local_shared(moe, shared_src_b)
                 if self.sample and not self._single_row_final_mixer:
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
@@ -2336,10 +2356,9 @@ class PreparedDecoder:
                     p_ffn_b, res_a, dependencies=() if shared_b_sh is None else (shared_b_sh,)
                 )
                 moe_b = self._run_layer_ffn_gathered(index, moe, ffn_b_full)
-                p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(ffn_b_full, moe_b))
+                p_mlp_b = _start_concurrent_reduce_scatter(cr_mlp_1, moe_b, dependencies=(ffn_b_full,))
                 mlp_b = cr_mlp_1.finish(p_mlp_b, moe_b)
-                if shared_b_sh is not None:
-                    mlp_b = mlp_b + shared_b_sh
+                mlp_b = _add_local_shared_direct(mlp_b, shared_b_sh)
                 if self.sample and not self._single_row_final_mixer:
                     res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b, mlp_inj_b)
                 else:

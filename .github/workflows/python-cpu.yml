@@ -307,7 +307,8 @@ jobs:
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_ovis_ocr3.py \
             tests/recipes/test_step5_shared_expert_schedule.py \
-            tests/recipes/test_nemotron_parse.py
+            tests/recipes/test_nemotron_parse.py \
+            tests/recipes/test_direct_expert_sum_writes.py
       - name: Run CPU Kimi draft KV layout contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
