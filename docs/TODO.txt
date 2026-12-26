@@ -1051,13 +1051,16 @@
     without regression.
 
 [ ] Qualify `hyperflare_recipes/components/head_exchange.py` `_pack` and
-    `_merge` `eviction_policy="evict_first"` streaming loads through Layer-2
-    `qualify/gpu_replay.py` and multi-host Layer-3 `ignition export` + live
-    `flare run CORE` on RoCE DCP workloads (Mistral-5 / GLM-5.3), and run
-    `tests/components/test_head_exchange_cuda.py` plus interleaved cold-L2
-    A/B/B/A timings on discrete SM120 and SM103 hardware. Close once
-    exported-core serving and cross-architecture CUDA runs pass without
-    regression.
+    `_merge` (`eviction_policy="evict_first"` streaming loads, 64-bit
+    non-power-of-two column indexing, and ordered
+    `flare::head_exchange_guard_storage`) plus `PreparedLseReduceScatter`
+    functional and bound RoCE staging through Layer-2 `qualify/gpu_replay.py`
+    and multi-host Layer-3 `ignition export` + live `flare run CORE` on RoCE
+    DCP workloads (Mistral-5 / GLM-5.3), validating gathered and merged
+    results across ranks, `tests/components/test_head_exchange_cuda.py`, and
+    interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once cross-host RoCE replay, exported-core serving, and
+    cross-architecture CUDA runs pass without regression.
 
 [ ] Qualify `eviction_policy="evict_first"` streaming transfers in
     `hyperflare_recipes/recipes/glm54/stack.py` (`_stage_swa_prior_kernel`,
