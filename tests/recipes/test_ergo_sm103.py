@@ -883,10 +883,11 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
     down_slot_map = torch.tensor([0, 1], dtype=torch.int32, device=device)
 
     max_b = 4
-    # Block 0 has 1 active neuron, Block 1 has 0 active neurons (exercises k_beg >= k_total path).
+    # Block 0 has 1 active neuron in tile 0; Block 1 has 0 active neurons (exercises num_k <= 0 skip path).
     sparse_act_idx = torch.zeros((max_b, 4096), dtype=torch.int16, device=device)
     sparse_act_idx[0, 0] = 3
-    sparse_act_cnt = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+    sparse_act_cnt = torch.zeros((max_b, 32), dtype=torch.int32, device=device)
+    sparse_act_cnt[0, 0] = 1
     sparse_act_val = torch.zeros((max_b, 4096, 16), dtype=torch.bfloat16, device=device)
     sparse_act_val[0, 0, 0] = 1.0
     sparse_meta = torch.zeros((max_b, 258), dtype=torch.int32, device=device)
@@ -899,8 +900,8 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
     sparse_num_blocks = torch.tensor([3], dtype=torch.int32, device=device)  # (2 + 1)
 
     sparse_tile_done = torch.zeros((max_b,), dtype=torch.int32, device=device)
-    # Publish chunk 0 for pb=0 (non-empty) and chunk 0 for pb=1 (empty: k_beg=0 >= k_total=0)
-    sparse_ready_chunks = torch.zeros((max_b * 64,), dtype=torch.int32, device=device)
+    # Publish tile 0 for pb=0 (non-empty) and tile 0 for pb=1 (empty: num_k=0)
+    sparse_ready_chunks = torch.zeros((max_b * 32,), dtype=torch.int32, device=device)
     sparse_ready_chunks[0] = ((0 << 8) | 0) + 1
     sparse_ready_chunks[1] = ((1 << 8) | 0) + 1
     sparse_ready_chunk_tail = torch.tensor([2], dtype=torch.int32, device=device)
@@ -910,12 +911,12 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
     post_norm = torch.ones((e, 8192), dtype=torch.bfloat16, device=device)
     topk_idx = torch.tensor([[0, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.int64, device=device)
     topk_weights = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device)
-    v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.float32, device=device)
+    v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.int64, device=device)
     slot_out = torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device)
     y_pdl = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
     y_std = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
 
-    # Verify C++ shape/dtype guards reject 1D post_norm and float32 slot_out.
+    # Verify C++ shape/dtype guards reject invalid post_norm, slot_out, legacy 1D sparse_act_cnt, and float32 v_buf.
     with pytest.raises(RuntimeError, match="post_norm_w must have shape"):
         mod.run_sparse_down_decode_pdl(
             w_hbm, w_host, down_slot_map, s_base, s_delta,
@@ -929,6 +930,18 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
             sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
             post_norm, topk_idx, topk_weights, v_buf, slot_out.float(), None, y_std, 1, 1e-12,
         )
+    with pytest.raises(RuntimeError, match="sparse_act_cnt must have shape \\[max_blocks, 32\\]"):
+        mod.run_sparse_down_decode(
+            w_hbm, w_host, down_slot_map, s_base, s_delta,
+            sparse_act_idx, torch.zeros((max_b,), dtype=torch.int32, device=device), sparse_act_val,
+            sparse_meta, sparse_num_blocks, post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_std, 1, 1e-12,
+        )
+    with pytest.raises(RuntimeError, match="v_buf must have dtype"):
+        mod.run_sparse_down_decode(
+            w_hbm, w_host, down_slot_map, s_base, s_delta,
+            sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+            post_norm, topk_idx, topk_weights, v_buf.float(), slot_out, None, y_std, 1, 1e-12,
+        )
 
     mod.run_sparse_down_decode_pdl(
         w_hbm, w_host, down_slot_map, s_base, s_delta,
@@ -936,8 +949,10 @@ def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path)
         sparse_tile_done, sparse_ready_chunks, sparse_ready_chunk_tail, sparse_published_blocks,
         sparse_task_cursor, post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_pdl, 64, 1e-12,
     )
+    torch.cuda.synchronize()
+    assert int(sparse_act_cnt.sum().item()) == 0
     # Reset buffers for standalone comparison (run_sparse_down_decode_pdl resets sparse_act_cnt/sparse_num_blocks).
-    sparse_act_cnt[0] = 1
+    sparse_act_cnt[0, 0] = 1
     sparse_num_blocks[0] = 3
     mod.run_sparse_down_decode(
         w_hbm, w_host, down_slot_map, s_base, s_delta,
@@ -1234,16 +1249,22 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
 
     max_b = 4
     active_neurons = [0, 31, 32, 63, 127, 255, 512, 1024]
-    k_cnt = len(active_neurons)
     sparse_act_idx = torch.zeros((max_b, 4096), dtype=torch.int16, device=device)
-    for idx_i, neuron in enumerate(active_neurons):
-        sparse_act_idx[0, idx_i] = neuron
     sparse_act_val = torch.zeros((max_b, 4096, 16), dtype=torch.bfloat16, device=device)
+    tile_counts = [0] * 32
+    active_slots: list[tuple[int, int]] = []
     # Row 0 has small norm (~0.125), Row 1 has large norm (~32.0), Row 2 has medium norm (~2.5).
-    for idx_i in range(k_cnt):
-        sparse_act_val[0, idx_i, 0] = 0.125 * (1.0 if idx_i % 2 == 0 else -0.5)
-        sparse_act_val[0, idx_i, 1] = 32.0 * (1.0 if idx_i % 3 != 0 else -0.75)
-        sparse_act_val[0, idx_i, 2] = 2.5 * (1.0 if idx_i % 2 == 1 else -1.0)
+    # Place each active neuron inside its canonical 128-neuron tile slice (tile * 128 + local_idx).
+    for idx_i, neuron in enumerate(active_neurons):
+        tile = neuron // 128
+        slot = tile * 128 + tile_counts[tile]
+        tile_counts[tile] += 1
+        active_slots.append((slot, neuron))
+        sparse_act_idx[0, slot] = neuron
+        sparse_act_val[0, slot, 0] = 0.125 * (1.0 if idx_i % 2 == 0 else -0.5)
+        sparse_act_val[0, slot, 1] = 32.0 * (1.0 if idx_i % 3 != 0 else -0.75)
+        sparse_act_val[0, slot, 2] = 2.5 * (1.0 if idx_i % 2 == 1 else -1.0)
+    nonempty_tiles = [t for t, c in enumerate(tile_counts) if c > 0]
 
     sparse_meta = torch.zeros((max_b, 258), dtype=torch.int32, device=device)
     sparse_meta[0, 0] = 0
@@ -1262,24 +1283,34 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     y_ref = torch.zeros((3, 8192), dtype=torch.bfloat16, device=device)
     for row_i in range(3):
         acc = torch.zeros((8192,), dtype=torch.float32, device=device)
-        for idx_i, neuron in enumerate(active_neurons):
-            acc = acc + sparse_act_val[0, idx_i, row_i].float() * w_ref[:, neuron]
+        for slot, neuron in active_slots:
+            acc = acc + sparse_act_val[0, slot, row_i].float() * w_ref[:, neuron]
         v_bf16 = acc.to(torch.bfloat16).float()
         inv_rms = torch.rsqrt(v_bf16.square().mean() + 1e-12)
         normed = (v_bf16 * inv_rms * post_norm[0].float()).to(torch.bfloat16).float()
         y_ref[row_i] = (normed * topk_weights[row_i, 0]).to(torch.bfloat16)
 
-    for use_pdl in (False, True):
-        sparse_act_cnt = torch.tensor([k_cnt, 0, 0, 0], dtype=torch.int32, device=device)
+    outputs_by_mode: dict[str, torch.Tensor] = {}
+    for label, use_pdl, split_k, tile_order in (
+        ("sk1", False, 1, None),
+        ("sk4", False, 4, None),
+        ("sk32", False, 32, None),
+        ("pdl_fwd", True, 0, nonempty_tiles),
+        ("pdl_rev", True, 0, list(reversed(nonempty_tiles))),
+    ):
+        sparse_act_cnt = torch.zeros((max_b, 32), dtype=torch.int32, device=device)
+        sparse_act_cnt[0] = torch.tensor(tile_counts, dtype=torch.int32, device=device)
         sparse_num_blocks = torch.tensor([2], dtype=torch.int32, device=device)
-        v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.float32, device=device)
+        v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.int64, device=device)
         slot_out = torch.zeros((3, 8, 8192), dtype=torch.bfloat16, device=device)
         y_out = torch.zeros((3, 8192), dtype=torch.bfloat16, device=device)
         if use_pdl:
+            assert tile_order is not None
             sparse_tile_done = torch.zeros((max_b,), dtype=torch.int32, device=device)
-            sparse_ready_chunks = torch.zeros((max_b * 64,), dtype=torch.int32, device=device)
-            sparse_ready_chunks[0] = ((0 << 8) | 0) + 1
-            sparse_ready_chunk_tail = torch.tensor([1], dtype=torch.int32, device=device)
+            sparse_ready_chunks = torch.zeros((max_b * 32,), dtype=torch.int32, device=device)
+            for pos, tile in enumerate(tile_order):
+                sparse_ready_chunks[pos] = ((0 << 8) | tile) + 1
+            sparse_ready_chunk_tail = torch.tensor([len(tile_order)], dtype=torch.int32, device=device)
             sparse_published_blocks = torch.tensor([1], dtype=torch.int32, device=device)
             sparse_task_cursor = torch.zeros((1,), dtype=torch.int32, device=device)
             mod.run_sparse_down_decode_pdl(
@@ -1292,15 +1323,21 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
             mod.run_sparse_down_decode(
                 w_hbm, w_host, down_slot_map, s_base, s_delta,
                 sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
-                post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_out, 4, 1e-12,
+                post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_out, split_k, 1e-12,
             )
         torch.cuda.synchronize()
+        assert int(sparse_act_cnt.sum().item()) == 0, f"sparse_act_cnt not reset ({label})"
         for row_i in range(3):
-            assert _calc_diff(y_out[row_i], y_ref[row_i]) < 1e-4, f"row {row_i} mismatch (use_pdl={use_pdl})"
+            assert _calc_diff(y_out[row_i], y_ref[row_i]) < 1e-4, f"row {row_i} mismatch ({label})"
+        outputs_by_mode[label] = y_out
+    for label, y_out in outputs_by_mode.items():
+        assert torch.equal(y_out, outputs_by_mode["sk1"]), f"{label} diverged from sk1"
 
     # 2. Defensive scatter bound: valid_m = 17 in block 0 must not overwrite sentinel in block 1 row 0.
-    v_buf_guard = torch.zeros((2, 16, 8192), dtype=torch.float32, device=device)
-    v_buf_guard[1, 0, :] = 123.0
+    v_buf_guard = torch.zeros((2, 16, 8192), dtype=torch.int64, device=device)
+    v_buf_guard[1, 0, :] = 123
+    guard_cnt = torch.zeros((2, 32), dtype=torch.int32, device=device)
+    guard_cnt[0, 0] = 1
     bad_meta = torch.zeros((2, 258), dtype=torch.int32, device=device)
     bad_meta[0, 0] = 0
     bad_meta[0, 1] = 17
@@ -1308,14 +1345,14 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
         bad_meta[0, 2 + m] = (0 << 8) | 0
     mod.run_sparse_down_decode(
         w_hbm, w_host, down_slot_map, s_base, s_delta,
-        sparse_act_idx[:2], torch.tensor([1, 0], dtype=torch.int32, device=device),
+        sparse_act_idx[:2], guard_cnt,
         sparse_act_val[:2], bad_meta, torch.tensor([2], dtype=torch.int32, device=device),
         post_norm, topk_idx[:1], topk_weights[:1], v_buf_guard,
         torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
         None, torch.zeros((1, 8192), dtype=torch.bfloat16, device=device), 1, 1e-12,
     )
     torch.cuda.synchronize()
-    assert torch.all(v_buf_guard[1, 0, :] == 123.0)
+    assert torch.all(v_buf_guard[1, 0, :] == 123)
 
     # 3. UE8M0 endpoint codes (0 -> 2^-127 and 255 -> NaN) with nonzero FP4 nibble 7 (6.0).
     w_six = torch.full((1, 8192, 2048), 0x77, dtype=torch.uint8, device=device)
@@ -1337,12 +1374,14 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     meta_ep[0, 1] = 1
     meta_ep[0, 2] = 0
     y_ep0 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    ep_cnt = torch.zeros((1, 32), dtype=torch.int32, device=device)
+    ep_cnt[0, 0] = 1
     mod.run_sparse_down_decode(
         w_six_hbm, w_host, one_slot, sb0, sd0,
-        act_idx_ep, torch.tensor([1], dtype=torch.int32, device=device), act_val_ep, meta_ep,
+        act_idx_ep, ep_cnt, act_val_ep, meta_ep,
         torch.tensor([2], dtype=torch.int32, device=device),
         ones_norm, one_idx, one_w,
-        torch.zeros((1, 16, 8192), dtype=torch.float32, device=device),
+        torch.zeros((1, 16, 8192), dtype=torch.int64, device=device),
         torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
         None, y_ep0, 1, 1e-12,
     )
@@ -1353,13 +1392,14 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     s_nan = torch.full((1, 8192, 128), 255, dtype=torch.uint8, device=device)
     sb255, sd255 = pack_down_scales_4bit(s_nan)
     act_val_ep[0, 0, 0] = 1.0
+    ep_cnt[0, 0] = 1
     y_ep255 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
     mod.run_sparse_down_decode(
         w_six_hbm, w_host, one_slot, sb255, sd255,
-        act_idx_ep, torch.tensor([1], dtype=torch.int32, device=device), act_val_ep, meta_ep,
+        act_idx_ep, ep_cnt, act_val_ep, meta_ep,
         torch.tensor([2], dtype=torch.int32, device=device),
         ones_norm, one_idx, one_w,
-        torch.zeros((1, 16, 8192), dtype=torch.float32, device=device),
+        torch.zeros((1, 16, 8192), dtype=torch.int64, device=device),
         torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
         None, y_ep255, 1, 1e-12,
     )
@@ -1428,12 +1468,15 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     ms_w[0, 1] = 0.6287655
     slot_ms = torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device)
     y_ms = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    ms_cnt = torch.zeros((2, 32), dtype=torch.int32, device=device)
+    ms_cnt[0, 0] = 1
+    ms_cnt[1, 0] = 1
     mod.run_sparse_down_decode(
         w_two_hbm, w_host, two_slots, sb_u, sd_u,
-        act_idx_ms, torch.tensor([1, 1], dtype=torch.int32, device=device), act_val_ms, meta_ms,
+        act_idx_ms, ms_cnt, act_val_ms, meta_ms,
         torch.tensor([3], dtype=torch.int32, device=device),
         w_norm_var, ms_idx, ms_w,
-        torch.zeros((2, 16, 8192), dtype=torch.float32, device=device),
+        torch.zeros((2, 16, 8192), dtype=torch.int64, device=device),
         slot_ms, None, y_ms, 1, 1e-12,
     )
     torch.cuda.synchronize()

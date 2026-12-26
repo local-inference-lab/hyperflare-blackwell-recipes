@@ -25,6 +25,66 @@ constexpr int kNTiles = kHidden / 128;          // 64
 constexpr int kGroups = kIntermediate / 32;     // 128
 constexpr int kMetaStride = 258;                // [expert_id, valid_m, (tok<<8)|slot ...]
 constexpr int kDecodeBlockM = 16;
+constexpr int kSparseTileN = 128;
+constexpr int kNumSparseTiles = kIntermediate / kSparseTileN; // 32
+
+// Order-independent Q31.32 fixed-point accumulation across 32 canonical tiles.
+// Each finite tile is clamped to +/-2^51 (+/-524,288.0 in Q31.32), so any sum of up to
+// 32 finite tiles remains in [-2^56, +2^56]. Each NaN tile contributes +2^57: for any
+// k in 1..32 NaN tiles, sum >= 2^57 - 31 * 2^51 = +33 * 2^51 > 2^56 and
+// sum <= 32 * 2^57 = 2^62 < INT64_MAX, preserving OCP MX UE8M0 255 -> NaN semantics
+// without signed 64-bit overflow or reduction-order dependence.
+constexpr double kFixedScale = 4294967296.0;
+constexpr double kInvFixedScale = 1.0 / 4294967296.0;
+constexpr int64_t kFixedTileClampI64 = 1LL << 51;
+constexpr double kFixedTileClamp = static_cast<double>(kFixedTileClampI64);
+constexpr int64_t kMaxFiniteSum = static_cast<int64_t>(kNumSparseTiles) * kFixedTileClampI64; // 2^56
+constexpr int64_t kNanSentinelStep = 1LL << 57;
+
+static_assert(sizeof(int64_t) == sizeof(unsigned long long), "int64_t must be 64-bit");
+static_assert(
+    kNanSentinelStep - static_cast<int64_t>(kNumSparseTiles - 1) * kFixedTileClampI64 > kMaxFiniteSum,
+    "NaN sentinel must stay strictly above the finite 32-tile sum range");
+static_assert(
+    static_cast<int64_t>(kNumSparseTiles) <= (INT64_MAX / kNanSentinelStep),
+    "NaN sentinel sum across 32 tiles must not overflow int64_t");
+
+__device__ __forceinline__ int32_t ld_acquire_gpu_s32(const int32_t* ptr) {
+    int32_t v;
+    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ int32_t ld_relaxed_gpu_s32(const int32_t* ptr) {
+    int32_t v;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t ld_relaxed_gpu_u16(const uint16_t* ptr) {
+    uint16_t v;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ int64_t f32_to_q31_32(float v) {
+    if (isnan(v)) return kNanSentinelStep;
+    double scaled = static_cast<double>(v) * kFixedScale;
+    if (scaled >= kFixedTileClamp) return kFixedTileClampI64;
+    if (scaled <= -kFixedTileClamp) return -kFixedTileClampI64;
+    return __double2ll_rn(scaled);
+}
+
+__device__ __forceinline__ float q31_32_to_f32(int64_t q) {
+    if (q > kMaxFiniteSum || q < -kMaxFiniteSum) {
+        return __uint_as_float(0x7FC00000u); // quiet NaN
+    }
+    return static_cast<float>(static_cast<double>(q) * kInvFixedScale);
+}
+
+__device__ __forceinline__ void atomic_add_i64(int64_t* dst, int64_t val) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(dst), static_cast<unsigned long long>(val));
+}
 
 __device__ __forceinline__ __half2 cvt_e2m1x2_to_f16x2(uint32_t byte_val) {
     __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2(
@@ -95,10 +155,12 @@ __device__ __forceinline__ void decode_scales_4bit_lane(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 1 (Decode/Verify T <= 32): Batched-K 1D-TMA sparse down_proj
-// Grid: (16, gy, max_blocks), Block: 128 threads (4 warps = 4 n_tiles = 512 channels = 256 bytes/neuron)
-// Uses fixed k_chunk=32 strided K-tiling (when k_chunk > 0) to eliminate tail stragglers across
-// skewed active-neuron counts (e.g., K=150..1476 across expert blocks).
+// Kernel 1 (Decode/Verify T <= 32, Non-PDL): Deterministic Tile-Canonical 1D-TMA sparse down_proj
+// Grid: (16, gy, max_blocks) with gy in [1, 32], Block: 128 threads.
+// Reads tile-local canonical slices written by DeepGEMM via GPU-coherent relaxed loads
+// (avoiding read-only cache LDG.E.CONSTANT on dynamic producer buffers) and accumulates each
+// tile's FP32 result into int64 Q31.32 v_buf for bit-identical reduction order across non-PDL
+// (sk=1 or sk>1) and PDL paths.
 // ---------------------------------------------------------------------------
 template <int STAGES, int BATCH_K, int MAX_M_REG>
 __global__ void ergo_sparse_down_decode_kernel(
@@ -107,27 +169,28 @@ __global__ void ergo_sparse_down_decode_kernel(
     const int32_t*     __restrict__ down_slot_map,  // [E] >=0: HBM index; <0: host index -(slot+1)
     const uint8_t*     __restrict__ s_base,         // [E, 128] HBM U8 base exponent per (expert, grp)
     const uint8_t*     __restrict__ s_delta,        // [E, 128, 4096] HBM U8 4-bit deltas
-    const uint16_t*    __restrict__ sparse_act_idx, // [max_blocks, 4096]
-    const int32_t*     __restrict__ sparse_act_cnt, // [max_blocks]
-    const nv_bfloat16* __restrict__ sparse_act_val, // [max_blocks, 4096, 16]
-    const int32_t*     __restrict__ sparse_meta,    // [max_blocks, 258]
-    const int32_t*     __restrict__ sparse_num_blks,// [1]
-    float*             __restrict__ v_buf,          // [max_blocks, 16, 8192] FP32 (zeroed by combine!)
-    int k_chunk
+    const uint16_t*                 sparse_act_idx, // [max_blocks, 4096] (32 canonical 128-neuron tiles)
+    const int32_t*                  sparse_act_cnt, // [max_blocks, 32] per-tile active neuron counts
+    const nv_bfloat16*              sparse_act_val, // [max_blocks, 4096, 16]
+    const int32_t*                  sparse_meta,    // [max_blocks, 258]
+    const int32_t*                  sparse_num_blks,// [1]
+    int64_t*           __restrict__ v_buf           // [max_blocks, 16, 8192] Q31.32 INT64 (zeroed by combine!)
 ) {
+    static_assert((MAX_M_REG & (MAX_M_REG - 1)) == 0, "MAX_M_REG must be power of 2");
     const int pb = blockIdx.z;
-    const int num_blocks = (__ldg(sparse_num_blks) & 0xFFFF) - 1;
+    const int num_blocks = (ld_relaxed_gpu_s32(sparse_num_blks) & 0xFFFF) - 1;
     if (pb >= num_blocks) return;
 
-    const int k_total = __ldg(sparse_act_cnt + pb);
-    if (k_total <= 0) return;
-
-    const int k_beg0 = blockIdx.y * k_chunk;
-    if (k_beg0 >= k_total) return;
+    const int32_t* cnt_row = sparse_act_cnt + static_cast<size_t>(pb) * kNumSparseTiles;
+    if (gridDim.y == kNumSparseTiles && ld_relaxed_gpu_s32(cnt_row + blockIdx.y) <= 0) return;
 
     constexpr int BYTES_PER_CTA = 256;
     __shared__ alignas(128) uint8_t smem_w[STAGES][BATCH_K][BYTES_PER_CTA];
     __shared__ alignas(8) uint64_t mbar[STAGES];
+    __shared__ int32_t smem_e_id;
+    __shared__ int32_t smem_valid_m;
+    __shared__ uint16_t smem_idx[kSparseTileN];
+    __shared__ uint16_t smem_val[kSparseTileN * MAX_M_REG];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -138,12 +201,16 @@ __global__ void ergo_sparse_down_decode_kernel(
         #pragma unroll
         for (int s = 0; s < STAGES; ++s) mbarrier_init(&mbar[s], 1);
         fence_proxy_async_shared_cta();
+        const int32_t* meta = sparse_meta + static_cast<size_t>(pb) * kMetaStride;
+        smem_e_id = ld_relaxed_gpu_s32(meta + 0);
+        smem_valid_m = min(max(ld_relaxed_gpu_s32(meta + 1), 0), MAX_M_REG);
     }
     __syncthreads();
 
-    const int32_t* meta = sparse_meta + static_cast<size_t>(pb) * kMetaStride;
-    const int e_id = __ldg(meta + 0);
-    const int valid_m = min(max(__ldg(meta + 1), 0), MAX_M_REG);
+    const int e_id = smem_e_id;
+    const int valid_m = smem_valid_m;
+    if (valid_m <= 0) return;
+
     const int32_t slot = __ldg(down_slot_map + e_id);
     const uint8_t* w_exp = (slot >= 0)
         ? (w_hbm + static_cast<size_t>(slot) * (4096ull * 4096ull))
@@ -151,33 +218,47 @@ __global__ void ergo_sparse_down_decode_kernel(
 
     const int byte_off = h_block * BYTES_PER_CTA;
     const uint16_t* idx_row = sparse_act_idx + static_cast<size_t>(pb) * kIntermediate;
-    const nv_bfloat16* val_row = sparse_act_val + static_cast<size_t>(pb) * kIntermediate * kDecodeBlockM;
+    const uint16_t* val_row = reinterpret_cast<const uint16_t*>(
+        sparse_act_val + static_cast<size_t>(pb) * kIntermediate * kDecodeBlockM);
     const int nt = h_block * 4 + warp;
 
-    float acc[MAX_M_REG][4];
-    #pragma unroll
-    for (int m = 0; m < MAX_M_REG; ++m) {
-        acc[m][0] = 0.0f; acc[m][1] = 0.0f; acc[m][2] = 0.0f; acc[m][3] = 0.0f;
+    int64_t direct_sum[MAX_M_REG][4];
+    if (gridDim.y == 1) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M_REG; ++m) {
+            direct_sum[m][0] = 0; direct_sum[m][1] = 0;
+            direct_sum[m][2] = 0; direct_sum[m][3] = 0;
+        }
     }
 
-    int last_grp = -1;
-    float s_cached[4];
-    const int k_stride = gridDim.y * k_chunk;
     uint32_t total_batch_idx = 0;
+    for (int tile_idx = blockIdx.y; tile_idx < kNumSparseTiles; tile_idx += gridDim.y) {
+        const int num_k = min(ld_relaxed_gpu_s32(cnt_row + tile_idx), kSparseTileN);
+        if (num_k <= 0) continue;
 
-    for (int k_beg = k_beg0; k_beg < k_total; k_beg += k_stride) {
-        const int k_end = min(k_beg + k_chunk, k_total);
-        const int num_k = k_end - k_beg;
+        const int k_beg = tile_idx * kSparseTileN;
+        if (tid < num_k) {
+            smem_idx[tid] = ld_relaxed_gpu_u16(idx_row + k_beg + tid);
+        }
+        const int total_val_slots = num_k * MAX_M_REG;
+        for (int s = tid; s < total_val_slots; s += 128) {
+            const int lk = s / MAX_M_REG;
+            const int m = s & (MAX_M_REG - 1);
+            if (m < valid_m) {
+                smem_val[s] = ld_relaxed_gpu_u16(val_row + static_cast<size_t>(k_beg + lk) * kDecodeBlockM + m);
+            }
+        }
+        __syncthreads();
+
         const int num_batches = (num_k + BATCH_K - 1) / BATCH_K;
-
         auto issue_batch = [&](int b_idx, int stage) {
-            int b_start = k_beg + b_idx * BATCH_K;
-            int b_cnt = min(BATCH_K, k_end - b_start);
+            int local_start = b_idx * BATCH_K;
+            int b_cnt = min(BATCH_K, num_k - local_start);
             mbarrier_arrive_expect_tx(&mbar[stage], static_cast<uint32_t>(b_cnt * BYTES_PER_CTA));
             #pragma unroll
             for (int bk = 0; bk < BATCH_K; ++bk) {
                 if (bk < b_cnt) {
-                    uint32_t j = static_cast<uint32_t>(__ldg(idx_row + b_start + bk));
+                    uint32_t j = static_cast<uint32_t>(smem_idx[local_start + bk]);
                     cp_async_bulk_1d(&smem_w[stage][bk][0], w_exp + static_cast<size_t>(j) * 4096ull + byte_off,
                                      BYTES_PER_CTA, &mbar[stage]);
                 }
@@ -189,51 +270,60 @@ __global__ void ergo_sparse_down_decode_kernel(
             for (int p = 0; p < prime; ++p) issue_batch(p, static_cast<int>((total_batch_idx + p) % STAGES));
         }
 
+        float acc[MAX_M_REG][4];
+        #pragma unroll
+        for (int m = 0; m < MAX_M_REG; ++m) {
+            acc[m][0] = 0.0f; acc[m][1] = 0.0f; acc[m][2] = 0.0f; acc[m][3] = 0.0f;
+        }
+
+        int last_grp = -1;
+        float s_cached[4];
+
         for (int b = 0; b < num_batches; ++b) {
             uint32_t g_idx = total_batch_idx + static_cast<uint32_t>(b);
             int stage = static_cast<int>(g_idx % STAGES);
             uint32_t phase = (g_idx / STAGES) & 1u;
             mbarrier_wait_parity(&mbar[stage], phase);
 
-            int b_start = k_beg + b * BATCH_K;
-            int b_cnt = min(BATCH_K, k_end - b_start);
+            int local_start = b * BATCH_K;
+            int b_cnt = min(BATCH_K, num_k - local_start);
 
             #pragma unroll
             for (int bk = 0; bk < BATCH_K; ++bk) {
                 if (bk >= b_cnt) break;
-                int ki = b_start + bk;
-                uint32_t j = static_cast<uint32_t>(__ldg(idx_row + ki));
+                int ki_local = local_start + bk;
+                uint32_t j = static_cast<uint32_t>(smem_idx[ki_local]);
                 int grp = static_cast<int>(j >> 5);
                 if (grp != last_grp) {
                     last_grp = grp;
                     decode_scales_4bit_lane(s_base, s_delta, e_id, grp, nt, lane, s_cached);
                 }
 
-                const uint16_t packed = reinterpret_cast<const uint16_t*>(&smem_w[stage][bk][warp * 64])[lane];
-                float2 f01 = __half22float2(cvt_e2m1x2_to_f16x2(packed & 0xFFu));
-                float2 f23 = __half22float2(cvt_e2m1x2_to_f16x2(packed >> 8));
+                const uint16_t packed_w = reinterpret_cast<const uint16_t*>(&smem_w[stage][bk][warp * 64])[lane];
+                float2 f01 = __half22float2(cvt_e2m1x2_to_f16x2(packed_w & 0xFFu));
+                float2 f23 = __half22float2(cvt_e2m1x2_to_f16x2(packed_w >> 8));
                 float w0 = f01.x * s_cached[0];
                 float w1 = f01.y * s_cached[1];
                 float w2 = f23.x * s_cached[2];
                 float w3 = f23.y * s_cached[3];
 
-                const nv_bfloat16* v_ptr = val_row + static_cast<size_t>(ki) * kDecodeBlockM;
+                const uint16_t* v_smem = smem_val + ki_local * MAX_M_REG;
                 if constexpr (MAX_M_REG == 1) {
-                    float a0 = __bfloat162float(__ldg(v_ptr));
+                    float a0 = __bfloat162float(__ushort_as_bfloat16(v_smem[0]));
                     acc[0][0] = fmaf(a0, w0, acc[0][0]);
                     acc[0][1] = fmaf(a0, w1, acc[0][1]);
                     acc[0][2] = fmaf(a0, w2, acc[0][2]);
                     acc[0][3] = fmaf(a0, w3, acc[0][3]);
                 } else {
                     if (valid_m == 1) {
-                        float a0 = __bfloat162float(__ldg(v_ptr));
+                        float a0 = __bfloat162float(__ushort_as_bfloat16(v_smem[0]));
                         acc[0][0] = fmaf(a0, w0, acc[0][0]);
                         acc[0][1] = fmaf(a0, w1, acc[0][1]);
                         acc[0][2] = fmaf(a0, w2, acc[0][2]);
                         acc[0][3] = fmaf(a0, w3, acc[0][3]);
                     } else {
                         for (int m = 0; m < valid_m; ++m) {
-                            float am = __bfloat162float(__ldg(v_ptr + m));
+                            float am = __bfloat162float(__ushort_as_bfloat16(v_smem[m]));
                             acc[m][0] = fmaf(am, w0, acc[m][0]);
                             acc[m][1] = fmaf(am, w1, acc[m][1]);
                             acc[m][2] = fmaf(am, w2, acc[m][2]);
@@ -249,55 +339,46 @@ __global__ void ergo_sparse_down_decode_kernel(
             }
         }
         total_batch_idx += static_cast<uint32_t>(num_batches);
+
+        if (gridDim.y == 1) {
+            for (int m = 0; m < valid_m; ++m) {
+                direct_sum[m][0] += f32_to_q31_32(acc[m][0]);
+                direct_sum[m][1] += f32_to_q31_32(acc[m][1]);
+                direct_sum[m][2] += f32_to_q31_32(acc[m][2]);
+                direct_sum[m][3] += f32_to_q31_32(acc[m][3]);
+            }
+        } else {
+            const int h_tile_base = nt * 128 + lane;
+            for (int m = 0; m < valid_m; ++m) {
+                int64_t* dst = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden + h_tile_base;
+                atomic_add_i64(dst + 0,  f32_to_q31_32(acc[m][0]));
+                atomic_add_i64(dst + 32, f32_to_q31_32(acc[m][1]));
+                atomic_add_i64(dst + 64, f32_to_q31_32(acc[m][2]));
+                atomic_add_i64(dst + 96, f32_to_q31_32(acc[m][3]));
+            }
+        }
+        if (tile_idx + gridDim.y < kNumSparseTiles) {
+            __syncthreads();
+        }
     }
 
-    const int h_tile_base = nt * 128 + lane;
-    for (int m = 0; m < valid_m; ++m) {
-        float* dst = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden + h_tile_base;
-        if (gridDim.y == 1) {
-            dst[0]  = acc[m][0];
-            dst[32] = acc[m][1];
-            dst[64] = acc[m][2];
-            dst[96] = acc[m][3];
-        } else {
-            atomicAdd(dst + 0,  acc[m][0]);
-            atomicAdd(dst + 32, acc[m][1]);
-            atomicAdd(dst + 64, acc[m][2]);
-            atomicAdd(dst + 96, acc[m][3]);
+    if (gridDim.y == 1) {
+        const int h_tile_base = nt * 128 + lane;
+        for (int m = 0; m < valid_m; ++m) {
+            int64_t* dst = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden + h_tile_base;
+            dst[0]  = direct_sum[m][0];
+            dst[32] = direct_sum[m][1];
+            dst[64] = direct_sum[m][2];
+            dst[96] = direct_sum[m][3];
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 1b (Decode/Verify T <= 32, Pipelined PDL): Persistent 1D-TMA sparse down_proj
-// Launched via Blackwell PDL (cudaLaunchAttributeProgrammaticStreamSerialization=1) right after
-// 128-SM MegaMoE L1 so its 240 persistent CTAs run concurrently on the remaining 24 free SMs,
-// consuming completed expert blocks from sparse_ready_chunks as soon as L1 finishes Wave 1.
+// Kernel 1b (Decode/Verify T <= 32, Pipelined PDL): Persistent Deterministic 1D-TMA sparse down_proj
+// Consumes tile-canonical chunks (pb, tile_idx in 0..31) published by DeepGEMM via GPU-coherent loads
+// and shared-memory staging, accumulating into int64 Q31.32 v_buf via commutative atomic_add_i64.
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ int32_t ld_acquire_gpu_s32(const int32_t* ptr) {
-    int32_t v;
-    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-}
-
-__device__ __forceinline__ int32_t ld_relaxed_gpu_s32(const int32_t* ptr) {
-    int32_t v;
-    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
-    return v;
-}
-
-__device__ __forceinline__ uint16_t ld_relaxed_gpu_u16(const uint16_t* ptr) {
-    uint16_t v;
-    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
-    return v;
-}
-
-__device__ __forceinline__ nv_bfloat16 ld_relaxed_gpu_bf16(const nv_bfloat16* ptr) {
-    uint16_t bits;
-    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(bits) : "l"(ptr));
-    return __ushort_as_bfloat16(bits);
-}
-
 template <int STAGES, int BATCH_K, int MAX_M_REG>
 __global__ void ergo_sparse_down_decode_pdl_kernel(
     const uint8_t*     __restrict__ w_hbm,
@@ -305,24 +386,29 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
     const int32_t*     __restrict__ down_slot_map,
     const uint8_t*     __restrict__ s_base,
     const uint8_t*     __restrict__ s_delta,
-    const uint16_t*    __restrict__ sparse_act_idx,
-    const int32_t*     __restrict__ sparse_act_cnt,
-    const nv_bfloat16* __restrict__ sparse_act_val,
-    const int32_t*     __restrict__ sparse_meta,
-    const int32_t*     __restrict__ sparse_num_blks,
-    const int32_t*     __restrict__ sparse_ready_chunks,
-    const int32_t*     __restrict__ sparse_ready_chunk_tail,
-    const int32_t*     __restrict__ sparse_published_blocks,
+    const uint16_t*                 sparse_act_idx,
+    const int32_t*                  sparse_act_cnt,
+    const nv_bfloat16*              sparse_act_val,
+    const int32_t*                  sparse_meta,
+    const int32_t*                  sparse_num_blks,
+    const int32_t*                  sparse_ready_chunks,
+    const int32_t*                  sparse_ready_chunk_tail,
+    const int32_t*                  sparse_published_blocks,
     int32_t*           __restrict__ sparse_task_cursor,
-    float*             __restrict__ v_buf
+    int64_t*           __restrict__ v_buf
 ) {
+    static_assert((MAX_M_REG & (MAX_M_REG - 1)) == 0, "MAX_M_REG must be power of 2");
     constexpr int BYTES_PER_CTA = 256;
-    constexpr int K_CHUNK = 64;
     __shared__ alignas(128) uint8_t smem_w[STAGES][BATCH_K][BYTES_PER_CTA];
     __shared__ alignas(8) uint64_t mbar[STAGES];
     __shared__ int32_t smem_num_blocks;
     __shared__ int32_t smem_packed;
     __shared__ int32_t smem_h_block;
+    __shared__ int32_t smem_num_k;
+    __shared__ int32_t smem_e_id;
+    __shared__ int32_t smem_valid_m;
+    __shared__ uint16_t smem_idx[kSparseTileN];
+    __shared__ uint16_t smem_val[kSparseTileN * MAX_M_REG];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -375,21 +461,27 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
         if (packed < 0) break;
 
         const int pb = packed >> 8;
-        const int chunk = packed & 0xFF;
+        const int tile_idx = packed & 0xFF;
         const int h_block = smem_h_block;
-        const int k_total = ld_relaxed_gpu_s32(sparse_act_cnt + pb);
-        const int k_beg = chunk * K_CHUNK;
-        if (k_beg >= k_total) {
+        const int k_beg = tile_idx * kSparseTileN;
+        if (tid == 0) {
+            const int32_t* meta = sparse_meta + static_cast<size_t>(pb) * kMetaStride;
+            smem_num_k = (tile_idx < kNumSparseTiles)
+                ? min(ld_relaxed_gpu_s32(sparse_act_cnt + static_cast<size_t>(pb) * kNumSparseTiles + tile_idx), kSparseTileN)
+                : 0;
+            smem_e_id = ld_relaxed_gpu_s32(meta + 0);
+            smem_valid_m = min(max(ld_relaxed_gpu_s32(meta + 1), 0), MAX_M_REG);
+        }
+        __syncthreads();
+
+        const int num_k = smem_num_k;
+        const int valid_m = smem_valid_m;
+        if (num_k <= 0 || valid_m <= 0) {
             __syncthreads();
             continue;
         }
-        const int k_end = min(k_beg + K_CHUNK, k_total);
-        const int num_k = k_end - k_beg;
         const int num_batches = (num_k + BATCH_K - 1) / BATCH_K;
-
-        const int32_t* meta = sparse_meta + static_cast<size_t>(pb) * kMetaStride;
-        const int e_id = ld_relaxed_gpu_s32(meta + 0);
-        const int valid_m = min(max(ld_relaxed_gpu_s32(meta + 1), 0), MAX_M_REG);
+        const int e_id = smem_e_id;
         const int32_t slot = __ldg(down_slot_map + e_id);
         const uint8_t* w_exp = (slot >= 0)
             ? (w_hbm + static_cast<size_t>(slot) * (4096ull * 4096ull))
@@ -397,17 +489,30 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
 
         const int byte_off = h_block * BYTES_PER_CTA;
         const uint16_t* idx_row = sparse_act_idx + static_cast<size_t>(pb) * kIntermediate;
-        const nv_bfloat16* val_row = sparse_act_val + static_cast<size_t>(pb) * kIntermediate * kDecodeBlockM;
+        const uint16_t* val_row = reinterpret_cast<const uint16_t*>(
+            sparse_act_val + static_cast<size_t>(pb) * kIntermediate * kDecodeBlockM);
+        if (tid < num_k) {
+            smem_idx[tid] = ld_relaxed_gpu_u16(idx_row + k_beg + tid);
+        }
+        const int total_val_slots = num_k * MAX_M_REG;
+        for (int s = tid; s < total_val_slots; s += 128) {
+            const int lk = s / MAX_M_REG;
+            const int m = s & (MAX_M_REG - 1);
+            if (m < valid_m) {
+                smem_val[s] = ld_relaxed_gpu_u16(val_row + static_cast<size_t>(k_beg + lk) * kDecodeBlockM + m);
+            }
+        }
+        __syncthreads();
         const int nt = h_block * 4 + warp;
 
         auto issue_batch = [&](int b_idx, int stage) {
-            int b_start = k_beg + b_idx * BATCH_K;
-            int b_cnt = min(BATCH_K, k_end - b_start);
+            int local_start = b_idx * BATCH_K;
+            int b_cnt = min(BATCH_K, num_k - local_start);
             mbarrier_arrive_expect_tx(&mbar[stage], static_cast<uint32_t>(b_cnt * BYTES_PER_CTA));
             #pragma unroll
             for (int bk = 0; bk < BATCH_K; ++bk) {
                 if (bk < b_cnt) {
-                    uint32_t j = static_cast<uint32_t>(ld_relaxed_gpu_u16(idx_row + b_start + bk));
+                    uint32_t j = static_cast<uint32_t>(smem_idx[local_start + bk]);
                     cp_async_bulk_1d(&smem_w[stage][bk][0], w_exp + static_cast<size_t>(j) * 4096ull + byte_off,
                                      BYTES_PER_CTA, &mbar[stage]);
                 }
@@ -434,14 +539,14 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
             uint32_t phase = (g_idx / STAGES) & 1u;
             mbarrier_wait_parity(&mbar[stage], phase);
 
-            int b_start = k_beg + b * BATCH_K;
-            int b_cnt = min(BATCH_K, k_end - b_start);
+            int local_start = b * BATCH_K;
+            int b_cnt = min(BATCH_K, num_k - local_start);
 
             #pragma unroll
             for (int bk = 0; bk < BATCH_K; ++bk) {
                 if (bk >= b_cnt) break;
-                int ki = b_start + bk;
-                uint32_t j = static_cast<uint32_t>(ld_relaxed_gpu_u16(idx_row + ki));
+                int ki_local = local_start + bk;
+                uint32_t j = static_cast<uint32_t>(smem_idx[ki_local]);
                 int grp = static_cast<int>(j >> 5);
                 if (grp != last_grp) {
                     last_grp = grp;
@@ -456,23 +561,23 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
                 float w2 = f23.x * s_cached[2];
                 float w3 = f23.y * s_cached[3];
 
-                const nv_bfloat16* v_ptr = val_row + static_cast<size_t>(ki) * kDecodeBlockM;
+                const uint16_t* v_smem = smem_val + ki_local * MAX_M_REG;
                 if constexpr (MAX_M_REG == 1) {
-                    float a0 = __bfloat162float(ld_relaxed_gpu_bf16(v_ptr));
+                    float a0 = __bfloat162float(__ushort_as_bfloat16(v_smem[0]));
                     acc[0][0] = fmaf(a0, w0, acc[0][0]);
                     acc[0][1] = fmaf(a0, w1, acc[0][1]);
                     acc[0][2] = fmaf(a0, w2, acc[0][2]);
                     acc[0][3] = fmaf(a0, w3, acc[0][3]);
                 } else {
                     if (valid_m == 1) {
-                        float a0 = __bfloat162float(ld_relaxed_gpu_bf16(v_ptr));
+                        float a0 = __bfloat162float(__ushort_as_bfloat16(v_smem[0]));
                         acc[0][0] = fmaf(a0, w0, acc[0][0]);
                         acc[0][1] = fmaf(a0, w1, acc[0][1]);
                         acc[0][2] = fmaf(a0, w2, acc[0][2]);
                         acc[0][3] = fmaf(a0, w3, acc[0][3]);
                     } else {
                         for (int m = 0; m < valid_m; ++m) {
-                            float am = __bfloat162float(ld_relaxed_gpu_bf16(v_ptr + m));
+                            float am = __bfloat162float(__ushort_as_bfloat16(v_smem[m]));
                             acc[m][0] = fmaf(am, w0, acc[m][0]);
                             acc[m][1] = fmaf(am, w1, acc[m][1]);
                             acc[m][2] = fmaf(am, w2, acc[m][2]);
@@ -491,11 +596,11 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
 
         const int h_tile_base = nt * 128 + lane;
         for (int m = 0; m < valid_m; ++m) {
-            float* dst = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden + h_tile_base;
-            atomicAdd(dst + 0,  acc[m][0]);
-            atomicAdd(dst + 32, acc[m][1]);
-            atomicAdd(dst + 64, acc[m][2]);
-            atomicAdd(dst + 96, acc[m][3]);
+            int64_t* dst = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden + h_tile_base;
+            atomic_add_i64(dst + 0,  f32_to_q31_32(acc[m][0]));
+            atomic_add_i64(dst + 32, f32_to_q31_32(acc[m][1]));
+            atomic_add_i64(dst + 64, f32_to_q31_32(acc[m][2]));
+            atomic_add_i64(dst + 96, f32_to_q31_32(acc[m][3]));
         }
         __syncthreads();
     }
@@ -503,47 +608,53 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
 
 // ---------------------------------------------------------------------------
 // Kernel 2a (Decode/Verify): Per-(pb, m) post-expert RMSNorm (BF16) -> slot_out[tok, slot, 8192]
-// Also zeroes v_buf[pb, m, :], sparse_act_cnt[pb], and optional sparse_tile_done[pb] so ZERO cudaMemsetAsync is needed!
+// Dequantizes Q31.32 int64 v_buf[pb, m, :] and zeroes v_buf, sparse_act_cnt[pb, 0..31], and sparse_tile_done[pb].
 // ---------------------------------------------------------------------------
 __global__ void ergo_decode_norm_scatter_kernel(
-    float*             __restrict__ v_buf,
+    int64_t*           __restrict__ v_buf,
     int32_t*           __restrict__ sparse_act_cnt,
     int32_t*           __restrict__ sparse_tile_done,
-    const int32_t*     __restrict__ sparse_meta,
-    const int32_t*     __restrict__ sparse_num_blks,
+    const int32_t*                  sparse_meta,
+    const int32_t*                  sparse_num_blks,
     const nv_bfloat16* __restrict__ post_norm_w,
     nv_bfloat16*       __restrict__ slot_out,
     int num_topk,
     float eps
 ) {
     const int pb = blockIdx.x;
-    const int num_blocks = (__ldg(sparse_num_blks) & 0xFFFF) - 1;
+    const int num_blocks = (ld_relaxed_gpu_s32(sparse_num_blks) & 0xFFFF) - 1;
     if (pb >= num_blocks) return;
 
     const int tid = threadIdx.x;
     const int32_t* meta = sparse_meta + static_cast<size_t>(pb) * kMetaStride;
-    const int e_id = __ldg(meta + 0);
-    const int valid_m = min(max(__ldg(meta + 1), 0), kDecodeBlockM);
+    const int e_id = ld_relaxed_gpu_s32(meta + 0);
+    const int valid_m = min(max(ld_relaxed_gpu_s32(meta + 1), 0), kDecodeBlockM);
     const nv_bfloat16* w_ptr = post_norm_w + static_cast<size_t>(e_id) * kHidden;
 
     __shared__ float smem_sq[8];
     __shared__ float smem_inv_rms;
 
     for (int m = 0; m < valid_m; ++m) {
-        const int packed_ts = __ldg(meta + 2 + m);
+        const int packed_ts = ld_relaxed_gpu_s32(meta + 2 + m);
         const int tok = packed_ts >> 8;
         const int slot = packed_ts & 0xFF;
 
-        float* row = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden;
+        int64_t* row = v_buf + (static_cast<size_t>(pb) * kDecodeBlockM + m) * kHidden;
         float vals[32];
         float local_sq = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int col = (i * 256 + tid) * 4;
-            float4 v4 = *reinterpret_cast<const float4*>(row + col);
-            *reinterpret_cast<float4*>(row + col) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float2 a = __bfloat1622float2(__float22bfloat162_rn(make_float2(v4.x, v4.y)));
-            float2 b = __bfloat1622float2(__float22bfloat162_rn(make_float2(v4.z, v4.w)));
+            longlong2 v01 = *reinterpret_cast<const longlong2*>(row + col);
+            longlong2 v23 = *reinterpret_cast<const longlong2*>(row + col + 2);
+            *reinterpret_cast<longlong2*>(row + col) = make_longlong2(0LL, 0LL);
+            *reinterpret_cast<longlong2*>(row + col + 2) = make_longlong2(0LL, 0LL);
+            float f0 = q31_32_to_f32(v01.x);
+            float f1 = q31_32_to_f32(v01.y);
+            float f2 = q31_32_to_f32(v23.x);
+            float f3 = q31_32_to_f32(v23.y);
+            float2 a = __bfloat1622float2(__float22bfloat162_rn(make_float2(f0, f1)));
+            float2 b = __bfloat1622float2(__float22bfloat162_rn(make_float2(f2, f3)));
             vals[i * 4 + 0] = a.x; vals[i * 4 + 1] = a.y;
             vals[i * 4 + 2] = b.x; vals[i * 4 + 3] = b.y;
             local_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, local_sq))));
@@ -577,11 +688,11 @@ __global__ void ergo_decode_norm_scatter_kernel(
             *reinterpret_cast<uint2*>(dst + col) = out4;
         }
     }
-    if (tid == 0) {
-        sparse_act_cnt[pb] = 0;
-        if (sparse_tile_done != nullptr) {
-            sparse_tile_done[pb] = 0;
-        }
+    if (tid < kNumSparseTiles) {
+        sparse_act_cnt[static_cast<size_t>(pb) * kNumSparseTiles + tid] = 0;
+    }
+    if (tid == 0 && sparse_tile_done != nullptr) {
+        sparse_tile_done[pb] = 0;
     }
 }
 
@@ -1631,8 +1742,9 @@ inline void check_decode_sparse_buffers(
     const torch::Tensor& v_buf
 ) {
     check_cuda_contig(sparse_act_cnt, dev, torch::kInt32, "sparse_act_cnt");
-    TORCH_CHECK(sparse_act_cnt.dim() == 1 && sparse_act_cnt.size(0) > 0,
-                "sparse_act_cnt must have shape [max_blocks] with max_blocks > 0, got ", sparse_act_cnt.sizes());
+    TORCH_CHECK(sparse_act_cnt.dim() == 2 && sparse_act_cnt.size(0) > 0
+                && sparse_act_cnt.size(1) == ergo_split::kNumSparseTiles,
+                "sparse_act_cnt must have shape [max_blocks, 32] with max_blocks > 0, got ", sparse_act_cnt.sizes());
     const int64_t max_blocks = sparse_act_cnt.size(0);
 
     check_cuda_contig(sparse_act_idx, dev, torch::kInt16, "sparse_act_idx");
@@ -1651,7 +1763,7 @@ inline void check_decode_sparse_buffers(
                 && sparse_meta.size(1) == ergo_split::kMetaStride,
                 "sparse_meta must have shape [max_blocks, 258], got ", sparse_meta.sizes());
 
-    check_cuda_contig(v_buf, dev, torch::kFloat32, "v_buf");
+    check_cuda_contig(v_buf, dev, torch::kInt64, "v_buf");
     TORCH_CHECK(v_buf.dim() == 3 && v_buf.size(0) == max_blocks
                 && v_buf.size(1) == ergo_split::kDecodeBlockM
                 && v_buf.size(2) == ergo_split::kHidden,
@@ -1777,8 +1889,7 @@ void run_sparse_down_decode(
     const int num_topk = static_cast<int>(topk_weights.size(1));
     const int sk = static_cast<int>(split_k);
 
-    const int k_chunk = (sk <= 1) ? ergo_split::kIntermediate : 32;
-    const int gy = (sk <= 1) ? 1 : std::min(sk, ergo_split::kIntermediate / 32);
+    const int gy = (sk <= 1) ? 1 : std::min(sk, ergo_split::kNumSparseTiles);
 
     const uint8_t* w_hbm_ptr = w_hbm.numel() > 0 ? w_hbm.data_ptr<uint8_t>() : nullptr;
     const uint8_t* w_host_ptr = w_host.numel() > 0 ? w_host.data_ptr<uint8_t>() : nullptr;
@@ -1789,32 +1900,32 @@ void run_sparse_down_decode(
             s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(),
             reinterpret_cast<const uint16_t*>(sparse_act_idx.data_ptr()), sparse_act_cnt.data_ptr<int32_t>(),
             reinterpret_cast<const nv_bfloat16*>(sparse_act_val.data_ptr()), sparse_meta.data_ptr<int32_t>(),
-            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<float>(), k_chunk);
+            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<int64_t>());
     } else if (max_m <= 4) {
         ergo_split::ergo_sparse_down_decode_kernel<4, 4, 4><<<dim3(16, gy, max_blocks), 128, 0, stream>>>(
             w_hbm_ptr, w_host_ptr, down_slot_map.data_ptr<int32_t>(),
             s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(),
             reinterpret_cast<const uint16_t*>(sparse_act_idx.data_ptr()), sparse_act_cnt.data_ptr<int32_t>(),
             reinterpret_cast<const nv_bfloat16*>(sparse_act_val.data_ptr()), sparse_meta.data_ptr<int32_t>(),
-            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<float>(), k_chunk);
+            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<int64_t>());
     } else if (max_m <= 8) {
         ergo_split::ergo_sparse_down_decode_kernel<4, 4, 8><<<dim3(16, gy, max_blocks), 128, 0, stream>>>(
             w_hbm_ptr, w_host_ptr, down_slot_map.data_ptr<int32_t>(),
             s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(),
             reinterpret_cast<const uint16_t*>(sparse_act_idx.data_ptr()), sparse_act_cnt.data_ptr<int32_t>(),
             reinterpret_cast<const nv_bfloat16*>(sparse_act_val.data_ptr()), sparse_meta.data_ptr<int32_t>(),
-            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<float>(), k_chunk);
+            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<int64_t>());
     } else {
         ergo_split::ergo_sparse_down_decode_kernel<4, 4, 16><<<dim3(16, gy, max_blocks), 128, 0, stream>>>(
             w_hbm_ptr, w_host_ptr, down_slot_map.data_ptr<int32_t>(),
             s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(),
             reinterpret_cast<const uint16_t*>(sparse_act_idx.data_ptr()), sparse_act_cnt.data_ptr<int32_t>(),
             reinterpret_cast<const nv_bfloat16*>(sparse_act_val.data_ptr()), sparse_meta.data_ptr<int32_t>(),
-            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<float>(), k_chunk);
+            sparse_num_blocks.data_ptr<int32_t>(), v_buf.data_ptr<int64_t>());
     }
 
     ergo_split::ergo_decode_norm_scatter_kernel<<<dim3(max_blocks), 256, 0, stream>>>(
-        v_buf.data_ptr<float>(),
+        v_buf.data_ptr<int64_t>(),
         sparse_act_cnt.data_ptr<int32_t>(),
         nullptr,
         sparse_meta.data_ptr<int32_t>(),
@@ -1876,8 +1987,9 @@ void run_sparse_down_decode_pdl(
     TORCH_CHECK(sparse_tile_done.dim() == 1 && sparse_tile_done.size(0) == max_blocks,
                 "sparse_tile_done must have shape [max_blocks], got ", sparse_tile_done.sizes());
     check_cuda_contig(sparse_ready_chunks, dev, torch::kInt32, "sparse_ready_chunks");
-    TORCH_CHECK(sparse_ready_chunks.dim() == 1 && sparse_ready_chunks.numel() >= static_cast<int64_t>(max_blocks) * 64,
-                "sparse_ready_chunks must have at least max_blocks * 64 elements, got ", sparse_ready_chunks.sizes());
+    TORCH_CHECK(sparse_ready_chunks.dim() == 1
+                && sparse_ready_chunks.numel() >= static_cast<int64_t>(max_blocks) * ergo_split::kNumSparseTiles,
+                "sparse_ready_chunks must have at least max_blocks * 32 elements, got ", sparse_ready_chunks.sizes());
     check_cuda_contig(sparse_ready_chunk_tail, dev, torch::kInt32, "sparse_ready_chunk_tail");
     TORCH_CHECK(sparse_ready_chunk_tail.numel() >= 1, "sparse_ready_chunk_tail must have at least 1 element");
     check_cuda_contig(sparse_published_blocks, dev, torch::kInt32, "sparse_published_blocks");
@@ -1918,7 +2030,7 @@ void run_sparse_down_decode_pdl(
             sparse_ready_chunk_tail.data_ptr<int32_t>(),
             sparse_published_blocks.data_ptr<int32_t>(),
             sparse_task_cursor.data_ptr<int32_t>(),
-            v_buf.data_ptr<float>()
+            v_buf.data_ptr<int64_t>()
         ));
     };
 
@@ -1933,7 +2045,7 @@ void run_sparse_down_decode_pdl(
     }
 
     ergo_split::ergo_decode_norm_scatter_kernel<<<dim3(max_blocks), 256, 0, stream>>>(
-        v_buf.data_ptr<float>(),
+        v_buf.data_ptr<int64_t>(),
         sparse_act_cnt.data_ptr<int32_t>(),
         sparse_tile_done.data_ptr<int32_t>(),
         sparse_meta.data_ptr<int32_t>(),
