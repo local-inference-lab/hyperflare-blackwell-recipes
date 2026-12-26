@@ -971,23 +971,31 @@
     A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
     exported-core serving and SM120/SM103 CUDA runs pass.
 
-[ ] Qualify `eviction_policy="evict_first"` streaming reads of single-reader
-    staging/peer buffers in `hyperflare_recipes/components/interleaved_history.py`
-    (`_unpack`, `_unpack_direct_or_mrd`, `_twohop_hop2_or_unpack`, and
-    `_twohop_unpack_tail`) through Layer-3 `ignition export` and live multi-rank
-    `flare run CORE` serving, and verify
-    `tests/components/test_interleaved_history_cuda.py` plus interleaved cold-DRAM
-    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
-    exported-core serving and SM120/SM103 CUDA runs pass.
+[ ] Qualify `hyperflare_recipes/components/interleaved_history.py`
+    (raw-buffer in-place Triton launches,
+    `flare::interleaved_history_guard_storage`, and
+    `eviction_policy="evict_first"` streaming reads of single-reader
+    staging/peer buffers in `_unpack`, `_unpack_direct_or_mrd`,
+    `_twohop_hop2_or_unpack`, and `_twohop_unpack_tail`) through Layer-3
+    multi-rank `PreparedAllReduce`/IPC cross-rank visibility
+    (`qualify/kimi_staged_prefill.py`, `qualify/kimi_history_alias.py`),
+    `ignition export`, and live multi-rank `flare run CORE` serving, and verify
+    `tests/components/test_interleaved_history_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    multi-rank IPC visibility, exported-core serving, and SM120/SM103 CUDA runs
+    pass.
 
-[ ] Qualify `eviction_policy="evict_first"` streaming reads of single-reader
-    staging/peer buffers in `hyperflare_recipes/components/planar_index_history.py`
-    (`_unpack`, `_unpack_direct_or_mrd`, `_twohop_hop2_or_unpack`, and
-    `_twohop_unpack_tail`) through Layer-3 `ignition export` and live multi-rank
-    `flare run CORE` serving, and verify
-    `tests/components/test_planar_index_history_cuda.py` plus interleaved cold-DRAM
-    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
-    exported-core serving and SM120/SM103 CUDA runs pass.
+[ ] Harden and qualify the paired Kimi K3.1 component
+    `hyperflare_recipes/components/planar_index_history.py` (tracked in
+    follow-up PR #728 for matching raw-buffer in-place Triton launches and
+    host/functional storage contracts, plus `eviction_policy="evict_first"`
+    streaming reads of single-reader staging/peer buffers in `_unpack`,
+    `_unpack_direct_or_mrd`, `_twohop_hop2_or_unpack`, and
+    `_twohop_unpack_tail`) through Layer-3 `ignition export` and live
+    multi-rank `flare run CORE` serving, and verify
+    `tests/components/test_planar_index_history_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    PR #728 lands and exported-core serving and SM120/SM103 CUDA runs pass.
 
 [ ] Qualify `eviction_policy="evict_first"` streaming reads of dead-after-read
     QKV/KV input projections across `hyperflare_recipes/components/head_norm_rope.py`
