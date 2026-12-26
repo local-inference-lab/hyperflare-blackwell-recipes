@@ -1778,3 +1778,261 @@ def test_mtp_auto_vs_native_dense_activations_real_weights(mtp_bundle) -> None:
             assert l_auto is not None and l_native is not None
             assert F.cosine_similarity(h_auto.float().flatten(), h_native.float().flatten(), dim=0).item() > 0.997
             assert F.cosine_similarity(l_auto.float().flatten(), l_native.float().flatten(), dim=0).item() > 0.997
+
+
+def test_mtp_lane_fused_idx_wq_b_mxfp8_synthetic_cuda() -> None:
+    """Verify _MTPLane fuses LayerNorm+MXFP8 for idx_wq_b at rows>=29, preserves A16 at rows=4, and matches BF16."""
+    from b12x.preparation import PreparationSession
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights
+    from hyperflare_recipes.recipes.mistral5.mtp import MTPPool, PreparedMistral5MTP
+    from hyperflare_recipes.recipes.mistral5.weights import (
+        DSAIndexerWeights,
+        LatentMoEWeights,
+        MTPWeights,
+        RoutedMXFP4Weights,
+        SparseMQAWeights,
+        quantize_bf16_linear_as_mxfp8,
+    )
+    from ignition.preparation.scratch import ScratchArena
+
+    device = torch.device("cuda")
+    dim = 512
+    head_dim = 256
+    n_heads = 4
+    n_kv_heads = 1
+    q_size = n_heads * head_dim
+    kv_size = n_kv_heads * head_dim
+    latent_dim = 256
+    moe_inter = 128
+    shared_inter = 256
+    num_experts = 8
+    vocab = 64
+
+    cfg = Mistral5Config.from_dict(
+        {
+            "dim": dim,
+            "n_layers": 3,
+            "head_dim": head_dim,
+            "hidden_dim": shared_inter,
+            "n_heads": n_heads,
+            "n_kv_heads": n_kv_heads,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "vocab_size": vocab,
+            "tied_embeddings": False,
+            "max_position_embeddings": 4096,
+            "nope": "nope",
+            "hybrid_layer_pattern": "M*E",
+            "layer_naming_convention": "megatron",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": True,
+            "gdp": {
+                "n_qk_heads": 4,
+                "n_v_heads": 4,
+                "qk_head_dim": 64,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": None},
+                "num_householder": 3,
+            },
+            "dsa": {
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "topk": 2048,
+                "match_nope": True,
+                "ssmax_scaling": False,
+                "norm_eps": 1e-6,
+                "sharing": "off,full,off",
+                "fp8_kv_cache": False,
+                "fp8_indexer": True,
+            },
+            "moe": {
+                "num_experts": num_experts,
+                "num_experts_per_tok": 2,
+                "num_expert_groups": 1,
+                "num_expert_groups_per_tok": 1,
+                "routed_scale": 1.0,
+                "expert_hidden_dim": moe_inter,
+                "num_shared_experts": 1,
+                "expert_latent_dim": latent_dim,
+                "expert_latent_rms_norm": True,
+                "shortcut_moe_pos1": True,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": False,
+                "router_bias_space": "score",
+                "route_every_n": 1,
+                "first_k_dense_replace": 0,
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "wide_embedding": False,
+                    "write_init_scale": 0.01,
+                    "retention": {"init": 0.999, "max_forget": 0.1},
+                }
+            },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "target_activation_layers": "-1",
+                "norm_strategy": "megatron",
+                "is_moe": True,
+                "nope": "nope",
+                "shortcut_moe": True,
+                "dsa": {
+                    "n_heads": 4,
+                    "head_dim": 128,
+                    "rope_head_dim": 0,
+                    "topk": 2048,
+                    "match_nope": True,
+                    "ssmax_scaling": False,
+                    "norm_eps": 1e-6,
+                    "fp8_kv_cache": False,
+                    "fp8_indexer": True,
+                },
+            },
+        }
+    )
+    assert cfg.mtp is not None and cfg.mtp.dsa is not None
+    dsa_cfg = cfg.mtp.dsa
+
+    torch.manual_seed(202606)
+    wq_b_bf = torch.randn((dsa_cfg.n_heads * dsa_cfg.head_dim, dim), dtype=torch.bfloat16, device=device) * 0.04
+    wq_b_mx = quantize_bf16_linear_as_mxfp8(wq_b_bf, allocate=None, rows_per_chunk=1024)
+
+    shared_tensors = dict(
+        wk_w=torch.randn((dsa_cfg.head_dim + dsa_cfg.n_heads, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        q_norm_w=torch.randn((dim,), dtype=torch.bfloat16, device=device) * 0.2 + 1.0,
+        q_norm_b=torch.randn((dim,), dtype=torch.bfloat16, device=device) * 0.1,
+        k_norm_w=torch.ones((dsa_cfg.head_dim,), dtype=torch.bfloat16, device=device),
+        k_norm_b=torch.zeros((dsa_cfg.head_dim,), dtype=torch.bfloat16, device=device),
+        qkv_proj=torch.randn((q_size + 2 * kv_size, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        wo=torch.randn((dim, q_size), dtype=torch.bfloat16, device=device) * 0.04,
+        gate=torch.randn((num_experts, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        down=torch.randn((latent_dim, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        up=torch.randn((dim, latent_dim), dtype=torch.bfloat16, device=device) * 0.04,
+        sw1=torch.randn((shared_inter, dim), dtype=torch.bfloat16, device=device) * 0.04,
+        sw2=torch.randn((dim, shared_inter), dtype=torch.bfloat16, device=device) * 0.04,
+        mtp_lin=torch.randn((dim, 2 * dim), dtype=torch.bfloat16, device=device) * 0.04,
+    )
+
+    def _make_weights(wq_b):
+        idx_w = DSAIndexerWeights(
+            wq_b=wq_b,
+            wk_weights_proj=shared_tensors["wk_w"],
+            q_input_norm_weight=shared_tensors["q_norm_w"],
+            q_input_norm_bias=shared_tensors["q_norm_b"],
+            k_norm_weight=shared_tensors["k_norm_w"],
+            k_norm_bias=shared_tensors["k_norm_b"],
+            head_dim=dsa_cfg.head_dim,
+            n_heads=dsa_cfg.n_heads,
+        )
+        attn_w = SparseMQAWeights(
+            qkv_proj=shared_tensors["qkv_proj"],
+            wo=shared_tensors["wo"],
+            indexer=idx_w,
+            q_size=q_size,
+            kv_size=kv_size,
+            local_q_heads=n_heads,
+        )
+        routed = RoutedMXFP4Weights(
+            w1_weight=torch.zeros((num_experts, moe_inter, latent_dim // 2), dtype=torch.uint8, device=device),
+            w1_scale=torch.full((num_experts, moe_inter, latent_dim // 32), 127, dtype=torch.uint8, device=device),
+            w2_weight=torch.zeros((num_experts, latent_dim, moe_inter // 2), dtype=torch.uint8, device=device),
+            w2_scale=torch.full((num_experts, latent_dim, moe_inter // 32), 127, dtype=torch.uint8, device=device),
+        )
+        ffn_w = LatentMoEWeights(
+            shortcut_read_logit=None,
+            shortcut_norm=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            gate=shared_tensors["gate"],
+            router_biases=None,
+            routed_expert_down_proj=shared_tensors["down"],
+            routed_expert_norm=torch.ones((latent_dim,), dtype=torch.bfloat16, device=device),
+            routed_expert_up_proj=shared_tensors["up"],
+            experts=routed,
+            shared_experts=UngatedMLPWeights(w1=shared_tensors["sw1"], w2=shared_tensors["sw2"]),
+        )
+        return MTPWeights(
+            norm_e=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            norm_h=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            linear=shared_tensors["mtp_lin"],
+            norm=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            attention_norm=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            attention=attn_w,
+            ffn_norm=torch.ones((dim,), dtype=torch.bfloat16, device=device),
+            ffn=ffn_w,
+        )
+
+    tok_emb = torch.randn((vocab, dim), dtype=torch.bfloat16, device=device) * 0.2
+    w_bf = _make_weights(wq_b_bf)
+    w_mx = _make_weights(wq_b_mx)
+    shard = TensorParallelShard(rank=0, world_size=1)
+
+    pool_bf = MTPPool.allocate(4, device, head_dim=head_dim)
+    pool_mx = MTPPool.allocate(4, device, head_dim=head_dim)
+    ws = ScratchArena(device)
+    ws.reserve(32 << 20)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        mtp_bf = PreparedMistral5MTP(
+            cfg, w_bf, tok_emb, None, pool_bf,
+            max_batch_size=32, decode_batch_capacities=(4, 32), max_prefill_tokens=32,
+            prefill_cache_only=False, prefill_compute_logits=False, max_pages_per_seq=4,
+            shard=shard, session=session, workspace=ws, activation_mode="auto", name="t.mtp_bf",
+        )
+        mtp_mx = PreparedMistral5MTP(
+            cfg, w_mx, tok_emb, None, pool_mx,
+            max_batch_size=32, decode_batch_capacities=(4, 32), max_prefill_tokens=32,
+            prefill_cache_only=False, prefill_compute_logits=False, max_pages_per_seq=4,
+            shard=shard, session=session, workspace=ws, activation_mode="auto", name="t.mtp_mx",
+        )
+        lane_a16 = mtp_mx._decode_lanes[4]
+        lane_bf = mtp_bf._prefill
+        lane_mx = mtp_mx._prefill
+        assert not lane_a16._fuse_idx_wq_b_mxfp8
+        assert lane_a16.q_idx_in is not None and lane_a16.q_idx_mx is None
+        assert lane_mx._fuse_idx_wq_b_mxfp8
+        assert lane_mx.q_idx_in is None and lane_mx.q_idx_mx is not None
+        assert lane_mx.idx_wq_b.activation_mode == "quantized"
+        disp_ids = {id(t) for t in lane_mx.disposable_tensors()}
+        assert {id(lane_mx.q_idx_mx.values), id(lane_mx.q_idx_mx.scale_rows), id(lane_mx.q_idx_mx.scale_mma)} <= disp_ids
+
+        session.freeze()
+        ws.finalize()
+        ws.freeze()
+
+        tids = torch.arange(32, dtype=torch.int64, device=device) % vocab
+        hidden = torch.randn((32, dim), dtype=torch.bfloat16, device=device) * 0.5
+        for lane in (lane_bf, lane_mx):
+            lane.token_ids.copy_(tids)
+            lane.input_hidden.copy_(hidden)
+            lane.metadata.page_table.fill_(-1)
+            lane.metadata.page_table[0, 0] = 0
+            lane.metadata.indexer_page_table.fill_(-1)
+            lane.metadata.indexer_page_table[0, 0] = 0
+            lane.metadata.slot_mapping.copy_(torch.arange(32, dtype=torch.int64, device=device))
+            lane.metadata.positions.copy_(torch.arange(32, dtype=torch.int64, device=device))
+            lane.metadata.cache_lengths.copy_(torch.arange(1, 33, dtype=torch.int32, device=device))
+            lane.metadata.request_ids.zero_()
+
+        lane_mx.q_idx.fill_(float("nan"))
+        lane_mx.q_idx_mx.values.view(torch.uint8).fill_(0xA5)
+        lane_mx.q_idx_mx.scale_rows.fill_(0xA5)
+        lane_mx.q_idx_mx.scale_mma.fill_(0xA5)
+        lane_bf.run_full(compute_logits=False)
+        lane_mx.run_full(compute_logits=False)
+        torch.cuda.synchronize()
+
+        assert torch.isfinite(lane_mx.q_idx).all()
+        assert not (lane_mx.q_idx_mx.scale_mma == 0xA5).any()
+        cos_q = F.cosine_similarity(lane_bf.q_idx.float().flatten(), lane_mx.q_idx.float().flatten(), dim=0).item()
+        cos_out = F.cosine_similarity(lane_bf.output_hidden.float().flatten(), lane_mx.output_hidden.float().flatten(), dim=0).item()
+        assert cos_q > 0.996, f"MTP fused idx_wq_b q_idx cosine {cos_q:.6f} <= 0.996"
+        assert cos_out > 0.996, f"MTP fused idx_wq_b output_hidden cosine {cos_out:.6f} <= 0.996"

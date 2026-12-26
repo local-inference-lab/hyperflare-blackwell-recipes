@@ -235,7 +235,7 @@ def test_mtp_lane_dispatches_routed_down_up_via_prepare_projection(monkeypatch, 
     object.__setattr__(pool, "window_size", 16)
     lane_ws = ScratchArena("cpu")
 
-    monkeypatch.setattr(m5_mtp, "w2_weight_supports_fused_mxfp8", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_mtp, "weight_supports_fused_mxfp8", lambda *a, **kw: False)
     monkeypatch.setattr(m5_mtp, "uses_quantized_dense_activation", lambda *a, **kw: False)
 
     try:

@@ -66,7 +66,12 @@
   sizes when `--native-dense-activations` is passed); wide-residual FFN
   transitions omit redundant BF16 normalized writes whenever fused MXFP8
   activations are emitted, while Sparse MQA transitions retain BF16 inputs for
-  the DSA indexer. Passing `--gdp-quantization mxfp8` dynamically quantizes the
+  the DSA indexer. On
+  quantized rows, the DSA indexer fuses `q_input_norm` into MXFP8 `wq_b` without
+  storing BF16 `q_normed`, eliding the BF16 `q_normed` scratch buffer when every
+  capacity in a shared scratch uses quantized activations and aliasing `q_mx`
+  onto `DecoderScratch.ffn_mx`; `_MTPLane` applies the same LayerNorm+MXFP8
+  fusion to `idx_wq_b` on quantized rows, eliding BF16 `q_idx_in`. Passing `--gdp-quantization mxfp8` dynamically quantizes the
   GDP `wqkv_gate` and `wo` projections to packed MXFP8 at load time on
   topologies with 128-aligned per-rank GDP dimensions (TP1/TP2/TP4 on Nano and
   TP1/TP2/TP4 on Flash; rejected at TP8 where per-rank `wo` columns are not

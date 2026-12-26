@@ -1094,7 +1094,7 @@ def test_mtp_lane_tiled_prefill_allocates_and_passes_tiered_prefill_acc_cpu(monk
             mp.setattr(mtp_mod.qsa, "launch_sparse_paged_gqa", lambda **kw: None)
             mp.setattr(mtp_mod, "prepare_triton", lambda *a, **kw: SimpleNamespace(compiled=None))
             mp.setattr(mtp_mod, "launch_triton", lambda *a, **kw: None)
-            mp.setattr(mtp_mod, "w2_weight_supports_fused_mxfp8", lambda *a, **kw: False)
+            mp.setattr(mtp_mod, "weight_supports_fused_mxfp8", lambda *a, **kw: False)
 
             lane = mtp_mod._MTPLane(
                 rows=rows,

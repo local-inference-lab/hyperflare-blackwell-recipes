@@ -118,6 +118,7 @@ from .decoder import (
     Mistral5Metadata,
     PreparedMistral5Decoder,
     decoder_gdp_gated_scratch_flags,
+    decoder_indexer_q_scratch_flags,
     decoder_needs_tiered_prefill_acc,
     decoder_weights_have_mxfp8_inputs,
     decoder_weights_have_tiered_moe,
@@ -1811,6 +1812,14 @@ class _SpeculativeContext:
             session=session,
             device=device,
         )
+        verify_idx_mx, verify_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_verify_tokens,
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         has_tiered_moe = decoder_weights_have_tiered_moe(weights)
         self.shared_verify_scratch = DecoderScratch.allocate(
             max_verify_tokens,
@@ -1826,6 +1835,8 @@ class _SpeculativeContext:
             allocate_intermediate=not verify_all_fused,
             include_mxfp8_gdp_gated=verify_gdp_mx,
             include_bf16_gdp_gated=verify_gdp_bf16,
+            include_mxfp8_indexer_q=verify_idx_mx,
+            include_bf16_indexer_q=verify_idx_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=has_tiered_moe,
             allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
@@ -3565,6 +3576,14 @@ def _prepare_rank_body(
             session=session,
             device=device,
         )
+        prefill_idx_mx, prefill_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_shared_tokens,
+            max_shared_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         shared_logit_rows = max(1, config.packed_prefill_max_batch, config.mixed_max_samples)
         shared_full_logit_rows = max(
             1,
@@ -3587,6 +3606,8 @@ def _prepare_rank_body(
             allocate_intermediate=not prefill_all_fused,
             include_mxfp8_gdp_gated=prefill_gdp_mx,
             include_bf16_gdp_gated=prefill_gdp_bf16,
+            include_mxfp8_indexer_q=prefill_idx_mx,
+            include_bf16_indexer_q=prefill_idx_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=tiered.enabled,
             allocate_tiered_prefill_acc=tiered.enabled,
