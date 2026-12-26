@@ -13,7 +13,7 @@ import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, quantize_bf16_linear_as_mxfp8
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-from ignition.preparation.persistent import persistent_cat
+from ignition.preparation.persistent import persistent_cat, persistent_zeros
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -51,37 +51,74 @@ class DraftWeights:
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_metadata(manifest, config)
         c, a = config.text, config.attention
-        q_range = shard.partition(a.heads * a.key_dim, alignment=a.key_dim)
-        first, last = shard.replicated_partition(a.kv_heads)
-        kv_range = first * a.key_dim, last * a.key_dim
-        intermediate = shard.partition(c["intermediate_size"], alignment=128)
+        q_start, q_end, local_q, kv_start, kv_end, local_kv = a.local_partition(shard)
+        q_range = q_start * a.key_dim, q_end * a.key_dim
+        kv_range = kv_start * a.key_dim, kv_end * a.key_dim
+        q_padded = local_q * a.key_dim
+        kv_padded = local_kv * a.key_dim
+        fc_start, fc_end = shard.padded_partition(c["hidden_size"], alignment=64)
+        fc_padded = fc_end - fc_start
+        fc_range = fc_start, min(fc_end, c["hidden_size"])
+        inter_start, inter_end = shard.padded_partition(c["intermediate_size"], alignment=128)
+        inter_padded = inter_end - inter_start
+        inter_range = inter_start, min(inter_end, c["intermediate_size"])
         layers, context_parts = [], []
 
         def pack(weight):
             return quantize_bf16_linear_as_mxfp8(weight) if online_mxfp8 else weight
 
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
-            def matrix(prefix, rows=None, columns=None, *, temporary=None):
-                return loader.load_tensor(prefix + ".weight", extent=(
-                    slice(*(rows or (None, None))), slice(*(columns or (None, None)))),
-                    temporary=online_mxfp8 if temporary is None else temporary)
+            def matrix(prefix, rows=None, columns=None, *, padded_rows=None, padded_cols=None, temporary=None):
+                temp = online_mxfp8 if temporary is None else temporary
+                meta = manifest.tensors[prefix + ".weight"]
+                total_r, total_c = int(meta.shape[0]), int(meta.shape[1])
+                r0, r1 = (0, total_r) if rows is None else (max(0, min(rows[0], total_r)), max(0, min(rows[1], total_r)))
+                c0, c1 = (0, total_c) if columns is None else (max(0, min(columns[0], total_c)), max(0, min(columns[1], total_c)))
+                real_r, real_c = max(0, r1 - r0), max(0, c1 - c0)
+                out_r = real_r if padded_rows is None else padded_rows
+                out_c = real_c if padded_cols is None else padded_cols
+                if real_r == out_r and real_c == out_c:
+                    return loader.load_tensor(
+                        prefix + ".weight",
+                        extent=(slice(r0, r1), slice(c0, c1)),
+                        temporary=temp,
+                    )
+                alloc = torch.zeros if temp else persistent_zeros
+                out = alloc((out_r, out_c), dtype=torch.bfloat16, device=device)
+                if real_r > 0 and real_c > 0:
+                    part = loader.load_tensor(
+                        prefix + ".weight",
+                        extent=(slice(r0, r1), slice(c0, c1)),
+                        temporary=True,
+                    )
+                    out[:real_r, :real_c].copy_(part)
+                    del part
+                return out
 
-            projection = pack(matrix("fc", rows=shard.partition(c["hidden_size"], alignment=64)))
+            projection = pack(matrix("fc", rows=fc_range, padded_rows=fc_padded))
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
             for i in range(config.layers):
                 p = f"layers.{i}"
                 concatenate = torch.cat if online_mxfp8 else persistent_cat
-                qkv = concatenate([matrix(p + ".self_attn." + n + "_proj", rows=r, temporary=True)
-                    for n, r in zip(("q", "k", "v"), (q_range, kv_range, kv_range), strict=True)])
-                context_kv = qkv[q_range[1] - q_range[0]:]
+                qkv = concatenate([
+                    matrix(p + ".self_attn.q_proj", rows=q_range, padded_rows=q_padded, temporary=True),
+                    matrix(p + ".self_attn.k_proj", rows=kv_range, padded_rows=kv_padded, temporary=True),
+                    matrix(p + ".self_attn.v_proj", rows=kv_range, padded_rows=kv_padded, temporary=True),
+                ])
+                context_kv = qkv[q_padded:]
                 context_parts.append(context_kv.clone() if online_mxfp8 else context_kv)
                 del context_kv
                 qkv = pack(qkv)
-                output = pack(matrix(p + ".self_attn.o_proj", columns=q_range))
+                output = pack(matrix(p + ".self_attn.o_proj", columns=q_range, padded_cols=q_padded))
                 qn, kn, inn, post = loader.load_tensors(tuple(p + n + ".weight" for n in
                     (".self_attn.q_norm", ".self_attn.k_norm", ".input_layernorm", ".post_attention_layernorm")))
-                mlp = MLPWeights(pack(concatenate([matrix(p + ".mlp." + n + "_proj", rows=intermediate, temporary=True)
-                    for n in ("gate", "up")])), pack(matrix(p + ".mlp.down_proj", columns=intermediate)))
+                mlp = MLPWeights(
+                    pack(concatenate([
+                        matrix(p + ".mlp." + n + "_proj", rows=inter_range, padded_rows=inter_padded, temporary=True)
+                        for n in ("gate", "up")
+                    ])),
+                    pack(matrix(p + ".mlp.down_proj", columns=inter_range, padded_cols=inter_padded)),
+                )
                 def conv(name):
                     base, projection = loader.load_tensors((p + "." + name + ".base_kernel",
                                                            p + "." + name + ".kernel_projection.weight"))

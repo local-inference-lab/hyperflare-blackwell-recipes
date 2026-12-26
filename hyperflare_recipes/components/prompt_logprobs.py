@@ -319,16 +319,17 @@ def scored_prefill_capacities(chunk):
     return (*values, chunk)
 
 
-def prefill_modes(prefills, decodes, scoring):
+def prefill_modes(prefills, decodes, scoring, *, scored_capacities=None):
     result = [("prefill", "prefill", tuple(reversed(prefills)))]
     if scoring:
-        result.append(("scored_prefill", "prefill", tuple(reversed(scored_prefill_capacities(max(prefills))))))
+        scored = scored_prefill_capacities(max(prefills)) if scored_capacities is None else tuple(scored_capacities)
+        result.append(("scored_prefill", "prefill", tuple(reversed(scored))))
     result.append(("decode", "decode", decodes))
     return result
 
 
-def prefill_graph_count(prefills, scoring, *, terminal=()):
-    return sum(len(sizes) for _, _, sizes in prefill_modes(prefills, (), scoring)) + len(terminal)
+def prefill_graph_count(prefills, scoring, *, terminal=(), scored_capacities=None):
+    return sum(len(sizes) for _, _, sizes in prefill_modes(prefills, (), scoring, scored_capacities=scored_capacities)) + len(terminal)
 
 
 def prefill_variants(

@@ -163,7 +163,9 @@ _HANDLES = _itertools.count(1)
 @torch.library.custom_op("flare::pcie_lse_reduce_scatter", mutates_args=("output",))
 def _lse_reduce_scatter(partial: torch.Tensor, lse: torch.Tensor, output: torch.Tensor, handle: int) -> None:
     owner = _OWNERS[handle]
-    owner.runtime.lse_reduce_scatter(partial, lse, out=output, plan=owner.plan, is_lse_base_on_e=True)
+    owner.runtime.lse_reduce_scatter(
+        partial, lse, out=output, plan=owner.plan, is_lse_base_on_e=owner.is_lse_base_on_e
+    )
 
 
 @_lse_reduce_scatter.register_fake
@@ -183,7 +185,7 @@ class PreparedLseReduceScatter:
     """
 
     def __init__(self, partial, lse, output, *, runtime, session, coordinator, name, staging=None, rank=None,
-                 threads=None, block_limit=None):
+                 threads=None, block_limit=None, is_lse_base_on_e: bool = True):
         import torch.distributed as dist
         from b12x.comm import pcie
         from b12x.preparation import CollectiveRequirement, PreparedCall
@@ -193,6 +195,8 @@ class PreparedLseReduceScatter:
         rows = partial.shape[0]
         self.roce = _roce(runtime)
         if self.roce:
+            if not is_lse_base_on_e:
+                raise ValueError("RoCE head combination currently requires natural-log LSE (is_lse_base_on_e=True)")
             heads, dim = partial.shape[1:]
             world = runtime.world_size
             width = pack_width(world, heads, dim)
@@ -215,7 +219,13 @@ class PreparedLseReduceScatter:
                 or output.dtype != torch.bfloat16 or not 0 < rows <= runtime.max_batch_size):
             raise ValueError("LSE reduce-scatter requires BF16 partials, FP32 LSE and a head shard of its channel")
         self.runtime, self.output = runtime, output
-        call = {"partial_output": partial, "partial_lse": lse, "out": output, "is_lse_base_on_e": True}
+        self.is_lse_base_on_e = bool(is_lse_base_on_e)
+        call = {
+            "partial_output": partial,
+            "partial_lse": lse,
+            "out": output,
+            "is_lse_base_on_e": self.is_lse_base_on_e,
+        }
         geometry = {key: value for key, value in (("threads", threads), ("block_limit", block_limit))
                     if value is not None}
         query = pcie.query_from_runtime(runtime, surface="DcpAllToAll.lse_reduce_scatter", call={**call, **geometry})
