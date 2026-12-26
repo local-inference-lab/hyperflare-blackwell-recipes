@@ -147,3 +147,86 @@ def test_valid_pair8k_checkpoint_and_byte_estimate(tmp_path: Path) -> None:
     assert len(src.manifest_sha256) == 64
     assert estimate_bvt_rank_bytes(src, rank=0) == 2 * (1024 + 8192)
     assert src.require_shard(3, 0).meta.get("w2_output_h512_fused", False) is False
+
+
+def test_general_codebook_contract_v1(tmp_path: Path) -> None:
+    root = tmp_path / "custom_cb"
+    root.mkdir(parents=True, exist_ok=True)
+    lut_sha = "b" * 64
+    cfg = {
+        "model_type": "nemotron_h",
+        "quantization_config": {
+            "quant_method": "bvt",
+            "codec_contract": "bvt_pair_e4m3_v1",
+            "format": "bvt_v33_pair8k",
+            "codebook": "custom_kmeans_v2",
+            "tp_degree": 1,
+            "bvt_manifest": "bvt_manifest.json",
+            "lut": {
+                "tensor_name": "codebook_lut_u16",
+                "lut_entries": 4096,
+                "num_luts": 8,
+                "sign_xor_mode": "none",
+                "sha256": lut_sha,
+            },
+        },
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (root / "bvt_layer_00_r0.safetensors").write_bytes(b"0" * 64)
+    manifest = {
+        "schema": "bvt_hf_standalone_v1",
+        "codec_contract": "bvt_pair_e4m3_v1",
+        "format": "bvt_v33_pair8k",
+        "codebook": "custom_kmeans_v2",
+        "tp_degree": 1,
+        "layers": [0],
+        "ranks": [0],
+        "lut": cfg["quantization_config"]["lut"],
+        "shards": [
+            {
+                "layer": 0,
+                "rank": 0,
+                "file": "bvt_layer_00_r0.safetensors",
+                "key_mapping": {
+                    k: f"model.layers.0.mlp.bvt_tp1_r0.{k}"
+                    for k in (
+                        "w1_codes",
+                        "w1_expert_offsets",
+                        "w1_expert_rates",
+                        "w1_row_scales",
+                        "w2_codes",
+                        "w2_expert_offsets",
+                        "w2_expert_rates",
+                        "w2_row_scales",
+                        "codebook_lut_u16",
+                    )
+                },
+                "meta": {
+                    "num_experts": 16,
+                    "hidden_in": 512,
+                    "intermediate": 128,
+                    "activation": "relu2",
+                    "clamp_scale": 16.0,
+                    "lut": cfg["quantization_config"]["lut"],
+                    "byte_ledger": {"total_resident_bytes": 2048, "lut_bytes": 65536},
+                },
+            }
+        ],
+    }
+    (root / "bvt_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    src = detect_bvt_checkpoint(root, expected_layers=(0,), world_size=1)
+    assert src is not None
+    assert src.codec_contract == "bvt_pair_e4m3_v1"
+    assert src.codebook == "custom_kmeans_v2"
+    assert src.lut_sha256 == lut_sha
+    assert estimate_bvt_rank_bytes(src, rank=0) == 2048 + 65536
+
+
+def test_unknown_codec_contract_fails_closed(tmp_path: Path) -> None:
+    _write_fake_bvt_checkpoint(tmp_path, tp_degree=1)
+    m_path = tmp_path / "bvt_manifest.json"
+    m = json.loads(m_path.read_text(encoding="utf-8"))
+    m["codec_contract"] = "bvt_unknown_v9"
+    m_path.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported BVT checkpoint"):
+        detect_bvt_checkpoint(tmp_path, world_size=1)
