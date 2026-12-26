@@ -41,7 +41,7 @@ from ignition.preparation.persistent import (
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .config import DSAConfig, FusedBlockSpec, Mistral5Config
+from .config import DSAConfig, FusedBlockSpec, Mistral5Config, sharded_embedding_columns
 from .localspark import (
     LOCALSPARK_HEAD_DIM,
     LOCALSPARK_NUM_HEADS,
@@ -624,8 +624,9 @@ def planned_shard_shapes(
     shared_inter = moe.shared_intermediate_dim // world
     expert_inter = moe.expert_hidden_dim // world
 
+    local_embed_cols = sharded_embedding_columns(config.dim, world)
     return {
-        "embedding": (config.vocab_size, config.dim),
+        "embedding": (config.vocab_size, config.dim if local_embed_cols is None else local_embed_cols),
         "lm_head": (config.vocab_size // world, config.dim),
         "norm": (config.dim,),
         "readout_logit": (config.wide_residual.num_residuals,),
@@ -1002,17 +1003,25 @@ class Mistral5WeightLoader(DirectWeightLoader):
         )
 
     def load_embeddings(self, *, temporary: bool = False) -> torch.Tensor:
+        name = "tok_embeddings.weight"
+        shard_cols: tuple[int, int] | None = None
+        if sharded_embedding_columns(self.config.dim, self.shard.world_size) is not None:
+            shard_cols = self.shard.partition(self.config.dim, alignment=64)
+        extent = None if shard_cols is None else (slice(None), slice(*shard_cols))
         if self.host_allocator is not None and not temporary:
             from ignition.preparation import provenance
 
-            name = "tok_embeddings.weight"
             entry = self.manifest.tensors[name]
             shard_path = self.manifest.snapshot / entry.shard
             if shard_path.is_file():
                 from safetensors import safe_open
 
                 with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
-                    cpu_tensor = handle.get_tensor(name)
+                    if shard_cols is not None:
+                        c0, c1 = shard_cols
+                        cpu_tensor = handle.get_slice(name)[:, c0:c1].contiguous()
+                    else:
+                        cpu_tensor = handle.get_tensor(name)
                 region = self.host_allocator(name, tuple(cpu_tensor.shape), cpu_tensor.dtype)
                 region.host_view.copy_(cpu_tensor)
                 del cpu_tensor
@@ -1021,6 +1030,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
             else:
                 self._require_open()
                 source = self._sources[name]
+                if shard_cols is not None:
+                    c0, c1 = shard_cols
+                    source = source[:, c0:c1]
                 region = self.host_allocator(name, tuple(source.shape), source.dtype)
                 dest = region.device_view
                 self._copy(dest, source)
@@ -1028,12 +1040,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
             provenance.record(
                 dest,
                 tensor_name=name,
-                ranges=provenance.ranges_of(None, tuple(dest.shape)),
+                ranges=provenance.ranges_of(extent, tuple(entry.shape)),
                 packing=str(dest.dtype).removeprefix("torch."),
             )
             self.mapped_host_bytes += int(region.nbytes)
             return dest
-        return self.load_tensor("tok_embeddings.weight", temporary=temporary)
+        return self.load_tensor(name, extent=extent, temporary=temporary)
 
     def load_readout(self, *, temporary: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         read_logit = self._load_fp32_vector("wide_residual_readout.read_logit", temporary=temporary)

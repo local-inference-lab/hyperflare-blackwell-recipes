@@ -162,7 +162,12 @@ from .vision import (
     build_pixtral_rotary_cache,
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
-from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+from .weights import (
+    Mistral5Weights,
+    inspect_mistral5_checkpoint,
+    sharded_embedding_columns,
+    validate_checkpoint_inventory,
+)
 
 if TYPE_CHECKING:
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
@@ -393,6 +398,7 @@ def _collective_runtimes(
         gather_bytes = max(
             vocab_gather_rows * (VOCABULARY // world_size) * 4,
             sample_rows * 256 * 4,
+            max_tokens * (model_cfg.dim // world_size) * 2,
         )
         dsa_cfg = getattr(model_cfg, "dsa", None)
         if config.context_parallel and dsa_cfg is not None:
@@ -1640,6 +1646,7 @@ class _SpeculativeContext:
         sequence: torch.Tensor,
         session: RecordedPreparationSession,
         runtime,
+        embedding_runtime=None,
         prefill_runtime=None,
         vocabulary_runtime,
         coordinator,
@@ -1671,6 +1678,7 @@ class _SpeculativeContext:
         self.sequence = sequence
         self.session = session
         self.runtime = runtime
+        self.embedding_runtime = embedding_runtime
         self.prefill_runtime = prefill_runtime
         self.vocabulary_runtime = vocabulary_runtime
         self.sampling_runtime = sampling_runtime
@@ -1760,6 +1768,8 @@ class _SpeculativeContext:
             session=session,
             workspace=workspaces.main,
             all_reduce=None if self.mtp_collectives is None else self.mtp_collectives.all_reduce,
+            embedding_runtime=embedding_runtime,
+            coordinator=coordinator,
             vocab_all_gather=(
                 None
                 if self.mtp_collectives is None or self.vocabulary_parallel
@@ -1903,6 +1913,7 @@ class _PreparedSpeculativeRound:
             gdp_records=self.gdp_records,
             gather_logits=not self.vocabulary_parallel,
             runtime=ctx.runtime,
+            embedding_runtime=ctx.embedding_runtime,
             vocabulary_runtime=ctx.vocabulary_runtime,
             coordinator=ctx.coordinator,
             context=ctx.context,
@@ -3224,6 +3235,19 @@ def _prepare_rank_body(
             core_storage=core_storage,
             cleanup=cleanup,
         )
+        embedding_collective = None
+        if group is not None and sharded_embedding_columns(model_cfg.dim, shard.world_size) is not None:
+            if coordinator is not None and coordinator.spans_hosts:
+                embedding_collective = collective
+            else:
+                embedding_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=max(sample_rows, min(max_tokens, 256)),
+                    columns=model_cfg.dim,
+                    ipc=ipc,
+                )
+                cleanup.collectives.append(embedding_collective)
         sampling_collective, logprob_collective = _speculative_sampling_collectives(
             config,
             slots=slots,
@@ -3380,6 +3404,7 @@ def _prepare_rank_body(
                 sequence=sequence,
                 session=session,
                 runtime=collective,
+                embedding_runtime=embedding_collective,
                 prefill_runtime=prefill_collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
@@ -3619,6 +3644,7 @@ def _prepare_rank_body(
                 stream_overlap=prefill_stream_overlap,
                 indexer_supertile_k=prefill_indexer_supertile_k,
                 runtime=prefill_runtime,
+                embedding_runtime=embedding_collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 context=context,
@@ -3693,6 +3719,7 @@ def _prepare_rank_body(
                 stream_overlap=prefill_stream_overlap,
                 indexer_supertile_k=0,
                 runtime=prefill_runtime,
+                embedding_runtime=embedding_collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 context=context,
@@ -3791,6 +3818,7 @@ def _prepare_rank_body(
                         name=name,
                         stream_overlap=config.stream_overlap,
                         runtime=collective,
+                        embedding_runtime=embedding_collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator,
                         context=context,
@@ -3910,6 +3938,7 @@ def _prepare_rank_body(
                             sequence=sequence,
                             session=session,
                             runtime=collective,
+                            embedding_runtime=embedding_collective,
                             prefill_runtime=mixed_runtime,
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
@@ -4241,6 +4270,7 @@ def _prepare_rank_body(
         *tiered.close_resources(),
         prefill_collective,
         vision_collective,
+        embedding_collective,
         sampling_collective,
         logprob_collective,
         vocabulary_collective,
@@ -4278,6 +4308,7 @@ def _prepare_rank_body(
             collective,
             prefill_collective,
             vision_collective,
+            embedding_collective,
             vocabulary_collective,
             context,
             sampling_collective,

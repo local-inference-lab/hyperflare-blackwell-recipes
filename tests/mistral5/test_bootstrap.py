@@ -2664,6 +2664,7 @@ def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatc
         * (frontend.VOCABULARY // 2)
         * 4,
         sample_rows * 256 * 4,
+        max(cfg.prefill_chunk_size, sample_rows) * (model_cfg.dim // 2) * 2,
     )
 
     # Partial failure after DMA allocation still registers DMA runtime in _RankCleanup.

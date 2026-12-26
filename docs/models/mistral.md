@@ -95,7 +95,12 @@
   chunks use the right-sized one-shot PCIe all-reduce channel; on multi-host
   RoCE topologies (declared, unqualified), the shared RoCE runtime likewise
   widens `pipe_tokens` to cover vision rows (`bootstrap.py`) when vision is
-  enabled.
+  enabled. On `TP > 1` when `dim % (world_size * 64) == 0`,
+  `tok_embeddings.weight` is 64-column-sharded across ranks via
+  `PreparedShardedEmbedding` (saving an expected `1.375 GiB/rank` on Flash TP2
+  and `0.75 GiB/rank` on Nano TP2), reusing the shared RoCE runtime on multi-host
+  runs or allocating a dedicated chunked PCIe `embedding_collective` (capped at
+  `max(sample_rows, min(max_tokens, 256))` rows) on single-host `TP > 1`.
 - **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and

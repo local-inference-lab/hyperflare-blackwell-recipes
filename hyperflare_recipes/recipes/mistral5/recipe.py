@@ -749,6 +749,7 @@ class Mistral5Parameters(RecipeParameters):
             except OSError as exc:
                 raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
             entries.append(("mistral5.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        entries.append(("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard"))
         return entries
 
     def uses_low_vram_host_mapped_weights(self, context: ParameterContext) -> bool:
