@@ -257,6 +257,10 @@ for _container, _fields in (
     ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
      ('gate_suh', 'up_suh', 'intermediate_rotations', 'intermediate_sign_table',
       'intermediate_sign_patterns', 'down_svh', 'fc1_pair_modes', 'fc2_pair_modes')),
+    ('b12x.moe.fused_moe.trellis.PreparedProjectionTrellisWeights',
+     ('global_to_combined', 'descriptor_map', 'rotations')),
+    ('b12x.moe._shared.kernels.w4a16.mixed_trellis.MixedTrellisRotations',
+     ('intermediate', 'gate_suh', 'up_suh', 'down_svh')),
     # b12x packed linear weight objects hold the stored projection bytes.
     ('b12x.gemm.blockscaled._linear.MXFP8LinearWeight', ('weight',)),
     ('b12x.gemm.blockscaled._linear.TensorFP8LinearWeight',

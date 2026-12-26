@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import hashlib
 import json
 from pathlib import Path
@@ -55,6 +55,7 @@ _NANO_PLAIN_PAGE_BYTES = 337_920
 _NANO_SPECULATIVE_PAGE_BYTES = 411_904
 _VOCAB_SIZE = 262_144
 _NANO_HIDDEN_SIZE = 3_072
+_NANO_EXPERT_HIDDEN_DIM = 4_096
 _FLASH_HIDDEN_SIZE = 5_632
 _LOW_VRAM_HOST_OFFLOAD_MAX_BYTES = 36 << 30
 _NANO_EMBEDDING_BYTES = _VOCAB_SIZE * _NANO_HIDDEN_SIZE * 2
@@ -123,31 +124,68 @@ def _is_low_vram_discrete_gpus(gpus: Sequence[Any]) -> bool:
     )
 
 
+def resolve_host_mapped_weights(
+    mode: str,
+    *,
+    is_exl3: bool,
+    tiered_enabled: bool,
+    offload_only: bool,
+    is_low_vram_discrete: bool,
+    unified_offload_export: bool = False,
+) -> bool:
+    """Resolve ``--host-mapped-weights {auto,on,off}`` identically in planning and preparation."""
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    if is_exl3:
+        return is_low_vram_discrete
+    if not tiered_enabled:
+        return False
+    if not offload_only and unified_offload_export:
+        return False
+    return is_low_vram_discrete
+
+
 def tiered_model_tag(*, dim: int | None = None, checkpoint: Checkpoint | None = None) -> str:
     """Return the canonical tiered-MoE extent/predictor model tag for Nano vs Flash."""
     is_flash = (dim >= _FLASH_HIDDEN_SIZE) if dim is not None else _is_flash_checkpoint(checkpoint)
     return "mistral5-flash" if is_flash else "mistral5"
 
 
-def _nvfp4_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
+def _nvfp4_draft_head_bytes(
+    world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE, vocab_size: int = _VOCAB_SIZE
+) -> int:
     """Per-rank persistent NVFP4 draft head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
-    local_rows = _VOCAB_SIZE // world_size
+    local_rows = vocab_size // world_size
     scale_rows = -(-local_rows // 128) * 128
     scale_cols = -(-(hidden_size // 16) // 4) * 4
     return local_rows * (hidden_size // 2) + scale_rows * scale_cols + 4
 
 
-def _mxfp8_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
+def _mxfp8_draft_head_bytes(
+    world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE, vocab_size: int = _VOCAB_SIZE
+) -> int:
     """Per-rank persistent MXFP8 draft head bytes (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
-    local_rows = _VOCAB_SIZE // world_size
+    local_rows = vocab_size // world_size
     return mxfp8_packed_bytes(local_rows, hidden_size)
 
 
-def _draft_head_bytes(fmt: str, world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
+def _draft_head_bytes(
+    fmt: str | None,
+    world_size: int,
+    *,
+    hidden_size: int = _NANO_HIDDEN_SIZE,
+    draft_vocab_size: int | None = None,
+) -> int:
+    eff_vocab = _VOCAB_SIZE if draft_vocab_size is None else draft_vocab_size
+    id_bytes = 0 if draft_vocab_size is None else draft_vocab_size * 8
+    if fmt is None:
+        return 0 if draft_vocab_size is None else (eff_vocab // world_size) * hidden_size * 2 + id_bytes
     if fmt == "nvfp4":
-        return _nvfp4_draft_head_bytes(world_size, hidden_size=hidden_size)
+        return _nvfp4_draft_head_bytes(world_size, hidden_size=hidden_size, vocab_size=eff_vocab) + id_bytes
     if fmt == "mxfp8":
-        return _mxfp8_draft_head_bytes(world_size, hidden_size=hidden_size)
+        return _mxfp8_draft_head_bytes(world_size, hidden_size=hidden_size, vocab_size=eff_vocab) + id_bytes
     raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
 
 
@@ -217,12 +255,26 @@ _FLASH_PLAIN_RANKS = MappingProxyType(
 )
 
 
-def _nano_checkpoint(alias: str) -> Checkpoint:
+@dataclass(frozen=True)
+class Mistral5Exl3Checkpoint(Checkpoint):
+    """Mistral 5 checkpoint carrying authoritative EXL3 MUL1 byte accounting."""
+
+    exl3_codebook: str | None = None
+    exl3_estimate: Any | None = None
+
+
+def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    return getattr(checkpoint, "exl3_codebook", None) is not None
+
+
+def _nano_checkpoint(
+    alias: str, *, architecture: str = "Mistral5ForConditionalGeneration"
+) -> Checkpoint:
     return Checkpoint(
         alias=alias,
         repository=_NANO_REPO,
         revision=_NANO_REVISION,
-        architecture="Mistral5ForConditionalGeneration",
+        architecture=architecture,
         stored_bytes=_NANO_STORED_BYTES,
         device_bytes=_NANO_DEVICE_BYTES,
         draft_bytes=_NANO_DRAFT_BYTES,
@@ -233,12 +285,14 @@ def _nano_checkpoint(alias: str) -> Checkpoint:
     )
 
 
-def _flash_checkpoint(alias: str) -> Checkpoint:
+def _flash_checkpoint(
+    alias: str, *, architecture: str = "Mistral5ForConditionalGeneration"
+) -> Checkpoint:
     return Checkpoint(
         alias=alias,
         repository=_FLASH_REPO,
         revision=_FLASH_REVISION,
-        architecture="Mistral5ForConditionalGeneration",
+        architecture=architecture,
         stored_bytes=_FLASH_STORED_BYTES,
         device_bytes=_FLASH_DEVICE_BYTES,
         draft_bytes=_FLASH_DRAFT_BYTES,
@@ -259,7 +313,9 @@ _FLASH_GDP_OUT_COLS = 2_560
 
 
 def _gdp_mxfp8_dimensions(checkpoint: Checkpoint | None) -> tuple[int, int, int, int]:
-    if _is_flash_checkpoint(checkpoint):
+    est = getattr(checkpoint, "exl3_estimate", None)
+    is_flash = (est.config.dim >= _FLASH_HIDDEN_SIZE) if est is not None else _is_flash_checkpoint(checkpoint)
+    if is_flash:
         return (_FLASH_HIDDEN_SIZE, _FLASH_GDP_LAYERS, _FLASH_GDP_QKV_GATE_ROWS, _FLASH_GDP_OUT_COLS)
     return (_NANO_HIDDEN_SIZE, _NANO_GDP_LAYERS, _NANO_GDP_QKV_GATE_ROWS, _NANO_GDP_OUT_COLS)
 
@@ -628,6 +684,22 @@ class Mistral5Parameters(RecipeParameters):
             "(~792 MiB or ~1.46 GiB / world_size on Flash)"
         ),
     )
+    draft_vocab_size: int | None = param(
+        None,
+        flag="--draft-vocab-size",
+        metavar="TOKENS",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="full vocabulary",
+        help=(
+            "restrict single-GPU MTP draft-head proposals to a deterministic byte-complete Tekken BPE "
+            "shortlist of TOKENS entries (multiple of 128 in [1280, 262144)); full-vocabulary target "
+            "verification is unchanged"
+        ),
+        status_label=lambda v: f"draft vocab {v}" if v is not None else None,
+    )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
@@ -646,6 +718,18 @@ class Mistral5Parameters(RecipeParameters):
         ),
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    host_mapped_weights: str = param(
+        "auto",
+        choices=("auto", "on", "off"),
+        flag="--host-mapped-weights",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help=(
+            "place replicated input embeddings, HF/EXL3 lm_head, and 2D Pixtral vision weights in pinned "
+            "host-mapped memory ('auto' enables host mapping on <=36 GiB discrete GPUs for EXL3 and "
+            "--offload-only tiered offload)"
+        ),
+        status_label=lambda v: None if v == "auto" else f"host-mapped weights ({v})",
+    )
     tiered_moe_offload: TieredMoeOffloadParameters = _Mistral5OffloadParameters(
         # Resolved dynamically per checkpoint in _Mistral5OffloadParameters.adjust_weights_bytes.
         offloaded_expert_bytes=0,
@@ -656,6 +740,10 @@ class Mistral5Parameters(RecipeParameters):
     localspark: LocalSparkParameters = LocalSparkParameters()
 
     def __post_init__(self) -> None:
+        if self.host_mapped_weights not in ("auto", "on", "off"):
+            raise ValueError(
+                f"host_mapped_weights must be 'auto', 'on', or 'off', got {self.host_mapped_weights!r}"
+            )
         if type(self.mixed_prefill) is MixedPrefillParameters:
             object.__setattr__(
                 self,
@@ -666,17 +754,78 @@ class Mistral5Parameters(RecipeParameters):
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
         ):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
+        if self.draft_vocab_size is not None and (
+            type(self.draft_vocab_size) is not int
+            or not (1280 <= self.draft_vocab_size < _VOCAB_SIZE)
+            or self.draft_vocab_size % 128 != 0
+        ):
+            raise ValueError(
+                f"draft_vocab_size must be None or a multiple of 128 in [1280, {_VOCAB_SIZE}), "
+                f"got {self.draft_vocab_size!r}"
+            )
 
-    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+    def filter_world_sizes(
+        self, world_sizes: tuple[int, ...], context: ParameterContext
+    ) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
             is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
             if not is_sm103:
                 sizes = tuple(size for size in sizes if size not in (1, 2))
+        if self.draft_vocab_size is not None:
+            sizes = tuple(size for size in sizes if size == 1)
+        if _is_exl3_checkpoint(context.checkpoint):
+            est = getattr(context.checkpoint, "exl3_estimate", None)
+            inter = _NANO_EXPERT_HIDDEN_DIM if est is None else est.config.moe.expert_hidden_dim
+            sizes = tuple(size for size in sizes if inter % (size * 128) == 0)
+            if context.gpus:
+                eligible = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+                if not eligible:
+                    raise UsageError(
+                        "Mistral 5 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if len(eligible) < len(context.gpus):
+                    sizes = tuple(size for size in sizes if size <= len(eligible))
         return sizes
+
+    @staticmethod
+    def _is_single_gpu_probe(gpus: Sequence[Any]) -> bool:
+        """Return whether ``gpus`` is Ignition auto-selection probing one device."""
+        return bool(gpus) and (
+            len(gpus) == 1
+            or (
+                all(hasattr(gpu, "index") for gpu in gpus)
+                and len({gpu.index for gpu in gpus}) == 1
+            )
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if _is_exl3_checkpoint(context.checkpoint):
+            if (
+                context.gpus
+                and any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
+                raise UsageError(
+                    "Mistral 5 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                )
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for Mistral 5 EXL3 checkpoints")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError(
+                    "--offload-extents-dir is not supported for Mistral 5 EXL3 checkpoints"
+                )
+            if self.localspark.mtp_overlay is not None:
+                raise UsageError(
+                    "--mtp-overlay is not supported for Mistral 5 EXL3 checkpoints"
+                )
+            if self.lm_head_quantization.lm_head_quantization is not None:
+                raise UsageError(
+                    "--lm-head-quantization is not supported for Mistral 5 EXL3 checkpoints"
+                )
+        if self.draft_vocab_size is not None and context.world_size is not None and context.world_size != 1:
+            raise UsageError("--draft-vocab-size is supported only for single-GPU (TP1) preparation")
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
@@ -752,20 +901,69 @@ class Mistral5Parameters(RecipeParameters):
         return entries
 
     def uses_low_vram_host_mapped_weights(self, context: ParameterContext) -> bool:
-        if not self.tiered_moe_offload.enabled:
-            return False
-        if not self.tiered_moe_offload.offload_only and getattr(context, "command", None) == "export":
-            return False
-        return _is_low_vram_discrete_gpus(context.gpus)
+        return resolve_host_mapped_weights(
+            self.host_mapped_weights,
+            is_exl3=_is_exl3_checkpoint(context.checkpoint),
+            tiered_enabled=self.tiered_moe_offload.enabled,
+            offload_only=self.tiered_moe_offload.offload_only,
+            is_low_vram_discrete=_is_low_vram_discrete_gpus(context.gpus),
+            unified_offload_export=(
+                self.tiered_moe_offload.enabled
+                and not self.tiered_moe_offload.offload_only
+                and getattr(context, "command", None) == "export"
+            ),
+        )
+
+    def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
+        headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
+        if _is_exl3_checkpoint(context.checkpoint):
+            if context.gpus and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                return max(headroom_bytes, max(gpu.free_bytes for gpu in context.gpus) + 1)
+            if context.world_size in (1, 2) and _is_low_vram_discrete_gpus(context.gpus):
+                cap = (
+                    256 << 20
+                    if (context.gpus and min(gpu.total_bytes for gpu in context.gpus) <= (18 << 30))
+                    else (512 << 20)
+                )
+                return min(headroom_bytes, cap)
+        return headroom_bytes
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
+        if exl3_estimate is not None and context.world_size is not None:
+            has_mtp = self.speculation is not None and self.speculation.draft_tokens > 0
+            try:
+                rank_bytes = exl3_estimate.rank_weights_bytes(
+                    context.world_size,
+                    include_mtp=has_mtp,
+                    include_mtp_indexer=(self.localspark.mtp_local_window is None),
+                    gdp_quantization=self.gdp_quantization.gdp_quantization,
+                    draft_head_quantization=(
+                        None if not has_mtp else self.draft_quantization.draft_head_quantization
+                    ),
+                    draft_vocab_size=None if not has_mtp else self.draft_vocab_size,
+                )
+            except ValueError as exc:
+                raise UsageError(str(exc)) from exc
+            if self.uses_low_vram_host_mapped_weights(context):
+                vocab_rows = exl3_estimate.config.vocab_size + (
+                    exl3_estimate.config.vocab_size // context.world_size
+                )
+                host_bytes = vocab_rows * exl3_estimate.config.dim * 2
+                rank_bytes = max(0, rank_bytes - host_bytes)
+            return rank_bytes
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         is_flash = _is_flash_checkpoint(context.checkpoint)
         hidden_size = _FLASH_HIDDEN_SIZE if is_flash else _NANO_HIDDEN_SIZE
         spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
         fmt = self.draft_quantization.draft_head_quantization
-        if fmt is not None and spec_active and context.world_size is not None:
-            weights_bytes += _draft_head_bytes(fmt, context.world_size, hidden_size=hidden_size)
+        if (fmt is not None or self.draft_vocab_size is not None) and spec_active and context.world_size is not None:
+            weights_bytes += _draft_head_bytes(
+                fmt,
+                context.world_size,
+                hidden_size=hidden_size,
+                draft_vocab_size=self.draft_vocab_size,
+            )
         if (
             self.gdp_quantization.gdp_quantization == "mxfp8"
             and context.world_size is not None
@@ -798,15 +996,26 @@ class Mistral5Parameters(RecipeParameters):
             # 2D+ PixtralVisionWeights (~760 MiB) are host-mapped; ~254 KiB of 1D vision norms remain resident in VRAM.
             costs = replace(costs, vision_bytes=0)
         costs = super().adjust_rank_costs(costs, context)
+        if _is_exl3_checkpoint(context.checkpoint) and context.world_size in (1, 2):
+            graph_cap = (
+                512 << 20
+                if (context.gpus and min(gpu.total_bytes for gpu in context.gpus) <= (18 << 30))
+                else (2 << 30)
+            )
+            costs = replace(costs, graph_bytes=min(costs.graph_bytes, graph_cap))
         spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
         if not spec_active:
             return costs
         state_row_bytes = costs.state_row_bytes
         page_bytes = costs.page_bytes
         if self.localspark.mtp_local_window is not None:
-            page_bytes = (
-                _FLASH_PLAIN_PAGE_BYTES if _is_flash_checkpoint(context.checkpoint) else _NANO_PLAIN_PAGE_BYTES
+            est = getattr(context.checkpoint, "exl3_estimate", None)
+            is_flash_arch = (
+                (est.config.dim >= _FLASH_HIDDEN_SIZE)
+                if est is not None
+                else _is_flash_checkpoint(context.checkpoint)
             )
+            page_bytes = _FLASH_PLAIN_PAGE_BYTES if is_flash_arch else _NANO_PLAIN_PAGE_BYTES
             state_row_bytes += (
                 -_MTP_TRAILING_PAGES_ROW_BYTES
                 + _local_mtp_ring_row_bytes(self.localspark.mtp_local_window)
@@ -833,6 +1042,25 @@ def prepare(
 
     if plan.world_size not in (1, 2, 4, 8):
         raise ValueError("Mistral 5 preparation requires one, two, four, or eight GPUs")
+    is_exl3 = _is_exl3_checkpoint(getattr(plan, "checkpoint", None))
+    if not is_exl3:
+        cfg_file = Path(snapshot) / "config.json"
+        if cfg_file.is_file():
+            import json
+            from .exl3 import is_exl3_quantization
+
+            is_exl3 = is_exl3_quantization(
+                json.loads(cfg_file.read_text(encoding="utf-8")).get("quantization_config")
+            )
+    plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
+    if is_exl3 and any(gpu.capability == (10, 3) for gpu in plan_gpus):
+        raise UsageError(
+            "Mistral 5 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+        )
+    if is_exl3 and plan.parameters.tiered_moe_offload.enabled:
+        raise UsageError("--enable-offload is not supported for Mistral 5 EXL3 checkpoints")
+    if is_exl3 and plan.parameters.lm_head_quantization.lm_head_quantization is not None:
+        raise UsageError("--lm-head-quantization is not supported for Mistral 5 EXL3 checkpoints")
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Mistral 5 preparation does not use a multi-host rendezvous")
     prep_kwargs = common_preparation_kwargs(
@@ -843,15 +1071,21 @@ def prepare(
     )
     if plan.parameters.tiered_moe_offload.enabled:
         import json
-        from pathlib import Path
+
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         dim: int | None = None
         params_path = Path(snapshot) / "params.json"
+        if not params_path.is_file():
+            params_path = Path(snapshot) / "config.json"
         if params_path.is_file():
             raw_cfg = json.loads(params_path.read_text(encoding="utf-8"))
             if "dim" in raw_cfg:
                 dim = int(raw_cfg["dim"])
+            elif "hidden_size" in raw_cfg:
+                dim = int(raw_cfg["hidden_size"])
+            elif isinstance(raw_cfg.get("text_config"), dict) and "hidden_size" in raw_cfg["text_config"]:
+                dim = int(raw_cfg["text_config"]["hidden_size"])
         model_tag = tiered_model_tag(dim=dim, checkpoint=plan.checkpoint)
         resolved_offload = TieredMoeAttachment.resolve_parameters(
             plan.parameters.tiered_moe_offload,
@@ -864,6 +1098,7 @@ def prepare(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
+        is_exl3=is_exl3,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
@@ -880,6 +1115,48 @@ def prepare(
     )
 
 
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    import json
+
+    from .exl3 import estimate_mistral5_exl3_bytes, is_exl3_quantization
+
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    if not is_exl3_quantization(raw.get("quantization_config")):
+        return None
+    estimate = estimate_mistral5_exl3_bytes(metadata, raw)
+    is_flash = estimate.config.dim >= _FLASH_HIDDEN_SIZE
+    src_ranks = _FLASH_RANKS if is_flash else RECIPE.ranks
+    src_plain = _FLASH_PLAIN_RANKS if is_flash else RECIPE.plain_ranks
+    exl3_ranks = MappingProxyType(
+        {
+            w: (replace(c, graph_bytes=min(c.graph_bytes, 2 << 30)) if w in (1, 2) else c)
+            for w, c in src_ranks.items()
+        }
+    )
+    exl3_plain = MappingProxyType(
+        {
+            w: (replace(c, graph_bytes=min(c.graph_bytes, 2 << 30)) if w in (1, 2) else c)
+            for w, c in src_plain.items()
+        }
+    )
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    base_fields.update(
+        served_model_name=_FLASH_SERVED_NAME if is_flash else _NANO_SERVED_NAME,
+        device_bytes=estimate.device_bytes,
+        draft_bytes=estimate.draft_bytes,
+        ranks=exl3_ranks,
+        plain_ranks=exl3_plain,
+    )
+    return Mistral5Exl3Checkpoint(
+        **base_fields,
+        exl3_codebook=str(raw["quantization_config"]["codebook"]).strip().lower(),
+        exl3_estimate=estimate,
+    )
+
+
 def usage(prepared):
     report = prepared.memory_report
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
@@ -890,6 +1167,7 @@ RECIPE = Recipe(
     served_model_name=_NANO_SERVED_NAME,
     prepare=prepare,
     usage=usage,
+    inspect_replacement=_inspect_exl3_replacement,
     # Sampling defaults verified against the model cards:
     # https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
     # https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview
@@ -904,9 +1182,9 @@ RECIPE = Recipe(
         frequency_penalty=0.0,
     ),
     checkpoints=(
-        _nano_checkpoint("nemochonk-nano"),
+        _nano_checkpoint("nemochonk-nano", architecture="NemoChonkForConditionalGeneration"),
         _nano_checkpoint("mistral5"),
-        _flash_checkpoint("nemochonk-flash"),
+        _flash_checkpoint("nemochonk-flash", architecture="NemoChonkForConditionalGeneration"),
         _flash_checkpoint("mistral5-flash"),
     ),
     context=1_048_576,
@@ -944,6 +1222,7 @@ __all__ = [
     "GDPQuantizationParameters",
     "LMHeadQuantizationParameters",
     "LocalSparkParameters",
+    "Mistral5Exl3Checkpoint",
     "Mistral5Parameters",
     "RECIPE",
     "prepare",

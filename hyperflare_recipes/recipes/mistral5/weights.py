@@ -36,7 +36,6 @@ from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_copy,
     persistent_empty,
-    persistent_zeros,
 )
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -64,6 +63,8 @@ _VISION_PREFIXES = (
     "pre_mm_projector_norm.",
     "vision_language_adapter.",
     "mm_embeddings.",
+    "model.vision_tower.",
+    "model.multi_modal_projector.",
 )
 
 
@@ -105,18 +106,24 @@ def inspect_mistral5_checkpoint(snapshot: str | Path) -> Mistral5Checkpoint:
             shards = []
             for shard in shard_names:
                 record, entries = _read_header(snapshot_path / shard, shard)
-                for name in entries:
+                if config.is_hf_layout and index_name == "model.safetensors.index.json":
+                    active_entries = {
+                        name: entry for name, entry in entries.items() if weight_map.get(name) == shard
+                    }
+                else:
+                    active_entries = entries
+                for name in active_entries:
                     if name in tensors:
                         raise CheckpointError(f"duplicate tensor across shards: {name}")
                     if weight_map.get(name) != shard:
                         raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
-                tensors.update(entries)
+                tensors.update(active_entries)
                 shards.append(record)
             missing = weight_map.keys() - tensors.keys()
             if missing:
                 raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
             total = sum(tensor.nbytes for tensor in tensors.values())
-            if declared is not None and declared < total:
+            if not config.is_hf_layout and declared is not None and declared < total:
                 raise CheckpointError(f"{index_name}: total_size {declared} is smaller than payload bytes {total}")
             return Mistral5Checkpoint(
                 snapshot=snapshot_path,
@@ -148,6 +155,12 @@ def validate_checkpoint_inventory(
     include_vision: bool = True,
 ) -> dict[str, int]:
     """Verify every checkpoint tensor matches the expected name, dtype, and shape schema."""
+    if manifest.config.is_hf_layout:
+        from .exl3 import validate_hf_checkpoint_inventory
+
+        return validate_hf_checkpoint_inventory(
+            manifest, include_mtp=include_mtp, include_vision=include_vision
+        )
     expected = manifest.config.expected_checkpoint_tensors(
         include_mtp=include_mtp, include_vision=include_vision
     )
@@ -324,6 +337,7 @@ class RoutedMXFP4Weights:
     "routed_expert_norm",
     "routed_expert_up_proj",
     "experts",
+    "expert_trellis",
     "shared_experts",
 ))
 @dataclass(frozen=True)
@@ -339,6 +353,7 @@ class LatentMoEWeights:
     routed_expert_up_proj: MXFP8LinearWeight | torch.Tensor
     experts: PreparedExperts | RoutedMXFP4Weights | OffloadedLayerScales
     shared_experts: UngatedMLPWeights
+    expert_trellis: object | None = None
 
 
 @weight_container(("attention_norm", "attention_connection", "mixer", "ffn_norm", "ffn_connection", "ffn"))
@@ -365,6 +380,7 @@ class BlockWeights:
     "ffn_norm",
     "ffn",
     "draft_head",
+    "draft_vocab_ids",
     "global_kv_tap",
 ))
 @dataclass(frozen=True)
@@ -379,8 +395,10 @@ class MTPWeights:
     attention: SparseMQAWeights
     ffn_norm: torch.Tensor
     ffn: LatentMoEWeights | UngatedMLPWeights
-    # Optional quantized proposal vocabulary head; None reuses target BF16 lm_head.
+    # Optional quantized or shortlisted proposal vocabulary head; None reuses target BF16 lm_head.
     draft_head: object | None = None
+    # Optional sorted int64 token-ID map of shape (K,) when --draft-vocab-size shortlists proposals.
+    draft_vocab_ids: torch.Tensor | None = None
     # Optional LocalSpark GlobalKVTap 7-tensor read-only cross-attention bridge.
     global_kv_tap: GlobalKVTapWeights | None = None
 
@@ -406,6 +424,74 @@ def _quantize_draft_head(
     if fmt == "mxfp8":
         return mxfp8_draft_head(lm_head)
     raise ValueError(f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {fmt!r}")
+
+
+def _build_shortlisted_mtp_draft_head(
+    lm_head: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor | None,
+    snapshot: Path,
+    shard: TensorParallelShard,
+    full_vocab_size: int,
+    draft_head_quantization: str | None,
+    draft_vocab_size: int,
+) -> tuple[object, torch.Tensor]:
+    if shard.world_size != 1:
+        raise ValueError("--draft-vocab-size requires world_size == 1")
+    from .tokenizer import build_draft_vocab_shortlist
+
+    short_list = build_draft_vocab_shortlist(
+        snapshot,
+        draft_vocab_size,
+        full_vocab_size=full_vocab_size,
+    )
+    tmp_ids = torch.tensor(short_list, dtype=torch.int64, device=lm_head.device).contiguous()
+    short_ids = persistent_copy(tmp_ids)
+    del tmp_ids
+    record_numeric_tensor(short_ids)
+    sliced_head = lm_head.index_select(0, short_ids)
+    if draft_head_quantization is not None:
+        draft_head: object = _quantize_draft_head(
+            sliced_head,
+            draft_head_quantization,
+            norm_weight=norm_weight,
+        )
+    else:
+        draft_head = persistent_copy(sliced_head.contiguous())
+        record_numeric_tensor(draft_head)
+    del sliced_head
+    return draft_head, short_ids
+
+
+def _attach_mtp_draft_head(
+    mtp: MTPWeights,
+    lm_head: torch.Tensor,
+    *,
+    snapshot: Path,
+    shard: TensorParallelShard,
+    full_vocab_size: int,
+    draft_head_quantization: str | None,
+    draft_vocab_size: int | None,
+) -> MTPWeights:
+    if draft_vocab_size is None:
+        return replace(
+            mtp,
+            draft_head=_quantize_draft_head(
+                lm_head,
+                draft_head_quantization,
+                norm_weight=mtp.norm,
+            ),
+        )
+    draft_head, short_ids = _build_shortlisted_mtp_draft_head(
+        lm_head,
+        norm_weight=mtp.norm,
+        snapshot=snapshot,
+        shard=shard,
+        full_vocab_size=full_vocab_size,
+        draft_head_quantization=draft_head_quantization,
+        draft_vocab_size=draft_vocab_size,
+    )
+    return replace(mtp, draft_head=draft_head, draft_vocab_ids=short_ids)
 
 
 class HostWeightRegion(Protocol):
@@ -446,6 +532,7 @@ class Mistral5Weights:
         include_mtp: bool = True,
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
+        draft_vocab_size: int | None = None,
         gdp_quantization: str | None = None,
         lm_head_quantization: str | None = None,
         expert_scale_compression: str | None = None,
@@ -479,6 +566,44 @@ class Mistral5Weights:
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
+        if draft_vocab_size is not None:
+            if not load_mtp:
+                raise ValueError("draft_vocab_size requires include_mtp=True and an MTP-enabled config")
+            if shard.world_size != 1:
+                raise ValueError("draft_vocab_size requires world_size == 1")
+            if (
+                type(draft_vocab_size) is not int
+                or not (128 <= draft_vocab_size < manifest.config.vocab_size)
+                or draft_vocab_size % 128 != 0
+            ):
+                raise ValueError(
+                    f"draft_vocab_size must be a multiple of 128 in [128, {manifest.config.vocab_size}), "
+                    f"got {draft_vocab_size!r}"
+                )
+        if getattr(manifest.config, "is_hf_layout", False):
+            if lm_head_quantization is not None:
+                raise ValueError(
+                    "lm_head_quantization is not supported for HF/EXL3 Mistral 5 checkpoints"
+                )
+            from .exl3 import load_hf_mistral5_weights
+
+            return load_hf_mistral5_weights(
+                manifest,
+                device,
+                shard=shard,
+                include_mtp=include_mtp,
+                prepare_b12x_moe=prepare_b12x_moe,
+                draft_head_quantization=draft_head_quantization,
+                draft_vocab_size=draft_vocab_size,
+                gdp_quantization=gdp_quantization,
+                steering_sidecar=steering_sidecar,
+                tiered_packer=tiered_packer,
+                host_allocator=host_allocator,
+                mtp_overlay=mtp_overlay,
+                load_mtp_indexer=load_mtp_indexer,
+                core_storage=core_storage,
+                progress=progress,
+            )
         before = allocated_tensor_bytes(device)
         loader_kwargs = {}
         if expert_scale_compression is not None:
@@ -495,6 +620,7 @@ class Mistral5Weights:
             **loader_kwargs,
         ) as loader:
             draft_head: object | None = None
+            draft_vocab_ids: torch.Tensor | None = None
             with transient_storage_context(core_storage):
                 embedding = loader.load_embeddings()
                 readout_logit, norm = loader.load_readout()
@@ -502,7 +628,23 @@ class Mistral5Weights:
                     from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
 
                     raw_lm_head = loader.load_lm_head(temporary=True)
-                    if load_mtp and draft_head_quantization is not None:
+                    if load_mtp and draft_vocab_size is not None:
+                        mtp_norm = (
+                            loader.load_tensor("mtp_norm.weight", temporary=True)
+                            if draft_head_quantization is not None
+                            else None
+                        )
+                        draft_head, draft_vocab_ids = _build_shortlisted_mtp_draft_head(
+                            raw_lm_head,
+                            norm_weight=mtp_norm,
+                            snapshot=manifest.snapshot,
+                            shard=shard,
+                            full_vocab_size=manifest.config.vocab_size,
+                            draft_head_quantization=draft_head_quantization,
+                            draft_vocab_size=draft_vocab_size,
+                        )
+                        del mtp_norm
+                    elif load_mtp and draft_head_quantization is not None:
                         mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
                         draft_head = _quantize_draft_head(
                             raw_lm_head,
@@ -559,17 +701,31 @@ class Mistral5Weights:
                         moe_layer_idx=moe_layer_idx if (tiered_packer is not None and manifest.config.mtp is not None and manifest.config.mtp.is_moe) else None,
                         load_indexer=load_mtp_indexer,
                     )
-                    if draft_head_quantization is not None:
+                    if draft_vocab_ids is not None:
                         mtp = replace(
                             mtp,
-                            draft_head=(
-                                draft_head
-                                if draft_head is not None
-                                else _quantize_draft_head(
-                                    lm_head,
-                                    draft_head_quantization,
-                                    norm_weight=mtp.norm,
-                                )
+                            draft_head=draft_head,
+                            draft_vocab_ids=draft_vocab_ids,
+                        )
+                    elif draft_head is not None:
+                        mtp = replace(mtp, draft_head=draft_head)
+                    elif draft_vocab_size is not None:
+                        mtp = _attach_mtp_draft_head(
+                            mtp,
+                            lm_head,
+                            snapshot=manifest.snapshot,
+                            shard=shard,
+                            full_vocab_size=manifest.config.vocab_size,
+                            draft_head_quantization=draft_head_quantization,
+                            draft_vocab_size=draft_vocab_size,
+                        )
+                    elif draft_head_quantization is not None:
+                        mtp = replace(
+                            mtp,
+                            draft_head=_quantize_draft_head(
+                                lm_head,
+                                draft_head_quantization,
+                                norm_weight=mtp.norm,
                             ),
                         )
             else:

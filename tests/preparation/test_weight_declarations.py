@@ -906,3 +906,40 @@ def test_qwen_moe_packed_router_and_gate_weight_declaration():
     ):
         entry = by_name[key]
         assert base <= entry['address'] and entry['address'] + entry['extent'] <= end
+
+def test_trellis_projection_and_mixed_rotation_containers_declared() -> None:
+    import hyperflare_recipes.components.weights  # noqa: F401 — triggers declare_container_fields
+
+    MixedRot = type(
+        "MixedTrellisRotations",
+        (),
+        {"__module__": "b12x.moe._shared.kernels.w4a16.mixed_trellis"},
+    )
+    ProjTrellis = type(
+        "PreparedProjectionTrellisWeights",
+        (),
+        {"__module__": "b12x.moe.fused_moe.trellis"},
+    )
+
+    rot = MixedRot()
+    rot.intermediate = torch.zeros(4)
+    rot.gate_suh = torch.zeros(2)
+    rot.up_suh = None
+    rot.down_svh = torch.zeros(2)
+    rot.untracked_scratch = torch.zeros(2)
+
+    proj = ProjTrellis()
+    proj.global_to_combined = torch.zeros(4, dtype=torch.int32)
+    proj.descriptor_map = torch.zeros(4, dtype=torch.int32)
+    proj.rotations = rot
+    proj.untracked_extra = torch.zeros(2)
+
+    model = Model(torch.zeros(4, 2), torch.zeros(4, 2), (), 0, projections={"moe": proj})
+    views = list(declared_views(declare_weights(model, components=("embedding", "head", "projections"))))
+    names = {name for name, *_ in views}
+    assert "weights.projections['moe'].global_to_combined" in names
+    assert "weights.projections['moe'].descriptor_map" in names
+    assert "weights.projections['moe'].rotations.intermediate" in names
+    assert "weights.projections['moe'].rotations.gate_suh" in names
+    assert "weights.projections['moe'].rotations.down_svh" in names
+    assert not any("untracked" in n for n in names)

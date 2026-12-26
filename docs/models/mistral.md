@@ -14,7 +14,11 @@
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
     tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload or
     on SM103, TP4, or TP8).
-  Both variants share a 1,048,576-token context, 64-token logical pages on TP1
+  Aliases `nemochonk-nano` and `nemochonk-flash` declare architecture
+  `NemoChonkForConditionalGeneration` (matching Hugging Face and EXL3
+  `config.json` snapshots), while `mistral5` and `mistral5-flash` declare
+  `Mistral5ForConditionalGeneration` (matching consolidated snapshots). Both
+  variants share a 1,048,576-token context, 64-token logical pages on TP1
   (`128` on TP2 / `256` on TP4 / `512` on TP8 with DCP), and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from their model cards. Default preparation targets concurrency 8
@@ -57,34 +61,35 @@
   Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). Passing
   `--lm-head-quantization bf12` (SM120/SM121 only; qualified on single-host
   SM120 `nemochonk-nano` at TP1 and TP2; `nemochonk-flash` and SM121 remain
-  unqualified) losslessly packs the BF16
-  `lm_head` into b12x BF12 + CSR storage at load time (preserving exact BF16
-  weight values while reducing resident `lm_head` storage by ~380 MiB /
-  `world_size` on Nano). In default `auto` activation mode on SM120, dense MXFP8
-  projections across the backbone and MTP drafter use A16 kernels below 29
-  tokens and quantized MXFP8 activations at or above 29 tokens (or for all batch
-  sizes when `--native-dense-activations` is passed); wide-residual FFN
-  transitions omit redundant BF16 normalized writes whenever fused MXFP8
-  activations are emitted, while Sparse MQA transitions retain BF16 inputs for
-  the DSA indexer. Passing `--gdp-quantization mxfp8` dynamically quantizes the
-  GDP `wqkv_gate` and `wo` projections to packed MXFP8 at load time on
-  topologies with 128-aligned per-rank GDP dimensions (TP1/TP2/TP4 on Nano and
-  TP1/TP2/TP4 on Flash; rejected at TP8 where per-rank `wo` columns are not
-  128-aligned), keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and
-  `o_norm` in native BF16/FP32, using the same 29-token `auto` A16/quantized
-  cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
-  gated intermediates when fused MXFP8 activations are active.
+  unqualified) losslessly packs the BF16 `lm_head` into b12x BF12 + CSR
+  storage at load time (preserving exact BF16 weight values while reducing
+  resident `lm_head` storage by ~380 MiB / `world_size` on Nano). In default
+  `auto` activation mode, dense MXFP8 projections across the backbone and MTP
+  drafter use A16 kernels below 29 tokens on SM120 (below 10 tokens on SM121)
+  and quantized MXFP8 activations at or above 29 tokens on SM120 (at or above
+  10 tokens on SM121, or for all batch sizes when
+  `--native-dense-activations` is passed); wide-residual FFN transitions omit
+  redundant BF16 normalized writes whenever fused MXFP8 activations are emitted,
+  while Sparse MQA transitions retain BF16 inputs for the DSA indexer. Passing
+  `--gdp-quantization mxfp8` dynamically quantizes the GDP `wqkv_gate` and `wo`
+  projections to packed MXFP8 at load time on topologies with 128-aligned
+  per-rank GDP dimensions (TP1/TP2/TP4 on Nano and TP1/TP2/TP4 on Flash;
+  rejected at TP8 where per-rank `wo` columns are not 128-aligned), keeping
+  `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and `o_norm` in native
+  BF16/FP32, using the same 29-token (SM120) / 10-token (SM121) `auto`
+  A16/quantized cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without
+  storing BF16 gated intermediates when fused MXFP8 activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
   all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
-  SMs during decode/verify) and registering each concurrent collective/expert
-  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
-  speculative verify (`batch * width < 16`) serialize routed experts on the
-  main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
-  while decode and larger verify batches (`batch * width >= 16`) retain
-  side-stream overlap with `max(4, sm_count // 4)` SMs reserved for the paired
-  mixer. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
+  SMs during decode/verify on SM120, or `collective_sms` alone on SM121) and
+  registering each concurrent collective/expert pair with the shared MoE
+  workspace. On `TP1`, prefill and tiny-batch speculative verify
+  (`batch * width < 16`) serialize routed experts on the main stream (avoiding
+  CTA/L2 contention and a prefill-sized MoE workspace), while decode and larger
+  verify batches (`batch * width >= 16`) retain side-stream overlap with
+  `max(4, sm_count // 4)` SMs reserved on SM120 and `0` SMs reserved on SM121. During prefill (`tokens >= 256`), Sparse MQA overlaps KV cache writes
   and query packing on a dedicated `"mistral5-mqa-kv"` side stream with the DSA
   indexer. Pass `--no-stream-overlap` to serialize routed experts on the main
   stream everywhere. On single-host tensor-parallel topologies, prefill
@@ -185,15 +190,32 @@
   latent projection, the concurrent mixer, and the shared expert. Copy-engine
   peer DMA prefill all-reduce is disabled whenever `AsyncTransfer` is active,
   routing prefill reductions through the SM `AllReduce` channel.
+- **ExLlamaV3 (`EXL3`) `mul1` routed-expert checkpoints and host-mapped weights:**
+  `Recipe.inspect_replacement` detects `quantization_config.quant_method == "exl3"`
+  (`codebook="mul1"`) checkpoints, inspecting per-expert `.trellis` shards
+  directly for exact per-rank byte accounting without eager BF16 allocation and
+  supporting uniform or per-expert mixed bitwidths (`1.5–6.0 bpw`, up to four
+  bitwidth tiers per MoE layer) through `b12x` ungated `clamped_relu2`
+  (`limit=16.0`) `PreparedProjectionTrellisWeights` without routed-expert
+  requantization (while non-expert EXL3 dense, GDP, shared-expert, MTP, and
+  Pixtral vision projections dequantize to MXFP8 or BF16 at load time),
+  alongside BF16 or EXL3 `mul1` MTP drafter projections. Passing
+  `--host-mapped-weights {auto,on,off}` (`auto` enables host mapping on discrete
+  GPUs with at most 36 GiB VRAM for EXL3 and `--offload-only` tiered offload;
+  `on` enables it unconditionally; `off` keeps tensors in VRAM) places
+  replicated input embeddings, HF/EXL3 `lm_head` weights (native consolidated
+  `output.weight` remains in VRAM), and 2D+ `PixtralVisionWeights` tensors in
+  pinned host-mapped memory and subtracts them from resident GPU weight sizing.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,
-  `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
-  `--lm-head-quantization {bf12}`,
+  `--draft-head-quantization {nvfp4,mxfp8}`, `--draft-vocab-size TOKENS`,
+  `--gdp-quantization {mxfp8}`, `--lm-head-quantization {bf12}`,
   `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
   `--offload-extents-dir`, `--offload-max-concurrency`,
+  `--host-mapped-weights {auto,on,off}`,
   `--steering-sidecar PATH` (see [Runtime steering](#runtime-steering)), plus
   standard vision and speculation flags (`--language-model-only`,
   `--image-concurrency`, `--no-mtp`, `--mtp-draft-tokens`,
@@ -215,8 +237,10 @@
   (`vocabulary_parallel`, DCP `world=2`, and `stream_overlap`); TP > 1 live
   `flare run` `--mixed-prefill` serving, Nano TP4, Nano TP2 offload, Flash TP8,
   cross-node RoCE TP, and
-  SM103/SM121 resident and offload execution are declared but unqualified
-  (tracked in [`docs/TODO.txt`](../TODO.txt)).
+  native MXFP4 SM103/SM121 resident and offload execution remain declared but
+  unqualified (tracked in [`docs/TODO.txt`](../TODO.txt); EXL3 `mul1` SM121 TP1
+  and Dual-Spark RoCE TP2 were exercised with `flashinfer#644` and
+  `hyperflare-inference#1302`).
 
 ## LocalSpark MTP
 

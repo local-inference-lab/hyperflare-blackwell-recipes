@@ -1163,26 +1163,34 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
 
 
 @pytest.mark.parametrize(
-    ("stream_overlap", "mode", "device_type", "sm_count", "collective_sms", "expected"),
+    ("stream_overlap", "mode", "device_type", "sm_count", "capability", "collective_sms", "expected"),
     [
-        (False, "decode", "cuda", 188, 0, 0),
-        (True, "prefill", "cuda", 188, 2, 2),
-        (True, "decode", "cpu", 188, 0, 0),
-        (True, "decode", "cuda", 188, 0, 47),
-        (True, "decode", "cuda", 48, 0, 12),
-        (True, "decode", "cuda", 12, 0, 4),
-        (True, "decode", "cuda", 48, 16, 16),
+        (False, "decode", "cuda", 188, None, 0, 0),
+        (True, "prefill", "cuda", 188, None, 2, 2),
+        (True, "decode", "cpu", 188, None, 0, 0),
+        (True, "decode", "cuda", 188, None, 0, 47),
+        (True, "decode", "cuda", 48, None, 0, 12),
+        (True, "decode", "cuda", 48, (12, 0), 0, 12),
+        (True, "decode", "cuda", 48, (12, 1), 0, 0),
+        (True, "decode", "cuda", 48, (12, 1), 16, 16),
+        (True, "decode", "cuda", 12, None, 0, 4),
+        (True, "decode", "cuda", 48, None, 16, 16),
     ],
 )
 def test_mistral5_decoder_moe_reserve_sms_policy(
-    monkeypatch, stream_overlap, mode, device_type, sm_count, collective_sms, expected,
+    monkeypatch, stream_overlap, mode, device_type, sm_count, capability, collective_sms, expected,
 ):
     from hyperflare_recipes.recipes.mistral5.decoder import _decoder_moe_reserve_sms
 
+    props = (
+        SimpleNamespace(multi_processor_count=sm_count)
+        if capability is None
+        else SimpleNamespace(multi_processor_count=sm_count, major=capability[0], minor=capability[1])
+    )
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _dev: SimpleNamespace(multi_processor_count=sm_count),
+        lambda _dev: props,
     )
     device = torch.device(device_type, 0) if device_type == "cuda" else torch.device("cpu")
     got = _decoder_moe_reserve_sms(

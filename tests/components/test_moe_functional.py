@@ -393,6 +393,54 @@ def test_record_routed_expert_tensors_resolves_trellis_lut_device(monkeypatch):
     assert recorded == []
 
 
+def test_record_routed_expert_tensors_records_trellis_rotations_tiers_and_skips_meta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import b12x.quantization as b12x_quant
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    monkeypatch.setattr(b12x_quant, "lut_e4m3_direct_table_resident", lambda _dev: None)
+    monkeypatch.setattr(b12x_quant, "lut_e4m3_value_table_resident", lambda _dev: None)
+
+    g2c = torch.arange(4, dtype=torch.int32)
+    dmap = torch.arange(4, dtype=torch.int32)
+    t_gate = torch.ones(4, dtype=torch.float16)
+    meta_up = torch.empty(4, dtype=torch.float16, device="meta")
+    rot_inter = torch.ones(8, dtype=torch.float16)
+    rot_down = torch.ones(4, dtype=torch.float16)
+    t0_w13 = torch.ones(2, dtype=torch.float32)
+    t0_w2 = torch.ones(2, dtype=torch.float32)
+    t1_w2_meta = torch.empty(2, dtype=torch.float32, device="meta")
+
+    rep_val = SimpleNamespace(
+        global_to_combined=g2c,
+        descriptor_map=dmap,
+        trellis=SimpleNamespace(gate_suh=t_gate, up_suh=meta_up),
+        rotations=SimpleNamespace(
+            intermediate=rot_inter,
+            gate_suh=t_gate,
+            up_suh=None,
+            down_svh=rot_down,
+        ),
+        tiers=(
+            SimpleNamespace(w13_global_scale=t0_w13, w2_global_scale=t0_w2),
+            SimpleNamespace(w13_global_scale=None, w2_global_scale=t1_w2_meta),
+        ),
+    )
+    experts = SimpleNamespace(
+        device=torch.device("cpu"),
+        _impl=SimpleNamespace(representation=SimpleNamespace(value=rep_val)),
+    )
+
+    with NumericStorage() as numeric:
+        moe.record_routed_expert_tensors(experts)
+        ranges = numeric.ranges()
+    assert len(ranges) == 7
+    for expected in (g2c, dmap, t_gate, rot_inter, rot_down, t0_w13, t0_w2):
+        ptr = expected.data_ptr()
+        assert any(start <= ptr < end for start, end in ranges)
+
+
 class _FakeOverlapArena(expert_overlap.ScratchArena):
     def __init__(self, stream_handle: int = 1234):
         self._stream_handle = stream_handle

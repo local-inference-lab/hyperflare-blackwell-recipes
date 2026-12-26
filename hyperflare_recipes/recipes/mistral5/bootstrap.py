@@ -27,7 +27,10 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
     prepare_sampling_broadcast,
 )
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from .wide_residual import (
+    is_sm121_device,
+    mistral5_uses_quantized_dense_activation as uses_quantized_dense_activation,
+)
 from hyperflare_recipes.components.head_exchange import create_head_exchange, pack_width
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.grammar_delivery import (
@@ -478,6 +481,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     pages: int | None = None
     minimum_pages: int | None = None
+    is_exl3: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -515,6 +519,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def draft_vocab_size(self) -> int | None:
+        return self.parameters.draft_vocab_size
+
+    @property
     def gdp_quantization(self) -> str | None:
         return self.parameters.gdp_quantization.gdp_quantization
 
@@ -545,7 +553,11 @@ class PreparationConfig(BasePreparationConfig):
             self.parameters.speculation is not None
             and self.parameters.speculation.adaptive
             and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
+            and (
+                self.tiered_moe_offload.enabled
+                or self.is_exl3
+                or any(is_sm121_device(torch.device("cuda", d)) for d in self.devices)
+            )
             and 3 not in base
         ):
             return tuple(sorted((*base, 3)))
@@ -671,6 +683,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(
                 f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
             )
+        if self.is_exl3 and self.lm_head_quantization is not None:
+            raise ValueError(
+                "--lm-head-quantization is not supported for Mistral 5 EXL3 checkpoints"
+            )
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError(
                 f"expert_scale_compression must be None or 'csf', got {self.expert_scale_compression!r}"
@@ -689,6 +705,11 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
+        if self.draft_vocab_size is not None:
+            if not self.mtp:
+                raise ValueError("--draft-vocab-size requires enabled MTP speculation with positive draft depth")
+            if len(self.devices) != 1:
+                raise ValueError("--draft-vocab-size is supported only for single-GPU (TP1) preparation")
         if self.mtp_overlay is not None:
             if not self.mtp:
                 raise ValueError("--mtp-overlay requires enabled MTP speculation with positive draft depth")
@@ -2776,6 +2797,7 @@ def _preparation_identities(
     *,
     steering_sidecar_sha256: str | None = None,
     tiered_identity: dict[str, str] | None = None,
+    host_mapped_weights: bool = False,
     has_global_kv_tap: bool | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
@@ -2797,6 +2819,8 @@ def _preparation_identities(
         forward_namespace["expert_scale_compression"] = config.expert_scale_compression
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+    if config.draft_vocab_size is not None:
+        forward_namespace["draft_vocab_size"] = config.draft_vocab_size
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
@@ -2804,6 +2828,8 @@ def _preparation_identities(
         forward_namespace["packed_prefill"] = True
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if host_mapped_weights:
+        forward_namespace["host_mapped_weights"] = True
     if tiered_identity:
         forward_namespace.update(tiered_identity)
     gkv_active = (
@@ -2993,6 +3019,8 @@ def prepare_rank(
 
     cleanup = _RankCleanup(device)
     try:
+        from .recipe import resolve_host_mapped_weights
+
         is_low_vram_discrete = _is_low_vram_discrete_gpu(device)
         tiered = _configure_tiered_moe(
             config,
@@ -3003,11 +3031,21 @@ def prepare_rank(
         )
         cleanup.tiered = tiered
 
-        host_weight_allocator = (
-            core_storage.host_allocate
-            if (tiered.enabled and core_storage is not None and is_low_vram_discrete)
-            else None
+        host_mapped_mode = getattr(config.parameters, "host_mapped_weights", "auto")
+        use_host_mapped_weights = resolve_host_mapped_weights(
+            host_mapped_mode,
+            is_exl3=bool(getattr(model_cfg, "is_exl3", False)),
+            tiered_enabled=tiered.enabled,
+            offload_only=config.tiered_moe_offload.offload_only,
+            is_low_vram_discrete=is_low_vram_discrete,
         )
+        if use_host_mapped_weights and core_storage is None:
+            raise RuntimeError(
+                f"--host-mapped-weights {host_mapped_mode} resolved to host-mapped placement, "
+                "which requires a CoreStorage host allocator during preparation; "
+                "pass --host-mapped-weights off when running without CoreStorage"
+            )
+        host_weight_allocator = core_storage.host_allocate if use_host_mapped_weights else None
 
         with phase(progress, "Load model weights"):
             weights = Mistral5Weights.load(
@@ -3017,6 +3055,7 @@ def prepare_rank(
                 include_mtp=config.mtp,
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
+                draft_vocab_size=config.draft_vocab_size,
                 gdp_quantization=config.gdp_quantization,
                 lm_head_quantization=config.lm_head_quantization,
                 expert_scale_compression=config.expert_scale_compression,
@@ -3072,6 +3111,7 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            host_mapped_weights=use_host_mapped_weights,
         )
     except BaseException:
         cleanup.close()
@@ -3132,6 +3172,7 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    host_mapped_weights: bool = False,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
         has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
@@ -3274,12 +3315,13 @@ def _prepare_rank_body(
 
         dcp_shards = None if context is None else context.shards
         tuning_identity, forward_namespace, identity = _preparation_identities(
-            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            json.loads(((snapshot / "params.json") if (snapshot / "params.json").is_file() else (snapshot / "config.json")).read_text(encoding="utf-8")),
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
             steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
             tiered_identity=tiered.identity_fields(),
+            host_mapped_weights=host_mapped_weights,
             has_global_kv_tap=has_global_kv_tap,
         )
         session = RecordedPreparationSession(

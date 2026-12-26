@@ -91,6 +91,48 @@ def allocate_mxfp8_activation(
     )
 
 
+MISTRAL5_QUANT_MIN_AUTO_ROWS_SM121 = 10
+
+
+def is_sm121_device(device: torch.device | str | None) -> bool:
+    """Return True when ``device`` resolves to a live SM121 CUDA device."""
+    if device is None or not torch.cuda.is_available():
+        return False
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return False
+    idx = 0 if dev.index is None else int(dev.index)
+    if not (0 <= idx < torch.cuda.device_count()):
+        return False
+    return torch.cuda.get_device_capability(idx) == (12, 1)
+
+
+def mistral5_uses_quantized_dense_activation(
+    rows: int,
+    *,
+    activation_mode: str,
+    session,
+    device: torch.device | str | None = None,
+) -> bool:
+    """Return True when Mistral 5 dense MXFP8 execution quantizes activations for ``rows``."""
+    from hyperflare_recipes.components import sm103_projection
+    from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+
+    if (
+        activation_mode == "auto"
+        and not (device is not None and sm103_projection.is_sm103(device))
+        and not bool(getattr(session, "native_dense_activations", False))
+        and is_sm121_device(device)
+    ):
+        return int(rows) >= MISTRAL5_QUANT_MIN_AUTO_ROWS_SM121
+    return uses_quantized_dense_activation(
+        rows,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+
+
 def should_emit_fused_mxfp8(
     tokens: int,
     *,
@@ -98,29 +140,23 @@ def should_emit_fused_mxfp8(
     session=None,
     device: torch.device | str | None = None,
 ) -> bool:
-    """Return whether dense MXFP8 producers should fuse MXFP8 activation quantization.
+    """Return whether Mistral 5 dense MXFP8 producers should fuse MXFP8 activation quantization.
 
-    In ``auto`` mode on SM120/SM121, ``b12x`` selects single-launch BF16-activation
-    A16 kernels below ``SWIGLU_QUANT_MIN_AUTO_ROWS`` (29) without quantizing activations.
-    Gating fused MXFP8 emission to ``tokens >= SWIGLU_QUANT_MIN_AUTO_ROWS`` (or explicit
-    quantized activations via ``activation_mode="quantized"`` or
+    In ``auto`` mode, ``b12x`` selects single-launch BF16-activation A16 kernels below
+    the Mistral 5 crossover (29 rows on SM120, 10 rows on SM121) without quantizing
+    activations. Gating fused MXFP8 emission to that threshold (or explicit quantized
+    activations via ``activation_mode="quantized"`` or
     ``session.native_dense_activations``) preserves the A16 path at small batch sizes
     and avoids padded 128-row scale stores.
     """
-    from hyperflare_recipes.components import sm103_projection
-    from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
-
-    if activation_mode == "a16":
-        return False
-    if device is not None and sm103_projection.is_sm103(device):
-        return False
-    if activation_mode == "quantized":
-        return True
-    if activation_mode == "auto":
-        if bool(getattr(session, "native_dense_activations", False)):
-            return True
-        return int(tokens) >= SWIGLU_QUANT_MIN_AUTO_ROWS
-    raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
+    if activation_mode not in ("auto", "a16", "quantized"):
+        raise ValueError(f"Unsupported activation_mode: {activation_mode!r}")
+    return mistral5_uses_quantized_dense_activation(
+        tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
 
 
 @triton.jit

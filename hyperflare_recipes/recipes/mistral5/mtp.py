@@ -45,7 +45,7 @@ from b12x.preparation import PreparationSession, compile_only_launches
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from .wide_residual import mistral5_uses_quantized_dense_activation as uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
@@ -1860,10 +1860,26 @@ class _MTPLane(_MTPCacheWriteLane):
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
         self.logits_rounded: torch.Tensor | None = None
+        self.short_logits: torch.Tensor | None = None
+        self.draft_vocab_ids: torch.Tensor | None = getattr(weights, "draft_vocab_ids", None)
         if lm_head is not None:
-            local_vocab = _lm_head_out_features(lm_head)
+            head_vocab = _lm_head_out_features(lm_head)
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
-            self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
+            if self.draft_vocab_ids is not None:
+                if shard.world_size != 1:
+                    raise ValueError("MTP draft_vocab_ids shortlist requires world_size == 1")
+                full_vocab = config.local_vocab_size(shard)
+                if tuple(self.draft_vocab_ids.shape) != (head_vocab,) or head_vocab >= full_vocab:
+                    raise ValueError(
+                        f"MTP draft_vocab_ids shape {tuple(self.draft_vocab_ids.shape)} must match "
+                        f"shortlisted head_vocab={head_vocab} < {full_vocab}"
+                    )
+                self.short_logits = torch.zeros((rows, head_vocab), dtype=logits_dtype, device=device)
+                self.logits = torch.zeros((rows, full_vocab), dtype=logits_dtype, device=device)
+                proj_target = self.short_logits
+            else:
+                self.logits = torch.zeros((rows, head_vocab), dtype=logits_dtype, device=device)
+                proj_target = self.logits
             from hyperflare_recipes.components.bf12_csr import (
                 BF12CSRProjection,
                 is_bf12_csr_weight,
@@ -1879,7 +1895,7 @@ class _MTPLane(_MTPCacheWriteLane):
                 ) = UnquantizedProjection(
                     self.output_hidden,
                     lm_head,
-                    self.logits,
+                    proj_target,
                     session=session,
                     name=f"{name}.lm_head",
                 )
@@ -1887,16 +1903,16 @@ class _MTPLane(_MTPCacheWriteLane):
                 self.lm_head_proj = BF12CSRProjection(
                     self.output_hidden,
                     lm_head,
-                    self.logits,
+                    proj_target,
                     session=session,
                     name=f"{name}.lm_head",
                 )
             elif logits_dtype == torch.float32:
-                self.logits_rounded = torch.zeros((rows, local_vocab), dtype=torch.bfloat16, device=device)
+                self.logits_rounded = torch.zeros((rows, head_vocab), dtype=torch.bfloat16, device=device)
                 self.lm_head_proj = WidenedQuantizedProjection(
                     self.output_hidden,
                     lm_head,
-                    self.logits,
+                    proj_target,
                     session=session,
                     name=f"{name}.lm_head",
                     activation_mode="a16",
@@ -1907,7 +1923,7 @@ class _MTPLane(_MTPCacheWriteLane):
                 self.lm_head_proj = QuantizedProjection(
                     self.output_hidden,
                     lm_head,
-                    self.logits,
+                    proj_target,
                     session=session,
                     name=f"{name}.lm_head",
                     activation_mode="a16",
@@ -2323,6 +2339,7 @@ class _MTPLane(_MTPCacheWriteLane):
             ),
             self.reduced_shared_out,
             self.output_hidden,
+            *((self.short_logits,) if self.short_logits is not None else ()),
             self.logits_rounded,
             self.logits,
             self.draft_tokens_step,
@@ -2728,6 +2745,9 @@ class _MTPLane(_MTPCacheWriteLane):
 
         if compute_logits and self.lm_head_proj is not None:
             self.lm_head_proj(self.output_hidden)
+            if self.short_logits is not None and self.draft_vocab_ids is not None:
+                self.logits.fill_(-1.0e9)
+                self.logits.index_copy_(1, self.draft_vocab_ids, self.short_logits)
 
 
 # ---------------------------------------------------------------------------

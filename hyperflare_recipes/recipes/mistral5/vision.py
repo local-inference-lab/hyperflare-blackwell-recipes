@@ -27,7 +27,6 @@ from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttenti
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.persistent import (
     allocated_tensor_bytes,
-    persistent_cat,
     persistent_copy,
     persistent_empty,
 )
@@ -39,6 +38,8 @@ VISION_WEIGHT_PREFIXES: tuple[str, ...] = (
     "patch_merger.",
     "pre_mm_projector_norm.",
     "vision_language_adapter.",
+    "model.vision_tower.",
+    "model.multi_modal_projector.",
 )
 
 VISION_HIDDEN_SIZE = 2048
@@ -60,6 +61,14 @@ VISION_NORM_EPS = 1e-5
 VISION_IMAGE_TOKEN_ID = 10
 VISION_IMAGE_BREAK_TOKEN_ID = 12
 VISION_IMAGE_END_TOKEN_ID = 13
+
+
+def _resolve_vision_config_path(root: Path) -> Path | None:
+    for filename in ("params.json", "config.json"):
+        candidate = root / filename
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 @dataclass(frozen=True)
@@ -153,10 +162,39 @@ class PixtralVisionSpec:
             return source
         if isinstance(source, (str, Path)):
             path = Path(source)
-            params_path = path / "params.json" if path.is_dir() else path
+            if path.is_dir():
+                params_path = _resolve_vision_config_path(path)
+                if params_path is None:
+                    raise FileNotFoundError(f"Missing params.json or config.json in {path}")
+            else:
+                params_path = path
             raw = json.loads(params_path.read_text(encoding="utf-8"))
             return cls.from_config(raw, text_hidden_size=text_hidden_size, norm_eps=norm_eps)
         if isinstance(source, Mapping):
+            if "vision_encoder" not in source and isinstance(source.get("vision_config"), Mapping):
+                vc = dict(source["vision_config"])
+                tc = source["text_config"] if isinstance(source.get("text_config"), Mapping) else {}
+                proj_act = str(source.get("projector_hidden_act", vc.get("projector_hidden_act", "gelu_pytorch_tanh")))
+                if proj_act not in ("gelu_pytorch_tanh", "gelu"):
+                    raise ValueError(f"Unsupported NemoChonk projector_hidden_act: {proj_act!r}")
+                img_size = int(vc.get("image_size", VISION_MAX_IMAGE_SIZE))
+                source = {
+                    "dim": int(tc.get("hidden_size", source.get("hidden_size", VISION_OUT_HIDDEN_SIZE))),
+                    "norm_eps": float(tc.get("rms_norm_eps", source.get("rms_norm_eps", VISION_NORM_EPS))),
+                    "vision_encoder": {
+                        **vc,
+                        "image_size": img_size,
+                        "max_image_size": int(vc.get("max_image_size", img_size)),
+                        "mm_projector_id": str(source.get("mm_projector_id", vc.get("mm_projector_id", "patch_merge"))),
+                        "spatial_merge_size": int(source.get("spatial_merge_size", vc.get("spatial_merge_size", VISION_SPATIAL_MERGE_SIZE))),
+                        "add_pre_mm_projector_layer_norm": bool(source.get("add_pre_mm_projector_layer_norm", vc.get("add_pre_mm_projector_layer_norm", True))),
+                        "adapter_bias": bool(source.get("adapter_bias", vc.get("adapter_bias", False))),
+                        "projector_gelu_tanh_approximate": proj_act == "gelu_pytorch_tanh",
+                        "image_token_id": int(source.get("image_token_id", vc.get("image_token_id", VISION_IMAGE_TOKEN_ID))),
+                        "image_break_token_id": int(source.get("image_break_token_id", vc.get("image_break_token_id", VISION_IMAGE_BREAK_TOKEN_ID))),
+                        "image_end_token_id": int(source.get("image_end_token_id", vc.get("image_end_token_id", VISION_IMAGE_END_TOKEN_ID))),
+                    },
+                }
             if "vision_encoder" in source:
                 vision = source["vision_encoder"]
                 if not isinstance(vision, Mapping):
@@ -760,6 +798,15 @@ class PixtralVisionWeights:
         cfg = PixtralVisionSpec.from_config(spec)
         active_shard = _resolve_vision_shard(cfg, shard)
         sources = getattr(loader, "_sources", None)
+        if isinstance(sources, Mapping) and "model.vision_tower.patch_conv.weight" in sources:
+            from .exl3 import load_hf_vision_weights
+
+            return load_hf_vision_weights(
+                loader,
+                cfg=cfg,
+                active_shard=active_shard,
+                host_allocator=host_allocator,
+            )
 
         def read_slice(
             name: str,
@@ -841,6 +888,65 @@ def _expected_vision_tensor_names(spec: PixtralVisionSpec) -> set[str]:
     return names
 
 
+def _resolve_vision_tensor_shards_and_reader(
+    cfg: PixtralVisionSpec,
+    shard_map: Mapping[str, Path],
+    root: Path,
+):
+    """Validate expected Pixtral vision tensors against consolidated or HF/EXL3 ``shard_map``."""
+    expected = _expected_vision_tensor_names(cfg)
+    if "vision_encoder.patch_conv.weight" in shard_map:
+        missing = sorted(expected - shard_map.keys())
+        if missing:
+            raise KeyError(f"Missing Pixtral vision tensors in {root}: {missing[:5]}")
+        unique_shards = sorted({shard_map[name] for name in expected})
+
+        def read_consolidated(name: str, handles: Mapping[Path, Any]) -> torch.Tensor:
+            return handles[shard_map[name]].get_tensor(name)
+
+        return unique_shards, read_consolidated
+
+    from hyperflare_recipes.components.exl3_mul1 import dequantize_mul1_linear
+    from .exl3 import _map_consolidated_vision_name_to_hf
+
+    needed_shards: set[Path] = set()
+    missing: list[str] = []
+    resolved: dict[str, tuple[str, str]] = {}
+    for name in sorted(expected):
+        hf_target, is_linear = _map_consolidated_vision_name_to_hf(name)
+        if hf_target in shard_map:
+            resolved[name] = ("dense", hf_target)
+            needed_shards.add(shard_map[hf_target])
+        elif is_linear and f"{hf_target}.weight" in shard_map:
+            wkey = f"{hf_target}.weight"
+            resolved[name] = ("dense", wkey)
+            needed_shards.add(shard_map[wkey])
+        elif is_linear and all(f"{hf_target}.{s}" in shard_map for s in ("trellis", "suh", "svh", "mul1")):
+            resolved[name] = ("exl3", hf_target)
+            for s in ("trellis", "suh", "svh", "mul1"):
+                needed_shards.add(shard_map[f"{hf_target}.{s}"])
+        else:
+            missing.append(name)
+    if missing:
+        raise KeyError(f"Missing Pixtral vision tensors in {root}: {missing[:5]}")
+
+    def read_hf_or_exl3(name: str, handles: Mapping[Path, Any]) -> torch.Tensor:
+        kind, key = resolved[name]
+        if kind == "dense":
+            t = handles[shard_map[key]].get_tensor(key)
+            return t if t.dtype == torch.bfloat16 else t.to(torch.bfloat16)
+        return dequantize_mul1_linear(
+            handles[shard_map[f"{key}.trellis"]].get_tensor(f"{key}.trellis"),
+            handles[shard_map[f"{key}.suh"]].get_tensor(f"{key}.suh"),
+            handles[shard_map[f"{key}.svh"]].get_tensor(f"{key}.svh"),
+            mul1=handles[shard_map[f"{key}.mul1"]].get_tensor(f"{key}.mul1"),
+            name=key,
+            out_dtype=torch.bfloat16,
+        )
+
+    return sorted(needed_shards), read_hf_or_exl3
+
+
 def load_vision_weights(
     checkpoint_dir: str | Path,
     device: torch.device | str,
@@ -853,26 +959,19 @@ def load_vision_weights(
     from safetensors import safe_open
 
     root = Path(checkpoint_dir).expanduser().resolve()
-    if spec is None and (root / "params.json").is_file():
-        cfg = PixtralVisionSpec.from_config(root / "params.json")
-    else:
-        cfg = PixtralVisionSpec.from_config(spec)
+    cfg_path = _resolve_vision_config_path(root) if spec is None else None
+    cfg = PixtralVisionSpec.from_config(cfg_path if cfg_path is not None else spec)
     active_shard = _resolve_vision_shard(cfg, shard)
 
     shard_map = _resolve_vision_shard_map(root)
-    expected = _expected_vision_tensor_names(cfg)
-    missing = sorted(expected - shard_map.keys())
-    if missing:
-        raise KeyError(f"Missing Pixtral vision tensors in {root}: {missing[:5]}")
-
-    unique_shards = sorted({shard_map[name] for name in expected})
+    unique_shards, reader_fn = _resolve_vision_tensor_shards_and_reader(cfg, shard_map, root)
     with ExitStack() as stack:
         handles = {
             shard_path: stack.enter_context(safe_open(str(shard_path), framework="pt", device="cpu"))
             for shard_path in unique_shards
         }
         return PixtralVisionWeights.from_reader(
-            lambda name: handles[shard_map[name]].get_tensor(name),
+            lambda name: reader_fn(name, handles),
             device,
             spec=cfg,
             shard=active_shard,
@@ -1347,22 +1446,20 @@ class ReferencePixtralVisionModel:
         from safetensors import safe_open
 
         root = Path(checkpoint_dir).expanduser().resolve()
-        if spec is None and (root / "params.json").is_file():
-            cfg = PixtralVisionSpec.from_config(root / "params.json")
-        else:
-            cfg = PixtralVisionSpec.from_config(spec)
+        cfg_path = _resolve_vision_config_path(root) if spec is None else None
+        cfg = PixtralVisionSpec.from_config(cfg_path if cfg_path is not None else spec)
         shard_map = _resolve_vision_shard_map(root)
         expected = _expected_vision_tensor_names(cfg)
+        unique_shards, reader_fn = _resolve_vision_tensor_shards_and_reader(cfg, shard_map, root)
         target_device = torch.device(device)
         raw: dict[str, torch.Tensor] = {}
-        unique_shards = sorted({shard_map[name] for name in expected})
         with ExitStack() as stack:
             handles = {
                 shard_path: stack.enter_context(safe_open(str(shard_path), framework="pt", device="cpu"))
                 for shard_path in unique_shards
             }
             for name in sorted(expected):
-                raw[name] = handles[shard_map[name]].get_tensor(name).to(target_device)
+                raw[name] = reader_fn(name, handles).to(target_device)
         return cls(cfg, raw, target_device)
 
     @torch.no_grad()

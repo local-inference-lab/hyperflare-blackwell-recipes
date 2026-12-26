@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+from .wide_residual import mistral5_uses_quantized_dense_activation as uses_quantized_dense_activation
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
