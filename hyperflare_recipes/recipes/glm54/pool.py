@@ -37,12 +37,14 @@ def page_bytes(
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     mtp: bool = False,
     paged_swa: bool = False,
+    dcp_size: int = 1,
 ) -> int:
     """Return per-rank KV-page byte footprint of one logical ``page_tokens`` page."""
     text = _resolve_text_config(config)
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=text.loop_swa_window,
+        dcp_size=dcp_size,
     )
     latent_planes = text.num_hidden_layers
     if paged_swa:
@@ -91,6 +93,7 @@ class ContinuationPool(StateStorage):
     blocks_per_page: int
     paged_swa: bool
     swa_pages_per_slot: int
+    dcp_size: int = 1
     draft: MLAState | None = None
     reserved_backing: torch.Tensor | None = None
 
@@ -105,6 +108,7 @@ class ContinuationPool(StateStorage):
         page_tokens: int = DEFAULT_PAGE_TOKENS,
         mtp: bool = False,
         paged_swa: bool = False,
+        dcp_size: int = 1,
         storage=None,
         maximum_pages: int | None = None,
         maximum_rows: int | None = None,
@@ -124,6 +128,7 @@ class ContinuationPool(StateStorage):
         blocks_per_page, swa_pages_per_slot, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=text.loop_swa_window,
+            dcp_size=dcp_size,
         )
         ring_capacity = 0 if paged_swa else text.loop_swa_window
 
@@ -133,6 +138,7 @@ class ContinuationPool(StateStorage):
             page_tokens=page_tokens,
             mtp=mtp,
             paged_swa=paged_swa,
+            dcp_size=dcp_size,
         )
         state_storage = StateStorage.allocate(
             layout,
@@ -249,6 +255,7 @@ class ContinuationPool(StateStorage):
             blocks_per_page=blocks_per_page,
             paged_swa=bool(paged_swa),
             swa_pages_per_slot=swa_pages_per_slot if paged_swa else 1,
+            dcp_size=dcp_size,
             draft=draft,
             reserved_backing=reserved_backing,
         )
@@ -365,6 +372,7 @@ class ContinuationPool(StateStorage):
             loop_start=self.decoder.loop_start,
             loop_swa_window=LOOP_SWA_WINDOW,
             paged_swa=self.paged_swa,
+            dcp_size=self.dcp_size,
         )
 
 

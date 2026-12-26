@@ -84,6 +84,7 @@ class SpeculativePreparation:
         sampling_runtime=None,
         logprob_runtime=None,
         sampling_defaults=None,
+        dcp=None,
     ) -> None:
         if weights.mtp is None or pool.draft is None:
             raise ValueError("GLM-5.4 speculative preparation requires loaded MTP weights and draft pool")
@@ -93,6 +94,9 @@ class SpeculativePreparation:
         self.inputs = inputs
         self.max_cache_pages = max_cache_pages
         self.page_tokens = pool.page_tokens
+        self.dcp = dcp
+        self.dcp_size = 1 if dcp is None else int(dcp.dcp_size)
+        self.dcp_rank = None if dcp is None else dcp.rank_tensor
         first_loop = next(iter(pool.decoder.loop_layers.values()), None)
         self.loop_swa_window = LOOP_SWA_WINDOW if first_loop is None else int(first_loop.window_tokens)
         blocks = int(inputs.page_tables.shape[1])
@@ -121,6 +125,7 @@ class SpeculativePreparation:
                 device,
                 page_tokens=self.page_tokens,
                 moe=True,
+                dcp_size=self.dcp_size,
             )
 
         self.scratch = scratch
@@ -171,6 +176,7 @@ class SpeculativePreparation:
             page_tokens=self.page_tokens,
             scratch=scratch,
             vocabulary_parallel=self.vocabulary_parallel,
+            dcp=self.dcp,
             **self.collectives,
         )
 
@@ -242,6 +248,8 @@ class PreparedPrefill:
             state_rows=o.inputs.request_state_rows,
             page_tokens=o.page_tokens,
             mrope_positions=draft_mrope,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
         )
         self.absorb.absorb(metadata)
         return target
@@ -313,6 +321,8 @@ class PreparedSpeculativeDecode:
             mode="speculative",
             shard=o.weights.shard,
             pool=o.pool,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
             verification_width=w,
         )
         validation = torch.empty(
@@ -342,6 +352,7 @@ class PreparedSpeculativeDecode:
             record_swa=bool(w > 1 and not o.pool.paged_swa),
             verification_width=w,
             memory_capacity=o.pool.memory_capacity,
+            dcp=o.dcp,
             **o.collectives,
         )
 
@@ -706,6 +717,8 @@ class PreparedSpeculativeDecode:
                 state_rows=o.inputs.request_state_rows,
                 page_tokens=o.page_tokens,
                 mrope_delta=mrope_delta,
+                dcp_rank=o.dcp_rank,
+                dcp_size=o.dcp_size,
             )
             if share_mtp_index and i == 0:
                 hidden, logits, step_topk = self.draft(draft_metadata, return_topk=True)
@@ -719,7 +732,9 @@ class PreparedSpeculativeDecode:
                 step_topk = (req_topk[0][req_of_tok], req_topk[1][req_of_tok])
                 step_topk = _append_draft_slot(
                     step_topk,
-                    draft_metadata.indexed.token_slots,
+                    draft_metadata.indexed.positions
+                    if o.dcp_size > 1
+                    else draft_metadata.indexed.token_slots,
                     tok_active,
                     step_index=i,
                 )
@@ -821,6 +836,8 @@ class PreparedSpeculativeDecode:
             loop_swa_window=o.loop_swa_window,
             paged_swa=o.pool.paged_swa,
             swa_blocks=self.swa_blocks,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
         )
         gd = getattr(target, "grammar_delivery", None)
         cu_i32 = metadata.indexed.query_start_loc[:b]
@@ -913,6 +930,8 @@ class PreparedSpeculativeDecode:
             state_rows=o.inputs.request_state_rows,
             page_tokens=o.page_tokens,
             mrope_delta=mrope_delta,
+            dcp_rank=o.dcp_rank,
+            dcp_size=o.dcp_size,
         )
         self.absorb.absorb(absorb_metadata)
 

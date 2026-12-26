@@ -140,6 +140,7 @@ def mla_history_regions(
     loop_start: int = 26,
     loop_swa_window: int = LOOP_SWA_WINDOW,
     paged_swa: bool = False,
+    dcp_size: int = 1,
 ) -> list[dict]:
     """Register GLM-5.4 paged latent, optional paged cycle-1 SWA, and full-indexer regions.
 
@@ -157,12 +158,24 @@ def mla_history_regions(
         raise ValueError("MLA history region replicated flag must be a bool")
     if type(paged_swa) is not bool:
         raise ValueError("MLA history region paged_swa flag must be a bool")
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
+    if type(dcp_size) is not int or dcp_size not in (1, 4):
+        raise ValueError(f"GLM-5.4 dcp_size must be 1 or 4, got {dcp_size!r}")
+    if dcp_size > 1 and replicated:
+        raise ValueError(f"GLM-5.4 DCP={dcp_size} history regions must set replicated=False")
+    if dcp_size > 1 and paged_swa:
+        raise ValueError(f"GLM-5.4 DCP={dcp_size} is incompatible with paged_swa history regions")
+    if (
+        type(page_tokens) is not int
+        or page_tokens <= 0
+        or page_tokens % (PAGE_RECORDS * dcp_size) != 0
+    ):
+        raise ValueError(
+            f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS * dcp_size}, got {page_tokens!r}"
+        )
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
 
-    blocks_per_page = page_tokens // PAGE_RECORDS
+    blocks_per_page = page_tokens // (PAGE_RECORDS * dcp_size)
     cache_regions: list[dict] = []
 
     def register_latent(name: str, tensor: torch.Tensor) -> None:
@@ -173,7 +186,7 @@ def mla_history_regions(
                 name,
                 view,
                 p.PAGED_LATENT,
-                tokens_per_record=1,
+                tokens_per_record=dcp_size,
                 window_tokens=0,
                 replicated=replicated,
             )
@@ -187,7 +200,7 @@ def mla_history_regions(
                 name,
                 view,
                 p.PAGED_LATENT,
-                tokens_per_record=1,
+                tokens_per_record=dcp_size,
                 window_tokens=0,
                 replicated=replicated,
             )

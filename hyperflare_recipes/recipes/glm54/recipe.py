@@ -55,6 +55,8 @@ _NUM_FULL_INDEXERS = 21
 
 # Paged KV and continuation state geometry (64 local records per rank per page).
 _PAGE_RECORDS = 64
+_DCP_DEGREE = 4
+_DCP_PAGE_TOKENS = _PAGE_RECORDS * _DCP_DEGREE
 _LATENT_RECORD_BYTES = 656
 _INDEX_RECORD_BYTES = 132
 _LATENT_PAGE_BYTES = _PAGE_RECORDS * _LATENT_RECORD_BYTES
@@ -73,6 +75,7 @@ _VISION_INPUT_BYTES = 32_768 * 1_176 * 4 + 32_768 * 2 * 8 + 24
 _VISION_SLOT_BYTES = 8_192 * _HIDDEN_SIZE * 2  # 100,663,296 (96 MiB)
 # Operator scratch, CUDA graphs, collectives, and CUDA context excluding vision upload/slot storage.
 _BASE_GRAPH_BYTES = 6_144 << 20
+_DCP_IPC_RUNTIME_BYTES = 64 << 20
 
 # Exact stored byte groups for RadixArk/GLM-5.4-NVFP4 (466,107,107,332 B total).
 _STORED_BYTES = 466_107_107_332
@@ -358,6 +361,18 @@ class Glm54Parameters(RecipeParameters):
         help="store cycle-1 SWA=128 loop-layer caches in paged KV pools instead of fixed per-request rings",
         status_label=lambda v: "paged cycle-1 SWA" if v else None,
     )
+    dcp: bool = param(
+        False,
+        flag="--dcp",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="dcp",
+        dict_key="dcp",
+        default_label="off",
+        help="enable interleaved TP=4 decode context parallelism (DCP=4; 256-token superpages, 4x VRAM KV capacity)",
+        status_label=lambda v: "DCP=4" if v else None,
+    )
 
     def __post_init__(self):
         if type(self.compress_expert_scales) is not bool:
@@ -370,6 +385,16 @@ class Glm54Parameters(RecipeParameters):
             raise TypeError("host_embedding must be a boolean")
         if type(self.paged_swa) is not bool:
             raise TypeError("paged_swa must be a boolean")
+        if type(self.dcp) is not bool:
+            raise TypeError("dcp must be a boolean")
+
+    def filter_world_sizes(
+        self, sizes: tuple[int, ...], context: ParameterContext
+    ) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(sizes, context)
+        if self.dcp:
+            sizes = tuple(size for size in sizes if size == _DCP_DEGREE)
+        return sizes
 
     def without_speculation(self) -> Glm54Parameters:
         return replace(
@@ -393,9 +418,53 @@ class Glm54Parameters(RecipeParameters):
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
+        if self.dcp:
+            from .dcp_topology import dcp_topology_error
+
+            error = dcp_topology_error(
+                world_size=context.world_size,
+                multi_host=self.multi_host,
+                paged_swa=self.paged_swa,
+                gpus=context.gpus,
+            )
+            if error is not None:
+                raise UsageError(error)
+
+    def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_page_tokens(page_tokens, context)
+        if not self.dcp:
+            return base
+        return _DCP_PAGE_TOKENS
+
+    def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_context(context_tokens, context)
+        if not self.dcp:
+            return base
+        if base < _DCP_PAGE_TOKENS:
+            raise UsageError(
+                f"context ({base}) must be at least one DCP superpage ({_DCP_PAGE_TOKENS} tokens)"
+            )
+        return (base // _DCP_PAGE_TOKENS) * _DCP_PAGE_TOKENS
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
+        if self.dcp:
+            # Budget DCP prefill linear reconstruction slabs (latent + raw/repacked index)
+            # plus PCIe IPC collective runtime scratch scaled by configured context superpages.
+            defaults = context.defaults
+            ctx_tokens = (
+                getattr(defaults, "context", None)
+                or (None if context.recipe is None else getattr(context.recipe, "context", None))
+                or 1_048_576
+            )
+            max_superpages = max(1, int(ctx_tokens) // _DCP_PAGE_TOKENS)
+            dcp_slab_bytes = max_superpages * _DCP_DEGREE * (
+                _LATENT_PAGE_BYTES + 2 * _INDEX_PAGE_BYTES
+            )
+            costs = replace(
+                costs,
+                graph_bytes=costs.graph_bytes + dcp_slab_bytes + _DCP_IPC_RUNTIME_BYTES,
+            )
         if self.paged_swa:
             # Paged SWA moves the 28 cycle-1 banks into KV_PAGES and keeps one partial
             # 64-record page per loop layer in state_pool instead of a 128-record ring.
