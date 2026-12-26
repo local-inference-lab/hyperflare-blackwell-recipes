@@ -370,7 +370,10 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
             layer.values() if isinstance(layer, Mapping)
             else (vars(layer).values() if hasattr(layer, "__dict__") else ())
         )
-        yield from children
+        # An early return from from_weights closes this generator. Delegating
+        # to a dict iterator makes Dynamo trace a close method it does not have.
+        for child in children:
+            yield child
     if include_mtp:
         mtp = getattr(weights, "mtp", None)
         if mtp is not None:
@@ -378,7 +381,8 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
                 mtp.values() if isinstance(mtp, Mapping)
                 else (vars(mtp).values() if hasattr(mtp, "__dict__") else ())
             )
-            yield from children
+            for child in children:
+                yield child
 
 
 class TieredMoeRuntime:

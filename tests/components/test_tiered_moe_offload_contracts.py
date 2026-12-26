@@ -159,6 +159,24 @@ def test_tiered_runtime_from_weights_handles_glm_qwen_and_direct_layouts():
     assert TieredMoeRuntime.from_weights(plain_weights) is None
 
 
+@pytest.mark.parametrize("location", ["layers", "mtp"])
+def test_compiled_tiered_lookup_stops_at_first_bound_expert(location):
+    first, later = _dummy_scales(0), _dummy_scales(1)
+    first.bind_runtime(SimpleNamespace(bias=torch.tensor([3])))
+    later.bind_runtime(SimpleNamespace(bias=torch.tensor([9])))
+    children = {"empty": None, "router": SimpleNamespace(experts=first), "later": later}
+    weights = SimpleNamespace(
+        layers=[children] if location == "layers" else [],
+        mtp=children if location == "mtp" else None,
+    )
+
+    def lookup(x):
+        return x + TieredMoeRuntime.from_weights(weights).bias
+
+    compiled = torch.compile(lookup, backend="eager", fullgraph=True, dynamic=False)
+    torch.testing.assert_close(compiled(torch.tensor([2])), torch.tensor([5]))
+
+
 def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monkeypatch):
     scales = _dummy_scales(layer=2)
     source = torch.zeros((4, 64), dtype=torch.bfloat16)
