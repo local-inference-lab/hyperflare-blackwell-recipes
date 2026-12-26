@@ -1112,3 +1112,18 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+[ ] Qualify Ling-3.3-flash (`hyperflare_recipes/recipes/ling33/`) end-to-end
+    72-layer multi-GPU (`TP4`/`TP8`, `DCP1/2/4/8`) `ignition export` and live
+    `flare run` serving on `inclusionAI/Ling-3.3-flash`, and add stacked
+    follow-ups for (1) `Qwen3VLMoeVision` multimodal serving once
+    `NVIDIA/hyperflare-inference` adds `LING_IMAGE_PREPARATION` /
+    `LING_IMAGE_LAYOUT` (CLIP normalization + centered signed 3D MRoPE) and
+    (2) `inclusionAI/Ling-3.3-flash-dspark` speculative decoding once KDA
+    verification-record replay (`components/kda_speculation.py`) and
+    `PreparedParallelDraftRound` are wired, (3) bind the canonical
+    `ling33/chat_template.patch.json` template fixture in
+    `NVIDIA/hyperflare-inference` and remove its offline CI deselect, and (4)
+    extract the shared `b12x.sequence` `short_conv`/`kda_prefill`/`gdn_decode`
+    wrapper across `glm53`, `kimi3`, and `ling33` into
+    `hyperflare_recipes/components/`.

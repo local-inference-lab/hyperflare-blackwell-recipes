@@ -310,3 +310,20 @@ def test_gemma4_step5_and_minimax_m3_replicated_planes():
     )
     assert m3_regions["cache.layer0.key"].replicated is False
     assert m3_regions["cache.layer0.index"].replicated is True
+
+
+def test_ling33_replicated_kv_contract_tracks_dcp_sharding():
+    from hyperflare_recipes.recipes.ling33 import contract as ling33_contract
+    from hyperflare_recipes.recipes.ling33.pool import Ling33Pool
+
+    pool = Ling33Pool.allocate(("kda", "csa_mla"), world_size=4, slots=2, pages=2, device="cpu")
+    rep_regions = _roundtrip_regions(
+        ling33_contract.prepare({}, {}, pool, page_tokens=256, replicated=True)
+    )
+    assert rep_regions["cache.1.latent"].replicated is True
+    assert rep_regions["cache.1.index"].replicated is True
+    dcp_regions = _roundtrip_regions(
+        ling33_contract.prepare({}, {}, pool, page_tokens=1024, replicated=False)
+    )
+    assert dcp_regions["cache.1.latent"].replicated is False
+    assert dcp_regions["cache.1.index"].replicated is False
