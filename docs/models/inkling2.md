@@ -32,7 +32,13 @@ support, and bundled DSpark drafting (7 drafts default).
   projections and the attention output as MXFP8, `with-vocabulary-head` also
   stores the target vocabulary head as MXFP8, and `q8`, `q8-head`, `q8-all`
   store those same groups as Q8_0; the router keeps checkpoint precision and
-  the default scope stays `all`), `--draft-head-quantization nvfp4|mxfp8`,
+  the default scope stays `all`; on SM121, under the MXFP8 attention scopes
+  (`all`, `with-vocabulary-head`), prefill attention projections in prepared
+  prefill graphs with capacity `tokens >= 2,048` and `out_features >= 1,536`
+  use native MXFP8 W8A8, while the Q8_0 attention scopes (`q8`, `q8-all`),
+  narrow projections, shorter prefill graphs, decode, verification, and SM120
+  stay on A16),
+  `--draft-head-quantization nvfp4|mxfp8`,
   `--draft-body-quantization mxfp8`, `--markov-head-quantization nvfp4|mxfp8|fp8`,
   and `--row-shard-prefill` (multi-host TP4 RoCE prefill chunks `>= 2,048`
   tokens). These optional flags have unit and SM120 CUDA parity checks; full
@@ -93,10 +99,15 @@ support, and bundled DSpark drafting (7 drafts default).
   The MXFP8 scopes (`all`, `with-vocabulary-head`) convert the fused attention
   projections, the attention output, and (under `dflash2`) the DFlash2 body to
   MXFP8 without touching DSpark; `with-vocabulary-head` also converts the target
-  vocabulary head to MXFP8. The Q8_0 scopes (`q8`, `q8-head`, `q8-all`) convert
-  the selected target groups with Q8_0 weight-only storage and leave the router,
-  embedding, and drafter body (both DSpark and DFlash2) in checkpoint precision
-  unless `--draft-body-quantization mxfp8` is set. Without
+  vocabulary head to MXFP8. On SM121, the MXFP8 attention scopes (`all`,
+  `with-vocabulary-head`) route attention projections in prepared prefill graphs
+  with capacity `tokens >= 2,048` and `out_features >= 1,536` to native MXFP8
+  W8A8, while the Q8_0 attention scopes (`q8`, `q8-all`), narrow projections,
+  shorter prefill graphs, decode, verification, and SM120 stay on A16. The Q8_0
+  scopes (`q8`, `q8-head`, `q8-all`) convert the selected target groups with
+  Q8_0 weight-only storage and leave the router, embedding, and drafter body
+  (both DSpark and DFlash2) in checkpoint precision unless
+  `--draft-body-quantization mxfp8` is set. Without
   `--draft-head-quantization`, DSpark and DFlash2 reuse the target
   `weights.head` for proposals (so `with-vocabulary-head` uses MXFP8 and
   `q8-head`/`q8-all` use Q8_0), while DSpark's Markov head folds from the BF16
