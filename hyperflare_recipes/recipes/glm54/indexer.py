@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unpooled GLM-5.4 IndexShare DSA key writes, query preparation, and sparse physical selection."""
+"""Unpooled GLM-5.4 IndexShare DSA key writes, query preparation, and sparse selection."""
 
 from __future__ import annotations
 
@@ -15,14 +15,17 @@ from b12x.attention.dsa_indexer import glm_unpooled
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103
+from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.indexer_sm103 import Sm103SparseIndexer
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
-from .contract import INDEX_RECORD_BYTES, PAGE_RECORDS
+from .contract import INDEX_RECORD_BYTES, INDEX_TOPK, PAGE_RECORDS
+from .dcp import ContextParallel, merge_candidates, pack_candidates
 from .model import DEFAULT_MROPE_SECTION, DEFAULT_TEXT_ROPE_THETA
 
 INDEX_HIDDEN_SIZE = 6144
@@ -30,7 +33,6 @@ INDEX_Q_LORA_RANK = 2048
 INDEX_NUM_HEADS = 32
 INDEX_HEAD_DIM = 128
 INDEX_ROPE_DIM = 64
-INDEX_TOPK = 2048
 INDEX_K_NORM_EPS = 1e-6
 _SELECT_ROWS = 512
 
@@ -199,11 +201,11 @@ class IndexScratch:
 
 
 class PreparedGlm54Indexer:
-    """Replicated unpooled IndexShare DSA indexer for GLM-5.4 full-indexer and MTP layers.
+    """Unpooled IndexShare DSA indexer for GLM-5.4 full-indexer and MTP layers.
 
     Only physical full-indexer layers (and MTP layer 78) instantiate this
-    operator; shared layers reuse the preceding full-indexer layer's physical
-    top-k indices without owning an index cache or projections.
+    operator; shared layers reuse the preceding full-indexer layer's top-k
+    indices without owning an index cache or projections.
 
     Key writes apply FP32 LayerNorm (``eps=1e-6``), interleaved MRoPE over the
     leading 64 channels, normalized 128-channel Hadamard rotation, and FP8 E4M3
@@ -212,7 +214,8 @@ class PreparedGlm54Indexer:
     matching interleaved MRoPE, Hadamard rotation, and FP8 E4M3 quantization,
     folding query row scales and ``(32 * 128) ** -0.5`` into the FP32 head
     weights computed by ``weights_proj``. Returned ``topk_indices`` are int32
-    physical 64-record cache slots with ``selected_lengths`` bounded by 2048.
+    physical slots for replicated caches or global logical positions for
+    context-parallel caches, with ``selected_lengths`` bounded by 2048.
     """
 
     def __init__(
@@ -238,6 +241,7 @@ class PreparedGlm54Indexer:
         apply_mrope: bool = True,
         power_of_two_scale: bool = True,
         select_chunk_rows: int = _SELECT_ROWS,
+        context: ContextParallel | None = None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 indexer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -276,6 +280,9 @@ class PreparedGlm54Indexer:
             )
 
         blocks_per_page = _validate_blocks_per_page(page_tokens)
+        self._sm103 = sm103.is_sm103(device)
+        if context is not None and (blocks_per_page != 1 or self._sm103):
+            raise ValueError("GLM-5.4 context-parallel indexing requires 64 local records per page on SM120/SM121")
         logical_blocks = int(metadata.block_table.shape[1])
         index_blocks = logical_blocks * blocks_per_page
         expected_table_rows = 1 if mode == "prefill" else rows
@@ -321,6 +328,9 @@ class PreparedGlm54Indexer:
         self.apply_mrope = bool(apply_mrope)
         self.k_norm_eps = float(getattr(module.k_norm, "eps", INDEX_K_NORM_EPS))
         self.select_step = min(select_chunk_rows, rows) if mode == "prefill" else rows
+        self.context = context
+        if context is not None:
+            self.select_step = min(self.select_step, _SELECT_ROWS)
         self._functional = False
         self.source: torch.Tensor | None = source
         self.query_residual: torch.Tensor | None = query_residual
@@ -454,12 +464,48 @@ class PreparedGlm54Indexer:
 
         page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
         flat_cache = state.cache.view(state.cache.shape[0], -1)
-        self._sm103 = sm103.is_sm103(device)
         selector_cls = Sm103SparseIndexer if self._sm103 else PreparedSparseIndexer
         self._slices = tuple(
             (start, min(start + self.select_step, rows))
             for start in range(0, rows, self.select_step)
         )
+        # Each slice consumes its local scores and gathered pairs before the next selection.
+        scores = None
+        self.gathers = ()
+        if context is not None:
+            scores = declaration_tensor(
+                context.examples,
+                "glm54.index_scores",
+                (self.select_step, INDEX_TOPK),
+                torch.float32,
+                device,
+            )
+            columns = INDEX_TOPK * 2
+            packed = declaration_tensor(
+                context.examples,
+                "glm54.index_pairs",
+                (self.select_step, columns),
+                torch.float32,
+                device,
+            )
+            gathered = declaration_tensor(
+                context.examples,
+                "glm54.gathered_pairs",
+                (self.select_step, columns * context.shards.world),
+                torch.float32,
+                device,
+            )
+            self.gathers = tuple(
+                PreparedAllGather(
+                    packed[: end - start],
+                    gathered[: end - start],
+                    runtime=context.candidates,
+                    session=session,
+                    coordinator=context.coordinator,
+                    name=f"{name}.candidates{start}",
+                )
+                for start, end in self._slices
+            )
         self.selectors = tuple(
             selector_cls(
                 scratch.query_fp8[start:end],
@@ -478,13 +524,13 @@ class PreparedGlm54Indexer:
                     max_page_table_width=index_blocks,
                     topk=INDEX_TOPK,
                     page_size=PAGE_RECORDS,
-                    output_index_space="physical",
+                    output_index_space="physical" if context is None else "logical",
                     mode=mode,
                 ),
                 session=session,
                 name=f"{name}.select" if len(self._slices) == 1 else f"{name}.select{start}",
                 workspace=workspace,
-                scores=None,
+                scores=None if scores is None else scores[: end - start],
             )
             for start, end in self._slices
         )
@@ -551,12 +597,50 @@ class PreparedGlm54Indexer:
             self.weight_projection.functional(session=session)
             for selector in self.selectors:
                 selector.functional(session=session)
+            for gather in self.gathers:
+                gather.functional(session=session)
             self.scratch = None
             self.metadata = None
             self.source = None
             self.query_residual = None
             self._functional = True
         return self
+
+    def _select_global(self, query, weights, page_table, lengths, scratch=None):
+        shards = self.context.shards
+        flat_cache = self.cache.view(self.cache.shape[0], -1)
+        chunks, counts = [], []
+        for selector, gather, (start, end) in zip(
+            self.selectors, self.gathers, self._slices, strict=True
+        ):
+            local_lengths = lengths[start:end]
+            if self._functional:
+                indices, scores = selector(
+                    query[start:end],
+                    weights[start:end],
+                    page_table[start:end],
+                    local_lengths,
+                    cache=flat_cache,
+                )
+            else:
+                # Bound b12x calls return only indices and write scores into the declared destination.
+                indices, scores = selector(), selector.scores
+            packed = pack_candidates(
+                indices, scores, local_lengths, shards.index, shards.world
+            )
+            gathered = gather(packed.view(end - start, -1))
+            selected, count = merge_candidates(gathered.view(end - start, -1, 2))
+            if scratch is not None:
+                scratch.topk_indices[start:end].copy_(selected)
+                scratch.selected_lengths[start:end].copy_(count)
+            elif len(self._slices) == 1:
+                return selected, count
+            else:
+                chunks.append(selected)
+                counts.append(count)
+        if scratch is not None:
+            return scratch.topk_indices, scratch.selected_lengths
+        return torch.cat(chunks), torch.cat(counts)
 
     def write_keys(
         self,
@@ -602,7 +686,8 @@ class PreparedGlm54Indexer:
         pos_ids = self._position_ids(metadata)
         inv_freq = self.inv_freq if self.apply_mrope else None
         cache_lengths = (metadata.positions + 1).clamp_min(0).to(torch.int32)
-        selected_lengths = cache_lengths.clamp_max(self.index_topk)
+        if self.context is not None:
+            cache_lengths = self.context.shards.local_tokens(cache_lengths)
 
         if self._functional:
             k_proj = self.key_projection(source)
@@ -633,6 +718,8 @@ class PreparedGlm54Indexer:
                 plan=self.query_plan,
             )
             page_table = self._build_page_table(metadata, rows)
+            if self.context is not None:
+                return self._select_global(q_fp8, scaled_weights, page_table, cache_lengths), None
             flat_cache = self.cache.view(self.cache.shape[0], -1)
             chunks = []
             for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
@@ -648,7 +735,7 @@ class PreparedGlm54Indexer:
                     selected = _logical_to_physical_slots(selected, page_table[start:end])
                 chunks.append(selected)
             topk_indices = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
-            return (topk_indices, selected_lengths), None
+            return (topk_indices, cache_lengths.clamp_max(self.index_topk)), None
 
         s = self.scratch if scratch is None else scratch
         if s is None:
@@ -679,13 +766,15 @@ class PreparedGlm54Indexer:
             plan=self.query_plan,
         )
         s.cache_lengths.copy_(cache_lengths)
-        s.selected_lengths.copy_(selected_lengths)
         if self.mode == "prefill":
             s.page_table.copy_(self._expand_block_table(metadata.block_table[:1]))
             page_table = s.page_table.expand(rows, -1)
         else:
             s.page_table.copy_(self._expand_block_table(metadata.block_table[metadata.requests.long()]))
             page_table = s.page_table
+        if self.context is not None:
+            return self._select_global(s.query_fp8, s.weights, page_table, s.cache_lengths, s), s
+        s.selected_lengths.copy_(cache_lengths.clamp_max(self.index_topk))
         for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
             selected = selector()
             if self._sm103:

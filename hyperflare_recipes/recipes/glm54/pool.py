@@ -37,12 +37,15 @@ def page_bytes(
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     mtp: bool = False,
     paged_swa: bool = False,
+    context_ranks: int = 1,
 ) -> int:
     """Return per-rank KV-page byte footprint of one logical ``page_tokens`` page."""
     text = _resolve_text_config(config)
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=text.loop_swa_window,
+        context_ranks=context_ranks,
+        paged_swa=paged_swa,
     )
     latent_planes = text.num_hidden_layers
     if paged_swa:
@@ -93,6 +96,7 @@ class ContinuationPool(StateStorage):
     swa_pages_per_slot: int
     draft: MLAState | None = None
     reserved_backing: torch.Tensor | None = None
+    context_ranks: int = 1
 
     @classmethod
     def allocate(
@@ -105,6 +109,7 @@ class ContinuationPool(StateStorage):
         page_tokens: int = DEFAULT_PAGE_TOKENS,
         mtp: bool = False,
         paged_swa: bool = False,
+        context_ranks: int = 1,
         storage=None,
         maximum_pages: int | None = None,
         maximum_rows: int | None = None,
@@ -124,6 +129,8 @@ class ContinuationPool(StateStorage):
         blocks_per_page, swa_pages_per_slot, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=text.loop_swa_window,
+            context_ranks=context_ranks,
+            paged_swa=paged_swa,
         )
         ring_capacity = 0 if paged_swa else text.loop_swa_window
 
@@ -133,6 +140,7 @@ class ContinuationPool(StateStorage):
             page_tokens=page_tokens,
             mtp=mtp,
             paged_swa=paged_swa,
+            context_ranks=context_ranks,
         )
         state_storage = StateStorage.allocate(
             layout,
@@ -251,6 +259,7 @@ class ContinuationPool(StateStorage):
             swa_pages_per_slot=swa_pages_per_slot if paged_swa else 1,
             draft=draft,
             reserved_backing=reserved_backing,
+            context_ranks=context_ranks,
         )
 
     def reserved_region(self, name: str) -> torch.Tensor:
@@ -361,6 +370,7 @@ class ContinuationPool(StateStorage):
             self.decoder.layers,
             page_tokens=self.page_tokens,
             replicated=replicated,
+            context_ranks=self.context_ranks,
             mtp_layer=self.draft,
             loop_start=self.decoder.loop_start,
             loop_swa_window=LOOP_SWA_WINDOW,

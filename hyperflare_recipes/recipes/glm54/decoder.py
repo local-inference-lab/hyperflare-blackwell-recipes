@@ -24,6 +24,7 @@ from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS
+from .dcp import ContextParallel
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA
 from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
@@ -181,6 +182,7 @@ class PreparedGlm54DecoderLayer:
         workspace,
         page_tokens: int = PAGE_RECORDS,
         max_cache_pages: int | None = None,
+        context: ContextParallel | None = None,
         dual_bank: bool = False,
         swa_slot_builder: PreparedSwaSlotBuilder | None = None,
         position_axes: int = 3,
@@ -234,6 +236,7 @@ class PreparedGlm54DecoderLayer:
             workspace=workspace,
             page_tokens=page_tokens,
             max_cache_pages=max_cache_pages,
+            context=context,
             dual_bank=dual_bank,
             swa_slot_builder=swa_slot_builder,
             position_axes=position_axes,

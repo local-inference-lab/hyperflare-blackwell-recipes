@@ -17,7 +17,9 @@ from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from .batch import compute_token_slots
 from .contract import PAGE_RECORDS, VOCABULARY
+from .dcp import ContextParallel, Glm54ContextShards
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
@@ -205,6 +207,7 @@ class DraftMetadata:
         capacity: int,
         state_rows: torch.Tensor,
         page_tokens: int = PAGE_RECORDS,
+        shards: Glm54ContextShards | None = None,
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
     ) -> DraftMetadata:
@@ -224,6 +227,7 @@ class DraftMetadata:
             tables,
             capacity=capacity,
             state_rows=state_rows,
+            shards=shards,
             mrope_delta=mrope_delta,
             mrope_positions=mrope_positions,
         )
@@ -240,6 +244,7 @@ class DraftMetadata:
         *,
         capacity: int,
         state_rows: torch.Tensor,
+        shards: Glm54ContextShards | None = None,
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
     ) -> None:
@@ -299,10 +304,15 @@ class DraftMetadata:
             m.mrope_positions.copy_(mrope_1d.unsqueeze(0).expand(3, -1))
 
         m.block_table.copy_(tables[safe_slots])
-        col = (position // self.page_tokens).clamp(0, blocks - 1)
-        page = m.block_table[row, col].to(torch.int64)
-        live = active & (position >= 0) & (page >= 0)
-        m.token_slots.copy_(torch.where(live, page * self.page_tokens + (position % self.page_tokens), -1))
+        m.token_slots.copy_(
+            compute_token_slots(
+                resolved_pos,
+                m.block_table,
+                row,
+                page_tokens=self.page_tokens,
+                shards=shards,
+            )
+        )
 
 
 def _draft_inputs(
@@ -367,6 +377,7 @@ class PreparedGlm54MTP:
         runtime=None,
         vocabulary_runtime=None,
         coordinator=None,
+        context: ContextParallel | None = None,
         cache_only: bool = False,
         max_cache_pages: int | None = None,
         page_tokens: int = PAGE_RECORDS,
@@ -482,6 +493,7 @@ class PreparedGlm54MTP:
             workspace=workspace,
             page_tokens=page_tokens,
             max_cache_pages=max_cache_pages,
+            context=context,
             dual_bank=False,
             cache_only=cache_only,
             position_axes=position_axes,

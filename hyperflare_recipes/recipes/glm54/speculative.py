@@ -23,6 +23,7 @@ from ignition.components.state import gather_rows, scatter_rows
 
 from .batch import PreparedBatch, gather_mrope_delta, pack_speculative_metadata
 from .contract import LOOP_SWA_WINDOW
+from .dcp import ContextParallel
 from .mla import HIDDEN_SIZE
 from .mtp import DraftMetadata, MTPScratch, PreparedGlm54MTP
 from .stack import PreparedGlm54Stack
@@ -36,7 +37,7 @@ def _append_draft_slot(
     *,
     step_index: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extend iteration-0 MTP top-k slots with the current draft token's physical slot.
+    """Extend the MTP selection with a physical slot or a global position for sharded KV.
 
     When ``selected_lengths < width`` (history shorter than 2,048 tokens), the
     new slot appends at ``selected_lengths`` and increments the length so the
@@ -84,6 +85,7 @@ class SpeculativePreparation:
         sampling_runtime=None,
         logprob_runtime=None,
         sampling_defaults=None,
+        context: ContextParallel | None = None,
     ) -> None:
         if weights.mtp is None or pool.draft is None:
             raise ValueError("GLM-5.4 speculative preparation requires loaded MTP weights and draft pool")
@@ -93,6 +95,9 @@ class SpeculativePreparation:
         self.inputs = inputs
         self.max_cache_pages = max_cache_pages
         self.page_tokens = pool.page_tokens
+        self.context = context
+        self.shards = None if context is None else context.shards
+        self.local_page_tokens = pool.page_tokens // pool.context_ranks
         first_loop = next(iter(pool.decoder.loop_layers.values()), None)
         self.loop_swa_window = LOOP_SWA_WINDOW if first_loop is None else int(first_loop.window_tokens)
         blocks = int(inputs.page_tables.shape[1])
@@ -119,7 +124,7 @@ class SpeculativePreparation:
                 blocks,
                 "decode",
                 device,
-                page_tokens=self.page_tokens,
+                page_tokens=self.local_page_tokens,
                 moe=True,
             )
 
@@ -168,7 +173,8 @@ class SpeculativePreparation:
             workspace=self.workspace,
             cache_only=cache_only,
             max_cache_pages=self.max_cache_pages,
-            page_tokens=self.page_tokens,
+            page_tokens=self.local_page_tokens,
+            context=self.context,
             scratch=scratch,
             vocabulary_parallel=self.vocabulary_parallel,
             **self.collectives,
@@ -241,6 +247,7 @@ class PreparedPrefill:
             capacity=self.tokens,
             state_rows=o.inputs.request_state_rows,
             page_tokens=o.page_tokens,
+            shards=o.shards,
             mrope_positions=draft_mrope,
         )
         self.absorb.absorb(metadata)
@@ -313,6 +320,7 @@ class PreparedSpeculativeDecode:
             mode="speculative",
             shard=o.weights.shard,
             pool=o.pool,
+            shards=o.shards,
             verification_width=w,
         )
         validation = torch.empty(
@@ -336,7 +344,8 @@ class PreparedSpeculativeDecode:
             session=o.session,
             name=f"{name}.target",
             workspace=o.workspace,
-            page_tokens=o.page_tokens,
+            page_tokens=o.local_page_tokens,
+            context=o.context,
             max_cache_pages=o.max_cache_pages,
             vocabulary_parallel=self.vocabulary_parallel,
             record_swa=bool(w > 1 and not o.pool.paged_swa),
@@ -705,6 +714,7 @@ class PreparedSpeculativeDecode:
                 capacity=1,
                 state_rows=o.inputs.request_state_rows,
                 page_tokens=o.page_tokens,
+                shards=o.shards,
                 mrope_delta=mrope_delta,
             )
             if share_mtp_index and i == 0:
@@ -719,7 +729,9 @@ class PreparedSpeculativeDecode:
                 step_topk = (req_topk[0][req_of_tok], req_topk[1][req_of_tok])
                 step_topk = _append_draft_slot(
                     step_topk,
-                    draft_metadata.indexed.token_slots,
+                    draft_metadata.indexed.token_slots
+                    if o.shards is None
+                    else draft_metadata.indexed.positions,
                     tok_active,
                     step_index=i,
                 )
@@ -818,6 +830,7 @@ class PreparedSpeculativeDecode:
             o.inputs,
             mrope_delta=o.pool.reserved_region(MROPE_DELTA_REGION),
             page_tokens=o.page_tokens,
+            shards=o.shards,
             loop_swa_window=o.loop_swa_window,
             paged_swa=o.pool.paged_swa,
             swa_blocks=self.swa_blocks,
@@ -912,6 +925,7 @@ class PreparedSpeculativeDecode:
             capacity=w,
             state_rows=o.inputs.request_state_rows,
             page_tokens=o.page_tokens,
+            shards=o.shards,
             mrope_delta=mrope_delta,
         )
         self.absorb.absorb(absorb_metadata)

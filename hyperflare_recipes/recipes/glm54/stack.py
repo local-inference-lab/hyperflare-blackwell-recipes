@@ -27,6 +27,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import warmup_triton
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
+from .dcp import ContextParallel
 from .decoder import DEFAULT_DENSE_INTERMEDIATE_SIZE, LayerScratch, PreparedGlm54DecoderLayer
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
@@ -947,6 +948,7 @@ class PreparedGlm54Stack:
         name: str,
         workspace,
         page_tokens: int = PAGE_RECORDS,
+        context: ContextParallel | None = None,
         progress=None,
         feedback: torch.Tensor | None = None,
         max_cache_pages: int | None = None,
@@ -999,6 +1001,8 @@ class PreparedGlm54Stack:
             raise ValueError("GLM-5.4 loop layers require allocated LoopMLAState")
         ring_capacity = int(first_loop_state.ring_capacity)
         paged_swa = ring_capacity == 0
+        if context is not None and paged_swa:
+            raise ValueError("GLM-5.4 context parallelism requires replicated ring SWA")
 
         self.weights = weights
         self.text_config = text
@@ -1157,6 +1161,7 @@ class PreparedGlm54Stack:
                 workspace=workspace,
                 page_tokens=page_tokens,
                 max_cache_pages=max_cache_pages,
+                context=context,
                 dual_bank=False,
                 position_axes=position_axes,
                 inv_freq=self.inv_freq,
@@ -1457,6 +1462,8 @@ class PreparedGlm54Stack:
         # cannot overwrite the damping gate's cycle-input anchor.
         cycle0_in = hidden.clone()
         beta0 = self.loop_gates[0].compute_beta(cycle0_in)
+        # Retain each anchor's selection across both cycles. Shared layers return the
+        # same pair, including rank-local physical offsets in context-parallel decode.
         first_cycle_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
         for index in range(self.loop_start, self.loop_end):
             hidden, topk_indices, selected_lengths = self.layers[index](

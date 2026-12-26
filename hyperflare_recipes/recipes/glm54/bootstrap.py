@@ -21,10 +21,12 @@ from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_prefill_dma_all_reduce_runtime,
+    create_varlen_gather_runtime,
     one_shot_all_reduce_tokens,
 )
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.head_exchange import create_head_exchange
 from hyperflare_recipes.components.image_specs import GLM54_IMAGE_SPEC, GLM54_VIDEO_SPEC
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -65,15 +67,16 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from .batch import BatchInputs, PreparedBatch
-from .contract import PAGE_RECORDS, prepare as prepare_contract
+from .contract import INDEX_TOPK, LATENT_RECORD_BYTES, PAGE_RECORDS, prepare as prepare_contract
+from .dcp import ContextParallel, Glm54ContextShards, PreparedGlm54ContextGather
 from .frontend import chat_template_asset
 from .generation import PreparedGeneration
 from .maintenance import PreparedMaintenance
-from .mla import _projection_activation_mode
+from .mla import ABSORBED_HEAD_DIM, KV_LORA_RANK, NUM_HEADS, _projection_activation_mode
 from .model import Glm54Config, Glm54VisionModel
 from .moe import SUPPORTED_WORLD_SIZES
 from .pool import ContinuationPool, page_bytes
-from .recipe import RECIPE, Glm54Parameters
+from .recipe import RECIPE, Glm54Parameters, context_window_records
 from .speculative import PreparedPrefill, PreparedSpeculativeDecode, SpeculativePreparation
 from .stack import DecoderScratch, PreparedGlm54Stack
 from .state import DecoderMetadata, continuation_layout
@@ -271,6 +274,16 @@ class PreparationConfig(BasePreparationConfig):
             or any(type(d) is not int or d < 0 for d in self.devices)
         ):
             raise ValueError("GLM-5.4 requires one, two, four, or eight distinct CUDA devices")
+        if self.parameters.context_parallel.enabled:
+            degree = self.parameters.context_parallel.effective_size(self.context_ranks)
+            if self.context_ranks not in (4, 8) or degree != self.context_ranks:
+                raise ValueError(
+                    "GLM-5.4 context parallelism requires the full TP4 or TP8 group"
+                )
+            if self.paged_swa or self.hosts is not None:
+                raise ValueError(
+                    "GLM-5.4 context parallelism requires a single host and ring SWA"
+                )
 
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -329,9 +342,13 @@ class PreparationConfig(BasePreparationConfig):
         return request_capacity(self.max_active)
 
     @property
+    def context_ranks(self) -> int:
+        return len(self.devices) if self.parameters.context_parallel.enabled else 1
+
+    @property
     def page_tokens(self) -> int:
-        """Logical tokens per replicated rank-local KV page."""
-        return PAGE_RECORDS
+        """Global positions covered by each rank's 64-record page."""
+        return PAGE_RECORDS * self.context_ranks
 
     @property
     def page_capacity(self) -> int:
@@ -347,7 +364,7 @@ class PreparationConfig(BasePreparationConfig):
             return self.pages
         return min(
             self.page_capacity,
-            self.prefill_chunk_size // self.page_tokens + 2 * self.request_capacity,
+            -(-self.prefill_chunk_size // self.page_tokens) + 2 * self.request_capacity,
         )
 
     @property
@@ -510,6 +527,8 @@ def prepare_rank(
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from ignition.preparation import core_snapshot
 
+    if config.context_ranks > 1 and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise ValueError("GLM-5.4 context parallelism requires SM120/SM121 GPUs")
     expert_activation = config.expert_activation
     if expert_activation == "auto":
         expert_activation = "a4" if is_sm103(device) else "a16"
@@ -581,8 +600,10 @@ def prepare_rank(
     vocab_first, vocab_last = shard.padded_partition(vocab_size, alignment=64)
     local_vocab = vocab_last - vocab_first
 
-    # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
+    # Page tables and transfers address logical pages. Attention sees one local 64-record block per page.
     page_tokens = config.page_tokens
+    context = shards = None
+    heads = candidates = records = None
     virtual_pages = None
     collective = prefill_collective = vocabulary_collective = None
     scoring = None
@@ -593,6 +614,9 @@ def prepare_rank(
             scoring,
             *tiered.close_resources(),
             host_embedding if hasattr(host_embedding, "close") else None,
+            heads,
+            candidates,
+            records,
             virtual_pages,
             prefill_collective,
             vocabulary_collective,
@@ -604,6 +628,7 @@ def prepare_rank(
             layout = continuation_layout(
                 weights.config,
                 page_tokens=page_tokens,
+                context_ranks=config.context_ranks,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
             )
@@ -621,6 +646,7 @@ def prepare_rank(
             per_page_bytes = page_bytes(
                 weights.config,
                 page_tokens=page_tokens,
+                context_ranks=config.context_ranks,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
             )
@@ -637,6 +663,7 @@ def prepare_rank(
                 pages,
                 device,
                 page_tokens=page_tokens,
+                context_ranks=config.context_ranks,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
                 storage=core_storage,
@@ -743,6 +770,8 @@ def prepare_rank(
                 "host_embedding": config.host_embedding,
             }
             forward_namespace = dict(tiered.identity_fields())
+            if config.context_ranks > 1:
+                forward_namespace["context_ranks"] = config.context_ranks
             if config.mtp:
                 if config.draft_expert_quantization is not None:
                     forward_namespace["draft_expert_quantization"] = config.draft_expert_quantization
@@ -778,6 +807,46 @@ def prepare_rank(
             )
             preparation.session = session
             session.__enter__()
+            if config.context_ranks > 1:
+                world = config.context_ranks
+                shards = Glm54ContextShards.on(rank, world, device)
+                heads = create_head_exchange(
+                    group,
+                    device,
+                    max_rows=decode_rows,
+                    heads=NUM_HEADS,
+                    head_dim=KV_LORA_RANK,
+                    query_head_dim=ABSORBED_HEAD_DIM,
+                    ipc=ipc,
+                )
+                candidates = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=min(512, config.token_capacity),
+                    columns=4 * INDEX_TOPK * world,
+                    ipc=ipc,
+                )
+                if world == 4:
+                    records = create_varlen_gather_runtime(group, device, ipc=ipc)
+                else:
+                    window = min(context_window_records(world), config.context // world)
+                    records = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=1,
+                        columns=world * window * LATENT_RECORD_BYTES // 2,
+                        ipc=ipc,
+                    )
+                gather = PreparedGlm54ContextGather(
+                    shards,
+                    config.context,
+                    runtime=records,
+                    session=session,
+                    coordinator=coordinator,
+                )
+                context = ContextParallel(
+                    shards, heads, candidates, coordinator, gather
+                )
             register_benchmark_state(
                 session,
                 pool.backing,
@@ -827,7 +896,7 @@ def prepare_rank(
                 device,
                 shard=shard,
                 sample_rows=1,
-                page_tokens=page_tokens,
+                page_tokens=PAGE_RECORDS,
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
@@ -839,7 +908,7 @@ def prepare_rank(
                 device,
                 shard=shard,
                 sample_rows=sample_rows,
-                page_tokens=page_tokens,
+                page_tokens=PAGE_RECORDS,
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
@@ -865,6 +934,7 @@ def prepare_rank(
                     max_cache_pages=max_cache_pages,
                     prefill_tokens=config.prefill_chunk_size,
                     decode_tokens=decode_rows,
+                    context=context,
                     sampling_defaults=RECIPE.sampling_defaults,
                 )
                 buffers["draft_page_tables"] = speculation.draft_tables
@@ -1005,7 +1075,8 @@ def prepare_rank(
                                 session=session,
                                 name=name,
                                 workspace=arena,
-                                page_tokens=page_tokens,
+                                page_tokens=PAGE_RECORDS,
+                                context=context,
                                 feedback=feedback,
                                 max_cache_pages=max_cache_pages,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
@@ -1020,6 +1091,7 @@ def prepare_rank(
                                 mode=mode,
                                 shard=shard,
                                 pool=pool,
+                                shards=shards,
                                 validate_prefill=(
                                     vision_state.validate_prefill
                                     if vision_state is not None and mode == "prefill"
@@ -1154,6 +1226,8 @@ def prepare_rank(
         transient_tune = transient_storage_context(core_storage)
         with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
             tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+        if context is not None:
+            context.examples.clear()
         torch.cuda.empty_cache()
 
         from hyperflare_recipes.components.expert_overlap import (
@@ -1320,11 +1394,19 @@ def prepare_rank(
             continuation=pool.backing.nbytes,
             kv=kv_bytes,
             operator_scratch=arena.nbytes,
-            decoder_scratch=_tensor_bytes(prefill_storage, decoder_storage),
+            decoder_scratch=_tensor_bytes(prefill_storage, decoder_storage)
+            + (
+                0
+                if context is None
+                else sum(size for _, size in context.gather.zero_ranges())
+            ),
             collective=collective,
             headroom=config.headroom_bytes,
             compiled_reservation=(
-                sum(signature.kind in _COMPILED_KINDS for signature in signatures.values())
+                sum(
+                    signature.kind in _COMPILED_KINDS
+                    for signature in signatures.values()
+                )
                 * COMPILED_FORWARD_BYTES
                 if integrated and config.compile_decoder and core_storage is None
                 else 0
@@ -1383,7 +1465,7 @@ def prepare_rank(
         else:
             eos_token_ids = list(weights.config.eos_token_id)
 
-        cache_regions = pool.history_regions(buffers, replicated=True)
+        cache_regions = pool.history_regions(buffers, replicated=context is None)
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,
@@ -1448,6 +1530,7 @@ def prepare_rank(
             prefill_collective,
             vocabulary_collective,
             coordinator,
+            context,
             speculation,
             vision_state,
             vision_inputs,
@@ -1479,6 +1562,7 @@ def prepare_rank(
             export_zero_ranges=(
                 *(() if scoring is None else scoring.zero_ranges()),
                 *completion.zero_ranges(),
+                *(() if context is None else context.gather.zero_ranges()),
                 *tiered.zero_ranges(),
             ),
             close_resources=_dedupe_close_resources(*rank_resources()),

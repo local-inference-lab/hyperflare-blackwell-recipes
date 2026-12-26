@@ -19,6 +19,7 @@ VOCABULARY = 154880
 INPUT_VOCABULARY = 154880
 LATENT_RECORD_BYTES = 656
 INDEX_RECORD_BYTES = 132
+INDEX_TOPK = 2048
 PAGE_RECORDS = 64
 LOOP_SWA_WINDOW = 128
 
@@ -73,6 +74,32 @@ def checkpoint_encoding(name: str, dtype, shape):
             if nbytes > 0 and nbytes % c.CodecEncoding.INDEX_132.block_bytes == 0:
                 return c.CodecEncoding.INDEX_132
     return c.default_field_encoding(name, dtype, shape)
+
+
+def local_page_blocks(
+    page_tokens: int, *, context_ranks: int = 1, paged_swa: bool = False
+) -> int:
+    """Return the number of rank-local 64-record blocks in a logical page."""
+    if (
+        type(page_tokens) is not int
+        or page_tokens <= 0
+        or page_tokens % PAGE_RECORDS != 0
+    ):
+        raise ValueError(
+            f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}"
+        )
+    if type(context_ranks) is not int or context_ranks not in (1, 4, 8):
+        raise ValueError("GLM-5.4 context_ranks must be 1, 4, or 8")
+    if context_ranks > 1:
+        if paged_swa:
+            raise ValueError(
+                "GLM-5.4 context parallelism requires ring SWA, not paged_swa"
+            )
+        if page_tokens != PAGE_RECORDS * context_ranks:
+            raise ValueError(
+                f"GLM-5.4 context parallelism requires page_tokens={PAGE_RECORDS * context_ranks}"
+            )
+    return page_tokens // (PAGE_RECORDS * context_ranks)
 
 
 def _page_view(tensor: torch.Tensor, *, blocks_per_page: int, record_bytes: int, label: str) -> torch.Tensor:
@@ -140,6 +167,7 @@ def mla_history_regions(
     loop_start: int = 26,
     loop_swa_window: int = LOOP_SWA_WINDOW,
     paged_swa: bool = False,
+    context_ranks: int = 1,
 ) -> list[dict]:
     """Register GLM-5.4 paged latent, optional paged cycle-1 SWA, and full-indexer regions.
 
@@ -157,12 +185,14 @@ def mla_history_regions(
         raise ValueError("MLA history region replicated flag must be a bool")
     if type(paged_swa) is not bool:
         raise ValueError("MLA history region paged_swa flag must be a bool")
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
+    blocks_per_page = local_page_blocks(
+        page_tokens, context_ranks=context_ranks, paged_swa=paged_swa
+    )
+    if context_ranks > 1 and replicated:
+        raise ValueError("GLM-5.4 context-sharded history cannot be replicated")
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
 
-    blocks_per_page = page_tokens // PAGE_RECORDS
     cache_regions: list[dict] = []
 
     def register_latent(name: str, tensor: torch.Tensor) -> None:

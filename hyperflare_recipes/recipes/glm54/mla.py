@@ -24,6 +24,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS
+from .dcp import ContextParallel, PreparedGlm54DecodeHeadExchange
 from .indexer import (
     INDEX_HEAD_DIM,
     INDEX_K_NORM_EPS,
@@ -269,8 +270,8 @@ class PreparedGlm54MLA:
     loop cycle 0 layers 26..53, coda layers 54..77, and MTP layer 78), the
     operator writes 656-byte FP8 latent plus BF16 interleaved 3D MRoPE records
     into ``state.cache`` at ``metadata.token_slots``. Full-indexer layers run
-    ``PreparedGlm54Indexer`` to select physical top-k slots; shared layers reuse
-    the preceding full-indexer layer's ``(prev_topk_indices, prev_selected_lengths)``.
+    ``PreparedGlm54Indexer`` once per anchor. Shared layers reuse its physical
+    slots in decode or its global slab offsets in context-parallel prefill.
 
     In dual-bank mode (``dual_bank=True``, used by loop cycle 1 layers 26..53),
     the operator writes cycle 1's latent records into ``state.loop.cache`` at
@@ -300,6 +301,7 @@ class PreparedGlm54MLA:
         workspace,
         page_tokens: int = PAGE_RECORDS,
         max_cache_pages: int | None = None,
+        context: ContextParallel | None = None,
         dual_bank: bool = False,
         cache_only: bool = False,
         swa_slot_builder: PreparedSwaSlotBuilder | None = None,
@@ -388,6 +390,22 @@ class PreparedGlm54MLA:
             else (float(config.rope_theta) if config is not None else DEFAULT_TEXT_ROPE_THETA)
         )
 
+        if context is not None and (
+            heads * context.shards.world != NUM_HEADS or blocks_per_page != 1
+        ):
+            raise ValueError(
+                "GLM-5.4 context ranks must partition all 64 heads and store one block per page"
+            )
+        self.context = context
+        self.draft = (
+            context is not None and module.layer_idx == module.config.num_hidden_layers
+        )
+        self.exchange = None
+        self.context_gather = (
+            context.gather
+            if context is not None and mode == "prefill" and not cache_only
+            else None
+        )
         self.module = module
         self.state = state
         self.cache = state.cache
@@ -633,6 +651,7 @@ class PreparedGlm54MLA:
                 name=f"{name}.indexer",
                 workspace=workspace,
                 page_tokens=page_tokens,
+                context=context,
                 position_axes=position_axes,
                 mrope_section=resolved_section,
                 rope_theta=resolved_theta,
@@ -664,47 +683,38 @@ class PreparedGlm54MLA:
         swa_slot_builder: PreparedSwaSlotBuilder | None,
         max_cache_pages: int | None,
     ) -> tuple[PreparedSparseMLA, PreparedSwaSlotBuilder | None]:
-        max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
-        sparse_mode = "decode" if self.mode == "decode" else "extend"
-        if not dual_bank:
-            caps = sparse_mla.Caps(
-                device=self.device,
-                num_q_heads=self.heads,
-                max_q_rows=self.rows,
-                max_width=INDEX_TOPK,
-                softmax_scale=self.module.scaling,
-                max_batch=self.rows,
-                max_kv_rows=max_kv_rows,
-                kv_dtype=torch.uint8,
-                head_dim=ABSORBED_HEAD_DIM,
-                v_head_dim=KV_LORA_RANK,
-                page_size=PAGE_RECORDS,
-                model_type=sparse_mla.ModelType.GLM_NSA,
-                cache_record_bytes=LATENT_RECORD_BYTES,
-                has_extra_cache=False,
-                mode=sparse_mode,
+        cache = state.cache
+        max_kv_rows = (
+            max(cache.shape[0], self.blocks_per_page * (max_cache_pages or 0))
+            * PAGE_RECORDS
+        )
+        query, output, lse = scratch.absorbed_query, scratch.attended, None
+        if self.context_gather is not None:
+            cache = self.context_gather.slab
+            max_kv_rows = cache.shape[0] * PAGE_RECORDS
+            page_tokens = self.context.shards.page_tokens
+            if (
+                max_kv_rows % page_tokens != 0
+                or metadata.block_table.shape != (1, max_kv_rows // page_tokens)
+            ):
+                raise ValueError(
+                    "GLM-5.4 prefill slab must cover one complete request table"
+                )
+        elif self.context is not None:
+            self.exchange = PreparedGlm54DecodeHeadExchange(
+                self.context, query, output, session=session, name=name
             )
-            attention = PreparedSparseMLA(
-                scratch.absorbed_query,
-                state.cache,
-                scratch.selected_indices,
-                scratch.visible,
-                scratch.selected_lengths,
-                scratch.attended,
-                caps=caps,
-                session=session,
-                name=f"{name}.attention",
-                workspace=workspace,
+            query, output, lse = (
+                self.exchange.query,
+                self.exchange.partial,
+                self.exchange.lse,
             )
-            return attention, None
 
-        assert state.loop is not None
-        assert scratch.swa_selected_indices is not None and scratch.swa_selected_lengths is not None
-        window_tokens = int(state.loop.window_tokens)
-        extra_page_size = self._extra_page_size
+        window_tokens = int(state.loop.window_tokens) if dual_bank else 0
+        extra_page_size = self._extra_page_size if dual_bank else PAGE_RECORDS
         caps = sparse_mla.Caps(
             device=self.device,
-            num_q_heads=self.heads,
+            num_q_heads=query.shape[1],
             max_q_rows=self.rows,
             max_width=INDEX_TOPK,
             softmax_scale=self.module.scaling,
@@ -716,26 +726,32 @@ class PreparedGlm54MLA:
             page_size=PAGE_RECORDS,
             model_type=sparse_mla.ModelType.GLM_NSA,
             cache_record_bytes=LATENT_RECORD_BYTES,
-            has_extra_cache=True,
+            has_extra_cache=dual_bank,
             max_extra_width=window_tokens,
             extra_page_size=extra_page_size,
-            mode=sparse_mode,
+            mode="decode" if self.mode == "decode" else "extend",
+            # Only decode crosses head shards. Extend's base-2 LSE is never consumed.
+            return_lse=self.exchange is not None,
+            lse_scale="natural" if self.exchange is not None else "base2",
         )
         attention = PreparedSparseMLA(
-            scratch.absorbed_query,
-            state.cache,
+            query,
+            cache,
             scratch.selected_indices,
             scratch.visible,
             scratch.selected_lengths,
-            scratch.attended,
+            output,
             caps=caps,
             session=session,
             name=f"{name}.attention",
             workspace=workspace,
-            extra_cache=state.loop.cache,
-            extra_selected=scratch.swa_selected_indices,
-            extra_selected_lengths=scratch.swa_selected_lengths,
+            lse=lse,
+            extra_cache=state.loop.cache if dual_bank else None,
+            extra_selected=scratch.swa_selected_indices if dual_bank else None,
+            extra_selected_lengths=scratch.swa_selected_lengths if dual_bank else None,
         )
+        if not dual_bank:
+            return attention, None
         builder = (
             swa_slot_builder
             if swa_slot_builder is not None
@@ -799,6 +815,10 @@ class PreparedGlm54MLA:
         )
 
         view = object.__new__(PreparedGlm54MLA)
+        view.context = self.context
+        view.draft = False
+        view.context_gather = self.context_gather
+        view.exchange = None
         view.module = self.module
         view.state = self.state
         view.cache = self.state.cache
@@ -869,7 +889,7 @@ class PreparedGlm54MLA:
         self.cache = cache
         if not self.dual_bank:
             self.writer.rebind_cache(cache)
-        if self.attention is not None:
+        if self.attention is not None and self.context_gather is None:
             self.attention.rebind_cache(cache)
 
     def rebind_extra_cache(self, extra_cache: torch.Tensor) -> None:
@@ -916,6 +936,8 @@ class PreparedGlm54MLA:
             self._absorb_key_projection.functional(session=session)
         if self.attention is not None:
             self.attention.functional(session=session)
+        if self.exchange is not None:
+            self.exchange.functional(session=session)
         if self.swa_slot_builder is not None:
             self.swa_slot_builder.functional()
         self.scratch = None
@@ -1131,52 +1153,54 @@ class PreparedGlm54MLA:
 
             visible = (metadata.positions + 1).clamp_min(0).to(torch.int32)
             assert self.attention is not None and self.value_expansion is not None
-            if self.attention.output is None and not self.attention.return_lse:
+            carry = (topk_indices, selected_lengths)
+            cache = self.cache
+            if self.exchange is not None:
+                shards = self.context.shards
+                (topk_indices, selected_lengths), carry = shards.decode_selection(
+                    carry,
+                    metadata,
+                    anchor=self.indexer is not None,
+                    draft=self.draft,
+                )
+                visible = shards.local_tokens(visible)
+                absorbed_query = self.exchange.gather_query(absorbed_query)
                 if self.dual_bank:
-                    expanded = self.attention.attend_and_expand(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        self.value_expansion.weight,
-                        cache=self.cache,
-                        extra_cache=resolved_extra_cache,
-                        extra_selected=swa_indices,
-                        extra_selected_lengths=swa_lengths,
-                    )
-                else:
-                    expanded = self.attention.attend_and_expand(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        self.value_expansion.weight,
-                        cache=self.cache,
-                    )
-            else:
-                if self.dual_bank:
-                    attended = self.attention(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        cache=self.cache,
-                        extra_cache=resolved_extra_cache,
-                        extra_selected=swa_indices,
-                        extra_selected_lengths=swa_lengths,
-                    )
-                else:
-                    attended = self.attention(
-                        absorbed_query,
-                        topk_indices,
-                        visible,
-                        selected_lengths,
-                        cache=self.cache,
-                    )
-                expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
+                    swa_lengths = shards.swa_lengths(metadata.positions, swa_lengths)
+            elif self.context_gather is not None:
+                cache = self.context_gather(
+                    cache, metadata.block_table[0], visible.amax().reshape(1)
+                )
 
-            output = self.projections["o_proj"](expanded.reshape(rows, self.heads * V_HEAD_DIM))
-            return output, topk_indices, selected_lengths
+            banks = {
+                "cache": cache,
+                "extra_cache": resolved_extra_cache,
+                "extra_selected": swa_indices,
+                "extra_selected_lengths": swa_lengths,
+            }
+            if self.attention.output is None and not self.attention.return_lse:
+                expanded = self.attention.attend_and_expand(
+                    absorbed_query,
+                    topk_indices,
+                    visible,
+                    selected_lengths,
+                    self.value_expansion.weight,
+                    **banks,
+                )
+            else:
+                attended = self.attention(
+                    absorbed_query, topk_indices, visible, selected_lengths, **banks
+                )
+                if self.exchange is not None:
+                    attended = self.exchange.combine(*attended)
+                expanded = self.value_expansion(attended.transpose(0, 1)).transpose(
+                    0, 1
+                )
+
+            output = self.projections["o_proj"](
+                expanded.reshape(rows, self.heads * V_HEAD_DIM)
+            )
+            return output, *carry
 
         # Bound (non-functional) execution writes into caller-owned MLAScratch.
         if extra_cache is not None:
@@ -1264,14 +1288,38 @@ class PreparedGlm54MLA:
                 s.selected_lengths.copy_(prev_selected_lengths)
             topk_indices, selected_lengths = s.selected_indices, s.selected_lengths
 
+        carry = (topk_indices, selected_lengths)
         s.visible.copy_((metadata.positions + 1).clamp_min(0).to(torch.int32))
         assert self.attention is not None and self.value_expansion is not None
+        if self.exchange is not None:
+            shards = self.context.shards
+            if self.indexer is None:
+                carry = (prev_topk_indices, prev_selected_lengths)
+            else:
+                # Bound attention overwrites the indexer's output buffers with physical slots.
+                if self.draft:
+                    carry = (topk_indices.clone(), selected_lengths.clone())
+                physical, carry = shards.decode_selection(
+                    carry, metadata, anchor=True, draft=self.draft
+                )
+                s.selected_indices.copy_(physical[0])
+                s.selected_lengths.copy_(physical[1])
+            s.visible.copy_(shards.local_tokens(s.visible))
+            if self.dual_bank:
+                s.swa_selected_lengths.copy_(
+                    shards.swa_lengths(metadata.positions, s.swa_selected_lengths)
+                )
+            self.exchange.gather_query(s.absorbed_query)
+        elif self.context_gather is not None:
+            self.context_gather(self.cache, metadata.block_table[0], s.visible.amax().reshape(1))
         attended = self.attention()
+        if self.exchange is not None:
+            attended = self.exchange.combine(attended, self.attention.lse)
         expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
         if expanded is not s.expanded:
             s.expanded.copy_(expanded)
         output = self.projections["o_proj"](s.expanded.view(rows, self.heads * V_HEAD_DIM))
-        return output, topk_indices, selected_lengths
+        return output, *carry
 
 
 __all__ = [

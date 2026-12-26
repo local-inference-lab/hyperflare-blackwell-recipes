@@ -25,6 +25,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
@@ -54,6 +55,7 @@ _INDEX_HEAD_DIM = 128
 _NUM_FULL_INDEXERS = 21
 
 # Paged KV and continuation state geometry (64 local records per rank per page).
+_CONTEXT_TOKENS = 1_048_576
 _PAGE_RECORDS = 64
 _LATENT_RECORD_BYTES = 656
 _INDEX_RECORD_BYTES = 132
@@ -63,8 +65,8 @@ _TARGET_PAGE_BYTES = _NUM_LAYERS * _LATENT_PAGE_BYTES + _NUM_FULL_INDEXERS * _IN
 _MTP_PAGE_BYTES = _TARGET_PAGE_BYTES + _LATENT_PAGE_BYTES + _INDEX_PAGE_BYTES  # 3,502,592
 _LOOP_SWA_PAGE_BYTES = _NUM_LOOP_LAYERS * _LATENT_PAGE_BYTES  # 1,175,552
 
-# Exact continuation row byte counts from continuation_layout() in default ring-SWA mode
-# (replicated 64-token pages; each loop layer holds a full 128-record ring in state_pool).
+# Each rank retains a 64-record partial page and a full 128-record ring per loop layer
+# in ring-SWA mode, whether or not the full-context pages are sharded.
 _PLAIN_STATE_ROW_BYTES = 5_816_064
 _MTP_STATE_ROW_BYTES = 5_917_184
 
@@ -196,6 +198,45 @@ def _costs(*, speculating: bool) -> RankCosts:
     )
 
 
+def context_window_records(world_size: int) -> int:
+    """Local latent records per rank in one prefill gather window."""
+    if world_size == 4:
+        return 65_536
+    if world_size == 8:
+        return 8_192
+    raise UsageError(
+        f"--context-parallel on GLM-5.4 requires TP4 or TP8, got TP{world_size}"
+    )
+
+
+@dataclass(frozen=True)
+class _Glm54ContextParallelParameters(ContextParallelParameters):
+    """Opt in to sharding full-context KV pages across all tensor-parallel ranks."""
+
+    enabled: bool = param(
+        False,
+        flag="--context-parallel",
+        manifest_key="context_parallel",
+        dict_key="context_parallel",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="shard full-context KV pages across all ranks on a single host (SM120/SM121, TP4 or TP8);"
+        " incompatible with --paged-swa",
+        status_label=lambda v: "context parallelism" if v else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        # Disabled deployments store size zero in the manifest, not a group divisor.
+        if self.enabled:
+            super().validate(context)
+
+    def effective_size(self, world_size: int | None) -> int:
+        return super().effective_size(world_size) if self.enabled else 0
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        return ["--context-parallel"] if self.enabled else []
+
+
 @dataclass(frozen=True)
 class _Glm54OnlineMXFP8Parameters(OnlineMXFP8Parameters):
     """Load-time MXFP8 conversion enabled by default for GLM-5.4 BF16 projections."""
@@ -297,6 +338,7 @@ class Glm54Parameters(RecipeParameters):
         offloaded_expert_bytes=_OFFLOADED_EXPERT_BYTES,
     )
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    context_parallel: ContextParallelParameters = _Glm54ContextParallelParameters()
     compress_expert_scales: bool = param(
         True,
         flag="--compress-expert-scales",
@@ -380,6 +422,33 @@ class Glm54Parameters(RecipeParameters):
         )
 
     def validate(self, context: ParameterContext) -> None:
+        if self.context_parallel.enabled:
+            if self.paged_swa:
+                raise UsageError(
+                    "--context-parallel cannot be combined with --paged-swa on GLM-5.4"
+                )
+            world_size = (
+                context.world_size
+                if context.world_size is not None
+                else self.tensor_parallel
+            )
+            if world_size is not None:
+                context_window_records(world_size)
+                if self.context_parallel.effective_size(world_size) != world_size:
+                    raise UsageError(
+                        "--context-parallel on GLM-5.4 requires the full tensor-parallel group"
+                    )
+            hosts = {
+                host
+                for gpu in context.gpus
+                if (host := getattr(gpu, "host", None)) is not None
+            }
+            if self.multi_host or self.roce_ring or self.roce_chain or len(hosts) > 1:
+                raise UsageError("--context-parallel on GLM-5.4 requires a single host")
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError(
+                    "--context-parallel on GLM-5.4 requires SM120/SM121 GPUs"
+                )
         super().validate(context)
         spec = self.speculation
         if spec is None or spec.draft_tokens < 1:
@@ -396,6 +465,21 @@ class Glm54Parameters(RecipeParameters):
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
+        world_size = context.world_size
+        if self.context_parallel.enabled and world_size is not None:
+            # Prefill reuses one global slab, a gather window, and int64 rank counts.
+            # TP8 also stages the local source separately from the gathered rows.
+            window_rows = world_size + int(world_size == 8)
+            records = _CONTEXT_TOKENS + window_rows * context_window_records(world_size)
+            return replace(
+                costs,
+                page_tokens=self.context_parallel.adjust_page_tokens(
+                    _PAGE_RECORDS, context
+                ),
+                graph_bytes=costs.graph_bytes
+                + records * _LATENT_RECORD_BYTES
+                + world_size * 8,
+            )
         if self.paged_swa:
             # Paged SWA moves the 28 cycle-1 banks into KV_PAGES and keeps one partial
             # 64-record page per loop layer in state_pool instead of a 128-record ring.
@@ -584,6 +668,9 @@ def prepare(
     With ``ranks``, rank zero's multi-host rendezvous, each rank uses its own host's GPU 0.
     KV pages fill the free memory measured after graph capture, not the plan's estimate.
     """
+    if ranks is not None and plan.parameters.context_parallel.enabled:
+        raise UsageError("--context-parallel on GLM-5.4 requires a single host")
+
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
     from .frontend import chat_template_asset
@@ -661,7 +748,7 @@ RECIPE = Recipe(
             draft_bytes=_DRAFT_BYTES,
         ),
     ),
-    context=1_048_576,
+    context=_CONTEXT_TOKENS,
     page_tokens=_PAGE_RECORDS,
     parameters=Glm54Parameters(
         max_concurrency=32,

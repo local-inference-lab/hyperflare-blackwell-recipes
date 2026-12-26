@@ -2,7 +2,7 @@
 
 GLM-5.4 (`GlmLoopForConditionalGeneration`) prepares the multimodal language
 and vision stack across TP4 and TP8 with a 1,048,576-token logical context,
-replicated 64-record per-rank KV pages (`page_tokens=64`), 4,096-token default
+replicated KV pages by default (`page_tokens=64`), 4,096-token default
 prefill chunks, rectangular multi-token prediction (MTP) speculation (5 drafts
 default, max 7, 128-row token capacity), and a separable 24-layer
 `glm_loop_vision` encoder supporting images and timestamped video chunks
@@ -34,8 +34,8 @@ preprocessing (`NVIDIA/hyperflare-inference#1406`).
   starting at `6` through `74`) plus MTP layer `78`; the remaining 57 target
   layers share top-k indices from the preceding full-indexer layer. During loop
   cycle 1, layers `26..53` read and write a separate 128-token sliding-window
-  latent bank (`loop_swa_window=128`) rather than the full-context bank used in
-  cycle 0.
+  latent bank (`loop_swa_window=128`). Each query attends to that bank and
+  the selected cycle-0 records in a single softmax.
 - **Vision encoder, 3D MRoPE, and video framing (`glm_loop_vision`):** A
   replicated 24-layer ViT (`hidden_size=1024`, `intermediate_size=4096`,
   `num_heads=16`, `patch_size=14`, `temporal_patch_size=2`,
@@ -69,6 +69,44 @@ preprocessing (`NVIDIA/hyperflare-inference#1406`).
   continuation row by `1.12 MiB` to one partial 64-record page per loop layer
   (`4.52 MiB` / `4,741,632` bytes with MTP, `4.43 MiB` / `4,640,512` bytes
   without).
+
+## Decode context parallelism
+
+Decode context parallelism is disabled by default (`--no-context-parallel`).
+Enabling `--context-parallel` stripes the full-context latent and unpooled
+index planes across all four or eight tensor-parallel ranks on a single
+SM120/SM121 host. It requires the default ring SWA layout. `--paged-swa`
+stores its window in the full-context page table and cannot be combined with
+sharding. SM103 index selection does not return the scores needed for the
+cross-rank merge.
+
+Global token `t` belongs to rank `t % TP` at local position `t // TP`. Each
+logical page covers 256 tokens at TP4 or 512 at TP8. Each rank still stores
+64 records per plane, so page and continuation row byte counts are unchanged.
+The context limit remains 1,048,576 tokens. Each full indexer merges the ranks'
+scored candidates to select up to 2,048 global positions. MTP layer 78 uses its
+own page table and keeps draft iteration selections as global positions. Token
+ownership uses sequence position, not the three rotary coordinates.
+
+- **Prefill:** Each layer gathers its visible latent records into one shared
+  slab in global order (per-chunk gather traffic scales with the visible prefix
+  length, so long multi-chunk prompts re-gather earlier prefix records on each
+  layer call). Local query heads (16 at TP4, 8 at TP8) attend directly
+  to this slab; neither queries nor partial outputs cross ranks. Extend uses
+  base-2 log-sum-exp (LSE) internally and does not export LSE to a collective.
+  The slab costs 656 MiB per rank at the full context limit. TP4 gathers
+  variable-length prefixes of 65,536-record windows per rank (164 MiB total
+  staging per device). TP8 uses a gated fixed-width gather of 8,192 records
+  per rank (about 46 MiB including its separate send row). Empty windows skip
+  communication. The slab and staging buffers occupy device scratch, not
+  checkpoint weights or serialized initial data.
+- **Decode and verification:** Each of the 21 target indexers translates its
+  selection once to compact local physical slots. The 57 shared layers and
+  all 28 cycle-1 calls reuse those slots. Ranks gather the 64 query heads,
+  attend to their own records, and reduce-scatter values using natural-log
+  LSE. All ranks maintain identical SWA rings. Only the query token's owner
+  includes its window in the partial softmax, so the reduction counts each
+  window record once, including for short prefixes with empty shards.
 
 ## Checkpoint precision and load-time weight diet
 
@@ -184,4 +222,5 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
   on 4× SM120, resident TP8 on 8× SM120, resident TP4 on `>= 128 GiB` GPUs,
   SM121, and SM103), vision capacities `4096`–`32768` live serving,
   `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving, and
-  decode context parallelism (DCP).
+  `--context-parallel` on TP4 or TP8. The replicated-cache qualification
+  results do not establish sharded-cache correctness or throughput.
