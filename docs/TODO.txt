@@ -1112,3 +1112,11 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+[ ] Capture real-checkpoint post-norm calibration states for DeepSeek V4
+    DSpark (`--draft-head-quantization nvfp4 --draft-head-calibration PATH` in
+    `hyperflare_recipes/recipes/deepseek4/`) and qualify full SM120 exported-core
+    serving acceptance rate and export VRAM peak against unaligned NVFP4 RTN.
+    Export-time WSP + SmoothQuant streaming into `vocabulary.nvfp4_draft_head`,
+    TP-reduced `channel_absmax`, and DeepSeek V4 recipe wiring are implemented;
+    close once real-checkpoint DeepSeek V4 qualification completes.

@@ -173,6 +173,7 @@ jobs:
             tests/components/test_head_exchange_ptx.py \
             tests/components/test_global_kv_tap_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
+            tests/components/test_draft_wsp_realign.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_vocabulary_nvfp4_scale_search.py \

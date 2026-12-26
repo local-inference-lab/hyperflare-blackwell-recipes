@@ -95,6 +95,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def draft_head_calibration(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_calibration
+
+    @property
     def markov_head_quantization(self) -> str | None:
         return self.parameters.draft_quantization.markov_head_quantization
 
@@ -121,6 +125,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("DeepSeek V4 Markov head quantization must be omitted, nvfp4, or fp8")
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and self.draft_tokens < 1:
             raise ValueError("draft head quantization requires positive learned draft depth")
+        if self.draft_head_calibration is not None:
+            if not isinstance(self.draft_head_calibration, str) or not self.draft_head_calibration.strip():
+                raise ValueError("draft head calibration requires a non-empty file path")
+            if not self.dspark or self.draft_tokens < 1:
+                raise ValueError("draft head calibration requires positive learned draft depth")
+            if self.draft_head_quantization != "nvfp4":
+                raise ValueError("draft head calibration requires nvfp4 draft head quantization")
 
         image_capacity(self.max_active, self.image_concurrency)
         if type(self.stream_overlap) is not bool:
@@ -265,6 +276,26 @@ def _tune_shared_expert_schedules(
         torch.cuda.empty_cache()
 
 
+def _export_identity(
+    config_payload: dict,
+    headers: list[str],
+    world_size: int,
+    *,
+    draft_head_quantization: str | None = None,
+    draft_head_calibration_sha256: str | None = None,
+) -> str:
+    payload = {
+        "config": config_payload,
+        "headers": headers,
+        "world_size": world_size,
+        "contract": "deepseek4.graph-inputs.v1",
+    }
+    if draft_head_calibration_sha256 is not None:
+        payload["draft_head_quantization"] = draft_head_quantization
+        payload["draft_head_calibration_sha256"] = draft_head_calibration_sha256
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -282,7 +313,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, dspark=config.dspark,
                                     draft_head_quantization=config.draft_head_quantization,
-                                    markov_head_quantization=config.markov_head_quantization)
+                                    draft_head_calibration=config.draft_head_calibration,
+                                    markov_head_quantization=config.markov_head_quantization,
+                                    group=group)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -322,17 +355,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         coordinator = CollectivePreparation(group)
         collective, prefill_collective, vocabulary_collective, markov_collective = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage)
-        identity = hashlib.sha256(
-            json.dumps(
-                {
-                    "config": json.loads((metadata_path / "config.json").read_text()),
-                    "headers": [s.header_sha256 for s in manifest.shards],
-                    "world_size": shard.world_size,
-                    "contract": "deepseek4.graph-inputs.v1",
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        identity = _export_identity(
+            json.loads((metadata_path / "config.json").read_text()),
+            [s.header_sha256 for s in manifest.shards],
+            shard.world_size,
+            draft_head_quantization=config.draft_head_quantization,
+            draft_head_calibration_sha256=weights.draft_head_calibration_sha256,
+        )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -668,6 +697,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "device": config.devices[rank],
         "weights_bytes": weights.allocated_bytes,
         "draft_head_quantization": config.draft_head_quantization,
+        "draft_head_calibration": (
+            Path(config.draft_head_calibration).name if config.draft_head_calibration is not None else None
+        ),
+        "draft_head_calibration_sha256": weights.draft_head_calibration_sha256,
         "markov_head_quantization": config.markov_head_quantization,
         "mapped_host_bytes": 0,
         "offloaded_bytes": 0,

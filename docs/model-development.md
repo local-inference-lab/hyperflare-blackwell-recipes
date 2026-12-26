@@ -52,7 +52,8 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   - `ExpertScaleCompressionParameters` (`--expert-scale-compression native|csf`)
   - `OnlineMXFP8Parameters` (`--online-mxfp8`, `--online-mxfp8-scope`)
   - `DraftQuantizationParameters` (`--draft-head-quantization`,
-    `--draft-body-quantization`, `--markov-head-quantization`)
+    `--draft-head-calibration`, `--draft-body-quantization`,
+    `--markov-head-quantization`)
   - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
     `--offload-predictor auto|learned|direct|none`,
     `--offload-predictor-weights`, `--offload-extents-dir`,

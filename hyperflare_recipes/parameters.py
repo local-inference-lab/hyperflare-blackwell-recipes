@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, ClassVar
 
 from ignition.errors import UsageError
@@ -546,8 +548,22 @@ class DraftQuantizationParameters(ParameterGroup):
         default_label="checkpoint precision",
         help="prepare the draft Markov transition projection in a quantized format",
     )
+    draft_head_calibration: str | None = param(
+        None,
+        flag="--draft-head-calibration",
+        metavar="PATH",
+        value_type=str,
+        enabled_attr="draft_head_calibration_enabled",
+        scope=ParameterScope.NONE,
+        requires_speculation=True,
+        default_label="none",
+        help="local safetensors calibration file with quantized_states and reference_states "
+             "(and optional ridge/alpha 0-D tensors or __metadata__ float strings) for "
+             "export-time WSP and SmoothQuant alignment of an NVFP4 draft head",
+    )
     draft_head_choices: tuple[str, ...] = ()
     draft_head_help_extra: str | None = None
+    draft_head_calibration_enabled: bool = False
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
     default_method: str | None = None
@@ -582,16 +598,42 @@ class DraftQuantizationParameters(ParameterGroup):
                 raise UsageError(f"--draft-body-quantization is not supported for {alias}")
             methods = " or ".join(self.draft_body_methods)
             raise UsageError(f"--draft-body-quantization requires --speculative-method {methods}")
+        if self.draft_head_calibration is not None:
+            if not self.draft_head_calibration_enabled:
+                raise UsageError(f"--draft-head-calibration is not supported for {alias}")
+            if not isinstance(self.draft_head_calibration, str) or not self.draft_head_calibration.strip():
+                raise UsageError("--draft-head-calibration requires a non-empty file path")
+            if spec is None or spec.draft_tokens < 1:
+                raise UsageError("--draft-head-calibration requires positive learned draft depth")
+            if self.draft_head_quantization != "nvfp4":
+                raise UsageError("--draft-head-calibration requires --draft-head-quantization nvfp4")
+            path = Path(self.draft_head_calibration).expanduser()
+            if not path.is_file():
+                raise UsageError(f"--draft-head-calibration file not found: {path.name}")
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         if context.root is None or context.root.speculation is None:
             return []
-        return super().manifest_parameters(context)
+        entries = super().manifest_parameters(context)
+        if (self.draft_head_calibration_enabled and self.draft_head_calibration is not None
+                and context.root.speculation.draft_tokens >= 1):
+            path = Path(self.draft_head_calibration).expanduser()
+            try:
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --draft-head-calibration file {path.name}: {exc.strerror}") from exc
+            entries.append(("speculation.draft_head_calibration_sha256", ParameterScope.DRAFT_WEIGHT, digest))
+        return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if context.root is None or context.root.speculation is None or context.root.speculation.draft_tokens < 1:
             return []
-        return super().reproduction_args(context)
+        args = super().reproduction_args(context)
+        if "--draft-head-calibration" in args:
+            index = args.index("--draft-head-calibration") + 1
+            args[index] = Path(args[index]).name
+        return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         if context is not None and context.root is not None and context.root.speculation is None:
@@ -603,6 +645,8 @@ class DraftQuantizationParameters(ParameterGroup):
             section["draft_body_quantization"] = self.draft_body_quantization
         if self.markov_head_choices:
             section["markov_head_quantization"] = self.markov_head_quantization
+        if self.draft_head_calibration_enabled and self.draft_head_calibration is not None:
+            section["draft_head_calibration"] = Path(self.draft_head_calibration).name
         return {"speculation": section} if section else {}
 
     def status_parts(self, context: ParameterContext) -> list[str]:
@@ -613,6 +657,9 @@ class DraftQuantizationParameters(ParameterGroup):
             parts.append(f"draft body {self.draft_body_quantization.upper()}")
         if self.draft_head_quantization is not None:
             parts.append(f"draft head {self.draft_head_quantization.upper()}")
+        if (self.draft_head_calibration_enabled and self.draft_head_calibration is not None
+                and context.root.speculation.draft_tokens >= 1):
+            parts.append(f"calibrated ({Path(self.draft_head_calibration).name})")
         if self.markov_head_quantization is not None:
             parts.append(f"markov head {self.markov_head_quantization.upper()}")
         return [", ".join(parts)] if parts else []
