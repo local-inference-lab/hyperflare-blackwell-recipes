@@ -1,6 +1,12 @@
 """Integer-bit selection oracles and exceptional inputs for ordered row top-k."""
 
+import os
+from pathlib import Path
 import random
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -103,6 +109,17 @@ def adversarial_rows(width=32768, topk=2048, seed=0):
     add('ignored_poisoned_suffix', [0x3F800000] * prefix + [0x7FFFFFFF] * (width - prefix), prefix)
     return (torch.tensor(rows, dtype=torch.int32).view(torch.float32),
             torch.tensor(lengths, dtype=torch.int32), torch.tensor(mapped, dtype=torch.int32), tuple(labels))
+
+
+def valid_boundary_rows(width, topk=512):
+    """Build rows with valid lengths spanning empty, underfull, exact-K, and full-width boundaries."""
+    candidates = [0, 1, min(256, width), min(topk - 1, width), min(topk, width), min(topk + 1, width), width]
+    lengths = torch.tensor(candidates, dtype=torch.int32)
+    ids = torch.arange(lengths.numel() * width, dtype=torch.int32).view(-1, width)
+    words = torch.tensor([signed32(bits) for bits in SPECIAL_SCORE_BITS], dtype=torch.int32)
+    scores = words[ids % len(words)].view(torch.float32)
+    ids[:, ::11] = -7
+    return scores, lengths, ids
 
 
 def negative_nan_without_coarse_overflow():
@@ -217,24 +234,94 @@ def test_validation_accepts_independent_storage_and_adjacent_output_views(device
         validate_ordered_topk(*operands)
 
 
+def _reject_before_scratch(operands, radix=None):
+    from hyperflare_recipes.components.ordered_row_topk import PreparedOrderedRowTopK
+
+    buffers = SimpleNamespace(zeros=lambda *_: pytest.fail('allocated scratch for invalid operands'))
+    with pytest.raises(ValueError):
+        PreparedOrderedRowTopK(*operands[:5], session=None, name='ordered', buffers=buffers, radix=radix)
+
+
+def _invalid_variants(value):
+    shape = (*value.shape[:-1], value.shape[-1] * 2)
+    sparse = torch.sparse_coo_tensor(torch.empty((value.ndim, 0), dtype=torch.int64),
+                                     value.new_empty(0), value.shape, check_invariants=False)
+    return (object(), sparse, value.to(torch.float64), value[:-1],
+            torch.empty(shape, dtype=value.dtype)[..., ::2], value.to('meta'))
+
+
 @pytest.mark.parametrize('index', range(8))
-def test_validation_rejects_changed_dtype_shape_or_stride(index):
+def test_validation_rejects_invalid_operands_before_preparation(index):
     from hyperflare_recipes.components.ordered_row_topk import validate_ordered_topk
 
-    operands = metadata_inputs()
-    operands[index] = operands[index].to(torch.float64)
-    with pytest.raises(ValueError):
-        validate_ordered_topk(*operands)
-    operands = metadata_inputs()
-    operands[index] = operands[index][:-1]
-    with pytest.raises(ValueError):
-        validate_ordered_topk(*operands)
-    operands = metadata_inputs()
-    original = operands[index]
-    shape = (*original.shape[:-1], original.shape[-1] * 2)
-    operands[index] = torch.empty(shape, dtype=original.dtype)[..., ::2]
-    with pytest.raises(ValueError):
-        validate_ordered_topk(*operands)
+    operands = metadata_inputs(width=1024, topk=512)
+    for invalid in _invalid_variants(operands[index]):
+        operands[index] = invalid
+        with pytest.raises(ValueError):
+            validate_ordered_topk(*operands)
+        if index < 5:
+            _reject_before_scratch(operands)
+
+
+@pytest.mark.parametrize('rows,width,topk,radix', [
+    (0, 512, 512, None), (1, 0, 512, None), (1, 1024, 511, False),
+    (2**16, 32768, 512, None), (2**22, 1, 512, None),
+    (1, 32769, 512, True), (1, 512, 512, 1), (1, 512, 512, 'false'),
+])
+def test_invalid_geometry_and_radix_do_not_consume_buffers(rows, width, topk, radix):
+    _reject_before_scratch(metadata_inputs('meta', rows=rows, width=width, topk=topk), radix)
+
+
+def test_distinct_storage_wrappers_detect_byte_overlap_before_preparation():
+    from hyperflare_recipes.components.ordered_row_topk import validate_ordered_topk
+
+    operands = metadata_inputs(rows=1, width=512, topk=512)
+    backing = bytearray(3 * operands[0].nbytes)
+    for index, offset in ((0, 0), (3, 512), (4, 1024)):
+        operands[index] = torch.frombuffer(backing, dtype=operands[index].dtype, count=512, offset=4 * offset).view(1, -1)
+    validate_ordered_topk(*operands)
+    for offset in (511, 513):
+        operands[3] = torch.frombuffer(backing, dtype=torch.float32, count=512, offset=4 * offset).view(1, -1)
+        with pytest.raises(ValueError, match='disjoint'):
+            validate_ordered_topk(*operands)
+        _reject_before_scratch(operands)
+
+
+def test_metadata_tracing_does_not_inspect_storage():
+    from torch._dynamo.testing import CompileCounter
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from hyperflare_recipes.components.ordered_row_topk import validate_ordered_topk
+
+    def checked_ids(*operands):
+        # Exercise in-graph computed scores and freshly allocated metadata under fullgraph=True.
+        scores = operands[0] + 0.0
+        ties = torch.empty_like(operands[7])
+        validate_ordered_topk(scores, *operands[1:7], ties)
+        return operands[4] + 1
+
+    operands = metadata_inputs(width=1024, topk=512)
+    operands[4].zero_()
+    traced = make_fx(checked_ids)(*operands)
+    assert torch.equal(traced(*operands), torch.ones_like(operands[4]))
+
+    counter = CompileCounter()
+    compiled = torch.compile(checked_ids, backend=counter, fullgraph=True)
+    for call_operands in (operands, metadata_inputs(width=1024, topk=512)):
+        call_operands[4].zero_()
+        assert torch.equal(compiled(*call_operands), torch.ones_like(call_operands[4]))
+    assert counter.frame_count == 1
+
+    # Identical mutable operand objects must still be rejected during tracing.
+    def checked_raw(*ops):
+        validate_ordered_topk(*ops)
+        return ops[4] + 1
+
+    duplicate = list(operands)
+    duplicate[7] = duplicate[6]
+    with pytest.raises(ValueError, match='must be disjoint from all live operands'):
+        make_fx(checked_raw)(*duplicate)
+    with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match='must be disjoint from all live operands'):
+        torch.compile(checked_raw, backend='eager', fullgraph=True)(*duplicate)
 
 
 @pytest.mark.parametrize('index', range(3, 8))
@@ -256,16 +343,8 @@ def test_underfull_widths_do_not_require_a_full_selection_budget(topk):
     validate_ordered_topk(*metadata_inputs(width=17, topk=topk))
 
 
-@pytest.mark.parametrize('width', [1, 64, 511, 512, 513])
-def test_radix_launch_has_complete_count_tiles_for_underfull_widths(monkeypatch, width):
-    from hyperflare_recipes.components import ordered_row_topk as component
-
-    operands = metadata_inputs(width=width, topk=512)
-    operation = object.__new__(component.PreparedOrderedRowTopK)
-    operation.rows, operation.width, operation.topk = 3, width, 512
-    operation.radix, operation.tiles = True, operands[6].shape[1]
-    (operation.scores, operation.lengths, operation.indices, operation.output_scores,
-     operation.output, operation.cutoffs, operation.greater, operation.ties) = operands
+@pytest.fixture
+def launches(monkeypatch):
     launches = []
 
     class Launch:
@@ -276,6 +355,19 @@ def test_radix_launch_has_complete_count_tiles_for_underfull_widths(monkeypatch,
             return lambda *args, **metadata: launches.append((self.kernel, grid, args, metadata))
 
     monkeypatch.setattr(torch.library, 'wrap_triton', Launch)
+    return launches
+
+
+@pytest.mark.parametrize('width', [1, 64, 511, 512, 513])
+def test_radix_launch_has_complete_count_tiles_for_underfull_widths(launches, width):
+    from hyperflare_recipes.components import ordered_row_topk as component
+
+    operands = metadata_inputs(width=width, topk=512)
+    operation = object.__new__(component.PreparedOrderedRowTopK)
+    operation.rows, operation.width, operation.topk = 3, width, 512
+    operation.radix, operation.tiles = True, operands[6].shape[1]
+    (operation.scores, operation.lengths, operation.indices, operation.output_scores,
+     operation.output, operation.cutoffs, operation.greater, operation.ties) = operands
     operation()
     radix, emit = launches
     assert radix[0] is component._radix_cutoff_counts
@@ -293,15 +385,209 @@ def test_fake_tensor_alias_validation_uses_storage_identity():
     from hyperflare_recipes.components.ordered_row_topk import validate_ordered_topk
 
     with FakeTensorMode():
-        operands = metadata_inputs()
+        operands = metadata_inputs(width=1024, topk=512)
+        shared = torch.empty((6, 512), dtype=torch.int32)
+        operands[3] = shared[:3].view(torch.float32)
+        operands[4] = shared[3:]
         validate_ordered_topk(*operands)
-        operands[7] = operands[6]
         with pytest.raises(ValueError, match='disjoint'):
-            validate_ordered_topk(*operands)
+            validate_ordered_topk(*operands[:7], operands[6])
+    operands[1] = torch.empty(3, dtype=torch.int32)
+    validate_ordered_topk(*operands)
+    operands[7] = operands[6]
+    with pytest.raises(ValueError, match='disjoint'):
+        validate_ordered_topk(*operands)
+    operands[4] = shared[2:5]
+    _reject_before_scratch(operands)
+
+
+def _prepare(monkeypatch, operands, *, radix=True):
+    from hyperflare_recipes.components import ordered_row_topk as component
+
+    monkeypatch.setattr(component, 'PreparedRowTopK', Mock())
+    buffers = SimpleNamespace(zeros=lambda shape, dtype: operands[0].new_zeros(shape, dtype=dtype))
+    return component.PreparedOrderedRowTopK(*operands[:5], session=None, name='ordered', buffers=buffers, radix=radix)
+
+
+def test_partial_and_released_calls_cannot_reuse_bound_tensors(monkeypatch, launches):
+    operands = metadata_inputs(width=1024, topk=512)
+    operation = _prepare(monkeypatch, operands)
+    for mask in range(1, 7):
+        with pytest.raises(ValueError):
+            operation(*(value if mask & (1 << i) else None for i, value in enumerate(operands[:3])))
+    operation.functional(session=None)
+    with pytest.raises(ValueError):
+        operation()
+    assert not launches
+
+
+@pytest.mark.parametrize('functional', [False, True])
+def test_invalid_explicit_inputs_fail_before_allocation_or_launch(monkeypatch, launches, functional):
+    operands = metadata_inputs(width=1024, topk=512)
+    operation = _prepare(monkeypatch, operands)
+    if functional:
+        operation.functional(session=None)
+    invalid = [metadata_inputs('meta', width=1024, topk=512)[:3]]
+    for index, value in enumerate(operands[:3]):
+        for replacement in _invalid_variants(value):
+            args = operands[:3]
+            args[index] = replacement
+            invalid.append(args)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('allocated storage before validating the explicit inputs')
+
+    monkeypatch.setattr(torch, 'empty', forbidden)
+    monkeypatch.setattr(torch, 'empty_like', forbidden)
+    monkeypatch.setattr(torch.Tensor, 'new_empty', forbidden)
+    for args in invalid:
+        with pytest.raises(ValueError):
+            operation(*args)
+    assert not launches
+
+
+def test_mixed_fake_modes_in_constructor_fail_before_scratch_allocation(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import ordered_row_topk as component
+
+    monkeypatch.setattr(component, 'PreparedRowTopK', Mock(side_effect=AssertionError('constructed selector')))
+    buffers = SimpleNamespace(zeros=Mock(side_effect=AssertionError('reserved scratch for mixed FakeTensor modes')))
+    real = metadata_inputs('cpu', width=1024, topk=512)[:5]
+    with FakeTensorMode():
+        fake_a = metadata_inputs('cuda:0', width=1024, topk=512)[:5]
+        fake_cpu_a = metadata_inputs('cpu', width=1024, topk=512)[:5]
+    with FakeTensorMode():
+        fake_b = metadata_inputs('cuda:0', width=1024, topk=512)[:5]
+
+    for bindings in (
+        (fake_a[0], fake_b[1], fake_a[2], fake_a[3], fake_a[4]),
+        (fake_a[0], fake_a[1], fake_a[2], fake_b[3], fake_a[4]),
+        (fake_cpu_a[0], real[1], fake_cpu_a[2], fake_cpu_a[3], fake_cpu_a[4]),
+    ):
+        with pytest.raises(ValueError, match='FakeTensor'):
+            component.PreparedOrderedRowTopK(*bindings, session=None, name='ordered', buffers=buffers, radix=True)
+    buffers.zeros.assert_not_called()
+
+
+def test_mixed_real_and_fake_explicit_inputs_fail_before_allocation(monkeypatch, launches):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    real = metadata_inputs('cpu', width=1024, topk=512)
+    with FakeTensorMode():
+        fake_a = metadata_inputs('cpu', width=1024, topk=512)[:3]
+    with FakeTensorMode():
+        fake_b = metadata_inputs('cpu', width=1024, topk=512)[:3]
+    operation = _prepare(monkeypatch, real).functional(session=None)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('allocated storage for mixed real/FakeTensor explicit inputs')
+
+    monkeypatch.setattr(torch, 'empty', forbidden)
+    monkeypatch.setattr(torch, 'empty_like', forbidden)
+    monkeypatch.setattr(torch.Tensor, 'new_empty', forbidden)
+    for args in (
+        (real[0], fake_a[1], fake_a[2]),
+        (fake_a[0], real[1], real[2]),
+        (fake_a[0], fake_b[1], fake_a[2]),
+    ):
+        with pytest.raises(ValueError, match='FakeTensor'):
+            operation(*args)
+    assert not launches
+
+
+@pytest.mark.parametrize('radix', [True, False])
+def test_escaped_fake_cuda_inputs_keep_outputs_and_scratch_fake(monkeypatch, launches, radix):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    with FakeTensorMode() as mode:
+        operands = metadata_inputs('cuda:1', width=1024, topk=512)
+        operation = _prepare(monkeypatch, operands, radix=radix).functional(session=None)
+    initialized = torch.cuda.is_initialized()
+    monkeypatch.setattr(torch.cuda, 'device', Mock(side_effect=AssertionError('entered a physical CUDA context')))
+    selected, scores = operation._run(*operands[:3])
+    assert selected.dtype == torch.int32 and scores.dtype == torch.float32
+    assert selected.shape == scores.shape == (3, 512)
+    assert len(launches) == (2 if radix else 3)
+    for tensor in (*launches[-1][2], selected, scores):
+        assert isinstance(tensor, FakeTensor) and tensor.fake_mode is mode
+        assert tensor.device == torch.device('cuda:1')
+    assert torch.cuda.is_initialized() == initialized
+
+
+@pytest.mark.parametrize('radix', [True, False])
+def test_escaped_fake_cuda_inputs_through_production_dispatch(monkeypatch, radix):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("production wrap_triton FakeTensor dispatch requires Triton JIT mode")
+
+    from b12x.attention import row_topk
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from hyperflare_recipes.components import ordered_row_topk as component
+
+    initialized = torch.cuda.is_initialized()
+    with FakeTensorMode() as mode:
+        operands = metadata_inputs('cuda:1', width=1024, topk=512)
+    buffers = SimpleNamespace(zeros=lambda shape, dtype: operands[0].new_zeros(shape, dtype=dtype))
+    finalizers = []
+    session = SimpleNamespace(prepare=lambda *args, **kwargs: None, register_finalizer=finalizers.append)
+
+    # Spy pass-throughs record dispatched targets while still invoking real production dispatch.
+    dispatched_kernels = []
+    real_wrap_triton = torch.library.wrap_triton
+
+    def spy_wrap_triton(kernel):
+        dispatched_kernels.append(kernel)
+        return real_wrap_triton(kernel)
+
+    selector_calls = []
+    real_topk = row_topk.topk
+
+    def spy_topk(plan, *args, **kwargs):
+        selector_calls.append(plan)
+        return real_topk(plan, *args, **kwargs)
+
+    monkeypatch.setattr(torch.library, 'wrap_triton', spy_wrap_triton)
+    monkeypatch.setattr(row_topk, 'topk', spy_topk)
+    monkeypatch.setattr(torch.cuda, 'device', Mock(side_effect=AssertionError('entered a physical CUDA context')))
+
+    operation = component.PreparedOrderedRowTopK(
+        *operands[:5], session=session, name='ordered_prod', buffers=buffers, radix=radix
+    )
+    operation.functional(session=session)
+    for fn in finalizers:
+        fn()
+    selected, scores = operation._run(*operands[:3])
+    assert selected.dtype == torch.int32 and scores.dtype == torch.float32
+    assert selected.shape == scores.shape == (3, 512)
+    assert isinstance(selected, FakeTensor) and selected.fake_mode is mode and selected.device == torch.device('cuda:1')
+    assert isinstance(scores, FakeTensor) and scores.fake_mode is mode and scores.device == torch.device('cuda:1')
+    expected_kernels = (
+        [component._radix_cutoff_counts, component._emit]
+        if radix
+        else [component._cutoff, component._counts, component._emit]
+    )
+    assert dispatched_kernels == expected_kernels
+    assert len(selector_calls) == (0 if radix else 1)
+    assert torch.cuda.is_initialized() == initialized
+
+
+def test_launch_device_context_distinguishes_active_fake_mode(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components.ordered_row_topk import _launch_device_context
+
+    device = torch.device('cuda:1')
+    cuda_device = MagicMock()
+    operands = (SimpleNamespace(device=device),) * 5
+    with FakeTensorMode():
+        monkeypatch.setattr(torch.cuda, 'device', cuda_device)
+        with _launch_device_context(*operands):
+            cuda_device.assert_not_called()
+    with _launch_device_context(*operands):
+        cuda_device.assert_called_once_with(device)
+        cuda_device.return_value.__enter__.assert_called_once()
+    cuda_device.return_value.__exit__.assert_called_once()
 
 
 def test_emit_sm120_ptx_emits_evict_first():
-    import os
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
@@ -338,3 +624,74 @@ def test_emit_sm120_ptx_emits_evict_first():
     assert any(
         "evict_first" in line and "ld.global" in line for line in ptx.splitlines()
     )
+    assert compiled.asm['cubin'].startswith(b'\x7fELF')
+    radix = triton_compile(
+        ASTSource(fn=ort._radix_cutoff_counts, signature={**signature, 'Scores': '*fp32', 'OutScores': '*fp32'},
+                  constexprs=dict(WIDTH=width, K=k, TILES=tiles, BLOCK=ort._TILE, ROW_BLOCK=width, BITS=8)),
+        target=GPUTarget('cuda', 120, 32), options={'num_warps': 16},
+    )
+    assert radix.asm['cubin'].startswith(b'\x7fELF')
+
+
+def test_ordered_kernels_match_oracle_in_triton_interpreter():
+    # Triton selects the interpreter at import, including for nested JIT reductions.
+    root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, TRITON_INTERPRET='1', CUDA_VISIBLE_DEVICES='',
+               PYTHONPATH=os.pathsep.join((root, os.environ.get('PYTHONPATH', ''))))
+    result = subprocess.run([sys.executable, '-W', 'error::RuntimeWarning', __file__], env=env, timeout=120,
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_grid_y_tile_limit_rejected_before_scratch():
+    from hyperflare_recipes.components.ordered_row_topk import validate_ordered_topk
+
+    operands = metadata_inputs('meta', rows=1, width=65535 * 512 + 1, topk=512)
+    with pytest.raises(ValueError, match='geometry'):
+        validate_ordered_topk(*operands)
+    _reject_before_scratch(operands, radix=False)
+
+
+def _interpret(operands):
+    import triton
+    from hyperflare_recipes.components import ordered_row_topk as ort
+
+    scores, lengths, ids, values, selected, cutoffs, greater, ties = operands
+    rows, width = scores.shape
+    k, tiles = selected.shape[1], greater.shape[1]
+    bits, expected, _ = ordered_reference(scores, lengths, ids, k)
+    underfull = lengths <= k
+    args = dict(WIDTH=width, K=k, TILES=tiles, BLOCK=ort._TILE)
+    for radix in (True, False):
+        for tensor in (cutoffs, greater, ties, selected, values.view(torch.int32)):
+            tensor.fill_(-91)
+        if radix:
+            ort._radix_cutoff_counts[(rows,)](
+                scores, ids, lengths, cutoffs, greater, ties, values, selected,
+                **args, ROW_BLOCK=max(ort._TILE, triton.next_power_of_2(width)), BITS=8)
+            assert torch.equal(values.view(torch.int32)[underfull], bits[underfull])
+            assert torch.equal(selected[underfull], expected[underfull])
+            for tensor in (cutoffs, greater, ties):
+                assert (tensor[underfull] == -91).all()
+        else:
+            # The non-radix selector supplies the selected score words, in any order.
+            values.view(torch.int32).copy_(bits)
+            ort._cutoff[(rows,)](values.view(torch.int32), lengths, cutoffs, K=k, BLOCK=k)
+            ort._counts[(rows, tiles)](scores.view(torch.int32), lengths, cutoffs, greater, ties, **args)
+            for tensor in (cutoffs, greater, ties):
+                assert (tensor[underfull] == 0).all()
+        values.view(torch.int32).fill_(-73)
+        selected.fill_(-73)
+        ort._emit[(rows, tiles)](scores.view(torch.int32), ids, lengths, cutoffs, greater, ties,
+                                 values.view(torch.int32), selected, **args, COUNT_BLOCK=triton.next_power_of_2(tiles))
+        assert (selected[underfull] == -73).all() and (values.view(torch.int32)[underfull] == -73).all()
+        assert torch.equal(values.view(torch.int32)[~underfull], bits[~underfull])
+        assert torch.equal(selected[~underfull], expected[~underfull])
+
+
+if __name__ == '__main__':
+    for width in (64, 256, 512, 777, 1024):
+        inputs = valid_boundary_rows(width, topk=512)
+        tensors = metadata_inputs(rows=len(inputs[1]), width=width, topk=512)
+        tensors[:3] = inputs
+        _interpret(tensors)
