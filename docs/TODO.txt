@@ -3,8 +3,10 @@
     (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)
     now that `NVIDIA/hyperflare-inference#1297` has landed.
 
-[ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`, BF16 and `--online-mxfp8`) on
-    SM121 (GB10), SM103 (GB300, verifying fallback from SM12x fused MXFP8
+[ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`) with `--online-mxfp8` on SM121
+    (GB10). BF16 export, disposable replay and live image serving are
+    qualified on one GB10 GPU as described in `docs/models/dots_ocr.md`.
+    Qualify BF16 and MXFP8 on SM103 (GB300, verifying fallback from SM12x fused MXFP8
     projections, decode megakernel, and SM120 FP8 vision attention), CUDA Green
     Context partitioned SM serving (verifying runtime `clamp_largest_axis` down
     to `min_compute_sms=2`), and `--reuse-weights` core rebuilds. Single-GPU

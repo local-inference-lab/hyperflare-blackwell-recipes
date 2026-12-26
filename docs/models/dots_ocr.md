@@ -39,8 +39,9 @@
     and GPUs/partitions with fewer than 2 active compute SMs use the
     layer-by-layer decoder path.
 - **Hardware gating and qualification:**
-  - Presently qualified on single-GPU SM120 (NVIDIA RTX PRO 6000 Blackwell) for
-    both BF16 and `--online-mxfp8` (`bf16kv-fp8vit`).
+  - Single-GPU SM120 (NVIDIA RTX PRO 6000 Blackwell) is qualified for BF16
+    and `--online-mxfp8` (`bf16kv-fp8vit`). On SM121 (DGX Spark), only
+    BF16 image serving is qualified.
   - On SM103, fused pre-encoded MXFP8 projections and the SM120/SM121 decode
     megakernel are disabled so `--online-mxfp8` falls back to `PreparedRMSNorm`
     + `QuantizedProjection` and layer-by-layer decoding.
@@ -48,8 +49,8 @@
     default `--online-mxfp8` falls back to BF16 `PreparedVarlenAttention` on
     SM103/SM121, while explicit `*-fp8vit` scopes are rejected at admission on
     non-SM120 GPUs.
-  - SM121, SM103, CUDA Green Context partitioned serving, and `--reuse-weights`
-    qualification remain open in [docs/TODO.txt](../TODO.txt).
+  - SM121 MXFP8 serving, SM103, CUDA Green Context partitions and
+    `--reuse-weights` remain open in [docs/TODO.txt](../TODO.txt).
 - **Frontend and template:** `frontend.py` validates checkpoint tokenizer IDs
   and `generation_config.json` `eos_token_id` (`[151643, 151672, 151673]`),
   strips the outer `<|img|>` / `<|endofimg|>` wrapper around `<|imgpad|>` for
@@ -58,3 +59,35 @@
   marker is missing).
 - **Flags:** `--online-mxfp8`, `--online-mxfp8-scope`,
   `--language-model-only`, `--image-concurrency`, `--native-dense-activations`.
+
+## DGX Spark (GB10, SM121) BF16 image serving
+
+Use BF16 weights, KV cache and vision attention with the 16,384-token
+context. The stock recipe fixes temperature at `0.1`. Omit the request
+temperature to use that value.
+
+BF16 exports contain no stacked MXFP8 weights, so decoding runs layer by
+layer even at batch size one. With `--online-mxfp8`, SM121 can use the
+decode megakernel at batch size one when the cooperative launch requirements
+are met. MXFP8 serving remains unqualified on GB10. FP8 vision attention
+requires SM120.
+
+On one GB10 GPU with `NVIDIA/hyperflare-inference@21b6e4b6` and
+`local-inference-lab/flashinfer@84fa0d61`, all 34 graphs in the BF16
+export configuration passed `qualify.disposable_replay` with the `0xa5`
+and `0x5a` scratch fills. The 34 graphs comprise 10 vision graphs,
+5 prefill and 4 terminal prefill graphs, plus 5 graphs (decode, resume,
+init, restore and snapshot) for each batch capacity of 1, 2 and 4.
+
+Use the same preparation flags for replay and export. After export, set
+`CORE` to the printed cache entry and run the server command with a
+trusted local publisher.
+
+```bash
+args=(dots-ocr --gpus 0 --max-concurrency 4 --image-concurrency 4
+      --prefill-chunk-size 2048 --compile-workers 1 --autotune-effort off)
+.venv/bin/python -m qualify.disposable_replay "${args[@]}" --output dots-ocr-gb10.json
+.venv/bin/ignition export "${args[@]}"
+flare run "${CORE:?Set CORE to the exported cache entry}" --gpus 0 --verify-weights \
+  --max-concurrency 4 --memory-limit 16g --host 127.0.0.1 --port 18081 --no-advertise
+```

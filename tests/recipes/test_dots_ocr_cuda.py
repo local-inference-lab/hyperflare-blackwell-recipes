@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 CUDA parity, CUDA-graph, and reduced-grid clamp tests for Dots.OCR kernels."""
+"""SM120/SM121 CUDA parity, CUDA-graph, and reduced-grid clamp tests for Dots.OCR kernels."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from b12x.preparation import get_active_sm_count
 from b12x.quantization import mxfp8
 from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 from hyperflare_recipes.recipes.dots_ocr import cute_decode_megakernel as mg
+from hyperflare_recipes.recipes.dots_ocr.config import PATCH_CAPACITIES
 from hyperflare_recipes.recipes.dots_ocr.cute_kernels import (
     VISION_FP8_QK_SCALE,
     VISION_FP8_V_SCALE,
@@ -291,7 +292,7 @@ def test_decode_megakernel_compiles_once_and_matches_across_clamped_grids(monkey
     active_sms = get_active_sm_count(device)
     compiled_mg, full_ctas = mg.get_compiled_megakernel(device, 1, kv_fp8, max_pos, page_table.stride(0))
     assert full_ctas == mg.optimal_num_ctas(device, 1, compiled=compiled_mg)
-    assert full_ctas == active_sms * 2, f"expected verified 2 CTAs/SM on SM120, got {full_ctas} for {active_sms} SMs"
+    assert full_ctas == active_sms * 2, f"expected 2 CTAs/SM, got {full_ctas} for {active_sms} SMs"
     half_ctas = max(mg.MEGAKERNEL_MIN_CTAS, active_sms)
     test_grids = []
     for g in (full_ctas, half_ctas, 32, mg.MEGAKERNEL_MIN_CTAS):
@@ -515,20 +516,26 @@ def test_decode_megakernel_torch_compile_fullgraph_no_breaks():
     assert torch.isfinite(res_c).all()
 
 
-def test_dots_ocr_auxiliary_cute_kernels_parity():
+@pytest.mark.parametrize("patches", [64, 20 * 24, PATCH_CAPACITIES[0]])
+def test_dots_ocr_auxiliary_cute_kernels_parity(patches: int):
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     gen = torch.Generator(device=device).manual_seed(31415)
 
     # 1. cute_vision_patch_and_rope2d
-    p = 64
+    p = patches
     pixels = torch.randn((p, 1176), generator=gen, device=device, dtype=torch.float32)
     positions = torch.randint(0, 32, (p, 2), generator=gen, device=device, dtype=torch.int64)
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=device) / 64.0))
-    out_588 = torch.empty((p, 588), dtype=torch.bfloat16, device=device)
-    cos = torch.empty((p, 64), dtype=torch.float32, device=device)
-    sin = torch.empty((p, 64), dtype=torch.float32, device=device)
+    # A 20 x 24 patch grid leaves 32 unused rows in the first capture bucket.
+    capacity = PATCH_CAPACITIES[0]
+    patch_buf = torch.full((capacity, 588), torch.nan, dtype=torch.bfloat16, device=device)
+    cos_buf = torch.full((capacity, 64), torch.nan, dtype=torch.float32, device=device)
+    sin_buf = torch.full_like(cos_buf, torch.nan)
+    out_588, cos, sin = patch_buf[:p], cos_buf[:p], sin_buf[:p]
     cute_vision_patch_and_rope2d(pixels, positions, inv_freq, out_588, cos, sin)
+    for buf in (patch_buf, cos_buf, sin_buf):
+        assert torch.isnan(buf[p:]).all()
     ref_588 = pixels.view(p, 3, 2, 196)[:, :, 0, :].reshape(p, 588).to(torch.bfloat16)
     ref_angles = torch.cat([positions[:, 0:1].float() * inv_freq, positions[:, 1:2].float() * inv_freq], dim=-1)
     assert torch.equal(out_588, ref_588)
@@ -612,12 +619,12 @@ def test_dots_ocr_auxiliary_cute_kernels_parity():
 
 
 def test_vision_sm120_fp8_attn_prewarm_and_parity():
-    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
-
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     if torch.cuda.get_device_capability(device) != (12, 0):
         pytest.skip("SM120 FP8 ragged FMHA requires compute capability 12.0")
+
+    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
 
     # 1. Verify precompile_all(..., include_fp8_vit=True) warms the exact cached kernel used at serve time.
     compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
