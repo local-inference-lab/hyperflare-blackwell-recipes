@@ -852,6 +852,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 mtp_only=bool(self.speculation and self.speculation.mtp_only),
                 zero_rep_attention=bool(policy is not None and policy.memory.zero_rep_attention),
                 rep_wob=bool(policy is not None and policy.memory.rep_wob),
+                is_exl3=_is_exl3_checkpoint(context.checkpoint),
             )
             if type(replicated) is not int or replicated < 0:
                 raise ValueError("replicated_attention_bytes must return a non-negative integer")

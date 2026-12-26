@@ -8,7 +8,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from hyperflare_recipes.parameters import mxfp8_packed_bytes
+from hyperflare_recipes.parameters import mxfp8_linear_bytes, mxfp8_packed_bytes
 
 
 @dataclass(frozen=True)
@@ -88,6 +88,27 @@ def row_shard_attention_encoder_layers(config):
     return tuple(range(stop))
 
 
+def _attention_q_b_wo_a_bytes(text=TEXT_GEOMETRY, *, retain_scale_rows: bool = True) -> int:
+    """Per-rank device bytes for full MXFP8 ``wq_b`` and ``wo_a`` projections.
+
+    With ``retain_scale_rows=True`` (``34/32`` bytes/element), counts E4M3 values plus both
+    ``scale_rows`` and ``scale_mma``. With ``retain_scale_rows=False`` (``33/32`` bytes/element,
+    matching current FlashInfer when ``wo_projection.run_inv_rope_out`` is present), counts E4M3
+    values plus ``scale_mma`` only (``43,253,760 + 34,603,008 = 77,856,768`` bytes/layer).
+    """
+    o_groups = int(text["o_groups"])
+    heads_dim = int(text["num_attention_heads"]) * int(text["head_dim"])
+    groups_rank = o_groups * int(text["o_lora_rank"])
+    group_width = heads_dim // o_groups
+    if retain_scale_rows:
+        return mxfp8_packed_bytes(heads_dim, int(text["q_lora_rank"])) + mxfp8_packed_bytes(
+            groups_rank, group_width
+        )
+    return mxfp8_linear_bytes(
+        heads_dim, int(text["q_lora_rank"]), retain_scale_rows=False
+    ) + mxfp8_linear_bytes(groups_rank, group_width, retain_scale_rows=False)
+
+
 def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     """Per-rank device bytes for one layer's replicated MXFP8 projections and FP32 sinks.
 
@@ -95,20 +116,44 @@ def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     `scale_mma`, 1 byte per 32 elements each) across `wq_b`, `wo_a`, and `wo_b`, plus the
     FP32 `attn_sink` vector (44,564,480 + 80,216,064 + 256 = 124,780,800 bytes).
     """
-    heads_dim = text["num_attention_heads"] * text["head_dim"]
-    groups_rank = text["o_groups"] * text["o_lora_rank"]
-    group_width = heads_dim // text["o_groups"]
-    q_b_bytes = mxfp8_packed_bytes(heads_dim, text["q_lora_rank"])
-    wo_a_bytes = mxfp8_packed_bytes(groups_rank, group_width)
-    wo_b_bytes = mxfp8_packed_bytes(text["hidden_size"], groups_rank)
-    sink_bytes = text["num_attention_heads"] * 4
-    return q_b_bytes + wo_a_bytes + wo_b_bytes + sink_bytes
+    wo_b_bytes = replicated_wob_layer_bytes(text)
+    sink_bytes = int(text["num_attention_heads"]) * 4
+    return _attention_q_b_wo_a_bytes(text, retain_scale_rows=True) + wo_b_bytes + sink_bytes
 
 
 def replicated_wob_layer_bytes(text=TEXT_GEOMETRY) -> int:
     """Per-rank device bytes for one layer's replicated MXFP8 ``wo_b`` projection."""
-    groups_rank = text["o_groups"] * text["o_lora_rank"]
-    return mxfp8_packed_bytes(text["hidden_size"], groups_rank)
+    groups_rank = int(text["o_groups"]) * int(text["o_lora_rank"])
+    return mxfp8_packed_bytes(int(text["hidden_size"]), groups_rank)
+
+
+def supports_direct_view_attention(world_size: int, text=TEXT_GEOMETRY) -> bool:
+    """Whether ``world_size`` yields unpadded 128-aligned ``wq_b``/``wo_a`` slices of replicated attention."""
+    o_groups = int(text["o_groups"])
+    num_heads = int(text["num_attention_heads"])
+    heads_dim = num_heads * int(text["head_dim"])
+    return (
+        world_size >= 2
+        and o_groups > 0
+        and heads_dim > 0
+        and o_groups % world_size == 0
+        and num_heads % o_groups == 0
+        and (heads_dim // world_size) % 128 == 0
+    )
+
+
+def direct_view_attention_shared_layer_bytes(world_size: int, text=TEXT_GEOMETRY) -> int:
+    """Conservative per-rank device bytes avoided per encoder layer by zero-copy sharing of ``wq_b`` and ``wo_a``.
+
+    Deducts the ``33/32`` bytes/element allocation without ``scale_rows``
+    (``38,928,384`` B/layer = ``742.50`` MiB/GPU at TP=2 and ``19,464,192`` B/layer = ``371.25`` MiB/GPU
+    at TP=4 across 20 encoder layers) so planning matches measured ``CoreStorage`` exactly on
+    current FlashInfer (``_retain_wo_scale_rows() == False``) and stays conservative when
+    ``scale_rows`` is also retained (``34/32``).
+    """
+    if not supports_direct_view_attention(world_size, text):
+        return 0
+    return _attention_q_b_wo_a_bytes(text, retain_scale_rows=False) // world_size
 
 
 def replicated_attention_bytes(
@@ -119,12 +164,18 @@ def replicated_attention_bytes(
     config=None,
     zero_rep_attention: bool = False,
     rep_wob: bool = False,
+    is_exl3: bool = False,
 ) -> int:
-    """Per-rank device weight bytes replicated beside decode partitions for row-sharded attention.
+    """Per-rank incremental device weight bytes replicated beside decode partitions for row-sharded attention.
 
     When ``zero_rep_attention=True`` (TP=3 default via :class:`DeepSeek41TP3Policy`),
     encoder attention projections are gathered on demand from decode partitions via PCIe DMA
     (0 replicated projection bytes unless ``rep_wob=True`` replicates ``wo_b`` only).
+    When ``o_groups`` is divisible by ``world_size`` on non-EXL3 checkpoints, decode ``wq_b`` and
+    ``wo_a`` alias slices of the replicated tensors directly, so the conservative ``33/32``
+    local fraction of ``wq_b`` and ``wo_a`` (values plus ``scale_mma``, without ``scale_rows``)
+    is deducted from the per-layer replicated charge (``34/32`` is saved if ``scale_rows`` is
+    retained).
     """
     del prompt_logprobs, mtp_only
     if world_size < 2:
@@ -138,7 +189,8 @@ def replicated_attention_bytes(
         if rep_wob:
             return len(layers) * replicated_wob_layer_bytes(config.text)
         return 0
-    return len(layers) * replicated_attention_layer_bytes(config.text)
+    shared = 0 if (is_exl3 or config.is_exl3) else direct_view_attention_shared_layer_bytes(world_size, config.text)
+    return len(layers) * (replicated_attention_layer_bytes(config.text) - shared)
 
 
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"
