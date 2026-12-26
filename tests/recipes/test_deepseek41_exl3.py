@@ -1632,6 +1632,7 @@ def test_exl3_declared_views_and_mul1_annotations_for_backbone_and_dspark() -> N
             self.w2_fp4 = torch.zeros((2, 16), dtype=torch.uint8)
             self.w2_blockscale = torch.zeros((2, 4), dtype=torch.uint8)
             self.w2_alphas = torch.ones((2,), dtype=torch.float32)
+            self.nvfp4_csf = None
             self.representation = SimpleNamespace(
                 value=SimpleNamespace(trellis_codebook="mul1", trellis=trellis)
             )

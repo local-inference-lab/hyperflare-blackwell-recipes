@@ -924,10 +924,70 @@ class DeepSeek41Parameters(RecipeParameters):
         return result
 
 
+def _build_preparation_config(
+    plan,
+    *,
+    prep_kwargs: dict,
+    ranks,
+    trellismx: bool,
+    draft_checkpoint=None,
+    draft_is_embedded: bool = False,
+    extra_config: dict | None = None,
+):
+    from .bootstrap import PreparationConfig
+
+    spans_hosts = ranks is not None and len(set(ranks.hosts)) > 1
+    plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
+    is_sm121 = (
+        is_sm121_topology(tuple(gpu.capability for gpu in plan_gpus))
+        if plan_gpus
+        else None
+    )
+    param_ctx = getattr(plan, "parameter_context", None)
+    if param_ctx is None and plan_gpus:
+        param_ctx = ParameterContext(
+            recipe=getattr(plan, "recipe", None),
+            checkpoint=getattr(plan, "checkpoint", None),
+            root=plan.parameters,
+            gpus=plan_gpus,
+            world_size=plan.world_size,
+        )
+    elif param_ctx is not None and not param_ctx.gpus and plan_gpus:
+        param_ctx = replace(param_ctx, gpus=plan_gpus)
+    policy = plan.parameters.resolve_policy(
+        param_ctx,
+        world_size=plan.world_size,
+        trellismx=trellismx,
+        is_sm121=is_sm121,
+        is_roce=(
+            is_dcp_roce_topology(
+                spans_hosts=spans_hosts,
+                roce_ring=plan.parameters.roce_ring,
+                roce_chain=plan.parameters.roce_chain,
+            )
+            if ranks is not None
+            else None
+        ),
+    )
+    return PreparationConfig(
+        **prep_kwargs,
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+        hosts=None if ranks is None else ranks.hosts,
+        minimum_pages=plan.minimum_pages,
+        draft_checkpoint=draft_checkpoint,
+        draft_is_embedded=draft_is_embedded,
+        sm103=getattr(plan, "sm103", None),
+        is_sm121=is_sm121,
+        lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
+        policy=policy,
+        **(extra_config or {}),
+    )
+
+
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
     from ignition.preparation.rank_group import prepare_group
-    from .bootstrap import PreparationConfig, prepare_rank
+    from .bootstrap import prepare_rank
 
     if plan.speculation is not None and plan.speculation.method == "dfly2":
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
@@ -976,56 +1036,45 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if tmx_source is not None
         else ({"is_exl3": True} if is_exl3 else {})
     )
-    spans_hosts = ranks is not None and len(set(ranks.hosts)) > 1
-    plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
-    is_sm121 = (
-        is_sm121_topology(tuple(gpu.capability for gpu in plan_gpus))
-        if plan_gpus
-        else None
-    )
-    param_ctx = getattr(plan, "parameter_context", None)
-    if param_ctx is None and plan_gpus:
-        param_ctx = ParameterContext(
-            recipe=getattr(plan, "recipe", None),
-            checkpoint=getattr(plan, "checkpoint", None),
-            root=plan.parameters,
-            gpus=plan_gpus,
-            world_size=plan.world_size,
-        )
-    elif param_ctx is not None and not param_ctx.gpus and plan_gpus:
-        param_ctx = replace(param_ctx, gpus=plan_gpus)
-    policy = plan.parameters.resolve_policy(
-        param_ctx,
-        world_size=plan.world_size,
+    config = _build_preparation_config(
+        plan,
+        prep_kwargs=prep_kwargs,
+        ranks=ranks,
         trellismx=(tmx_source is not None),
-        is_sm121=is_sm121,
-        is_roce=(
-            is_dcp_roce_topology(
-                spans_hosts=spans_hosts,
-                roce_ring=plan.parameters.roce_ring,
-                roce_chain=plan.parameters.roce_chain,
-            )
-            if ranks is not None
-            else None
-        ),
-    )
-    config = PreparationConfig(
-        **prep_kwargs,
-        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
-        hosts=None if ranks is None else ranks.hosts,
-        minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
-        sm103=getattr(plan, "sm103", None),
-        is_sm121=is_sm121,
-        lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
-        policy=policy,
-        **extra_config,
+        extra_config=extra_config,
     )
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
+
+
+def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
+            core_storage=None, ranks=None):
+    from ignition.preparation.rank_group import rebuild_group
+    from .bootstrap import rebuild_rank
+
+    if plan.parameters.tiered_moe_offload.uses_shared_extents:
+        raise UsageError(
+            "DeepSeek V4.1 prepared-weight rebuild does not support tiered MoE offload or --offload-extents-dir"
+        )
+    if plan.speculation is not None and plan.speculation.method == "dfly2":
+        raise UsageError("DeepSeek V4.1 prepared-weight rebuild does not support DFly2 draft models")
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    config = _build_preparation_config(
+        plan,
+        prep_kwargs=prep_kwargs,
+        ranks=ranks,
+        trellismx=False,
+    )
+    if plan.world_size == 1:
+        return rebuild_rank(importer, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    return rebuild_group(importer, config, rebuild_rank, progress=progress, core_storage=core_storage,
+                         ranks=ranks)
 
 
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
@@ -1105,6 +1154,7 @@ RECIPE = Recipe(
     name="deepseek41",
     served_model_name="DeepSeek-V4.1-Flash",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({

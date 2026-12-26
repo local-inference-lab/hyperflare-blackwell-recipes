@@ -128,6 +128,13 @@ live bytes; run a normal export after changing weight values or packing.
 mutually exclusive and rejected during unified multi-deployment (`--tp` or
 `--enable-offload` resident+offload) exports.
 
+For recipes implementing `RECIPE.rebuild` (such as `deepseek41`),
+`ignition rebuild CORE ...` reconstructs prepared weights directly from a
+signed runtime core's `PreparedWeightCatalog` without re-reading or
+re-quantizing the source checkpoint (and accepts `--reuse-weights` on
+single-deployment rebuilds; unified multi-deployment `--tp` rebuilds still
+reject `--reuse-weights`).
+
 ## Shared recipe flags
 
 Recipes compose shared flag groups from

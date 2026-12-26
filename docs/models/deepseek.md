@@ -172,6 +172,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient
   memory for continuation rows).
+- **Prepared-weight rebuild (`ignition rebuild`):** `deepseek41` implements
+  `RECIPE.rebuild` via `PreparedWeightImporter` for resident MXFP4 / CSF cores
+  (including DSpark speculation, steering sidecars, vision, and shared Engram
+  tables, with `--reuse-weights` on single-deployment rebuilds). EXL3,
+  TrellisMX / external-extent, tiered MoE offload (`--enable-offload`), DFly2,
+  and SM103 rebuilds fail closed and remain tracked in
+  [docs/TODO.txt](../TODO.txt).
 
 ## `deepseek4` (`deepseek-v4-flash`)
 

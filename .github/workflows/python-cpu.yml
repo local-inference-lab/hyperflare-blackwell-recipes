@@ -284,6 +284,7 @@ jobs:
             tests/recipes/test_glm54_swa_ring_ptx.py \
             tests/recipes/test_glm54_swa_ring_cuda.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
+            tests/recipes/test_deepseek41_rebuild.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
             tests/recipes/test_deepseek41_tp3_clean_port.py \

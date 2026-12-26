@@ -1112,3 +1112,10 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+[ ] Extend `deepseek41` `ignition rebuild` (`PreparedWeightImporter`) beyond
+    resident MXFP4 / CSF DSpark cores to cover EXL3, TrellisMX / external-extent,
+    tiered MoE offload (`--enable-offload`), DFly2, and SM103 topologies, and
+    qualify unified multi-TP and discrete SM120 rebuilds alongside the existing
+    4x GB10 TP4 `--reuse-weights` verification. Close once those rebuild modes
+    and topologies pass exported-core parity and native serving checks.
