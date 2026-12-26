@@ -568,6 +568,8 @@ def _inspect_trellismx_p8(
     )
     p8_config = _p8_default_config(p8_query, dev_id)
     if bool(getattr(p8_moe, "is_bvt32", False)):
+        if not bool(getattr(p8_moe, "apply_h128_in", True)):
+            return None
         return ("bvt32_h128", 0, True, p8_config, attachment)
     l_spec = p8_moe.launch_spec(p8_config)
     materialized, small_m = _select_arm(l_spec, int(tokens))

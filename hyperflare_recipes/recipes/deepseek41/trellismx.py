@@ -761,6 +761,11 @@ def load_ds41_trellis_experts(
         )
     local_inter = global_intermediate_size // world_size
     if getattr(source, "is_bvt32", False):
+        if source.source_tp_size != world_size:
+            raise ValueError(
+                f"DS41 BVT32 sidecars in {source.root_dir} have tp_size={source.source_tp_size} "
+                f"and cannot be loaded for world_size={world_size} without resharding"
+            )
         from b12x.moe._shared.p8.bvt32.runtime import Bvt32NativeTPMoE
         from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
 
