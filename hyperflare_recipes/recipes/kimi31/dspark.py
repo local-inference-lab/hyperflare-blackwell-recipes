@@ -189,10 +189,12 @@ class DraftScratch:
     constants: dict
 
     @classmethod
-    def allocate(cls, config, shard, tokens, block, device):
+    def allocate(cls, config, shard, tokens, block, device, *, context_size=None):
         d, text = config.draft, config.draft.text
         hidden, world = config.hidden, shard.world_size
         heads = d.heads // world
+        # Each context group exchanges only its members' tensor-parallel head shards.
+        group_heads = d.heads if context_size is None else heads * context_size
         if tokens % block or not 0 < block <= PAGE_TOKENS:
             raise ValueError("DSpark scratch requires complete blocks no wider than one private page")
 
@@ -210,10 +212,10 @@ class DraftScratch:
         attention_buffers = {
             "block": zeros(tokens // block, PAGE_TOKENS, RECORD_BYTES),
             "query": zeros(tokens, heads, RECORD_BYTES),
-            "gathered": zeros(tokens, d.heads, RECORD_BYTES),
-            "history": zeros(tokens, d.heads, 512), "current": zeros(tokens, d.heads, 512),
-            "history_lse": zeros(tokens, d.heads, dtype=torch.float32),
-            "current_lse": zeros(tokens, d.heads, dtype=torch.float32),
+            "gathered": zeros(tokens, group_heads, RECORD_BYTES),
+            "history": zeros(tokens, group_heads, 512), "current": zeros(tokens, group_heads, 512),
+            "history_lse": zeros(tokens, group_heads, dtype=torch.float32),
+            "current_lse": zeros(tokens, group_heads, dtype=torch.float32),
             "slots": zeros(tokens, dtype=torch.int64),
             "current_pages": zeros(tokens, 1, dtype=torch.int32),
             "history_lengths": zeros(tokens, dtype=torch.int32),
@@ -279,12 +281,12 @@ class DraftAttention(torch.nn.Module):
             runtime=context.heads, session=session, coordinator=coordinator, name=name + ".gather_heads",
             dependencies=(self.cache,)).functional(session=session)
         scale = config.draft.text["qk_head_dim"] ** -.5
-        history_caps = draft_attention_caps(self.cache, heads=config.draft.heads, tokens=tokens, page_width=width)
+        history_caps = draft_attention_caps(self.cache, heads=self.gathered.shape[1], tokens=tokens, page_width=width)
         self.history_attention = PreparedDenseMLA(self.gathered, self.cache, self.history, self.history_pages,
             self.history_lengths, self.starts, caps=history_caps, scale=scale, session=session,
             name=name + ".history", workspace=workspace, lse=self.history_lse).functional(session=session)
         # Only accepted history persists. Keep unverified proposal records in BF16.
-        current_caps = draft_attention_caps(self.block, heads=config.draft.heads, tokens=tokens, page_width=1)
+        current_caps = draft_attention_caps(self.block, heads=self.gathered.shape[1], tokens=tokens, page_width=1)
         self.current_attention = PreparedDenseMLA(self.gathered, self.block, self.current, self.current_pages,
             self.current_lengths, self.starts, caps=current_caps, scale=scale, session=session,
             name=name + ".block", workspace=workspace, lse=self.current_lse).functional(session=session, cache=None)
