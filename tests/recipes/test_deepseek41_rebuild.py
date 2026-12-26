@@ -819,3 +819,54 @@ def test_cuda_repack_canonical_w4a8_and_csf_decoder_prepare():
         and w1_prov["packing"] == "w4a8_qmma_canonical_presplit"
         and w1_prov["packing_parameters"]["format"] == "w4a8_qmma_canonical_presplit"
     )
+
+
+@pytest.mark.parametrize("drain_fails", [False, True])
+def test_rebuild_rank_outer_handler_drains_before_closing_dcp(monkeypatch, drain_fails):
+    import gc
+    import weakref
+
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds41_bootstrap
+
+    events: list[object] = []
+    device = torch.device("cuda:1")
+    refs = []
+
+    class _Owner:
+        def __init__(self, name: str):
+            self.name = name
+
+        def close(self) -> None:
+            events.append(self.name)
+
+    def fail_outside_capture(snapshot, config, *, _dcp_cleanup, **kwargs):
+        subgroup = _Owner("subgroup")
+        gather = _Owner("gather")
+        refs.extend((weakref.ref(subgroup), weakref.ref(gather)))
+        _dcp_cleanup.extend((ds41_bootstrap._ProcessGroupCloser([subgroup]), gather))
+        raise RuntimeError("outer rebuild failure")
+
+    def fake_sync(dev=None):
+        if drain_fails:
+            events.append(("failed drain", dev))
+            raise RuntimeError("drain failed")
+        events.append(("sync", dev))
+
+    monkeypatch.setattr(ds41_bootstrap, "_prepare_rank_impl", fail_outside_capture)
+    monkeypatch.setattr(torch.cuda, "synchronize", fake_sync)
+    monkeypatch.setattr(torch.distributed, "destroy_process_group", lambda pg: events.append("destroy"))
+
+    with pytest.raises(RuntimeError, match="drain failed" if drain_fails else "outer rebuild failure"):
+        ds41_bootstrap.rebuild_rank(
+            object(),
+            SimpleNamespace(autotune_effort="off", devices=(1,)),
+            rank=0,
+            group=object(),
+        )
+    if drain_fails:
+        gc.collect()
+        assert all(ref() is not None for ref in refs)
+        assert events == [("failed drain", device)]
+    else:
+        assert events == [("sync", device), "gather", "destroy"]
+

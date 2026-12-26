@@ -2760,6 +2760,19 @@ def _allocate_dcp_recon_runtime(
     )
 
 
+def _drain_and_close_failed_dcp(config, rank: int, dcp_cleanup: list[object]) -> None:
+    if not dcp_cleanup:
+        return
+    devices = getattr(config, "devices", None)
+    drain_device = (
+        torch.device("cuda", devices[rank])
+        if devices is not None and rank < len(devices)
+        else None
+    )
+    reset_failed_preparation_graphs((), device=drain_device, owners=(), outer_cleanup=dcp_cleanup)
+    _close_dcp_cleanup(dcp_cleanup)
+
+
 @torch.no_grad()
 @with_autotune_effort
 def rebuild_rank(importer, config, *, rank, group, progress=None, core_storage=None):
@@ -2777,7 +2790,7 @@ def rebuild_rank(importer, config, *, rank, group, progress=None, core_storage=N
             _dcp_cleanup=dcp_cleanup,
         )
     except BaseException:
-        _close_dcp_cleanup(dcp_cleanup)
+        _drain_and_close_failed_dcp(config, rank, dcp_cleanup)
         raise
 
 
@@ -2796,15 +2809,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             _dcp_cleanup=dcp_cleanup,
         )
     except BaseException:
-        if dcp_cleanup:
-            devices = getattr(config, "devices", None)
-            drain_device = (
-                torch.device("cuda", devices[rank])
-                if devices is not None and rank < len(devices)
-                else None
-            )
-            reset_failed_preparation_graphs((), device=drain_device, owners=(), outer_cleanup=dcp_cleanup)
-            _close_dcp_cleanup(dcp_cleanup)
+        _drain_and_close_failed_dcp(config, rank, dcp_cleanup)
         raise
 
 

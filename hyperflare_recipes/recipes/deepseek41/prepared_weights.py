@@ -54,7 +54,7 @@ _EXL3_VIEW_MARKERS = (".gate_suh", ".up_suh", ".down_svh", ".intermediate_rotati
 
 def _validate_supported_source_catalog(catalog) -> None:
     """Reject EXL3, TrellisMX/external-extent, and DFly2 source cores up front."""
-    if getattr(catalog, "external_extents", ()):
+    if catalog.external_extents:
         raise ValueError(
             "DeepSeek V4.1 prepared-weight rebuild does not support TrellisMX or external-extent offload cores"
         )
@@ -802,7 +802,7 @@ def load_prepared_model_weights(
     park_embed = bool(mem is not None and mem.embed_host and host_allocator is not None)
     park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
     park_markov = bool(mem is not None and mem.markov_embed_host and host_allocator is not None)
-    before = allocated_tensor_bytes(device)
+    before = allocated_tensor_bytes(device) if device.type == "cuda" else 0
     with phase(progress, "Load prepared weights from signed core") as stage:
         catalog = importer.rank_catalog(shard.rank)
         _validate_supported_source_catalog(catalog)
@@ -1036,7 +1036,7 @@ def load_prepared_model_weights(
         head=head,
         layers=layers,
         draft=draft,
-        allocated_bytes=allocated_tensor_bytes(device) - before,
+        allocated_bytes=(allocated_tensor_bytes(device) - before) if device.type == "cuda" else 0,
         vision=vision,
         replicated_attention=replicated_attention,
         steering=steering,
