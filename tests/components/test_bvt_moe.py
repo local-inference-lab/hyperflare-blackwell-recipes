@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for fail-closed standalone Hugging Face BVT (PAIR8K) loader."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from hyperflare_recipes.components.bvt_moe import (
+    detect_bvt_checkpoint,
+    estimate_bvt_rank_bytes,
+)
+
+
+def _write_fake_bvt_checkpoint(
+    root: Path,
+    *,
+    layers: tuple[int, ...] = (3, 4),
+    tp_degree: int = 2,
+    omit_file_for: tuple[int, int] | None = None,
+    fmt: str = "bvt_v33_pair8k",
+    codebook: str = "e4m3_pair8k",
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "glm_loop",
+        "quantization_config": {
+            "quant_method": "bvt",
+            "format": fmt,
+            "codebook": codebook,
+            "tp_degree": tp_degree,
+            "bvt_manifest": "bvt_manifest.json",
+            "pair8k_lut_sha256": "a" * 64,
+        },
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    shards = []
+    for li in layers:
+        for rk in range(tp_degree):
+            fname = f"bvt_layer_{li:02d}_r{rk}.safetensors"
+            if omit_file_for != (li, rk):
+                (root / fname).write_bytes(b"0" * 128)
+            prefix = f"model.layers.{li}.mlp.bvt_tp{tp_degree}_r{rk}"
+            shards.append(
+                {
+                    "layer": li,
+                    "rank": rk,
+                    "file": fname,
+                    "key_mapping": {
+                        k: f"{prefix}.{k}"
+                        for k in (
+                            "w1_codes",
+                            "w1_expert_offsets",
+                            "w1_expert_rates",
+                            "w1_row_scales",
+                            "w2_codes",
+                            "w2_expert_offsets",
+                            "w2_expert_rates",
+                            "w2_row_scales",
+                            "pair8k_lut_u16",
+                        )
+                    },
+                    "meta": {
+                        "num_experts": 16,
+                        "hidden_in": 512,
+                        "intermediate": 128,
+                        "clamp_scale": 0.0,
+                        "byte_ledger": {
+                            "total_resident_bytes": 1024,
+                            "lut_bytes": 8192,
+                        },
+                    },
+                }
+            )
+    manifest = {
+        "schema": "bvt_hf_standalone_v1",
+        "format": fmt,
+        "codebook": codebook,
+        "tp_degree": tp_degree,
+        "layers": list(layers),
+        "ranks": list(range(tp_degree)),
+        "pair8k_lut_sha256": "a" * 64,
+        "shards": shards,
+    }
+    (root / "bvt_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_non_bvt_checkpoint_returns_none(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "mxfp8"}}),
+        encoding="utf-8",
+    )
+    assert detect_bvt_checkpoint(tmp_path) is None
+
+
+def test_missing_manifest_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "bvt"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="bvt_manifest.json"):
+        detect_bvt_checkpoint(tmp_path)
+
+
+def test_missing_layer_or_shard_file_fails_closed(tmp_path: Path) -> None:
+    _write_fake_bvt_checkpoint(tmp_path / "missing_layer", layers=(3,), tp_degree=2)
+    with pytest.raises(FileNotFoundError, match="layer=4"):
+        detect_bvt_checkpoint(
+            tmp_path / "missing_layer", expected_layers=(3, 4), world_size=2
+        )
+
+    _write_fake_bvt_checkpoint(
+        tmp_path / "missing_file", layers=(3, 4), tp_degree=2, omit_file_for=(4, 1)
+    )
+    with pytest.raises(FileNotFoundError, match="bvt_layer_04_r1.safetensors"):
+        detect_bvt_checkpoint(
+            tmp_path / "missing_file", expected_layers=(3, 4), world_size=2
+        )
+
+
+def test_tp_degree_mismatch_fails_closed(tmp_path: Path) -> None:
+    _write_fake_bvt_checkpoint(tmp_path, layers=(3, 4), tp_degree=4)
+    with pytest.raises(ValueError, match="tp_degree=4"):
+        detect_bvt_checkpoint(tmp_path, expected_layers=(3, 4), world_size=2)
+
+
+def test_unsupported_format_fails_closed(tmp_path: Path) -> None:
+    _write_fake_bvt_checkpoint(
+        tmp_path, fmt="bvt_v99_unknown", codebook="unknown_cb", tp_degree=2
+    )
+    with pytest.raises(ValueError, match="Unsupported BVT checkpoint"):
+        detect_bvt_checkpoint(tmp_path, world_size=2)
+
+
+def test_valid_pair8k_checkpoint_and_byte_estimate(tmp_path: Path) -> None:
+    _write_fake_bvt_checkpoint(tmp_path, layers=(3, 4), tp_degree=2)
+    src = detect_bvt_checkpoint(tmp_path, expected_layers=(3, 4), world_size=2)
+    assert src is not None
+    assert src.tp_degree == 2
+    assert src.layers == (3, 4)
+    assert src.lut_sha256 == "a" * 64
+    assert len(src.manifest_sha256) == 64
+    assert estimate_bvt_rank_bytes(src, rank=0) == 2 * (1024 + 8192)
+    assert src.require_shard(3, 0).meta.get("w2_output_h512_fused", False) is False
