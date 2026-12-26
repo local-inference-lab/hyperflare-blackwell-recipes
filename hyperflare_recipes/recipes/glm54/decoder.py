@@ -70,6 +70,7 @@ class LayerScratch:
         has_indexer: bool = True,
         has_swa: bool = True,
         empty: bool = False,
+        dcp_size: int = 1,
     ) -> LayerScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
             raise ValueError(
@@ -98,6 +99,7 @@ class LayerScratch:
             has_indexer=has_indexer,
             has_swa=has_swa,
             empty=empty,
+            dcp_size=dcp_size,
         )
         mlp: MLPScratch | MoeScratch = (
             MoeScratch.allocate(tokens, world_size, device)

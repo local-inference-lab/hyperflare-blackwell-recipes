@@ -73,10 +73,13 @@ class IndexState:
         device,
         *,
         page_tokens: int = PAGE_RECORDS,
+        dcp_size: int = 1,
     ) -> IndexState:
         if type(pages) is not int or pages <= 0:
             raise ValueError(f"GLM-5.4 index state requires positive page capacity, got {pages!r}")
-        blocks_per_page = _validate_blocks_per_page(page_tokens)
+        from .state import resolve_page_geometry
+
+        blocks_per_page = resolve_page_geometry(page_tokens, dcp_size=dcp_size)[0]
         return cls(
             torch.zeros(
                 (pages * blocks_per_page, PAGE_RECORDS, INDEX_RECORD_BYTES),

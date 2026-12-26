@@ -1111,9 +1111,13 @@ class PreparedGlm54MLA:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
-        if not self._functional and self.dcp is not None and self.mode == "decode":
+        if not self._functional and self.dcp is not None:
             raise RuntimeError(
-                "DCP decode PreparedGlm54MLA requires functional() execution; bound forward() is unsupported"
+                "DCP PreparedGlm54MLA requires functional() execution; bound forward() is unsupported"
+            )
+        if not self._functional and (linear_latent_cache is not None or linear_index_cache is not None):
+            raise ValueError(
+                "linear_latent_cache and linear_index_cache overrides require functional() execution"
             )
         if not self.dual_bank and (extra_cache is not None or extra_slots is not None):
             raise ValueError("extra_cache and extra_slots require dual-bank GLM-5.4 MLA")
@@ -1359,6 +1363,11 @@ class PreparedGlm54MLA:
         # Bound (non-functional) execution writes into caller-owned MLAScratch.
         if extra_cache is not None:
             raise ValueError("bound PreparedGlm54MLA does not support per-call extra_cache override; call functional()")
+        if linear_latent_cache is not None or linear_index_cache is not None:
+            raise ValueError(
+                "bound PreparedGlm54MLA does not support per-call linear_latent_cache/linear_index_cache overrides; "
+                "call functional()"
+            )
         s = self.scratch
         if s is None:
             raise RuntimeError("bound PreparedGlm54MLA requires active MLAScratch")

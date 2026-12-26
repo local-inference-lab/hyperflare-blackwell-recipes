@@ -817,27 +817,174 @@ def test_glm54_dcp4_mtp_index_share_2048_saturation_boundary():
         )
 
 
-def test_glm54_dcp4_release_declaration_examples():
-    """SF1 regression: Glm54DcpContext.release_declaration_examples drops cached tensors."""
-    from hyperflare_recipes.recipes.glm54.dcp import Glm54DcpContext
+def test_glm54_dcp4_release_declaration_examples(monkeypatch):
+    """Blocker 2 regression: release_declaration_examples + session owner release expire dst storages."""
+    import gc
+    from b12x.comm import pcie
+    from b12x.preparation import DetectedDevice, PreparationSession
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from torch.multiprocessing.reductions import StorageWeakRef
 
+    from hyperflare_recipes.recipes.glm54.bootstrap import _release_preparation_session_owners
+    from hyperflare_recipes.recipes.glm54.dcp import Glm54DcpContext, PreparedGlm54DcpReconstruct
+
+    session = object.__new__(RecordedPreparationSession)
+    PreparationSession.__init__(session, device=DetectedDevice(None, None), compile_workers=0, prime=False)
+    session._tune_status = "collecting"
+    session._recorded_requests = {}
+    session._benchmark_resources = {}
+    session._finalizers = []
+
+    class _FakePlan:
+        def request(self, *, name, prepare_call, collective):
+            return SimpleNamespace(
+                name=name,
+                prepare_call=prepare_call,
+                collective=collective,
+                retain_benchmark_call=False,
+                plan=self,
+            )
+
+    monkeypatch.setattr(pcie, "owner_query_from_runtime", lambda runtime, *, surface, call: (surface, call["local_page_bytes"]))
+    monkeypatch.setattr(pcie, "owner_plan", lambda query, *, runtime: _FakePlan())
+    monkeypatch.setattr(pcie, "owner_collective", lambda runtime, *, key: SimpleNamespace(key=key, ranks=(0, 1, 2, 3)))
+
+    fake_rt = SimpleNamespace(world_size=4, rank=0, prepare_kernel=lambda **kw: None)
+    recon = PreparedGlm54DcpReconstruct(runtime=fake_rt, max_superpages=4, device=torch.device("cpu"))
     ctx = Glm54DcpContext(
         dcp_size=4,
         rank=0,
         rank_tensor=torch.tensor([0], dtype=torch.int64),
         max_superpages=4,
-        head_exchange=None,
+        head_exchange=None,  # type: ignore[arg-type]
         topk_owner=None,
         topk_allgather=None,
-        kv_reconstruct_runtime=None,
-        kv_reconstruct=None,
+        kv_reconstruct_runtime=fake_rt,
+        kv_reconstruct=recon,
         identity_page_table=torch.arange(16, dtype=torch.int32).view(1, 16),
         coordinator=None,
-        examples={"a": torch.zeros((1024,), dtype=torch.uint8)},
+        examples={},
     )
-    assert len(ctx.examples) == 1
+    recon.declare(session=session, coordinator=None, examples=ctx.examples, name="test.dcp_kv_recon")
+    latent_dst = next(v for k, v in ctx.examples.items() if k[0] == "dcp_kv_recon.dst.latent")
+    index_dst = next(v for k, v in ctx.examples.items() if k[0] == "dcp_kv_recon.dst.index")
+    assert len(session._recorded_requests) == 2
+
+    latent_ref = StorageWeakRef(latent_dst.untyped_storage())
+    index_ref = StorageWeakRef(index_dst.untyped_storage())
+    del latent_dst, index_dst
+    assert not latent_ref.expired() and not index_ref.expired()
+
+    # Clearing ctx.examples alone leaves session._recorded_requests pinning the closures.
     ctx.release_declaration_examples()
+    gc.collect()
     assert len(ctx.examples) == 0
+    assert not latent_ref.expired() and not index_ref.expired()
+
+    # Releasing session owners frees both 656B latent and 132B index dst storages immediately.
+    _release_preparation_session_owners(session)
+    gc.collect()
+    assert len(session._recorded_requests) == 0
+    assert latent_ref.expired() and index_ref.expired()
+
+
+def test_glm54_dcp4_standalone_allocate_helpers():
+    """SF2 regression: standalone state/scratch .allocate() helpers honor dcp_size=4."""
+    from hyperflare_recipes.recipes.glm54.decoder import LayerScratch
+    from hyperflare_recipes.recipes.glm54.indexer import IndexState
+    from hyperflare_recipes.recipes.glm54.model import Glm54TextConfig
+    from hyperflare_recipes.recipes.glm54.state import DecoderState, LoopMLAState, MLAState
+
+    dev = torch.device("cpu")
+    idx_state = IndexState.allocate(4, dev, page_tokens=256, dcp_size=4)
+    assert idx_state.cache.shape[0] == 4
+
+    mla_state = MLAState.allocate(4, dev, page_tokens=256, dcp_size=4)
+    assert mla_state.cache.shape[0] == 4
+
+    loop_state = LoopMLAState.allocate(4, dev, page_tokens=256, dcp_size=4)
+    assert loop_state.cache.shape[0] == 4
+
+    tc = Glm54TextConfig(
+        num_hidden_layers=4,
+        first_k_dense_replace=3,
+        loop_prelude_layers=1,
+        loop_layers=2,
+        loop_coda_layers=1,
+        loop_cycles=2,
+        indexer_types=("full", "shared", "full", "shared"),
+        layer_types=("indexed_attention",) * 4,
+        mlp_layer_types=("dense", "dense", "dense", "sparse"),
+    )
+    dec_state = DecoderState.allocate(tc, 4, dev, page_tokens=256, dcp_size=4)
+    assert dec_state.layers[0].cache.shape[0] == 4
+    assert dec_state.layers[0].index is not None
+    assert dec_state.layers[0].index.cache.shape[0] == 4
+
+    layer_scratch = LayerScratch.allocate(
+        4, 4, dev, sparse=True, blocks=4, mode="decode", page_tokens=256, dcp_size=4
+    )
+    assert layer_scratch.attention.dcp_q_all is not None
+    assert layer_scratch.attention.dcp_attended_all is not None
+    assert layer_scratch.attention.dcp_lse_all is not None
+    assert layer_scratch.attention.swa_selected_indices is not None
+    assert layer_scratch.attention.swa_selected_indices.shape == (4, 32)
+    assert layer_scratch.attention.index is not None
+    assert layer_scratch.attention.index.page_table.shape == (4, 4)
+
+
+def test_prepared_lse_reduce_scatter_base2_roce_guard_and_pcie_forwarding(monkeypatch):
+    """SF3 regression: PreparedLseReduceScatter fails closed on RoCE and forwards base-2 flag on PCIe."""
+    from b12x.comm import pcie
+    from hyperflare_recipes.components import collectives as coll_mod
+    from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
+
+    p_out = torch.zeros((2, 64, 512), dtype=torch.bfloat16)
+    p_lse = torch.zeros((2, 64), dtype=torch.float32)
+    out = torch.zeros((2, 16, 512), dtype=torch.bfloat16)
+
+    # 1. RoCE runtime must fail closed when is_lse_base_on_e=False.
+    monkeypatch.setattr(coll_mod, "_roce", lambda rt: True)
+    with pytest.raises(ValueError, match=r"is_lse_base_on_e=True"):
+        PreparedLseReduceScatter(
+            p_out,
+            p_lse,
+            out,
+            runtime=SimpleNamespace(world_size=4),
+            session=None,
+            coordinator=None,
+            name="test.lse_rs.roce",
+            is_lse_base_on_e=False,
+        )
+
+    # 2. PCIe runtime must forward call["is_lse_base_on_e"] == False into query_from_runtime.
+    seen_calls: list[dict] = []
+    monkeypatch.setattr(coll_mod, "_roce", lambda rt: False)
+    monkeypatch.setattr(
+        pcie,
+        "query_from_runtime",
+        lambda rt, *, surface, call: (seen_calls.append(dict(call)) or (surface, call)),
+    )
+    monkeypatch.setattr(pcie, "plan", lambda query, *, runtime: SimpleNamespace(query=query))
+    fake_pcie_rt = SimpleNamespace(
+        total_heads=64,
+        heads_per_rank=16,
+        head_dim=512,
+        max_batch_size=8,
+    )
+    ex = PreparedLseReduceScatter(
+        p_out,
+        p_lse,
+        out,
+        runtime=fake_pcie_rt,
+        session=None,
+        coordinator=None,
+        name="test.lse_rs.pcie",
+        is_lse_base_on_e=False,
+    )
+    assert ex.is_lse_base_on_e is False
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["is_lse_base_on_e"] is False
 
 
 def test_glm54_dcp4_mtp_scratch_none_forwards_dcp_size(monkeypatch):
@@ -904,7 +1051,7 @@ def test_glm54_dcp4_mtp_scratch_none_forwards_dcp_size(monkeypatch):
 
 
 def test_glm54_dcp4_bound_mla_fails_before_cache_write():
-    """SF5 regression: bound (non-functional) DCP decode MLA fails closed before mutating cache."""
+    """SF5/Nit 1 regression: bound DCP MLA (decode & prefill) and linear_*_cache overrides fail closed."""
     from hyperflare_recipes.recipes.glm54.batch import IndexMetadata
     from hyperflare_recipes.recipes.glm54.mla import PreparedGlm54MLA
 
@@ -914,21 +1061,39 @@ def test_glm54_dcp4_bound_mla_fails_before_cache_write():
         nonlocal writer_called
         writer_called = True
 
-    mla = object.__new__(PreparedGlm54MLA)
-    mla.cache_only = False
-    mla.dual_bank = False
-    mla._functional = False
-    mla.dcp = SimpleNamespace(dcp_size=4)
-    mla.mode = "decode"
-    mla.writer = _boom_writer
-    mla.state = SimpleNamespace(cache=torch.full((2, 64, 656), 0x33, dtype=torch.uint8))
-    before = mla.state.cache.clone()
+    for mode in ("decode", "prefill"):
+        mla = object.__new__(PreparedGlm54MLA)
+        mla.cache_only = False
+        mla.dual_bank = False
+        mla._functional = False
+        mla.dcp = SimpleNamespace(dcp_size=4)
+        mla.mode = mode
+        mla.writer = _boom_writer
+        mla.state = SimpleNamespace(cache=torch.full((2, 64, 656), 0x33, dtype=torch.uint8))
+        before = mla.state.cache.clone()
 
+        meta = IndexMetadata.allocate(1, 1, 2, torch.device("cpu"))
+        with pytest.raises(RuntimeError, match=r"functional\(\)"):
+            mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta)
+        assert not writer_called
+        assert torch.equal(mla.state.cache, before)
+
+    # Bound non-DCP MLA must also reject linear_latent_cache / linear_index_cache overrides.
+    non_dcp_mla = object.__new__(PreparedGlm54MLA)
+    non_dcp_mla.cache_only = False
+    non_dcp_mla.dual_bank = False
+    non_dcp_mla._functional = False
+    non_dcp_mla.dcp = None
+    non_dcp_mla.mode = "prefill"
+    non_dcp_mla.writer = _boom_writer
+    non_dcp_mla.state = SimpleNamespace(cache=torch.full((2, 64, 656), 0x33, dtype=torch.uint8))
     meta = IndexMetadata.allocate(1, 1, 2, torch.device("cpu"))
-    with pytest.raises(RuntimeError, match=r"functional\(\)"):
-        mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta)
+    dummy = torch.zeros((1, 64, 656), dtype=torch.uint8)
+    with pytest.raises(ValueError, match=r"linear_latent_cache"):
+        non_dcp_mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta, linear_latent_cache=dummy)
+    with pytest.raises(ValueError, match=r"linear_index_cache"):
+        non_dcp_mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta, linear_index_cache=dummy)
     assert not writer_called
-    assert torch.equal(mla.state.cache, before)
 
 
 def test_glm54_dcp4_identity_payload_preserves_default_off():
@@ -1654,6 +1819,125 @@ def _dcp4_4gpu_worker() -> None:
                 md = float((a - b).abs().max().item())
                 assert cos >= 0.99999, f"MTP 4-GPU step={step_i} rank={rank} cos={cos}"
                 assert md < 1e-2, f"MTP 4-GPU step={step_i} rank={rank} max_diff={md}"
+
+        # D. CaptureCollectives + PreparedGlm54Indexer.merge_dcp 4-GPU CUDA graph capture test (SF1).
+        from hyperflare_recipes.components.collectives import capture_collective_target
+        from hyperflare_recipes.components.owner_topk import PreparedOwnerTopK
+        from hyperflare_recipes.recipes.glm54.batch import IndexMetadata
+        from hyperflare_recipes.recipes.glm54.dcp import Glm54DcpContext
+        from hyperflare_recipes.recipes.glm54.indexer import PreparedGlm54Indexer
+
+        dcp_ctx = None
+        dcp_clean = False
+        try:
+            dcp_ctx = Glm54DcpContext.create(
+                group=group,
+                device=device,
+                max_decode_rows=8,
+                max_superpages=max_sp,
+                coordinator=coordinator,
+            )
+            # Verify PCIeDCPTopKOwnerExchange is excluded from outer CaptureCollectives (SF1).
+            cap_colls = dcp_ctx.capture_collectives()
+            assert dcp_ctx.topk_owner not in cap_colls
+            assert dcp_ctx.head_exchange.runtime in cap_colls
+            assert dcp_ctx.topk_allgather in cap_colls
+            assert dcp_ctx.kv_reconstruct_runtime in cap_colls
+
+            merge_rows = 4
+            m_local_ids = torch.full((merge_rows, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            m_local_scores = torch.full((merge_rows, INDEX_TOPK), float("-inf"), dtype=torch.float32, device=device)
+            for r_i in range(merge_rows):
+                for k_i in range(16):
+                    g_pos = k_i * 4 + rank
+                    # PreparedOwnerTopK maps rank-local logical slot k_i -> global pos (k_i * 4 + rank).
+                    m_local_ids[r_i, k_i] = k_i
+                    m_local_scores[r_i, k_i] = float((r_i + 1) * 1000 + g_pos)
+            m_active = torch.tensor([True, True, True, False], dtype=torch.bool, device=device)
+            m_out_global = torch.full((merge_rows, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            m_meta = IndexMetadata.allocate(merge_rows, merge_rows, max_sp, device)
+            m_meta.positions.copy_(torch.tensor([63, 63, 63, -1], dtype=torch.int64, device=device))
+            m_meta.requests.copy_(torch.arange(merge_rows, dtype=torch.int32, device=device))
+            m_meta.block_table.copy_(
+                torch.arange(max_sp, dtype=torch.int32, device=device).unsqueeze(0).expand(merge_rows, -1)
+            )
+
+            class _Buf:
+                def __init__(self, dev):
+                    self._dev = dev
+
+                def zeros(self, shape, dtype):
+                    return torch.zeros(shape, dtype=dtype, device=self._dev)
+
+            with RecordedPreparationSession(
+            device=device,
+            checkpoint="test-dcp4-parity",
+            forward_namespace={"test": "glm54_dcp4"},
+            workload_schema="test-dcp4-v2",
+            numerical_policy="default",
+            coordinator=coordinator,
+        ) as merge_session:
+                owner_topk = PreparedOwnerTopK(
+                    m_local_ids.clone(),
+                    m_local_scores.clone(),
+                    m_active.clone(),
+                    dcp_ctx.rank_tensor,
+                    m_out_global.clone(),
+                    owner_runtime=dcp_ctx.topk_owner,
+                    allgather_runtime=dcp_ctx.topk_allgather,
+                    fused=True,
+                    group_records=1,
+                    session=merge_session,
+                    coordinator=coordinator,
+                    name="dcp4_test.merge_dcp.topk",
+                    buffers=_Buf(device),
+                )
+                merge_session.tune()
+                merge_session.freeze()
+
+                idx_stub = object.__new__(PreparedGlm54Indexer)
+                idx_stub.dcp = dcp_ctx
+                idx_stub.dcp_size = DCP_DEGREE
+                idx_stub.dcp_owner_topk = owner_topk
+
+                e_phys, e_len, e_glob, _ = idx_stub.merge_dcp(
+                    m_local_ids, m_local_scores, m_meta, return_global=True
+                )
+                torch.cuda.synchronize()
+
+                g_phys_out = torch.full((merge_rows, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+                g_len_out = torch.zeros((merge_rows,), dtype=torch.int32, device=device)
+                g_glob_out = torch.full((merge_rows, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+                cap_target = capture_collective_target(*dcp_ctx.capture_collectives())
+                with torch.cuda.stream(cap_stream):
+                    merge_graph = torch.cuda.CUDAGraph()
+                    with cap_target.capture(stream=cap_stream):
+                        with torch.cuda.graph(merge_graph, stream=cap_stream):
+                            gp, gl, gg, _ = idx_stub.merge_dcp(
+                                m_local_ids, m_local_scores, m_meta, return_global=True
+                            )
+                            g_phys_out.copy_(gp)
+                            g_len_out.copy_(gl)
+                            g_glob_out.copy_(gg)
+                cap_stream.synchronize()
+                g_phys_out.fill_(-1)
+                g_len_out.zero_()
+                g_glob_out.fill_(-1)
+                merge_graph.replay()
+                torch.cuda.synchronize()
+
+                assert torch.equal(g_len_out, torch.tensor([16, 16, 16, 0], dtype=torch.int32, device=device))
+                for r_i in range(3):
+                    got_global = sorted(int(x) for x in g_glob_out[r_i, :64].tolist())
+                    assert got_global == list(range(64)), f"rank={rank} row={r_i} global mismatch"
+                    got_local = sorted(int(x) for x in g_phys_out[r_i, :16].tolist())
+                    assert got_local == list(range(16)), f"rank={rank} row={r_i} local mismatch"
+                assert torch.equal(g_phys_out, e_phys)
+                assert torch.equal(g_len_out, e_len)
+            dcp_clean = True
+        finally:
+            if dcp_clean and dcp_ctx is not None:
+                dcp_ctx.close()
 
         clean_exit = True
     finally:

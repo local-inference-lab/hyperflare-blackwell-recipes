@@ -411,23 +411,16 @@ class Glm54Parameters(RecipeParameters):
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
         if self.dcp:
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError(
-                    "GLM-5.4 --dcp is not supported on SM103 topologies "
-                    "(Sm103SparseIndexer does not emit DCP merge scores)"
-                )
-            if any(gpu.capability == (12, 1) for gpu in context.gpus):
-                raise UsageError("GLM-5.4 --dcp is not supported on SM121 integrated topologies")
-            if self.multi_host:
-                raise UsageError("GLM-5.4 --dcp currently requires a single-host PCIe TP=4 topology")
-            if self.paged_swa:
-                raise UsageError(
-                    "GLM-5.4 --dcp requires ring cycle-1 SWA (incompatible with --paged-swa)"
-                )
-            if context.world_size is not None and context.world_size != _DCP_DEGREE:
-                raise UsageError(
-                    f"GLM-5.4 --dcp requires TP={_DCP_DEGREE} (got world_size={context.world_size})"
-                )
+            from .dcp import dcp_topology_error
+
+            error = dcp_topology_error(
+                world_size=context.world_size,
+                multi_host=self.multi_host,
+                paged_swa=self.paged_swa,
+                gpus=context.gpus,
+            )
+            if error is not None:
+                raise UsageError(error)
 
     def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
         base = super().adjust_page_tokens(page_tokens, context)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
 import os
@@ -108,6 +109,23 @@ _COMPILED_KINDS = (
 _KV_ALLOCATION_MARGIN = 64 << 20
 
 PreparedRank = PreparedModel
+
+
+def _release_preparation_session_owners(session) -> None:
+    """Release RecordedPreparationSession tuning/example owners before capture and KV sizing."""
+    clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
+    if callable(clear_tuning_owners):
+        clear_tuning_owners()
+    else:
+        clear_private = getattr(session, "_clear_tuning_owners", None)
+        if callable(clear_private):
+            clear_private()
+    release_example_owners = getattr(session, "release_example_owners", None)
+    if callable(release_example_owners):
+        release_example_owners()
+    reclaim_programs = getattr(session, "reclaim_programs", None)
+    if callable(reclaim_programs):
+        reclaim_programs()
 
 
 def _default_parameters() -> Glm54Parameters:
@@ -1247,6 +1265,9 @@ def prepare_rank(
         arena.release_preparation()
         if dcp_ctx is not None:
             dcp_ctx.release_declaration_examples()
+            _release_preparation_session_owners(session)
+            gc.collect()
+            torch.cuda.empty_cache()
 
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -1521,6 +1542,7 @@ def prepare_rank(
             collective,
             prefill_collective,
             vocabulary_collective,
+            dcp_ctx,
             coordinator,
             speculation,
             vision_state,

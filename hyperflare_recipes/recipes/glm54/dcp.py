@@ -87,6 +87,30 @@ def dcp_page_tokens(dcp_size: int) -> int:
     raise ValueError(f"GLM-5.4 DCP supports dcp_size in (1, {DCP_DEGREE}), got {dcp_size!r}")
 
 
+def dcp_topology_error(
+    *,
+    world_size: int | None,
+    multi_host: bool = False,
+    gpus=(),
+    paged_swa: bool = False,
+) -> str | None:
+    """Return an admission error message when a topology cannot run GLM-5.4 TP=4 pure DCP=4."""
+    if any(getattr(gpu, "capability", None) == (10, 3) for gpu in gpus):
+        return (
+            "GLM-5.4 --dcp is not supported on SM103 topologies "
+            "(Sm103SparseIndexer does not emit DCP merge scores)"
+        )
+    if any(getattr(gpu, "capability", None) == (12, 1) for gpu in gpus):
+        return "GLM-5.4 --dcp is not supported on SM121 integrated topologies"
+    if multi_host:
+        return "GLM-5.4 --dcp currently requires a single-host PCIe TP=4 topology"
+    if paged_swa:
+        return "GLM-5.4 --dcp requires ring cycle-1 SWA (incompatible with --paged-swa)"
+    if world_size is not None and world_size != DCP_DEGREE:
+        return f"GLM-5.4 --dcp requires TP={DCP_DEGREE} (got world_size={world_size})"
+    return None
+
+
 def validate_dcp_topology(
     *,
     world_size: int,
@@ -95,21 +119,14 @@ def validate_dcp_topology(
     paged_swa: bool = False,
 ) -> None:
     """Validate single-host PCIe TP=4 Pure DCP=4 deployment constraints."""
-    if world_size != DCP_DEGREE:
-        raise ValueError(
-            f"GLM-5.4 --dcp requires TP={DCP_DEGREE} (got world_size={world_size})"
-        )
-    if any(getattr(gpu, "capability", None) == (10, 3) for gpu in gpus):
-        raise ValueError(
-            "GLM-5.4 --dcp is not supported on SM103 topologies "
-            "(Sm103SparseIndexer does not emit DCP merge scores)"
-        )
-    if any(getattr(gpu, "capability", None) == (12, 1) for gpu in gpus):
-        raise ValueError("GLM-5.4 --dcp is not supported on SM121 integrated topologies")
-    if multi_host:
-        raise ValueError("GLM-5.4 --dcp currently requires a single-host PCIe TP=4 topology")
-    if paged_swa:
-        raise ValueError("GLM-5.4 --dcp requires ring cycle-1 SWA (incompatible with --paged-swa)")
+    error = dcp_topology_error(
+        world_size=world_size,
+        multi_host=multi_host,
+        gpus=gpus,
+        paged_swa=paged_swa,
+    )
+    if error is not None:
+        raise ValueError(error)
 
 
 def compute_dcp_token_slots(
@@ -731,8 +748,6 @@ class Glm54DcpHeadExchange:
         max_rows: int,
         ipc=None,
     ) -> None:
-        from b12x.comm.pcie import DcpAllToAll
-
         self.device = torch.device(device)
         self.world_size = dist.get_world_size(group=group)
         if self.world_size != DCP_DEGREE:
@@ -742,14 +757,15 @@ class Glm54DcpHeadExchange:
         self.rank = dist.get_rank(group=group)
         self.local_heads = 64 // self.world_size  # 16
         self.max_rows = max(8, int(max_rows))
-        self.runtime = DcpAllToAll.from_exchange_group(
-            exchange_group=group,
-            device=self.device,
-            max_batch_size=self.max_rows,
-            total_heads=64,
+        from hyperflare_recipes.components.head_exchange import create_head_exchange
+
+        self.runtime = create_head_exchange(
+            group,
+            self.device,
+            max_rows=self.max_rows,
+            heads=64,
             head_dim=512,
             query_head_dim=576,
-            stream_affine=False,
             ipc=ipc,
         )
         self._ag_plans: dict[int, object] = {}
@@ -1345,10 +1361,23 @@ class Glm54DcpContext:
         """Drop cached declaration tensors (e.g., 788 MiB/rank recon examples) after tuning."""
         self.examples.clear()
 
+    def close(self) -> None:
+        """Release IPC runtimes owned by this DCP context."""
+        self.examples.clear()
+        for resource in (
+            self.kv_reconstruct_runtime,
+            self.topk_allgather,
+            self.topk_owner,
+            self.head_exchange,
+        ):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                with suppress(Exception):
+                    close()
+
     def capture_collectives(self) -> tuple[object, ...]:
         return (
             self.head_exchange.runtime,
-            self.topk_owner,
             self.topk_allgather,
             self.kv_reconstruct_runtime,
         )
@@ -1375,6 +1404,7 @@ __all__ = [
     "compute_dcp_token_slots",
     "dcp_filter_global_topk_op",
     "dcp_page_tokens",
+    "dcp_topology_error",
     "validate_dcp_topology",
     "warmup_dcp_kernels",
 ]
