@@ -31,6 +31,13 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
 )
 
+from .config import (
+    INDEX_POOLS_PER_PAGE as _INDEX_POOLS_PER_PAGE,
+    INDEX_RECORD_BYTES as _INDEX_RECORD_BYTES,
+    LATENT_RECORD_BYTES as _LATENT_RECORD_BYTES,
+    PAGE_RECORDS as _PAGE_RECORDS,
+)
+
 # Exact architecture geometry verified against inclusionAI/Ling-3.3-flash config.json
 # (revision dc830a57e4d00d675978946b7a48f33115a6af6c).
 _HIDDEN_SIZE = 4096
@@ -40,14 +47,6 @@ _HEAD_DIM = 128
 _KDA_LAYERS = 63
 _MLA_LAYERS = 9
 _CONV_HISTORY = 3
-_PAGE_RECORDS = 256
-_INDEX_POOLS_PER_PAGE = 64
-
-# Each CSA Sparse MLA layer stores 256 packed 656-byte GLM_NSA records
-# (512 FP8 E4M3 latent + 16 B inline FP32 scales + 128 B BF16 RoPE)
-# and 64 C4-pooled FP8 index records (132 B each) per logical rank page.
-_LATENT_RECORD_BYTES = 656
-_INDEX_RECORD_BYTES = 132
 _PAGE_LAYER_BYTES = (
     _PAGE_RECORDS * _LATENT_RECORD_BYTES + _INDEX_POOLS_PER_PAGE * _INDEX_RECORD_BYTES
 )

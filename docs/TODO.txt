@@ -1121,6 +1121,9 @@
     `LING_IMAGE_LAYOUT` (CLIP normalization + centered signed 3D MRoPE) and
     (2) `inclusionAI/Ling-3.3-flash-dspark` speculative decoding once KDA
     verification-record replay (`components/kda_speculation.py`) and
-    `PreparedParallelDraftRound` are wired, and (3) bind the canonical
+    `PreparedParallelDraftRound` are wired, (3) bind the canonical
     `ling33/chat_template.patch.json` template fixture in
-    `NVIDIA/hyperflare-inference` and remove its offline CI deselect.
+    `NVIDIA/hyperflare-inference` and remove its offline CI deselect, and (4)
+    extract the shared `b12x.sequence` `short_conv`/`kda_prefill`/`gdn_decode`
+    wrapper across `glm53`, `kimi3`, and `ling33` into
+    `hyperflare_recipes/components/`.

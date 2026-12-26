@@ -1866,3 +1866,203 @@ def test_ling33_pool_reserved_backing_and_dynamic_state_rows_growth():
         assert kda_state.recurrent[grown_row].abs().sum().item() > 0.0
     finally:
         storage.close()
+
+
+@torch.no_grad()
+def test_decode_csa_mla_with_inactive_leading_row_left_packed_requests():
+    """Verify Blocker #1: decode with active=[False, True, True] (requests=[1, 2, 2]) uses each token's own pages."""
+    torch.manual_seed(4242)
+    device = torch.device("cuda:0")
+    heads, hidden = 8, 4096
+    pool_topk = 512
+    # Two distinct sequences with >2048 tokens so sparse FP8 indexer selection is active on both.
+    len_a, len_b = 2056, 2060
+    pages_per_seq = 9  # 9 * 256 = 2304 tokens per sequence
+    total_pages = 2 * pages_per_seq
+
+    w = _make_mla_weights(heads, hidden, device, block_fp8=False)
+    x_a = torch.randn(len_a + 1, hidden, dtype=torch.bfloat16, device=device) * 0.25
+    x_b = torch.randn(len_b + 1, hidden, dtype=torch.bfloat16, device=device) * 0.25
+    rotary = BailingRotary(64, 20_000_000.0, device)
+
+    state = MLAState.allocate(pages=total_pages, slots=4, device=device)
+    shards = ContextShards(0, 1)
+    session = _new_session(device, "ling33-left-packed-decode")
+    workspace = ScratchArena(device)
+    session.register_scratch(workspace)
+
+    pre_meta_a = StepMetadata.allocate(len_a, 1, pages_per_seq, device)
+    pre_meta_b = StepMetadata.allocate(len_b, 1, pages_per_seq, device)
+    dec_single_meta = StepMetadata.allocate(
+        1, 1, pages_per_seq, device, token_table=True
+    )
+    dec_batch_meta = StepMetadata.allocate(
+        3, 3, pages_per_seq, device, token_table=True
+    )
+
+    pre_a = PreparedLingMLA(
+        w,
+        x_a[:len_a],
+        state,
+        pre_meta_a,
+        rotary,
+        mode="prefill",
+        shards=shards,
+        pool_topk=pool_topk,
+        session=session,
+        name="lp_pre_a",
+        workspace=workspace,
+    )
+    pre_b = PreparedLingMLA(
+        w,
+        x_b[:len_b],
+        state,
+        pre_meta_b,
+        rotary,
+        mode="prefill",
+        shards=shards,
+        pool_topk=pool_topk,
+        session=session,
+        name="lp_pre_b",
+        workspace=workspace,
+    )
+    dec_single = PreparedLingMLA(
+        w,
+        x_a[:1],
+        state,
+        dec_single_meta,
+        rotary,
+        mode="decode",
+        shards=shards,
+        pool_topk=pool_topk,
+        session=session,
+        name="lp_dec_1",
+        workspace=workspace,
+    )
+    dec_batch = PreparedLingMLA(
+        w,
+        torch.zeros((3, hidden), dtype=torch.bfloat16, device=device),
+        state,
+        dec_batch_meta,
+        rotary,
+        mode="decode",
+        shards=shards,
+        pool_topk=pool_topk,
+        session=session,
+        name="lp_dec_3",
+        workspace=workspace,
+    )
+    _finalize_session(session, workspace)
+
+    # Prefill seq A into pages [0..8], state slot 1; seq B into pages [9..17], state slot 2.
+    pages_a = torch.arange(0, pages_per_seq, dtype=torch.int32, device=device)
+    pages_b = torch.arange(
+        pages_per_seq, 2 * pages_per_seq, dtype=torch.int32, device=device
+    )
+    pre_meta_a.positions.copy_(torch.arange(len_a, dtype=torch.int64, device=device))
+    pre_meta_a.requests.zero_()
+    pre_meta_a.state_slots.fill_(1)
+    pre_meta_a.query_start_loc.copy_(
+        torch.tensor([0, len_a], dtype=torch.int32, device=device)
+    )
+    pre_meta_a.block_table[0].copy_(pages_a)
+    pre_meta_a.live_tokens.fill_(len_a)
+    pre_meta_a.live_sequences.fill_(1)
+    pre_a(x_a[:len_a], pre_meta_a)
+
+    pre_meta_b.positions.copy_(torch.arange(len_b, dtype=torch.int64, device=device))
+    pre_meta_b.requests.zero_()
+    pre_meta_b.state_slots.fill_(2)
+    pre_meta_b.query_start_loc.copy_(
+        torch.tensor([0, len_b], dtype=torch.int32, device=device)
+    )
+    pre_meta_b.block_table[0].copy_(pages_b)
+    pre_meta_b.live_tokens.fill_(len_b)
+    pre_meta_b.live_sequences.fill_(1)
+    pre_b(x_b[:len_b], pre_meta_b)
+
+    # Snapshot state so single-row reference and 3-row left-packed batch run from identical caches.
+    snap_kv = state.cache.clone()
+    snap_idx = state.index.cache.clone()
+    snap_tail = state.index.tail.clone()
+    snap_tpos = state.index.tail_positions.clone()
+
+    # Single-row reference decode for seq A and seq B.
+    dec_single_meta.requests.zero_()
+    dec_single_meta.query_start_loc.copy_(
+        torch.tensor([0, 1], dtype=torch.int32, device=device)
+    )
+    dec_single_meta.live_tokens.fill_(1)
+    dec_single_meta.live_sequences.fill_(1)
+
+    dec_single_meta.positions.fill_(len_a)
+    dec_single_meta.state_slots.fill_(1)
+    dec_single_meta.block_table[0].copy_(pages_a)
+    dec_single_meta.token_block_table[0].copy_(pages_a)
+    ref_a = dec_single(x_a[len_a : len_a + 1], dec_single_meta).clone()
+
+    dec_single_meta.positions.fill_(len_b)
+    dec_single_meta.state_slots.fill_(2)
+    dec_single_meta.block_table[0].copy_(pages_b)
+    dec_single_meta.token_block_table[0].copy_(pages_b)
+    ref_b = dec_single(x_b[len_b : len_b + 1], dec_single_meta).clone()
+
+    # Restore exact pre-decode cache state and run 3-row decode with active=[False, True, True]:
+    # submission row 0 is inactive (-1 pages, state_slot 0); row 1 = seq A; row 2 = seq B;
+    # live tokens are left-packed at token 0 (request 1) and token 1 (request 2), token 2 padded (-1).
+    for use_token_table in (True, False):
+        state.cache.copy_(snap_kv)
+        state.index.cache.copy_(snap_idx)
+        state.index.tail.copy_(snap_tail)
+        state.index.tail_positions.copy_(snap_tpos)
+
+        meta = (
+            dec_batch_meta
+            if use_token_table
+            else StepMetadata(
+                positions=dec_batch_meta.positions,
+                requests=dec_batch_meta.requests,
+                state_slots=dec_batch_meta.state_slots,
+                query_start_loc=dec_batch_meta.query_start_loc,
+                block_table=dec_batch_meta.block_table,
+                live_tokens=dec_batch_meta.live_tokens,
+                live_sequences=dec_batch_meta.live_sequences,
+                token_block_table=None,
+            )
+        )
+        meta.positions.copy_(
+            torch.tensor([len_a, len_b, -1], dtype=torch.int64, device=device)
+        )
+        meta.requests.copy_(torch.tensor([1, 2, 2], dtype=torch.int32, device=device))
+        meta.state_slots.copy_(
+            torch.tensor([0, 1, 2], dtype=torch.int64, device=device)
+        )
+        meta.query_start_loc.copy_(
+            torch.tensor([0, 0, 1, 2], dtype=torch.int32, device=device)
+        )
+        meta.block_table[0].fill_(-1)
+        meta.block_table[1].copy_(pages_a)
+        meta.block_table[2].copy_(pages_b)
+        if meta.token_block_table is not None:
+            meta.token_block_table.copy_(meta.block_table[meta.requests.long()])
+        meta.live_tokens.fill_(2)
+        meta.live_sequences.fill_(2)
+
+        x_batch = torch.cat(
+            (
+                x_a[len_a : len_a + 1],
+                x_b[len_b : len_b + 1],
+                torch.zeros_like(x_a[:1]),
+            ),
+            dim=0,
+        )
+        out_batch = dec_batch(x_batch, meta)
+        torch.cuda.synchronize()
+        cos_a = _cosine(out_batch[0], ref_a[0])
+        cos_b = _cosine(out_batch[1], ref_b[0])
+        assert cos_a > 0.9999, (
+            f"use_token_table={use_token_table}: seq A cos={cos_a:.6f}"
+        )
+        assert cos_b > 0.9999, (
+            f"use_token_table={use_token_table}: seq B cos={cos_b:.6f}"
+        )

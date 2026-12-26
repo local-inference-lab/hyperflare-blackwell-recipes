@@ -295,6 +295,8 @@ def _bind_step_metadata(
     step_meta.state_slots.copy_(torch.where(active, rows, 0))
     step_meta.query_start_loc.copy_(meta.query_start_loc[: seqs + 1])
     step_meta.block_table.copy_(meta.page_table[:seqs])
+    if step_meta.token_block_table is not None:
+        step_meta.token_block_table.copy_(meta.token_page_table[:tokens])
     step_meta.live_tokens.copy_(meta.live_counts[0:1])
     step_meta.live_sequences.copy_(meta.live_counts[1:2])
 
@@ -973,7 +975,13 @@ def prepare_rank(
                         page_tokens=page_tokens,
                     )
                     kda_meta = KDAMetadata.allocate(rows, device)
-                    step_meta = StepMetadata.allocate(cap, rows, blocks, device)
+                    step_meta = StepMetadata.allocate(
+                        cap,
+                        rows,
+                        blocks,
+                        device,
+                        token_table=(mode == "decode"),
+                    )
                     layer_runtime = (
                         prefill_collective
                         if (

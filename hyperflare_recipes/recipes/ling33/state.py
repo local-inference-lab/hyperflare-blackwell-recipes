@@ -13,7 +13,11 @@ import torch
 from hyperflare_recipes.components.recurrent import DeltaState
 from ignition.preparation.examples import declaration_tensor
 
-LATENT_RECORD_BYTES = 656
+from .config import (
+    INDEX_POOLS_PER_PAGE,
+    INDEX_RECORD_BYTES,
+    LATENT_RECORD_BYTES,
+)
 
 
 def shared_decl(
@@ -49,7 +53,11 @@ class CSAIndexState:
         if pages <= 0 or slots <= 0:
             raise ValueError("CSAIndexState requires positive pages and slots")
         return cls(
-            cache=torch.zeros((pages, 64, 132), dtype=torch.uint8, device=device),
+            cache=torch.zeros(
+                (pages, INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=device,
+            ),
             tail=torch.zeros((slots, 2, 4, 128), dtype=torch.bfloat16, device=device),
             tail_positions=torch.zeros((slots, 4, 3), dtype=torch.int64, device=device),
         )
@@ -90,6 +98,7 @@ class StepMetadata:
     block_table: torch.Tensor
     live_tokens: torch.Tensor
     live_sequences: torch.Tensor
+    token_block_table: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -98,6 +107,8 @@ class StepMetadata:
         sequences: int,
         max_pages: int,
         device: torch.device | str,
+        *,
+        token_table: bool = False,
     ) -> StepMetadata:
         return cls(
             positions=torch.full((tokens,), -1, dtype=torch.int64, device=device),
@@ -111,6 +122,11 @@ class StepMetadata:
             ),
             live_tokens=torch.zeros((1,), dtype=torch.int32, device=device),
             live_sequences=torch.zeros((1,), dtype=torch.int32, device=device),
+            token_block_table=(
+                torch.full((tokens, max_pages), -1, dtype=torch.int32, device=device)
+                if token_table
+                else None
+            ),
         )
 
 

@@ -413,10 +413,7 @@ class PreparedLingKDA:
             rec_scratch = torch.empty(
                 self.recurrence_bytes, dtype=torch.uint8, device=device
             )
-            q, k, v = (
-                x.contiguous().view(tokens, heads, 128)
-                for x in mixed.split(width, dim=-1)
-            )
+            q, k, v = (x.view(tokens, heads, 128) for x in mixed.split(width, dim=-1))
             kda_prefill_out(
                 [
                     q,

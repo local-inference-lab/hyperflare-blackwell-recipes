@@ -28,12 +28,13 @@ from dataclasses import dataclass
 import torch
 from ignition.preparation.persistent import persistent_copy
 
+from .config import (
+    CSA_COMPRESS_RATIO as GROUP,
+    CSA_POOL_TOPK as POOL_TOPK,
+    INDEX_POOLS_PER_PAGE,
+    PAGE_RECORDS,
+)
 from .recipe import SUPPORTED_DCP_SIZES
-
-GROUP = 4
-PAGE_RECORDS = 256
-INDEX_POOLS_PER_PAGE = PAGE_RECORDS // GROUP
-POOL_TOPK = 512
 
 
 @dataclass(frozen=True)

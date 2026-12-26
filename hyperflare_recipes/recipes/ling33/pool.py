@@ -13,9 +13,13 @@ import torch
 from hyperflare_recipes.components.recurrent import DeltaState
 from ignition.components.state import StateLayout, StateStorage
 
-from .dcp import PAGE_RECORDS
-from .state import (
+from .config import (
+    INDEX_POOLS_PER_PAGE,
+    INDEX_RECORD_BYTES,
     LATENT_RECORD_BYTES,
+    PAGE_RECORDS,
+)
+from .state import (
     CSAIndexState,
     DecoderState,
     MLAState,
@@ -63,7 +67,13 @@ def continuation_layout(
             specs.append(
                 (f"layer{index}.latent_page", (4, 64, LATENT_RECORD_BYTES), torch.uint8)
             )
-            specs.append((f"layer{index}.index_page", (64, 132), torch.uint8))
+            specs.append(
+                (
+                    f"layer{index}.index_page",
+                    (INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES),
+                    torch.uint8,
+                )
+            )
             specs.append((f"layer{index}.index_tail", (2, 4, 128), torch.bfloat16))
             specs.append((f"layer{index}.index_tail_pos", (4, 3), torch.int64))
 
@@ -75,7 +85,9 @@ def continuation_layout(
 def page_bytes(layer_types: tuple[str, ...]) -> int:
     """Device bytes per logical rank KV page across all CSA Sparse MLA layers."""
     mla_layers = sum(1 for kind in layer_types if kind == "csa_mla")
-    return mla_layers * (PAGE_RECORDS * LATENT_RECORD_BYTES + 64 * 132)
+    return mla_layers * (
+        PAGE_RECORDS * LATENT_RECORD_BYTES + INDEX_POOLS_PER_PAGE * INDEX_RECORD_BYTES
+    )
 
 
 @dataclass
@@ -242,7 +254,7 @@ class Ling33Pool:
                 )
                 idx_cache = alloc_pages(
                     f"cache.{index}.index",
-                    (64, 132),
+                    (INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES),
                     torch.uint8,
                 )
                 page_map[f"cache.{index}.latent"] = latent

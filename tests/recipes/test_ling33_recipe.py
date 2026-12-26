@@ -823,7 +823,17 @@ def test_bind_step_metadata_masks_inactive_kda_rows_and_sets_accepted_tokens_one
     bmeta_dec.live_counts.copy_(torch.tensor([2, 2], dtype=torch.int32))
 
     kda_dec = KDAMetadata.allocate(seqs, "cpu")
-    step_dec = StepMetadata.allocate(seqs, seqs, blocks, "cpu")
+    step_dec = StepMetadata.allocate(seqs, seqs, blocks, "cpu", token_table=True)
+    # Simulate left-packed decode with an inactive leading submission row (row 0 = -1 pages,
+    # live tokens packed at token 0 -> request 1, token 1 -> request 2).
+    bmeta_dec.requests.copy_(torch.tensor([1, 2, 3, 3], dtype=torch.int32))
+    bmeta_dec.page_table.copy_(
+        torch.tensor(
+            [[-1, -1, -1, -1], [10, 11, -1, -1], [20, 21, -1, -1], [-1, -1, -1, -1]],
+            dtype=torch.int32,
+        )
+    )
+    bmeta_dec.token_page_table.copy_(bmeta_dec.page_table[bmeta_dec.requests.long()])
     _bind_step_metadata(bmeta_dec, kda_dec, step_dec, mode="decode")
 
     assert kda_dec.convolution_slots.tolist() == [3, 5, -1, -1]
@@ -831,6 +841,9 @@ def test_bind_step_metadata_masks_inactive_kda_rows_and_sets_accepted_tokens_one
     assert kda_dec.state_indices[:, 0].tolist() == [3, 5, 0, 0]
     assert kda_dec.accepted_tokens.tolist() == [1, 1, 1, 1]
     assert step_dec.state_slots.tolist() == [3, 5, 0, 0]
+    assert step_dec.token_block_table is not None
+    assert step_dec.token_block_table[0].tolist() == [10, 11, -1, -1]
+    assert step_dec.token_block_table[1].tolist() == [20, 21, -1, -1]
 
     # Prefill with 1 active chunk (length=6, start=4) and 1 inactive row (length=0, start=0).
     tokens, pseqs = 8, 2

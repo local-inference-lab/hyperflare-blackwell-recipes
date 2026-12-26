@@ -30,12 +30,10 @@ from .dcp import (
     pack_candidates,
     unpack_candidate_words,
 )
+from .config import CSA_COMPRESS_RATIO, CSA_INDEX_HEAD_DIM, CSA_INDEX_HEADS
 from .rotary import BailingRotary, rotate_leading_interleaved
 from .state import CSAIndexState, StepMetadata, shared_decl
 
-CSA_INDEX_HEADS = 32
-CSA_INDEX_HEAD_DIM = 128
-CSA_COMPRESS_RATIO = 4
 _SELECT_ROWS = 512
 _PREFILL_RECORDS_PER_CALL = 131072
 
@@ -428,8 +426,8 @@ class PreparedLingCSAIndexer:
 
         if metadata.block_table.shape[0] == 1:
             token_tables = metadata.block_table[:1].expand(rows, -1)
-        elif self.mode == "decode" and metadata.block_table.shape[0] == rows:
-            token_tables = metadata.block_table.contiguous()
+        elif metadata.token_block_table is not None:
+            token_tables = metadata.token_block_table.contiguous()
         else:
             token_tables = metadata.block_table[metadata.requests.long()].contiguous()
         total_complete_pools = (

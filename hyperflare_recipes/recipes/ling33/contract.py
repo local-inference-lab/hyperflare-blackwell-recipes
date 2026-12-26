@@ -11,13 +11,16 @@ import math
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
-from .dcp import PAGE_RECORDS
-from .state import LATENT_RECORD_BYTES, MLAState
+from .config import (
+    INDEX_POOLS_PER_PAGE,
+    INDEX_RECORD_BYTES,
+    LATENT_RECORD_BYTES,
+    PAGE_RECORDS,
+)
+from .state import MLAState
 
 VOCABULARY = 157184
 INPUT_VOCABULARY = 157184
-INDEX_RECORD_BYTES = 132
-INDEX_POOLS_PER_PAGE = 64
 
 IMAGE_PATCH_TOKEN_ID = 157157
 IMAGE_START_TOKEN_ID = 157158
@@ -147,13 +150,6 @@ def prepare(
     inputs = {
         kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}
     }
-    for values in inputs.values():
-        for field in (
-            "prefill_positions",
-            "vision_token_indices",
-            "vision_feature_slot",
-        ):
-            values.pop(field, None)
 
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     pending = c.state_view("request_pending_token", 8)
