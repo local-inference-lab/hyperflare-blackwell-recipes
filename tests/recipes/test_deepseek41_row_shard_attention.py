@@ -112,31 +112,44 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
     assert EXPECTED_TOTAL_BYTES == 2_495_616_000
     assert EXPECTED_TOTAL_BYTES - 17 * EXPECTED_LAYER_BYTES == 374_342_400
 
-    # TP3 and EXL3 fall back to separate decode + replicated buffers (full layer charge).
+    # TP3 falls back to separate decode + replicated buffers (full layer charge).
     assert ds_config.direct_view_attention_shared_layer_bytes(3) == 0
+    assert ds_config.direct_view_attention_shared_layer_bytes(3, is_exl3=True) == 0
     assert ds_config.replicated_attention_bytes(3) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, is_exl3=True) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(2, is_exl3=True) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(3, is_exl3=True) == EXPECTED_TOTAL_BYTES
 
     # Unpadded MXFP8 partitions (TP2/TP4/TP8) alias decode wq_b and wo_a directly onto replicated storage.
-    # Conservative 33/32 deduction (values + scale_mma, without scale_rows) matches current FlashInfer
-    # CoreStorage allocations to 0 B (38,928,384 B/L at TP2; 19,464,192 B/L at TP4) and stays conservative
-    # when scale_rows is retained (34/32).
+    # Non-EXL3 uses the conservative 33/32 deduction (values + scale_mma, without scale_rows:
+    # 38,928,384 B/L at TP2; 19,464,192 B/L at TP4); EXL3 retains scale_rows (34/32: 40,108,032 B/L
+    # at TP2; 20,054,016 B/L at TP4).
     qb_wo_a_33_32 = (q_b_vals + wo_a_vals) + (q_b_vals + wo_a_vals) // 32
+    qb_wo_a_34_32 = (q_b_vals + wo_a_vals) + 2 * ((q_b_vals + wo_a_vals) // 32)
     assert qb_wo_a_33_32 == 77_856_768
+    assert qb_wo_a_34_32 == 80_216_064
     shared_tp4_layer = qb_wo_a_33_32 // 4
+    shared_tp4_exl3_layer = qb_wo_a_34_32 // 4
     assert shared_tp4_layer == 19_464_192
+    assert shared_tp4_exl3_layer == 20_054_016
     expected_tp4_layer = EXPECTED_LAYER_BYTES - shared_tp4_layer
     expected_tp4_total = 20 * expected_tp4_layer
+    expected_tp4_exl3_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp4_exl3_layer)
     assert ds_config.direct_view_attention_shared_layer_bytes(4) == shared_tp4_layer
+    assert ds_config.direct_view_attention_shared_layer_bytes(4, is_exl3=True) == shared_tp4_exl3_layer
     assert ds_config.replicated_attention_bytes(4) == expected_tp4_total
+    assert ds_config.replicated_attention_bytes(4, is_exl3=True) == expected_tp4_exl3_total
     assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True) == expected_tp4_total
     assert ds_config.replicated_attention_bytes(4, mtp_only=True) == expected_tp4_total
 
     shared_tp2_layer = qb_wo_a_33_32 // 2
+    shared_tp2_exl3_layer = qb_wo_a_34_32 // 2
     assert shared_tp2_layer == 38_928_384
+    assert shared_tp2_exl3_layer == 40_108_032
     assert ds_config.direct_view_attention_shared_layer_bytes(2) == shared_tp2_layer
+    assert ds_config.direct_view_attention_shared_layer_bytes(2, is_exl3=True) == shared_tp2_exl3_layer
     assert ds_config.replicated_attention_bytes(2) == 20 * (EXPECTED_LAYER_BYTES - shared_tp2_layer)
+    assert ds_config.replicated_attention_bytes(2, is_exl3=True) == 20 * (
+        EXPECTED_LAYER_BYTES - shared_tp2_exl3_layer
+    )
 
     # Zero charge on single-rank, when no encoder boundary exists, or when candidate selection precedes boundary.
     assert ds_config.replicated_attention_bytes(1) == 0
@@ -280,10 +293,11 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
     roce_base = replace(parsed_base, multi_host=True)
     roce_rsa = replace(parsed_rsa, multi_host=True)
     expected_tp2_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp2_layer)
+    expected_tp2_exl3_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp2_exl3_layer)
     for world, expected_native, expected_exl3, b_p, r_p in (
-        (2, expected_tp2_total, EXPECTED_TOTAL_BYTES, parsed_base, parsed_rsa),
+        (2, expected_tp2_total, expected_tp2_exl3_total, parsed_base, parsed_rsa),
         (3, EXPECTED_TOTAL_BYTES, EXPECTED_TOTAL_BYTES, roce_base, roce_rsa),
-        (4, expected_tp4_total, EXPECTED_TOTAL_BYTES, parsed_base, parsed_rsa),
+        (4, expected_tp4_total, expected_tp4_exl3_total, parsed_base, parsed_rsa),
     ):
         for ckpt, expected_delta in ((native_ckpt, expected_native), (exl3_ckpt, expected_exl3)):
             ctx = ParameterContext(recipe=ds_recipe.RECIPE, checkpoint=ckpt, world_size=world)

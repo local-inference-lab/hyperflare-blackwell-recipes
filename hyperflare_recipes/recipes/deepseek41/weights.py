@@ -770,6 +770,19 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 return load_exl3_attention_output(self, prefix, groups, pad=pad)
         return super().load_attention_output(prefix, groups, pad=pad, **kwargs)
 
+    def load_attention_wo_b(
+        self, prefix, groups, *, pad=False, retain_scale_rows: bool = False
+    ):
+        if getattr(self.config, "is_exl3", False):
+            from .exl3 import load_exl3_attention_wo_b
+
+            return load_exl3_attention_wo_b(
+                self, prefix, groups, pad=pad, retain_scale_rows=retain_scale_rows,
+            )
+        return super().load_attention_wo_b(
+            prefix, groups, pad=pad, retain_scale_rows=retain_scale_rows,
+        )
+
     def load_tensor(self, name: str, *, dtype: torch.dtype | None = None, extent=None, temporary=False) -> torch.Tensor:
         if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
             self._reject_conflicting_exl3_weight(name[:-7])
@@ -944,8 +957,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         mem = None if self.policy is None else self.policy.memory
         if mem is not None and mem.rep_wob and isinstance(self, BlockFP8WeightLoader):
             all_groups = (0, text["o_groups"] * text["o_lora_rank"])
+            retain_wo_scale_rows = (
+                True if getattr(self.config, "is_exl3", False) else _retain_wo_scale_rows()
+            )
             result["wo_b_full"] = self.load_attention_wo_b(
-                attn, all_groups, pad=False, retain_scale_rows=_retain_wo_scale_rows(),
+                attn, all_groups, pad=False, retain_scale_rows=retain_wo_scale_rows,
             )
         return result
 
@@ -957,7 +973,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         all_sink = (0, text["num_attention_heads"])
         wo_kw = {"pad": True}
         if isinstance(self, BlockFP8WeightLoader):
-            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
+            wo_kw["retain_scale_rows"] = (
+                True if getattr(self.config, "is_exl3", False) else _retain_wo_scale_rows()
+            )
         rep = {
             "q_b_full": self.load_linear_group((attn + ".wq_b",), row_ranges=(all_heads,), pad=True),
             "output_full": self.load_attention_output(attn, all_groups, **wo_kw),
@@ -981,7 +999,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         is_block_fp8 = isinstance(self, BlockFP8WeightLoader)
         retain_wo_scale_rows = False
         if is_block_fp8:
-            retain_wo_scale_rows = _retain_wo_scale_rows()
+            retain_wo_scale_rows = (
+                True if getattr(self.config, "is_exl3", False) else _retain_wo_scale_rows()
+            )
             wo_kw["retain_scale_rows"] = retain_wo_scale_rows
             if prepack_attn:
                 qb_kw["contiguous_pair"] = True
@@ -995,7 +1015,6 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 and not draft
                 and not prepack_attn
                 and is_block_fp8
-                and not getattr(self.config, "is_exl3", False)
                 and supports_direct_view_attention(shard.world_size, text)
             )
             else None
@@ -1744,7 +1763,7 @@ def annotate_deepseek41_weights(
         # any sibling LCM deployment lose rank-local spans to lexicographically earlier layer-*
         # views during LCM atom extraction, leaving rank-dependent residual spans that must stay
         # Opaque across every deployment so LCM schema assembly stays identical.
-        sibling_shares_attn = not weights.config.is_exl3 and any(
+        sibling_shares_attn = any(
             supports_direct_view_attention(w, text)
             for w in range(2, lcm_shards + 1)
             if lcm_shards % w == 0

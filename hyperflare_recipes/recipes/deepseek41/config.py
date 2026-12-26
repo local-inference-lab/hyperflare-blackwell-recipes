@@ -142,18 +142,23 @@ def supports_direct_view_attention(world_size: int, text=TEXT_GEOMETRY) -> bool:
     )
 
 
-def direct_view_attention_shared_layer_bytes(world_size: int, text=TEXT_GEOMETRY) -> int:
+def direct_view_attention_shared_layer_bytes(
+    world_size: int, text=TEXT_GEOMETRY, *, is_exl3: bool = False
+) -> int:
     """Conservative per-rank device bytes avoided per encoder layer by zero-copy sharing of ``wq_b`` and ``wo_a``.
 
-    Deducts the ``33/32`` bytes/element allocation without ``scale_rows``
+    On non-EXL3 checkpoints, deducts the ``33/32`` bytes/element allocation without ``scale_rows``
     (``38,928,384`` B/layer = ``742.50`` MiB/GPU at TP=2 and ``19,464,192`` B/layer = ``371.25`` MiB/GPU
-    at TP=4 across 20 encoder layers) so planning matches measured ``CoreStorage`` exactly on
-    current FlashInfer (``_retain_wo_scale_rows() == False``) and stays conservative when
-    ``scale_rows`` is also retained (``34/32``).
+    at TP=4 across 20 encoder layers) so planning matches measured ``CoreStorage`` when
+    ``_retain_wo_scale_rows() == False`` and stays conservative when ``scale_rows`` is retained
+    (``34/32``). On EXL3 checkpoints, ``DeepSeekWeightLoader`` retains ``scale_rows`` on both
+    ``wq_b`` (``retain_linear_scale_rows=True``) and ``wo_a`` (``34/32`` bytes/element), so
+    direct-view sharing avoids ``40,108,032`` B/layer = ``765.00`` MiB/GPU at TP=2 (and
+    ``20,054,016`` B/layer = ``382.50`` MiB/GPU at TP=4 across 20 encoder layers).
     """
     if not supports_direct_view_attention(world_size, text):
         return 0
-    return _attention_q_b_wo_a_bytes(text, retain_scale_rows=False) // world_size
+    return _attention_q_b_wo_a_bytes(text, retain_scale_rows=bool(is_exl3)) // world_size
 
 
 def replicated_attention_bytes(
@@ -171,11 +176,11 @@ def replicated_attention_bytes(
     When ``zero_rep_attention=True`` (TP=3 default via :class:`DeepSeek41TP3Policy`),
     encoder attention projections are gathered on demand from decode partitions via PCIe DMA
     (0 replicated projection bytes unless ``rep_wob=True`` replicates ``wo_b`` only).
-    When ``o_groups`` is divisible by ``world_size`` on non-EXL3 checkpoints, decode ``wq_b`` and
-    ``wo_a`` alias slices of the replicated tensors directly, so the conservative ``33/32``
-    local fraction of ``wq_b`` and ``wo_a`` (values plus ``scale_mma``, without ``scale_rows``)
-    is deducted from the per-layer replicated charge (``34/32`` is saved if ``scale_rows`` is
-    retained).
+    When ``o_groups`` is divisible by ``world_size``, decode ``wq_b`` and ``wo_a`` alias slices
+    of the replicated tensors directly, so the local fraction of ``wq_b`` and ``wo_a`` is
+    deducted from the per-layer replicated charge: ``33/32`` (values plus ``scale_mma``, without
+    ``scale_rows``) on non-EXL3 checkpoints and ``34/32`` (values plus ``scale_mma`` and
+    ``scale_rows``) on EXL3 checkpoints.
     """
     del prompt_logprobs, mtp_only
     if world_size < 2:
@@ -189,7 +194,10 @@ def replicated_attention_bytes(
         if rep_wob:
             return len(layers) * replicated_wob_layer_bytes(config.text)
         return 0
-    shared = 0 if (is_exl3 or config.is_exl3) else direct_view_attention_shared_layer_bytes(world_size, config.text)
+    effective_exl3 = bool(is_exl3 or config.is_exl3)
+    shared = direct_view_attention_shared_layer_bytes(
+        world_size, config.text, is_exl3=effective_exl3
+    )
     return len(layers) * (replicated_attention_layer_bytes(config.text) - shared)
 
 

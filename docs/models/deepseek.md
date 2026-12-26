@@ -92,30 +92,38 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     on cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` TP3 support is available.
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
-    and `--row-shard-attention` while resident entries retain them. On non-EXL3
-    TP2 and TP4 exports when `zero_rep_attention=False`, decode `wq_b` and
-    `wo_a` alias slices of the replicated encoder attention tensors directly
-    with zero gather latency and intact fused `q_b` dense RoPE, reducing
-    standalone fixed device weights by 742.50 MiB/GPU at TP2 and 371.25 MiB/GPU
-    at TP4 (the conservative `33/32` allocation without retained `scale_rows`,
-    matching measured `CoreStorage` to 0 B; `34/32` = 765.00 / 382.50 MiB/GPU
-    when `scale_rows` is retained). Direct-view aliasing automatically defers
-    when `zero_rep_attention=True` (such as TP3 all-resident or opt-in tight-VRAM
+    and `--row-shard-attention` while resident entries retain them. On TP2 and
+    TP4 native MXFP8 exports and TP2 EXL3 `mul1` exports when
+    `zero_rep_attention=False`, decode `wq_b` and `wo_a` alias slices of the
+    replicated encoder attention tensors directly with zero gather latency and
+    intact fused `q_b` dense RoPE (decode `wo_b` loads separately through
+    `load_attention_wo_b` / `load_exl3_attention_wo_b` without re-quantizing
+    `wo_a.slice.{0..7}`). Across the 20 encoder layers, direct-view aliasing
+    reduces standalone fixed device weights by 742.50 MiB/GPU at TP2 and
+    371.25 MiB/GPU at TP4 on non-EXL3 checkpoints (the conservative `33/32`
+    allocation without retained `scale_rows`, matching measured `CoreStorage`
+    to 0 B; `34/32` = 765.00 / 382.50 MiB/GPU when `scale_rows` is retained)
+    and by 765.00 MiB/GPU at TP2 on EXL3 checkpoints (`34/32` bytes/element
+    because `DeepSeekWeightLoader` retains `scale_rows` on EXL3 `wq_b` and
+    `wo_a`). Direct-view aliasing automatically defers when
+    `zero_rep_attention=True` (such as TP3 all-resident or opt-in tight-VRAM
     on-demand PCIe gather modes, which trade ~58–75 ms of 20-layer gather
     latency and unfused `q_b` rotary for ~2.13–2.14 GiB/GPU of additional VRAM
     savings), so both paths coexist without conflict. Cached TP2/TP4
     `--row-shard-attention` cores storing separate decode and replicated
     `wq_b`/`wo_a` copies require a one-time fresh export without
     `--reuse-weights` (see [docs/model-preparation.md](../model-preparation.md)).
-    In unified multi-TP LCM
-    exports (`lcm_shards > 1`) with `--row-shard-attention`, marking shared
-    replicated `wq_b`/`wo_a` parents `Opaque` increases PayloadId-deduplicated
-    on-disk core size relative to single-copy `Replicated` storage by +1.45 GiB
-    (`--tp 2,3`), +2.18 GiB (`--tp 2,4`), or +4.35 GiB (`--tp 3,4`) without
-    retained `scale_rows` while keeping per-rank runtime VRAM reduced. Qualified
-    for text serving at TP4 on single-host SM120 PCIe (including direct-view
-    aliasing); SM103, SM121, TP2, TP3, TP6, RoCE, vision, and scored prefill
-    remain open in [docs/TODO.txt](../TODO.txt).
+    In unified multi-TP LCM exports (`lcm_shards > 1`) with
+    `--row-shard-attention`, marking shared replicated `wq_b`/`wo_a` parents
+    `Opaque` increases PayloadId-deduplicated on-disk core size relative to
+    single-copy `Replicated` storage by +1.45 GiB (`--tp 2,3`), +2.18 GiB
+    (`--tp 2,4`), or +4.35 GiB (`--tp 3,4`) without retained `scale_rows`
+    (+1.49 GiB on EXL3 `--tp 2,3` with retained `scale_rows`) while keeping
+    per-rank runtime VRAM reduced. Qualified for native MXFP8 text serving at
+    TP4 on single-host SM120 PCIe (including direct-view aliasing); EXL3
+    direct-view aliasing is covered by CPU contract tests only, and SM103,
+    SM121, TP2, TP3, TP6, EXL3 GPU/export runs, RoCE, vision, and scored
+    prefill remain open in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local

@@ -530,12 +530,15 @@
     in `hyperflare_recipes/components/linear.py`; SM103 execution is unqualified.
 
 [ ] Qualify DeepSeek V4.1 --row-shard-prefill and --row-shard-attention on
-    SM103, SM121, TP2, TP3, TP6, multi-host RoCE, vision-enabled prefill, and
-    scored prefill (--prompt-logprobs), and evaluate equivalent encoder row
-    sharding for deepseek4; DeepSeek V4.1 text serving at TP4 on single-host
-    SM120 PCIe (including direct-view `wq_b`/`wo_a` aliasing) has been exported
-    and served. Close when each supported configuration exports and passes
-    native serving validation or remains explicitly rejected by planning.
+    SM103, SM121, TP2, TP3, TP6, EXL3 checkpoints (including TP2 direct-view
+    `wq_b`/`wo_a` aliasing and `load_exl3_attention_wo_b` CUDA parity and
+    exported-core A/B), multi-host RoCE, vision-enabled prefill, and scored
+    prefill (--prompt-logprobs), and evaluate equivalent encoder row sharding
+    for deepseek4; DeepSeek V4.1 native MXFP8 text serving at TP4 on
+    single-host SM120 PCIe (including direct-view `wq_b`/`wo_a` aliasing) has
+    been exported and served. Close when each supported configuration exports
+    and passes native serving validation or remains explicitly rejected by
+    planning.
 
 [ ] Complete isolated single-PR TP4 SM120 exported-core baseline-versus-PR
     serving A/B for DeepSeek V4.1 stride-(0, 1) `token_page_table` slicing and

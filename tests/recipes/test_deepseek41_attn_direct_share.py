@@ -706,7 +706,7 @@ def test_direct_view_share_values_tiled_and_sfb_k_replicated_provenance(
     assert tp4_loader.load_layer(0).attention["output"].wo_a.values_tiled is None
 
 
-def test_direct_view_share_fallbacks_tp3_exl3_zero_rep_non_encoder_draft_contiguous_and_layout(
+def test_direct_view_share_fallbacks_tp3_zero_rep_non_encoder_draft_contiguous_and_layout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(ds_weights, "_retain_wo_scale_rows", lambda: False)
@@ -783,16 +783,35 @@ def test_direct_view_share_fallbacks_tp3_exl3_zero_rep_non_encoder_draft_contigu
         tp2_loader, rep0, layer_idx=0, draft=True, expected_qb_prefix="mtp.0.attn.wq_b"
     )
 
-    # 3. EXL3 and contiguous_pair (_contiguous_attn_layers) fall back safely.
-    exl3_loader = _CpuDeepSeekLoader(
-        _qualified_config(is_exl3=True), TensorParallelShard(0, 2), ckpt
-    )
-    _assert_fallback(exl3_loader, exl3_loader.load_replicated_attention(0))
+    # 3. contiguous_pair (_contiguous_attn_layers) falls back safely on both native and EXL3.
+    for is_exl3 in (False, True):
+        contig_loader = _CpuDeepSeekLoader(
+            _qualified_config(is_exl3=is_exl3),
+            TensorParallelShard(0, 2),
+            ckpt,
+            retain_linear_scale_rows=is_exl3,
+            contiguous_layers=frozenset({0}),
+        )
+        _assert_fallback(contig_loader, contig_loader.load_replicated_attention(0))
 
-    contig_loader = _CpuDeepSeekLoader(
-        cfg, TensorParallelShard(0, 2), ckpt, contiguous_layers=frozenset({0})
+    # EXL3 also falls back safely on TP3, non-encoder layers, and draft layers.
+    exl3_cfg = _qualified_config(is_exl3=True)
+    exl3_tp3 = _CpuDeepSeekLoader(
+        exl3_cfg, TensorParallelShard(2, 3), ckpt, retain_linear_scale_rows=True
     )
-    _assert_fallback(contig_loader, contig_loader.load_replicated_attention(0))
+    _assert_fallback(
+        exl3_tp3, exl3_tp3.load_replicated_attention(0), expected_qb_prefix="layers.0.attn.wq_b"
+    )
+    exl3_tp2 = _CpuDeepSeekLoader(
+        exl3_cfg, TensorParallelShard(0, 2), ckpt, retain_linear_scale_rows=True
+    )
+    exl3_rep0 = exl3_tp2.load_replicated_attention(0)
+    _assert_fallback(
+        exl3_tp2, exl3_rep0, layer_idx=20, expected_qb_prefix="layers.20.attn.wq_b"
+    )
+    _assert_fallback(
+        exl3_tp2, exl3_rep0, layer_idx=0, draft=True, expected_qb_prefix="mtp.0.attn.wq_b"
+    )
 
     # 4. Non-contiguous and misaligned (_is_aligned_view == False) layouts fall back cleanly.
     bad_loader = _CpuDeepSeekLoader(cfg, TensorParallelShard(1, 2), ckpt)
@@ -1040,27 +1059,28 @@ def test_direct_view_share_lcm_cross_deployment_opaque_schema(
 
     assert all(len(kinds) == 1 for kinds in schemas_by_view.values())
 
-    # Controls: TP3-only (lcm_shards=3, no sharing sibling) and EXL3 (lcm_shards=6) keep parents replicated.
+    # Controls: TP3-only (lcm_shards=3, no sharing sibling) keeps parents replicated for both native and EXL3.
     if lcm_shards == 6 and not retain_scale_rows:
-        for ctrl_cfg, ctrl_world, ctrl_lcm in (
-            (cfg, 3, 3),
-            (_qualified_config(is_exl3=True, layers=21), 2, 6),
+        for ctrl_cfg, ctrl_retain in (
+            (cfg, False),
+            (_qualified_config(is_exl3=True, layers=21), True),
         ):
             ctrl_model = _build_model_via_cpu_loader(
                 monkeypatch,
                 ctrl_cfg,
                 ckpt,
-                world=ctrl_world,
+                world=3,
                 rank=0,
-                lcm_shards=ctrl_lcm,
-                retain_scale_rows=False,
+                lcm_shards=3,
+                retain_scale_rows=ctrl_retain,
             )
             ctrl_payload, _ = _declared_payload(ctrl_model)
             ctrl_map = {
                 v["name"]: v["partition"]["kind"] for v in ctrl_payload["views"]
             }
-            for name in shared_parent_views:
-                assert ctrl_map[name] == "replicated"
+            ctrl_pairs, _ = _layer0_attention_view_names(ctrl_retain)
+            for _, rep_name in ctrl_pairs:
+                assert ctrl_map[rep_name] == "replicated"
 
 
 class _CudaCoreStorageLoader(_BaseStubDeepSeekLoader):
@@ -1725,3 +1745,645 @@ def test_direct_view_attention_aot_guards_shared_across_ranks(
     )
     assert unrebased_stage.qb_local.storage_offset() > 0
     assert not compiled.guard_check(unrebased_stage)
+
+
+class _DirectViewAotStageWithScaleRows(_DirectViewAotStage):
+    """AOT guard stage binding replicated and rebased decode ``values``, ``scale_mma``, and ``scale_rows``."""
+
+    def __init__(self, rep: dict, attn: dict) -> None:
+        super().__init__(rep, attn)
+        self.qb_full_sr = rep["q_b_full"].weight.scale_rows
+        self.woa_full_sr = rep["output_full"].wo_a.scale_rows
+        self.qb_local_sr = attn["q_b"].weight.scale_rows
+        self.woa_local_sr = attn["output"].wo_a.scale_rows
+
+    def __call__(self) -> torch.Tensor:
+        return (
+            super().__call__()
+            + self.qb_full_sr.view(torch.uint8)[0, :4, :4].to(torch.int32).sum()
+            + self.woa_full_sr.view(torch.uint8)[0, :4, :4].to(torch.int32).sum()
+            + self.qb_local_sr.view(torch.uint8)[0, :4, :4].to(torch.int32).sum()
+            + self.woa_local_sr.view(torch.uint8)[0, :4, :4].to(torch.int32).sum()
+        )
+
+
+def test_exl3_load_attention_wo_b_all_three_source_modes_and_validation_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise real ``load_exl3_attention_wo_b`` across MUL1, float, and dense FP8 sources with zero persistent leaks."""
+    from b12x.gemm import blockscaled, wo_projection
+    from hyperflare_recipes.recipes.deepseek41 import exl3 as ds_exl3
+
+    small_text = {
+        "hidden_size": 128,
+        "num_attention_heads": 8,
+        "head_dim": 64,
+        "o_groups": 8,
+        "o_lora_rank": 32,
+        "q_lora_rank": 64,
+        "moe_intermediate_size": 128,
+    }
+    small_cfg = SimpleNamespace(is_exl3=True, text=small_text)
+    o_groups, o_rank, hidden = 8, 32, 128
+    group_width = 8 * 64 // o_groups
+
+    class _FakeSource:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self._t = tensor
+            self.shape = tuple(tensor.shape)
+            self.dtype = tensor.dtype
+            self.ndim = tensor.ndim
+
+        def __getitem__(self, item):
+            return _FakeSource(self._t[item])
+
+        def view(self, dtype: torch.dtype):
+            return _FakeSource(self._t.view(dtype))
+
+    class _TrapSource:
+        shape = (o_rank, group_width)
+        dtype = torch.float16
+        ndim = 2
+
+        def __getitem__(self, _item):
+            raise AssertionError("wo_a.slice.* must not be read when loading wo_b only")
+
+    class _CpuExl3RealLoader(ds_weights.DeepSeekWeightLoader):
+        def __init__(self, sources: dict[str, object], *, cfg=small_cfg) -> None:
+            self.config = cfg
+            self._sources = {
+                k: (v if isinstance(v, _TrapSource) else _FakeSource(v))
+                for k, v in sources.items()
+            }
+            self._all_names = frozenset(sources.keys())
+            self._wo_a_sliced_prefixes = frozenset(
+                k.split(".wo_a.slice.", 1)[0] for k in sources if ".wo_a.slice." in k
+            )
+            self.device = torch.device("cpu")
+            self.progress = None
+            self.peers = None
+            self.shared_columns = None
+            self.shard = TensorParallelShard(0, 1)
+            self._session = SimpleNamespace(flush=lambda: None)
+            self._exl3_cache = ds_exl3.Exl3DequantCache()
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+            raw = src._t if isinstance(src, _FakeSource) else src
+            dst.copy_(raw.to(dst.dtype))
+
+    class _MinimalNoDenseBlocksLoader:
+        """Loader without ``_dense_blocks`` verifying direct EXL3 fallback branches."""
+
+        def __init__(self, sources: dict[str, object]) -> None:
+            self.config = small_cfg
+            self._sources = {
+                k: (v if isinstance(v, _TrapSource) else _FakeSource(v))
+                for k, v in sources.items()
+            }
+            self.manifest = SimpleNamespace(tensors={k: object() for k in sources})
+            self.device = torch.device("cpu")
+            self.progress = None
+            self._session = SimpleNamespace(flush=lambda: None)
+            self._exl3_cache = ds_exl3.Exl3DequantCache()
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src, **_kwargs) -> None:
+            raw = src._t if isinstance(src, _FakeSource) else src
+            dst.copy_(raw.to(dst.dtype))
+
+    persistent_allocs: list[torch.Tensor] = []
+
+    def _tracked_persistent_empty(shape, dtype, device=None, **_kwargs):
+        del device
+        t = _aligned_empty(tuple(shape), dtype)
+        persistent_allocs.append(t)
+        return t
+
+    def _tracked_persistent_copy(tensor: torch.Tensor):
+        t = _aligned_empty(tuple(tensor.shape), tensor.dtype)
+        t.copy_(tensor)
+        persistent_allocs.append(t)
+        return t
+
+    def _cpu_pack_mxfp8_linear(
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        allocate=None,
+        k_alignment: int = 128,
+        retain_scale_rows: bool = True,
+    ) -> MXFP8LinearWeight:
+        m, k = int(weight.shape[0]), int(weight.shape[1])
+        padded_k = math.ceil(k / k_alignment) * k_alignment
+        padded_sf_k = padded_k // 32
+        if k == padded_k and weight.is_contiguous():
+            vals = weight
+        else:
+            vals = (
+                torch.zeros((m, padded_k), dtype=weight.dtype)
+                if allocate is None
+                else allocate((m, padded_k), dtype=weight.dtype, device=weight.device)
+            )
+            vals.zero_()
+            vals[:, :k].copy_(weight)
+        sc_u8 = (
+            weight_scale.view(torch.uint8)
+            if weight_scale.dtype == torch.float8_e8m0fnu
+            else weight_scale
+        )
+        if k // 32 == padded_sf_k and sc_u8.is_contiguous():
+            sr_2d = sc_u8.view(torch.float8_e8m0fnu)
+        else:
+            sr_2d = (
+                allocate((m, padded_sf_k), dtype=torch.float8_e8m0fnu, device=weight.device)
+                if (allocate is not None and retain_scale_rows)
+                else torch.empty((m, padded_sf_k), dtype=torch.float8_e8m0fnu)
+            )
+            sr_2d.view(torch.uint8).fill_(127)
+            sr_2d.view(torch.uint8)[:, : k // 32].copy_(sc_u8)
+        scale_mma = _cpu_pack_scale_mma(sr_2d, m=m, k=padded_k, num_groups=1)
+        if allocate is not None:
+            phys = scale_mma.permute(5, 2, 4, 0, 1, 3).contiguous()
+            out_phys = allocate(tuple(phys.shape), dtype=phys.dtype, device=phys.device)
+            out_phys.view(torch.uint8).copy_(phys.view(torch.uint8))
+            scale_mma = out_phys.permute(3, 4, 1, 5, 2, 0)
+        return MXFP8LinearWeight(
+            weight=MXFP8Rows(
+                values=vals,
+                scale_rows=sr_2d.reshape(1, m, padded_sf_k) if retain_scale_rows else None,
+                scale_mma=scale_mma,
+                values_tiled=None,
+            ),
+            in_features=k,
+            padded_in_features=padded_k,
+            out_features=m,
+        )
+
+    def _cpu_pack_wo_weights(
+        a, sa, b, sb, *, groups, group_width, rank, hidden, block_size=(1, 32), allocate=None, **_kw
+    ):
+        del block_size, allocate
+        return _cpu_pack_wo(
+            a, sa, b, sb,
+            groups=groups, group_width=group_width, rank=rank, hidden=hidden,
+            retain_scale_rows=True,
+        )
+
+    def _cpu_quantize_mxfp8_rows(sub_bf16: torch.Tensor):
+        q_vals, q_scales = ds_exl3._quantize_fp32_to_mxfp8_blocks(sub_bf16.float())
+        return SimpleNamespace(values=q_vals, scale_rows=q_scales.view(torch.float8_e8m0fnu))
+
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+
+    monkeypatch.setattr(ds_exl3, "persistent_empty", _tracked_persistent_empty)
+    monkeypatch.setattr(ds_exl3, "persistent_copy", _tracked_persistent_copy)
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.block_fp8_weights.persistent_empty",
+        _tracked_persistent_empty,
+    )
+    monkeypatch.setattr(blockscaled, "pack_mxfp8_linear_weight", _cpu_pack_mxfp8_linear)
+    monkeypatch.setattr(wo_projection, "pack_weights", _cpu_pack_wo_weights)
+    monkeypatch.setattr(b12x_mxfp8, "quantize_mxfp8_rows_torch", _cpu_quantize_mxfp8_rows)
+
+    gen = torch.Generator().manual_seed(7733)
+    wo_a_slices = {
+        f"layers.0.attn.wo_a.slice.{g}.weight": (
+            torch.randn((o_rank, group_width), generator=gen, dtype=torch.float32) * 0.05
+        ).to(torch.float16)
+        for g in range(o_groups)
+    }
+
+    # Build all 3 EXL3 wo_b source encodings: MUL1 trellis, unquantized FP16, and dense FP8+UE8M0.
+    half_bits = 10  # 5-bit EXL3
+    mul1_sources = {
+        **wo_a_slices,
+        "layers.0.attn.wo_b.trellis": torch.randint(
+            -32768, 32768, ((o_groups * o_rank) // 16, hidden // 16, 8 * half_bits),
+            generator=gen, dtype=torch.int16,
+        ),
+        "layers.0.attn.wo_b.suh": torch.where(
+            torch.randint(0, 2, (o_groups * o_rank,), generator=gen) == 0, -1.0, 1.0
+        ).to(torch.float16),
+        "layers.0.attn.wo_b.svh": (
+            torch.randn((hidden,), generator=gen, dtype=torch.float32) * 0.05
+        ).to(torch.float16),
+        "layers.0.attn.wo_b.mul1": torch.tensor(-2082680531, dtype=torch.int32),
+    }
+    float_sources = {
+        **wo_a_slices,
+        "layers.0.attn.wo_b.weight": (
+            torch.randn((hidden, o_groups * o_rank), generator=gen, dtype=torch.float32) * 0.05
+        ).to(torch.float16),
+    }
+    fp8_sources = {
+        **wo_a_slices,
+        "layers.0.attn.wo_b.weight": torch.randint(
+            0, 256, (hidden, o_groups * o_rank), dtype=torch.uint8, generator=gen
+        ).view(torch.float8_e4m3fn),
+        "layers.0.attn.wo_b.scale": torch.randint(
+            116, 134, (hidden // 32, (o_groups * o_rank) // 32), dtype=torch.uint8, generator=gen
+        ).view(torch.float8_e8m0fnu),
+    }
+
+    for mode_name, sources, supports_no_dense_blocks in (
+        ("mul1", mul1_sources, True),
+        ("float", float_sources, True),
+        ("dense_fp8", fp8_sources, False),
+    ):
+        for groups in ((0, 4 * o_rank), (4 * o_rank, 8 * o_rank), (2 * o_rank, 4 * o_rank)):
+            ref_loader = _CpuExl3RealLoader(sources)
+            ref_wo = ref_loader.load_attention_output("layers.0.attn", groups, pad=True)
+
+            # Trap every wo_a.slice.* tensor to prove load_exl3_attention_wo_b never touches them.
+            trapped = {
+                k: (_TrapSource() if ".wo_a.slice." in k else v)
+                for k, v in sources.items()
+            }
+            for retain_sr in (True, False):
+                persistent_allocs.clear()
+                loader = _CpuExl3RealLoader(trapped)
+                got_wo_b = loader.load_attention_wo_b(
+                    "layers.0.attn", groups, pad=True, retain_scale_rows=retain_sr
+                )
+                expected_ref = (
+                    ref_wo.wo_b if retain_sr else replace(ref_wo.wo_b, scale_rows=None)
+                )
+                _assert_mxfp8_rows_identical(
+                    got_wo_b,
+                    expected_ref,
+                    label=f"{mode_name}_{groups}_sr{retain_sr}",
+                )
+                # Zero leaked persistent allocations: every persistent tensor must back the returned rows.
+                returned = [
+                    t
+                    for t in (got_wo_b.values, got_wo_b.scale_rows, got_wo_b.scale_mma)
+                    if t is not None
+                ]
+                assert len(persistent_allocs) == len(returned), (
+                    f"{mode_name} {groups} sr={retain_sr}: allocated {len(persistent_allocs)} "
+                    f"persistent tensors, returned {len(returned)}"
+                )
+                for alloc_t in persistent_allocs:
+                    assert any(ds_weights._shares_storage(alloc_t, r) for r in returned)
+
+            if supports_no_dense_blocks:
+                min_loader = _MinimalNoDenseBlocksLoader(trapped)
+                got_min = ds_exl3.load_exl3_attention_wo_b(
+                    min_loader, "layers.0.attn", groups, pad=True, retain_scale_rows=True
+                )
+                _assert_mxfp8_rows_identical(
+                    got_min, ref_wo.wo_b, label=f"{mode_name}_minimal_{groups}"
+                )
+
+    # k = 3 * 32 = 96 -> k_alignment = 64 -> k % k_alignment != 0: both values and scale_rows
+    # must be allocated transiently before padding so pack_mxfp8_linear_weight leaks 0 buffers.
+    for unpadded_sources in (float_sources, fp8_sources):
+        trapped_unpadded = {
+            k: (_TrapSource() if ".wo_a.slice." in k else v)
+            for k, v in unpadded_sources.items()
+        }
+        for retain_sr in (True, False):
+            persistent_allocs.clear()
+            got_unpadded = _CpuExl3RealLoader(trapped_unpadded).load_attention_wo_b(
+                "layers.0.attn", (0, 3 * o_rank), pad=True, retain_scale_rows=retain_sr
+            )
+            returned = [
+                t
+                for t in (got_unpadded.values, got_unpadded.scale_rows, got_unpadded.scale_mma)
+                if t is not None
+            ]
+            assert got_unpadded.values.shape == (hidden, 128)
+            assert len(persistent_allocs) == len(returned)
+            for alloc_t in persistent_allocs:
+                assert any(ds_weights._shares_storage(alloc_t, r) for r in returned)
+
+    # Validation guards in load_exl3_attention_wo_b: alignment, bounds, exclusivity, shape, sentinel.
+    guard_loader = _CpuExl3RealLoader(float_sources)
+    for bad_groups in ((-o_rank, o_rank), (0, 0), (0, o_rank // 2), (0, (o_groups + 1) * o_rank)):
+        with pytest.raises(ValueError, match="group range"):
+            ds_exl3.load_exl3_attention_wo_b(
+                guard_loader, "layers.0.attn", bad_groups, pad=False
+            )
+
+    conflict_loader = _CpuExl3RealLoader(
+        {
+            "layers.0.attn.wo_b.weight": torch.empty((hidden, o_groups * o_rank), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_b.suh": torch.empty((o_groups * o_rank,), dtype=torch.float16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting dense"):
+        ds_exl3.load_exl3_attention_wo_b(
+            conflict_loader, "layers.0.attn", (0, 4 * o_rank), pad=True
+        )
+
+    full_exl3_cfg = _qualified_config(is_exl3=True)
+    trunc_loader = _CpuExl3RealLoader(
+        {
+            "layers.0.attn.wo_b.trellis": torch.empty((7168 // 16, 5120 // 16, 80), dtype=torch.int16, device="meta"),
+            "layers.0.attn.wo_b.suh": torch.empty((7168,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_b.svh": torch.empty((5120,), dtype=torch.float16, device="meta"),
+            "layers.0.attn.wo_b.mul1": torch.tensor(-2082680531, dtype=torch.int32),
+        },
+        cfg=full_exl3_cfg,
+    )
+    with pytest.raises(ValueError, match="expected global EXL3 source shape"):
+        ds_exl3.load_exl3_attention_wo_b(
+            trunc_loader, "layers.0.attn", (4096, 8192), pad=True
+        )
+
+    bad_mul1 = dict(mul1_sources)
+    bad_mul1["layers.0.attn.wo_b.mul1"] = torch.tensor(0x12345678, dtype=torch.int32)
+    with pytest.raises(ValueError, match="MUL1 sentinel"):
+        ds_exl3.load_exl3_attention_wo_b(
+            _CpuExl3RealLoader(bad_mul1), "layers.0.attn", (0, 4 * o_rank), pad=True
+        )
+
+    # Conflicting wo_a / wo_a.slice.* still fail closed during load_replicated_attention(0).
+    coexist_wo_a = _CpuExl3RealLoader(
+        {
+            **float_sources,
+            "layers.0.attn.wo_a.weight": torch.empty((o_groups * o_rank, group_width), dtype=torch.float16, device="meta"),
+        }
+    )
+    with pytest.raises(ValueError, match="conflicting sliced"):
+        coexist_wo_a.load_attention_output("layers.0.attn", (0, o_groups * o_rank), pad=True)
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_exl3_direct_view_share_tp2_tp4_parity_alignment_and_aot_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+) -> None:
+    """EXL3 direct-view sharing fires on TP=2/TP=4 with 34/32 scale_rows, exact parity, and shared AOT guards."""
+    from tests.components._triton_test_support import compile_and_check_aot_guards
+
+    # Even when FlashInfer omits non-EXL3 WO scale_rows (_retain_wo_scale_rows() == False),
+    # EXL3 retains scale_rows on q_b, wo_a, and wo_b so shared and standalone outputs match identically.
+    monkeypatch.setattr(ds_weights, "_retain_wo_scale_rows", lambda: False)
+    cfg = _qualified_config(is_exl3=True)
+    ckpt = _make_attention_checkpoint(seed=930 + world_size)
+
+    stages = []
+    reps = []
+    attns = []
+    for rank in range(world_size):
+        shard = TensorParallelShard(rank, world_size)
+        shared_loader = _CpuDeepSeekLoader(
+            cfg, shard, ckpt, retain_linear_scale_rows=True
+        )
+        sep_loader = _CpuDeepSeekLoader(
+            cfg, shard, ckpt, retain_linear_scale_rows=True
+        )
+
+        rep = shared_loader.load_replicated_attention(0)
+        shared_loader.calls.clear()
+        shared_layer = shared_loader.load_layer(0)
+        sep_layer = sep_loader.load_layer(0)
+
+        assert ("load_linear_group", "layers.0.attn.wq_b") not in shared_loader.calls
+        assert not any(
+            kind == "load_attention_output" for kind, _ in shared_loader.calls
+        )
+        assert any(kind == "load_attention_wo_b" for kind, _ in shared_loader.calls)
+
+        attn_sh = shared_layer.attention
+        attn_sep = sep_layer.attention
+        _assert_mxfp8_rows_identical(
+            attn_sh["q_b"].weight, attn_sep["q_b"].weight, label=f"exl3_qb_r{rank}"
+        )
+        _assert_mxfp8_rows_identical(
+            attn_sh["output"].wo_a, attn_sep["output"].wo_a, label=f"exl3_woa_r{rank}"
+        )
+        _assert_mxfp8_rows_identical(
+            attn_sh["output"].wo_b, attn_sep["output"].wo_b, label=f"exl3_wob_r{rank}"
+        )
+
+        # EXL3 must retain scale_rows on all three projections and zero-copy alias q_b + wo_a.
+        for decode_t, full_t in (
+            (attn_sh["q_b"].weight.values, rep["q_b_full"].weight.values),
+            (attn_sh["q_b"].weight.scale_mma, rep["q_b_full"].weight.scale_mma),
+            (attn_sh["q_b"].weight.scale_rows, rep["q_b_full"].weight.scale_rows),
+            (attn_sh["output"].wo_a.values, rep["output_full"].wo_a.values),
+            (attn_sh["output"].wo_a.scale_mma, rep["output_full"].wo_a.scale_mma),
+            (attn_sh["output"].wo_a.scale_rows, rep["output_full"].wo_a.scale_rows),
+        ):
+            assert decode_t is not None and full_t is not None
+            assert decode_t.storage_offset() == 0
+            assert decode_t.data_ptr() % 256 == 0
+            assert ds_weights._shares_storage(decode_t, full_t)
+
+        assert attn_sh["output"].wo_b.scale_rows is not None
+        assert not ds_weights._shares_storage(
+            attn_sh["output"].wo_b.values, rep["output_full"].wo_b.values
+        )
+        assert not ds_weights._shares_storage(
+            attn_sh["output"].wo_b.scale_rows, rep["output_full"].wo_b.scale_rows
+        )
+
+        # Measure exact saved CoreStorage bytes (q_b 34/32 + wo_a 34/32) vs planner.
+        saved_bytes = sum(
+            t.numel() * t.element_size()
+            for t in (
+                attn_sh["q_b"].weight.values,
+                attn_sh["q_b"].weight.scale_mma,
+                attn_sh["q_b"].weight.scale_rows,
+                attn_sh["output"].wo_a.values,
+                attn_sh["output"].wo_a.scale_mma,
+                attn_sh["output"].wo_a.scale_rows,
+            )
+        )
+        assert saved_bytes == ds_config.direct_view_attention_shared_layer_bytes(
+            world_size, cfg.text, is_exl3=True
+        )
+        reps.append(rep)
+        attns.append(attn_sh)
+        stages.append(_DirectViewAotStageWithScaleRows(rep, attn_sh))
+
+    compiled = compile_and_check_aot_guards(stages[0], stages[1])
+    for stage in stages:
+        assert compiled.guard_check(stage)
+        torch.testing.assert_close(compiled(stage), stage(), rtol=0, atol=0)
+
+    # Sensitivity control: unrebased scale_rows with non-zero storage_offset must fail guards.
+    unrebased_sr_stage = _DirectViewAotStageWithScaleRows(
+        reps[1],
+        {
+            "q_b": replace(
+                attns[1]["q_b"],
+                weight=replace(
+                    attns[1]["q_b"].weight,
+                    scale_rows=reps[1]["q_b_full"].weight.scale_rows[
+                        :, (64 * 512) // world_size : 2 * (64 * 512) // world_size, :
+                    ],
+                ),
+            ),
+            "output": attns[1]["output"],
+        },
+    )
+    assert unrebased_sr_stage.qb_local_sr.storage_offset() > 0
+    assert not compiled.guard_check(unrebased_sr_stage)
+
+    # Non-contiguous EXL3 scale_rows on q_b_full or wo_a_full must fall back cleanly without aliasing.
+    if world_size == 2:
+        bad_exl3 = _CpuDeepSeekLoader(
+            cfg, TensorParallelShard(1, 2), ckpt, retain_linear_scale_rows=True
+        )
+        rep_ok = bad_exl3.load_replicated_attention(0)
+        qb_sr = rep_ok["q_b_full"].weight.scale_rows
+        nc_qb_sr = torch.empty((1, qb_sr.shape[1] * 2, qb_sr.shape[2]), dtype=qb_sr.dtype)[:, ::2, :]
+        assert not nc_qb_sr.is_contiguous()
+        rep_bad_qbsr = {
+            **rep_ok,
+            "q_b_full": replace(
+                rep_ok["q_b_full"], weight=replace(rep_ok["q_b_full"].weight, scale_rows=nc_qb_sr)
+            ),
+        }
+        bad_exl3._replicated_attention[0] = rep_bad_qbsr
+        bad_exl3.calls.clear()
+        fb_layer = bad_exl3.load_layer(0)
+        assert not any(kind == "load_attention_wo_b" for kind, _ in bad_exl3.calls)
+        assert not ds_weights._shares_storage(
+            fb_layer.attention["q_b"].weight.values, rep_bad_qbsr["q_b_full"].weight.values
+        )
+
+        # EXL3 zero_rep_attention=True loads sinks only and never shares replicated attention.
+        exl3_sink_calls: list[int] = []
+
+        class _Exl3ZeroRepLoader(_CpuDeepSeekLoader):
+            def __init__(self, manifest, device, *, shard, **kwargs):
+                super().__init__(cfg, shard, ckpt, retain_linear_scale_rows=True)
+
+            def load_replicated_attention_sinks(self, layer):
+                exl3_sink_calls.append(layer)
+                return {"sink_full": self._ckpt["sink"].clone()}
+
+        exl3_small_zra = _qualified_config(is_exl3=True, layers=22)
+        monkeypatch.setattr(
+            ds_weights.ModelConfig, "load", classmethod(lambda cls, _p: exl3_small_zra)
+        )
+        monkeypatch.setattr(ds_weights, "DeepSeekWeightLoader", _Exl3ZeroRepLoader)
+        monkeypatch.setattr(ds_weights, "allocated_tensor_bytes", lambda _dev: 0)
+        zra_policy = SimpleNamespace(
+            memory=SimpleNamespace(
+                embed_host=False,
+                vision_host=False,
+                markov_embed_host=False,
+                zero_rep_attention=True,
+                rep_wob=False,
+                engram_projection_gather=False,
+            ),
+            prefill=SimpleNamespace(weight_prepack=False),
+        )
+        model_exl3_zra = ds_weights.ModelWeights.load(
+            SimpleNamespace(metadata_path=Path("/tmp/fake")),
+            "cpu",
+            shard=TensorParallelShard(0, 2),
+            dspark=False,
+            row_shard_attention=True,
+            policy=zra_policy,
+        )
+        assert tuple(exl3_sink_calls) == tuple(range(20))
+        assert set(model_exl3_zra.replicated_attention[0]) == {"sink_full"}
+
+
+def test_exl3_direct_view_planner_34_32_dcp2_kv_math_and_lcm_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify EXL3 34/32 planner deduction, TP2-DCP2 KV-token math, and multi-TP LCM Opaque schema."""
+    import json
+
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds_recipe
+    from ignition import planning
+
+    assert ds_config.direct_view_attention_shared_layer_bytes(2, is_exl3=True) == 40_108_032
+    assert ds_config.direct_view_attention_shared_layer_bytes(4, is_exl3=True) == 20_054_016
+    assert ds_config.direct_view_attention_shared_layer_bytes(3, is_exl3=True) == 0
+    assert ds_config.direct_view_attention_shared_layer_bytes(6, is_exl3=True) == 0
+
+    exl3_cfg = _qualified_config(is_exl3=True)
+    expected_tp2_rep = 20 * (ds_config.replicated_attention_layer_bytes() - 40_108_032)
+    assert expected_tp2_rep == 1_693_455_360
+    assert ds_config.replicated_attention_bytes(2, is_exl3=True) == expected_tp2_rep
+    assert ds_config.replicated_attention_bytes(2, config=exl3_cfg) == expected_tp2_rep
+    assert ds_config.replicated_attention_bytes(3, is_exl3=True) == 20 * ds_config.replicated_attention_layer_bytes()
+    assert ds_config.replicated_attention_bytes(6, is_exl3=True) == 20 * ds_config.replicated_attention_layer_bytes()
+
+    # End-to-end EXL3 TP2 and TP2-DCP2 planning KV-token math.
+    raw_cfg = {
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "text_config": {
+            **ds_config.TEXT_GEOMETRY,
+            **ds_config.QUALIFIED_ENCODER_SCHEDULE,
+            "compress_ratios": list(ds_config.QUALIFIED_ENCODER_SCHEDULE["compress_ratios"]) + [0, 0, 0],
+            "swiglu_limit": 10.0,
+            "num_nextn_predict_layers": 3,
+            "dspark_block_size": 5,
+            "dspark_noise_token_id": 128799,
+            "dspark_target_layer_ids": [37, 38, 39],
+            "dspark_markov_rank": 256,
+            "dspark_n_routed_experts": 128,
+            "dspark_num_experts_per_tok": 3,
+        },
+        "quantization_config": {
+            "quant_method": "exl3",
+            "version": "1.6.1",
+            "avg_bits": 2.2,
+            "head_bits": 6,
+            "out_scales": "always",
+            "codebook": "mul1",
+            "mtp_bits": 3,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw_cfg))
+    ckpt = ds_recipe.RECIPE.inspect_replacement(tmp_path, ds_recipe.RECIPE.checkpoints[0])
+    assert ckpt is not None
+
+    gpus_sm120 = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 94 << 30, (12, 0))
+        for i in range(2)
+    )
+    params_no_rsa = replace(
+        ds_recipe.RECIPE.parameters, max_concurrency=4, row_shard_prefill=True, row_shard_attention=False, dcp=True
+    )
+    params_rsa = replace(params_no_rsa, row_shard_attention=True)
+    pl_no_rsa = planning.plan(ds_recipe.RECIPE, ckpt, gpus_sm120, parameters=params_no_rsa, reserve_bytes=2 << 30)
+    pl_rsa = planning.plan(ds_recipe.RECIPE, ckpt, gpus_sm120, parameters=params_rsa, reserve_bytes=2 << 30)
+    assert pl_rsa.weights_bytes - pl_no_rsa.weights_bytes == expected_tp2_rep
+    assert pl_rsa.page_tokens == 256
+    assert pl_rsa.costs.page_bytes == 113_920
+    saved_tp2 = 20 * 40_108_032
+    assert saved_tp2 == 802_160_640  # 765.00 MiB/GPU
+    assert saved_tp2 // pl_rsa.costs.page_bytes == 7_041
+    assert (saved_tp2 // pl_rsa.costs.page_bytes) * pl_rsa.page_tokens == 1_802_496
+
+    # Multi-TP EXL3 LCM (--tp 2,3 -> lcm_shards=6): shared replicated q_b_full/wo_a (including scale_rows)
+    # must stay Opaque across both TP=2 and TP=3 deployments so LCM schema assembly matches.
+    ckpt_tensors = _make_attention_checkpoint(seed=966)
+    exl3_small = _qualified_config(is_exl3=True, layers=21)
+    shared_pairs, expected_kinds = _layer0_attention_view_names(retain_scale_rows=True)
+    shared_parents = [rep_name for _, rep_name in shared_pairs]
+    replicated_views = [name for name, kind in expected_kinds.items() if kind == "replicated"]
+
+    for world in (2, 3):
+        for rank in range(world):
+            model = _build_model_via_cpu_loader(
+                monkeypatch,
+                exl3_small,
+                ckpt_tensors,
+                world=world,
+                rank=rank,
+                lcm_shards=6,
+                retain_scale_rows=True,
+            )
+            payload, _ = _declared_payload(model)
+            view_map = {v["name"]: v["partition"]["kind"] for v in payload["views"]}
+            for name in shared_parents:
+                assert view_map[name] == "opaque", f"EXL3 lcm=6 TP={world} r={rank} {name}: {view_map[name]}"
+            for name in replicated_views:
+                assert view_map[name] == "replicated"
