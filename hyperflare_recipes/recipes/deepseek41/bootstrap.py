@@ -2607,9 +2607,17 @@ def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
                                offload_params, is_exl3, tmx_source, vision):
-    """Defer disposable scratch only for standalone, memory-constrained resident TP3."""
-    if (world_size != 3 or total_memory > (100 << 30) or spans_hosts
-            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None):
+    """Defer disposable scratch for memory-constrained resident TP3 and TP2 TrellisMX."""
+    is_tight_tp3 = (
+        world_size == 3 and total_memory <= (100 << 30) and not spans_hosts
+        and not offload_params.uses_shared_extents and not is_exl3 and tmx_source is None
+    )
+    is_tight_tmx_tp2 = (
+        world_size == 2 and total_memory <= (100 << 30) and not spans_hosts
+        and not offload_params.enabled and not offload_params.uses_shared_extents
+        and not is_exl3 and tmx_source is not None
+    )
+    if not (is_tight_tp3 or is_tight_tmx_tp2):
         return (), None
     decoder_scratch_pools = (core_storage.scratch_pool(), core_storage.scratch_pool())
     vision_scratch_pool = core_storage.scratch_pool() if vision else None
