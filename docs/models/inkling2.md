@@ -15,7 +15,10 @@ support, and bundled DSpark drafting (7 drafts default).
   (320.7 GiB stored / device, bundled `mtp.safetensors`, 128-token pages) on
   4× SM120 single-host or 4× SM121 multi-host RoCE (one rank/host; cross-host
   RoCEnante reductions round partial sums to BF16 vs FP32 on single-host).
-  Target NVFP4 experts use A4 prefill and A16 decode/verification; DSpark uses
+  Target NVFP4 experts use A4 prefill and A16 decode/verification; layers stored
+  with `float8_e4m3fn` MXFP8 routed experts (in `MXFP8` or `MIXED_PRECISION`
+  checkpoints) load automatically via W8A8-MX for both prefill and decode while
+  keeping NVFP4 layers unchanged. DSpark uses
   MXFP8 FFNs, BF16 attention projections, FP8 E4M3 draft KV caches, and BF16
   recurrent state. Vision uses padded 20-pixel
   patches with 2×2 merge (4 images/request, 4 concurrent image slots).

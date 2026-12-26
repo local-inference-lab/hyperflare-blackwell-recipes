@@ -138,9 +138,14 @@ class PreparedLayer(torch.nn.Module):
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del tokens
+        plan = getattr(weights.experts, "plan", None)
+        activation_mode = (
+            None if plan is not None and plan.activation.mode == "a8"
+            else ("a4" if mode == "prefill" else "a16")
+        )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts",
-            workspace=workspace, activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
+            workspace=workspace, activation_mode=activation_mode).functional(session=session)
 
     def _reduce_hidden(self, partial):
         if self.reduction is None:

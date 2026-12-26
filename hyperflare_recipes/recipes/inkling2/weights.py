@@ -149,8 +149,21 @@ class ModelWeights:
                 return value
             embedding = vocabulary_rows(TEXT_PREFIX + ".embed_tokens.weight")
             head = vocabulary_rows("lm_head.weight", temporary=scope.head is not None)
-            scale_scratch = loader.scale_scratch
             loaded = tuple(loader.load_layer(index) for index in range(count))
+            scale_scratch = (
+                loader.allocated_scale_scratch
+                if hasattr(loader, "allocated_scale_scratch")
+                else loader.scale_scratch
+            )
+            if (
+                expert_scale_compression is not None
+                and c.text.loop is None
+                and isinstance(loader, InklingWeightLoader)
+                and not scale_scratch
+            ):
+                raise ValueError(
+                    "Inkling 2 --expert-scale-compression csf requires at least one NVFP4 routed expert layer"
+                )
             norm = loader.load_tensor(TEXT_PREFIX + ".norm.weight")
             embed_norm = loader.load_tensor(TEXT_PREFIX + ".embed_norm.weight")
             query = scaled_query(loader.load_tensor(TEXT_PREFIX + ".final_input.query"), c.text.hidden)
@@ -223,9 +236,24 @@ class InklingWeightLoader(DirectWeightLoader):
         self.config.validate_shard(shard)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Inkling 2 expert scale compression must be None or 'csf'")
+        if (
+            expert_scale_compression is not None
+            and self.config.text.loop is None
+            and not any(
+                f"{TEXT_PREFIX}.layers.{index}.mlp.experts.0.up_proj.weight_scale_2" in manifest.tensors
+                for index in range(self.config.text.layers)
+            )
+        ):
+            raise ValueError(
+                "Inkling 2 --expert-scale-compression csf requires at least one NVFP4 routed expert layer"
+            )
         self.shard, self.vision = shard, vision
         self.attention_codec = attention_codec
         self.expert_scale_compression = expert_scale_compression
+
+    @property
+    def allocated_scale_scratch(self):
+        return self.__dict__.get("scale_scratch", ())
 
     @cached_property
     def scale_scratch(self):
@@ -301,8 +329,7 @@ class InklingWeightLoader(DirectWeightLoader):
         else:
             router = persistent_copy(router)
         return LayerWeights(attention,
-            load_experts(self, index, shard=s, scale_compression=self.expert_scale_compression,
-                         scale_scratch=self.scale_scratch or None),
+            load_experts(self, index, shard=s, scale_compression=self.expert_scale_compression),
             router,
             self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),
             self.load_tensor(prefix + ".post_attention_convolution.conv1d.weight"),

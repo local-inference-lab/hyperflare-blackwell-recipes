@@ -801,6 +801,24 @@ def test_inkling2_layer_build_experts_preserves_a16_verify_precision(monkeypatch
     )
     assert captured["activation_mode"] == expected_mode
 
+    # MXFP8 routed experts (plan.activation.mode == "a8") pass activation_mode=None across all modes.
+    captured.clear()
+    mxfp8_weights = SimpleNamespace(
+        experts=SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(mode="a8")))
+    )
+    layer._build_experts(
+        source,
+        mxfp8_weights,
+        routes,
+        tokens=tokens,
+        mode=mode,
+        session=SimpleNamespace(),
+        workspace=None,
+        name="layer40",
+        example=lambda role, shape: torch.zeros(shape, dtype=torch.bfloat16),
+    )
+    assert captured["activation_mode"] is None
+
 
 @CUDA_REQUIRED
 @torch.no_grad()

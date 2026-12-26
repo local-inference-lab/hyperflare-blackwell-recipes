@@ -567,6 +567,8 @@ def load_inkling2_parallax_weights(
     """Load Inkling-2-Small onto GB300 HBM + Grace HOST_NUMA for single-GPU Parallax."""
     snapshot = Path(snapshot).resolve()
     config = ModelConfig.load(snapshot)
+    if config.quantization.get("quant_algo") != "NVFP4":
+        raise ValueError("Inkling-2 Parallax requires an NVFP4 checkpoint")
     c = config.text
     shard = TensorParallelShard(0, 1)
     count = c.layers if decoder_layers is None else int(decoder_layers)

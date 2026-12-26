@@ -1112,3 +1112,9 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+[ ] Qualify full 48-layer TP4 exported-core serving of mixed NVFP4/MXFP8
+    Inkling 2 Small checkpoints (`hyperflare_recipes/recipes/inkling2/experts.py`)
+    on SM120 and SM121 against `tests/server/test_inkling2.py`. Close when
+    matched throughput, fixed VRAM, and KL/accuracy results are recorded in
+    `docs/models/inkling2.md`.

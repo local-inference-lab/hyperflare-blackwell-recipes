@@ -1056,6 +1056,8 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [entry.header_sha256 for entry in manifest.shards]
         model = ModelConfig.load(snapshot)
+        if model.quantization.get("quant_algo") != "NVFP4":
+            raise ValueError("Inkling-2 Parallax requires an NVFP4 checkpoint")
         text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
         num_layers = text.layers
 

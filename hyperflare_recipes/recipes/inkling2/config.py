@@ -401,8 +401,16 @@ class ModelConfig:
         if mini:
             if not quantization.get("model", {}).get("parameter_groups"):
                 raise ValueError("Inkling 2 Mini requires hf_quant_config.json parameter_groups")
-        elif quantization.get("quant_algo") != "NVFP4":
-            raise ValueError("Inkling 2 preparation requires the checkpoint's NVFP4 weights")
+        else:
+            algo = quantization.get("quant_algo")
+            if algo not in ("NVFP4", "MXFP8", "MIXED_PRECISION"):
+                raise ValueError(
+                    "Inkling 2 preparation requires NVFP4, MXFP8, or MIXED_PRECISION expert weights"
+                )
+            if algo == "MIXED_PRECISION" and "quantized_layers" in quantization and not isinstance(
+                quantization["quantized_layers"], dict
+            ):
+                raise ValueError("Inkling 2 MIXED_PRECISION quantized_layers must be a mapping")
         return cls(text, VisionConfig.from_dict(vision_config),
                    DraftConfig.from_dict(config.get("mtp_config"), text), quantization)
 
