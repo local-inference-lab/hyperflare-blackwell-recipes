@@ -173,34 +173,44 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         return;
     }
 
+    constexpr int BITMASK_WORDS = SMEM_CAP / 32;
+    static_assert(SMEM_CAP % 32 == 0 && BITMASK_WORDS <= 32, "SMEM_CAP bitmask must fit in one 32-lane warp");
+
+    __shared__ uint32_t s_exp_mask[BITMASK_WORDS];
+    __shared__ int32_t s_word_base[BITMASK_WORDS];
     __shared__ int16_t s_exp_to_loc[SMEM_CAP];
     __shared__ int32_t s_active_e[MAX_STAGING_SLOTS];
-    __shared__ int8_t s_resolved[MAX_STAGING_SLOTS];
     __shared__ int32_t s_miss_u[MAX_STAGING_SLOTS];
+    __shared__ int32_t s_warp_counts[8];
+    __shared__ int32_t s_warp_offsets[8];
     __shared__ int32_t s_U;
     __shared__ int32_t s_M;
     __shared__ uint64_t s_step_clock;
     __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
+    __shared__ VarrateDisjointFlags s_vr_flags;
     __shared__ uint64_t s_vscore[SMEM_CAP];
     __shared__ uint64_t s_rscore[SMEM_CAP];
     __shared__ uint64_t s_red_v[8];
     __shared__ int32_t s_red_i[8];
+    __shared__ uint64_t s_red_gv[8];
+    __shared__ int32_t s_red_gi[8];
+    __shared__ uint64_t s_red_rv[8];
+    __shared__ int32_t s_red_ri[8];
     __shared__ int32_t s_is_dev;
     __shared__ uint64_t* s_comp;
     __shared__ uint64_t s_ring_cap;
     __shared__ uint32_t s_comp_slots;
+    __shared__ int32_t s_need_ram;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
 
-    for (int e = tid; e < E; e += 256) s_exp_to_loc[e] = -1;
+    const int n_words = (E + 31) >> 5;
+    if (tid < n_words) {
+        s_exp_mask[tid] = 0u;
+    }
     if (tid == 0) {
         if (!full_res) {
             s_step_clock = static_cast<uint64_t>(++dir_meta[7]);
-            s_L = dir_meta[0];
-            s_vbase = m_vram_base(dir_meta, layer);
-            s_vcap = m_vram_cap(dir_meta, layer);
-            s_rbase = m_ram_base(dir_meta, layer);
-            s_rcap = m_ram_cap(dir_meta, layer);
         }
         s_U = 0;
         s_M = 0;
@@ -210,97 +220,109 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int total_rk = T_cap * top_k;
     const int valid_rk = n_tok * top_k;
 
-    // Phase 1: Deterministic deduplication & local-id remapping (or identity preserving for direct_p8_mode)
-    if (T_cap <= 8 && tile_start < 0) {
-        if (tid == 0) {
-            int U = 0;
-            for (int i = 0; i < valid_rk; ++i) {
-                int e = route_ids[i];
-                if (e < 0 || e >= E) {
-                    out_local_ids[i] = direct_p8_mode ? -1 : 0;
-                    out_weights[i] = 0.0f;
-                    continue;
-                }
-                int16_t loc = s_exp_to_loc[e];
-                if (loc < 0) {
-                    if (U < s_cap) {
-                        loc = static_cast<int16_t>(U);
-                        s_exp_to_loc[e] = loc;
-                        s_active_e[U] = e;
-                        active_expert_ids[U] = e;
-                        ++U;
-                    } else {
-                        out_local_ids[i] = direct_p8_mode ? -1 : 0;
-                        out_weights[i] = 0.0f;
-                        continue;
-                    }
-                }
-                out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(loc);
-                out_weights[i] = route_weights[i];
-            }
-            s_U = U;
-            *active_count_out = U;
+    // Phase 1: CTA-parallel bitmask deduplication (ascending expert order) & local-id remapping.
+    // Cache the first route_ids load per thread in a register to avoid a second read when total_rk <= 256.
+    int reg_e = -1;
+    if (tid < valid_rk) {
+        reg_e = route_ids[tid];
+        if (reg_e >= 0 && reg_e < E && (tile_start < 0 || (reg_e >= tile_start && reg_e < tile_end))) {
+            atomicOr(&s_exp_mask[reg_e >> 5], 1u << (reg_e & 31));
         }
-        for (int i = valid_rk + tid; i < total_rk; i += 256) {
-            out_local_ids[i] = direct_p8_mode ? -1 : 0;
-            out_weights[i] = 0.0f;
-        }
-        __syncthreads();
-    } else {
-        for (int i = tid; i < valid_rk; i += 256) {
-            int e = route_ids[i];
-            if (e >= 0 && e < E && (tile_start < 0 || (e >= tile_start && e < tile_end))) {
-                s_exp_to_loc[e] = 1;
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            int U = 0;
-            const int e_lo = (tile_start >= 0) ? tile_start : 0;
-            const int e_hi = (tile_start >= 0) ? min(E, tile_end) : E;
-            for (int e = e_lo; e < e_hi; ++e) {
-                if (s_exp_to_loc[e] > 0 && U < s_cap) {
-                    s_exp_to_loc[e] = static_cast<int16_t>(U);
-                    s_active_e[U] = e;
-                    active_expert_ids[U] = e;
-                    ++U;
-                } else {
-                    s_exp_to_loc[e] = -1;
-                }
-            }
-            s_U = U;
-            *active_count_out = U;
-        }
-        __syncthreads();
-        for (int i = tid; i < total_rk; i += 256) {
-            if (i < valid_rk) {
-                int e = route_ids[i];
-                int16_t loc = (e >= 0 && e < E) ? s_exp_to_loc[e] : static_cast<int16_t>(-1);
-                if (loc >= 0) {
-                    out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(loc);
-                    out_weights[i] = route_weights[i];
-                    continue;
-                }
-            }
-            out_local_ids[i] = direct_p8_mode ? -1 : 0;
-            out_weights[i] = 0.0f;
-        }
-        __syncthreads();
     }
+    for (int i = tid + 256; i < valid_rk; i += 256) {
+        const int e = route_ids[i];
+        if (e >= 0 && e < E && (tile_start < 0 || (e >= tile_start && e < tile_end))) {
+            atomicOr(&s_exp_mask[e >> 5], 1u << (e & 31));
+        }
+    }
+    __syncthreads();
+
+    // Warp 0 scans all n_words <= 32 bitmask words and trims active bits beyond s_cap
+    // so s_exp_mask retains strictly the U accepted active experts.
+    if (tid < 32) {
+        const uint32_t word = (tid < n_words) ? s_exp_mask[tid] : 0u;
+        const int cnt = __popc(word);
+        int incl = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int prev = __shfl_up_sync(0xffffffffu, incl, off);
+            if (tid >= off) incl += prev;
+        }
+        const int base = incl - cnt;
+        if (tid < n_words) {
+            s_word_base[tid] = base;
+            if (base >= s_cap) {
+                s_exp_mask[tid] = 0u;
+            } else if (base + cnt > s_cap) {
+                const int rem = s_cap - base;
+                uint32_t kept = 0u;
+                uint32_t tmp = word;
+                for (int k = 0; k < rem; ++k) {
+                    const uint32_t lsb = tmp & (~tmp + 1u);
+                    kept |= lsb;
+                    tmp ^= lsb;
+                }
+                s_exp_mask[tid] = kept;
+            }
+        }
+        if (tid == 31) {
+            const int U_clamped = min(incl, s_cap);
+            s_U = U_clamped;
+            *active_count_out = U_clamped;
+        }
+    }
+    __syncthreads();
 
     const int U = s_U;
+    if (U > 0) {
+        for (int e = tid; e < E; e += 256) {
+            const uint32_t word = s_exp_mask[e >> 5];
+            const int bit = e & 31;
+            if ((word >> bit) & 1u) {
+                const int pos = s_word_base[e >> 5] + __popc(word & ((1u << bit) - 1u));
+                s_active_e[pos] = e;
+                active_expert_ids[pos] = e;
+                if (!direct_p8_mode) {
+                    s_exp_to_loc[e] = static_cast<int16_t>(pos);
+                }
+            }
+        }
+    }
     for (int u = U + tid; u < s_cap; u += 256) {
         active_expert_ids[u] = -1;
     }
+    __syncthreads();
+
+    if (tid < total_rk) {
+        if (tid < valid_rk && reg_e >= 0 && reg_e < E && ((s_exp_mask[reg_e >> 5] >> (reg_e & 31)) & 1u)) {
+            out_local_ids[tid] = direct_p8_mode ? reg_e : static_cast<int32_t>(s_exp_to_loc[reg_e]);
+            out_weights[tid] = route_weights[tid];
+        } else {
+            out_local_ids[tid] = direct_p8_mode ? -1 : 0;
+            out_weights[tid] = 0.0f;
+        }
+    }
+    for (int i = tid + 256; i < total_rk; i += 256) {
+        if (i < valid_rk) {
+            const int e = route_ids[i];
+            if (e >= 0 && e < E && ((s_exp_mask[e >> 5] >> (e & 31)) & 1u)) {
+                out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(s_exp_to_loc[e]);
+                out_weights[i] = route_weights[i];
+                continue;
+            }
+        }
+        out_local_ids[i] = direct_p8_mode ? -1 : 0;
+        out_weights[i] = 0.0f;
+    }
+
     if (U == 0) return;
 
     // Fast path for 100%-resident VRAM: avoid PCIe ControlHeader reads completely.
     if (full_res) {
         if (tid < U) {
-            int e = s_active_e[tid];
-            int idx = layer * E + e;
-            int32_t s = vram_slot[idx];
-            gather_src_slots[tid] = s;
+            const int e = s_active_e[tid];
+            const int idx = layer * E + e;
+            gather_src_slots[tid] = vram_slot[idx];
             wait_comp_slots[tid] = -1;
             wait_cookies[tid] = 0;
             if (wait_n_cmds != nullptr) wait_n_cmds[tid] = 0;
@@ -309,111 +331,172 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
     const uint64_t step_clock = s_step_clock;
 
+    // Phase 2a: Pure GPU-memory residency & inflight probe across U threads (zero PCIe ControlHeader reads).
+    int p2_idx = -1;
+    int32_t p2_r_inf = -1;
+    int32_t p2_v_inf = -1;
+    bool need_inflight_check = false;
+    bool is_miss = false;
+    if (tid < U) {
+        const int e = s_active_e[tid];
+        p2_idx = layer * E + e;
+        p2_r_inf = ram_inflight_slot[p2_idx];
+        p2_v_inf = inflight_slot[p2_idx];
+        need_inflight_check = (p2_r_inf >= 0 || p2_v_inf >= 0);
+        if (!need_inflight_check) {
+            if (admit_score[p2_idx] < ADMIT_MAX_FREQ) admit_score[p2_idx] += 1;
+            const int32_t vs = vram_slot[p2_idx];
+            if (vs >= 0) {
+                vram_pin_step[vs] = step_clock;
+                vram_last_use[vs] = step_clock;
+                const int32_t rs_hit = ram_slot[p2_idx];
+                if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
+                gather_src_slots[tid] = vs;
+                wait_comp_slots[tid] = -1;
+                wait_cookies[tid] = 0;
+                if (wait_n_cmds != nullptr) wait_n_cmds[tid] = 0;
+            } else {
+                is_miss = true;
+            }
+        }
+    }
+    const bool need_slow_path = (__syncthreads_or(need_inflight_check || is_miss) != 0);
+
+    // Hit-only, zero-inflight fast path: all U experts are already resident in VRAM with no
+    // pending transfers, so skip all PCIe ControlHeader reads, eviction scans, and ring doorbells.
+    if (!need_slow_path) {
+        if (tid == 0) {
+            dir_meta[13] += U;
+        }
+        return;
+    }
+
     if (tid == 0) {
-        bool dev_c = is_dev_completions(hdr, dev_comp);
+        const bool dev_c = is_dev_completions(hdr, dev_comp);
         s_is_dev = dev_c ? 1 : 0;
         s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
         s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
         s_comp_slots = hdr->completion_slots;
+        s_L = dir_meta[0];
+        s_vbase = m_vram_base(dir_meta, layer);
+        s_vcap = m_vram_cap(dir_meta, layer);
+        s_rbase = m_ram_base(dir_meta, layer);
+        s_rcap = m_ram_cap(dir_meta, layer);
+        const int vcap_q = static_cast<int>(min(s_vcap, static_cast<int64_t>(SMEM_CAP)));
+        const int rcap_q = static_cast<int>(min(s_rcap, static_cast<int64_t>(SMEM_CAP)));
+        s_vr_flags = query_varrate_disjoint_flags(
+            hdr, dir_meta, vram_slot_byte_off, vcap_q, rcap_q, E);
     }
     __syncthreads();
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
 
-    // Phase 2: Parallel Pass 1 across U threads — retire completed inflight transfers & pin all active hits
-    if (tid < U) {
-        int e = s_active_e[tid];
-        int idx = layer * E + e;
-        int32_t r_inf = ram_inflight_slot[idx];
-        if (r_inf >= 0 && slot_group_done(
-                comp, comp_slots, ram_inflight_comp[idx],
-                read_n_cmds(ram_inflight_n_cmds, idx), ram_inflight_cookie[idx], is_dev)) {
-            ram_slot[idx] = r_inf;
-            ram_owner[r_inf] = e;
-            ram_slot_comp[r_inf] = -1;
-            if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[r_inf] = 0;
-            ram_inflight_slot[idx] = -1;
-            if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
+    // Phase 2b: Retire completed inflight transfers & pin active hits for experts that had inflight state.
+    if (need_inflight_check) {
+        const int e = s_active_e[tid];
+        if (p2_r_inf >= 0 && slot_group_done(
+                comp, comp_slots, ram_inflight_comp[p2_idx],
+                read_n_cmds(ram_inflight_n_cmds, p2_idx), ram_inflight_cookie[p2_idx], is_dev)) {
+            ram_slot[p2_idx] = p2_r_inf;
+            ram_owner[p2_r_inf] = e;
+            ram_slot_comp[p2_r_inf] = -1;
+            if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[p2_r_inf] = 0;
+            ram_inflight_slot[p2_idx] = -1;
+            if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[p2_idx] = 0;
         }
-        int32_t v_inf = inflight_slot[idx];
         bool bypass_ready_hit = false;
         int32_t bypass_ready_slot = -1;
-        if (v_inf >= 0 && slot_group_done(
-                comp, comp_slots, inflight_comp[idx],
-                read_n_cmds(inflight_n_cmds, idx), inflight_cookie[idx], is_dev)) {
-            if (inflight_is_bypass[idx] == 0) {
-                vram_slot[idx] = v_inf;
-                vram_owner[v_inf] = e;
+        if (p2_v_inf >= 0 && slot_group_done(
+                comp, comp_slots, inflight_comp[p2_idx],
+                read_n_cmds(inflight_n_cmds, p2_idx), inflight_cookie[p2_idx], is_dev)) {
+            if (inflight_is_bypass[p2_idx] == 0) {
+                vram_slot[p2_idx] = p2_v_inf;
+                vram_owner[p2_v_inf] = e;
             } else {
                 bypass_ready_hit = true;
-                bypass_ready_slot = v_inf;
-                if (vram_owner[v_inf] == idx) vram_owner[v_inf] = -1;
+                bypass_ready_slot = p2_v_inf;
+                if (vram_owner[p2_v_inf] == p2_idx) vram_owner[p2_v_inf] = -1;
             }
-            vram_slot_comp[v_inf] = -1;
-            if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[v_inf] = 0;
-            inflight_slot[idx] = -1;
-            inflight_is_bypass[idx] = 0;
-            if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
+            vram_slot_comp[p2_v_inf] = -1;
+            if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[p2_v_inf] = 0;
+            inflight_slot[p2_idx] = -1;
+            inflight_is_bypass[p2_idx] = 0;
+            if (inflight_n_cmds != nullptr) inflight_n_cmds[p2_idx] = 0;
         }
-        if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;
-        int32_t vs = vram_slot[idx];
+        if (admit_score[p2_idx] < ADMIT_MAX_FREQ) admit_score[p2_idx] += 1;
+        const int32_t vs = vram_slot[p2_idx];
         if (vs >= 0) {
             vram_pin_step[vs] = step_clock;
             vram_last_use[vs] = step_clock;
-            int32_t rs_hit = ram_slot[idx];
+            const int32_t rs_hit = ram_slot[p2_idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             gather_src_slots[tid] = vs;
             wait_comp_slots[tid] = -1;
             wait_cookies[tid] = 0;
             if (wait_n_cmds != nullptr) wait_n_cmds[tid] = 0;
-            s_resolved[tid] = 1;
         } else if (bypass_ready_hit) {
             vram_pin_step[bypass_ready_slot] = step_clock;
             vram_last_use[bypass_ready_slot] = step_clock;
-            int32_t rs_hit = ram_slot[idx];
+            const int32_t rs_hit = ram_slot[p2_idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             gather_src_slots[tid] = bypass_ready_slot;
             wait_comp_slots[tid] = -1;
             wait_cookies[tid] = 0;
             if (wait_n_cmds != nullptr) wait_n_cmds[tid] = 0;
-            s_resolved[tid] = 1;
-        } else if (inflight_slot[idx] >= 0) {
-            int32_t s = inflight_slot[idx];
+        } else if (inflight_slot[p2_idx] >= 0) {
+            const int32_t s = inflight_slot[p2_idx];
             vram_pin_step[s] = step_clock;
             vram_last_use[s] = step_clock;
-            int32_t rs_hit = ram_slot[idx];
+            const int32_t rs_hit = ram_slot[p2_idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             gather_src_slots[tid] = s;
-            wait_comp_slots[tid] = inflight_comp[idx];
-            wait_cookies[tid] = inflight_cookie[idx];
-            if (wait_n_cmds != nullptr) wait_n_cmds[tid] = read_n_cmds(inflight_n_cmds, idx);
-            s_resolved[tid] = 1;
+            wait_comp_slots[tid] = inflight_comp[p2_idx];
+            wait_cookies[tid] = inflight_cookie[p2_idx];
+            if (wait_n_cmds != nullptr) wait_n_cmds[tid] = read_n_cmds(inflight_n_cmds, p2_idx);
         } else {
-            s_resolved[tid] = 0;
+            is_miss = true;
         }
     }
-    __syncthreads();
 
-    if (tid == 0) {
-        int M = 0;
-        for (int u = 0; u < U; ++u) {
-            if (!s_resolved[u]) s_miss_u[M++] = u;
+    // Parallel miss-list compaction across 256 threads in strict ascending u order.
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t miss_mask = __ballot_sync(0xffffffffu, is_miss);
+    if (lane == 0) {
+        s_warp_counts[warp] = __popc(miss_mask);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int c = (lane < 8) ? s_warp_counts[lane] : 0;
+        int incl = c;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int prev = __shfl_up_sync(0xffffffffu, incl, off);
+            if (lane >= off) incl += prev;
         }
-        s_M = M;
-        dir_meta[13] += (U - M);
+        if (lane < 8) {
+            s_warp_offsets[lane] = incl - c;
+        }
+        if (lane == 7) {
+            s_M = incl;
+            dir_meta[13] += (U - incl);
+        }
     }
     __syncthreads();
     const int M = s_M;
     if (M > 0) {
+    if (is_miss) {
+        const int m_pos = s_warp_offsets[warp] + __popc(miss_mask & ((1u << lane) - 1u));
+        s_miss_u[m_pos] = tid;
+    }
     // Phase 3: Parallel snapshot of layer's VRAM & RAM eviction scores into SMEM
     const int vcap = static_cast<int>(min(s_vcap, static_cast<int64_t>(SMEM_CAP)));
     const int rcap = static_cast<int>(min(s_rcap, static_cast<int64_t>(SMEM_CAP)));
     const int64_t vbase = s_vbase;
     const int64_t rbase = s_rbase;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
-        hdr, dir_meta, vram_slot_byte_off, vcap, rcap, E);
+    const VarrateDisjointFlags vr_flags = s_vr_flags;
     const bool varrate_disjoint = vr_flags.varrate_disjoint;
     const bool varrate_full_fit = vr_flags.varrate_full_fit;
     const bool exclusive_ram = vr_flags.exclusive_ram;
@@ -457,7 +540,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             int32_t own = ram_owner[s];
             if (own < 0) {
                 sc = 0ULL;
-            } else if (s_exp_to_loc[own] < 0) {
+            } else if (own < E && (((s_exp_mask[own >> 5] >> (own & 31)) & 1u) == 0u)) {
                 uint64_t lu = ram_last_use[s] > 1 ? ram_last_use[s] : uint64_t{1};
                 sc = (!exclusive_ram)
                     ? lu
@@ -468,21 +551,18 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
     __syncthreads();
 
-    // Phase 4: Parallel victim selection + batched DEMAND submission across M misses
-    __shared__ uint64_t s_tail;
-    __shared__ uint64_t s_cached_head;
-    __shared__ uint64_t s_start_tail;
-    __shared__ int32_t s_need_ram;
-    __shared__ uint32_t s_demand_slots_used;
-    __shared__ int32_t s_demand_drain_start;
+    // Phase 4: Parallel victim selection + batched DEMAND submission across M misses.
+    // Ring cursor state is private to tid == 0.
+    uint64_t start_tail = 0;
+    uint64_t tail = 0;
+    uint64_t cached_head = 0;
+    uint32_t demand_slots_used = 0;
+    int32_t demand_drain_start = 0;
     if (tid == 0) {
-        s_start_tail = hdr->cmd_tail;
-        s_tail = s_start_tail;
-        s_cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
-        s_demand_slots_used = 0;
-        s_demand_drain_start = 0;
+        start_tail = hdr->cmd_tail;
+        tail = start_tail;
+        cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
     }
-    __syncthreads();
 
     const int L_meta = static_cast<int>(dir_meta[0]);
     const int64_t slab_bytes = dir_meta[2];
@@ -540,24 +620,86 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         }
         __syncthreads();
 
-        int32_t best_vi = -1;
-        uint64_t best_vv = UINT64_MAX;
-        int32_t vic_vi = -1;
-        uint64_t vic_vv = UINT64_MAX;
+        // Fused single-barrier 256-thread argmin over VRAM (overall min + optional min >= 1) and RAM scores.
+        // Preserves exact scan order and strict-< tie-breaking of smem_pick_min_u64 / smem_pick_min_ge1_u64.
+        const int need_ram = s_need_ram;
         if (vr_cap > 0) {
-            smem_pick_min_u64(s_vscore + vr_off, vr_cap, tid, s_red_v, s_red_i, best_vi, best_vv);
-            if (use_excl_d2h && best_vi >= 0 && best_vv == 0ULL) {
-                smem_pick_min_ge1_u64(s_vscore + vr_off, vr_cap, tid, s_red_v, s_red_i, vic_vi, vic_vv);
+            const uint64_t* vptr = s_vscore + vr_off;
+            uint64_t v_bv = UINT64_MAX;
+            int32_t v_bi = -1;
+            uint64_t g_bv = UINT64_MAX;
+            int32_t g_bi = -1;
+            for (int i = tid; i < vr_cap; i += 256) {
+                const uint64_t v = vptr[i];
+                if (v < v_bv) { v_bv = v; v_bi = i; }
+                if (use_excl_d2h && v >= 1ULL && v < g_bv) { g_bv = v; g_bi = i; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ov = shfl_down_u64(v_bv, off);
+                const int32_t oi = __shfl_down_sync(0xffffffffu, v_bi, off);
+                if (ov < v_bv) { v_bv = ov; v_bi = oi; }
+            }
+            if (use_excl_d2h) {
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const uint64_t ov = shfl_down_u64(g_bv, off);
+                    const int32_t oi = __shfl_down_sync(0xffffffffu, g_bi, off);
+                    if (ov < g_bv) { g_bv = ov; g_bi = oi; }
+                }
+            }
+            if (lane == 0) {
+                s_red_v[warp] = v_bv;
+                s_red_i[warp] = v_bi;
+                if (use_excl_d2h) {
+                    s_red_gv[warp] = g_bv;
+                    s_red_gi[warp] = g_bi;
+                }
             }
         }
-
-        int32_t best_ri = -1;
-        uint64_t best_rv = UINT64_MAX;
-        if (s_need_ram) {
-            smem_pick_min_u64(s_rscore + rr_off, rr_cap, tid, s_red_v, s_red_i, best_ri, best_rv);
+        if (need_ram) {
+            const uint64_t* rptr = s_rscore + rr_off;
+            uint64_t r_bv = UINT64_MAX;
+            int32_t r_bi = -1;
+            for (int i = tid; i < rr_cap; i += 256) {
+                const uint64_t v = rptr[i];
+                if (v < r_bv) { r_bv = v; r_bi = i; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ov = shfl_down_u64(r_bv, off);
+                const int32_t oi = __shfl_down_sync(0xffffffffu, r_bi, off);
+                if (ov < r_bv) { r_bv = ov; r_bi = oi; }
+            }
+            if (lane == 0) {
+                s_red_rv[warp] = r_bv;
+                s_red_ri[warp] = r_bi;
+            }
         }
+        __syncthreads();
 
         if (tid == 0) {
+            int32_t best_vi = -1;
+            uint64_t best_vv = UINT64_MAX;
+            int32_t vic_vi = -1;
+            uint64_t vic_vv = UINT64_MAX;
+            if (vr_cap > 0) {
+                for (int w = 0; w < 8; ++w) {
+                    if (s_red_v[w] < best_vv) { best_vv = s_red_v[w]; best_vi = s_red_i[w]; }
+                }
+                if (use_excl_d2h && best_vi >= 0 && best_vv == 0ULL) {
+                    for (int w = 0; w < 8; ++w) {
+                        if (s_red_gv[w] < vic_vv) { vic_vv = s_red_gv[w]; vic_vi = s_red_gi[w]; }
+                    }
+                }
+            }
+            int32_t best_ri = -1;
+            uint64_t best_rv = UINT64_MAX;
+            if (need_ram) {
+                for (int w = 0; w < 8; ++w) {
+                    if (s_red_rv[w] < best_rv) { best_rv = s_red_rv[w]; best_ri = s_red_ri[w]; }
+                }
+            }
             const int32_t rslot_cur = ram_slot[idx];
             int32_t dst_vram = -1;
             int32_t dst_vi = -1;
@@ -629,9 +771,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 }
                 // Pass C: rare fallback if every reclaimable bypass slot is simultaneously in-flight.
                 if (dst_vram < 0) {
-                    if (s_tail > s_start_tail) {
-                        commit_ring_tail(hdr, ring_cap, s_tail);
-                        s_start_tail = s_tail;
+                    if (tail > start_tail) {
+                        commit_ring_tail(hdr, ring_cap, tail);
+                        start_tail = tail;
                     }
                     for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
                         int32_t cand = static_cast<int32_t>(bypass_base + (dir_meta[8]++ % bypass_cap));
@@ -685,13 +827,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 const uint32_t need_comp = (rslot >= 0)
                     ? 1u
                     : static_cast<uint32_t>(canonical_disk_cmds(atom_cfg));
-                if (s_demand_slots_used + need_comp > half_comp) {
-                    if (s_tail > s_start_tail) {
-                        commit_ring_tail(hdr, ring_cap, s_tail);
-                        s_start_tail = s_tail;
+                if (demand_slots_used + need_comp > half_comp) {
+                    if (tail > start_tail) {
+                        commit_ring_tail(hdr, ring_cap, tail);
+                        start_tail = tail;
                     }
                     bool drain_ok = true;
-                    for (int dm = s_demand_drain_start; dm < m; ++dm) {
+                    for (int dm = demand_drain_start; dm < m; ++dm) {
                         int du = s_miss_u[dm];
                         int32_t dcs = wait_comp_slots[du];
                         if (dcs < 0) continue;
@@ -711,8 +853,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     if (!drain_ok) {
                         dst_vram = -1;
                     } else {
-                        s_demand_slots_used = 0;
-                        s_demand_drain_start = m;
+                        demand_slots_used = 0;
+                        demand_drain_start = m;
                     }
                 }
             }
@@ -720,7 +862,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 if (rslot >= 0) {
                     submitted = submit_expert_host_to_dev(
                         hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
-                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                        tail, cached_head, dir_meta, atom_cfg,
                         idx, rslot, dst_vram, slab_bytes, PRIO_DEMAND, epoch, true,
                         ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds,
                         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
@@ -730,7 +872,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     }
                     submitted = submit_expert_disk_to_dev(
                         hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
-                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                        tail, cached_head, dir_meta, atom_cfg,
                         idx, dst_vram, new_rslot, slab_bytes, PRIO_DEMAND, epoch, true,
                         vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds,
                         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
@@ -743,7 +885,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 wait_cookies[u] = 0;
                 if (wait_n_cmds != nullptr) wait_n_cmds[u] = 0;
             } else {
-                s_demand_slots_used += static_cast<uint32_t>(n_cmds);
+                demand_slots_used += static_cast<uint32_t>(n_cmds);
                 if (!is_bypass) {
                     if (dst_vi >= 0) s_vscore[dst_vi] = UINT64_MAX;
                     if (do_excl_d2h_demote) {
@@ -846,7 +988,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         uint8_t d2h_ncmds = 1;
                         if (submit_expert_dev_to_host(
                                 hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
-                                s_tail, s_cached_head, dir_meta, atom_cfg,
+                                tail, cached_head, dir_meta, atom_cfg,
                                 old_idx, vic_vram, dst_ram, slab_bytes, PRIO_WARM, epoch, true,
                                 vram_slot_needs_unpack, ram_slot_format, d2h_cslot, d2h_cookie, d2h_ncmds,
                                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) {
@@ -891,8 +1033,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         __syncthreads();
     }
 
-    if (tid == 0 && s_tail > s_start_tail) {
-        commit_ring_tail(hdr, ring_cap, s_tail);
+    if (tid == 0 && tail > start_tail) {
+        commit_ring_tail(hdr, ring_cap, tail);
     }
     }  // if (M > 0)
 
@@ -1351,6 +1493,9 @@ static void launch_demand_and_remap_impl(
     int num_rates,
     int direct_p8_mode
 ) {
+    TORCH_CHECK(
+        E > 0 && E <= SMEM_CAP,
+        "tiered_moe_demand_and_remap: E must be in [1, ", SMEM_CAP, "], got ", E);
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_demand_and_remap",
         vram_slot_byte_off.has_value() || expert_rate_all.has_value());

@@ -6822,3 +6822,433 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
     finally:
         worker6.stop()
         control6.close()
+
+
+def _ref_demand_remap(
+    route_ids: list[list[int]],
+    route_weights: list[list[float]],
+    *,
+    E: int,
+    s_cap: int,
+    n_tok: int,
+    tile_start: int = -1,
+    tile_end: int = -1,
+    direct_p8_mode: int = 0,
+) -> tuple[list[int], list[list[int]], list[list[float]]]:
+    """Reference ascending bitmask deduplication and remap for demand_and_remap verification."""
+    present = set()
+    for t in range(min(n_tok, len(route_ids))):
+        for e in route_ids[t]:
+            if 0 <= e < E and (tile_start < 0 or tile_start <= e < tile_end):
+                present.add(e)
+    active_ids = sorted(present)[:s_cap]
+    exp_to_loc = {e: pos for pos, e in enumerate(active_ids)}
+    out_ids: list[list[int]] = []
+    out_wts: list[list[float]] = []
+    for t, (row_e, row_w) in enumerate(zip(route_ids, route_weights)):
+        r_out_e: list[int] = []
+        r_out_w: list[float] = []
+        for e, w in zip(row_e, row_w):
+            if t < n_tok and e in exp_to_loc:
+                r_out_e.append(e if direct_p8_mode else exp_to_loc[e])
+                r_out_w.append(w)
+            else:
+                r_out_e.append(-1 if direct_p8_mode else 0)
+                r_out_w.append(0.0)
+        out_ids.append(r_out_e)
+        out_wts.append(r_out_w)
+    return active_ids, out_ids, out_wts
+
+
+@pytest.mark.parametrize("E", [1, 7, 31, 32, 33, 65, 383, 384, 385, 1024])
+def test_tiered_moe_cuda_demand_remap_parallel_bitmask_arbitrary_experts(kernel_mod, E):
+    """Verify CTA-parallel bitmask deduplication across arbitrary E, duplicates, truncation, tiles, and modes."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, slab_bytes = 1, 4096
+    s_active = min(max(E, 8), 256)
+    vram_slots = E
+
+    disk_slabs = torch.zeros((L * E, slab_bytes), dtype=torch.uint8)
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=64, completion_slots=256,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=0,
+        ring_capacity=64, completion_slots=256, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        compute_stream.wait_stream(torch.cuda.default_stream(device))
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, E, E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+        assert state[2][12].item() == 1
+
+        # Build cases covering T_cap=7 (C=1) and T_cap=28 (C=4), duplicates across and within tokens,
+        # boundary experts (0, 31, 32, E-1), invalid entries (-1, E), partial valid tokens, and tile filtering.
+        gen = torch.Generator().manual_seed(1000 + E)
+        for T_cap, top_k, n_tok, s_cap_call, tile_start, tile_end, direct_p8 in (
+            (7, 10, 7, s_active, -1, -1, 0),
+            (7, 10, 4, s_active, -1, -1, 1),
+            (28, 10, 28, s_active, -1, -1, 1),
+            (28, 10, 19, min(s_active, 5), -1, -1, 0),
+            (28, 10, 19, min(s_active, 5), -1, -1, 1),
+            (28, 10, 0, s_active, -1, -1, 1),
+            (28, 10, 28, s_active, max(0, E // 3), max(1, (2 * E) // 3), 0),
+        ):
+            r_ids_cpu = torch.randint(0, E, (T_cap, top_k), dtype=torch.int32, generator=gen)
+            # Inject intentional duplicates within token 0 and across tokens 0..T_cap-1, plus boundary & invalid IDs.
+            r_ids_cpu[0, 0] = E - 1
+            r_ids_cpu[0, 1] = 0
+            r_ids_cpu[0, 2] = E - 1
+            if top_k >= 5:
+                r_ids_cpu[0, 3] = -1
+                r_ids_cpu[0, 4] = E
+            if T_cap >= 3 and E > 32:
+                r_ids_cpu[1, 0] = 31
+                r_ids_cpu[2, 0] = 32
+                r_ids_cpu[2, 1] = 31
+            r_wts_cpu = torch.linspace(0.05, 0.95, T_cap * top_k, dtype=torch.float32).reshape(T_cap, top_k)
+
+            r_ids = r_ids_cpu.to(device)
+            r_wts = r_wts_cpu.to(device)
+            nv = torch.tensor([n_tok], dtype=torch.int32, device=device)
+            out_ids = torch.full_like(r_ids, -77)
+            out_wts = torch.full_like(r_wts, -7.0)
+            active[1].fill_(999)
+
+            compute_stream.wait_stream(torch.cuda.default_stream(device))
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_demand_and_remap(
+                    *state, r_ids, r_wts, nv, out_ids, out_wts, *active,
+                    0, E, s_cap_call, tile_start, tile_end,
+                    None, None, None, None, None, None, None,
+                    0, 0, 0, None, None, None, None, None, 1, direct_p8,
+                )
+            compute_stream.synchronize()
+
+            exp_active, exp_out_ids, exp_out_wts = _ref_demand_remap(
+                r_ids_cpu.tolist(), r_wts_cpu.tolist(),
+                E=E, s_cap=min(s_cap_call, 256), n_tok=n_tok,
+                tile_start=tile_start, tile_end=tile_end, direct_p8_mode=direct_p8,
+            )
+            u = int(active[0].item())
+            assert u == len(exp_active)
+            assert active[1][:u].cpu().tolist() == exp_active
+            assert all(x == -1 for x in active[1][u : min(s_cap_call, 256)].cpu().tolist())
+            assert out_ids.cpu().tolist() == exp_out_ids
+            out_wts_rows = out_wts.cpu().tolist()
+            assert len(out_wts_rows) == len(exp_out_wts)
+            for got_row, exp_row in zip(out_wts_rows, exp_out_wts):
+                assert got_row == pytest.approx(exp_row)
+            for pos, e in enumerate(exp_active):
+                assert int(active[2][pos].item()) == int(state[3][e].item())
+                assert int(active[3][pos].item()) == -1
+                assert int(active[4][pos].item()) == 0
+
+        # Out-of-range E rejection contract must fail cleanly without mutating active_count.
+        r_bad = torch.zeros((1, 2), dtype=torch.int32, device=device)
+        w_bad = torch.ones((1, 2), dtype=torch.float32, device=device)
+        for bad_E in (0, 1025):
+            active[0].fill_(123)
+            with pytest.raises(RuntimeError, match="E must be in"):
+                mod.tiered_moe_demand_and_remap(
+                    *state, r_bad, w_bad, None, r_bad.clone(), w_bad.clone(), *active,
+                    0, bad_E, s_active, -1, -1,
+                )
+            assert int(active[0].item()) == 123
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_demand_remap_zero_miss_fast_path_skips_control_header(kernel_mod):
+    """Verify partial-VRAM 0-miss, 0-inflight layers resolve hits without reading PCIe ControlHeader."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E, slab_bytes = 1, 384, 4096
+    s_active = 256
+    # Partial VRAM: 256 bypass + 96 persistent slots (< E=384) so dir_meta[12] == 0.
+    vram_slots = 352
+    ram_slots = 384
+
+    disk_slabs = torch.zeros((L * E, slab_bytes), dtype=torch.uint8)
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=128, completion_slots=512,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=128, completion_slots=512, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        compute_stream.wait_stream(torch.cuda.default_stream(device))
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, E, E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+        assert state[2][12].item() == 0
+
+        vram_slots_l0 = state[3].cpu().tolist()
+        ram_slots_l0 = state[4].cpu().tolist()
+        resident = [e for e, s in enumerate(vram_slots_l0) if s >= 0]
+        assert len(resident) >= 64
+        assert all(ram_slots_l0[e] >= 0 for e in resident)
+
+        # Stop the host worker and replace state[0] with a 0-length CUDA tensor (null data_ptr)
+        # so any ControlHeader dereference during the 0-miss, 0-inflight hit-only path fails
+        # with an illegal memory access.
+        worker.stop()
+        null_control_state = [torch.empty((0,), dtype=torch.uint8, device=device), *state[1:]]
+
+        gen = torch.Generator().manual_seed(38428)
+        pick_idx = torch.randint(0, len(resident), (28, 10), generator=gen)
+        r_ids_list = [[resident[int(j)] for j in row] for row in pick_idx.tolist()]
+        r_ids = torch.tensor(r_ids_list, dtype=torch.int32, device=device)
+        r_wts = torch.full((28, 10), 0.1, dtype=torch.float32, device=device)
+
+        for direct_p8, inline_wait in ((1, False), (0, False), (0, True)):
+            step_before = int(state[2][7].item())
+            hits_before = int(state[2][13].item())
+            admit_before = state[12].cpu().clone()
+            out_ids = torch.full_like(r_ids, -99)
+            out_wts = torch.full_like(r_wts, -1.0)
+            compute_stream.wait_stream(torch.cuda.default_stream(device))
+            with torch.cuda.stream(compute_stream):
+                if inline_wait:
+                    mod.tiered_moe_demand_and_wait(
+                        *null_control_state, r_ids, r_wts, None, out_ids, out_wts, *active,
+                        0, E, s_active, -1, -1,
+                    )
+                else:
+                    mod.tiered_moe_demand_and_remap(
+                        *null_control_state, r_ids, r_wts, None, out_ids, out_wts, *active,
+                        0, E, s_active, -1, -1,
+                        None, None, None, None, None, None, None,
+                        0, 0, 0, None, None, None, None, None, 1, direct_p8,
+                    )
+            compute_stream.synchronize()
+
+            exp_active, exp_out_ids, exp_out_wts = _ref_demand_remap(
+                r_ids_list, r_wts.cpu().tolist(),
+                E=E, s_cap=s_active, n_tok=28, direct_p8_mode=direct_p8,
+            )
+            u = int(active[0].item())
+            assert u == len(exp_active)
+            assert active[1][:u].cpu().tolist() == exp_active
+            assert out_ids.cpu().tolist() == exp_out_ids
+            out_wts_rows = out_wts.cpu().tolist()
+            assert len(out_wts_rows) == len(exp_out_wts)
+            for got_row, exp_row in zip(out_wts_rows, exp_out_wts):
+                assert got_row == pytest.approx(exp_row)
+            assert int(state[2][7].item()) == step_before + 1
+            assert int(state[2][13].item()) == hits_before + u
+            new_step = step_before + 1
+            admit_after = state[12].cpu()
+            for pos, e in enumerate(exp_active):
+                vs = vram_slots_l0[e]
+                rs = ram_slots_l0[e]
+                assert int(active[2][pos].item()) == vs
+                assert int(active[3][pos].item()) == -1
+                assert int(active[4][pos].item()) == 0
+                assert int(state[14][vs].item()) == new_step
+                assert int(state[15][vs].item()) == new_step
+                assert int(state[19][rs].item()) == new_step
+                assert int(admit_after[e].item()) == min(16, int(admit_before[e].item()) + 1)
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_demand_remap_mixed_hit_inflight_miss_and_deterministic_eviction(kernel_mod):
+    """Verify mixed VRAM hits, inflight retire/pin, RAM/disk misses, and deterministic exclusive victim selection."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E, slab_bytes = 1, 384, 4096
+    s_active = 64
+    # Partial VRAM (64 bypass + 64 persistent) + partial exclusive RAM (200 slots) + disk-only tail.
+    vram_slots = 128
+    ram_slots = 200
+
+    gen = torch.Generator().manual_seed(9876)
+    disk_slabs = torch.randint(1, 255, (L * E, slab_bytes), dtype=torch.uint8, generator=gen)
+    control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=256, completion_slots=512,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=256, completion_slots=512, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        compute_stream.wait_stream(torch.cuda.default_stream(device))
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, E, E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+        assert state[2][12].item() == 0
+
+        vram_init = state[3].cpu().tolist()
+        ram_init = state[4].cpu().tolist()
+        vram_hits = [e for e in range(E) if vram_init[e] >= 0]
+        ram_only = [e for e in range(E) if vram_init[e] < 0 and ram_init[e] >= 0]
+        disk_only = [e for e in range(E) if vram_init[e] < 0 and ram_init[e] < 0]
+        assert len(vram_hits) >= 20 and len(ram_only) >= 10 and len(disk_only) >= 10
+
+        # Deterministic cross-warp victim selection check under exclusive RAM (use_excl_d2h=True):
+        # Give one resident slot in warp 0 (offset < 32) and one in warp 1 (offset >= 32) the
+        # identical lowest last_use=5 and admit_score=2; the lower-warp slot must win deterministically.
+        vbase = int(state[2][16].item())
+        vcap = int(state[2][17].item())
+        assert vcap >= 8
+        occupied_offsets: list[int] = []
+        for i in range(vcap):
+            s = vbase + i
+            own = int(state[13][s].item())
+            if own >= 0:
+                occupied_offsets.append(i)
+                state[14][s] = 100 + i
+                state[12][own] = 2
+        tie_off_lo = occupied_offsets[0]
+        tie_off_hi = next(off for off in occupied_offsets if off >= 32)
+        assert tie_off_lo < 32 and tie_off_hi >= 32
+        tied_e_lo = int(state[13][vbase + tie_off_lo].item())
+        tied_e_hi = int(state[13][vbase + tie_off_hi].item())
+        assert tied_e_lo >= 0 and tied_e_hi >= 0
+        state[14][vbase + tie_off_lo] = 5
+        state[14][vbase + tie_off_hi] = 5
+
+        # Prepare a completed VRAM inflight transfer, a still-pending VRAM inflight transfer, and
+        # a completed RAM inflight transfer (`ram_inflight_slot`) retired in Phase 2b.
+        bypass_base = int(state[2][5].item())
+        done_e = disk_only[0]
+        pending_e = disk_only[1]
+        ram_retire_e = disk_only[5]
+        done_slot = bypass_base + 0
+        pending_slot = bypass_base + 1
+        device_pool[done_slot].copy_(disk_slabs[done_e].to(device))
+        state[1][200] = 55  # dev_comp[200] already >= cookie 55
+        state[5][done_e] = done_slot
+        state[6][done_e] = 1
+        state[7][done_e] = 200
+        state[8][done_e] = 55
+        state[13][done_slot] = done_e
+
+        state[1][201] = 0   # dev_comp[201] < cookie 77 (still pending)
+        state[5][pending_e] = pending_slot
+        state[6][pending_e] = 1
+        state[7][pending_e] = 201
+        state[8][pending_e] = 77
+        state[13][pending_slot] = pending_e
+
+        donor_ram_e = ram_only[-1]
+        ram_retire_slot = ram_init[donor_ram_e]
+        state[4][donor_ram_e] = -1
+        state[18][ram_retire_slot] = -1
+        worker.host_pool[ram_retire_slot * slab_bytes : (ram_retire_slot + 1) * slab_bytes].copy_(
+            disk_slabs[ram_retire_e]
+        )
+        state[1][202] = 66  # dev_comp[202] already >= cookie 66
+        state[9][ram_retire_e] = ram_retire_slot
+        state[10][ram_retire_e] = 202
+        state[11][ram_retire_e] = 66
+        state[20][ram_retire_slot] = 202
+
+        # Route 28 tokens (C=4) mixing: VRAM hits (excluding tied victims), completed VRAM inflight,
+        # pending VRAM inflight, RAM-only misses, a completed RAM inflight retired into a RAM hit,
+        # and disk-only misses.
+        safe_hits = [e for e in vram_hits if e not in (tied_e_lo, tied_e_hi)][:6]
+        ram_misses = ram_only[:2]
+        disk_misses = disk_only[2:5]
+        for e in ram_misses:
+            state[12][e] = 4  # admit_score >= ADMIT_THRESHOLD for exclusive promotion
+
+        active_set = safe_hits + [done_e, pending_e, ram_retire_e] + ram_misses + disk_misses
+        r_ids_list = [
+            [active_set[(t * 3 + k) % len(active_set)] for k in range(10)]
+            for t in range(28)
+        ]
+        r_ids = torch.tensor(r_ids_list, dtype=torch.int32, device=device)
+        r_wts = torch.full((28, 10), 0.1, dtype=torch.float32, device=device)
+        out_ids = torch.full_like(r_ids, -1)
+        out_wts = torch.full_like(r_wts, -1.0)
+
+        hits_before = int(state[2][13].item())
+        ram_hits_before = int(state[2][14].item())
+        nvme_before = int(state[2][15].item())
+        cmds_before = len(worker.commands_seen)
+
+        compute_stream.wait_stream(torch.cuda.default_stream(device))
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state, r_ids, r_wts, None, out_ids, out_wts, *active,
+                0, E, s_active, -1, -1,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+
+        exp_active, exp_out_ids, exp_out_wts = _ref_demand_remap(
+            r_ids_list, r_wts.cpu().tolist(), E=E, s_cap=s_active, n_tok=28, direct_p8_mode=0,
+        )
+        u = int(active[0].item())
+        assert u == len(exp_active)
+        assert active[1][:u].cpu().tolist() == exp_active
+        assert out_ids.cpu().tolist() == exp_out_ids
+        out_wts_rows = out_wts.cpu().tolist()
+        assert len(out_wts_rows) == len(exp_out_wts)
+        for got_row, exp_row in zip(out_wts_rows, exp_out_wts):
+            assert got_row == pytest.approx(exp_row)
+
+        # Completed VRAM & RAM inflights retired; pending VRAM inflight stayed pinned with its wait cookie.
+        assert int(state[5][done_e].item()) == -1
+        assert int(state[9][ram_retire_e].item()) == -1
+        pos_done = exp_active.index(done_e)
+        pos_pend = exp_active.index(pending_e)
+        assert int(active[2][pos_done].item()) == done_slot and int(active[3][pos_done].item()) == -1
+        assert int(active[2][pos_pend].item()) == pending_slot and int(active[3][pos_pend].item()) == 201
+        assert int(active[4][pos_pend].item()) == 77
+
+        # Counters match exact hit / RAM-miss (including retired ram_retire_e) / NVMe-miss counts.
+        assert int(state[2][13].item()) == hits_before + len(safe_hits) + 2
+        assert int(state[2][14].item()) == ram_hits_before + len(ram_misses) + 1
+        assert int(state[2][15].item()) == nvme_before + len(disk_misses)
+
+        # Verify retired ram_retire_e promoted from RAM (HOST_TO_DEV, not DISK_TO_DEV) and
+        # exclusive D2H demotion picked cross-warp tied_e_lo (offset < 32) before tied_e_hi (offset >= 32).
+        new_cmds = worker.commands_seen[cmds_before:]
+        h2d_extents = [ext for op, ext, _, _ in new_cmds if op == OPCODE_HOST_TO_DEV]
+        d2d_extents = [ext for op, ext, _, _ in new_cmds if op == OPCODE_DISK_TO_DEV]
+        assert ram_retire_e in h2d_extents and ram_retire_e not in d2d_extents
+        d2h_extents = [ext for op, ext, _, _ in new_cmds if op == OPCODE_DEV_TO_HOST]
+        assert len(d2h_extents) >= 2 and d2h_extents[0] == tied_e_lo and d2h_extents[1] == tied_e_hi
+
+        # Complete pending_e and verify every transferred miss slab matches disk bytes exactly.
+        state[1][201] = 77
+        for miss_e in ram_misses + [ram_retire_e] + disk_misses:
+            pos = exp_active.index(miss_e)
+            slot = int(active[2][pos].item())
+            assert slot >= 0
+            assert torch.equal(device_pool[slot].cpu(), disk_slabs[miss_e])
+    finally:
+        worker.stop()
+        control.close()
