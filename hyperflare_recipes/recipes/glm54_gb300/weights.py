@@ -14,7 +14,8 @@ Memory placement policy (Adaptive VMM FP8 KV budget, zero FP4 KV):
   - MTP Layer 78's 256 BF16 routed experts are quantized to NVFP4 + 4-bit inline CSF
     at load time (18.0 GiB -> 4.79 GiB, 100% HBM).
   - Dense/MLA projections (``qkv_a``, ``q_b_proj``, ``o_proj``, ``shared_experts``,
-    dense L0..2, ``lm_head``, MTP ``eh_proj``) quantized to SM103 MXFP8 at load time;
+    dense L0..2, MTP ``eh_proj``) can be quantized to SM103 MXFP8 at load time;
+    ``lm_head`` defaults to BF16 and has an independent MXFP8 toggle;
     ``kv_b_proj``, ``indexer.wq_b``, and ``indexer.weights_proj`` stay BF16/FP32.
   - ``embed_tokens`` placed in mapped Grace HOST RAM when ``host_embed_tokens=True``.
   - Vision tower (``model.visual.*``, 347 BF16 tensors, 1.22 GiB 2D matrices) placed in
@@ -42,6 +43,7 @@ from hyperflare_recipes.components.expert_placement import (
 from hyperflare_recipes.components.sm103_cutedsl_moe import (
     CuteDslDynamicHostTier,
     CuteDslLayerWeights,
+    NVFP4_4O6_GSCALE_INV,
     pack_up_gate_block16_pair,
 )
 from hyperflare_recipes.components.sm103_fused_csf_moe_kernel import pack_csf_tma_v2_pair_rows
@@ -143,7 +145,9 @@ class Glm54ParallaxConfig:
     shadow_admit: bool = True
     shadow_ridge_lambda: float = 50.0
     mxfp8_dense: bool = True
-    mxfp8_lm_head: bool = True
+    mxfp8_shared_dense: bool = True
+    mxfp8_lm_head: bool = False
+    moe_quant_format: str = "nvfp4_static"
     prefill_stager_rows: int = 86
     host_embed_tokens: bool = True
     host_vision: bool = True
@@ -491,6 +495,32 @@ def _pack_layer_csf_only(
     )
 
 
+def _moe_quant_scale_tensors(
+    w13_gs: np.ndarray,
+    w2_gs: np.ndarray,
+    a1_arr: np.ndarray,
+    a2_arr: np.ndarray,
+    quant_format: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Build CuteDSL scales without mixing static activation scales into dynamic 4-over-6."""
+    if quant_format == "nvfp4_static":
+        a1_scalar = float(a1_arr[0])
+        return (
+            torch.from_numpy(w13_gs * a1_scalar),
+            torch.from_numpy(w2_gs * a2_arr),
+            torch.from_numpy(1.0 / np.maximum(a2_arr, 1e-12)),
+            torch.tensor([1.0 / max(a1_scalar, 1e-12)], dtype=torch.float32),
+        )
+    if quant_format == "nvfp4":
+        return (
+            torch.from_numpy(w13_gs),
+            torch.from_numpy(w2_gs),
+            None,
+            torch.tensor([NVFP4_4O6_GSCALE_INV], dtype=torch.float32),
+        )
+    raise ValueError(f"unsupported GLM-5.4 MoE quant_format={quant_format!r}")
+
+
 def load_glm54_moe_layer_experts(
     *,
     reader: _ShardReader,
@@ -505,6 +535,7 @@ def load_glm54_moe_layer_experts(
     global_pool: Glm54GlobalMoePool | None = None,
     global_slot_assignments: tuple[tuple[int, int], ...] | None = None,
     prepacked_csf: tuple[np.ndarray, int, object] | None = None,
+    quant_format: str = "nvfp4_static",
 ) -> CuteDslLayerWeights:
     """Load one GLM-5.4 256-expert layer into 4-bit inline ``csf_tma_v2`` ``CuteDslLayerWeights``."""
     E = config.n_routed_experts
@@ -623,12 +654,10 @@ def load_glm54_moe_layer_experts(
         csf_row_bytes = target_csf_bytes
     csf_cpu = torch.from_numpy(csf_np)
 
-    # Shared a1 activation scale across all experts in a ModelOpt layer
-    a1_scalar = float(a1_arr[0])
-    w13_alpha_cpu = torch.from_numpy(w13_gs * a1_scalar)
-    w13_norm_const_cpu = torch.from_numpy(1.0 / np.maximum(a2_arr, 1e-12))
-    w2_alpha_cpu = torch.from_numpy(w2_gs * a2_arr)
-    gscale_inv_cpu = torch.tensor([1.0 / max(a1_scalar, 1e-12)], dtype=torch.float32)
+    # Static ModelOpt folds activation scales into weights; dynamic 4-over-6 uses weight-only scales.
+    w13_alpha_cpu, w2_alpha_cpu, w13_norm_const_cpu, gscale_inv_cpu = _moe_quant_scale_tensors(
+        w13_gs, w2_gs, a1_arr, a2_arr, quant_format
+    )
 
     def _alloc_dev(shape, dtype):
         t = persistent_zeros(shape, dtype=dtype, device=device) if use_persistent else torch.empty(shape, dtype=dtype, device=device)
@@ -652,7 +681,7 @@ def load_glm54_moe_layer_experts(
     elif use_global:
         assert global_pool is not None and global_slot_assignments is not None
         host_tier = CuteDslDynamicHostTier(
-            quant_format="nvfp4_static",
+            quant_format=quant_format,
             num_experts=E,
             hidden_size=H,
             intermediate_size=I,
@@ -682,7 +711,7 @@ def load_glm54_moe_layer_experts(
         tier_slot_map = None
     else:
         host_tier = CuteDslDynamicHostTier(
-            quant_format="nvfp4_static",
+            quant_format=quant_format,
             num_experts=E,
             hidden_size=H,
             intermediate_size=I,
@@ -710,7 +739,7 @@ def load_glm54_moe_layer_experts(
 
     return CuteDslLayerWeights(
         layer_idx=layer_idx,
-        quant_format="nvfp4_static",
+        quant_format=quant_format,
         num_experts=E,
         hbm_slots=layer_hbm_slots,
         hidden_size=H,
@@ -722,7 +751,7 @@ def load_glm54_moe_layer_experts(
         csf_layout=csf_layout,
         w13_alpha_all=_copy_dev(w13_alpha_cpu),
         w2_alpha_all=_copy_dev(w2_alpha_cpu),
-        w13_norm_const_all=_copy_dev(w13_norm_const_cpu),
+        w13_norm_const_all=None if w13_norm_const_cpu is None else _copy_dev(w13_norm_const_cpu),
         gscale_inv=_copy_dev(gscale_inv_cpu),
         host_tier=host_tier,
         tier_slot_map=tier_slot_map,
@@ -1054,6 +1083,7 @@ def load_glm54_weights(
                     mover_layer_idx=l_mover,
                     use_persistent=use_persistent,
                     from_bf16=False,
+                    quant_format=parallax.moe_quant_format,
                     global_pool=None if is_full else layer_to_global_pool.get(idx),
                     global_slot_assignments=None if is_full else dyn_slot_assignments.get(idx),
                     prepacked_csf=dyn_csf_cache.pop(idx, None),
@@ -1062,7 +1092,7 @@ def load_glm54_weights(
                     reader,
                     f"{prefix}.mlp.shared_experts",
                     device=dev,
-                    use_mxfp8=parallax.mxfp8_dense,
+                    use_mxfp8=parallax.mxfp8_shared_dense,
                     use_persistent=use_persistent,
                 )
                 router_w = _load_dev(f"{prefix}.mlp.gate.weight", torch.bfloat16)
@@ -1094,7 +1124,7 @@ def load_glm54_weights(
                     reader,
                     f"{prefix}.mlp",
                     device=dev,
-                    use_mxfp8=parallax.mxfp8_dense,
+                    use_mxfp8=parallax.mxfp8_shared_dense,
                     use_persistent=use_persistent,
                 )
                 layers.append(
@@ -1138,7 +1168,7 @@ def load_glm54_weights(
                 reader,
                 f"{mp}.mlp.shared_experts",
                 device=dev,
-                use_mxfp8=parallax.mxfp8_dense,
+                use_mxfp8=parallax.mxfp8_shared_dense,
                 use_persistent=use_persistent,
             )
             mtp_full_pl = ExpertPlacement(
@@ -1156,6 +1186,7 @@ def load_glm54_weights(
                 mover_layer_idx=-1,
                 use_persistent=use_persistent,
                 from_bf16=parallax.quantize_mtp_experts_nvfp4,
+                quant_format=parallax.moe_quant_format,
             )
             mtp_layer = Glm54LayerWeights(
                 layer_idx=mtp_idx,
@@ -1180,9 +1211,13 @@ def load_glm54_weights(
         # 5b. Optional SM103-native DFlash2 draft model (~2.02 GiB MXFP8; mutually exclusive with MTP-78)
         dflash_weights = None
         if load_dflash:
-            from .dflash import DEFAULT_DFLASH2_SNAPSHOT, Glm54DFlash2Weights
+            from .dflash import Glm54DFlash2Weights
 
-            dflash_path = Path(dflash_snapshot) if dflash_snapshot is not None else DEFAULT_DFLASH2_SNAPSHOT
+            if dflash_snapshot is None:
+                raise ValueError("--speculative-method dflash2 requires --draft-snapshot PATH")
+            dflash_path = Path(dflash_snapshot).expanduser()
+            if not dflash_path.is_dir():
+                raise ValueError(f"--draft-snapshot directory does not exist: {dflash_path}")
             dflash_weights = Glm54DFlash2Weights.load(
                 dflash_path,
                 config,

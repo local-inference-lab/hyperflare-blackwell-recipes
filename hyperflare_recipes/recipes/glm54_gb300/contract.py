@@ -36,8 +36,8 @@ VIDEO_SETTINGS = dict(
     fps=2.0,
     min_frames=2,
     max_frames=MAX_VISUAL_GRIDS * 2,  # 512 sampled frames = 256 frame pairs
-    min_pixels=16 * 14 * 14 * 4,
-    max_pixels=240_000 * 14 * 14,
+    min_pixels=16 * 2 * 28 * 28,
+    max_pixels=240_000 * 2 * 28 * 28,
     framing=getattr(p, "TIMESTAMPED_BRACKETED_VIDEO_FRAMING", 2),
 )
 

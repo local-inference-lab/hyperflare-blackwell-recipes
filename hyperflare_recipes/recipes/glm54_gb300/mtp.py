@@ -61,6 +61,7 @@ class Glm54MtpScratch:
         gemm_workspace: torch.Tensor | None = None,
         idx_gvr2_ws: torch.Tensor | None = None,
         idx_logits: torch.Tensor | None = None,
+        moe_quant_format: str = "nvfp4_static",
     ) -> Glm54MtpScratch:
         m = int(num_tokens)
         h = config.hidden_size
@@ -93,7 +94,7 @@ class Glm54MtpScratch:
                     intermediate_size=config.moe_intermediate_size,
                     top_k=config.num_experts_per_tok,
                     device=device,
-                    quant_format="nvfp4_static",
+                    quant_format=moe_quant_format,
                 )
             )
         )
@@ -208,7 +209,7 @@ class PreparedGlm54Mtp:
                 intermediate_size=self.config.moe_intermediate_size,
                 top_k=self.config.num_experts_per_tok,
                 scaling_factor=self.config.routed_scaling_factor,
-                quant_format="nvfp4_static",
+                quant_format=weights.parallax.moe_quant_format,
                 kernel_cache=kernel_cache,
                 device=self.device,
                 full_hbm_only=True,

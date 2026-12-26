@@ -140,6 +140,9 @@ def test_recipe_parameters_and_parallax_defaults():
     assert params.global_pool is True
     assert params.shadow_lookahead is True
     assert params.mxfp8_dense is True
+    assert params.mxfp8_shared_dense is True
+    assert params.mxfp8_lm_head is False
+    assert params.moe_quant_format == "nvfp4_static"
     assert params.prefill_stager_rows == 86
     assert params.host_embed_tokens is True
     assert params.host_vision is True
@@ -154,6 +157,9 @@ def test_recipe_parameters_and_parallax_defaults():
     assert pcfg.shadow_top_k == 8
     assert pcfg.shadow_max_prefetch == 4
     assert pcfg.host_vision is True
+    assert pcfg.mxfp8_shared_dense is True
+    assert pcfg.mxfp8_lm_head is False
+    assert pcfg.moe_quant_format == "nvfp4_static"
 
 
 def test_chat_template_patch_asset_and_frontend_contract():

@@ -5,7 +5,7 @@
 
 Memory budget (native FP8 D576 MLA KV cache, zero FP4 KV cache, inline 4-bit CSF):
   - Vision tower (24L BF16, images + video intact, shared scratch): 1.22 GiB 2D weights in Grace HOST RAM
-  - Non-routed MXFP8 dense/MLA/lm_head + BF16 kv_b/indexers + Grace host embed_tokens: 18.84 GiB
+  - Non-routed MXFP8 dense/MLA + BF16 lm_head/kv_b/indexers + Grace host embed_tokens: 19.73 GiB
   - Inferact GLM-5.4-DFlash2 drafter (5L Qwen3 SM103 MXFP8, block=8): ~2.15 GiB
   - CUDA graphs, shared scratch (prefill_chunk=8192, max_concurrency=4), 1-slot vision arena: ~4.3 GiB
   - Routed MoE experts in 4-bit inline CSF (11,136 / 19,200 slots): ~208.6 GiB
@@ -20,11 +20,15 @@ Memory budget (native FP8 D576 MLA KV cache, zero FP4 KV cache, inline 4-bit CSF
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import (
+    ParameterContext,
     ParameterScope,
+    PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
@@ -77,6 +81,7 @@ class Glm54Parameters(RecipeParameters):
         flag="--shadow-lookahead",
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
+        boolean_optional=True,
         help="enable pre-MLA single-GEMV shadow lookahead prefetching cold experts into the global HBM pools during MLA",
     )
     mxfp8_dense: bool = param(
@@ -84,7 +89,39 @@ class Glm54Parameters(RecipeParameters):
         flag="--mxfp8-dense",
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
-        help="quantize dense L0..2, MLA qkv_a/q_b/o_proj, shared experts, and lm_head to SM103 MXFP8 at load time",
+        help="quantize MLA qkv_a/q_b/o_proj, MTP eh_proj, and DFlash2 projections to SM103 MXFP8 at load time",
+    )
+    mxfp8_shared_dense: bool = param(
+        True,
+        flag="--mxfp8-shared-dense",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        boolean_optional=True,
+        help="quantize dense L0..2 and shared experts to SM103 MXFP8 at load time; --no-mxfp8-shared-dense keeps them BF16",
+    )
+    mxfp8_lm_head: bool = param(
+        False,
+        flag="--mxfp8-lm-head",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        boolean_optional=True,
+        help="quantize lm_head to SM103 MXFP8 at load time; default keeps final vocabulary logits on the BF16 head",
+    )
+    moe_quant_format: str = param(
+        "nvfp4_static",
+        flag="--moe-quant-format",
+        choices=("nvfp4_static", "nvfp4"),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="routed MoE activation quantization: ModelOpt static NVFP4 or dynamic per-token NVFP4 4-over-6",
+    )
+    indexer_schedule_reuse: bool = param(
+        False,
+        flag="--indexer-schedule-reuse",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        boolean_optional=True,
+        help="reuse the invariant decode/verify full-indexer schedule across the 21 full-indexer layers",
     )
     prefill_stager_rows: int = param(
         86,
@@ -114,6 +151,30 @@ class Glm54Parameters(RecipeParameters):
         scope=ParameterScope.DEPLOYMENT,
         help="run 8192-token multi-domain offline calibration to optimize global HBM residency, seed TinyLFU priors, and fit 1-layer and 2-layer residual-ridge shadow lookahead heads",
     )
+    draft_snapshot: str | None = param(
+        None,
+        flag="--draft-snapshot",
+        group="speculative decoding",
+        metavar="PATH",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        default_label="required for DFlash2",
+        help="local Inferact/GLM-5.4-DFlash2 snapshot directory; required when DFlash2 speculation is enabled",
+        status_label=lambda v: f"draft snapshot ({Path(v).name})" if v else None,
+    )
+
+    def __post_init__(self) -> None:
+        if self.draft_snapshot is not None and (
+            not isinstance(self.draft_snapshot, str) or not self.draft_snapshot.strip()
+        ):
+            raise ValueError("draft_snapshot must be None or a non-empty path string")
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.draft_snapshot is not None:
+            draft_path = Path(self.draft_snapshot).expanduser()
+            if not draft_path.is_dir():
+                raise UsageError(f"--draft-snapshot directory does not exist: {draft_path}")
 
 
 def prepare(
@@ -132,7 +193,6 @@ def prepare(
     from ignition.preparation.bootstrap import common_preparation_kwargs
 
     from . import bootstrap
-    from .dflash import DEFAULT_DFLASH2_SNAPSHOT
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("GLM-5.4 SM103 Parallax recipe requires single-GPU (world_size=1) preparation")
@@ -144,9 +204,13 @@ def prepare(
     draft_tokens = int(getattr(spec, "draft_tokens", 7 if spec_method == "dflash2" else 3)) if drafting else 0
     default_widths = (1, 2, 4, 8) if (spec_method == "dflash2" and draft_tokens >= 7) else sparse_speculative_widths(draft_tokens)
     spec_widths = getattr(spec, "widths", None) or default_widths
-    draft_snapshot = getattr(plan, "draft_snapshot", None)
-    if draft_snapshot is None and spec_method == "dflash2" and DEFAULT_DFLASH2_SNAPSHOT.is_dir():
-        draft_snapshot = DEFAULT_DFLASH2_SNAPSHOT
+    params = getattr(plan, "parameters", RECIPE.parameters)
+    draft_snapshot = getattr(params, "draft_snapshot", None)
+    if draft_snapshot is None:
+        draft_snapshot = getattr(plan, "draft_snapshot", None)
+    draft_path = Path(draft_snapshot).expanduser().resolve() if draft_snapshot is not None else None
+    if draft_path is not None and not draft_path.is_dir():
+        raise UsageError(f"--draft-snapshot directory does not exist: {draft_path}")
     config = bootstrap.PreparationConfig(
         **common_preparation_kwargs(
             plan,
@@ -157,12 +221,14 @@ def prepare(
         devices=devices,
         drafting=drafting,
         speculative_method=spec_method,
-        draft_snapshot=draft_snapshot,
+        draft_snapshot=draft_path,
         vision_enabled=not bool(getattr(plan, "language_model_only", False)),
         speculative_widths=tuple(int(w) for w in spec_widths) if drafting else (1,),
         speculative_token_capacity=getattr(spec, "token_capacity", 16) if drafting else None,
         layer_indices=getattr(plan, "layer_indices", None),
     )
+    if drafting and spec_method == "dflash2" and draft_path is None:
+        raise UsageError("--speculative-method dflash2 requires --draft-snapshot PATH")
     return bootstrap.prepare_single_gpu(snapshot, config, progress=progress, core_storage=core_storage)
 
 
@@ -205,6 +271,7 @@ RECIPE = Recipe(
             supported_methods=("dflash2", "mtp"),
         ),
         vision=VisionParameters(separable_encoder=True),
+        prompt_logprobs=PromptLogprobsParameters(),
     ),
     verification_rows=0,
     max_images=256,

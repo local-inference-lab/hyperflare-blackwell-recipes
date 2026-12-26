@@ -1302,9 +1302,10 @@ class PreparedGlm54MlaEngine:
                 batch = 1
                 next_n = min(m, 8)
             if batch * next_n == m:
-                flashinfer.compute_paged_mqa_logits_schedule(
-                    seq_lens[:batch], self.device, next_n=next_n, variant="fp8", use_gpu_kernel=True, out=scratch.idx_schedule
-                )
+                if compute_idx_schedule:
+                    flashinfer.compute_paged_mqa_logits_schedule(
+                        seq_lens[:batch], self.device, next_n=next_n, variant="fp8", use_gpu_kernel=True, out=scratch.idx_schedule
+                    )
                 flashinfer.fp8_paged_mqa_logits(
                     scratch.idx_q_fp8.view(batch, next_n, c.index_n_heads, c.index_head_dim),
                     kv_view,

@@ -18,10 +18,18 @@ from hyperflare_recipes.components.paged_batch import (
     gather_rotary_offset,
     prepare_batch,
 )
+from hyperflare_recipes.components.prompt_logprobs import (
+    BLOCK_ROWS as PROMPT_SCORING_BLOCK_ROWS,
+    PreparedPromptReduction,
+    PromptScoring,
+)
 from hyperflare_recipes.components.resume import PreparedResumeState
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
 from ignition.components.state import gather_rows, save_hidden
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import Glm54Config, PAGE_TOKENS, VOCAB_SIZE
 from .decoder import PreparedGlm54Decoder
@@ -376,6 +384,64 @@ def pack_mla_inputs_from_metadata(
     return pos_out
 
 
+class PreparedGlm54PromptScoring:
+    """Blocked ``BLOCK_ROWS=64`` prompt-logprobs scorer reusing GLM-5.4's BF16/MXFP8 ``lm_head``."""
+
+    def __init__(
+        self,
+        tokens: int,
+        lm_head,
+        lm_head_scratch: Glm54LmHeadScratch,
+        scoring: PromptScoring,
+        *,
+        vocabulary: int,
+        session,
+        name: str,
+        device: torch.device,
+        core_storage=None,
+    ) -> None:
+        total_tokens = int(tokens)
+        rows = min(PROMPT_SCORING_BLOCK_ROWS, total_tokens)
+        if total_tokens <= 0:
+            raise ValueError(f"PreparedGlm54PromptScoring requires positive tokens, got {total_tokens}")
+        if lm_head_scratch.max_rows < rows:
+            raise ValueError(
+                f"lm_head_scratch.max_rows={lm_head_scratch.max_rows} must be >= {rows} for prompt scoring"
+            )
+        self.tokens = total_tokens
+        self.lm_head = lm_head
+        self.lm_head_scratch = lm_head_scratch
+        self.offset = persistent_copy(torch.tensor([0], dtype=torch.int32, device=device))
+        record_numeric_tensor(self.offset)
+        parts = []
+        with transient_storage_context(core_storage):
+            for start in range(0, total_tokens, rows):
+                count = min(rows, total_tokens - start)
+                reduction = PreparedPromptReduction(
+                    lm_head_scratch.logits[:count],
+                    scoring.outputs.targets,
+                    scoring.outputs.values,
+                    scoring.frame,
+                    start=start,
+                    vocabulary=vocabulary,
+                    offset=self.offset,
+                    runtime=scoring.runtime,
+                    session=session,
+                    coordinator=None,
+                    name=f"{name}.reduce{start}",
+                ).functional(session=session)
+                parts.append((start, count, reduction))
+        self.parts = tuple(parts)
+
+    def __call__(self, normed_hidden: torch.Tensor) -> None:
+        for start, count, reduction in self.parts:
+            logits = self.lm_head_scratch.project(
+                normed_hidden[start : start + count],
+                self.lm_head,
+            )
+            reduction(logits)
+
+
 class PreparedGlm54Generation:
     """CUDA-graph-capturable single-GPU GLM-5.4 prefill or decode step with optional vision & MTP absorb."""
 
@@ -400,6 +466,8 @@ class PreparedGlm54Generation:
         lm_head_scratch: Glm54LmHeadScratch,
         vision_state=None,
         sample: bool = True,
+        scoring: PromptScoring | None = None,
+        core_storage=None,
         mtp_absorb: PreparedGlm54Mtp | None = None,
         draft_tables: torch.Tensor | None = None,
         dflash_context=None,
@@ -471,6 +539,21 @@ class PreparedGlm54Generation:
         self.completion.functional(session=session)
         self.validation.functional(session=session)
         self.batch.functional()
+        self.prompt_scoring = (
+            PreparedGlm54PromptScoring(
+                self.tokens,
+                self.weights.lm_head,
+                lm_head_scratch,
+                scoring,
+                vocabulary=self.config.vocab_size,
+                session=session,
+                name=f"{name}.prompt_scoring",
+                device=device,
+                core_storage=core_storage,
+            )
+            if scoring is not None
+            else None
+        )
 
     def __call__(self) -> None:
         self.forward()
@@ -534,6 +617,10 @@ class PreparedGlm54Generation:
             dflash_src_indices=dflash_src_idx,
             dflash_live_mask=dflash_live_mask,
         )
+
+        # 3b. Optional prompt-logprobs scoring over all M post-norm hidden rows in BLOCK_ROWS=64 chunks
+        if self.prompt_scoring is not None:
+            self.prompt_scoring(s.normed_hidden)
 
         # 4. Save final normalized hidden state into continuation pool & commit batch state
         sample_h = self.lm_head_scratch.sample_hidden[: self.rows]

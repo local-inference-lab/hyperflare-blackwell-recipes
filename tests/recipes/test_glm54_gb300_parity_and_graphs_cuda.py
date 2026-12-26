@@ -17,6 +17,7 @@ Verifies against a local GLM-5.4-NVFP4 checkpoint and upstream `GlmLoopForCondit
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -44,7 +45,7 @@ from hyperflare_recipes.recipes.glm54_gb300.sm103_ops import (
     glm54_loop_damp_gate,
 )
 
-CHECKPOINT_DIR = Path("/data/checkpoints/GLM-5.4-NVFP4")
+CHECKPOINT_DIR = Path(os.environ.get("GLM54_CHECKPOINT_DIR", "/data/checkpoints/GLM-5.4-NVFP4"))
 KERNEL_CACHE = Path(tempfile.gettempdir()) / "flare_kcache"
 
 
@@ -284,7 +285,8 @@ def test_glm54_real_weights_layers_loop_mtp_and_cuda_graphs_cuda():
         shadow_max_prefetch=2,
         shadow_admit=True,
         mxfp8_dense=True,
-        mxfp8_lm_head=True,
+        mxfp8_lm_head=os.environ.get("GLM54_MXFP8_LM_HEAD", "1") == "1",
+        moe_quant_format=os.environ.get("GLM54_MOE_QUANT_FORMAT", "nvfp4_static"),
         host_embed_tokens=True,
         quantize_mtp_experts_nvfp4=True,
     )
@@ -326,7 +328,10 @@ def test_glm54_real_weights_layers_loop_mtp_and_cuda_graphs_cuda():
 
     # --- 1. Real-weight Prefill (T=16) + Incremental Decode (M=1) parity on L0, L3+L10 (Global Elastic), L26 (Loop C0+C1) ---
     T = 16
-    scratch_pf = Glm54DecoderScratch.allocate(T, 2048, weights.config, device, batch_size=1, is_prefill=True)
+    scratch_pf = Glm54DecoderScratch.allocate(
+        T, 2048, weights.config, device, batch_size=1, is_prefill=True,
+        moe_quant_format=parallax.moe_quant_format,
+    )
     shared_stream = torch.cuda.Stream(device=device)
     dec_pf = PreparedGlm54Decoder(
         weights,
@@ -515,7 +520,10 @@ def test_glm54_real_weights_layers_loop_mtp_and_cuda_graphs_cuda():
     assert cos_l26_c1 > 0.993, f"Real Layer-26 Cycle-1 Dual-Bank SWA parity cos={cos_l26_c1}"
 
     # Incremental decode step (M=1 at pos=16) with live 8-SM global elastic mover + pre-MLA shadow lookahead!
-    scratch_d1 = Glm54DecoderScratch.allocate(1, 2048, weights.config, device, batch_size=1, is_prefill=False)
+    scratch_d1 = Glm54DecoderScratch.allocate(
+        1, 2048, weights.config, device, batch_size=1, is_prefill=False,
+        moe_quant_format=parallax.moe_quant_format,
+    )
     dec_d1 = PreparedGlm54Decoder(
         weights,
         scratch_d1,
@@ -561,7 +569,10 @@ def test_glm54_real_weights_layers_loop_mtp_and_cuda_graphs_cuda():
     assert cos_d1_c1 > 0.992, f"Real Layer-26 Decode M=1 Dual-Bank SWA ring continuity cos={cos_d1_c1}"
 
     # --- 2. Real MTP Layer 78 parity (BF16 -> NVFP4 inline 4-bit CSF) ---
-    mtp_scratch = Glm54MtpScratch.allocate(4, 2048, weights.config, device, batch_size=1, is_prefill=False)
+    mtp_scratch = Glm54MtpScratch.allocate(
+        4, 2048, weights.config, device, batch_size=1, is_prefill=False,
+        moe_quant_format=parallax.moe_quant_format,
+    )
     mtp = PreparedGlm54Mtp(weights, mtp_scratch, kernel_cache=KERNEL_CACHE, is_prefill=False, shared_stream=shared_stream)
     toks_m = torch.tensor([100, 200, 300, 400], dtype=torch.int64, device=device)
     prev_h_m = (torch.randn((4, 6144), dtype=torch.bfloat16, device=device) * 0.25).contiguous()
@@ -952,7 +963,6 @@ def test_glm54_dflash2_mxfp8_parity_aliasing_and_graph_cuda():
     """Verify real Inferact/GLM-5.4-DFlash2 SM103 MXFP8 parity, scratch aliasing, and zero-alloc graph capture."""
     _require_sm103_and_checkpoint()
     from hyperflare_recipes.recipes.glm54_gb300.dflash import (
-        DEFAULT_DFLASH2_SNAPSHOT,
         Glm54DFlash2Scratch,
         Glm54DFlash2Weights,
         PreparedGlm54DFlash2Context,
@@ -960,8 +970,10 @@ def test_glm54_dflash2_mxfp8_parity_aliasing_and_graph_cuda():
     )
     from hyperflare_recipes.recipes.glm54_gb300.mla import Glm54MlaScratch
 
-    if not (DEFAULT_DFLASH2_SNAPSHOT / "config.json").is_file():
-        pytest.skip("Local GLM-5.4-DFlash2 checkpoint not present")
+    configured_draft = os.environ.get("GLM54_DFLASH2_SNAPSHOT")
+    draft_snapshot = Path(configured_draft).expanduser() if configured_draft else None
+    if draft_snapshot is None or not (draft_snapshot / "config.json").is_file():
+        pytest.skip("GLM54_DFLASH2_SNAPSHOT must point to a local GLM-5.4-DFlash2 checkpoint")
 
     device = torch.device("cuda:0")
     torch.manual_seed(5404)
@@ -977,8 +989,8 @@ def test_glm54_dflash2_mxfp8_parity_aliasing_and_graph_cuda():
         load_vision=False,
         layer_indices=(),
     )
-    df_bf16 = Glm54DFlash2Weights.load(DEFAULT_DFLASH2_SNAPSHOT, cfg, device, use_mxfp8=False)
-    df_mx = Glm54DFlash2Weights.load(DEFAULT_DFLASH2_SNAPSHOT, cfg, device, use_mxfp8=True)
+    df_bf16 = Glm54DFlash2Weights.load(draft_snapshot, cfg, device, use_mxfp8=False)
+    df_mx = Glm54DFlash2Weights.load(draft_snapshot, cfg, device, use_mxfp8=True)
 
     pool_bf = ContinuationPool.for_model(cfg, slots=5, pages=64, device=device, mtp=False, dflash_config=df_bf16.config, pin_index=True)
     pool_mx = ContinuationPool.for_model(cfg, slots=5, pages=64, device=device, mtp=False, dflash_config=df_mx.config, pin_index=True)

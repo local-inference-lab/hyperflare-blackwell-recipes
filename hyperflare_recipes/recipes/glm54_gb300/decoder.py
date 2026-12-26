@@ -174,6 +174,7 @@ class Glm54DecoderScratch:
         mla_scratch: Glm54MlaScratch | None = None,
         moe_shared_scratch: dict[str, torch.Tensor] | None = None,
         allocate_cold: bool = True,
+        moe_quant_format: str = "nvfp4_static",
     ) -> Glm54DecoderScratch:
         from flashinfer.gemm import gemm_base
         from .linear import swizzled_mxfp8_scale_bytes
@@ -213,7 +214,7 @@ class Glm54DecoderScratch:
                 intermediate_size=config.moe_intermediate_size,
                 top_k=config.num_experts_per_tok,
                 device=device,
-                quant_format="nvfp4_static",
+                quant_format=moe_quant_format,
                 allocate_cold=allocate_cold,
                 allocate_shared_out=False,
             )
@@ -340,12 +341,14 @@ class PreparedGlm54Decoder:
         shadow_heads: dict[int, PreparedShadowLookahead] | None = None,
         shadow_next_heads: dict[int, tuple[PreparedShadowLookahead, torch.Tensor]] | None = None,
         mla_workspace: torch.Tensor | None = None,
+        indexer_schedule_reuse: bool = False,
     ) -> None:
         self.weights = weights
         self.config = weights.config
         self.scratch = scratch
         self.device = weights.final_norm.device
         self.is_prefill = bool(is_prefill)
+        self.indexer_schedule_reuse = bool(indexer_schedule_reuse)
         self.prefill_stager = prefill_stager
 
         self.mla = PreparedGlm54MlaEngine(
@@ -413,7 +416,7 @@ class PreparedGlm54Decoder:
             intermediate_size=self.config.moe_intermediate_size,
             top_k=self.config.num_experts_per_tok,
             scaling_factor=self.config.routed_scaling_factor,
-            quant_format="nvfp4_static",
+            quant_format=weights.parallax.moe_quant_format,
             kernel_cache=kernel_cache,
             device=self.device,
             hbm_tactic=hbm_tactic,
@@ -818,7 +821,7 @@ class PreparedGlm54Decoder:
                 run_indexer=is_full_idx,
                 is_cycle1=False,
                 num_live_tokens=num_live_tokens,
-                compute_idx_schedule=not idx_schedule_built,
+                compute_idx_schedule=(not idx_schedule_built) or not getattr(self, "indexer_schedule_reuse", False),
                 reuse_phys_indices=reuse_phys,
                 stage_buf_idx=idx,
                 streaming_slot=None if sched_entry is None else sched_entry[0],
@@ -864,7 +867,7 @@ class PreparedGlm54Decoder:
                     run_indexer=is_full_idx,
                     is_cycle1=False,
                     num_live_tokens=num_live_tokens,
-                    compute_idx_schedule=not idx_schedule_built,
+                    compute_idx_schedule=(not idx_schedule_built) or not getattr(self, "indexer_schedule_reuse", False),
                     reuse_phys_indices=reuse_phys,
                     stage_buf_idx=idx,
                     moe_positions=moe_positions,
@@ -982,7 +985,7 @@ class PreparedGlm54Decoder:
                 run_indexer=is_full_idx,
                 is_cycle1=False,
                 num_live_tokens=num_live_tokens,
-                compute_idx_schedule=not idx_schedule_built,
+                compute_idx_schedule=(not idx_schedule_built) or not getattr(self, "indexer_schedule_reuse", False),
                 reuse_phys_indices=reuse_phys,
                 stage_buf_idx=idx,
                 streaming_slot=None if sched_entry is None else sched_entry[0],

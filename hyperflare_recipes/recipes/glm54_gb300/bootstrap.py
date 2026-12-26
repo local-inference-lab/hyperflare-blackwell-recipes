@@ -29,6 +29,13 @@ from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar
 from hyperflare_recipes.components.paged_batch import RotaryBatchInputs
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.prompt_logprobs import (
+    BLOCK_ROWS as PROMPT_SCORING_BLOCK_ROWS,
+    PreparedScoredPrefill,
+    PromptScoring,
+    prefill_modes,
+    scored_prefill_capacities,
+)
 from hyperflare_recipes.components.sm103_cutedsl_moe import CuteDslPrefillStager
 from hyperflare_recipes.components.sm103_expert_mover import (
     SM103ExpertMoverRuntime,
@@ -73,7 +80,6 @@ from .config import Glm54Config, IMAGE_TOKEN_ID, PAGE_TOKENS, VIDEO_TOKEN_ID, VO
 from .contract import prepare as prepare_contract
 from .decoder import Glm54DecoderScratch, PreparedGlm54Decoder
 from .dflash import (
-    DEFAULT_DFLASH2_SNAPSHOT,
     Glm54DFlash2Scratch,
     Glm54DFlash2SpeculativePreparation,
     PreparedGlm54DFlash2Context,
@@ -130,7 +136,7 @@ class Glm54PreparationConfig(BasePreparationConfig):
     max_active: int = 4
     drafting: bool = True
     speculative_method: str = "dflash2"
-    draft_snapshot: Path | str | None = DEFAULT_DFLASH2_SNAPSHOT
+    draft_snapshot: Path | str | None = None
     vision_enabled: bool = True
     image_concurrency: int = 1
     speculative_widths: tuple[int, ...] = (1, 4, 8)
@@ -150,6 +156,8 @@ class Glm54PreparationConfig(BasePreparationConfig):
             raise ValueError(f"GLM-5.4 context must be {PAGE_TOKENS}-aligned")
         if self.speculative_method not in ("dflash2", "mtp"):
             raise ValueError(f"unsupported GLM-5.4 speculative_method: {self.speculative_method!r}")
+        if self.draft_snapshot is not None and not Path(self.draft_snapshot).expanduser().is_dir():
+            raise ValueError(f"--draft-snapshot directory does not exist: {self.draft_snapshot}")
         if self.vision_enabled:
             image_capacity(self.max_active, min(self.image_concurrency, request_capacity(self.max_active)))
 
@@ -166,7 +174,9 @@ class Glm54PreparationConfig(BasePreparationConfig):
             global_pool=bool(p.global_pool),
             shadow_lookahead=bool(p.shadow_lookahead),
             mxfp8_dense=bool(p.mxfp8_dense),
-            mxfp8_lm_head=bool(p.mxfp8_dense),
+            mxfp8_shared_dense=bool(p.mxfp8_shared_dense),
+            mxfp8_lm_head=bool(p.mxfp8_lm_head),
+            moe_quant_format=str(p.moe_quant_format),
             prefill_stager_rows=int(getattr(p, "prefill_stager_rows", 86)),
             host_embed_tokens=bool(p.host_embed_tokens),
             host_vision=bool(getattr(p, "host_vision", True)),
@@ -385,6 +395,13 @@ def prepare_single_gpu(
     core_storage=None,
 ) -> PreparedModel:
     """Prepare GLM-5.4-NVFP4 for single-GPU GB300 SM103 + Grace Parallax execution and Flare core export."""
+    use_dflash = bool(config.drafting and config.speculative_method == "dflash2")
+    use_mtp = bool(config.drafting and config.speculative_method == "mtp")
+    if use_dflash:
+        if config.draft_snapshot is None:
+            raise ValueError("--speculative-method dflash2 requires --draft-snapshot PATH")
+        if not Path(config.draft_snapshot).expanduser().is_dir():
+            raise ValueError(f"--draft-snapshot directory does not exist: {config.draft_snapshot}")
     snapshot_path = Path(snapshot).resolve()
     device = torch.device("cuda", config.devices[0])
     torch.cuda.set_device(device)
@@ -399,9 +416,6 @@ def prepare_single_gpu(
         manifest = inspect_indexed_checkpoint(snapshot_path)
         headers = [entry.header_sha256 for entry in manifest.shards]
         model_cfg = Glm54Config.load(snapshot_path)
-
-    use_dflash = bool(config.drafting and config.speculative_method == "dflash2")
-    use_mtp = bool(config.drafting and config.speculative_method == "mtp")
 
     with phase(progress, "Load GB300 HBM + Grace HOST_NUMA weights (4-bit inline CSF)"):
         weights = load_glm54_weights(
@@ -571,6 +585,8 @@ def prepare_single_gpu(
             "vision": has_vision,
             "contract": "glm54.sm103-parallax-fp8kv.v2",
         }
+        if config.prompt_logprobs:
+            identity_payload["prompt_logprobs"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True, default=str).encode()).hexdigest()
 
         session = RecordedPreparationSession(
@@ -600,7 +616,7 @@ def prepare_single_gpu(
             max_csf_row = max(l.csf_row_bytes for l in dynamic_layers)
             staged_rows = min(int(parallax.prefill_stager_rows), model_cfg.n_routed_experts)
             prefill_stager = CuteDslPrefillStager(
-                quant_format="nvfp4_static",
+                quant_format=parallax.moe_quant_format,
                 num_host_experts=model_cfg.n_routed_experts,
                 max_staged_rows=staged_rows,
                 hidden_size=model_cfg.hidden_size,
@@ -616,11 +632,13 @@ def prepare_single_gpu(
         # and decode (128 MiB) idx_logits alias disjoint slab_a (q_abs) whenever it covers the capacity.
         max_prefill_cap = max(config.prefill_capacities)
         max_decode_cap = config.decode_tokens
+        scored_caps = scored_prefill_capacities(max_prefill_cap) if config.prompt_logprobs else ()
         logits_cols = ((min(int(config.context), 1_048_576) + 255) // 256) * 256
         all_mla_caps = tuple(
             sorted(
                 {
                     *config.prefill_capacities,
+                    *scored_caps,
                     *config.batch_capacities,
                     *(b * w for b, w in config.speculative_shapes),
                 }
@@ -637,6 +655,7 @@ def prepare_single_gpu(
             is_prefill=True,
             idx_logits=None,
             allocate_cold=not parallax.global_pool,
+            moe_quant_format=parallax.moe_quant_format,
         )
         decode_logits_rows = max(max_decode_cap, 8)
         decode_logits_floats = decode_logits_rows * logits_cols
@@ -661,9 +680,11 @@ def prepare_single_gpu(
             idx_logits=shared_idx_logits,
             mla_scratch=prefill_dec_scratch.mla,
             moe_shared_scratch=prefill_dec_scratch.moe_shared_scratch,
+            moe_quant_format=parallax.moe_quant_format,
         )
+        lm_head_rows = max(max_decode_cap, PROMPT_SCORING_BLOCK_ROWS) if config.prompt_logprobs else max_decode_cap
         lm_head_scratch = Glm54LmHeadScratch.allocate(
-            max_rows=max_decode_cap,
+            max_rows=lm_head_rows,
             config=model_cfg,
             device=device,
             workspace=prefill_dec_scratch.mla.gemm_workspace,
@@ -769,6 +790,7 @@ def prepare_single_gpu(
                 cache_only=False,
                 mla_scratch=decode_dec_scratch.mla,
                 moe_shared_scratch=prefill_dec_scratch.moe_shared_scratch,
+                moe_quant_format=parallax.moe_quant_format,
                 gemm_workspace=prefill_dec_scratch.mla.gemm_workspace,
                 idx_gvr2_ws=prefill_dec_scratch.mla.idx_gvr2_ws,
                 idx_logits=shared_idx_logits,
@@ -782,6 +804,7 @@ def prepare_single_gpu(
                 is_prefill=True,
                 cache_only=True,
                 mla_scratch=prefill_dec_scratch.mla,
+                moe_quant_format=parallax.moe_quant_format,
             )
             speculation = Glm54SpeculativePreparation(
                 weights,
@@ -826,6 +849,16 @@ def prepare_single_gpu(
             buffers["draft_page_tables"] = speculation.draft_tables
         if mover is not None:
             buffers[mover.control_buffer_name] = mover.control_region.device_view
+        scoring = PromptScoring.allocate(
+            config,
+            device,
+            buffers,
+            frame=frame,
+            group=None,
+            ipc=None,
+            runtime=None,
+            coordinator=None,
+        )
         cache_regions = build_cache_regions(buffers, pool)
 
     forwards: dict[str, Any] = {}
@@ -836,6 +869,9 @@ def prepare_single_gpu(
 
     with phase(progress, "Construct GLM-5.4 SM103 graph catalog"):
         def add(name: str, forward, kind: str, rows: int, toks: int, fields, *, enabled=None):
+            if kind == "scored_prefill":
+                forward = PreparedScoredPrefill(forward, requests, inputs)
+                fields = (*fields, "prompt_target_tokens")
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, toks, tuple(fields), speculation_enabled=enabled)
 
@@ -853,48 +889,52 @@ def prepare_single_gpu(
 
         for enabled in serving_modes(has_speculation, config.mtp_only):
             suffix = "-no-mtp" if has_speculation and not enabled else ""
-            for cap in reversed(prefills):
-                name = f"prefill{cap}{suffix}"
-                dec = PreparedGlm54Decoder(
-                    weights,
-                    prefill_dec_scratch.slice(cap, model_cfg, batch_size=1, is_prefill=True),
-                    kernel_cache=kernel_cache,
-                    is_prefill=True,
-                    queue_header=queue_header,
-                    shared_stream=shared_stream,
-                    prefill_stager=prefill_stager,
-                    compute_sms=compute_sms,
-                    mla_workspace=shared_mla_workspace,
-                )
-                fwd = PreparedGlm54Generation(
-                    dec,
-                    pool,
-                    inputs,
-                    requests,
-                    completion,
-                    frame,
-                    sequence,
-                    mode="prefill",
-                    tokens=cap,
-                    rows=1,
-                    blocks=blocks,
-                    shard=shard,
-                    session=session,
-                    name=name,
-                    gen_scratch=prefill_gen_scratch.slice(cap, 1),
-                    lm_head_scratch=lm_head_scratch,
-                    vision_state=vision_state,
-                    sample=True,
-                    mtp_absorb=speculation.build_prefill_absorb(cap) if (enabled and speculation is not None) else None,
-                    draft_tables=speculation.draft_tables if (enabled and speculation is not None) else None,
-                    dflash_context=dflash_context if (enabled and dflash_context is not None) else None,
-                )
-                fields = (
-                    *prefill_base_fields,
-                    *(("draft_page_tables",) if (enabled and has_mtp) else ()),
-                    *(vision_prefill.buffers() if vision_prefill is not None else ()),
-                )
-                add(name, fwd, "prefill", 1, cap, fields, enabled=enabled)
+            for kind, _, caps in prefill_modes(prefills, (), scoring):
+                for cap in caps:
+                    name = f"{kind}{cap}{suffix}"
+                    dec = PreparedGlm54Decoder(
+                        weights,
+                        prefill_dec_scratch.slice(cap, model_cfg, batch_size=1, is_prefill=True),
+                        kernel_cache=kernel_cache,
+                        is_prefill=True,
+                        queue_header=queue_header,
+                        shared_stream=shared_stream,
+                        prefill_stager=prefill_stager,
+                        compute_sms=compute_sms,
+                        mla_workspace=shared_mla_workspace,
+                        indexer_schedule_reuse=config.parameters.indexer_schedule_reuse,
+                    )
+                    fwd = PreparedGlm54Generation(
+                        dec,
+                        pool,
+                        inputs,
+                        requests,
+                        completion,
+                        frame,
+                        sequence,
+                        mode="prefill",
+                        tokens=cap,
+                        rows=1,
+                        blocks=blocks,
+                        shard=shard,
+                        session=session,
+                        name=name,
+                        gen_scratch=prefill_gen_scratch.slice(cap, 1),
+                        lm_head_scratch=lm_head_scratch,
+                        vision_state=vision_state,
+                        sample=True,
+                        scoring=scoring if kind == "scored_prefill" else None,
+                        core_storage=core_storage,
+                        mtp_absorb=speculation.build_prefill_absorb(cap) if (enabled and speculation is not None) else None,
+                        draft_tables=speculation.draft_tables if (enabled and speculation is not None) else None,
+                        dflash_context=dflash_context if (enabled and dflash_context is not None) else None,
+                    )
+                    fields = (
+                        *prefill_base_fields,
+                        *(("draft_page_tables",) if (enabled and has_mtp) else ()),
+                        *(vision_prefill.buffers() if vision_prefill is not None else ()),
+                    )
+                    add(name, fwd, kind, 1, cap, fields, enabled=enabled)
 
             if not enabled:
                 for cap in reversed(batches):
@@ -910,6 +950,7 @@ def prepare_single_gpu(
                         shadow_heads=shared_shadow_heads,
                         shadow_next_heads=shared_shadow_next_heads,
                         mla_workspace=shared_mla_workspace,
+                        indexer_schedule_reuse=config.parameters.indexer_schedule_reuse,
                     )
                     fwd = PreparedGlm54Generation(
                         dec,
@@ -1161,6 +1202,8 @@ def prepare_single_gpu(
         "tuning": tuning,
         "compiled_decoder": False,
     }
+    if scoring is not None:
+        memory.update(scoring.memory_report())
     if has_speculation:
         memory["speculative_shapes"] = config.speculative_shapes
         memory["speculative_method"] = "dflash2" if has_dflash else "mtp"
@@ -1241,9 +1284,14 @@ def prepare_single_gpu(
         server_config=server_config,
         memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
-        export_zero_ranges=(*storage_ranges(disposable_tensors), *completion.zero_ranges()),
+        export_zero_ranges=(
+            *storage_ranges(disposable_tensors),
+            *completion.zero_ranges(),
+            *(scoring.zero_ranges() if scoring is not None else ()),
+        ),
         persistent_workers=persistent_workers,
         resources=(
+            scoring,
             weights,
             mover,
             shared_shadow_heads,
@@ -1280,7 +1328,7 @@ def prepare_single_gpu(
             mtp_decode_scratch,
             mtp_prefill_scratch,
         ),
-        close_resources=(),
+        close_resources=(scoring,) if scoring is not None else (),
     )
     if core_storage is not None and mover is not None:
         attach_worker_metrics_to_export_manifest(

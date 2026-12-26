@@ -77,7 +77,6 @@ from .pool import ContinuationPool
 from .weights import Glm54ModelWeights, Glm54SwiGluWeights
 
 REPOSITORY = "Inferact/GLM-5.4-DFlash2"
-DEFAULT_DFLASH2_SNAPSHOT = Path("/data/checkpoints/GLM-5.4-DFlash2")
 DFLASH2_WINDOW_PAGE_TOKENS = 128
 
 EXPECTED_GLM54_DFLASH2 = dict(
@@ -1883,7 +1882,6 @@ class PreparedGlm54DFlash2Round:
 
 
 __all__ = [
-    "DEFAULT_DFLASH2_SNAPSHOT",
     "EXPECTED_GLM54_DFLASH2",
     "Glm54DFlash2ConvWeights",
     "Glm54DFlash2LayerWeights",
