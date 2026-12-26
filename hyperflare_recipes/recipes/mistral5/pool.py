@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -76,15 +76,36 @@ def _kv_page_specs(
         yield f"{prefix}.index_k", (index_page_bytes(dsa),)
 
 
+def effective_mtp_dsa(
+    config: Mistral5Config,
+    *,
+    mtp_fp8_kv_cache: bool | None = None,
+) -> DSAConfig:
+    """Resolve the MTP drafter's DSA config with an optional explicit FP8 KV override."""
+    if config.mtp is None:
+        raise ValueError("Mistral 5 config does not declare an MTP drafter")
+    if mtp_fp8_kv_cache is not None and type(mtp_fp8_kv_cache) is not bool:
+        raise TypeError(f"mtp_fp8_kv_cache must be a bool or None, got {mtp_fp8_kv_cache!r}")
+    base = config.mtp.dsa if config.mtp.dsa is not None else config.dsa
+    if mtp_fp8_kv_cache is None or base.fp8_kv_cache == mtp_fp8_kv_cache:
+        return base
+    return replace(base, fp8_kv_cache=mtp_fp8_kv_cache)
+
+
 def page_specs(
     config: Mistral5Config,
     shard: TensorParallelShard | None = None,
     *,
     include_mtp: bool = False,
+    mtp_fp8_kv_cache: bool | None = None,
 ) -> Iterator[tuple[str, tuple[int]]]:
     """Yield ``(name, (nbytes,))`` byte-plane page specs for sparse MQA and optional MTP."""
     if shard is not None:
         config.validate_shard(shard)
+    if mtp_fp8_kv_cache is not None and type(mtp_fp8_kv_cache) is not bool:
+        raise TypeError(f"mtp_fp8_kv_cache must be a bool or None, got {mtp_fp8_kv_cache!r}")
+    if mtp_fp8_kv_cache is not None and not include_mtp:
+        raise ValueError("mtp_fp8_kv_cache override requires include_mtp=True")
     if include_mtp and config.mtp is None:
         raise ValueError("include_mtp=True requires a Mistral 5 config with an MTP declaration")
     for block in config.blocks:
@@ -97,7 +118,7 @@ def page_specs(
                 has_indexer=block.has_indexer,
             )
     if include_mtp and config.mtp is not None:
-        mtp_dsa = config.mtp.dsa if config.mtp.dsa is not None else config.dsa
+        mtp_dsa = effective_mtp_dsa(config, mtp_fp8_kv_cache=mtp_fp8_kv_cache)
         yield from _kv_page_specs(
             "mtp",
             kv_heads=config.n_kv_heads,
@@ -112,9 +133,18 @@ def page_bytes(
     shard: TensorParallelShard | None = None,
     *,
     include_mtp: bool = False,
+    mtp_fp8_kv_cache: bool | None = None,
 ) -> int:
     """Return total byte footprint of one logical 64-token page across all cached layers."""
-    return sum(shape[0] for _, shape in page_specs(config, shard, include_mtp=include_mtp))
+    return sum(
+        shape[0]
+        for _, shape in page_specs(
+            config,
+            shard,
+            include_mtp=include_mtp,
+            mtp_fp8_kv_cache=mtp_fp8_kv_cache,
+        )
+    )
 
 
 def continuation_layout(
@@ -126,6 +156,7 @@ def continuation_layout(
     mtp_trailing_pages: bool = False,
     include_donor_indices: bool = False,
     mtp_local_window: int | None = None,
+    mtp_fp8_kv_cache: bool | None = None,
 ) -> StateLayout:
     """Build the 256-byte-aligned continuation row layout for GDP state and boundary pages."""
     if type(speculative_tokens) is not int or speculative_tokens < 0:
@@ -136,6 +167,12 @@ def continuation_layout(
         raise ValueError("mtp_local_window requires include_mtp=True")
     if shard is not None:
         config.validate_shard(shard)
+    if mtp_fp8_kv_cache is not None and type(mtp_fp8_kv_cache) is not bool:
+        raise TypeError(f"mtp_fp8_kv_cache must be a bool or None, got {mtp_fp8_kv_cache!r}")
+    if mtp_fp8_kv_cache is not None and not include_mtp:
+        raise ValueError("mtp_fp8_kv_cache override requires include_mtp=True")
+    if mtp_fp8_kv_cache is True and mtp_local_window is not None:
+        raise ValueError("mtp_fp8_kv_cache=True cannot accompany mtp_local_window")
     if include_mtp and config.mtp is None:
         raise ValueError("include_mtp=True requires a Mistral 5 config with an MTP declaration")
 
@@ -158,7 +195,12 @@ def continuation_layout(
                     torch.float32,
                 )
             )
-    for name, shape in page_specs(config, shard, include_mtp=include_mtp_pages):
+    for name, shape in page_specs(
+        config,
+        shard,
+        include_mtp=include_mtp_pages,
+        mtp_fp8_kv_cache=mtp_fp8_kv_cache if include_mtp_pages else None,
+    ):
         region_shape = (2, *shape) if (mtp_trailing_pages and name.startswith("mtp.")) else shape
         regions.append((name, region_shape, torch.uint8))
     if include_donor_indices:
@@ -205,6 +247,7 @@ class Mistral5StatePool(PagedStateStorage):
     page_tokens: int = PAGE_TOKENS
     include_donor_indices: bool = False
     mtp_local_window: int | None = None
+    mtp_fp8_kv_cache: bool | None = None
 
     @classmethod
     def for_model(
@@ -221,6 +264,7 @@ class Mistral5StatePool(PagedStateStorage):
         page_tokens: int = PAGE_TOKENS,
         include_donor_indices: bool = False,
         mtp_local_window: int | None = None,
+        mtp_fp8_kv_cache: bool | None = None,
         **kwargs,
     ) -> Mistral5StatePool:
         """Allocate continuation rows and KV/indexer pages for ``config``."""
@@ -235,8 +279,16 @@ class Mistral5StatePool(PagedStateStorage):
             mtp_trailing_pages=mtp_trailing_pages and include_mtp_pages,
             include_donor_indices=include_donor_indices,
             mtp_local_window=mtp_local_window,
+            mtp_fp8_kv_cache=mtp_fp8_kv_cache,
         )
-        specs = tuple(page_specs(config, shard, include_mtp=include_mtp_pages))
+        specs = tuple(
+            page_specs(
+                config,
+                shard,
+                include_mtp=include_mtp_pages,
+                mtp_fp8_kv_cache=mtp_fp8_kv_cache if include_mtp_pages else None,
+            )
+        )
         backing = PagedStateStorage.allocate(layout, specs, slots, pages, device, **kwargs)
         return cls(
             backing=backing.backing,
@@ -252,6 +304,7 @@ class Mistral5StatePool(PagedStateStorage):
             page_tokens=page_tokens,
             include_donor_indices=bool(include_donor_indices),
             mtp_local_window=mtp_local_window,
+            mtp_fp8_kv_cache=mtp_fp8_kv_cache if include_mtp_pages else None,
         )
 
     def target_partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
@@ -380,11 +433,18 @@ class Mistral5StatePool(PagedStateStorage):
             has_indexer=block.has_indexer,
         )
 
+    @property
+    def mtp_uses_fp8_kv(self) -> bool:
+        """Return True when this pool allocates block-128 FP8 KV planes for MTP."""
+        if not self.include_mtp_pages or self.config.mtp is None:
+            return False
+        return effective_mtp_dsa(self.config, mtp_fp8_kv_cache=self.mtp_fp8_kv_cache).fp8_kv_cache
+
     def mtp(self) -> SparseMQACacheView:
         """Return typed paged KV and DSA cache views for the MTP speculative drafter."""
         if not self.include_mtp_pages or self.config.mtp is None:
             raise ValueError("MTP storage was not allocated in this Mistral5StatePool")
-        mtp_dsa = self.config.mtp.dsa if self.config.mtp.dsa is not None else self.config.dsa
+        mtp_dsa = effective_mtp_dsa(self.config, mtp_fp8_kv_cache=self.mtp_fp8_kv_cache)
         return self._sparse_view(
             "mtp",
             dsa=mtp_dsa,
@@ -574,6 +634,7 @@ __all__ = [
     "PAGE_TOKENS",
     "SparseMQACacheView",
     "continuation_layout",
+    "effective_mtp_dsa",
     "index_page_bytes",
     "index_record_bytes",
     "page_bytes",

@@ -104,8 +104,13 @@
   Pass `--language-model-only` to omit vision weights and graphs.
 - **Speculation (MTP):** 1-layer Megatron-norm depth-3 Latent MoE drafter
   (shortcut layout `shortcut_moe=true` on Nano; sequential layout
-  `shortcut_moe=false` on Flash) with BF16 Sparse MQA KV cache and FP8 DSA index
-  cache (1-token shifted draft page table), supporting opt-in recurrent drafting
+  `shortcut_moe=false` on Flash) with BF16 Sparse MQA KV cache by default
+  (`65,536 B` KV + `8,448 B` DSA index = `73,984 B` per 64-token physical page)
+  or opt-in block-128 FP8 E4M3 Sparse MQA KV cache with per-128 FP32 scales
+  (`--mtp-kv-cache fp8`, `33,792 B` FP8 KV and scales + `8,448 B` DSA index =
+  `42,240 B` per 64-token page, saving `31,744 B/page` and `63,488 B/continuation row`;
+  incompatible with `--mtp-local-window`), plus FP8 DSA index cache (1-token
+  shifted draft page table), supporting opt-in recurrent drafting
   up to `max_draft_tokens=7` while keeping `draft_tokens=3` /
   `token_capacity=64` as the default. Speculative verification shapes share one
   offset-zero `DecoderScratch` allocation (`verify_scratch_for`), and
@@ -191,6 +196,7 @@
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
   `--lm-head-quantization {bf12}`,
   `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
+  `--mtp-kv-cache {bf16,fp8}`,
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
   `--offload-extents-dir`, `--offload-max-concurrency`,
@@ -216,7 +222,12 @@
   `flare run` `--mixed-prefill` serving, Nano TP4, Nano TP2 offload, Flash TP8,
   cross-node RoCE TP, and
   SM103/SM121 resident and offload execution are declared but unqualified
-  (tracked in [`docs/TODO.txt`](../TODO.txt)).
+  (tracked in [`docs/TODO.txt`](../TODO.txt)). Opt-in `--mtp-kv-cache fp8` is
+  covered by CPU regression tests and committed `FLARE_RUN_CUDA_TESTS=1`
+  single-GPU SM120 QSA, CUDA Graph, and shifted snapshot/restore parity checks;
+  exported-core `ignition export` and live `flare run` serving qualification
+  (including `GlobalKVTap` `--mtp-overlay` combinations) on `nemochonk-nano`
+  and `nemochonk-flash` remains open in [`docs/TODO.txt`](../TODO.txt).
 
 ## LocalSpark MTP
 

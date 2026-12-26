@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 import triton
@@ -90,10 +91,23 @@ def compile_fp8_block128_kv_write(operands: tuple, ordinal: int) -> _FP8KVWriteS
     return _FP8KVWriteState(programs)
 
 
+class _FP8KVCacheView(Protocol):
+    """Structural read-only cache view exposing paged FP8 K/V tensors and per-128 FP32 scales."""
+
+    @property
+    def key_cache(self) -> torch.Tensor: ...
+    @property
+    def value_cache(self) -> torch.Tensor: ...
+    @property
+    def key_scales(self) -> torch.Tensor | None: ...
+    @property
+    def value_scales(self) -> torch.Tensor | None: ...
+
+
 def _fp8_kv_write_plan(
     k_view: torch.Tensor,
     v_view: torch.Tensor,
-    cache: SparseMQACacheView,
+    cache: _FP8KVCacheView,
     slots: torch.Tensor,
     *,
     device: torch.device,

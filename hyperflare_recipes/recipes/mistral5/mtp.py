@@ -39,9 +39,9 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import dsa_indexer, qsa
-from b12x.attention.qsa import split_row_limit
+from b12x.attention.qsa import split_row_limit, write_fp8_block128_kv
 from b12x.moe import fused_moe
-from b12x.preparation import PreparationSession, compile_only_launches
+from b12x.preparation import PreparationSession, PreparedCall, compile_only_launches
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.embedding import PreparedEmbedding
@@ -60,7 +60,9 @@ from hyperflare_recipes.components.vocabulary import WidenedQuantizedProjection
 from hyperflare_recipes.components.weights import prepare_experts_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
+from ignition.preparation.tuning import declare
 
+from .attention import _fp8_kv_write_plan
 from .config import DSAConfig, Mistral5Config, MTPConfig
 from .dcp import (
     SLICE_ROWS,
@@ -82,7 +84,7 @@ from .localspark import (
     _write_local_ring_kv_kernel,
 )
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
-from .pool import SparseMQACacheView
+from .pool import KV_SCALE_BLOCK_SIZE, SparseMQACacheView, effective_mtp_dsa
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
 
 if TYPE_CHECKING:
@@ -715,36 +717,65 @@ def _pack_absorb_packed_kernel(
 
 @dataclass(frozen=True)
 class MTPPool:
-    """Paged BF16 KV cache and planar FP8 DSA index K cache for Mistral 5's MTP layer.
+    """Paged BF16 or block-128 FP8 KV cache and planar FP8 DSA index K cache for Mistral 5's MTP layer.
 
-    Mistral 5's MTP drafter uses ``fp8_kv_cache = false`` with a single replicated
-    KV head (``head_dim = 256``, ``page_size = 64``) and an FP8 DSA lightning
-    indexer (``head_dim = 128``, planar 132 bytes per token: 128 FP8 bytes
-    followed by a 4-byte FP32 upward power-of-two scale per 64-token page).
+    Mistral 5's MTP drafter uses a single replicated KV head (``head_dim = 256``,
+    ``page_size = 64``) and an FP8 DSA lightning indexer (``head_dim = 128``,
+    planar 132 bytes per token: 128 FP8 bytes followed by a 4-byte FP32 upward
+    power-of-two scale, 8,448 B per 64-token page). Total 64-token MTP draft
+    page storage defaults to 73,984 B (65,536 B BF16 KV + 8,448 B DSA index)
+    and supports opt-in block-128 E4M3FN KV with per-128 FP32 scales at
+    42,240 B/page (33,792 B FP8 KV + scales + 8,448 B DSA index).
     """
 
     key_cache: torch.Tensor
     value_cache: torch.Tensor
     index_k_cache: torch.Tensor
+    key_scales: torch.Tensor | None = None
+    value_scales: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if (
             self.key_cache.ndim != 4
             or self.value_cache.shape != self.key_cache.shape
-            or self.key_cache.dtype != torch.bfloat16
-            or self.value_cache.dtype != torch.bfloat16
+            or self.key_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or self.value_cache.dtype != self.key_cache.dtype
             or not self.key_cache.is_contiguous()
             or not self.value_cache.is_contiguous()
         ):
             raise ValueError(
-                "MTPPool requires contiguous BF16 key_cache and value_cache with shape "
-                "[num_pages, page_size, kv_heads, head_dim]"
+                "MTPPool requires contiguous BF16 or FP8 E4M3FN key_cache and value_cache "
+                "with shape [num_pages, page_size, kv_heads, head_dim]"
             )
-        num_pages, page_size, kv_heads, _head_dim = self.key_cache.shape
+        num_pages, page_size, kv_heads, head_dim = self.key_cache.shape
         if kv_heads != 1:
             raise ValueError(f"Mistral 5 MTP Sparse MQA requires kv_heads=1, got {kv_heads}")
         if page_size != MTP_PAGE_SIZE:
             raise ValueError(f"MTPPool requires page_size={MTP_PAGE_SIZE}, got {page_size}")
+        if (self.key_scales is None) != (self.value_scales is None):
+            raise ValueError("MTPPool key_scales and value_scales must be provided together")
+        if self.key_cache.dtype == torch.float8_e4m3fn:
+            if self.key_scales is None or self.value_scales is None:
+                raise ValueError("FP8 MTPPool requires contiguous float32 key_scales and value_scales")
+            if head_dim % KV_SCALE_BLOCK_SIZE != 0:
+                raise ValueError(
+                    f"FP8 MTPPool requires head_dim divisible by {KV_SCALE_BLOCK_SIZE}, got {head_dim}"
+                )
+            expected_scale_shape = (num_pages, page_size, kv_heads, head_dim // KV_SCALE_BLOCK_SIZE)
+            for scales, label in ((self.key_scales, "key_scales"), (self.value_scales, "value_scales")):
+                if (
+                    tuple(scales.shape) != expected_scale_shape
+                    or scales.dtype != torch.float32
+                    or not scales.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"MTPPool {label} must be contiguous float32 {expected_scale_shape}, "
+                        f"got {scales.dtype} {tuple(scales.shape)}"
+                    )
+                if scales.device != self.key_cache.device:
+                    raise ValueError("MTPPool tensors must reside on the same device")
+        elif self.key_scales is not None or self.value_scales is not None:
+            raise ValueError("BF16 MTPPool does not accept key_scales or value_scales")
         expected_idx_shape = (num_pages, page_size * MTP_INDEX_ROW_BYTES)
         if (
             tuple(self.index_k_cache.shape) != expected_idx_shape
@@ -758,6 +789,10 @@ class MTPPool:
         if self.key_cache.device != self.value_cache.device or self.key_cache.device != self.index_k_cache.device:
             raise ValueError("MTPPool tensors must reside on the same device")
 
+    @property
+    def fp8_kv_cache(self) -> bool:
+        return self.key_cache.dtype == torch.float8_e4m3fn
+
     @classmethod
     def bytes_per_page(
         cls,
@@ -766,11 +801,23 @@ class MTPPool:
         kv_heads: int = 1,
         page_size: int = MTP_PAGE_SIZE,
         index_head_dim: int = MTP_INDEX_HEAD_DIM,
+        fp8_kv_cache: bool = False,
     ) -> int:
         """Return total KV + DSA index bytes per physical page."""
-        kv_bytes = 2 * page_size * kv_heads * head_dim * 2
+        if type(fp8_kv_cache) is not bool:
+            raise TypeError(f"fp8_kv_cache must be a bool, got {fp8_kv_cache!r}")
+        if fp8_kv_cache:
+            if head_dim % KV_SCALE_BLOCK_SIZE != 0:
+                raise ValueError(
+                    f"FP8 MTPPool requires head_dim divisible by {KV_SCALE_BLOCK_SIZE}, got {head_dim}"
+                )
+            kv_bytes = 2 * page_size * kv_heads * head_dim
+            scale_bytes = 2 * page_size * kv_heads * (head_dim // KV_SCALE_BLOCK_SIZE) * 4
+        else:
+            kv_bytes = 2 * page_size * kv_heads * head_dim * 2
+            scale_bytes = 0
         idx_bytes = page_size * (index_head_dim + 4)
-        return kv_bytes + idx_bytes
+        return kv_bytes + scale_bytes + idx_bytes
 
     @classmethod
     def allocate(
@@ -781,15 +828,45 @@ class MTPPool:
         head_dim: int = 256,
         kv_heads: int = 1,
         page_size: int = MTP_PAGE_SIZE,
+        fp8_kv_cache: bool = False,
     ) -> MTPPool:
-        """Allocate zero-initialized paged BF16 KV and FP8 DSA index caches."""
+        """Allocate zero-initialized paged BF16 or block-128 FP8 KV and FP8 DSA index caches."""
         if type(num_pages) is not int or num_pages <= 0:
             raise ValueError(f"MTPPool requires positive integer num_pages, got {num_pages!r}")
+        if type(fp8_kv_cache) is not bool:
+            raise TypeError(f"fp8_kv_cache must be a bool, got {fp8_kv_cache!r}")
         dev = torch.device(device)
-        key_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
-        value_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+        if fp8_kv_cache:
+            if head_dim % KV_SCALE_BLOCK_SIZE != 0:
+                raise ValueError(
+                    f"FP8 MTPPool requires head_dim divisible by {KV_SCALE_BLOCK_SIZE}, got {head_dim}"
+                )
+            key_cache = torch.zeros(
+                (num_pages, page_size, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=dev
+            )
+            value_cache = torch.zeros(
+                (num_pages, page_size, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=dev
+            )
+            scale_groups = head_dim // KV_SCALE_BLOCK_SIZE
+            key_scales: torch.Tensor | None = torch.zeros(
+                (num_pages, page_size, kv_heads, scale_groups), dtype=torch.float32, device=dev
+            )
+            value_scales: torch.Tensor | None = torch.zeros(
+                (num_pages, page_size, kv_heads, scale_groups), dtype=torch.float32, device=dev
+            )
+        else:
+            key_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            value_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            key_scales = None
+            value_scales = None
         index_k_cache = torch.zeros((num_pages, page_size * MTP_INDEX_ROW_BYTES), dtype=torch.uint8, device=dev)
-        return cls(key_cache=key_cache, value_cache=value_cache, index_k_cache=index_k_cache)
+        return cls(
+            key_cache=key_cache,
+            value_cache=value_cache,
+            index_k_cache=index_k_cache,
+            key_scales=key_scales,
+            value_scales=value_scales,
+        )
 
     @classmethod
     def from_views(
@@ -797,9 +874,18 @@ class MTPPool:
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
         index_k_cache: torch.Tensor,
+        *,
+        key_scales: torch.Tensor | None = None,
+        value_scales: torch.Tensor | None = None,
     ) -> MTPPool:
         """Bind zero-copy MTP cache views owned by an external unified pool."""
-        return cls(key_cache=key_cache, value_cache=value_cache, index_k_cache=index_k_cache)
+        return cls(
+            key_cache=key_cache,
+            value_cache=value_cache,
+            index_k_cache=index_k_cache,
+            key_scales=key_scales,
+            value_scales=value_scales,
+        )
 
     @property
     def num_pages(self) -> int:
@@ -819,12 +905,21 @@ class MTPPool:
 
     @property
     def nbytes(self) -> int:
-        return self.key_cache.nbytes + self.value_cache.nbytes + self.index_k_cache.nbytes
+        scale_bytes = (
+            0
+            if self.key_scales is None or self.value_scales is None
+            else self.key_scales.nbytes + self.value_scales.nbytes
+        )
+        return self.key_cache.nbytes + self.value_cache.nbytes + scale_bytes + self.index_k_cache.nbytes
 
     def zero_(self) -> None:
-        """Clear all KV and DSA index cache pages in place."""
+        """Clear all KV, optional scale, and DSA index cache pages in place."""
         self.key_cache.zero_()
         self.value_cache.zero_()
+        if self.key_scales is not None:
+            self.key_scales.zero_()
+        if self.value_scales is not None:
+            self.value_scales.zero_()
         self.index_k_cache.zero_()
 
 
@@ -1086,13 +1181,32 @@ class _MTPCacheWriteLane:
         slot_mapping: torch.Tensor | None = None,
         buffers: _MTPCacheWriteBuffers | None = None,
     ) -> None:
+        is_local = isinstance(pool, LocalMTPPool)
+        if is_local:
+            if dsa_cfg.fp8_kv_cache:
+                raise ValueError(
+                    "_MTPCacheWriteLane does not support FP8 MTP KV caching with LocalMTPPool"
+                )
+            fp8_kv_cache = False
+        else:
+            if not isinstance(pool, MTPPool):
+                raise TypeError(
+                    f"_MTPCacheWriteLane requires MTPPool or LocalMTPPool, got {type(pool).__name__}"
+                )
+            if pool.fp8_kv_cache != dsa_cfg.fp8_kv_cache:
+                raise ValueError(
+                    f"_MTPCacheWriteLane pool fp8_kv_cache={pool.fp8_kv_cache} does not match "
+                    f"DSA config fp8_kv_cache={dsa_cfg.fp8_kv_cache}"
+                )
+            fp8_kv_cache = pool.fp8_kv_cache
         self.rows = rows
         self.config = config
         self.mtp_cfg = mtp_cfg
         self.dsa_cfg = dsa_cfg
         self.weights = weights
         self.pool = pool
-        self.is_local = isinstance(pool, LocalMTPPool)
+        self.is_local = is_local
+        self.fp8_kv_cache = fp8_kv_cache
         self.shard = shard
         self.all_reduce = all_reduce
         self._reduce_accepts_out = all_reduce is not None and _accepts_out_keyword(all_reduce)
@@ -1116,6 +1230,7 @@ class _MTPCacheWriteLane:
         self.head_dim = head_dim
         self.local_q_heads = local_q_heads
         self.q_size = q_size
+        self.kv_size = kv_size
         self.col_start = col_start
         self.col_end = col_end
         self.apply_megatron_norm = mtp_cfg.norm_strategy == "megatron"
@@ -1276,6 +1391,7 @@ class _MTPCacheWriteLane:
                 (rows, 1, 1),
                 **self._write_local_ring_opts,
             ).compiled
+            self._write_kv_opts = None
             self._write_kv_prog = None
             self._dsa_k_prog = None
         else:
@@ -1284,26 +1400,42 @@ class _MTPCacheWriteLane:
             assert weights.attention.indexer is not None
             assert self._index_k_fp8 is not None and self._index_k_f32 is not None
             total_slots = int(pool.num_pages * MTP_PAGE_SIZE)
-            self._write_kv_opts = dict(
-                Q_SIZE=q_size,
-                HEAD_DIM=head_dim,
-                PAGE_SIZE=MTP_PAGE_SIZE,
-                BLOCK_D=head_block,
-                num_warps=4,
-            )
-            self._write_kv_prog = prepare_triton(
-                _write_bf16_kv_kernel,
-                (
-                    self.qkv,
-                    self.slot_mapping,
-                    pool.key_cache,
-                    pool.value_cache,
-                    self.qkv.stride(0),
-                    total_slots,
-                ),
-                (rows, 1, 1),
-                **self._write_kv_opts,
-            ).compiled
+            if self.fp8_kv_cache:
+                self._write_kv_opts = None
+                self._write_kv_prog = None
+                k_view = self.qkv[:, q_size : q_size + kv_size].view(rows, 1, head_dim)
+                v_view = self.qkv[:, q_size + kv_size :].view(rows, 1, head_dim)
+                fp8_kv_plan = _fp8_kv_write_plan(k_view, v_view, pool, self.slot_mapping, device=device)
+                declare(
+                    session,
+                    (
+                        fp8_kv_plan.request(
+                            name=f"{name}.fp8_kv_write",
+                            prepare_call=lambda _st: PreparedCall(run=lambda: None, output=pool.key_cache),
+                        ),
+                    ),
+                )
+            else:
+                self._write_kv_opts = dict(
+                    Q_SIZE=q_size,
+                    HEAD_DIM=head_dim,
+                    PAGE_SIZE=MTP_PAGE_SIZE,
+                    BLOCK_D=head_block,
+                    num_warps=4,
+                )
+                self._write_kv_prog = prepare_triton(
+                    _write_bf16_kv_kernel,
+                    (
+                        self.qkv,
+                        self.slot_mapping,
+                        pool.key_cache,
+                        pool.value_cache,
+                        self.qkv.stride(0),
+                        total_slots,
+                    ),
+                    (rows, 1, 1),
+                    **self._write_kv_opts,
+                ).compiled
 
             self._dsa_k_opts = dict(
                 INDEX_DIM=idx_dim,
@@ -1347,6 +1479,15 @@ class _MTPCacheWriteLane:
                 raise ValueError(
                     f"rebind_pool window_size {pool.window_size} != prepared window_size {self.pool.window_size}"
                 )
+        else:
+            assert isinstance(pool, MTPPool)
+            if pool.fp8_kv_cache != self.fp8_kv_cache:
+                raise ValueError(
+                    f"Cannot rebind MTP lane prepared for fp8_kv_cache={self.fp8_kv_cache} "
+                    f"to a pool with fp8_kv_cache={pool.fp8_kv_cache}"
+                )
+            if pool.head_dim != self.head_dim:
+                raise ValueError("Replacement MTPPool must match lane head_dim")
         self.pool = pool
         if isinstance(pool, MTPPool):
             self._index_k_fp8 = pool.index_k_cache.view(torch.float8_e4m3fn)
@@ -1427,7 +1568,7 @@ class _MTPCacheWriteLane:
             **self._rms_dim_opts,
         )
 
-        # QKV projection and KV cache write.
+        # QKV projection and KV cache write (local ring, paged BF16, or paged block-128 FP8).
         self.qkv_proj(self.normed)
         if self.is_local:
             assert isinstance(self.pool, LocalMTPPool)
@@ -1450,24 +1591,43 @@ class _MTPCacheWriteLane:
             )
             return
 
+        self._write_paged_kv_and_index_k()
+
+    def _write_paged_kv_and_index_k(self) -> None:
+        """Write projected KV and the DSA index key to the same paged slots."""
         assert isinstance(self.pool, MTPPool)
         assert self.slot_mapping is not None and self.kw_idx is not None and self.idx_wk_weights is not None
         assert self._index_k_fp8 is not None and self._index_k_f32 is not None
         total_slots = int(self.pool.num_pages * MTP_PAGE_SIZE)
-        launch_triton(
-            _write_bf16_kv_kernel,
-            self._write_kv_prog,
-            (
-                self.qkv,
-                self.slot_mapping,
+        if self.fp8_kv_cache:
+            assert self.pool.key_scales is not None and self.pool.value_scales is not None
+            k_view = self.qkv[:, self.q_size : self.q_size + self.kv_size].view(self.rows, 1, self.head_dim)
+            v_view = self.qkv[:, self.q_size + self.kv_size :].view(self.rows, 1, self.head_dim)
+            write_fp8_block128_kv(
+                k_view,
+                v_view,
                 self.pool.key_cache,
                 self.pool.value_cache,
-                self.qkv.stride(0),
-                total_slots,
-            ),
-            (self.rows, 1, 1),
-            **self._write_kv_opts,
-        )
+                self.pool.key_scales,
+                self.pool.value_scales,
+                self.slot_mapping,
+            )
+        else:
+            assert self._write_kv_opts is not None
+            launch_triton(
+                _write_bf16_kv_kernel,
+                self._write_kv_prog,
+                (
+                    self.qkv,
+                    self.slot_mapping,
+                    self.pool.key_cache,
+                    self.pool.value_cache,
+                    self.qkv.stride(0),
+                    total_slots,
+                ),
+                (self.rows, 1, 1),
+                **self._write_kv_opts,
+            )
 
         # Indexer K + weights projection and planar FP8 index K write.
         self.idx_wk_weights(self.normed)
@@ -1969,6 +2129,12 @@ class _MTPLane(_MTPCacheWriteLane):
                 **self._local_mqa_opts,
             ).compiled
         else:
+            key_scales = value_scales = None
+            if getattr(self, "fp8_kv_cache", False):
+                assert isinstance(pool, MTPPool)
+                assert pool.key_scales is not None and pool.value_scales is not None
+                key_scales = pool.key_scales
+                value_scales = pool.value_scales
             assert self.metadata is not None
             assert self.q_idx_fp8 is not None and self.query_weights is not None and self.selected_positions is not None
             assert self.q_contig is not None
@@ -1997,7 +2163,7 @@ class _MTPLane(_MTPCacheWriteLane):
             )
 
             if context is None:
-                # Precompile BF16 QSA sparse MQA kernels into frozen raw carriers.
+                # Precompile QSA sparse MQA kernels (BF16 or block-128 FP8) into frozen raw carriers.
                 with compile_only_launches():
                     self._qsa_programs = qsa.compile_sparse_paged_gqa(
                         query=self.q_contig,
@@ -2006,6 +2172,8 @@ class _MTPLane(_MTPCacheWriteLane):
                         request_ids=self.metadata.request_ids,
                         selected_positions=self.selected_positions,
                         direct_kv_warps=self.direct_kv_warps,
+                        key_scales=key_scales,
+                        value_scales=value_scales,
                     )
             else:
                 assert self.selected_scores is not None
@@ -2048,6 +2216,8 @@ class _MTPLane(_MTPCacheWriteLane):
                                 selected_positions=self.selected_positions[start:end],
                                 direct_kv_warps=self.direct_kv_warps,
                                 return_lse=True,
+                                key_scales=key_scales,
+                                value_scales=value_scales,
                             )
                     remote_kwargs = (
                         {}
@@ -2444,42 +2614,7 @@ class _MTPLane(_MTPCacheWriteLane):
             # 3. QKV projection and (when paged + GlobalKVTap) KV + DSA index-K writes.
             self.qkv_proj(self.normed)
             if not self.is_local:
-                assert isinstance(self.pool, MTPPool) and self.metadata is not None
-                assert self.weights.attention.indexer is not None
-                assert self.slot_mapping is not None and self.kw_idx is not None and self.idx_wk_weights is not None
-                assert self._index_k_fp8 is not None and self._index_k_f32 is not None
-                total_slots = int(self.pool.num_pages * MTP_PAGE_SIZE)
-                launch_triton(
-                    _write_bf16_kv_kernel,
-                    self._write_kv_prog,
-                    (
-                        self.qkv,
-                        self.slot_mapping,
-                        self.pool.key_cache,
-                        self.pool.value_cache,
-                        self.qkv.stride(0),
-                        total_slots,
-                    ),
-                    (self.rows, 1, 1),
-                    **self._write_kv_opts,
-                )
-                self.idx_wk_weights(self.normed)
-                launch_triton(
-                    _dsa_k_norm_quant_write_kernel,
-                    self._dsa_k_prog,
-                    (
-                        self.kw_idx,
-                        self.weights.attention.indexer.k_norm_weight,
-                        self.weights.attention.indexer.k_norm_bias,
-                        self.slot_mapping,
-                        self._index_k_fp8,
-                        self._index_k_f32,
-                        self.kw_idx.stride(0),
-                        total_slots,
-                    ),
-                    (self.rows, 1, 1),
-                    **self._dsa_k_opts,
-                )
+                self._write_paged_kv_and_index_k()
 
         if self.is_local:
             assert isinstance(self.pool, LocalMTPPool)
@@ -2587,6 +2722,12 @@ class _MTPLane(_MTPCacheWriteLane):
                 self._extract_q_grid,
                 **self._extract_q_opts,
             )
+            key_scales = value_scales = None
+            if getattr(self, "fp8_kv_cache", False):
+                assert isinstance(self.pool, MTPPool)
+                assert self.pool.key_scales is not None and self.pool.value_scales is not None
+                key_scales = self.pool.key_scales
+                value_scales = self.pool.value_scales
             if self.context is None:
                 qsa.launch_sparse_paged_gqa(
                     query=self.q_contig,
@@ -2603,6 +2744,8 @@ class _MTPLane(_MTPCacheWriteLane):
                     block_n=16,
                     splits=self.splits,
                     direct_kv_warps=self.direct_kv_warps,
+                    key_scales=key_scales,
+                    value_scales=value_scales,
                     _prepared=self._qsa_programs,
                 )
             else:
@@ -2644,6 +2787,8 @@ class _MTPLane(_MTPCacheWriteLane):
                         block_n=16,
                         splits=slice_splits,
                         direct_kv_warps=self.direct_kv_warps,
+                        key_scales=key_scales,
+                        value_scales=value_scales,
                         _prepared=qsa_progs,
                     )
                     combine(self.attn_partial_out[:count], self.attn_lse[:count])
@@ -2779,6 +2924,7 @@ class PreparedMistral5MTP:
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
         context: ContextParallel | None = None,
+        mtp_fp8_kv_cache: bool | None = None,
     ) -> None:
         if config.mtp is None:
             raise ValueError("Mistral5Config does not declare an MTP drafter")
@@ -2791,12 +2937,27 @@ class PreparedMistral5MTP:
             not isinstance(weights.ffn, LatentMoEWeights) or weights.ffn.shortcut_norm is None
         ):
             raise ValueError("PreparedMistral5MTP with shortcut_moe=True requires shortcut_norm weights")
-        dsa_cfg = mtp_cfg.dsa if mtp_cfg.dsa is not None else config.dsa
-        if dsa_cfg.fp8_kv_cache:
-            raise ValueError("PreparedMistral5MTP requires fp8_kv_cache=False (BF16 KV cache)")
         if not isinstance(weights.ffn, LatentMoEWeights):
             raise TypeError("PreparedMistral5MTP requires LatentMoEWeights")
         self.is_local = isinstance(pool, LocalMTPPool)
+        if self.is_local:
+            if mtp_fp8_kv_cache is True:
+                raise ValueError("PreparedMistral5MTP with LocalMTPPool does not support mtp_fp8_kv_cache=True")
+            dsa_cfg = effective_mtp_dsa(config, mtp_fp8_kv_cache=False)
+        else:
+            if not isinstance(pool, MTPPool):
+                raise TypeError(f"PreparedMistral5MTP requires MTPPool or LocalMTPPool, got {type(pool).__name__}")
+            dsa_cfg = effective_mtp_dsa(config, mtp_fp8_kv_cache=mtp_fp8_kv_cache)
+            if pool.fp8_kv_cache != dsa_cfg.fp8_kv_cache:
+                raise ValueError(
+                    f"PreparedMistral5MTP pool fp8_kv_cache={pool.fp8_kv_cache} does not match "
+                    f"resolved MTP DSA fp8_kv_cache={dsa_cfg.fp8_kv_cache}"
+                )
+            if pool.head_dim != config.head_dim:
+                raise ValueError(
+                    f"PreparedMistral5MTP pool head_dim={pool.head_dim} does not match "
+                    f"config head_dim={config.head_dim}"
+                )
         if not self.is_local and weights.attention.indexer is None:
             raise ValueError("PreparedMistral5MTP requires DSA indexer weights when not using LocalMTPPool")
         if weights.global_kv_tap is not None:
@@ -3094,6 +3255,15 @@ class PreparedMistral5MTP:
                 raise ValueError(
                     f"rebind_pool window_size {pool.window_size} != prepared window_size {self.pool.window_size}"
                 )
+        else:
+            assert isinstance(pool, MTPPool) and isinstance(self.pool, MTPPool)
+            if pool.fp8_kv_cache != self.pool.fp8_kv_cache:
+                raise ValueError(
+                    f"Cannot rebind PreparedMistral5MTP prepared for fp8_kv_cache={self.pool.fp8_kv_cache} "
+                    f"to a pool with fp8_kv_cache={pool.fp8_kv_cache}"
+                )
+            if pool.head_dim != self.pool.head_dim:
+                raise ValueError("Replacement MTPPool must match prepared head_dim")
         self.pool = pool
         for lane in self._decode_lanes.values():
             lane.rebind_pool(pool)

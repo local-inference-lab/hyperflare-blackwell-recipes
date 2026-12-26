@@ -746,6 +746,15 @@
     `flare run` serving; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
 
+[ ] Qualify Mistral 5 opt-in block-128 FP8 MTP KV caching (`--mtp-kv-cache fp8`)
+    through full `ignition export` and native `flare run` serving on
+    `nemochonk-nano` and `nemochonk-flash` (measuring multi-GPU serving
+    throughput, KV-page headroom, speculative acceptance length, and
+    `GlobalKVTap` `--mtp-overlay` compatibility). CPU regression tests and
+    committed `FLARE_RUN_CUDA_TESTS=1` single-GPU SM120 QSA, CUDA Graph, and
+    shifted snapshot/restore parity checks pass; see `docs/models/mistral.md`.
+    Close once exported-core serving and acceptance checks pass on SM120.
+
 [ ] Qualify Mistral 5 LocalSpark MTP (`--mtp-overlay` and `--mtp-local-window`)
     across remaining topologies and public-checkpoint-only configurations:
     single-host SM120 TP1 and TP4 (`--no-context-parallel` for `GlobalKVTap`)

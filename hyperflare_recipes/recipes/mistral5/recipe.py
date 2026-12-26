@@ -53,6 +53,12 @@ _NANO_GRAPH_BYTES = 4 << 30
 # Logical 64-token page bytes: 8 Sparse MQA FP8 KV + scale + DSA index planes (+ MTP BF16 KV + index when speculating).
 _NANO_PLAIN_PAGE_BYTES = 337_920
 _NANO_SPECULATIVE_PAGE_BYTES = 411_904
+# One 64-token physical MTP draft page: BF16 KV + DSA index (73,984 B) vs block-128 FP8 KV + FP32 scales + DSA index (42,240 B).
+_MTP_BF16_PAGE_BYTES = 73_984
+_MTP_FP8_PAGE_BYTES = 42_240
+_MTP_FP8_PAGE_SAVINGS = _MTP_BF16_PAGE_BYTES - _MTP_FP8_PAGE_BYTES
+# Continuation rows store two shifted trailing MTP draft pages (both 256-byte aligned in BF16 and FP8).
+_MTP_FP8_STATE_ROW_SAVINGS = 2 * _MTP_FP8_PAGE_SAVINGS
 _VOCAB_SIZE = 262_144
 _NANO_HIDDEN_SIZE = 3_072
 _FLASH_HIDDEN_SIZE = 5_632
@@ -525,6 +531,78 @@ class LocalSparkParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class MTPKVQuantizationParameters(ParameterGroup):
+    """Optional block-128 FP8 KV cache precision for Mistral 5's MTP drafter."""
+
+    manifest_prefix: ClassVar[str | None] = "speculation"
+    dict_section: ClassVar[str | None] = "speculation"
+    default_group: ClassVar[str | None] = "advanced options"
+
+    mtp_kv_cache: str | None = param(
+        None,
+        flag="--mtp-kv-cache",
+        choices=("bf16", "fp8"),
+        scope=ParameterScope.DEPLOYMENT,
+        requires_speculation=True,
+        default_label="checkpoint precision",
+        help=(
+            "KV cache precision for the Mistral 5 MTP drafter while keeping target Sparse MQA and GDP "
+            "state unchanged; 'fp8' stores block-128 E4M3FN keys and values with FP32 scales, reducing "
+            "each 64-token MTP draft page from 73,984 B to 42,240 B (-42.9% draft page bytes; "
+            "-7.71% Nano / -5.46% Flash total speculative page bytes)"
+        ),
+        status_label=lambda v: f"MTP KV {v.upper()}" if v else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        if self.mtp_kv_cache is None:
+            return
+        if self.mtp_kv_cache not in ("bf16", "fp8"):
+            raise UsageError(f"--mtp-kv-cache {self.mtp_kv_cache}: {context.alias} supports bf16 or fp8")
+        spec = None if context.root is None else context.root.speculation
+        if spec is None or spec.draft_tokens < 1:
+            raise UsageError("--mtp-kv-cache requires positive learned draft depth")
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        if context.root is None or context.root.speculation is None:
+            return []
+        return super().manifest_parameters(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if context.root is None or context.root.speculation is None or context.root.speculation.draft_tokens < 1:
+            return []
+        return super().reproduction_args(context)
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        if context is not None and context.root is not None and context.root.speculation is None:
+            return {}
+        if self.mtp_kv_cache is None:
+            return {}
+        return {"speculation": {"mtp_kv_cache": self.mtp_kv_cache}}
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        # Declared Mistral 5 checkpoint ranks budget BF16 MTP draft pages (73,984 B/page).
+        # Only an explicit FP8 draft KV selection deducts the block-128 page and continuation savings.
+        if self.mtp_kv_cache != "fp8":
+            return costs
+        has_mtp = context.root is None or (
+            context.root.speculation is not None and context.root.speculation.draft_tokens > 0
+        )
+        has_local_window = (
+            context.root is not None
+            and getattr(getattr(context.root, "localspark", None), "mtp_local_window", None) is not None
+        )
+        if not has_mtp or has_local_window:
+            return costs
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes - _MTP_FP8_STATE_ROW_SAVINGS,
+            page_bytes=costs.page_bytes - _MTP_FP8_PAGE_SAVINGS,
+        )
+
+
+@dataclass(frozen=True)
 class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
     """Checkpoint-aware tiered MoE offload weight budgeting for Mistral 5 Nano and Flash."""
 
@@ -631,6 +709,7 @@ class Mistral5Parameters(RecipeParameters):
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    mtp_kv_cache: MTPKVQuantizationParameters = MTPKVQuantizationParameters()
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -737,6 +816,14 @@ class Mistral5Parameters(RecipeParameters):
                 and _overlay_has_global_kv_tap(self.localspark.mtp_overlay)
             ):
                 raise UsageError("--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap")
+        if (
+            self.mtp_kv_cache.mtp_kv_cache == "fp8"
+            and self.localspark.mtp_local_window is not None
+        ):
+            raise UsageError(
+                "--mtp-kv-cache fp8 cannot accompany --mtp-local-window "
+                "(local-window MTP uses a BF16 continuation ring buffer without paged MTP KV)"
+            )
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)
@@ -944,6 +1031,7 @@ __all__ = [
     "GDPQuantizationParameters",
     "LMHeadQuantizationParameters",
     "LocalSparkParameters",
+    "MTPKVQuantizationParameters",
     "Mistral5Parameters",
     "RECIPE",
     "prepare",

@@ -140,7 +140,7 @@ from .mixed import (
     PreparedMixedW1Round,
 )
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
-from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
+from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, effective_mtp_dsa, page_bytes
 from .recipe import (
     RECIPE,
     Mistral5Parameters,
@@ -523,6 +523,16 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.expert_scale_compression.encoding
 
     @property
+    def mtp_kv_cache(self) -> str | None:
+        return self.parameters.mtp_kv_cache.mtp_kv_cache
+
+    @property
+    def mtp_fp8_kv_cache(self) -> bool | None:
+        if self.mtp_kv_cache is None:
+            return None
+        return self.mtp_kv_cache == "fp8"
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -711,6 +721,17 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("--mixed-prefill cannot accompany --mtp-local-window")
             if self.mtp_overlay is not None and _overlay_has_global_kv_tap(self.mtp_overlay):
                 raise ValueError("--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap")
+        if self.mtp_kv_cache not in (None, "bf16", "fp8"):
+            raise ValueError(
+                f"mtp_kv_cache must be None, 'bf16', or 'fp8', got {self.mtp_kv_cache!r}"
+            )
+        if self.mtp_kv_cache is not None and not self.mtp:
+            raise ValueError("--mtp-kv-cache requires enabled MTP speculation with positive draft depth")
+        if self.mtp_kv_cache == "fp8" and self.mtp_local_window is not None:
+            raise ValueError(
+                "--mtp-kv-cache fp8 cannot accompany --mtp-local-window "
+                "(local-window MTP uses a BF16 continuation ring buffer without paged MTP KV)"
+            )
         if self.mtp and max(self.speculative_widths) > 8:
             raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
@@ -1707,6 +1728,8 @@ class _SpeculativeContext:
                 mtp_view.key_cache,
                 mtp_view.value_cache,
                 mtp_view.index_k_cache,
+                key_scales=mtp_view.key_scales,
+                value_scales=mtp_view.value_scales,
             )
         decode_caps = tuple(sorted(set(decode_batch_capacities)))
         absorb_caps = tuple(sorted(set(absorb_capacities)))
@@ -1768,6 +1791,7 @@ class _SpeculativeContext:
             prefill_compute_logits=False,
             name="mistral5.mtp",
             context=None if self.mtp_local_window is not None else context,
+            mtp_fp8_kv_cache=None if self.mtp_local_window is not None else pool.mtp_fp8_kv_cache,
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
@@ -2777,6 +2801,7 @@ def _preparation_identities(
     steering_sidecar_sha256: str | None = None,
     tiered_identity: dict[str, str] | None = None,
     has_global_kv_tap: bool | None = None,
+    default_mtp_fp8_kv_cache: bool | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
     tuning_payload: dict[str, object] = {
@@ -2802,6 +2827,22 @@ def _preparation_identities(
         forward_namespace["gdp_quantization"] = config.gdp_quantization
     if config.packed_prefill:
         forward_namespace["packed_prefill"] = True
+    if default_mtp_fp8_kv_cache is not None:
+        default_fp8 = bool(default_mtp_fp8_kv_cache)
+    else:
+        mtp_params = params.get("mtp")
+        mtp_dsa = mtp_params.get("dsa") if isinstance(mtp_params, dict) else None
+        target_dsa = params.get("dsa")
+        if isinstance(mtp_dsa, dict):
+            default_fp8 = bool(mtp_dsa.get("fp8_kv_cache", True))
+        elif isinstance(target_dsa, dict):
+            default_fp8 = bool(target_dsa.get("fp8_kv_cache", True))
+        else:
+            default_fp8 = False
+    effective_fp8 = default_fp8 if config.mtp_fp8_kv_cache is None else config.mtp_fp8_kv_cache
+    if config.mtp_local_window is None and config.mtp_kv_cache is not None and effective_fp8 != default_fp8:
+        tuning_payload["mtp_kv_cache"] = config.mtp_kv_cache
+        forward_namespace["mtp_kv_cache"] = config.mtp_kv_cache
     if steering_sidecar_sha256 is not None:
         forward_namespace["steering_sidecar_sha256"] = steering_sidecar_sha256
     if tiered_identity:
@@ -3150,8 +3191,14 @@ def _prepare_rank_body(
             mtp_trailing_pages=has_paged_mtp,
             include_donor_indices=has_global_kv_tap,
             mtp_local_window=config.mtp_local_window,
+            mtp_fp8_kv_cache=config.mtp_fp8_kv_cache if has_paged_mtp else None,
         )
-        bytes_per_page = page_bytes(model_cfg, shard, include_mtp=has_paged_mtp)
+        bytes_per_page = page_bytes(
+            model_cfg,
+            shard,
+            include_mtp=has_paged_mtp,
+            mtp_fp8_kv_cache=config.mtp_fp8_kv_cache if has_paged_mtp else None,
+        )
         snapshots = 1 if core_storage is not None else max(1, layout.snapshot_capacity(config.snapshot_budget_bytes))
         slots = config.request_capacity
         state_rows = snapshots + slots
@@ -3174,6 +3221,7 @@ def _prepare_rank_body(
             page_tokens=config.page_tokens,
             include_donor_indices=has_global_kv_tap,
             mtp_local_window=config.mtp_local_window,
+            mtp_fp8_kv_cache=config.mtp_fp8_kv_cache if has_paged_mtp else None,
             storage=core_storage,
             maximum_pages=max_cache_pages,
             maximum_rows=max_state_rows,
@@ -3281,6 +3329,9 @@ def _prepare_rank_body(
             steering_sidecar_sha256=None if weights.steering is None else weights.steering.sha256.hex(),
             tiered_identity=tiered.identity_fields(),
             has_global_kv_tap=has_global_kv_tap,
+            default_mtp_fp8_kv_cache=(
+                effective_mtp_dsa(model_cfg).fp8_kv_cache if model_cfg.mtp is not None else None
+            ),
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,

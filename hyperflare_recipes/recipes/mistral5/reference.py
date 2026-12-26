@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import DSAConfig, FusedBlockSpec, GDPConfig, Mistral5Config, MoEConfig
+from .pool import effective_mtp_dsa
 
 _FP4_E2M1_TABLE = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -697,6 +698,7 @@ def mtp_layer_ref(
     *,
     topk_override: int | None = None,
     quantize_activation: bool = True,
+    mtp_fp8_kv_cache: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure PyTorch reference for Mistral 5's 1-layer single-residual MTP drafter.
 
@@ -720,7 +722,7 @@ def mtp_layer_ref(
     )
 
     residual = x
-    mtp_dsa = mtp.dsa if mtp.dsa is not None else config.dsa
+    mtp_dsa = effective_mtp_dsa(config, mtp_fp8_kv_cache=mtp_fp8_kv_cache)
     topk_out: torch.Tensor | None = None
     for layer_idx in range(mtp.n_layers):
         prefix = f"mtp_layers.{layer_idx}."

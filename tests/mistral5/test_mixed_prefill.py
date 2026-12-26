@@ -432,6 +432,7 @@ def test_mixed_contract_signatures_text_only_and_native_helios_validation(
         backing=torch.zeros((state_rows, layout.row_bytes), dtype=torch.uint8),
         memory_capacity=torch.tensor([state_rows, pages], dtype=torch.int64),
         pages=pool_pages,
+        mtp_uses_fp8_kv=include_mtp and "mtp.key_scales" in pool_pages,
     )
     mask_words = (frontend.VOCABULARY + 31) // 32
     completion_cap = 4 if include_mtp else 1
