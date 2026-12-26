@@ -523,6 +523,10 @@ class Glm54Parameters(RecipeParameters):
             if "--draft-projection-quantization" in context.explicit_flags:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
         if _is_native_mxfp8_checkpoint(context.checkpoint):
+            if "--draft-expert-quantization" in context.explicit_flags:
+                raise UsageError(
+                    f"{context.alias}: --draft-expert-quantization is not supported for native MXFP8 checkpoints"
+                )
             if self.tiered_moe_offload.enabled:
                 raise UsageError(
                     f"{context.alias}: tiered MoE offloading is not yet supported for MXFP8 routed experts"
@@ -702,14 +706,19 @@ class Glm54Parameters(RecipeParameters):
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         args = super().reproduction_args(context)
+        omitted: set[str] = set()
         if self.speculation is None or self.speculation.draft_tokens < 1:
+            omitted.update(("--draft-expert-quantization", "--draft-projection-quantization"))
+        elif _is_native_mxfp8_checkpoint(context.checkpoint):
+            omitted.add("--draft-expert-quantization")
+        if omitted:
             filtered: list[str] = []
             skip_next = False
             for arg in args:
                 if skip_next:
                     skip_next = False
                     continue
-                if arg in ("--draft-expert-quantization", "--draft-projection-quantization"):
+                if arg in omitted:
                     skip_next = True
                     continue
                 filtered.append(arg)
@@ -771,6 +780,13 @@ def prepare(
         kernel_cache=kernel_cache,
         retain_graphs=retain_graphs,
     )
+    if (
+        _is_native_mxfp8_checkpoint(plan.checkpoint)
+        and prep_kwargs["parameters"].draft_expert_quantization is not None
+    ):
+        prep_kwargs["parameters"] = replace(
+            prep_kwargs["parameters"], draft_expert_quantization=None
+        )
     if plan.parameters.tiered_moe_offload.enabled:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 

@@ -1021,6 +1021,20 @@ def test_glm54_mxfp8_registration_inspect_replacement_and_planner(tmp_path):
     assert "speculation.draft_expert_quantization" not in mxfp8_manifest_keys
     assert "speculation.draft_projection_quantization" in mxfp8_manifest_keys
 
+    # reproduction_args omits --draft-expert-quantization on native MXFP8 checkpoints while retaining it on NVFP4,
+    # and validate() rejects an explicitly passed --draft-expert-quantization flag on native MXFP8.
+    bf16_draft_params = replace(RECIPE.parameters, draft_expert_quantization="bf16")
+    assert "--draft-expert-quantization" in bf16_draft_params.reproduction_args(nvfp4_ctx)
+    assert "--draft-expert-quantization" not in bf16_draft_params.reproduction_args(mxfp8_ctx)
+    for explicit_params in (RECIPE.parameters, bf16_draft_params):
+        explicit_mxfp8_ctx = ParameterContext(
+            checkpoint=ckpt,
+            world_size=8,
+            explicit_flags=frozenset({"--draft-expert-quantization"}),
+        )
+        with pytest.raises(UsageError, match="--draft-expert-quantization is not supported for native MXFP8"):
+            explicit_params.validate(explicit_mxfp8_ctx)
+
     # Local config-only directory inspection classifies quant_method="mxfp8" as native MXFP8 and
     # sets stored/device/draft bytes to the native MXFP8 reference sizes instead of NVFP4's 466 GB.
     (tmp_path / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
