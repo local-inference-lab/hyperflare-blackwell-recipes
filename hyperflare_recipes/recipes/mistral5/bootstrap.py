@@ -93,6 +93,7 @@ from ignition.components.sampling import (
 from ignition.components.state import gather_rows, save_hidden
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
@@ -162,7 +163,12 @@ from .vision import (
     build_pixtral_rotary_cache,
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
-from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+from .weights import (
+    Mistral5Weights,
+    annotate_mistral5_weights,
+    inspect_mistral5_checkpoint,
+    validate_checkpoint_inventory,
+)
 
 if TYPE_CHECKING:
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
@@ -4205,6 +4211,12 @@ def _prepare_rank_body(
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
+    annotate_mistral5_weights(
+        weights,
+        vision=vision_weights,
+        lcm_shards=core_snapshot.current_lcm_shards(),
+        shares_resident_slabs=bool(tiered is not None and tiered.shares_resident_slabs),
+    )
     rebuild_weights = declare_weights(
         weight_roots,
         components=weight_components,

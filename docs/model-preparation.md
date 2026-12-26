@@ -176,7 +176,12 @@ alongside universal `ignition` flags (`--max-concurrency`,
   sharing automatically packs 2-tensor logical FP4 expert atoms while keeping
   per-TP CSF scales resident. `mistral5` explicitly rejects combining
   `--expert-scale-compression csf` with `--enable-offload` or
-  `--offload-extents-dir`.
+  `--offload-extents-dir`. Multi-TP `mistral5` exports (`--tp N1,N2,...`)
+  annotate text, MTP, Pixtral vision, and resident W4A8 QMMA routed-expert
+  tensors with LCM weight-partition descriptors (leaving packed routed-expert
+  buffers `Opaque` when resident slab sharing is active through
+  `--enable-offload` or `--offload-extents-dir`, or when
+  `--expert-scale-compression csf` is enabled).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

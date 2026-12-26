@@ -1112,3 +1112,14 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+[ ] Qualify Mistral 5 LCM weight-partition annotations (`annotate_mistral5_weights`
+    and `annotate_pixtral_vision_weights` in `hyperflare_recipes/recipes/mistral5/`)
+    through isolated `origin/main` unified `ignition export --tp 1,2 --fail-on-divergence`
+    and `--tp 1,2,4 --fail-on-divergence` plus live `flare run --verify-weights` serving
+    on discrete SM120 and SM103 hardware (and isolated SM121 `origin/main`). CPU
+    byte-exact partition tests pass on `origin/main`, and a combined-stack 2x DGX Spark
+    (SM121) unified `TP=1 + TP=2` export (`gb10-tp1+tp2-202612240758`) plus live `flare run`
+    verification passed with 0 divergences (`57.80 GiB` vs `112.52 GiB` unannotated).
+    Close once isolated `origin/main` and SM120/SM103/TP=4 unified exports and live
+    serving checks pass without divergence or regression.

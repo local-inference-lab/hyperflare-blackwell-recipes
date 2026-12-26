@@ -299,6 +299,7 @@ jobs:
             tests/recipes/test_ergo_sm103.py \
             tests/recipes/test_replicated_kv_contracts.py \
             tests/mistral5/ \
+            tests/recipes/test_mistral5_lcm_partitions.py \
             tests/recipes/test_dots_ocr.py \
             tests/recipes/test_qwen38_binding_finalization.py \
             tests/recipes/test_qwen38_moe.py \

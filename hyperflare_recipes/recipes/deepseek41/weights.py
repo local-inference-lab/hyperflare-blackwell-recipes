@@ -4,8 +4,7 @@
 
 """Native FP8/MXFP4 checkpoint transfers and tensor-parallel partitions."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, replace
 from functools import partial
 import sys
 
@@ -26,15 +25,18 @@ from ignition.preparation.persistent import active_core_storage, persistent_copy
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
 from .steering import SteeringSidecar
+from hyperflare_recipes.components.lcm_partitions import (
+    annotate_mxfp8_dim0 as _annotate_mxfp8_dim0,
+    annotate_mxfp8_dim1 as _annotate_mxfp8_dim1,
+    annotate_tree as _annotate_tree,
+    partition_2d as _partition_2d,
+    partition_contiguous_bytes as _partition_contiguous_bytes,
+)
 from ignition.preparation.rebuild_manifest import (
-    CONTAINER_FIELDS,
     Opaque,
-    PartitionPart,
-    Partitioned,
     Replicated,
     annotate_partition,
     partition_dim0,
-    partition_dim1,
     weight_container,
 )
 
@@ -914,130 +916,6 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return LayerWeights(result, routed, residual, engram)
 
 
-def _annotate_tree(value, spec, *, seen=None) -> None:
-    """Attach ``spec`` to every ``torch.Tensor`` reachable through declared weight containers."""
-    if isinstance(value, torch.Tensor):
-        annotate_partition(value, spec)
-        return
-    if value is None:
-        return
-    if seen is None:
-        seen = set()
-    obj_id = id(value)
-    if obj_id in seen:
-        return
-    seen.add(obj_id)
-    type_key = f"{type(value).__module__}.{type(value).__qualname__}"
-    if type_key in CONTAINER_FIELDS:
-        children = (getattr(value, name) for name in CONTAINER_FIELDS[type_key])
-    elif isinstance(value, Mapping):
-        children = (child for key, child in value.items() if isinstance(key, (str, int)))
-    elif isinstance(value, (tuple, list)):
-        children = iter(value)
-    elif isinstance(value, torch.nn.Module):
-        children = (
-            *(value._parameters.values()),
-            *(value._buffers.values()),
-            *(value._modules.values()),
-        )
-    elif is_dataclass(value) and not isinstance(value, type):
-        children = (getattr(value, f.name) for f in fields(value))
-    else:
-        return
-    for child in children:
-        _annotate_tree(child, spec, seen=seen)
-
-
-def _partition_contiguous_bytes(
-    tensor: torch.Tensor, lcm_shards: int, shard_indices: tuple[int, ...],
-) -> Partitioned:
-    """Build a contiguous physical-byte partition across ``shard_indices``."""
-    count = len(shard_indices)
-    total_bytes = tensor.numel() * tensor.element_size()
-    if count <= 0 or total_bytes % count != 0:
-        raise ValueError(f"tensor byte size {total_bytes} is not divisible by {count} shard indices")
-    part_bytes = total_bytes // count
-    return Partitioned(
-        lcm_shards=lcm_shards,
-        parts=tuple(
-            PartitionPart(
-                shard_index=shard_index,
-                byte_offset=pos * part_bytes,
-                outer_rows=1,
-                outer_stride_bytes=part_bytes,
-                atom_row_bytes=part_bytes,
-            )
-            for pos, shard_index in enumerate(shard_indices)
-        ),
-    )
-
-
-def _partition_2d(
-    tensor: torch.Tensor, lcm_shards: int, shard_indices: tuple[int, ...], *, outer_rows: int,
-) -> Partitioned:
-    """Build a 2D physical-byte partition splitting each of ``outer_rows`` across ``shard_indices``."""
-    count = len(shard_indices)
-    total_bytes = tensor.numel() * tensor.element_size()
-    if outer_rows <= 0 or total_bytes % outer_rows != 0:
-        raise ValueError(f"tensor byte size {total_bytes} is not divisible by outer_rows={outer_rows}")
-    outer_stride_bytes = total_bytes // outer_rows
-    if count <= 0 or outer_stride_bytes % count != 0:
-        raise ValueError(
-            f"outer_stride_bytes {outer_stride_bytes} is not divisible by {count} shard indices"
-        )
-    atom_row_bytes = outer_stride_bytes // count
-    return Partitioned(
-        lcm_shards=lcm_shards,
-        parts=tuple(
-            PartitionPart(
-                shard_index=shard_index,
-                byte_offset=pos * atom_row_bytes,
-                outer_rows=outer_rows,
-                outer_stride_bytes=outer_stride_bytes,
-                atom_row_bytes=atom_row_bytes,
-            )
-            for pos, shard_index in enumerate(shard_indices)
-        ),
-    )
-
-
-def _mxfp8_rows(linear):
-    return getattr(linear, "weight", linear)
-
-
-def _annotate_mxfp8_dim0(
-    linear, lcm_shards: int, shard_indices: tuple[int, ...], *, unpadded: bool,
-) -> None:
-    rows = _mxfp8_rows(linear)
-    count = len(shard_indices)
-    values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
-    values_tiled = getattr(rows, "values_tiled", None)
-    if unpadded and values.is_contiguous() and values.shape[0] % count == 0:
-        annotate_partition(values, partition_dim0(values, lcm_shards, shard_indices))
-    else:
-        annotate_partition(values, Opaque())
-    if scale_rows is not None:
-        if (
-            unpadded
-            and scale_rows.is_contiguous()
-            and (scale_rows.numel() * scale_rows.element_size()) % count == 0
-        ):
-            annotate_partition(scale_rows, _partition_contiguous_bytes(scale_rows, lcm_shards, shard_indices))
-        else:
-            annotate_partition(scale_rows, Opaque())
-    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
-    m_local = int(values.shape[0])
-    m_tiles = int(scale_mma.shape[2])
-    if unpadded and m_local % 128 == 0 and m_tiles % count == 0:
-        annotate_partition(scale_mma, _partition_contiguous_bytes(scale_mma, lcm_shards, shard_indices))
-    else:
-        annotate_partition(scale_mma, Opaque())
-    if values_tiled is not None:
-        annotate_partition(values_tiled, Opaque())
-
-
 def _annotate_wo_a(
     wo_a, lcm_shards: int, shard_indices: tuple[int, ...], *, groups: int, unpadded: bool,
 ) -> None:
@@ -1055,68 +933,10 @@ def _annotate_wo_a(
         annotate_partition(wo_a.values_tiled, Opaque())
 
 
-def _annotate_mxfp8_dim1(
-    linear,
-    lcm_shards: int,
-    shard_indices: tuple[int, ...],
-    *,
-    unpadded: bool,
-    expected_k: int | None = None,
-) -> None:
-    rows = _mxfp8_rows(linear)
-    count = len(shard_indices)
-    values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
-    values_tiled = getattr(rows, "values_tiled", None)
-    m_rows, k_local = int(values.shape[0]), int(values.shape[1])
-    in_features = int(getattr(linear, "in_features", k_local))
-    padded_in_features = int(getattr(linear, "padded_in_features", k_local))
-    is_unpadded = (
-        unpadded
-        and padded_in_features == in_features
-        and k_local == in_features
-        and (expected_k is None or k_local == expected_k)
-    )
-    if is_unpadded and values.is_contiguous() and k_local % count == 0:
-        annotate_partition(values, partition_dim1(values, lcm_shards, shard_indices))
-    else:
-        annotate_partition(values, Opaque())
-    if scale_rows is not None:
-        # scale_rows has shape [1, m_rows, k_local // 32], row-major across m_rows rows.
-        if (
-            is_unpadded
-            and scale_rows.is_contiguous()
-            and (scale_rows.numel() * scale_rows.element_size()) % (m_rows * count) == 0
-        ):
-            annotate_partition(
-                scale_rows, _partition_2d(scale_rows, lcm_shards, shard_indices, outer_rows=m_rows),
-            )
-        else:
-            annotate_partition(scale_rows, Opaque())
-    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
-    # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
-    # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
-    # and diverge from TP ranks whose k_local is not a multiple of 128 (e.g. TP=4 on N=2304).
-    m_tiles = int(scale_mma.shape[2])
-    if (
-        is_unpadded
-        and k_local % (128 * count) == 0
-        and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
-    ):
-        annotate_partition(
-            scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_tiles),
-        )
-    else:
-        annotate_partition(scale_mma, Opaque())
-    if values_tiled is not None:
-        annotate_partition(values_tiled, Opaque())
-
-
 def _annotate_mxfp8_dual_half(
     linear, lcm_shards: int, shard_indices: tuple[int, ...], *, local_intermediate: int, unpadded: bool,
 ) -> None:
-    rows = _mxfp8_rows(linear)
+    rows = getattr(linear, "weight", linear)
     count = len(shard_indices)
     values = rows.values
     scale_rows = rows.scale_rows
