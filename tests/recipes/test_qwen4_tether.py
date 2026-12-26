@@ -166,9 +166,7 @@ def test_tether_identity_tracks_checkpoint_bytes_and_ple(tmp_path):
 
 
 def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
-    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
-
-    checkpoint = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), mxfp8_lm_head=True)
+    checkpoint = replace(RECIPE.checkpoints[0], mxfp8_lm_head=True)
     shared = replace(RECIPE.parameters, draft_checkpoint=str(tmp_path),
                      speculation=replace(RECIPE.parameters.speculation, method="tether"))
     separate = replace(shared, draft_quantization=replace(shared.draft_quantization, draft_head_quantization="nvfp4"))
@@ -194,9 +192,8 @@ def test_tether_native_head_accounting_and_incomplete_snapshot(tmp_path):
 ])
 def test_tether_ple_staging_cost(tmp_path, fp8, bytes_per_token, slots, chunk, packed, rows):
     from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
-    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
 
-    checkpoint = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), fp8_ple=fp8)
+    checkpoint = replace(RECIPE.checkpoints[0], fp8_ple=fp8)
     base = RECIPE.parameters
     spec = replace(base.speculation, method="tether", draft_tokens=7, packed_verification=packed)
     off = replace(base, max_concurrency=slots, prefill_chunk=chunk, speculation=spec)
@@ -226,7 +223,6 @@ def test_qwen4_dflash2_preparation(tmp_path):
     from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
     from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
     from hyperflare_recipes.recipes.qwen38.draft_config import QWEN4_35B_EXPECTED
-    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Checkpoint
 
     raw = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
                dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
@@ -244,7 +240,7 @@ def test_qwen4_dflash2_preparation(tmp_path):
     with pytest.raises(ValueError, match="at least one state row"):
         replace(config, snapshot_budget_bytes=layout.row_bytes - 1)
 
-    native = Qwen38Checkpoint(**vars(RECIPE.checkpoints[0]), mxfp8_lm_head=True)
+    native = replace(RECIPE.checkpoints[0], mxfp8_lm_head=True)
     ctx = ParameterContext(recipe=RECIPE, checkpoint=native, root=params, defaults=base, gpus=(), world_size=1)
     params.validate(ctx)
     separate_nvfp4 = replace(params, draft_quantization=replace(params.draft_quantization, draft_head_quantization="nvfp4"))

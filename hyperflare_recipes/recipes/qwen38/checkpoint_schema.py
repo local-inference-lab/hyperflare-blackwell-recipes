@@ -244,16 +244,16 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
         if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
             expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
+        elif fmt == "nvfp4_csf":
+            expert_quant = "CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF"
+        elif fmt == "mxfp8" and not mtp:
+            expert_quant = "MXFP8"
+        elif fmt == "mxfp4":
+            expert_quant = "MXFP4"
+        elif fmt == "nvfp4":
+            expert_quant = "W4A16_NVFP4" if mode == "a16" else "NVFP4"
         else:
-            expert_quant = (
-                ("CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF")
-                if fmt == "nvfp4_csf"
-                else "MXFP4"
-                if fmt == "mxfp4"
-                else "W4A16_NVFP4"
-                if mode == "a16"
-                else "NVFP4"
-            )
+            raise ValueError(f"{prefix}.experts: unsupported expert format {fmt!r}")
     for proj, rows, columns in (
         ("gate_proj", shared_intermediate, hidden),
         ("up_proj", shared_intermediate, hidden),

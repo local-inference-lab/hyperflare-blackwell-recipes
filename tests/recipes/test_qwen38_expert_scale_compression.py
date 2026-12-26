@@ -95,7 +95,9 @@ def test_default_csf_checkpoints_avoid_expansion_bytes_when_csf_enabled(recipe):
     assert native.parameters.expert_scale_compression.encoding is None
     assert csf.parameters.expert_scale_compression.encoding == "csf"
     assert csf.to_dict()["expert_scale_compression"] == "csf"
-    assert native.weights_bytes - csf.weights_bytes == checkpoint.expansion_bytes
+    expected_saving = checkpoint.expansion_bytes if recipe is RECIPE else 805_306_368
+    assert expected_saving > 0
+    assert native.weights_bytes - csf.weights_bytes == expected_saving
 
 
 @pytest.mark.parametrize("quant_algo", ["NVFP4", "W4A16_NVFP4"])

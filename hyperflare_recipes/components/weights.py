@@ -1107,7 +1107,11 @@ class DirectWeightLoader:
                 return f"{algo.lower()}_g{group}"
             return linear_format(self.quantization, prefix)
         weight = self._sources[f"{prefix}.weight"]
-        allowed_plain = (prefix + ".weight", prefix + ".bias", prefix + ".k_scale", prefix + ".v_scale")
+        allowed_plain = {prefix + ".weight", prefix + ".bias"}
+        if prefix.endswith(".k_proj"):
+            allowed_plain.add(prefix + ".k_scale")
+        elif prefix.endswith(".v_proj"):
+            allowed_plain.add(prefix + ".v_scale")
         if (weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2
                 or any(name.startswith(prefix + ".") and name not in allowed_plain
                        for name in self._sources)):
@@ -1829,26 +1833,28 @@ class DirectWeightLoader:
         count = len(ids)
         fused_gu_name = f"{prefix}.gate_up_proj"
         fused_down_name = f"{prefix}.down_proj"
-        fused = fused_gu_name in self._sources and fused_down_name in self._sources
-        sources = {}
-        if fused:
+        if fused_gu_name in self._sources or fused_down_name in self._sources:
+            if fused_gu_name not in self._sources or fused_down_name not in self._sources:
+                raise ValueError(f"{prefix}: fused BF16 experts require both gate_up_proj and down_proj")
             gu = self._sources[fused_gu_name]
             dn = self._sources[fused_down_name]
             if gu.dtype != torch.bfloat16 or gu.shape != (num_experts, 2 * intermediate_size, hidden_size):
                 raise ValueError(f"{fused_gu_name}: storage disagrees with fused BF16 expert geometry")
             if dn.dtype != torch.bfloat16 or dn.shape != (num_experts, hidden_size, intermediate_size):
                 raise ValueError(f"{fused_down_name}: storage disagrees with fused BF16 expert geometry")
-            sources["gate_up"] = gu
-            sources["down"] = dn
+            # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
+            gate_src, up_src, down_src = gu[:, :intermediate_size], gu[:, intermediate_size:], dn
         else:
-            for projection in ("up", "gate", "down"):
+            def _bf16_source(projection: str, shape: tuple[int, int, int]) -> torch.Tensor:
                 name = f"{prefix}.{projection}_proj.weight"
                 source = self._sources[name]
-                shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
-                         else (num_experts, intermediate_size, hidden_size))
                 if source.dtype != torch.bfloat16 or source.shape != shape:
                     raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
-                sources[projection] = source
+                return source
+
+            up_src = _bf16_source("up", (num_experts, intermediate_size, hidden_size))
+            gate_src = _bf16_source("gate", (num_experts, intermediate_size, hidden_size))
+            down_src = _bf16_source("down", (num_experts, hidden_size, intermediate_size))
         if hidden_size % 128:
             raise ValueError("NVFP4 W4A16 experts require hidden size divisible by 128")
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)
@@ -1875,14 +1881,9 @@ class DirectWeightLoader:
         stream = torch.cuda.current_stream(self.device)
         stream.synchronize()
         for out_index, expert in enumerate(ids):
-            if fused:
-                # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
-                self._copy(up_gate[:local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
-                self._copy(up_gate[padded:padded + local], sources["gate_up"][expert, first:last])
-            else:
-                self._copy(up_gate[:local], sources["up"][expert, first:last])
-                self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
-            self._copy(down_stage, sources["down"][expert, :, first:last])
+            self._copy(up_gate[:local], up_src[expert, first:last])
+            self._copy(up_gate[padded:padded + local], gate_src[expert, first:last])
+            self._copy(down_stage, down_src[expert, :, first:last])
             self._session.flush()
             down[:, :local].copy_(down_stage)
             for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):

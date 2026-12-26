@@ -173,6 +173,22 @@ class ModelWeights:
                               expert_scale_compression=expert_scale_compression,
                               online_mxfp8=online_mxfp8,
                               language_model_only=language_model_only) as loader:
+            if force_moe_decode_a16 or tiered_packer is not None:
+                from .weights import (
+                    decoder_routed_expert_specs,
+                    has_nvfp4_a4_routed_experts,
+                    require_uniform_decoder_routed_experts,
+                )
+
+                if force_moe_decode_a16 and not has_nvfp4_a4_routed_experts(
+                    decoder_routed_expert_specs(loader.quantization, loader.geometry)
+                ):
+                    raise ValueError(
+                        "force_moe_decode_a16 requires at least one calibrated W4A4 NVFP4 routed-expert layer; "
+                        "checkpoint has none"
+                    )
+                if tiered_packer is not None:
+                    require_uniform_decoder_routed_experts(loader.quantization, loader.geometry)
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")

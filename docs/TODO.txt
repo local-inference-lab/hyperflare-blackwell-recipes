@@ -760,6 +760,12 @@
     Close once each remaining configuration passes core export and native
     serving parity checks.
 
+[ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
+    at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103
+    (including verifying calibrated FP8 KV scales on SM103 where unit-scaled
+    `PreparedSparseAttention` is bypassed; MXFP8 routed experts require
+    SM120/121). Re-run SM121 TP1 CUDA suites against current main dependencies.
+
 [ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
     4B/9B dense replacement checkpoints) `ignition export` and native
     `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and

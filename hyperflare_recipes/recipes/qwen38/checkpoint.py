@@ -506,7 +506,7 @@ def _validate_config_and_quantization(config: dict) -> tuple[QwenGeometry, dict[
                 continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
-                if name.startswith("mtp.") and fmt == "nvfp4_csf":
+                if name.startswith("mtp.") and fmt not in ("nvfp4", "mxfp4"):
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
             elif name == ple_key:
                 ple_entry = actual.get(name)
@@ -586,6 +586,11 @@ def _validate_tensors(
                 f"{qwen38.TEXT_PREFIX}.layers.{layer}.self_attn.v_proj.v_scale",
             )
             for layer in geometry.qsa_layers
+        ) + (
+            (
+                "mtp.layers.0.self_attn.k_proj.k_scale",
+                "mtp.layers.0.self_attn.v_proj.v_scale",
+            ),
         )
     )
     for k_name, v_name in qsa_kv_scale_pairs:

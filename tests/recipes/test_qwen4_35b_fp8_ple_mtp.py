@@ -72,17 +72,15 @@ def test_mtp_expert_quantization_flag_scope_validation_and_identity():
     )
     params_mtp.validate(ctx)
 
-    # Planning credits NVFP4 savings when checkpoint carries BF16 MTP experts.
+    # Planning credits NVFP4 savings when checkpoint carries BF16 MTP experts (including pinned aliases).
     base = QWEN4_35B_RECIPE.checkpoints[0]
-    bf16_ckpt = Qwen38Checkpoint(
-        **{f.name: getattr(base, f.name) for f in dataclasses.fields(Checkpoint)},
-        bf16_mtp_experts=True,
-    )
-    ctx_bf16 = ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=bf16_ckpt, world_size=1, gpus=(_gpu(32),))
-    adjusted = params_mtp.adjust_weights_bytes(25_000_000_000, ctx_bf16)
+    assert isinstance(base, Qwen38Checkpoint) and base.bf16_mtp_experts is True
+    adjusted = params_mtp.adjust_weights_bytes(25_000_000_000, ctx)
     assert adjusted < 25_000_000_000
     router_pad_bytes = QWEN4_35B_GEOMETRY.num_hidden_layers * 15 * QWEN4_35B_GEOMETRY.hidden_size * 2
-    assert params_mtp.adjust_weights_bytes(25_000_000_000, ctx) == 25_000_000_000 + router_pad_bytes
+    non_bf16_ckpt = dataclasses.replace(base, bf16_mtp_experts=False)
+    ctx_non_bf16 = ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=non_bf16_ckpt, world_size=1, gpus=(_gpu(32),))
+    assert params_mtp.adjust_weights_bytes(25_000_000_000, ctx_non_bf16) == 25_000_000_000 + router_pad_bytes
 
     manifest = SimpleNamespace(
         geometry=QWEN4_35B_GEOMETRY,
@@ -398,8 +396,12 @@ def test_qwen4_fp8_ple_and_kv_scale_validation():
     mtp_scale = dict(base_tensors)
     mtp_scale["mtp.layers.0.self_attn.k_proj.k_scale"] = tinfo()
     mtp_scale["mtp.layers.0.self_attn.v_proj.v_scale"] = tinfo()
-    with pytest.raises(CheckpointError):
-        _validate_tensors(mtp_scale, cfg["quantization_config"]["quantized_layers"], geometry=g)
+    _validate_tensors(mtp_scale, cfg["quantization_config"]["quantized_layers"], geometry=g)
+
+    mtp_unpaired = dict(base_tensors)
+    mtp_unpaired["mtp.layers.0.self_attn.k_proj.k_scale"] = tinfo()
+    with pytest.raises(CheckpointError, match="unpaired KV cache scale"):
+        _validate_tensors(mtp_unpaired, cfg["quantization_config"]["quantized_layers"], geometry=g)
 
 
 def test_direct_weight_loader_linear_format_allows_bf16_kv_scales():

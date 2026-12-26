@@ -809,6 +809,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
     g = manifest.geometry
+    if config.tiered_moe_offload.uses_shared_extents and manifest.quantized_layers is not None:
+        from .weights import require_uniform_decoder_routed_experts
+
+        require_uniform_decoder_routed_experts(manifest.quantized_layers, g)
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from ignition.preparation import core_snapshot
 

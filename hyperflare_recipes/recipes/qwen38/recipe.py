@@ -116,6 +116,7 @@ class Qwen38Checkpoint(Checkpoint):
 
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
+    mixed_routed_expert_formats: bool = False
     mxfp8_lm_head: bool = False
     fp8_ple: bool = False
 
@@ -293,6 +294,14 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
+        if (
+            self.tiered_moe_offload.uses_shared_extents
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mixed_routed_expert_formats
+        ):
+            raise UsageError(
+                "--enable-offload / --offload-only requires uniform routed-expert quantization across decoder layers"
+            )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -502,6 +511,18 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def _csf_estimated_scale_saving(geometry) -> int:
+    return (
+        geometry.routed_expert_scale_bytes
+        * _CSF_ESTIMATED_SCALE_SAVING_NUM
+        // _CSF_ESTIMATED_SCALE_SAVING_DEN
+    )
+
+
+def _csf_estimated_device_bytes(device_bytes: int, geometry) -> int:
+    return max(1, device_bytes - _csf_estimated_scale_saving(geometry))
+
+
 def inspect_replacement(metadata, replacement):
     """Serve the context and true device weight footprint of a replacement Qwen checkpoint."""
     from .checkpoint import (
@@ -551,6 +572,11 @@ def inspect_replacement(metadata, replacement):
         entry.get("weight_scale_encoding") not in ("csf", "csf_32x2_v1")
         for entry in layer_experts
     )
+    mixed_routed_expert_formats = len({
+        (entry.get("quant_algo"), entry.get("weight_scale_encoding") in ("csf", "csf_32x2_v1"))
+        for entry in layer_experts
+        if entry
+    }) > 1
     bf16_mtp_experts = (
         (geometry is QWEN4_35B_GEOMETRY or is_compressed)
         and bool(qlayers)
@@ -559,35 +585,39 @@ def inspect_replacement(metadata, replacement):
     lm_head_entry = qlayers.get("lm_head")
     mxfp8_lm_head = isinstance(lm_head_entry, Mapping) and lm_head_entry.get("quant_algo") == "MXFP8"
     if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
-        if ple_fp8 or not is_csf or mxfp8_lm_head:
+        if ple_fp8 or not is_csf or mxfp8_lm_head or geometry is QWEN4_35B_GEOMETRY:
             ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
             values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
         if mxfp8_lm_head:
             # MXFP8 linear weights retain a second MMA-swizzled UE8M0 scale plane in VRAM.
             values["device_bytes"] += geometry.vocab_size * (geometry.hidden_size // 32)
-        if not is_csf:
-            values["expansion_bytes"] = 0
         if is_csf:
+            if values["expansion_bytes"] == 0:
+                values["expansion_bytes"] = _csf_estimated_scale_saving(geometry)
             values["scale_compressed_device_bytes"] = MappingProxyType({
                 "csf": max(1, values["device_bytes"] - values["expansion_bytes"]),
             })
-        elif all_plain_nvfp4:
-            csf_saving = (
-                geometry.routed_expert_scale_bytes
-                * _CSF_ESTIMATED_SCALE_SAVING_NUM
-                // _CSF_ESTIMATED_SCALE_SAVING_DEN
-            )
-            values["scale_compressed_device_bytes"] = MappingProxyType({
-                "csf": max(1, values["device_bytes"] - csf_saving),
-            })
         else:
-            values["scale_compressed_device_bytes"] = MappingProxyType({})
-    if values == original and not bf16_mtp_experts and not mxfp8_lm_head:
+            values["expansion_bytes"] = 0
+            if all_plain_nvfp4:
+                values["scale_compressed_device_bytes"] = MappingProxyType({
+                    "csf": _csf_estimated_device_bytes(values["device_bytes"], geometry),
+                })
+            else:
+                values["scale_compressed_device_bytes"] = MappingProxyType({})
+    if (
+        values == original
+        and not bf16_mtp_experts
+        and not mixed_routed_expert_formats
+        and not mxfp8_lm_head
+        and not ple_fp8
+    ):
         return None
     return Qwen38Checkpoint(
         **values,
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
+        mixed_routed_expert_formats=mixed_routed_expert_formats,
         mxfp8_lm_head=mxfp8_lm_head,
         fp8_ple=ple_fp8,
     )
@@ -733,22 +763,55 @@ QWEN4_35B_RECIPE = Recipe(
     prepare=prepare,
     usage=usage,
     inspect_replacement=inspect_replacement,
+    # Thinking mode: https://huggingface.co/Qwen/Qwen4-35B-A3B#api-usage
+    # (temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0;
+    # non-thinking mode recommends temperature=0.7, top_p=0.80, presence_penalty=1.5).
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=.95, top_k=20,
         ranges={"temperature": SamplingRange(.7, 1.), "top_p": SamplingRange(.8, .95),
-                "presence_penalty": SamplingRange(0., 2.)},
+                "presence_penalty": SamplingRange(0., 1.5)},
     ),
     checkpoints=(
-        Checkpoint(
+        # stored_bytes - device_bytes equals the offloaded PLE table (19.1 GiB FP8 or 10.7 GiB NVFP4);
+        # draft_bytes reflects fused 3D BF16 MTP routed experts + non-expert MTP weights.
+        Qwen38Checkpoint(
             alias="qwen4-35b-a3b",
-            repository="/data/models/Qwen4-35B-A3B-NVFP4",
-            revision="local",
+            repository="local-inference-lab/Qwen4-35B-A3B-NVFP4",
+            revision="42496ec4a707b56858943534cf3cd5b5aab93f15",
             architecture=QWEN4_35B_GEOMETRY.architecture,
-            stored_bytes=34_996_217_972,
-            device_bytes=23_475_959_640,
-            draft_bytes=559_624_704,
-            expansion_bytes=904_761_704,
-            scale_compressed_device_bytes={"csf": 23_475_959_640 - 904_761_704},
+            stored_bytes=45_621_909_066,
+            device_bytes=25_141_450_314,
+            draft_bytes=1_717_249_536,
+            expansion_bytes=0,
+            scale_compressed_device_bytes={
+                "csf": _csf_estimated_device_bytes(25_141_450_314, QWEN4_35B_GEOMETRY),
+            },
+            bf16_mtp_experts=True,
+            fp8_ple=True,
+        ),
+        Qwen38Checkpoint(
+            alias="qwen4-35b-a3b-mxfp8",
+            repository="eidonix/Qwen4-35B-A3B-MXFP8",
+            revision="f1feaf4809b74ff9cb0e1db87f6946a115f4b3d5",
+            architecture=QWEN4_35B_GEOMETRY.architecture,
+            stored_bytes=60_740_793_778,
+            device_bytes=40_260_335_026,
+            draft_bytes=1_717_249_536,
+            expansion_bytes=0,
+            bf16_mtp_experts=True,
+            fp8_ple=True,
+        ),
+        Qwen38Checkpoint(
+            alias="qwen4-35b-a3b-hybrid",
+            repository="eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid",
+            revision="4590c68c1b492faeb5385458e517aa9746225192",
+            architecture=QWEN4_35B_GEOMETRY.architecture,
+            stored_bytes=41_216_665_708,
+            device_bytes=29_696_407_660,
+            draft_bytes=1_717_249_536,
+            expansion_bytes=0,
+            bf16_mtp_experts=True,
+            mixed_routed_expert_formats=True,
         ),
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,

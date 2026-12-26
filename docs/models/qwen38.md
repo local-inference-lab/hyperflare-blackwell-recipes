@@ -9,12 +9,32 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
 (`presence_penalty=1.5`, `temperature` in `[0.6, 1.0]`, `top_p` in `[0.8, 1.0]`,
 `top_k` in `[20, 40]`, `presence_penalty` in `[0.0, 2.0]`).
 
-## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`)
+## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, `qwen4-35b-a3b-hybrid`)
 
-- **Checkpoints:** `qwen3.8-flash` -> `nvidia/Qwen3.8-Flash-Next-FP4-Local`
-  (95.3 GiB stored / 68.5 GiB device, TP1/2/4, 262,144-token context, 64-token
-  pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
-  stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
+- **Checkpoints:**
+  - `qwen3.8-flash` -> `nvidia/Qwen3.8-Flash-Next-FP4-Local` (95.3 GiB stored /
+    68.5 GiB device, TP1/2/4, 262,144-token context, 64-token pages).
+  - `qwen4-35b-a3b` -> `local-inference-lab/Qwen4-35B-A3B-NVFP4` (42.5 GiB
+    stored / 23.4 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages):
+    calibrated NVFP4 routed experts, MXFP8 GDN/QSA projections, calibrated FP8
+    KV scales, BF16 MTP/vision/shared experts, and `FP8_E4M3_GLOBAL` PLE table
+    (19.1 GiB on disk).
+  - `qwen4-35b-a3b-mxfp8` -> `eidonix/Qwen4-35B-A3B-MXFP8` (56.6 GiB stored /
+    37.5 GiB device, SM120/SM121 only): all 40 routed MoE layers and layers 4–39
+    dense projections in MXFP8, BF16 layers 0–3 dense projections and QSA
+    indexers, calibrated FP8 KV scales, and `FP8_E4M3_GLOBAL` PLE table.
+  - `qwen4-35b-a3b-hybrid` -> `eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid`
+    (38.4 GiB stored / 27.7 GiB device, SM120/SM121 only): 12 routed MoE layers
+    (`1,4,5,6,8,10–16`) in MXFP8, 28 routed MoE layers in calibrated NVFP4,
+    layers 4–39 dense projections in MXFP8, BF16 layers 0–3 dense projections
+    and QSA indexers, calibrated FP8 KV scales, and `NVFP4_E4M3_GLOBAL` PLE
+    table.
+  - Single-GPU DGX Spark (SM121) export examples (re-verification against
+    current main dependencies is pending; TP2/TP4, SM120, and SM103 are not yet
+    hardware-validated):
+    `ignition export qwen4-35b-a3b-mxfp8 --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --mtp-expert-quantization nvfp4`
+    and
+    `ignition export qwen4-35b-a3b-hybrid --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --force-moe-decode-a16 --mtp-expert-quantization nvfp4`.
 - **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
   Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
   (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
@@ -61,7 +81,9 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
     `dflash2`).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
     decode/verification while keeping calibrated A4 prefill by default; requires
-    SM120/SM121 and rank-local intermediate width divisible by 64 (TP1/2).
+    SM120/SM121, rank-local intermediate width divisible by 64 (TP1/2), and at
+    least one NVFP4 routed-expert layer (all-MXFP8 checkpoints fail closed;
+    hybrid checkpoints keep MXFP8 routed layers on A8).
   - `--moe-prefill-activation {a4,a4-2term,a16}`: selects the routed-expert
     prefill activation precision when `--force-moe-decode-a16` is enabled
     (`a4` = single-term NVFP4, `a4-2term` = two-term residual NVFP4,
@@ -79,11 +101,12 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
     expansion otherwise).
   - `--enable-offload` (`--offload-only`, `--offload-predictor`,
     `--offload-max-concurrency`): exports a unified fixed-residency + 3-tier
-    MoE offload core on SM120/SM121. Unified exports strip resident
-    `--max-concurrency`, `--speculative-token-capacity`, and
-    `--speculative-graph-budget` for offload (`-pool`) children, clamping them
-    to the offload default (`4`) unless `--offload-max-concurrency N|TP:N,...`
-    sets a scalar or per-TP concurrency.
+    MoE offload core on SM120/SM121; requires uniform routed-expert quantization
+    across decoder layers (hybrid NVFP4/MXFP8 checkpoints fail closed before
+    loading). Unified exports strip resident `--max-concurrency`,
+    `--speculative-token-capacity`, and `--speculative-graph-budget` for offload
+    (`-pool`) children, clamping them to the offload default (`4`) unless
+    `--offload-max-concurrency N|TP:N,...` sets a scalar or per-TP concurrency.
   - `--shard-hyperconnections`: partitions the 320-wide hyperconnection
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with
@@ -134,9 +157,13 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
   `DownDsmem16Pdl` and widened `GateNoSyncPdl` — at `M=48` and `M=64` on TP2
   DFlash2 exported cores; discrete SM120/SM103 non-regression remains open in
   [docs/TODO.txt](../TODO.txt));
-  `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
-  opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
-  exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
+  prior GB10 verification of `qwen4-35b-a3b` SM121 TP1 default-on fused PLE +
+  packed `router_and_gate` and opt-in `--speculative-method dflash2
+  --online-mxfp8 --online-mxfp8-scope all` exported-core serving +
+  `--reuse-weights` reload covered the earlier local
+  `/data/models/Qwen4-35B-A3B-NVFP4` snapshot (re-verification against the
+  pinned `local-inference-lab/Qwen4-35B-A3B-NVFP4@42496ec4` Hub checkpoint is
+  pending alongside `qwen4-35b-a3b-mxfp8` and `qwen4-35b-a3b-hybrid`); TP4,
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).

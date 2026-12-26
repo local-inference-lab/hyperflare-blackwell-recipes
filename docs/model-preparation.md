@@ -209,7 +209,7 @@ architecture, quirks, and qualification status):
 | Family doc | Recipe (`aliases`) | TP | Context (page) | Defaults (`conc / chunk / spec`) | Vision / LP / Bench | Key recipe-specific flags |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
-| [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
+| [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, `qwen4-35b-a3b-hybrid`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-2b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / Y (prefill) | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen35_08b` (`qwen3.5-0.8b`) | 1 | 262,144 (128) | 32 / 4096 / none | Y / Y / N | `--packed-prefill`, `--mixed-prefill`, `--online-mxfp8` |
