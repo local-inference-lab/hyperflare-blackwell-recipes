@@ -1,0 +1,17 @@
+{
+  "source": {
+    "repository": "inclusionAI/Ling-3.3-flash",
+    "revision": "dc830a57e4d00d675978946b7a48f33115a6af6c",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "5c9fb177a887e8010f294cfd04dfa31978ce7681fde5482e35a9eda6881bb09c",
+  "result_sha256": "e4a491a748fe05af1b6178c550855cc4cacc77b245370a343db162803265abb6",
+  "insertions": [
+    4322,
+    5314,
+    5533,
+    7782,
+    10618,
+    10800
+  ]
+}
