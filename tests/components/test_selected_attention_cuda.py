@@ -18,7 +18,7 @@ from ignition.preparation.scratch import ScratchArena
 pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned GPU")
 
 
-def check_graph(operation, output, arena, expected, **tolerance):
+def check_graph(operation, output, arena, expected, *, arena_backing=None, **tolerance):
     operation()
     torch.testing.assert_close(output, expected, **tolerance)
     compiled = compile_forward(operation)
@@ -28,7 +28,7 @@ def check_graph(operation, output, arena, expected, **tolerance):
         compiled()
     baseline = output.clone()
     output.zero_()
-    arena.tensor.fill_(0x7f)
+    (arena.tensor if arena_backing is None else arena_backing).fill_(0x7f)
     allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
     graph.replay()
     torch.cuda.synchronize()
@@ -81,9 +81,10 @@ def test_prepared_selected_attention(tokens, gated, kv_dtype, functional):
         check_graph(operation, output, arena, expected, rtol=.02, atol=.004)
 
 
+@pytest.mark.parametrize("functional", [False, True])
 @pytest.mark.parametrize("tokens", [1, 12, 67])
 @pytest.mark.parametrize("first_region", [0, 511, 512, 600])
-def test_prepared_region_selection(tokens, first_region):
+def test_prepared_region_selection(tokens, first_region, functional):
     torch.manual_seed(621)
     device = torch.device("cuda:0")
     groups, heads = 2, 4
@@ -113,7 +114,15 @@ def test_prepared_region_selection(tokens, first_region):
         session.freeze()
         arena.finalize()
         arena.freeze()
-        check_graph(operation, output, arena, expected, rtol=0, atol=0)
+        arena_backing = arena.tensor
+        if functional:
+            selector = operation.functional(session=session)
+            assert selector.arguments is None and selector.scratch is None
+            arena.release_preparation()
+
+            def operation():
+                return output.copy_(selector(query, weights, m))
+        check_graph(operation, output, arena, expected, arena_backing=arena_backing, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("functional", [False, True])

@@ -42,7 +42,6 @@ def test_shared_routed_graph_order_and_scratch_reuse(weights, rows):
     arena = ScratchArena("cuda:0")
     source = torch.randn_like(scratch.normalized)
     output = torch.empty_like(scratch.partial)
-    shared = torch.empty_like(scratch.shared.output)
     graphs = []
     with RecordedPreparationSession(device="cuda:0", checkpoint="step5-moe-overlap",
             workload_schema="expert-branch-order", numerical_policy="checkpoint") as session:
@@ -50,12 +49,16 @@ def test_shared_routed_graph_order_and_scratch_reuse(weights, rows):
         moe = PreparedFeedForward(3, layer, config, scratch, runtime=None, coordinator=None,
             session=session, name=f"moe:{rows}", workspace=arena, overlap=True, reduce_output=False)
         session.tune(show_progress=False)
+        arena_backing = arena.tensor
+        arena.release_preparation()
+
+        live = torch.empty_like(source)
 
         def forward():
-            output.copy_(moe(source))
-            shared.copy_(scratch.shared.output)
-            arena.tensor.fill_(255)
-            scratch.normalized.zero_()
+            live.copy_(source)
+            output.copy_(moe(live))
+            arena_backing.fill_(255)
+            live.zero_()
 
         try:
             for deferred in (False, True):
@@ -70,33 +73,26 @@ def test_shared_routed_graph_order_and_scratch_reuse(weights, rows):
             session.freeze()
             for iteration in range(12):
                 source.normal_(generator=torch.Generator(device="cuda").manual_seed(5011 + iteration))
-                scratch.normalized.copy_(source)
-                expected_shared = moe.mlp(scratch.normalized).clone()
-                moe.router(moe.router_projection(scratch.normalized))
-                expected_ids = scratch.router.ids.clone()
-                expected_weights = scratch.router.weights.clone()
-                expected_routed = moe.experts().clone()
+                expected_shared = moe.mlp(source)
+                routes = moe.router(moe.router_projection(source))
+                expected_routed = moe.experts(source, routes.ids, routes.weights)
                 # Dynamic MoE uses BF16 atomic scatter; bound comparisons by serial repeatability.
-                repeats = torch.stack([moe.experts().float().clone() for _ in range(8)])
+                repeats = torch.stack([moe.experts(source, routes.ids, routes.weights).float() for _ in range(8)])
                 repeat_errors = repeats - expected_routed.float()
                 repeat_max = repeat_errors.abs().max().item()
                 repeat_norm = repeat_errors.flatten(1).norm(dim=1).max().item()
                 reference_norm = expected_routed.float().norm().item()
                 assert repeat_norm <= .01 * reference_norm
+                expected_output = expected_shared.float() + expected_routed.float()
                 for graph in graphs:
                     output.fill_(float("nan"))
-                    shared.fill_(float("nan"))
                     allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
                     graph.replay()
                     torch.cuda.synchronize()
                     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
-                    torch.testing.assert_close(shared, expected_shared, rtol=0, atol=0)
-                    torch.testing.assert_close(scratch.router.ids, expected_ids, rtol=0, atol=0)
-                    torch.testing.assert_close(scratch.router.weights, expected_weights, rtol=0, atol=0)
-                    torch.testing.assert_close(output, shared.float() + scratch.experts.float(), rtol=0, atol=0)
-                    error = scratch.experts.float() - expected_routed.float()
+                    error = output - expected_output
                     assert error.norm().item() <= min(.01 * reference_norm, 2 * repeat_norm)
-                    torch.testing.assert_close(scratch.experts, expected_routed, rtol=0, atol=2 * repeat_max)
+                    torch.testing.assert_close(output, expected_output, rtol=0, atol=2 * repeat_max)
         finally:
             for graph in graphs:
                 graph.reset()

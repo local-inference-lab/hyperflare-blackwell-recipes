@@ -17,11 +17,12 @@ from hyperflare_recipes.recipes.step5.model import RMSNorm, rotary, rotary_inver
 pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned GPU")
 
 
+@pytest.mark.parametrize("functional", [False, True])
 @pytest.mark.parametrize("indexer", [False, True])
 @pytest.mark.parametrize("tokens", [1, 7, 128])
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @torch.no_grad()
-def test_qk_normalization_rotary_and_append(indexer, tokens, kv_dtype):
+def test_qk_normalization_rotary_and_append(indexer, tokens, kv_dtype, functional):
     torch.manual_seed(719)
     device = torch.device("cuda:0")
     heads, groups, dim, rotated = (4, 1, 256, 32) if indexer else (8, 1, 192, 192)
@@ -50,13 +51,28 @@ def test_qk_normalization_rotary_and_append(indexer, tokens, kv_dtype):
         operation = PreparedQKNormRoPE(projected, qw, kw, inverse, m, q, k, epsilon=1e-6,
             session=session, name="qk", bias=bias, value=None if indexer else v,
             key_cache=None if indexer else kc, value_cache=None if indexer else vc)
+        if functional:
+            operation.functional(session=session)
         saved = tuple(t.clone() for t in (m.requests, m.positions, m.page_table))
         for tensor in (m.requests, m.positions, m.page_table):
             tensor.fill_(1 << 30)
         session.tune()
         for tensor, initial in zip((m.requests, m.positions, m.page_table), saved, strict=True):
             tensor.copy_(initial)
-        forward = compile_forward(operation)
+        if functional:
+            assert operation.arguments is None and operation.output is None
+            op = operation
+
+            def run():
+                out_q, out_k, out_v = op(projected, m)
+                q.copy_(out_q)
+                k.copy_(out_k)
+                if out_v is not None:
+                    v.copy_(out_v)
+
+            forward = compile_forward(run)
+        else:
+            forward = compile_forward(operation)
         forward()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):

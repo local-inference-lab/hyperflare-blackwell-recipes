@@ -150,8 +150,10 @@
     seeds 119 or 1234 and unchanged sampling defaults produce different text using
     step5-tp4-mtp3-c16-fp8kv-signed.safetensors, including prompt-cache hits.
 
-[ ] Validate compiler-owned temporaries in complete GLM and Kimi exports. Migrate
-    Step, Muse, and MiMo from graph-buffer pools, then validate complete exports.
+[ ] Validate compiler-owned temporaries in complete GLM, Kimi, and Step exports
+    (Step 5 is migrated off graph-buffer pools with component-stubbed CPU tests).
+    Migrate MiMo V2, Muse Spark, Ergo Parallax, and Muse Glimmer from graph-buffer
+    pools, then validate complete exports.
     Exercise native text/image transitions, speculative rollback, and full graph
     catalogs with tensor parallelism. Measure fixed memory and KV capacity. See
     NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
