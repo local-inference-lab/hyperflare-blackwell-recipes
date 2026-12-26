@@ -24,6 +24,11 @@
     to `tests/frontend/prepare_templates.py` in `NVIDIA/hyperflare-inference`
     so the offline template-patch CI deselect can be removed.
 
+[ ] Check repeatability of `ovis_ocr3` MXFP8 decode with FP8 KV on SM121.
+    Require consistent eager versus compiled parity in
+    `test_ovis_ocr3_megakernel_torch_compile_fullgraph` before qualifying
+    quantized serving. See `docs/models/ovis_ocr3.md` for BF16 serving.
+
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
     Gemma 4, Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2

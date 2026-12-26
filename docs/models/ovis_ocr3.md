@@ -59,4 +59,27 @@
   `--max-concurrency 32 --image-concurrency 8 --prefill-chunk-size 4096`) passes
   `ignition export` and live `flare run --verify-weights` text and image OCR
   serving on SM120. `--language-model-only` export, other `--online-mxfp8-scope`
-  presets, SM121, and SM103 hardware have not been qualified end-to-end.
+  presets and SM103 hardware remain unqualified end-to-end.
+
+## DGX Spark (GB10, SM121) BF16 image serving
+
+Prepare the image-enabled model on GB10 with BF16 weights, vision attention
+and KV cache. The 32,768-token context includes the image and prompt.
+A prefill chunk of 2,048 tokens controls how the prompt is processed and
+leaves the context size unchanged. The SM121 profile covers document OCR
+with up to four concurrent requests. It excludes text-only exports, MXFP8
+serving and SM120 FP8 vision attention.
+
+On one GB10 GPU, `qualify.disposable_replay` passes on 35 graphs with the
+`0xa5` and `0x5a` scratch fills. Use the same preparation flags for replay
+and export. After export, set `CORE` to the printed cache entry and run
+the server command with a trusted local publisher.
+
+```bash
+args=(ovis-ocr3 --gpus 0 --max-concurrency 4 --image-concurrency 4
+      --prefill-chunk-size 2048 --compile-workers 1 --autotune-effort off)
+.venv/bin/python -m qualify.disposable_replay "${args[@]}" --output ovis-ocr3-gb10.json
+.venv/bin/ignition export "${args[@]}"
+flare run "${CORE:?Set CORE to the exported cache entry}" --gpus 0 --verify-weights \
+  --max-concurrency 4 --memory-limit 12g --host 127.0.0.1 --port 18081 --no-advertise
+```

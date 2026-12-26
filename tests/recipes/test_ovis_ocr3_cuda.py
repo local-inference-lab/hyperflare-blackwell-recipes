@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 CUDA parity, reduced-grid cooperative clamping, and prepared-module tests for OvisOCR3."""
+"""SM120/SM121 CUDA parity, reduced-grid cooperative clamping, and prepared-module tests for OvisOCR3."""
 
 from __future__ import annotations
 
@@ -614,15 +614,16 @@ def test_ovis_ocr3_single_layer_tight_parity(active_layer: int):
         torch.testing.assert_close(v_run[fi].float(), ref_v[fi].float(), atol=1e-2, rtol=1e-2)
 
 
-def test_ovis_ocr3_megakernel_torch_compile_fullgraph():
-    """Verify fullgraph=True compilation with default Inductor backend succeeds with zero graph breaks."""
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8-fp8kv"])
+def test_ovis_ocr3_megakernel_torch_compile_fullgraph(quantized: bool):
+    """Compare eager and fullgraph Inductor decode using the same weights and KV history."""
     device = torch.device("cuda", 0)
     batch_size = 1
     problem = _make_synthetic_problem(
         device,
         batch_size=batch_size,
-        is_mxfp8=True,
-        kv_fp8=True,
+        is_mxfp8=quantized,
+        kv_fp8=quantized,
         history_lens=(133,),
         fresh_flags=(False,),
     )
@@ -693,8 +694,6 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     cu = torch.tensor([0, 128, seq_len], dtype=torch.int32, device=device)
 
     ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
-    ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
-    torch.cuda.synchronize(device)
 
     # Independent PyTorch reference on 12 heads x D=64 with 2D RoPE over [0:128], [128:256].
     q_r, k_r, v_r = qkv.view(seq_len, 3, 12, 64).unbind(dim=1)
@@ -721,6 +720,21 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     torch.testing.assert_close(k_fp8.float(), k_fp8_ref.float(), atol=1e-1, rtol=5e-2)
     torch.testing.assert_close(v_fp8.float(), v_fp8_ref.float(), atol=1e-1, rtol=5e-2)
 
+    # Non-float32 cos/sin must fail closed with ValueError (preventing 2x OOB reads).
+    with pytest.raises(ValueError, match="contiguous float32 cos"):
+        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos.to(torch.bfloat16), sin, q_fp8, k_fp8, v_fp8)
+    with pytest.raises(ValueError, match="contiguous float32 sin"):
+        ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
+
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        out.fill_(float("nan"))
+        with pytest.raises(ValueError, match="requires SM120"):
+            ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
+        assert torch.isnan(out).all()
+        return
+
+    ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
+    torch.cuda.synchronize(device)
     out_ref = torch.empty((seq_len, 12, 64), dtype=torch.float32, device=device)
     for start, end in ((0, 128), (128, seq_len)):
         qs = q_rot[start:end].transpose(0, 1)
@@ -731,12 +745,6 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     cos_sim = F.cosine_similarity(out.float().flatten(), out_ref.flatten(), dim=0).item()
     assert cos_sim >= 0.998, f"FP8 vision attention cosine similarity too low: {cos_sim:.6f}"
     torch.testing.assert_close(out.float(), out_ref, atol=7e-2, rtol=7e-2)
-
-    # Non-float32 cos/sin must fail closed with ValueError (preventing 2x OOB reads).
-    with pytest.raises(ValueError, match="contiguous float32 cos"):
-        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos.to(torch.bfloat16), sin, q_fp8, k_fp8, v_fp8)
-    with pytest.raises(ValueError, match="contiguous float32 sin"):
-        ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
 
 
 def test_ovis_ocr3_vision_pos_and_rope2d():
@@ -1039,10 +1047,13 @@ def test_ovis_ocr3_attn_output_gate_and_mxfp8():
     assert (sm_out != 0).all()
 
 
-@pytest.mark.parametrize(("mxfp8_vit", "use_fp8_attn"), [(False, False), (True, True)])
+@pytest.mark.parametrize(("mxfp8_vit", "use_fp8_attn"), [(False, False), (True, False), (True, True)])
 def test_ovis_ocr3_prepared_vision_module_end_to_end(mxfp8_vit: bool, use_fp8_attn: bool):
-    """Exercise PreparedVision across all 12 ViT blocks + 2x2 Spatial PatchMerger on SM120."""
+    """Exercise PreparedVision across all 12 ViT blocks + 2x2 Spatial PatchMerger."""
     device = torch.device("cuda", 0)
+    if use_fp8_attn and torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("FP8 vision attention requires SM120")
+
     gen = torch.Generator(device=device).manual_seed(4010 + int(mxfp8_vit))
     cap = 512
 
