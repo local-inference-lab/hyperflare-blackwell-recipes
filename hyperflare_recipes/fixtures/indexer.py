@@ -49,10 +49,15 @@ class IndexerBenchmarkInputs:
             a["page_table"][0].copy_(table)
         else:
             a["page_table"].copy_(table.expand_as(a["page_table"]))
-        if a["active_width"] is not None:
-            a["active_width"].fill_(pages * 64)
         counts = sorted({min(pages * 64, 512), pages * 64})
-        self.producers = tuple(partial(a["cache_lengths"].fill_, count) for count in counts)
+        active_width = a["active_width"]
+
+        def _set_length(count: int) -> None:
+            a["cache_lengths"].fill_(count)
+            if active_width is not None:
+                active_width.fill_(count)
+
+        self.producers = tuple(partial(_set_length, count) for count in counts)
         self.producers[-1]()
 
     @property

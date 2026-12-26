@@ -3223,3 +3223,216 @@ def test_tp4_looped_stack_collective_parity(tmp_path: Path):
         nprocs=4,
         join=True,
     )
+
+
+@torch.no_grad()
+def test_glm54_indexer_32h_prefill_fused_and_fallback_cuda_graph_replay(monkeypatch) -> None:
+    """PreparedGlm54Indexer matches exact physical-slot reference across fused and fallback CUDA graph replay."""
+    from b12x.attention.dsa_indexer.reference import paged_decode_logits_reference
+
+    from hyperflare_recipes.recipes.glm54 import indexer as glm54_indexer
+    from hyperflare_recipes.recipes.glm54.indexer import (
+        IndexMetadata,
+        IndexScratch,
+        IndexState,
+        PreparedGlm54Indexer,
+    )
+    from hyperflare_recipes.recipes.glm54.model import Glm54Indexer
+
+    device = torch.device("cuda:0")
+    rows = 4096
+    blocks = 80  # 5,120 tokens (> topk=2048 and > 4,096)
+    block_table = _permuted_block_table(blocks, seed=54785, device=device)
+
+    gen = torch.Generator(device="cpu").manual_seed(54785)
+    weights = {
+        "indexer.wk": (torch.randn((INDEX_HEAD_DIM, HIDDEN_SIZE), generator=gen) * (HIDDEN_SIZE**-0.5))
+        .to(torch.bfloat16)
+        .to(device),
+        "indexer.wq_b": (
+            torch.randn((INDEX_NUM_HEADS * INDEX_HEAD_DIM, Q_LORA_RANK), generator=gen) * (Q_LORA_RANK**-0.5)
+        )
+        .to(torch.bfloat16)
+        .to(device),
+        "indexer.weights_proj": (torch.randn((INDEX_NUM_HEADS, HIDDEN_SIZE), generator=gen) * (HIDDEN_SIZE**-0.5))
+        .to(torch.bfloat16)
+        .to(device),
+        "indexer.k_norm.weight": torch.ones((INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+        "indexer.k_norm.bias": (torch.randn((INDEX_HEAD_DIM,), generator=gen) * 0.05).to(device),
+    }
+    config = _make_glm54_config()
+    with torch.device("meta"):
+        idx_module = Glm54Indexer(config.text_config, layer_idx=0)
+
+    source_all = (torch.randn((rows + 512, HIDDEN_SIZE), generator=gen) * 0.5).to(torch.bfloat16).to(device)
+    q_resid_all = (torch.randn((rows + 512, Q_LORA_RANK), generator=gen) * 0.5).to(torch.bfloat16).to(device)
+
+    phys_to_log: dict[int, int] = {}
+    for p_i in range(blocks):
+        pid = int(block_table[p_i].item())
+        for off in range(PAGE_RECORDS):
+            phys_to_log[pid * PAGE_RECORDS + off] = p_i * PAGE_RECORDS + off
+
+    def _run_mode(use_fused: bool) -> dict[str, torch.Tensor]:
+        monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: use_fused)
+        state = IndexState.allocate(blocks, device)
+        scratch = IndexScratch.allocate(rows, blocks, "prefill", device)
+        meta = IndexMetadata.allocate(rows, 1, blocks, device)
+        source_buf = torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+        q_resid_buf = torch.empty((rows, Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+        arena = ScratchArena(device)
+        saved_scores: dict[str, torch.Tensor] = {}
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="glm54-indexer-32h-replay",
+            workload_schema=f"glm54-indexer-fused-{int(use_fused)}",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            session.register_scratch(arena)
+            op = PreparedGlm54Indexer(
+                idx_module,
+                weights,
+                source_buf,
+                q_resid_buf,
+                scratch,
+                state,
+                meta,
+                mode="prefill",
+                session=session,
+                name=f"idx_32h_{int(use_fused)}",
+                workspace=arena,
+            )
+            if use_fused:
+                assert len(op.selectors) == 1
+                assert op.select_step == rows
+            else:
+                assert len(op.selectors) == 8
+                assert op.select_step == 512
+
+            session.tune()
+            arena.release_preparation()
+
+            if use_fused:
+                assert op.selectors[0].plan.prepared.state.layout.caps.route == "prefill_fused"
+                assert op.selectors[0].plan.prepared.state.layout.layout.route == "prefill_fused"
+            else:
+                assert all(sel.plan.prepared.state.layout.caps.route == "auto" for sel in op.selectors)
+                assert all(sel.plan.prepared.state.layout.layout.route == "packed_contiguous" for sel in op.selectors)
+
+            # Warmup + capture bound forward into a single static CUDA graph.
+            meta.block_table[0].copy_(block_table)
+            meta.state_slots.fill_(0)
+            meta.requests.zero_()
+            meta.positions.fill_(-1)
+            meta.mrope_positions.fill_(-1)
+            meta.token_slots.fill_(-1)
+            meta.positions[:64].copy_(torch.arange(64, dtype=torch.int64, device=device))
+            meta.mrope_positions[:, :64].copy_(meta.positions[:64].unsqueeze(0).expand(3, -1))
+            meta.token_slots[:64].copy_(
+                compute_token_slots(
+                    meta.positions[:64],
+                    block_table.unsqueeze(0),
+                    torch.zeros(64, dtype=torch.int32, device=device),
+                    page_tokens=PAGE_RECORDS,
+                )
+            )
+            source_buf.copy_(source_all[:rows])
+            q_resid_buf.copy_(q_resid_all[:rows])
+            op(source_buf, q_resid_buf, meta)
+            torch.cuda.synchronize(device)
+
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            graph = torch.cuda.CUDAGraph()
+            with session.capture(), torch.cuda.graph(graph, stream=stream):
+                op(source_buf, q_resid_buf, meta)
+            torch.cuda.synchronize(device)
+            session.freeze()
+
+            # Reset cache cleanly before verifying 3 dynamic-length / padded-row replays.
+            # Note: trial 2 (0..2559) populates prefix keys 0..511 in state.cache, so trial 3
+            # (positions 512..4607) exercises chunked continuation across 4,608 visible tokens.
+            state.cache.zero_()
+            trials = [
+                ("short_padded_300", 0, 300, [0, 1, 63, 150, 299]),
+                ("mid_padded_2560", 0, 2560, [0, 511, 512, 2048, 2559]),
+                ("full_4096_offset512", 512, 4096, [0, 511, 512, 2047, 3072, 4095]),
+            ]
+            for label, start_pos, active_rows, sample_rows in trials:
+                source_buf.zero_()
+                q_resid_buf.zero_()
+                source_buf[:active_rows].copy_(source_all[start_pos : start_pos + active_rows])
+                q_resid_buf[:active_rows].copy_(q_resid_all[start_pos : start_pos + active_rows])
+
+                meta.positions.fill_(-1)
+                meta.mrope_positions.fill_(-1)
+                meta.token_slots.fill_(-1)
+                active_pos = torch.arange(start_pos, start_pos + active_rows, dtype=torch.int64, device=device)
+                meta.positions[:active_rows].copy_(active_pos)
+                meta.mrope_positions[:, :active_rows].copy_(active_pos.unsqueeze(0).expand(3, -1))
+                meta.token_slots[:active_rows].copy_(
+                    compute_token_slots(
+                        active_pos,
+                        block_table.unsqueeze(0),
+                        torch.zeros(active_rows, dtype=torch.int32, device=device),
+                        page_tokens=PAGE_RECORDS,
+                    )
+                )
+
+                graph.replay()
+                torch.cuda.synchronize(device)
+
+                # Verify active_width and selected_lengths contracts, including padded rows (position == -1).
+                expected_lengths = (meta.positions + 1).clamp_min(0).to(torch.int32)
+                assert int(op._active_width.item()) == int(expected_lengths.amax().item())
+                assert torch.equal(scratch.selected_lengths, expected_lengths.clamp_max(INDEX_TOPK))
+                if active_rows < rows:
+                    assert bool((scratch.topk_indices[active_rows:] == -1).all().item()), (
+                        f"{label} (fused={use_fused}): padded rows must emit all -1"
+                    )
+
+                # Verify exact physical-slot reference parity on sampled active rows spanning selector slices.
+                row_idx = torch.tensor(sample_rows, dtype=torch.long, device=device)
+                flat_cache = state.cache.view(state.cache.shape[0], -1)
+                ref_logits = paged_decode_logits_reference(
+                    q_fp8=scratch.query_fp8[row_idx],
+                    weights=scratch.weights[row_idx].to(torch.float32),
+                    index_k_cache=flat_cache,
+                    real_page_table=block_table.unsqueeze(0).contiguous(),
+                    query_row_to_batch=torch.zeros(len(sample_rows), dtype=torch.int32, device=device),
+                    seqlens_per_query=expected_lengths[row_idx],
+                    page_size=PAGE_RECORDS,
+                )
+                ref_k = min(INDEX_TOPK, int(ref_logits.shape[1]))
+                ref_vals, _ = torch.topk(ref_logits, k=ref_k, dim=1, largest=True, sorted=True)
+
+                trial_sorted = []
+                for i, r in enumerate(sample_rows):
+                    n_valid = int((ref_vals[i] > -1e30).sum().item())
+                    got_i = scratch.topk_indices[r]
+                    assert bool((got_i[n_valid:] == -1).all().item())
+                    got_valid = got_i[:n_valid]
+                    assert bool((got_valid >= 0).all().item())
+                    assert got_valid.unique().numel() == n_valid
+                    got_log = torch.tensor(
+                        [phys_to_log[int(x.item())] for x in got_valid],
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    got_ref = ref_logits[i, got_log]
+                    assert bool((got_ref > -1e30).all().item())
+                    got_s, _ = torch.sort(got_ref, descending=True)
+                    exp_s = ref_vals[i, :n_valid]
+                    assert (got_s - exp_s).abs().max().item() <= 1e-3, (
+                        f"{label} (fused={use_fused}) row={r}: max score err {(got_s - exp_s).abs().max().item():.4g}"
+                    )
+                    trial_sorted.append(got_s.cpu())
+                saved_scores[label] = torch.cat(trial_sorted)
+        return saved_scores
+
+    fused_scores = _run_mode(True)
+    fallback_scores = _run_mode(False)
+    for label in fused_scores:
+        assert (fused_scores[label] - fallback_scores[label]).abs().max().item() <= 1e-3

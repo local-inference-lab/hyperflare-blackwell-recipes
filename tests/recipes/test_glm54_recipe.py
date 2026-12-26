@@ -943,11 +943,167 @@ def test_glm54_multimodal_contract_and_frontend():
 
 
 def test_glm54_indexer_detects_32h_prefill_fused_support(monkeypatch) -> None:
-    from b12x.attention.dsa_indexer import fp8_prefill_fused
-
     from hyperflare_recipes.recipes.glm54.indexer import _supports_32h_prefill_fused
 
-    monkeypatch.setattr(fp8_prefill_fused, "supports_fp8_prefill_fused", lambda **_kwargs: True)
-    assert _supports_32h_prefill_fused() is True
-    monkeypatch.setattr(fp8_prefill_fused, "supports_fp8_prefill_fused", lambda **_kwargs: False)
+    mod_name = "b12x.attention.dsa_indexer.fp8_prefill_fused"
+    # Missing optional submodule fails closed to False.
+    monkeypatch.setitem(sys.modules, mod_name, None)
     assert _supports_32h_prefill_fused() is False
+
+    # Present submodule without supports_fp8_prefill_fused attribute fails closed to False.
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace())
+    assert _supports_32h_prefill_fused() is False
+
+    # Present predicate returning True/False forwards the exact 32-head GLM-5.4 contract.
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _probe_true(**kwargs):
+        seen_kwargs.append(kwargs)
+        return True
+
+    def _probe_false(**kwargs):
+        seen_kwargs.append(kwargs)
+        return False
+
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(supports_fp8_prefill_fused=_probe_true))
+    assert _supports_32h_prefill_fused() is True
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(supports_fp8_prefill_fused=_probe_false))
+    assert _supports_32h_prefill_fused() is False
+
+    expected = {
+        "num_heads": 32,
+        "head_dim": 128,
+        "page_size": 64,
+        "topk": 2048,
+        "shared_page_table": True,
+    }
+    assert seen_kwargs == [expected, expected]
+
+
+def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> None:
+    from hyperflare_recipes.recipes.glm54 import indexer as glm54_indexer
+
+    rows = 4096
+    blocks = 8
+    device = torch.device("cpu")
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return SimpleNamespace()
+
+    class _FakeProjection:
+        plan = _FakePlan()
+
+    class _FakeSelector:
+        def __init__(self, q_fp8, weights, cache, page_table, cache_lengths, active_width, topk_indices, **kwargs):
+            self.q_rows = int(q_fp8.shape[0])
+            self.active_width = active_width
+            self.caps = kwargs["caps"]
+            self.name = kwargs["name"]
+            self.plan = _FakePlan()
+
+    monkeypatch.setattr(glm54_indexer.sm103, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(glm54_indexer, "prepare_projection", lambda *_a, **_kw: _FakeProjection())
+    monkeypatch.setattr(glm54_indexer, "UnquantizedProjection", lambda *_a, **_kw: _FakeProjection())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_write_keys", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_prepare_queries", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer, "PreparedSparseIndexer", _FakeSelector)
+    monkeypatch.setattr(glm54_indexer, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(glm54_indexer, "persistent_copy", lambda t: t)
+
+    module = SimpleNamespace(
+        hidden_size=glm54_indexer.INDEX_HIDDEN_SIZE,
+        n_heads=glm54_indexer.INDEX_NUM_HEADS,
+        head_dim=glm54_indexer.INDEX_HEAD_DIM,
+        qk_rope_head_dim=glm54_indexer.INDEX_ROPE_DIM,
+        index_topk=glm54_indexer.INDEX_TOPK,
+        k_norm=SimpleNamespace(eps=glm54_indexer.INDEX_K_NORM_EPS),
+    )
+    weights = {
+        "indexer.wk": torch.empty((1,), dtype=torch.bfloat16, device=device),
+        "indexer.wq_b": torch.empty((1,), dtype=torch.bfloat16, device=device),
+        "indexer.weights_proj": torch.empty((1,), dtype=torch.bfloat16, device=device),
+        "indexer.k_norm.weight": torch.ones((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+        "indexer.k_norm.bias": torch.zeros((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+    }
+    source = torch.empty((rows, glm54_indexer.INDEX_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+    query_residual = torch.empty((rows, glm54_indexer.INDEX_Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+    scratch = glm54_indexer.IndexScratch.allocate(rows, blocks, "prefill", device)
+    state = glm54_indexer.IndexState.allocate(blocks, device)
+    metadata = glm54_indexer.IndexMetadata.allocate(rows, 1, blocks, device)
+
+    monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: True)
+    fused = glm54_indexer.PreparedGlm54Indexer(
+        module,
+        weights,
+        source,
+        query_residual,
+        scratch,
+        state,
+        metadata,
+        mode="prefill",
+        session=SimpleNamespace(),
+        name="idx_fused",
+        workspace=None,
+    )
+    assert len(fused.selectors) == 1
+    assert fused.select_step == rows
+    assert fused._use_prefill_fused is True
+    assert fused._use_active_width is True
+    assert fused._active_width is not None
+    assert fused.selectors[0].caps.route == "prefill_fused"
+    assert fused.selectors[0].caps.max_q_rows == rows
+    assert fused.selectors[0].active_width is fused._active_width
+
+    monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: False)
+    fallback = glm54_indexer.PreparedGlm54Indexer(
+        module,
+        weights,
+        source,
+        query_residual,
+        scratch,
+        state,
+        metadata,
+        mode="prefill",
+        session=SimpleNamespace(),
+        name="idx_fallback",
+        workspace=None,
+    )
+    assert len(fallback.selectors) == 8
+    assert fallback.select_step == 512
+    assert fallback._use_prefill_fused is False
+    assert fallback._use_active_width is True
+    assert fallback._active_width is not None
+    assert all(sel.caps.route == "auto" for sel in fallback.selectors)
+    assert all(sel.caps.max_q_rows == 512 for sel in fallback.selectors)
+    assert all(sel.active_width is fallback._active_width for sel in fallback.selectors)
+
+
+def test_indexer_benchmark_inputs_updates_active_width_per_trial() -> None:
+    from hyperflare_recipes.fixtures.indexer import IndexerBenchmarkInputs
+
+    pages = 16
+    rows = 64
+    original = {
+        "q_fp8": torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn),
+        "query_weights": torch.empty((rows, 32), dtype=torch.float32),
+        "index_k_cache": torch.empty((pages, 64 * 132), dtype=torch.uint8),
+        "page_table": torch.empty((1, pages), dtype=torch.int32).expand(rows, pages),
+        "cache_lengths": torch.empty((rows,), dtype=torch.int32),
+        "active_width": torch.empty((1,), dtype=torch.int32),
+        "output_indices": torch.empty((rows, 2048), dtype=torch.int32),
+        "output_scores": None,
+    }
+    inputs = IndexerBenchmarkInputs(original)
+    assert len(inputs.producers) == 2
+    assert int(inputs.arguments["active_width"].item()) == pages * 64
+    assert bool((inputs.arguments["cache_lengths"] == pages * 64).all().item())
+
+    inputs.producers[0]()
+    assert int(inputs.arguments["active_width"].item()) == 512
+    assert bool((inputs.arguments["cache_lengths"] == 512).all().item())
+
+    inputs.producers[1]()
+    assert int(inputs.arguments["active_width"].item()) == pages * 64
+    assert bool((inputs.arguments["cache_lengths"] == pages * 64).all().item())
