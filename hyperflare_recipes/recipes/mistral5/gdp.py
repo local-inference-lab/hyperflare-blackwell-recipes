@@ -1361,6 +1361,7 @@ class PreparedGDP:
                 workspace=workspace,
                 encoded=gated_mx_rows,
                 activation_mode="quantized",
+                rhs_prefetch_ready=True,
             )
         else:
             assert scratch.gated is not None

@@ -15,6 +15,7 @@ from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -26,6 +27,21 @@ if TYPE_CHECKING:
     from ignition.preparation.scratch import ScratchArena
 
 
+def _mxfp8_block_cols(width: int) -> int:
+    """Select the widest supported column tile (1024, 512, 256, or 128) dividing ``width``."""
+    for candidate in (1024, 512, 256):
+        if width % candidate == 0:
+            return candidate
+    return 128
+
+
+def _clamped_relu2_launch_config(num_elements: int) -> tuple[int, int]:
+    """Select ``(BLOCK_SIZE, num_warps)`` for elementwise clamped squared-ReLU."""
+    if num_elements <= 16384:
+        return 256, 2
+    return 1024, 4
+
+
 @triton.jit
 def _clamped_relu2_kernel(
     x_ptr,
@@ -34,13 +50,18 @@ def _clamped_relu2_kernel(
     clamp_scale,
     inv_clamp_scale,
     BLOCK_SIZE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr = False,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_elements
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     clamped = clamp_scale * libdevice.tanh(x * inv_clamp_scale)
     relu = tl.maximum(0.0, clamped, tl.PropagateNan.ALL)
     tl.store(out_ptr + offsets, (relu * relu).to(out_ptr.dtype.element_ty), mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -56,6 +77,8 @@ def _clamped_relu2_mxfp8_kernel(
     WIDTH: tl.constexpr,
     K_TILES: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
+    ENABLE_PDL: tl.constexpr = False,
 ):
     """Fused clamped squared-ReLU + block-32 MXFP8 quantization (bit-exact to b12x)."""
     row = tl.program_id(0).to(tl.int64)
@@ -75,7 +98,12 @@ def _clamped_relu2_mxfp8_kernel(
         )
         pad_u8 = tl.full((sf_groups,), 127, dtype=tl.uint8)
         tl.store(scale_mma_ptr + sf_offs, pad_u8)
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
         return
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     col_base = col_block * BLOCK_COLS
     offs_2d = groups_local[:, None] * 32 + tl.arange(0, 32)[None, :]
@@ -101,7 +129,8 @@ def _clamped_relu2_mxfp8_kernel(
         q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
     )
     e8m0_u8 = e8m0.to(tl.uint8)
-    tl.store(scale_rows_ptr + row * sf_k + groups_global, e8m0_u8)
+    if WRITE_SCALE_ROWS:
+        tl.store(scale_rows_ptr + row * sf_k + groups_global, e8m0_u8)
     sf_offs = (
         (row // 128) * (K_TILES * 512)
         + (groups_global // 4) * 512
@@ -110,6 +139,8 @@ def _clamped_relu2_mxfp8_kernel(
         + (groups_global % 4)
     )
     tl.store(scale_mma_ptr + sf_offs, e8m0_u8)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def w2_weight_supports_fused_mxfp8(
@@ -154,10 +185,13 @@ def clamped_relu2(
         clamped = float(clamp_scale) * torch.tanh(x.float() * (1.0 / float(clamp_scale)))
         out.copy_(torch.relu(clamped).square().to(x.dtype))
         return out
-    block_size = 1024
+    block_size, num_warps = _clamped_relu2_launch_config(num_elements)
     grid = (triton.cdiv(num_elements, block_size), 1, 1)
     args = (x, out, num_elements, float(clamp_scale), 1.0 / float(clamp_scale))
-    options = dict(BLOCK_SIZE=block_size, num_warps=4)
+    use_pdl = supports_triton_pdl(x.device)
+    options = dict(BLOCK_SIZE=block_size, ENABLE_PDL=use_pdl, num_warps=num_warps)
+    if use_pdl:
+        options["launch_pdl"] = True
     if torch.compiler.is_compiling():
         launch_triton(_clamped_relu2_kernel, None, args, grid, **options)
     else:
@@ -252,6 +286,7 @@ class PreparedUngatedMLP:
         activation_mode: str = "auto",
         encoded=None,
         w2_mx: MXFP8Activation | None = None,
+        enable_pdl: bool = True,
     ) -> None:
         if clamp_scale <= 0.0:
             raise ValueError(f"clamp_scale must be positive, got {clamp_scale!r}")
@@ -274,7 +309,7 @@ class PreparedUngatedMLP:
         self.output = output
         self._functional_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
 
-        def make_projection(x, weight, y, suffix, *, preencoded=None):
+        def make_projection(x, weight, y, suffix, *, preencoded=None, rhs_prefetch_ready=False):
             if isinstance(weight, torch.Tensor):
                 if preencoded is not None:
                     raise ValueError(f"{name}{suffix}: unquantized projection does not accept pre-encoded MXFP8 input")
@@ -288,12 +323,14 @@ class PreparedUngatedMLP:
                 workspace=workspace,
                 activation_mode=activation_mode,
                 encoded=preencoded,
+                rhs_prefetch_ready=rhs_prefetch_ready,
             )
 
         tokens = int(source.shape[0])
         width = int(projected.shape[1])
         self._tokens = tokens
         self._width = width
+        use_pdl = bool(enable_pdl) and supports_triton_pdl(source.device)
         self._fuse_w2_mxfp8 = (
             workspace is not None
             and tokens > 0
@@ -309,20 +346,41 @@ class PreparedUngatedMLP:
             intermediate = torch.zeros_like(projected)
         self.intermediate = intermediate
         self.w2_mx: MXFP8Activation | None = None
-        self.w1 = make_projection(source, w1_weight, projected, ".w1", preencoded=encoded)
+        self.w1 = make_projection(
+            source,
+            w1_weight,
+            projected,
+            ".w1",
+            preencoded=encoded,
+            rhs_prefetch_ready=bool(enable_pdl) and (encoded is not None),
+        )
         if self._fuse_w2_mxfp8:
             if w2_mx is not None and w2_mx.values.shape == (tokens, width):
                 self.w2_mx = w2_mx
             else:
                 self.w2_mx = allocate_mxfp8_activation(tokens, width, source.device)
             self.w2 = make_projection(
-                projected, w2_weight, output, ".w2", preencoded=self.w2_mx.as_mxfp8_rows()
+                projected,
+                w2_weight,
+                output,
+                ".w2",
+                preencoded=self.w2_mx.as_mxfp8_rows(),
+                rhs_prefetch_ready=bool(enable_pdl),
             )
-            block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+            block_cols = _mxfp8_block_cols(width)
             k_tiles = width // 128
             padded_rows = ((tokens + 127) // 128) * 128
             self._fused_grid = (padded_rows, width // block_cols, 1)
-            self._fused_options = dict(WIDTH=width, K_TILES=k_tiles, BLOCK_COLS=block_cols, num_warps=4)
+            self._fused_options = dict(
+                WIDTH=width,
+                K_TILES=k_tiles,
+                BLOCK_COLS=block_cols,
+                WRITE_SCALE_ROWS=False,
+                ENABLE_PDL=use_pdl,
+                num_warps=4,
+            )
+            if use_pdl:
+                self._fused_options["launch_pdl"] = True
             self._fused_compiled = prepare_triton(
                 _clamped_relu2_mxfp8_kernel,
                 (
@@ -344,9 +402,11 @@ class PreparedUngatedMLP:
             self.w2 = make_projection(intermediate, w2_weight, output, ".w2")
             self._fused_compiled = None
             num_elements = projected.numel()
-            self._act_block = 1024
+            self._act_block, act_warps = _clamped_relu2_launch_config(num_elements)
             self._act_grid = (triton.cdiv(num_elements, self._act_block), 1, 1) if num_elements > 0 else (0, 1, 1)
-            self._act_options = dict(BLOCK_SIZE=self._act_block, num_warps=4)
+            self._act_options = dict(BLOCK_SIZE=self._act_block, ENABLE_PDL=use_pdl, num_warps=act_warps)
+            if use_pdl:
+                self._act_options["launch_pdl"] = True
             self._act_compiled = (
                 prepare_triton(
                     _clamped_relu2_kernel,

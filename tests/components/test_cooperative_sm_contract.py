@@ -1076,7 +1076,7 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
     monkeypatch.setattr(m5_moe, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(m5_moe, "prepare_projection", fake_prepare_projection)
     monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
-    monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda: SimpleNamespace()))
     monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(
         m5_moe,

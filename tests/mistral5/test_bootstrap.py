@@ -1301,7 +1301,11 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
     """_clamped_relu2_mxfp8_kernel matches clamped_relu2 + b12x quantize_dense_rows bit-for-bit."""
     from b12x.quantization import mxfp8
 
-    from hyperflare_recipes.recipes.mistral5.mlp import _clamped_relu2_mxfp8_kernel, clamped_relu2
+    from hyperflare_recipes.recipes.mistral5.mlp import (
+        _clamped_relu2_mxfp8_kernel,
+        _mxfp8_block_cols,
+        clamped_relu2,
+    )
     from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
 
     device = torch.device("cuda")
@@ -1326,7 +1330,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
 
     fused_mx = allocate_mxfp8_activation(tokens, width, device)
     fused_mx.scale_mma.zero_()
-    block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+    block_cols = _mxfp8_block_cols(width)
     k_tiles = width // 128
     padded_rows = ((tokens + 127) // 128) * 128
     _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
@@ -1341,6 +1345,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         WIDTH=width,
         K_TILES=k_tiles,
         BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=True,
         num_warps=4,
     )
     torch.cuda.synchronize()
@@ -1358,6 +1363,30 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         for g in range(k_tiles * 4):
             off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
             assert int(fused_mma[off].item()) == 127
+
+    # WRITE_SCALE_ROWS=False skips scale_rows writes while preserving values and scale_mma.
+    no_rows_mx = allocate_mxfp8_activation(tokens, width, device)
+    no_rows_mx.scale_rows.fill_(0xA5)
+    no_rows_mx.scale_mma.zero_()
+    _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
+        x,
+        no_rows_mx.values,
+        no_rows_mx.scale_rows,
+        no_rows_mx.scale_mma,
+        int(x.stride(0)),
+        tokens,
+        clamp_scale,
+        1.0 / clamp_scale,
+        WIDTH=width,
+        K_TILES=k_tiles,
+        BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=False,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(no_rows_mx.values.view(torch.uint8), ref_mx.values.view(torch.uint8))
+    assert (no_rows_mx.scale_rows == 0xA5).all()
+    assert torch.equal(no_rows_mx.scale_mma.view(-1), fused_mx.scale_mma.view(-1))
 
 
 @pytest.mark.skipif(

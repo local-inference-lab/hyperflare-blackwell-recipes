@@ -20,6 +20,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     uses_quantized_dense_activation,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
@@ -60,14 +61,19 @@ def _gather_rows_bf16_kernel(
     SRC_ROWS: tl.constexpr,
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    idx = tl.load(indices_ptr + row).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < HIDDEN
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    idx = tl.load(indices_ptr + row).to(tl.int64)
     valid = (idx >= 0) & (idx < SRC_ROWS)
     val = tl.load(src_ptr + idx * src_row_stride + cols, mask=mask & valid, other=0.0)
     tl.store(dst_ptr + row * dst_row_stride + cols, val, mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @dataclass(frozen=True)
@@ -854,14 +860,18 @@ class PreparedMistral5Decoder:
             name=f"{name}.embedding",
             num_rows=metadata.gdp.num_tokens,
         )
+        use_pdl = supports_triton_pdl(self.device)
         expand_block = triton.next_power_of_2(config.dim)
         self._expand_grid = (self.tokens, 1, 1)
         self._expand_options = dict(
             HIDDEN_SIZE=config.dim,
             NUM_STREAMS=config.wide_residual.num_residuals,
             BLOCK_SIZE=expand_block,
+            ENABLE_PDL=use_pdl,
             num_warps=_num_warps_for_block(expand_block, self.tokens),
         )
+        if use_pdl:
+            self._expand_options["launch_pdl"] = True
         self._expand_compiled = prepare_triton(
             _expand_embedding_kernel,
             (
@@ -885,8 +895,11 @@ class PreparedMistral5Decoder:
                 SRC_ROWS=self.tokens,
                 HIDDEN=config.dim,
                 BLOCK=gather_block,
+                ENABLE_PDL=use_pdl,
                 num_warps=_num_warps_for_block(gather_block),
             )
+            if use_pdl:
+                self._gather_options["launch_pdl"] = True
             self._gather_compiled = prepare_triton(
                 _gather_rows_bf16_kernel,
                 (
@@ -934,6 +947,7 @@ class PreparedMistral5Decoder:
             eps_2=eps,
             store_normed_2=True,
             emit_mxfp8_2=False,
+            write_scale_rows=False,
         )
 
         mqa_mode = "prefill" if mode in ("prefill", "mixed") else "decode"
@@ -1038,6 +1052,7 @@ class PreparedMistral5Decoder:
                         eps_1=eps,
                         store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
+                        write_scale_rows=False,
                     )
                     dense_ffn = PreparedUngatedMLP(
                         self.scratch.ffn_in,
@@ -1077,6 +1092,7 @@ class PreparedMistral5Decoder:
                         eps_1=eps,
                         store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
+                        write_scale_rows=False,
                     )
                     moe_layer = PreparedLatentMoE(
                         block_w.ffn,
@@ -1172,6 +1188,7 @@ class PreparedMistral5Decoder:
                 eps_2=eps,
                 store_normed_2=True,
                 emit_mxfp8_2=False,
+                write_scale_rows=False,
             )
             prepared_blocks.append(
                 _PreparedBlock(

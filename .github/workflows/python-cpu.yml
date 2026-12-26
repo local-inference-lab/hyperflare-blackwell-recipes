@@ -202,6 +202,7 @@ jobs:
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_pdl_fusion_wave.py \
             tests/components/test_pdl_compile.py \
+            tests/components/test_gated_norm.py \
             tests/components/test_vram_diet_main_allocs.py \
             tests/components/test_probability_mask.py \
             tests/components/test_sm120_shared_components_fixes.py \

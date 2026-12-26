@@ -15,7 +15,7 @@ from b12x.preparation import PreparationSession
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
-from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
+from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -512,7 +512,7 @@ class PreparedLatentMoE:
             else None
         )
         self.routed_norm = (
-            PreparedTorchRMSNorm(
+            PreparedRMSNorm(
                 scratch.reduced_expert_out,
                 weights.routed_expert_norm,
                 scratch.normed_latent,
@@ -548,6 +548,7 @@ class PreparedLatentMoE:
             activation_mode=activation_mode,
             encoded=shared_encoded,
             w2_mx=scratch.shared.w2_mx,
+            enable_pdl=(shared_workspace is None or shared_workspace is routed_workspace),
         )
         self.shared_all_reduce = (
             PreparedAllReduce(
@@ -585,7 +586,7 @@ class PreparedLatentMoE:
             if self.routed_all_reduce is not None:
                 self.routed_all_reduce.functional(session=session)
             if self.routed_norm is not None:
-                self.routed_norm.functional(session=session)
+                self.routed_norm = self.routed_norm.functional()
             self.proj_up.functional(session=session)
         if shared and not self._shared_functional:
             self._shared_functional = True
