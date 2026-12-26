@@ -901,10 +901,12 @@
     `--host-embedding`, and `--prompt-logprobs`) once Helios 3D
     `ImageLayoutKind::Glm` / video support (`NVIDIA/hyperflare-inference#1406`)
     and persistent NVDEC preallocation (`NVIDIA/hyperflare-inference#1393`)
-    land, add decode context parallelism (DCP) over sharded KV/index/SWA planes
-    when needed for multi-rank long-context capacity, and add `glm54` to the
-    pinned offline template fixture generator (`prepare_templates.py` in
-    `NVIDIA/hyperflare-inference`) so its CI parametrization in
+    land, qualify live 78-layer export and `flare run` serving on official
+    native MXFP8 `glm-5.4` (`zai-org/GLM-5.4`), add decode context parallelism
+    (DCP) over sharded KV/index/SWA planes when needed for multi-rank
+    long-context capacity, and add `glm54` (including `chat_template.zai.patch.json`)
+    to the pinned offline template fixture generator (`prepare_templates.py` in
+    `NVIDIA/hyperflare-inference`) so its CI parametrizations in
     `.github/workflows/python-cpu.yml` can be re-enabled. Close once multimodal
     and text exported-core serving, DCP, and offline template fixture coverage
     pass qualification.

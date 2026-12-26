@@ -32,7 +32,6 @@ from ignition.preparation.persistent import (
     persistent_empty,
     persistent_zeros,
 )
-from ignition.preparation.quantization import weight_scale_name
 from ignition.preparation.rebuild_manifest import weight_container
 
 from .model import Glm54Config, create_model_tree, is_full_indexer_layer
@@ -713,7 +712,7 @@ class Glm54WeightLoader(DirectWeightLoader):
         elif kv_fmt == "mxfp8":
             from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-            scale_suffix = weight_scale_name(self.quantization)
+            scale_suffix = self._resolve_scale_name("weight_scale")
             kv_w_src = self._sources[f"{kv_prefix}.weight"]
             kv_s_src = self._sources[f"{kv_prefix}.{scale_suffix}"]
             full_kv_shape = (text.num_attention_heads * kv_head_width, text.kv_lora_rank)

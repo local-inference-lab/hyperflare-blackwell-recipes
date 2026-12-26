@@ -1738,10 +1738,11 @@ class DirectWeightLoader:
         fp4 = fmt == "mxfp4"
         pack = 2 if fp4 else 1
         dtype = torch.uint8 if fp4 else torch.float8_e4m3fn
+        resolved_scale = self._resolve_scale_name(scale_name)
         weights, block_scales = [], []
         for prefix, row_range in zip(prefixes, row_ranges, strict=True):
             weight = self._sources[f"{prefix}.weight"]
-            scale = self._sources[f"{prefix}.{self._resolve_scale_name(scale_name)}"]
+            scale = self._sources[f"{prefix}.{resolved_scale}"]
             if weight.ndim != 2 or weight.dtype != dtype:
                 raise ValueError(f"{prefix}: {fmt.upper()} weight must be a {dtype} matrix")
             rows, stored_columns = weight.shape
@@ -1970,6 +1971,7 @@ class DirectWeightLoader:
         w2 = persistent_empty((count, hidden_size, local), dtype=torch.float8_e4m3fn, device=self.device)
         s13 = torch.empty((count, w1_rows, hidden_size // 32), dtype=torch.uint8, device=self.device)
         s2 = torch.empty((count, hidden_size, local // 32), dtype=torch.uint8, device=self.device)
+        resolved_scale = self._resolve_scale_name(scale_name)
         for index, prefix in enumerate(prefixes):
             part_targets = (
                 ((up_name, w13[index], s13[index]),
@@ -1981,7 +1983,7 @@ class DirectWeightLoader:
             )
             for projection, values, scales in part_targets:
                 source = self._sources[f"{prefix}.{projection}.{weight_name}"]
-                scale = self._sources[f"{prefix}.{projection}.{self._resolve_scale_name(scale_name)}"]
+                scale = self._sources[f"{prefix}.{projection}.{resolved_scale}"]
                 is_down = projection == down_name
                 rows, columns = ((hidden_size, intermediate_size) if is_down
                                  else (intermediate_size, hidden_size))

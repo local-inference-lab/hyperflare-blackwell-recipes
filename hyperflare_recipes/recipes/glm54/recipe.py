@@ -601,7 +601,7 @@ class Glm54Parameters(RecipeParameters):
                         weights_bytes += _nvfp4_draft_head_bytes(world_size)
                     elif draft_head == "mxfp8" and not online_mxfp8:
                         weights_bytes += mxfp8_linear_bytes(
-                            _padded_local_vocab_rows(world_size), _HIDDEN_SIZE, retain_scale_rows=False
+                            _padded_local_vocab_rows(world_size), _HIDDEN_SIZE, retain_scale_rows=True
                         )
             return max(1, weights_bytes)
 
