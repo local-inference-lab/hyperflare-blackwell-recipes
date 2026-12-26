@@ -3432,7 +3432,9 @@ def test_glm54_indexer_32h_prefill_fused_and_fallback_cuda_graph_replay(monkeypa
                 saved_scores[label] = torch.cat(trial_sorted)
         return saved_scores
 
-    fused_scores = _run_mode(True)
+    supports_fused = glm54_indexer._supports_32h_prefill_fused()
     fallback_scores = _run_mode(False)
-    for label in fused_scores:
-        assert (fused_scores[label] - fallback_scores[label]).abs().max().item() <= 1e-3
+    if supports_fused:
+        fused_scores = _run_mode(True)
+        for label in fused_scores:
+            assert (fused_scores[label] - fallback_scores[label]).abs().max().item() <= 1e-3

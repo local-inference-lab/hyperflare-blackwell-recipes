@@ -15,7 +15,10 @@ from b12x.attention.dsa_indexer import glm_unpooled
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+from hyperflare_recipes.components.indexer import (
+    PreparedSparseIndexer,
+    supports_fp8_prefill_fused_route,
+)
 from hyperflare_recipes.components.indexer_sm103 import Sm103SparseIndexer
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from ignition.preparation.persistent import persistent_copy
@@ -36,18 +39,12 @@ _SELECT_ROWS = 512
 
 
 def _supports_32h_prefill_fused() -> bool:
-    try:
-        from b12x.attention.dsa_indexer.fp8_prefill_fused import supports_fp8_prefill_fused
-    except ImportError:
-        return False
-    return bool(
-        supports_fp8_prefill_fused(
-            num_heads=INDEX_NUM_HEADS,
-            head_dim=INDEX_HEAD_DIM,
-            page_size=PAGE_RECORDS,
-            topk=INDEX_TOPK,
-            shared_page_table=True,
-        )
+    return supports_fp8_prefill_fused_route(
+        num_heads=INDEX_NUM_HEADS,
+        head_dim=INDEX_HEAD_DIM,
+        page_size=PAGE_RECORDS,
+        topk=INDEX_TOPK,
+        shared_page_table=True,
     )
 
 
@@ -336,7 +333,6 @@ class PreparedGlm54Indexer:
         self.position_axes = position_axes
         self.apply_mrope = bool(apply_mrope)
         self.k_norm_eps = float(getattr(module.k_norm, "eps", INDEX_K_NORM_EPS))
-        self.select_step = min(select_chunk_rows, rows) if mode == "prefill" else rows
         self._functional = False
         self.source: torch.Tensor | None = source
         self.query_residual: torch.Tensor | None = query_residual
@@ -476,8 +472,11 @@ class PreparedGlm54Indexer:
         self._use_prefill_fused = bool(
             mode == "prefill" and not self._sm103 and _supports_32h_prefill_fused()
         )
-        if self._use_prefill_fused:
-            self.select_step = rows
+        self.select_step = (
+            rows
+            if (mode != "prefill" or self._use_prefill_fused)
+            else min(select_chunk_rows, rows)
+        )
         self._active_width = (
             torch.full((1,), index_blocks * PAGE_RECORDS, dtype=torch.int32, device=device)
             if self._use_active_width
@@ -507,7 +506,7 @@ class PreparedGlm54Indexer:
                     page_size=PAGE_RECORDS,
                     output_index_space="physical",
                     mode=mode,
-                    route="prefill_fused" if self._use_prefill_fused else "auto",
+                    **({"route": "prefill_fused"} if self._use_prefill_fused else {}),
                 ),
                 session=session,
                 name=f"{name}.select" if len(self._slices) == 1 else f"{name}.select{start}",
@@ -583,6 +582,7 @@ class PreparedGlm54Indexer:
             self.metadata = None
             self.source = None
             self.query_residual = None
+            self._active_width = None
             self._functional = True
         return self
 
