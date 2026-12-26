@@ -712,6 +712,8 @@ class PreparedOwnerTopK:
     reduced or requantized.
     """
 
+    _cutoff_last: bool = False
+
     def __init__(self, local_indices, local_scores, active, rank, output, *,
                  owner_runtime, reduction_runtime=None, session, coordinator, name, buffers,
                  dependencies=(), local_counts=None, fused: bool = False,

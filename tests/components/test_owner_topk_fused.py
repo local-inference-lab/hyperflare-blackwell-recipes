@@ -1439,6 +1439,7 @@ def test_owner_topk_fused_cuda_parity_and_graph_capture(monkeypatch, world: int,
     warm_op._device = device
     warm_op._has_counts = True
     warm_op._encode_bf16 = True
+    warm_op._cutoff_last = False
     warm_op._compiled_fused = None
     owning_session = PreparationSession(device=device, autotune=False)
     register_finalizer(owning_session, warm_op._warmup_fused_triton)
@@ -2376,3 +2377,9 @@ def test_prepared_owner_topk_cutoff_last_requires_fused():
             fused=False,
             cutoff_last=True,
         )
+
+
+def test_prepared_owner_topk_uninitialized_cutoff_last_default():
+    """PreparedOwnerTopK instances allocated via object.__new__ default _cutoff_last to False."""
+    op = object.__new__(PreparedOwnerTopK)
+    assert op._cutoff_last is False
