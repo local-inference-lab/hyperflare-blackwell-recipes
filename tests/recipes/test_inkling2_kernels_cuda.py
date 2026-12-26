@@ -247,40 +247,72 @@ def test_cross_pass_router_and_fused_message_gates_match_reference(tokens):
         assert cos.item() >= 0.9999, f"tokens={tokens} stream={idx} cos={cos.item()}"
         assert rel_l2.item() <= 1.5e-2, f"tokens={tokens} stream={idx} rel_l2={rel_l2.item()}"
 
-    # Shared-hidden Q/K/V path (sliding loop layers; exercises _norm_cat_qkv_shared_hidden and _gate_mix_rms_norm_qkv_shared).
+    # Shared-hidden Q/K/V path (sliding loop layers; exercises fused decode, fused prefill, and fallback paths).
+    qkv_weights = tuple(
+        GateWeights(
+            down=raw_weights[idx][0],
+            forget_gain=torch.cat((raw_weights[idx][2], raw_weights[idx][1]), dim=0).contiguous(),
+            forget_t=raw_weights[idx][2].t().contiguous(),
+            gain_t=raw_weights[idx][1].t().contiguous(),
+        )
+        for idx in range(3)
+    )
     shared_gates = [
         PreparedMessageGate(
-            GateWeights(
-                down=raw_weights[idx][0],
-                forget_gain=torch.cat((raw_weights[idx][2], raw_weights[idx][1]), dim=0).contiguous(),
-                forget_t=raw_weights[idx][2].t().contiguous(),
-                gain_t=raw_weights[idx][1].t().contiguous(),
-            ),
+            qkv_weights[idx],
             shared_norm, stream_idx=idx, num_streams=num_streams,
             tokens=tokens, hidden=hidden, eps=eps,
         )
         for idx in range(3)
     ]
     qkv_cat = PreparedSharedQKVNormCat(shared_norm, base_stream=0, num_streams=num_streams,
-                                       tokens=tokens, hidden=hidden, eps=eps, device=device)
-    cat_q, cat_k, cat_v = qkv_cat(shared_dest, n0, n1, probs)
-    if qkv_cat.use_fused_mix:
-        outs = qkv_cat.mix_qkv(shared_dest, n0, n1, probs,
-                               shared_gates[0].compute_fg(cat_q),
-                               shared_gates[1].compute_fg(cat_k),
-                               shared_gates[2].compute_fg(cat_v))
+                                       tokens=tokens, hidden=hidden, eps=eps, device=device,
+                                       gates=qkv_weights)
+    if qkv_cat.use_fused_decode:
+        outs = qkv_cat.forward_fused(shared_dest, n0, n1, probs)
+    elif qkv_cat.use_fused_prefill:
+        outs = qkv_cat.apply_fused_prefill(shared_dest, n0, n1, probs)
     else:
-        outs = (
-            shared_gates[0].apply_with_cat(shared_dest, cat_q, n0, n1, probs),
-            shared_gates[1].apply_with_cat(shared_dest, cat_k, n0, n1, probs),
-            shared_gates[2].apply_with_cat(shared_dest, cat_v, n0, n1, probs),
-        )
+        cat_q, cat_k, cat_v = qkv_cat(shared_dest, n0, n1, probs)
+        if qkv_cat.use_fused_mix:
+            outs = qkv_cat.mix_qkv(shared_dest, n0, n1, probs,
+                                   shared_gates[0].compute_fg(cat_q),
+                                   shared_gates[1].compute_fg(cat_k),
+                                   shared_gates[2].compute_fg(cat_v))
+        else:
+            outs = (
+                shared_gates[0].apply_with_cat(shared_dest, cat_q, n0, n1, probs),
+                shared_gates[1].apply_with_cat(shared_dest, cat_k, n0, n1, probs),
+                shared_gates[2].apply_with_cat(shared_dest, cat_v, n0, n1, probs),
+            )
     for idx in range(3):
         ref = _reference_controller(shared_dest, s0, s1, queries[idx], *raw_weights[idx], shared_norm, eps)
         cos = torch.nn.functional.cosine_similarity(outs[idx].float().flatten(), ref.float().flatten(), dim=0)
         rel_l2 = (outs[idx].float() - ref.float()).norm() / ref.float().norm()
         assert cos.item() >= 0.9999, f"shared tokens={tokens} stream={idx} cos={cos.item()}"
         assert rel_l2.item() <= 1.5e-2, f"shared tokens={tokens} stream={idx} rel_l2={rel_l2.item()}"
+
+    # Shared-hidden fallback without gates (exercises _norm_cat_qkv_shared_hidden, mix_qkv, and apply_with_cat).
+    qkv_cat_fallback = PreparedSharedQKVNormCat(shared_norm, base_stream=0, num_streams=num_streams,
+                                                tokens=tokens, hidden=hidden, eps=eps, device=device)
+    cat_q, cat_k, cat_v = qkv_cat_fallback(shared_dest, n0, n1, probs)
+    if qkv_cat_fallback.use_fused_mix:
+        outs_fb = qkv_cat_fallback.mix_qkv(shared_dest, n0, n1, probs,
+                                           shared_gates[0].compute_fg(cat_q),
+                                           shared_gates[1].compute_fg(cat_k),
+                                           shared_gates[2].compute_fg(cat_v))
+    else:
+        outs_fb = (
+            shared_gates[0].apply_with_cat(shared_dest, cat_q, n0, n1, probs),
+            shared_gates[1].apply_with_cat(shared_dest, cat_k, n0, n1, probs),
+            shared_gates[2].apply_with_cat(shared_dest, cat_v, n0, n1, probs),
+        )
+    for idx in range(3):
+        ref = _reference_controller(shared_dest, s0, s1, queries[idx], *raw_weights[idx], shared_norm, eps)
+        cos = torch.nn.functional.cosine_similarity(outs_fb[idx].float().flatten(), ref.float().flatten(), dim=0)
+        rel_l2 = (outs_fb[idx].float() - ref.float()).norm() / ref.float().norm()
+        assert cos.item() >= 0.9999, f"shared fallback tokens={tokens} stream={idx} cos={cos.item()}"
+        assert rel_l2.item() <= 1.5e-2, f"shared fallback tokens={tokens} stream={idx} rel_l2={rel_l2.item()}"
 
 
 @torch.no_grad()
@@ -1028,3 +1060,42 @@ def test_decode_projection_matches_the_visit_of_the_unchanged_path():
     without_decode = gate.apply_with_cat(destination, cat, n0, n1, probs)
     torch.cuda.synchronize()
     assert torch.equal(with_decode, without_decode)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [512, 2048])
+def test_prefill_message_gate_is_bit_deterministic(tokens):
+    """Zero-intermediate prefill message gates (single and shared-QKV) must be bit-deterministic."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(71)
+    hidden, rank, eps = 2304, 64, 1e-6
+    s0 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    s1 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    queries = torch.randn(4, hidden, device=device, dtype=torch.float32) * (hidden ** -0.5)
+    dest = torch.randn(tokens, hidden, device=device, dtype=torch.float32)
+    norm = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+    qkv_weights = []
+    for _ in range(3):
+        down = (torch.randn(rank, 2 * hidden, device=device) * 0.02).to(torch.bfloat16)
+        gain = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+        forget = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+        qkv_weights.append(GateWeights(
+            down=down,
+            forget_gain=torch.cat((forget, gain), dim=0).contiguous(),
+            forget_t=forget.t().contiguous(),
+            gain_t=gain.t().contiguous(),
+        ))
+    gate = PreparedMessageGate(qkv_weights[0], norm, stream_idx=0, num_streams=4, tokens=tokens, hidden=hidden, eps=eps)
+    qkv_cat = PreparedSharedQKVNormCat(
+        norm, base_stream=0, num_streams=4, tokens=tokens, hidden=hidden, eps=eps, device=device,
+        gates=tuple(qkv_weights),
+    )
+    router = PreparedCrossPassRouter(queries, tokens=tokens, hidden=hidden, eps=eps)
+    n0, n1, probs = router(s0, s1)
+    first = gate(dest, n0, n1, probs)
+    first_qkv = qkv_cat.apply_fused_prefill(dest, n0, n1, probs)
+    for _ in range(5):
+        assert torch.equal(first, gate(dest, n0, n1, probs))
+        again_qkv = qkv_cat.apply_fused_prefill(dest, n0, n1, probs)
+        for a, b in zip(first_qkv, again_qkv, strict=True):
+            assert torch.equal(a, b)

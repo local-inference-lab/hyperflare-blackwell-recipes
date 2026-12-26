@@ -21,10 +21,13 @@ fused Tensor-Core Split-K Triton kernels read each gate weight once across the
 batch, deterministically reduce FP32 partials, fuse `tanh` + cross-pass mixing,
 and apply deterministic RMSNorm in 4 launches. Single-stream gates use the same
 Tensor-Core Split-K path for `2 <= T <= 7`. Intermediate sizes (`T <= 256`) use
-BF16 `F.linear` followed by fused mix+RMSNorm. For prefill (`T > 256`), a 2D
-Tensor-Core tiled Triton kernel fuses
-`Z @ [ForgetT, GainT]`, `tanh`, cross-pass mixing, and sum-of-squares accumulation
-without materializing `[T, 2H]` forget/gain tensors to DRAM.
+BF16 `F.linear` followed by fused mix+RMSNorm (and a single fused Q/K/V launch
+on sliding loop layers). For prefill (`T > 256`), a three-stage zero-intermediate
+Triton pipeline fuses RMSNorm + cross-pass message + down-projection directly
+into `Z [T, R]` (eliminating `[T, 2H]` `cat_bf16`), fuses `Z @ [ForgetT, GainT]`
++ `tanh` + cross-pass mixing + deterministic partial sum-of-squares directly into
+the BF16 output tensor, and applies RMSNorm scaling in place in L2 (sharing
+`Hidden`, `N0`, `N1`, and `NormWeight` across Q/K/V on sliding loop layers).
 
 Controller semantics follow Inkling2MessageController in vLLM PR #69028 at
 b3c0ff75424ea9393ce2dbfd2e912bb19f7323f0:
@@ -222,13 +225,100 @@ def _gate_mix_rms_norm_qkv_shared(
 
 
 @triton.jit
-def _fused_fg_mix_to_buf(
-    Hidden, N0, N1, Probs, Z, ForgetT, GainT, MixedOut, RowSumSq,
-    STREAM_IDX: tl.constexpr, NUM_STREAMS: tl.constexpr,
-    T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+def _norm_down_prefill(
+    Hidden, N0, N1, Probs, DownW, Z, stream_idx,
+    NUM_STREAMS: tl.constexpr,
+    T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr, EPS: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """2D Tensor-Core tiled fusion of `Z @ [ForgetT, GainT]`, tanh gating, cross-pass mix, and sum-of-squares."""
+    """Single-pass fused RMSNorm + cross-pass msg + Down projection -> Z [T, R] (zero cat_bf16 DRAM)."""
+    pid_m = tl.program_id(0)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rmask = rows < T
+    rows_i64 = rows.to(tl.int64)
+    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + stream_idx, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    p0 = 1.0 - p1
+    r_offs = tl.arange(0, RANK)
+
+    sum_h2 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    sum_m2 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc_h = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+    acc_m = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+
+    for k0 in range(0, HIDDEN, BLOCK_K):
+        k_offs = k0 + tl.arange(0, BLOCK_K)
+        kmask = k_offs < HIDDEN
+        mask = rmask[:, None] & kmask[None, :]
+        h = tl.load(Hidden + rows_i64[:, None] * HIDDEN + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        n0 = tl.load(N0 + rows_i64[:, None] * HIDDEN + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        n1 = tl.load(N1 + rows_i64[:, None] * HIDDEN + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        m = p0 * n0 + p1 * n1
+        sum_h2 += tl.sum(h * h, axis=1)
+        sum_m2 += tl.sum(m * m, axis=1)
+        wh = tl.load(DownW + r_offs[:, None] * (2 * HIDDEN) + k_offs[None, :], mask=kmask[None, :], other=0.0)
+        wm = tl.load(DownW + r_offs[:, None] * (2 * HIDDEN) + HIDDEN + k_offs[None, :], mask=kmask[None, :], other=0.0)
+        acc_h = tl.dot(h.to(tl.bfloat16), tl.trans(wh), acc_h)
+        acc_m = tl.dot(m.to(tl.bfloat16), tl.trans(wm), acc_m)
+
+    h_inv = tl.rsqrt(sum_h2 / HIDDEN + EPS)[:, None]
+    m_inv = tl.rsqrt(sum_m2 / HIDDEN + EPS)[:, None]
+    z = (acc_h * h_inv + acc_m * m_inv).to(tl.bfloat16)
+    tl.store(Z + rows_i64[:, None] * RANK + r_offs[None, :], z, mask=rmask[:, None])
+
+
+@triton.jit
+def _norm_down_qkv_prefill(
+    Hidden, N0, N1, Probs, DownQ, DownK, DownV, ZQ, ZK, ZV, base_stream,
+    NUM_STREAMS: tl.constexpr,
+    T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr, EPS: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Co-scheduled 3-CTA-per-row-tile Q/K/V norm+down sharing Hidden/N0/N1 in L2 with zero cat_bf16."""
+    s = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rmask = rows < T
+    rows_i64 = rows.to(tl.int64)
+    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + base_stream + s, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    p0 = 1.0 - p1
+    r_offs = tl.arange(0, RANK)
+    dw_ptr = DownQ if s == 0 else (DownK if s == 1 else DownV)
+    z_ptr = ZQ if s == 0 else (ZK if s == 1 else ZV)
+
+    sum_h2 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    sum_m2 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc_h = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+    acc_m = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+
+    for k0 in range(0, HIDDEN, BLOCK_K):
+        k_offs = k0 + tl.arange(0, BLOCK_K)
+        kmask = k_offs < HIDDEN
+        mask = rmask[:, None] & kmask[None, :]
+        h = tl.load(Hidden + rows_i64[:, None] * HIDDEN + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        n0 = tl.load(N0 + rows_i64[:, None] * HIDDEN + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        n1 = tl.load(N1 + rows_i64[:, None] * HIDDEN + k_offs[None, :], mask=mask, other=0.0).to(tl.float32)
+        m = p0 * n0 + p1 * n1
+        sum_h2 += tl.sum(h * h, axis=1)
+        sum_m2 += tl.sum(m * m, axis=1)
+        wh = tl.load(dw_ptr + r_offs[:, None] * (2 * HIDDEN) + k_offs[None, :], mask=kmask[None, :], other=0.0)
+        wm = tl.load(dw_ptr + r_offs[:, None] * (2 * HIDDEN) + HIDDEN + k_offs[None, :], mask=kmask[None, :], other=0.0)
+        acc_h = tl.dot(h.to(tl.bfloat16), tl.trans(wh), acc_h)
+        acc_m = tl.dot(m.to(tl.bfloat16), tl.trans(wm), acc_m)
+
+    h_inv = tl.rsqrt(sum_h2 / HIDDEN + EPS)[:, None]
+    m_inv = tl.rsqrt(sum_m2 / HIDDEN + EPS)[:, None]
+    z = (acc_h * h_inv + acc_m * m_inv).to(tl.bfloat16)
+    tl.store(z_ptr + rows_i64[:, None] * RANK + r_offs[None, :], z, mask=rmask[:, None])
+
+
+@triton.jit
+def _fused_fg_mix_bf16_sumsq(
+    Hidden, N0, N1, Probs, Z, ForgetT, GainT, OutBF16, PartSumSq, stream_idx,
+    NUM_STREAMS: tl.constexpr,
+    T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
+    NUM_N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    """2D Tensor-Core FG+mix writing L2-resident BF16 output + deterministic partial sum_sq [T, NUM_N]."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -236,37 +326,131 @@ def _fused_fg_mix_to_buf(
     rmask = rows < T
     cmask = cols < HIDDEN
     mask = rmask[:, None] & cmask[None, :]
+    rows_i64 = rows.to(tl.int64)
 
     r_offs = tl.arange(0, RANK)
-    z = tl.load(Z + rows[:, None] * RANK + r_offs[None, :], mask=rmask[:, None], other=0.0)
+    z = tl.load(Z + rows_i64[:, None] * RANK + r_offs[None, :], mask=rmask[:, None], other=0.0)
     wf = tl.load(ForgetT + r_offs[:, None] * HIDDEN + cols[None, :], mask=cmask[None, :], other=0.0)
     wg = tl.load(GainT + r_offs[:, None] * HIDDEN + cols[None, :], mask=cmask[None, :], other=0.0)
     f = tl.extra.cuda.libdevice.tanh(tl.dot(z, wf, out_dtype=tl.float32))
     g = tl.extra.cuda.libdevice.tanh(tl.dot(z, wg, out_dtype=tl.float32))
 
-    p1 = tl.load(Probs + rows * NUM_STREAMS + STREAM_IDX, mask=rmask, other=0.0).to(tl.float32)[:, None]
-    h = tl.load(Hidden + rows[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    s0 = tl.load(N0 + rows[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    s1 = tl.load(N1 + rows[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    m = (1.0 - p1) * s0 + p1 * s1
-    mixed = (1.0 - f) * h + g * m
-    tl.store(MixedOut + rows[:, None] * HIDDEN + cols[None, :], mixed.to(tl.bfloat16), mask=mask)
-    tl.atomic_add(RowSumSq + rows, tl.sum(mixed * mixed, axis=1), mask=rmask)
+    p1 = tl.load(Probs + rows_i64 * NUM_STREAMS + stream_idx, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    h = tl.load(Hidden + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    s0 = tl.load(N0 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    s1 = tl.load(N1 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    mixed = (1.0 - f) * h + g * ((1.0 - p1) * s0 + p1 * s1)
+    psq = tl.sum(tl.where(cmask[None, :], mixed * mixed, 0.0), axis=1)
+    tl.store(PartSumSq + rows_i64 * NUM_N + pid_n, psq, mask=rmask)
+    tl.store(OutBF16 + rows_i64[:, None] * HIDDEN + cols[None, :], mixed.to(tl.bfloat16), mask=mask)
 
 
 @triton.jit
-def _scale_rmsnorm(
-    Mixed, RowSumSq, NormW, Out,
-    HIDDEN: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
+def _fused_fg_mix_qkv_bf16_sumsq(
+    Hidden, N0, N1, Probs, ZQ, ZK, ZV,
+    FQ, GQ, FK, GK, FV, GV,
+    OQ, OK, OV, SQ, SK, SV, base_stream,
+    NUM_STREAMS: tl.constexpr,
+    T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
+    NUM_N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    valid = cols < HIDDEN
-    x = tl.load(Mixed + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
-    ss = tl.load(RowSumSq + row).to(tl.float32)
-    inv = tl.rsqrt(ss / HIDDEN + EPS)
-    gamma = tl.load(NormW + cols, valid, other=0.0).to(tl.float32)
-    tl.store(Out + row * HIDDEN + cols, (x * inv * gamma).to(tl.bfloat16), valid)
+    """Shared-QKV 2D tiled FG+mix reading Hidden, N0, N1 once for Q, K, and V."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < T
+    cmask = cols < HIDDEN
+    mask = rmask[:, None] & cmask[None, :]
+    rows_i64 = rows.to(tl.int64)
+    r_offs = tl.arange(0, RANK)
+
+    h = tl.load(Hidden + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    s0 = tl.load(N0 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    s1 = tl.load(N1 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    pbase = rows_i64 * NUM_STREAMS + base_stream
+    z_off = rows_i64[:, None] * RANK + r_offs[None, :]
+    w_off = r_offs[:, None] * HIDDEN + cols[None, :]
+    o_off = rows_i64[:, None] * HIDDEN + cols[None, :]
+
+    z = tl.load(ZQ + z_off, mask=rmask[:, None], other=0.0)
+    f = tl.extra.cuda.libdevice.tanh(tl.dot(z, tl.load(FQ + w_off, mask=cmask[None, :], other=0.0), out_dtype=tl.float32))
+    g = tl.extra.cuda.libdevice.tanh(tl.dot(z, tl.load(GQ + w_off, mask=cmask[None, :], other=0.0), out_dtype=tl.float32))
+    p = tl.load(Probs + pbase + 0, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    mx = (1.0 - f) * h + g * ((1.0 - p) * s0 + p * s1)
+    tl.store(SQ + rows_i64 * NUM_N + pid_n, tl.sum(tl.where(cmask[None, :], mx * mx, 0.0), axis=1), mask=rmask)
+    tl.store(OQ + o_off, mx.to(tl.bfloat16), mask=mask)
+
+    z = tl.load(ZK + z_off, mask=rmask[:, None], other=0.0)
+    f = tl.extra.cuda.libdevice.tanh(tl.dot(z, tl.load(FK + w_off, mask=cmask[None, :], other=0.0), out_dtype=tl.float32))
+    g = tl.extra.cuda.libdevice.tanh(tl.dot(z, tl.load(GK + w_off, mask=cmask[None, :], other=0.0), out_dtype=tl.float32))
+    p = tl.load(Probs + pbase + 1, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    mx = (1.0 - f) * h + g * ((1.0 - p) * s0 + p * s1)
+    tl.store(SK + rows_i64 * NUM_N + pid_n, tl.sum(tl.where(cmask[None, :], mx * mx, 0.0), axis=1), mask=rmask)
+    tl.store(OK + o_off, mx.to(tl.bfloat16), mask=mask)
+
+    z = tl.load(ZV + z_off, mask=rmask[:, None], other=0.0)
+    f = tl.extra.cuda.libdevice.tanh(tl.dot(z, tl.load(FV + w_off, mask=cmask[None, :], other=0.0), out_dtype=tl.float32))
+    g = tl.extra.cuda.libdevice.tanh(tl.dot(z, tl.load(GV + w_off, mask=cmask[None, :], other=0.0), out_dtype=tl.float32))
+    p = tl.load(Probs + pbase + 2, mask=rmask, other=0.0).to(tl.float32)[:, None]
+    mx = (1.0 - f) * h + g * ((1.0 - p) * s0 + p * s1)
+    tl.store(SV + rows_i64 * NUM_N + pid_n, tl.sum(tl.where(cmask[None, :], mx * mx, 0.0), axis=1), mask=rmask)
+    tl.store(OV + o_off, mx.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _scale_from_sumsq_inplace(
+    OutBF16, PartSumSq, NormW,
+    T: tl.constexpr, HIDDEN: tl.constexpr, EPS: tl.constexpr, NUM_N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_N_POW2: tl.constexpr,
+):
+    """In-place BF16 RMSNorm scaling from deterministic partial sum_sq (L2-resident, zero copy)."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < T
+    cmask = cols < HIDDEN
+    mask = rmask[:, None] & cmask[None, :]
+    rows_i64 = rows.to(tl.int64)
+    n_offs = tl.arange(0, NUM_N_POW2)
+    psq = tl.load(PartSumSq + rows_i64[:, None] * NUM_N + n_offs[None, :],
+                  mask=rmask[:, None] & (n_offs[None, :] < NUM_N), other=0.0)
+    inv = tl.rsqrt(tl.sum(psq, axis=1) / HIDDEN + EPS)[:, None]
+    gamma = tl.load(NormW + cols, mask=cmask, other=0.0).to(tl.float32)[None, :]
+    x = tl.load(OutBF16 + rows_i64[:, None] * HIDDEN + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    tl.store(OutBF16 + rows_i64[:, None] * HIDDEN + cols[None, :], (x * inv * gamma).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _scale_qkv_from_sumsq_inplace(
+    OQ, OK, OV, SQ, SK, SV, NormW,
+    T: tl.constexpr, HIDDEN: tl.constexpr, EPS: tl.constexpr, NUM_N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, NUM_N_POW2: tl.constexpr,
+):
+    """Fused in-place BF16 RMSNorm scaling for Q, K, and V sharing NormW."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < T
+    cmask = cols < HIDDEN
+    mask = rmask[:, None] & cmask[None, :]
+    rows_i64 = rows.to(tl.int64)
+    n_offs = tl.arange(0, NUM_N_POW2)
+    nmask = rmask[:, None] & (n_offs[None, :] < NUM_N)
+    gamma = tl.load(NormW + cols, mask=cmask, other=0.0).to(tl.float32)[None, :]
+    off = rows_i64[:, None] * HIDDEN + cols[None, :]
+    soff = rows_i64[:, None] * NUM_N + n_offs[None, :]
+
+    inv = tl.rsqrt(tl.sum(tl.load(SQ + soff, mask=nmask, other=0.0), axis=1) / HIDDEN + EPS)[:, None]
+    tl.store(OQ + off, (tl.load(OQ + off, mask=mask, other=0.0).to(tl.float32) * inv * gamma).to(tl.bfloat16), mask=mask)
+
+    inv = tl.rsqrt(tl.sum(tl.load(SK + soff, mask=nmask, other=0.0), axis=1) / HIDDEN + EPS)[:, None]
+    tl.store(OK + off, (tl.load(OK + off, mask=mask, other=0.0).to(tl.float32) * inv * gamma).to(tl.bfloat16), mask=mask)
+
+    inv = tl.rsqrt(tl.sum(tl.load(SV + soff, mask=nmask, other=0.0), axis=1) / HIDDEN + EPS)[:, None]
+    tl.store(OV + off, (tl.load(OV + off, mask=mask, other=0.0).to(tl.float32) * inv * gamma).to(tl.bfloat16), mask=mask)
 
 
 @triton.jit(do_not_specialize=("base_stream",))
@@ -637,20 +821,23 @@ class PreparedMessageGate:
         bf16_n0 = example("bf16_n0", (tokens, hidden), torch.bfloat16)
         bf16_n1 = example("bf16_n1", (tokens, hidden), torch.bfloat16)
         probs = example("probs", (tokens, num_streams), torch.float32)
-        cat_bf16 = example("cat_bf16", (tokens, 2 * hidden), torch.bfloat16)
         z_bf16 = example("z_bf16", (tokens, rank), torch.bfloat16)
         out_bf16 = example("out_bf16", (tokens, hidden), torch.bfloat16)
 
         block = triton.next_power_of_2(hidden)
-        self._norm_cat_opts = dict(
-            STREAM_IDX=stream_idx, NUM_STREAMS=num_streams,
-            HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False,
-        )
-        self._norm_cat_compiled = prepare_triton(
-            _norm_cat_from_cross_pass, (fp32_h, bf16_n0, bf16_n1, probs, cat_bf16),
-            (tokens, NORM_CAT_ROLES, 1), **self._norm_cat_opts,
-        ).compiled
+        self._norm_cat_compiled = None
+        if not self.use_tiled_fg:
+            cat_bf16 = example("cat_bf16", (tokens, 2 * hidden), torch.bfloat16)
+            self._norm_cat_opts = dict(
+                STREAM_IDX=stream_idx, NUM_STREAMS=num_streams,
+                HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False,
+            )
+            self._norm_cat_compiled = prepare_triton(
+                _norm_cat_from_cross_pass, (fp32_h, bf16_n0, bf16_n1, probs, cat_bf16),
+                (tokens, NORM_CAT_ROLES, 1), **self._norm_cat_opts,
+            ).compiled
 
+        self._norm_down_prefill_compiled = None
         self._tiled_compiled = None
         self._scale_compiled = None
         self._mix_norm_compiled = None
@@ -688,24 +875,43 @@ class PreparedMessageGate:
                 **self._gate_projection_opts,
             ).compiled
         if self.use_tiled_fg:
-            mixed_bf16 = example("mixed_bf16", (tokens, hidden), torch.bfloat16)
-            row_ss = example("row_ss", (tokens,), torch.float32)
-            bm, bn = 64, 128
-            self._tiled_grid = (triton.cdiv(tokens, bm), triton.cdiv(hidden, bn), 1)
+            bm_nd, bk_nd = 64, 64
+            self._norm_down_grid = (triton.cdiv(tokens, bm_nd), 1, 1)
+            self._norm_down_opts = dict(
+                NUM_STREAMS=num_streams,
+                T=tokens, HIDDEN=hidden, RANK=rank, EPS=eps,
+                BLOCK_M=bm_nd, BLOCK_K=bk_nd, num_warps=4, num_stages=2,
+            )
+            self._norm_down_prefill_compiled = prepare_triton(
+                _norm_down_prefill,
+                (fp32_h, bf16_n0, bf16_n1, probs, self.down_w, z_bf16, stream_idx),
+                self._norm_down_grid, **self._norm_down_opts,
+            ).compiled
+
+            bm, bn = 32, 128
+            num_n = triton.cdiv(hidden, bn)
+            self._num_n = num_n
+            part_sumsq = example("part_sumsq", (tokens, num_n), torch.float32)
+            self._tiled_grid = (triton.cdiv(tokens, bm), num_n, 1)
             self._tiled_opts = dict(
-                STREAM_IDX=stream_idx, NUM_STREAMS=num_streams,
-                T=tokens, HIDDEN=hidden, RANK=rank,
+                NUM_STREAMS=num_streams,
+                T=tokens, HIDDEN=hidden, RANK=rank, NUM_N=num_n,
                 BLOCK_M=bm, BLOCK_N=bn, num_warps=4, num_stages=2,
             )
             self._tiled_compiled = prepare_triton(
-                _fused_fg_mix_to_buf,
-                (fp32_h, bf16_n0, bf16_n1, probs, z_bf16, self.forget_t, self.gain_t, mixed_bf16, row_ss),
+                _fused_fg_mix_bf16_sumsq,
+                (fp32_h, bf16_n0, bf16_n1, probs, z_bf16, self.forget_t, self.gain_t, out_bf16, part_sumsq, stream_idx),
                 self._tiled_grid, **self._tiled_opts,
             ).compiled
-            self._scale_opts = dict(HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False)
+            self._scale_grid = (triton.cdiv(tokens, 32), num_n, 1)
+            self._scale_opts = dict(
+                T=tokens, HIDDEN=hidden, EPS=eps, NUM_N=num_n,
+                BLOCK_M=32, BLOCK_N=bn, NUM_N_POW2=triton.next_power_of_2(num_n),
+                num_warps=4, enable_fp_fusion=False,
+            )
             self._scale_compiled = prepare_triton(
-                _scale_rmsnorm, (mixed_bf16, row_ss, norm_weight, out_bf16),
-                (tokens, 1, 1), **self._scale_opts,
+                _scale_from_sumsq_inplace, (out_bf16, part_sumsq, norm_weight),
+                self._scale_grid, **self._scale_opts,
             ).compiled
         elif self.use_single_tc:
             mixed_bf16 = example("mixed_bf16", (tokens, hidden), torch.bfloat16)
@@ -780,17 +986,16 @@ class PreparedMessageGate:
         out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
         if self.use_tiled_fg:
             z = F.linear(cat_bf16, self.down_w)
-            mixed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
-            row_ss = torch.zeros((self.tokens,), dtype=torch.float32, device=device)
+            part_sumsq = torch.empty((self.tokens, self._num_n), dtype=torch.float32, device=device)
             launch_triton(
-                _fused_fg_mix_to_buf, self._tiled_compiled,
-                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, mixed, row_ss),
+                _fused_fg_mix_bf16_sumsq, self._tiled_compiled,
+                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, out, part_sumsq, self.stream_idx),
                 self._tiled_grid, **self._tiled_opts,
             )
             launch_triton(
-                _scale_rmsnorm, self._scale_compiled,
-                (mixed, row_ss, self.norm_weight, out),
-                (self.tokens, 1, 1), **self._scale_opts,
+                _scale_from_sumsq_inplace, self._scale_compiled,
+                (out, part_sumsq, self.norm_weight),
+                self._scale_grid, **self._scale_opts,
             )
             return out
         if self.use_single_tc:
@@ -819,6 +1024,27 @@ class PreparedMessageGate:
         return out
 
     def __call__(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
+        if self.use_tiled_fg:
+            device = hidden.device
+            z = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=device)
+            launch_triton(
+                _norm_down_prefill, self._norm_down_prefill_compiled,
+                (hidden, n0, n1, probs, self.down_w, z, self.stream_idx),
+                self._norm_down_grid, **self._norm_down_opts,
+            )
+            out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+            part_sumsq = torch.empty((self.tokens, self._num_n), dtype=torch.float32, device=device)
+            launch_triton(
+                _fused_fg_mix_bf16_sumsq, self._tiled_compiled,
+                (hidden, n0, n1, probs, z, self.forget_t, self.gain_t, out, part_sumsq, self.stream_idx),
+                self._tiled_grid, **self._tiled_opts,
+            )
+            launch_triton(
+                _scale_from_sumsq_inplace, self._scale_compiled,
+                (out, part_sumsq, self.norm_weight),
+                self._scale_grid, **self._scale_opts,
+            )
+            return out
         cat_bf16 = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=hidden.device)
         launch_triton(
             _norm_cat_from_cross_pass, self._norm_cat_compiled,
@@ -829,7 +1055,7 @@ class PreparedMessageGate:
 
 
 class PreparedSharedQKVNormCat:
-    """Computes Q, K, and V `[nh, nm]` inputs and fused decode gate-mix in minimal Triton launches."""
+    """Computes Q, K, and V `[nh, nm]` inputs and fused decode/prefill gate-mix in minimal Triton launches."""
 
     def __init__(self, norm_weight: torch.Tensor, *, base_stream: int, num_streams: int,
                  tokens: int, hidden: int, eps: float, device, examples=None,
@@ -852,6 +1078,11 @@ class PreparedSharedQKVNormCat:
             and 1 <= tokens <= _DECODE_FUSE_MAX_TOKENS
             and rank >= 16 and (rank & (rank - 1)) == 0 and hidden >= 16
         )
+        self.use_fused_prefill = (
+            gates is not None
+            and tokens >= _PREFILL_FUSE_MIN_TOKENS
+            and rank > 0 and (rank & (rank - 1)) == 0
+        )
         self.use_fused_mix = tokens < _PREFILL_FUSE_MIN_TOKENS and not self.use_fused_decode
         declarations = {} if examples is None else examples
 
@@ -870,6 +1101,9 @@ class PreparedSharedQKVNormCat:
         self._qkv_down_compiled = None
         self._qkv_fg_compiled = None
         self._qkv_norm_compiled = None
+        self._prefill_nd_compiled = None
+        self._prefill_fg_compiled = None
+        self._prefill_sc_compiled = None
 
         if self.use_fused_decode:
             gq, gk, gv = gates
@@ -919,18 +1153,69 @@ class PreparedSharedQKVNormCat:
             ).compiled
             return
 
-        out_q = example("out_q", (tokens, 2 * hidden), torch.bfloat16)
-        out_k = example("out_k", (tokens, 2 * hidden), torch.bfloat16)
-        out_v = example("out_v", (tokens, 2 * hidden), torch.bfloat16)
+        if self.use_fused_prefill:
+            gq, gk, gv = gates
+            zq = example("pref_zq", (tokens, rank), torch.bfloat16)
+            zk = example("pref_zk", (tokens, rank), torch.bfloat16)
+            zv = example("pref_zv", (tokens, rank), torch.bfloat16)
+            oq = example("pref_oq", (tokens, hidden), torch.bfloat16)
+            ok = example("pref_ok", (tokens, hidden), torch.bfloat16)
+            ov = example("pref_ov", (tokens, hidden), torch.bfloat16)
+            bm_nd, bk_nd = 64, 64
+            self._prefill_nd_grid = (3, triton.cdiv(tokens, bm_nd), 1)
+            self._prefill_nd_opts = dict(
+                NUM_STREAMS=num_streams,
+                T=tokens, HIDDEN=hidden, RANK=rank, EPS=eps,
+                BLOCK_M=bm_nd, BLOCK_K=bk_nd, num_warps=4, num_stages=2,
+            )
+            self._prefill_nd_compiled = prepare_triton(
+                _norm_down_qkv_prefill,
+                (fp32_h, bf16_n0, bf16_n1, probs, gq.down, gk.down, gv.down, zq, zk, zv, base_stream),
+                self._prefill_nd_grid, **self._prefill_nd_opts,
+            ).compiled
+            bm_fg, bn_fg = 32, 128
+            num_n = triton.cdiv(hidden, bn_fg)
+            self._prefill_num_n = num_n
+            sq = example("pref_sq", (tokens, num_n), torch.float32)
+            sk = example("pref_sk", (tokens, num_n), torch.float32)
+            sv = example("pref_sv", (tokens, num_n), torch.float32)
+            self._prefill_fg_grid = (triton.cdiv(tokens, bm_fg), num_n, 1)
+            self._prefill_fg_opts = dict(
+                NUM_STREAMS=num_streams,
+                T=tokens, HIDDEN=hidden, RANK=rank, NUM_N=num_n,
+                BLOCK_M=bm_fg, BLOCK_N=bn_fg, num_warps=4, num_stages=2,
+            )
+            self._prefill_fg_compiled = prepare_triton(
+                _fused_fg_mix_qkv_bf16_sumsq,
+                (fp32_h, bf16_n0, bf16_n1, probs, zq, zk, zv,
+                 gq.forget_t, gq.gain_t, gk.forget_t, gk.gain_t, gv.forget_t, gv.gain_t,
+                 oq, ok, ov, sq, sk, sv, base_stream),
+                self._prefill_fg_grid, **self._prefill_fg_opts,
+            ).compiled
+            self._prefill_sc_grid = (triton.cdiv(tokens, 32), num_n, 1)
+            self._prefill_sc_opts = dict(
+                T=tokens, HIDDEN=hidden, EPS=eps, NUM_N=num_n,
+                BLOCK_M=32, BLOCK_N=bn_fg, NUM_N_POW2=triton.next_power_of_2(num_n),
+                num_warps=4, enable_fp_fusion=False,
+            )
+            self._prefill_sc_compiled = prepare_triton(
+                _scale_qkv_from_sumsq_inplace,
+                (oq, ok, ov, sq, sk, sv, norm_weight),
+                self._prefill_sc_grid, **self._prefill_sc_opts,
+            ).compiled
+            return
+
         self._opts = dict(
             BASE_STREAM=base_stream, NUM_STREAMS=num_streams,
             HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False,
         )
+        out_q = example("out_q", (tokens, 2 * hidden), torch.bfloat16)
+        out_k = example("out_k", (tokens, 2 * hidden), torch.bfloat16)
+        out_v = example("out_v", (tokens, 2 * hidden), torch.bfloat16)
         self._compiled = prepare_triton(
             _norm_cat_qkv_shared_hidden, (fp32_h, bf16_n0, bf16_n1, probs, out_q, out_k, out_v),
             (tokens, 1, 1), **self._opts,
         ).compiled
-
         if self.use_fused_mix:
             fg_q = example("fg_q", (tokens, 2 * hidden), torch.bfloat16)
             fg_k = example("fg_k", (tokens, 2 * hidden), torch.bfloat16)
@@ -943,6 +1228,39 @@ class PreparedSharedQKVNormCat:
                 (fp32_h, bf16_n0, bf16_n1, probs, fg_q, fg_k, fg_v, norm_weight, oq, ok, ov),
                 (tokens, 1, 1), **self._opts,
             ).compiled
+
+    def apply_fused_prefill(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor):
+        if not self.use_fused_prefill:
+            raise RuntimeError("apply_fused_prefill requires use_fused_prefill=True (gates provided, T >= 257, power-of-two rank)")
+        device = hidden.device
+        gq, gk, gv = self.gates
+        zq = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=device)
+        zk = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=device)
+        zv = torch.empty((self.tokens, self.rank), dtype=torch.bfloat16, device=device)
+        launch_triton(
+            _norm_down_qkv_prefill, self._prefill_nd_compiled,
+            (hidden, n0, n1, probs, gq.down, gk.down, gv.down, zq, zk, zv, self.base_stream),
+            self._prefill_nd_grid, **self._prefill_nd_opts,
+        )
+        oq = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+        ok = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+        ov = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+        sq = torch.empty((self.tokens, self._prefill_num_n), dtype=torch.float32, device=device)
+        sk = torch.empty((self.tokens, self._prefill_num_n), dtype=torch.float32, device=device)
+        sv = torch.empty((self.tokens, self._prefill_num_n), dtype=torch.float32, device=device)
+        launch_triton(
+            _fused_fg_mix_qkv_bf16_sumsq, self._prefill_fg_compiled,
+            (hidden, n0, n1, probs, zq, zk, zv,
+             gq.forget_t, gq.gain_t, gk.forget_t, gk.gain_t, gv.forget_t, gv.gain_t,
+             oq, ok, ov, sq, sk, sv, self.base_stream),
+            self._prefill_fg_grid, **self._prefill_fg_opts,
+        )
+        launch_triton(
+            _scale_qkv_from_sumsq_inplace, self._prefill_sc_compiled,
+            (oq, ok, ov, sq, sk, sv, self.norm_weight),
+            self._prefill_sc_grid, **self._prefill_sc_opts,
+        )
+        return oq, ok, ov
 
     def forward_fused(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor):
         """Run fused 4-launch Q/K/V Tensor-Core Split-K message gate + RMSNorm."""
@@ -978,6 +1296,8 @@ class PreparedSharedQKVNormCat:
     def __call__(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor):
         if self.use_fused_decode:
             raise RuntimeError("PreparedSharedQKVNormCat prepared for fused decode; call forward_fused() instead")
+        if self.use_fused_prefill:
+            raise RuntimeError("PreparedSharedQKVNormCat prepared for fused prefill; call apply_fused_prefill() instead")
         device = hidden.device
         out_q = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
         out_k = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
@@ -991,8 +1311,8 @@ class PreparedSharedQKVNormCat:
 
     def mix_qkv(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
                 fg_q: torch.Tensor, fg_k: torch.Tensor, fg_v: torch.Tensor):
-        if self.use_fused_decode or not self.use_fused_mix:
-            raise RuntimeError("mix_qkv is only prepared when use_fused_mix=True and use_fused_decode=False")
+        if self.use_fused_decode or self.use_fused_prefill or not self.use_fused_mix:
+            raise RuntimeError("mix_qkv is only prepared when use_fused_mix=True and fused decode/prefill are inactive")
         device = hidden.device
         oq = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
         ok = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
