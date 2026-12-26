@@ -90,7 +90,7 @@ class PreparedContextCapture:
     until its accepted prefix is known.
     """
 
-    def __init__(self, metadata, columns, window, *, compact_prefill=False):
+    def __init__(self, metadata, columns, window, *, compact_prefill=False, on_tap_complete=None):
         rows = metadata.positions.numel()
         compact = compact_prefill and metadata.starts.numel() == 1 and rows > window
         if compact:
@@ -98,6 +98,8 @@ class PreparedContextCapture:
         self.shape = (rows, columns)
         self.device = metadata.positions.device
         self.compact = compact
+        self.on_tap_complete = on_tap_complete
+        self._tap_fired = False
 
     def functional(self):
         return self
@@ -117,19 +119,38 @@ class PreparedContextCapture:
         return None, None
 
     def begin(self, metadata=None):
+        self._tap_fired = False
         return torch.empty(self.shape, dtype=torch.bfloat16, device=self.device), *self._indices(metadata)
 
     def __call__(self, state, hidden, column):
+        if self.on_tap_complete is not None and self._tap_fired:
+            raise RuntimeError(
+                "PreparedContextCapture output was already handed off to on_tap_complete "
+                "in this round; call begin() before writing again"
+            )
         output, indices, live = state
         values = hidden if indices is None else torch.where(live[:, None], hidden[indices], 0)
-        output[:, column:column + hidden.shape[-1]].copy_(values)
+        end = column + hidden.shape[-1]
+        output[:, column:end].copy_(values)
+        if self.on_tap_complete is not None and end == self.shape[1]:
+            self._tap_fired = True
+            self.on_tap_complete(state)
         return state
 
     def write_selected(self, state, values, column):
+        if self.on_tap_complete is not None and self._tap_fired:
+            raise RuntimeError(
+                "PreparedContextCapture output was already handed off to on_tap_complete "
+                "in this round; call begin() before writing again"
+            )
         output, _, live = state
         if live is not None:
             values = torch.where(live[:, None], values, 0)
-        output[:, column:column + values.shape[-1]].copy_(values)
+        end = column + values.shape[-1]
+        output[:, column:end].copy_(values)
+        if self.on_tap_complete is not None and end == self.shape[1]:
+            self._tap_fired = True
+            self.on_tap_complete(state)
         return state
 
 
