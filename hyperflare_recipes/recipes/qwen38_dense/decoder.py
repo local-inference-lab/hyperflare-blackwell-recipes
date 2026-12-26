@@ -564,7 +564,8 @@ class PreparedDecoder:
         )
         self.context_capture = (PreparedContextCapture(metadata,
             config.hidden * len(config.draft.target_layers), config.draft.attention.window,
-            compact_prefill=mode == "prefill").functional() if weights.draft is not None else None)
+            compact_prefill=(mode == "prefill" and config.draft.attention.window is not None)).functional()
+            if weights.draft is not None else None)
         self.auxiliary = (None if self.context_capture is None else torch.empty(
             self.context_capture.shape, dtype=torch.bfloat16, device=source.device))
         self.replay = None

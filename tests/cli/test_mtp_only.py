@@ -83,7 +83,7 @@ def test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs(monkeypat
     if recipe.speculation is None:
         pytest.skip(f"{recipe.name} does not declare learned speculation")
     name = {
-        "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38",
+        "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38", "qwen35_9b": "qwen38_dense",
     }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
     world = default_world_sizes(recipe)[0]
@@ -148,7 +148,7 @@ def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypat
         assert config.mtp_only is False
         assert config.speculative_widths == (1,)
         assert config.speculative_round_shapes == ()
-        match = "DFlash2 speculation requires" if recipe.name == "qwen35_dense" else None
+        match = "speculation requires" if recipe.name in ("qwen35_dense", "qwen35_08b") else None
         with pytest.raises(UsageError, match=match):
             replace(plan, parameters=replace(plan.parameters, speculation=SpeculationParameters(1, mtp_only=True)))
 

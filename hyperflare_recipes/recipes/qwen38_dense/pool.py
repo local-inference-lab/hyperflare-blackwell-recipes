@@ -13,12 +13,21 @@ from ignition.components.state import StateLayout
 from .config import PAGE_TOKENS
 
 
+def _has_full_attention_draft(config) -> bool:
+    return config.draft is not None and bool(getattr(config.draft, "is_full_attention", False))
+
+
 def page_specs(config, *, mtp=False):
     size = PAGE_TOKENS * config.text["num_key_value_heads"] * config.text["head_dim"]
     for index, kind in enumerate(config.layers):
         if kind == "full_attention":
             for field in ("key", "value"):
                 yield f"layer{index}.{field}", (size,)
+    if mtp and _has_full_attention_draft(config):
+        from hyperflare_recipes.components.dflash import draft_page_specs
+        from hyperflare_recipes.components.parallel import TensorParallelShard
+
+        yield from draft_page_specs(config.draft, TensorParallelShard(0, 1), page_tokens=PAGE_TOKENS)
 
 
 def page_bytes(config, *, mtp=False):
@@ -42,7 +51,7 @@ def continuation_layout(config, *, mtp=False, verification_width=8, rotary_offse
             regions.extend(((f"layer{index}.convolution", (config.gdn_conv_dim, 2 + verification_width if mtp else 3), torch.bfloat16),
                             (f"layer{index}.recurrent", (config.gdn_value_heads, 128, 128), torch.float32)))
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(config, mtp=mtp))
-    if mtp:
+    if mtp and not _has_full_attention_draft(config):
         from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
@@ -76,3 +85,13 @@ class ContinuationPool(PagedStateStorage):
         prefix = f"layer{layer}"
         return tuple(self.pages[f"{prefix}.{field}"].view(torch.float8_e4m3fn).view(shape)
                      for field in ("key", "value"))
+
+    def draft_attention(self, layer, config):
+        attention = config.draft.attention
+        prefix = f"draft{layer}"
+        key_shape = (-1, PAGE_TOKENS, attention.kv_heads, attention.key_dim)
+        value_shape = (-1, PAGE_TOKENS, attention.kv_heads, attention.value_dim)
+        return (
+            self.pages[f"{prefix}.key"].view(torch.float8_e4m3fn).view(key_shape),
+            self.pages[f"{prefix}.value"].view(torch.float8_e4m3fn).view(value_shape),
+        )

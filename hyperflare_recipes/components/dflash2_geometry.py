@@ -48,7 +48,7 @@ class DraftAttentionGeometry:
     value_dim: int
     rotary_dim: int
     theta: float
-    window: int
+    window: int | None
 
     def local(self, shard):
         shard.partition(self.heads)

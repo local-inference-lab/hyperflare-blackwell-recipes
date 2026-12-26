@@ -150,10 +150,11 @@ def vision_tower_bytes(vision_config) -> int:
     return params * 2
 
 
-def kv_page_bytes(config) -> int:
-    """FP8 KV cache bytes for one physical page across all full-attention layers."""
+def kv_page_bytes(config, *, mtp: bool = False, draft_page_bytes: int = 0) -> int:
+    """FP8 KV cache bytes for one physical page across all full-attention target and draft layers."""
     full_layers = sum(1 for kind in config.layers if kind == "full_attention")
-    return full_layers * 2 * PAGE_TOKENS * config.text["num_key_value_heads"] * config.text["head_dim"]
+    target_bytes = full_layers * 2 * PAGE_TOKENS * config.text["num_key_value_heads"] * config.text["head_dim"]
+    return target_bytes + (draft_page_bytes if mtp else 0)
 
 
 def state_row_bytes(config, *, mtp: bool = False, verification_width: int = 16,

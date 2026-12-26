@@ -20,7 +20,6 @@ from hyperflare_recipes.components.prompt_logprobs import (
     terminal_prefill_capacities as _terminal_prefill_capacities,
 )
 
-from hyperflare_recipes.components.dflash2 import PreparedContext
 from ignition.components.capacity import (
     parallel_speculative_shapes, batch_capacities, prefill_capacities,
     request_capacity, speculative_token_capacity, serving_modes,
@@ -81,7 +80,7 @@ from .vision_state import (
     FEATURES, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
 )
 from .weights import ModelWeights
-from .dflash import SpeculativePreparation
+from .dflash import SpeculativePreparation, context_factory
 from .recipe import Qwen38DenseParameters, RECIPE
 from ignition.parameters import VisionParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -215,9 +214,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.draft_head_quantization not in (None, "mxfp8", "nvfp4"):
             raise ValueError("draft head quantization must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.mtp:
-            raise ValueError("draft head quantization requires DFlash2")
+            raise ValueError("draft head quantization requires DFlash or DFlash2")
         if self.mtp and self.draft_snapshot is None:
-            raise ValueError("Qwen DFlash2 preparation requires a draft checkpoint")
+            raise ValueError("Qwen DFlash/DFlash2 preparation requires a draft checkpoint")
         parallel_speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity,
             self.speculative_graph_budget or 64, fixed_width=self.speculative_fixed_width)
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
@@ -329,7 +328,7 @@ _weight_aliases = _declared_weight_aliases
 
 
 def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
-    """Resolve explicit sampling defaults or match canonical 27B/0.8B geometry fail-closed."""
+    """Resolve explicit sampling defaults or match canonical 27B/9B/4B/2B/0.8B geometry fail-closed."""
     if config.sampling_defaults is not None:
         if isinstance(config.sampling_defaults, SamplingDefaults):
             return config.sampling_defaults.as_dict()
@@ -337,13 +336,19 @@ def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
     from .recipe import (
         CANONICAL_08B_GEOMETRY,
         CANONICAL_27B_GEOMETRY,
+        CANONICAL_2B_GEOMETRY,
+        CANONICAL_4B_GEOMETRY,
+        CANONICAL_9B_GEOMETRY,
         QWEN35_08B_RECIPE,
+        QWEN35_DENSE_RECIPE,
         _text_config_geometry,
     )
 
     geometry = _text_config_geometry(model_config.text)
     if geometry == CANONICAL_27B_GEOMETRY:
         return RECIPE.sampling_defaults.as_dict()
+    if geometry in (CANONICAL_2B_GEOMETRY, CANONICAL_4B_GEOMETRY, CANONICAL_9B_GEOMETRY):
+        return QWEN35_DENSE_RECIPE.sampling_defaults.as_dict()
     if geometry == CANONICAL_08B_GEOMETRY:
         return QWEN35_08B_RECIPE.sampling_defaults.as_dict()
     raise ValueError(f"sampling_defaults must be provided for non-canonical Qwen dense geometry {geometry}")
@@ -362,7 +367,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
         if config.mtp:
-            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
+            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen Dense Draft")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.mtp else [])
     with core_storage.transient():
@@ -510,8 +515,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                             vision_state=prefill_vision, sample=sample)
                         batch = prepare_batch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
                             validate_prefill=None if prefill_vision is None else prefill_vision.validate_prefill)
-                        context = (partial(PreparedContext, runtime=None, coordinator=None,
-                            compact_prefill=mode == "prefill") if enabled else None)
+                        context = (context_factory(mode_weights, compact_prefill=mode == "prefill")
+                            if enabled else None)
                         # Retain DFlash2 prefill absorption on non-terminal chunks so draft KV rings
                         # remain complete at any dynamically selected prefix checkpoint cut.
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=None,
@@ -555,7 +560,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                     pool=pool,
                     validate_prefill=None,
                 )
-                context = partial(PreparedContext, runtime=None, coordinator=None, compact_prefill=False) if enabled else None
+                context = context_factory(mode_weights, compact_prefill=False) if enabled else None
                 forward = PreparedGeneration(
                     decoder,
                     batch,

@@ -92,7 +92,7 @@ class PreparedContextCapture:
 
     def __init__(self, metadata, columns, window, *, compact_prefill=False):
         rows = metadata.positions.numel()
-        compact = compact_prefill and metadata.starts.numel() == 1 and rows > window
+        compact = compact_prefill and window is not None and metadata.starts.numel() == 1 and rows > window
         if compact:
             rows = window
         self.shape = (rows, columns)

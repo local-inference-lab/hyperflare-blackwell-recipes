@@ -13,8 +13,8 @@
 
 [ ] Qualify Qwen video input (`video_url` / `<|video_pad|>` token `248057`)
     via GPU core export (`ignition export`) and native `flare run` serving
-    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_dense`, and
-    `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
+    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_9b`, `qwen35_dense`,
+    and `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
     Remove once hardware GPU export and native video serving pass on SM120
     or SM121.
 
@@ -760,13 +760,20 @@
     Close once each remaining configuration passes core export and native
     serving parity checks.
 
-[ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
-    4B/9B dense replacement checkpoints) `ignition export` and native
-    `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and
-    `--online-mxfp8` text+vision export and serving, including default autotune
-    effort and local replacement inspection, are qualified). Close when SM121
-    and SM103 pass numerical parity and serving checks and
-    `docs/models/qwen38.md` records the result.
+[ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-2b`) and `qwen35_9b`
+    (`qwen3.5-9b`, plus unregistered 4B/9B dense replacement checkpoints)
+    `ignition export` and native `flare run` qualification on SM121 and SM103
+    GPUs, default-capacity SM120 `qwen3.5-9b` MMFlash export
+    (`--max-concurrency 32 --speculative-token-capacity 128
+    --speculative-graph-budget 64`), and GPU export/serving qualification of
+    `Qwen/Qwen3.5-4B` with `FSCCS/Qwen3.5-4B-MMFlash@9998e9e6` before enabling
+    MMFlash speculation on `qwen3.5-4b` by default (SM120 TP1 BF16 and
+    `--online-mxfp8` non-speculative text+vision serving, Layer 2 CUDA parity
+    tests for `components/dflash.py` across BF16/`--online-mxfp8`/quantized
+    draft heads/4B+9B geometries, and SM120 `qwen3.5-9b` MMFlash serving on a
+    reduced export catalog are qualified). Close once remaining configurations
+    pass numerical parity and serving checks and `docs/models/qwen38.md`
+    records the result.
 
 [ ] Complete exported-core `ignition export` and `flare run` qualification for
     DeepSeek V4.1 grouped-superpage DCP (`--dcp` / `--dcp-degree`) across

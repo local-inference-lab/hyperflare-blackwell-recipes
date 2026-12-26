@@ -209,9 +209,12 @@ class ModelWeights:
         draft = None
         draft_head = None
         if mtp:
+            from hyperflare_recipes.components.dflash import DFlashConfig, DFlashWeights
             from hyperflare_recipes.components.dflash2_weights import DraftWeights
-            draft = DraftWeights.load(draft_snapshot, config.draft, device, TensorParallelShard(0, 1),
-                                      progress=progress, online_mxfp8=online_mxfp8)
+
+            loader_cls = DFlashWeights if isinstance(config.draft, DFlashConfig) else DraftWeights
+            draft = loader_cls.load(draft_snapshot, config.draft, device, TensorParallelShard(0, 1),
+                                    progress=progress, online_mxfp8=online_mxfp8)
             if draft_head_quantization is not None:
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 

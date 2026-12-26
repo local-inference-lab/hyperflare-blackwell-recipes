@@ -32,7 +32,7 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 @pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
-    qwen35 = recipe.name == "qwen35_dense"
+    qwen35 = recipe.name in ("qwen35_dense", "qwen35_9b")
     qwen35_08b = recipe.name == "qwen35_08b"
     nemotron_parse = recipe.name == "nemotron_parse"
     ovis_ocr3 = recipe.name == "ovis_ocr3"

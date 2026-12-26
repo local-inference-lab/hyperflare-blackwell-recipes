@@ -1,13 +1,14 @@
 # Qwen3.5, Qwen3.8, and Qwen4 recipes
 
 Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`),
-`qwen38_dense` (`Qwen3.8-27B`), and `qwen35_dense` (`Qwen3.5-4B`, `Qwen3.5-9B`).
-All four support vision (`--image-concurrency` defaults to `min(4, max_concurrency)`;
+`qwen38_dense` (`Qwen3.8-27B`), `qwen35_dense` (`Qwen3.5-4B`, `Qwen3.5-2B`),
+`qwen35_9b` (`Qwen3.5-9B`), and `qwen35_08b` (`Qwen3.5-0.8B`).
+All six support vision (`--image-concurrency` defaults to `min(4, max_concurrency)`;
 `--language-model-only` omits vision). `qwen38`, `qwen4_35b`, and `qwen38_dense`
 share `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0,
-presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
-(`presence_penalty=1.5`, `temperature` in `[0.6, 1.0]`, `top_p` in `[0.8, 1.0]`,
-`top_k` in `[20, 40]`, `presence_penalty` in `[0.0, 2.0]`).
+presence_penalty=0.0)`; `qwen35_dense` and `qwen35_9b` declare the Qwen3.5
+model-card defaults (`presence_penalty=1.5`, `temperature` in `[0.6, 1.0]`,
+`top_p` in `[0.8, 1.0]`, `top_k` in `[20, 40]`, `presence_penalty` in `[0.0, 2.0]`).
 
 ## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`)
 
@@ -222,7 +223,10 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   layers 5/19/33/47/61 before final norm, sharing target embedding/head;
   defaults to 7 drafts (max 15 via `--mtp-draft-tokens`), 128 physical target
   rows, 64-graph budget, and five 2,048-token FP8 draft KV rings per
-  continuation. Supports `ignition bench qwen3.8-27b` (and `--prefill`),
+  continuation. Pass `--draft-checkpoint PATH` to supply a local DFlash2
+  directory (`config.json` and `model.safetensors`, validated against the
+  pinned 27B DFlash2 profile) instead of fetching the pinned Hub revision.
+  Supports `ignition bench qwen3.8-27b` (and `--prefill`),
   opt-in `--packed-prefill` (with or without DFlash2), and opt-in width-1
   `--mixed-prefill` (text or vision; requires `--no-mtp` because DFlash2 needs
   separate prefill and verification graphs).
@@ -240,44 +244,65 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   chunk 2048). `qwen3.8-27b-qad` image qualification and biased BF16 vision
   projections on SM103 are tracked in [docs/TODO.txt](../TODO.txt).
 
-## `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-2b`) and dense replacement checkpoints
+## `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-2b`), `qwen35_9b` (`qwen3.5-9b`), and dense replacement checkpoints
 
-`qwen35_dense` shares the single-GPU preparation, decoder, vision, and chat-template
-machinery of `qwen38_dense` while declaring the Qwen3.5 model-card sampling
-defaults (`temperature=1.0` in `[0.6, 1.0]`, `top_p=0.95` in `[0.8, 1.0]`,
-`top_k=20` in `[20, 40]`, `min_p=0.0`, `presence_penalty=1.5` in `[0.0, 2.0]`,
-`repetition_penalty=1.0`, `frequency_penalty=0.0`) and no pinned speculative
-draft (`speculation=None`).
+`qwen35_dense` and `qwen35_9b` share the single-GPU preparation, decoder,
+vision, and chat-template machinery of `qwen38_dense` while declaring the
+Qwen3.5 model-card sampling defaults (`temperature=1.0` in `[0.6, 1.0]`,
+`top_p=0.95` in `[0.8, 1.0]`, `top_k=20` in `[20, 40]`, `min_p=0.0`,
+`presence_penalty=1.5` in `[0.0, 2.0]`, `repetition_penalty=1.0`,
+`frequency_penalty=0.0`). `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-2b`) declares
+`speculation=None` (prefill-only `ignition bench`); `qwen35_9b` (`qwen3.5-9b`)
+enables full-attention MMFlash speculative decoding (`--speculative-method
+dflash`, default 15 drafts, decode and `--prefill` `ignition bench`).
 
 - **Checkpoints (TP1, 262,144-token context, 128-token pages):**
-  - `qwen3.5-2b`: `Qwen/Qwen3.5-2B` (4.24 GiB stored / 3.51 GiB language-model
-    device bytes, 24 layers: 18 GDN layers with 16 key heads / 16 value heads /
-    6,144 convolution channels + 6 full attention layers with 8 query heads /
-    2 KV heads / `head_dim=256`, hidden width 2,048, MLP intermediate width
-    6,144). Declares `tie_word_embeddings=true` and omits `lm_head.weight`; the
-    vocabulary head aliases `embed_tokens.weight` directly in BF16 with zero
-    duplicate weight storage and a declared rebuild alias (`head` ->
-    `embedding.weight`). Vision tower geometry is 1,024 width, 24 blocks, 16
-    heads (`head_dim=64`), 4,096 MLP width (`632.1 MiB` weights, `64 MiB`/slot
+  - `qwen3.5-2b` (`qwen35_dense`): `Qwen/Qwen3.5-2B` (4.24 GiB stored / 3.51 GiB
+    language-model device bytes, 24 layers: 18 GDN layers with 16 key heads /
+    16 value heads / 6,144 convolution channels + 6 full attention layers with
+    8 query heads / 2 KV heads / `head_dim=256`, hidden width 2,048, MLP
+    intermediate width 6,144). Declares `tie_word_embeddings=true` and omits
+    `lm_head.weight`; the vocabulary head aliases `embed_tokens.weight` directly
+    in BF16 with zero duplicate weight storage and a declared rebuild alias
+    (`head` -> `embedding.weight`). Vision tower geometry is 1,024 width, 24
+    blocks, 16 heads (`head_dim=64`), 4,096 MLP width (`632.1 MiB` weights,
+    `64 MiB`/slot features).
+  - `qwen3.5-4b` (`qwen35_dense`): `Qwen/Qwen3.5-4B` (8.7 GiB stored / 7.8 GiB
+    language-model device bytes, 32 layers: 24 GDN layers with 16 key heads /
+    32 value heads / 8,192 convolution channels + 8 full attention layers with
+    16 query heads / 4 KV heads / `head_dim=256`, hidden width 2,560, MLP
+    intermediate width 9,216). Declares `tie_word_embeddings=true` and omits
+    `lm_head.weight`; the vocabulary head aliases `embed_tokens.weight` directly
+    in BF16 with zero duplicate weight storage and a declared rebuild alias
+    (`head` -> `embedding.weight`). Vision tower geometry is 1,024 width, 24
+    blocks, 16 heads (`head_dim=64`), 4,096 MLP width (`636.1 MiB` weights,
+    `80 MiB`/slot features). Speculative decoding remains disabled by default
+    until `Qwen3.5-4B` MMFlash GPU qualification completes (tracked in
+    [docs/TODO.txt](../TODO.txt)).
+  - `qwen3.5-9b` (`qwen35_9b`): `Qwen/Qwen3.5-9B` (18.0 GiB stored / 16.7 GiB
+    language-model device bytes + 2.03 GiB MMFlash draft, 32 layers: 24 GDN
+    layers with 16 key heads / 32 value heads / 8,192 convolution channels + 8
+    full attention layers with 16 query heads / 4 KV heads / `head_dim=256`,
+    hidden width 4,096, MLP intermediate width 12,288). Declares top-level
+    `tie_word_embeddings=false` (omitted inside `text_config`) with an untied
+    BF16 `lm_head.weight`. Vision tower geometry is 1,152 width, 27 blocks, 16
+    heads (`head_dim=72`), 4,304 MLP width (`869.8 MiB` weights, `128 MiB`/slot
     features).
-  - `qwen3.5-4b`: `Qwen/Qwen3.5-4B` (8.7 GiB stored / 7.8 GiB language-model
-    device bytes, 32 layers: 24 GDN layers with 16 key heads / 32 value heads /
-    8,192 convolution channels + 8 full attention layers with 16 query heads /
-    4 KV heads / `head_dim=256`, hidden width 2,560, MLP intermediate width
-    9,216). Declares `tie_word_embeddings=true` and omits `lm_head.weight`; the
-    vocabulary head aliases `embed_tokens.weight` directly in BF16 with zero
-    duplicate weight storage and a declared rebuild alias (`head` ->
-    `embedding.weight`). Vision tower geometry is 1,024 width, 24 blocks, 16
-    heads (`head_dim=64`), 4,096 MLP width (`636.1 MiB` weights, `80 MiB`/slot
-    features).
-  - `qwen3.5-9b`: `Qwen/Qwen3.5-9B` (18.0 GiB stored / 16.7 GiB language-model
-    device bytes, 32 layers: 24 GDN layers with 16 key heads / 32 value heads /
-    8,192 convolution channels + 8 full attention layers with 16 query heads /
-    4 KV heads / `head_dim=256`, hidden width 4,096, MLP intermediate width
-    12,288). Declares top-level `tie_word_embeddings=false` (omitted inside
-    `text_config`) with an untied BF16 `lm_head.weight`. Vision tower geometry
-    is 1,152 width, 27 blocks, 16 heads (`head_dim=72`), 4,304 MLP width
-    (`869.8 MiB` weights, `128 MiB`/slot features).
+- **MMFlash speculation (`qwen35_9b` and local 9B replacements):**
+  `FSCCS/Qwen3.5-9B-MMFlash@d41c2801` (`DFlashDraftModel`, Apache-2.0) is a
+  5-layer full-attention BF16 Qwen3-architecture draft tapping target layers
+  1/8/15/22/29 before final norm, sharing the target embedding and vocabulary
+  head (`--draft-head-quantization mxfp8|nvfp4` optionally prepares a separate
+  quantized proposal head while keeping the BF16 target head; `--online-mxfp8`
+  converts eligible BF16 target and draft linear projections). Defaults to 15
+  draft tokens (`block_size=16`), 128 physical target rows, 64-graph budget,
+  and 10 paged FP8 draft KV planes (`draft0..draft4` key/value,
+  `1,310,720` B/page in addition to the 8 full-attention target layers). Pass
+  `--draft-checkpoint PATH` to use a local directory containing `config.json`
+  and `model.safetensors` validated against the pinned 9B MMFlash profile; omit
+  `--draft-checkpoint` to fetch the pinned Hub revision automatically. Supports
+  `--packed-prefill`, `--no-mtp`, `--include-no-mtp`, `--mixed-prefill` (with
+  `--no-mtp`), and decode or `--prefill` `ignition bench`.
 - **Precision, vision, and chat templates:** Plain BF16 checkpoints without a
   `quantization_config` load directly for both text and vision; `--online-mxfp8`
   converts eligible BF16 linear projections while retaining BF16 embeddings and
@@ -289,31 +314,45 @@ draft (`speculation=None`).
   patch (`qwen38_dense/assets/chat_template.qwen35.patch.json`), and the
   Qwen3.5 0.8B/2B patch (`qwen38_dense/assets/chat_template.qwen35_08b.patch.json`),
   failing closed on any unmatched template digest.
-- **Unregistered replacement routing:** Pinned aliases `qwen3.5-2b`, `qwen3.5-4b`,
-  and `qwen3.5-9b`, their bare repository IDs (`Qwen/Qwen3.5-2B`,
-  `Qwen/Qwen3.5-4B`, `Qwen/Qwen3.5-9B`), and their pinned revisions resolve
-  through `qwen35_dense` with the Qwen3.5 model-card `SamplingDefaults`. Unpinned
-  `@<revision>` references to those repositories, other unregistered
-  `Qwen3_5ForConditionalGeneration` Hub repositories, and local directories
-  resolve through `qwen38_dense` (retaining its Qwen3.8-27B `SamplingDefaults`,
-  or `qwen35_08b` defaults when matching canonical 0.8B geometry);
+- **Unregistered replacement routing:** Pinned aliases `qwen3.5-2b` and
+  `qwen3.5-4b`, their bare repository IDs, and their pinned revisions resolve
+  through `qwen35_dense`; `qwen3.5-9b`, `Qwen/Qwen3.5-9B`, and its pinned
+  revision resolve through `qwen35_9b`. Unpinned `@<revision>` references,
+  other unregistered `Qwen3_5ForConditionalGeneration` Hub repositories, and
+  local directories resolve through `qwen38_dense` while routing canonical
+  2B/4B/9B geometries to `QWEN35_DENSE_RECIPE.sampling_defaults` and canonical
+  0.8B geometry to `QWEN35_08B_RECIPE.sampling_defaults`;
   `inspect_replacement` reads `config.json` to derive exact continuation-row and
   KV-page costs, conservative `stored_bytes - tower_bytes` language-model byte
   budgets (retaining unconsumed checkpoint tensors such as `mtp.*`), vision
-  budgets, context limit, vision support, and DFlash2 eligibility. On non-27B
-  replacements, planning disables DFlash2 when speculation flags are omitted and
-  rejects explicit speculation flags fail-closed.
+  budgets, context limit, vision support, and draft eligibility. Canonical 27B
+  replacements enable DFlash2 (`method="dflash2"`), canonical 9B replacements
+  enable MMFlash DFlash (`method="dflash"`, `draft_tokens=15`), and other
+  non-27B/non-9B replacements (including local 4B, 2B, and 0.8B directories)
+  disable speculation when speculation flags are omitted and reject explicit
+  speculation flags fail-closed.
 - **Qualification:** On SM120 (RTX PRO 5000 72GB, TP1), `qwen3.5-4b`,
-  `qwen3.5-9b`, and unregistered 4B replacement directories pass CUDA
-  vision/decoder parity tests, `ignition export`, and native
+  `qwen3.5-9b` (non-speculative), and unregistered 4B replacement directories
+  pass CUDA vision/decoder parity tests, `ignition export`, and native
   `flare run --verify-weights` text, thinking, and image serving across BF16
   and `--online-mxfp8` (both `--language-model-only` and vision-enabled,
   including default autotune effort on `qwen3.5-4b` BF16 and
-  `qwen3.5-9b --online-mxfp8`). On SM120 (RTX PRO 6000 Blackwell, TP1),
-  `qwen3.5-2b` and local `Qwen/Qwen3.5-2B` replacement exports pass BF16
-  `ignition export` (50/50 graphs, `--max-concurrency 32 --image-concurrency 8`)
-  and native `flare run --verify-weights` text and image OCR serving. SM121 and
-  SM103 qualification is tracked in [docs/TODO.txt](../TODO.txt).
+  `qwen3.5-9b --online-mxfp8`). On SM120 (RTX PRO 6000 Blackwell, TP1):
+  - `qwen3.5-2b` and local `Qwen/Qwen3.5-2B` replacement exports pass BF16
+    `ignition export` (50/50 graphs, `--max-concurrency 32 --image-concurrency 8`)
+    and native `flare run --verify-weights` text and image OCR serving.
+  - `qwen3.5-9b` MMFlash (`FSCCS/Qwen3.5-9B-MMFlash@d41c2801`) passes Layer 2
+    CUDA graph parity tests (`tests/recipes/test_qwen38_dense_mmflash_cuda.py`:
+    `PreparedDFlashContext`, noncausal `DFlashAttention`/`PreparedDFlashDraft`
+    across BF16, `--online-mxfp8`, quantized draft heads, and 9B/4B geometries,
+    and `PreparedStateTransfer` for paged `draft0..draft4` planes), plus
+    `ignition export` (54/54 graphs, non-default export config
+    `--max-concurrency 2 --image-concurrency 1 --speculative-token-capacity 32
+    --speculative-graph-budget 8 --include-no-mtp`) and native `flare-0.7.9`
+    text and image+text serving (`523.5 tok/s` vs `107.1 tok/s` AR baseline,
+    `4.89x`, `6.97` mean accepted tokens/round). Default-capacity SM120
+    `qwen3.5-9b` MMFlash export, `qwen3.5-4b` MMFlash qualification, and
+    SM121/SM103 qualification are tracked in [docs/TODO.txt](../TODO.txt).
 
 ## `qwen35_08b` (`qwen3.5-0.8b`)
 

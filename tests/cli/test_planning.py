@@ -1215,6 +1215,7 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
         "inkling2_mini": "inkling2",
         "qwen4_35b": "qwen38",
         "qwen35_dense": "qwen38_dense",
+        "qwen35_9b": "qwen38_dense",
         "qwen35_08b": "qwen38_dense",
     }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
@@ -1261,6 +1262,7 @@ def test_mxfp8_linear_bytes_matches_packed_and_handles_unaligned_rows_and_cols()
     from hyperflare_recipes.recipes.qwen38_dense.config import ModelConfig
     from hyperflare_recipes.recipes.qwen38_dense.recipe import (
         QWEN35_08B_RECIPE,
+        QWEN35_9B_RECIPE,
         QWEN35_DENSE_RECIPE,
         _online_mxfp8_device_bytes,
     )
@@ -1278,7 +1280,10 @@ def test_mxfp8_linear_bytes_matches_packed_and_handles_unaligned_rows_and_cols()
             mxfp8_linear_bytes(rows, cols)
 
     # Verify all four pinned Qwen3.5 dense byte constants match _online_mxfp8_device_bytes directly.
-    by_alias = {ckpt.alias: ckpt for ckpt in (*QWEN35_DENSE_RECIPE.checkpoints, *QWEN35_08B_RECIPE.checkpoints)}
+    by_alias = {
+        ckpt.alias: ckpt
+        for ckpt in (*QWEN35_9B_RECIPE.checkpoints, *QWEN35_DENSE_RECIPE.checkpoints, *QWEN35_08B_RECIPE.checkpoints)
+    }
     geometries = (
         ("qwen3.5-9b", 4096, 12288, 32, 16, 4, 16, 32, False, 11_421_712_896),
         ("qwen3.5-4b", 2560, 9216, 32, 16, 4, 16, 32, True, 5_065_610_752),
@@ -1311,7 +1316,7 @@ def test_mxfp8_linear_bytes_matches_packed_and_handles_unaligned_rows_and_cols()
                 "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25},
             },
         })
-        assert _online_mxfp8_device_bytes(cfg, by_alias[alias].device_bytes) == expected
+        assert _online_mxfp8_device_bytes(cfg, by_alias[alias].device_bytes - by_alias[alias].draft_bytes) == expected
 
     # Non-32-aligned dimensions return None instead of raising ValueError during replacement inspection.
     unaligned_cfg = ModelConfig.from_dict({
@@ -1345,6 +1350,7 @@ def test_mxfp8_linear_bytes_matches_packed_and_handles_unaligned_rows_and_cols()
 def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
     from hyperflare_recipes.recipes.qwen38_dense.recipe import (
         QWEN35_08B_RECIPE,
+        QWEN35_9B_RECIPE,
         QWEN35_DENSE_RECIPE,
         RECIPE as QWEN38_DENSE_RECIPE,
         VISION_TOWER_BYTES_9B,
@@ -1357,26 +1363,26 @@ def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
 
     monkeypatch.setattr(planning, "HEADROOM_BYTES", 1 * GIB)
 
-    by_alias = {ckpt.alias: ckpt for ckpt in QWEN35_DENSE_RECIPE.checkpoints}
+    by_alias = {ckpt.alias: ckpt for ckpt in (*QWEN35_9B_RECIPE.checkpoints, *QWEN35_DENSE_RECIPE.checkpoints)}
     ckpt_9b = by_alias["qwen3.5-9b"]
     ckpt_4b = by_alias["qwen3.5-4b"]
     ckpt_2b = by_alias["qwen3.5-2b"]
     ckpt_08b = QWEN35_08B_RECIPE.checkpoints[0]
 
-    assert ckpt_9b.online_quantized_device_bytes == {"all": 11_421_712_896}
+    assert ckpt_9b.online_quantized_device_bytes == {"all": 11_421_712_896 + ckpt_9b.draft_bytes}
     assert ckpt_4b.online_quantized_device_bytes == {"all": 5_065_610_752}
     assert ckpt_2b.online_quantized_device_bytes == {"all": 2_476_843_712}
     assert ckpt_08b.online_quantized_device_bytes == {"all": 1_038_332_608}
 
-    # 20 GB card with ~18.6 GiB free VRAM: BF16 Qwen3.5-9B (16.68 GiB + 4 GiB graphs + 1 GiB headroom)
+    # 20 GB card with ~18.6 GiB free VRAM: BF16 Qwen3.5-9B (--no-mtp: 16.68 GiB + 4 GiB graphs + 1 GiB headroom)
     # cannot fit, while --online-mxfp8 (10.64 GiB weights) fits both with vision and language-model-only.
     tight_20gb = (planning.Gpu(0, "20GB GPU", "GPU-0000", 20 * GIB, int(18.6 * GIB), (12, 0)),)
-    plain_9b = replace(QWEN35_DENSE_RECIPE.parameters, max_concurrency=4, prefill_chunk=4096)
+    plain_9b = replace(QWEN35_9B_RECIPE.parameters.without_speculation(), max_concurrency=4, prefill_chunk=4096)
     with pytest.raises(CapacityError):
-        planning.plan(QWEN35_DENSE_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=plain_9b)
+        planning.plan(QWEN35_9B_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=plain_9b)
 
     mxfp8_9b = replace(plain_9b, online_mxfp8=OnlineMXFP8Parameters(enabled=True))
-    planned_9b = planning.plan(QWEN35_DENSE_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=mxfp8_9b)
+    planned_9b = planning.plan(QWEN35_9B_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=mxfp8_9b)
     assert planned_9b.fits
     assert planned_9b.weights_bytes == 11_421_712_896
 
@@ -1385,7 +1391,7 @@ def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
         vision=replace(mxfp8_9b.vision, language_model_only=True, image_concurrency=None),
     )
     planned_9b_lm = planning.plan(
-        QWEN35_DENSE_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=mxfp8_9b_lm_only,
+        QWEN35_9B_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=mxfp8_9b_lm_only,
     )
     assert planned_9b_lm.fits
     assert planned_9b_lm.weights_bytes == 11_421_712_896
@@ -1394,6 +1400,7 @@ def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
     # All four Qwen3.5 dense checkpoints reduce planned weights_bytes to their exact MXFP8 sizes.
     big_gpu = (gpu(0, 48),)
     for recipe_obj, ckpt_obj, expected_mxfp8 in (
+        (QWEN35_9B_RECIPE, ckpt_9b, 11_421_712_896 + ckpt_9b.draft_bytes),
         (QWEN35_DENSE_RECIPE, ckpt_4b, 5_065_610_752),
         (QWEN35_DENSE_RECIPE, ckpt_2b, 2_476_843_712),
         (QWEN35_08B_RECIPE, ckpt_08b, 1_038_332_608),
@@ -1417,18 +1424,19 @@ def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
 
     # Additive deltas from earlier parameter adjustments are preserved (weights_bytes - base + reduced).
     ctx_9b = ParameterContext(
-        recipe=QWEN35_DENSE_RECIPE,
+        recipe=QWEN35_9B_RECIPE,
         checkpoint=ckpt_9b,
         world_size=1,
         root=mxfp8_9b,
     )
     extra_delta = 123_456
+    base_9b_no_spec = ckpt_9b.device_bytes - ckpt_9b.draft_bytes
     assert OnlineMXFP8Parameters(enabled=True).adjust_weights_bytes(
-        ckpt_9b.device_bytes + extra_delta, ctx_9b,
+        base_9b_no_spec + extra_delta, ctx_9b,
     ) == 11_421_712_896 + extra_delta
     assert OnlineMXFP8Parameters(enabled=False).adjust_weights_bytes(
-        ckpt_9b.device_bytes + extra_delta, ctx_9b,
-    ) == ckpt_9b.device_bytes + extra_delta
+        base_9b_no_spec + extra_delta, ctx_9b,
+    ) == base_9b_no_spec + extra_delta
 
     # _inspect_replacement computes exact online_quantized_device_bytes for BF16 replacements
     # and clears it for already-quantized (NVFP4) or tiny synthetic replacements.
@@ -1484,12 +1492,12 @@ def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
     bf16_seed = replace(
         ckpt_9b,
         repository="example/qwen3.5-9b-custom",
-        stored_bytes=ckpt_9b.device_bytes + VISION_TOWER_BYTES_9B,
+        stored_bytes=(ckpt_9b.device_bytes - ckpt_9b.draft_bytes) + VISION_TOWER_BYTES_9B,
         online_quantized_device_bytes={},
     )
     inspected_bf16 = _inspect_replacement(bf16_dir, bf16_seed)
     assert inspected_bf16 is not None
-    assert inspected_bf16.online_quantized_device_bytes == {"all": 11_421_712_896}
+    assert inspected_bf16.online_quantized_device_bytes == {"all": 11_421_712_896 + ckpt_9b.draft_bytes}
 
     nvfp4_dir = tmp_path / "nvfp4_9b"
     nvfp4_dir.mkdir()
