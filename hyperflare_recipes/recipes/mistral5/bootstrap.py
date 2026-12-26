@@ -1769,7 +1769,11 @@ class _SpeculativeContext:
             name="mistral5.mtp",
             context=None if self.mtp_local_window is not None else context,
         )
-        self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
+        self.max_conv_batch = max(
+            max_decode_batch,
+            int(requests.capacity) if max_conv_batch is None else int(max_conv_batch),
+        )
+        self.shared_conv_state: ConvSpeculativeState | None = None
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
         cfg = weights.config
         record_slots = max(1, max_verify_tokens if max_record_slots is None else max_record_slots)
@@ -1782,13 +1786,6 @@ class _SpeculativeContext:
             num_householder=cfg.gdp.num_householder,
             key_head_dim=cfg.gdp.qk_head_dim,
             value_head_dim=cfg.gdp.v_head_dim,
-        )
-        conv_dim = cfg.gdp.conv_dim // weights.shard.world_size
-        conv_batch = max(max_decode_batch, 1 if max_conv_batch is None else max_conv_batch)
-        self.shared_conv_snapshot = torch.zeros(
-            (cfg.num_gdp_blocks, conv_batch, cfg.gdp.conv_kernel_size - 1, conv_dim),
-            dtype=torch.bfloat16,
-            device=device,
         )
         weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
         verify_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
@@ -1841,24 +1838,33 @@ class _SpeculativeContext:
         return self.shared_gdp_records.view(batch, width)
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
-        existing = self.conv_states_by_batch.get(batch)
+        """Return the shared max-batch ``h0``-only conv snapshot state across all speculative rounds."""
+        existing = self.shared_conv_state
         if existing is not None:
+            if batch > existing.max_seqs:
+                raise ValueError(
+                    f"requested batch={batch} exceeds shared ConvSpeculativeState capacity {existing.max_seqs}"
+                )
+            if max_width > existing.max_width:
+                raise ValueError(
+                    f"requested max_width={max_width} exceeds shared ConvSpeculativeState max_width {existing.max_width}"
+                )
             return existing
         cfg = self.weights.config
         conv_dim = cfg.gdp.conv_dim // self.weights.shard.world_size
-        shared_snap = getattr(self, "shared_conv_snapshot", None)
+        capacity = max(int(self.max_conv_batch), batch)
         state = ConvSpeculativeState(
             num_layers=cfg.num_gdp_blocks,
-            max_seqs=batch,
+            max_seqs=capacity,
             conv_dim=conv_dim,
             device=self.pool.backing.device,
             max_width=max(max_width, self.max_width),
             null_state_index=0,
             allocate_verify_inputs=False,
-            snapshot=None if shared_snap is None else shared_snap[:, :batch],
+            tail_only=True,
         )
         state.bind_conv_states(self._gdp_conv_views, index_dtype=torch.int64)
-        self.conv_states_by_batch[batch] = state
+        self.shared_conv_state = state
         return state
 
 
@@ -2145,35 +2151,17 @@ class _PreparedSpeculativeRound:
             self.verify_op.functional(session=ctx.session)
             self.commit_op.functional(session=ctx.session)
 
+        self.snapshot_task: side_streams.Task | None = None
         self.commit_task: side_streams.Task | None = None
         if ctx.stream_overlap and device.type == "cuda":
-            verify_dec = self.verify_decoder
-            verify_meta = self.verify_metadata
-            conv_st = self.conv_state
-
-            def _run_commit_and_rollback(
-                inputs,
-                _outputs,
-                _dec=verify_dec,
-                _meta=verify_meta,
-                _conv=conv_st,
-            ):
-                emitted_in = inputs[0]
-                _dec.commit_gdp_speculation(
-                    source_state_indices=_meta.gdp.initial_state_indices,
-                    accepted_lens=emitted_in,
-                    num_seqs=_meta.gdp.num_seqs,
-                    final_state_indices=_meta.gdp.final_state_indices,
-                )
-                _conv.rollback_speculative_tail(
-                    _meta.gdp.initial_state_indices,
-                    emitted_in,
-                    _meta.gdp.num_seqs,
-                    final_state_indices=_meta.gdp.final_state_indices,
-                )
-
+            self.snapshot_task = side_streams.register(
+                lambda inputs, _outputs, _self=self: _self._run_conv_snapshot(inputs[0], inputs[1]),
+                "mistral5-spec-state",
+                device,
+                low_priority=True,
+            )
             self.commit_task = side_streams.register(
-                _run_commit_and_rollback,
+                lambda inputs, _outputs, _self=self: _self._run_commit_and_rollback(inputs[0]),
                 "mistral5-spec-state",
                 device,
                 low_priority=True,
@@ -2222,10 +2210,41 @@ class _PreparedSpeculativeRound:
                     **self._donor_opts,
                 ).compiled
 
+    def _run_conv_snapshot(self, source_state_indices: torch.Tensor, num_seqs: torch.Tensor) -> None:
+        """Snapshot pre-verify short-conv history for the rows covered by this round."""
+        self.conv_state.snapshot_history(source_state_indices, num_seqs, batch_limit=self.batch)
+
+    def _run_commit_and_rollback(self, emitted: torch.Tensor) -> None:
+        """Commit accepted GDP recurrent states and roll back b12x short-conv speculative tails.
+
+        ``b12x.sequence.short_conv`` writes speculative tails into ``state_slot_ids`` even for
+        fresh rows whose ``initial_state_indices`` is ``0`` (``NULL_SLOT``), so tail rollback
+        reads from ``state_slot_ids`` rather than ``initial_state_indices``.
+        """
+        meta_gdp = self.verify_metadata.gdp
+        self.verify_decoder.commit_gdp_speculation(
+            source_state_indices=meta_gdp.initial_state_indices,
+            accepted_lens=emitted,
+            num_seqs=meta_gdp.num_seqs,
+            final_state_indices=meta_gdp.final_state_indices,
+        )
+        self.conv_state.rollback_speculative_tail(
+            meta_gdp.state_slot_ids,
+            emitted,
+            meta_gdp.num_seqs,
+            final_state_indices=meta_gdp.final_state_indices,
+            batch_limit=self.batch,
+        )
+
     def close(self) -> None:
-        """Deregister post-verify side-stream task."""
-        if self.commit_task is not None:
-            self.commit_task.close()
+        """Deregister speculative side-stream tasks."""
+        snapshot_task = getattr(self, "snapshot_task", None)
+        if snapshot_task is not None:
+            snapshot_task.close()
+            self.snapshot_task = None
+        commit_task = getattr(self, "commit_task", None)
+        if commit_task is not None:
+            commit_task.close()
             self.commit_task = None
 
     def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
@@ -2424,6 +2443,18 @@ class _PreparedSpeculativeRound:
         state_rows = ctx.inputs.request_state_rows[safe, 0]
         gather_rows(ctx.pool.last_hidden, state_rows, previous)
 
+        # Overlap the 32-layer conv h0 snapshot behind MTP drafting; MTP does not
+        # touch backbone GDP conv_state, and disjoint input tensors avoid races with
+        # _populate_verify_metadata.
+        snap_inputs: list[torch.Tensor] | None = None
+        snap_outputs: list[torch.Tensor] | None = None
+        if self.snapshot_task is not None:
+            snap_slots = torch.where(active & (before != 0), state_rows, 0)
+            snap_num_seqs = ctx.inputs.live_rows.clamp(0, b)
+            snap_inputs = [snap_slots, snap_num_seqs]
+            snap_outputs = [self.conv_state.snapshot]
+            self.snapshot_task.launch(previous, snap_inputs, snap_outputs)
+
         base_offset = torch.where(
             ctx.draft_generation[safe] == ctx.requests.generation[safe],
             ctx.draft_offset[safe],
@@ -2555,10 +2586,20 @@ class _PreparedSpeculativeRound:
                 ctx.sequence,
             )
 
-        self.conv_state.snapshot_history(
-            self.verify_metadata.gdp.initial_state_indices,
-            self.verify_metadata.gdp.num_seqs,
-        )
+        if self.snapshot_task is not None:
+            assert snap_inputs is not None and snap_outputs is not None
+            # Anchor verify_metadata.token_ids in join outputs so verify_decoder cannot
+            # run before the conv snapshot finishes reading backbone conv_state.
+            self.snapshot_task.join(
+                self.verify_metadata.gdp.num_tokens,
+                snap_inputs,
+                [*snap_outputs, self.verify_metadata.token_ids],
+            )
+        else:
+            self._run_conv_snapshot(
+                self.verify_metadata.gdp.initial_state_indices,
+                self.verify_metadata.gdp.num_seqs,
+            )
         verify_logits, _ = self.verify_decoder()
         assert verify_logits is not None
         if self.vocabulary_parallel:
@@ -2612,24 +2653,15 @@ class _PreparedSpeculativeRound:
             commit_inputs = [
                 emitted,
                 self.verify_metadata.gdp.initial_state_indices,
+                self.verify_metadata.gdp.state_slot_ids,
                 self.verify_metadata.gdp.final_state_indices,
                 self.verify_metadata.gdp.num_seqs,
+                self.conv_state.snapshot,
             ]
             commit_outputs = [gdp0.recurrent_state]
             self.commit_task.launch(verify_logits, commit_inputs, commit_outputs)
         else:
-            self.verify_decoder.commit_gdp_speculation(
-                source_state_indices=self.verify_metadata.gdp.initial_state_indices,
-                accepted_lens=emitted,
-                num_seqs=self.verify_metadata.gdp.num_seqs,
-                final_state_indices=self.verify_metadata.gdp.final_state_indices,
-            )
-            self.conv_state.rollback_speculative_tail(
-                self.verify_metadata.gdp.initial_state_indices,
-                emitted,
-                self.verify_metadata.gdp.num_seqs,
-                final_state_indices=self.verify_metadata.gdp.final_state_indices,
-            )
+            self._run_commit_and_rollback(emitted)
 
         hidden_bw = self.verify_decoder.scratch.selected_hidden.view(b, w, dim)
         row_arange = torch.arange(b, device=device)
@@ -3366,7 +3398,7 @@ def _prepare_rank_body(
             )
             max_verify_tokens = max((b * w for b, w in config.speculative_shapes), default=config.max_active)
             max_conv_batch = max(
-                max((b for b, _ in config.speculative_shapes), default=1),
+                max((b for b, _ in config.speculative_shapes), default=slots),
                 max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
             )
             spec_ctx = _SpeculativeContext(
@@ -4219,7 +4251,8 @@ def _prepare_rank_body(
         *(weights.expert_scale_scratch or ()),
     ]
     if spec_ctx is not None:
-        zero_tensors.append(spec_ctx.shared_conv_snapshot)
+        if spec_ctx.shared_conv_state is not None:
+            zero_tensors.append(spec_ctx.shared_conv_state.snapshot)
         zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
 
     decoders = tuple(

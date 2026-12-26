@@ -108,9 +108,12 @@
   cache (1-token shifted draft page table), supporting opt-in recurrent drafting
   up to `max_draft_tokens=7` while keeping `draft_tokens=3` /
   `token_capacity=64` as the default. Speculative verification shapes share one
-  offset-zero `DecoderScratch` allocation (`verify_scratch_for`), and
-  post-verify GDP state commit/rollback overlaps with MTP absorption on a
-  low-priority `"mistral5-spec-state"` side stream. Prepared speculative graphs
+  offset-zero `DecoderScratch` allocation (`verify_scratch_for`) and one
+  max-batch `h0`-only short-conv snapshot buffer (`ConvSpeculativeState` with
+  `tail_only=True`). On the low-priority `"mistral5-spec-state"` side stream,
+  pre-verify short-conv history snapshotting overlaps with MTP draft rollout
+  (joining before target verification), and post-verify GDP state
+  commit/rollback overlaps with MTP absorption. Prepared speculative graphs
   match each batch capacity with a dedicated MTP decode lane and vocabulary
   all-gather, and match each prefill chunk and speculative verification token
   count with a cache-write absorption lane sharing offset-zero slices of the

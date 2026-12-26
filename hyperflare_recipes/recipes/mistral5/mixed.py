@@ -1530,6 +1530,7 @@ class PreparedMixedSpeculativeRound:
         self.conv_state.snapshot_history(
             self.decode_gdp.initial_state_indices,
             self.decode_gdp.num_seqs,
+            batch_limit=b,
         )
 
         # 6. Run unified packed decoder (partitioned GDP prefill + verify).
@@ -1597,10 +1598,11 @@ class PreparedMixedSpeculativeRound:
             final_state_indices=self.decode_gdp.final_state_indices,
         )
         self.conv_state.rollback_speculative_tail(
-            self.decode_gdp.initial_state_indices,
+            self.decode_gdp.state_slot_ids,
             emitted,
             self.decode_gdp.num_seqs,
             final_state_indices=self.decode_gdp.final_state_indices,
+            batch_limit=b,
         )
 
         hidden_bw = sel_hidden[: b * w].view(b, w, dim)

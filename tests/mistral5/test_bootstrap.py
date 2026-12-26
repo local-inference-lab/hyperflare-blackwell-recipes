@@ -945,7 +945,8 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
     ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
     ctx.pool = pool
     ctx.max_width = max_draft_tokens + 1
-    ctx.conv_states_by_batch = {}
+    ctx.max_conv_batch = 2
+    ctx.shared_conv_state = None
     ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
 
     state = ctx.conv_state_for_batch(batch=2, max_width=2)
