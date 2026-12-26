@@ -777,18 +777,47 @@ def test_glm54_dcp4_real_decode_stack_and_cycle1_construction(monkeypatch):
     assert PreparedSwaSlotBuilder is not None  # sanity import kept
 
 
-def test_glm54_dcp4_mtp_index_share_2048_saturation_boundary():
-    """B2 regression: multi-step MTP IndexShare stays strictly capped at 2,048 across all 4 ranks."""
+def test_glm54_dcp4_mtp_index_share_2048_saturation_boundary(monkeypatch):
+    """R3 Blocker 1 regression: merge_dcp(return_global=True) preserves replicated eviction order."""
+    from hyperflare_recipes.recipes.glm54 import dcp as dcp_mod
+    from hyperflare_recipes.recipes.glm54.batch import IndexMetadata
+    from hyperflare_recipes.recipes.glm54.indexer import PreparedGlm54Indexer
     from hyperflare_recipes.recipes.glm54.speculative import _append_draft_slot
 
-    # Start at pos=2046 (2047 visible tokens: 0..2046), then draft 5 steps: 2047, 2048, 2049, 2050, 2051.
-    # Replicated DCP=1 uses physical slots equal to logical positions (identity page table).
-    initial_global = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32)
-    initial_global[0, :2047] = torch.arange(2047, dtype=torch.int32)
-    initial_len = torch.tensor([2047], dtype=torch.int32)
+    # Separately construct the rank-major output that owner_topk emits for pos=2046 (0..2046):
+    # rank 0 owns [0, 4, ..., 2044] (512), rank 1 owns [1, 5, ..., 2045] (512),
+    # rank 2 owns [2, 6, ..., 2046] (512), rank 3 owns [3, 7, ..., 2043] (511).
+    # Notice column 2046 in raw rank-major order holds key 2043 (NOT 2046)!
+    rank_major = []
+    for r in range(DCP_DEGREE):
+        rank_major.extend(range(r, 2047, DCP_DEGREE))
+    assert len(rank_major) == 2047 and rank_major[-1] == 2043
+    owner_out = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32)
+    owner_out[0, :2047] = torch.tensor(rank_major, dtype=torch.int32)
 
-    dcp1_topk = (initial_global.clone(), initial_len.clone())
-    dcp4_global = (initial_global.clone(), initial_len.clone())
+    monkeypatch.setattr(dcp_mod, "dcp_filter_global_topk_op", lambda *a, **kw: None)
+    idx_stub = object.__new__(PreparedGlm54Indexer)
+    idx_stub.dcp = SimpleNamespace(rank_tensor=torch.tensor([0], dtype=torch.int64))
+    idx_stub.dcp_size = DCP_DEGREE
+    idx_stub.dcp_owner_topk = lambda ids, scores, active, dependencies=(): owner_out.clone()
+
+    meta0 = IndexMetadata.allocate(1, 1, 16, torch.device("cpu"))
+    meta0.positions.fill_(2046)
+    _, _, merged_global, merged_len = idx_stub.merge_dcp(
+        torch.zeros((1, INDEX_TOPK), dtype=torch.int32),
+        torch.zeros((1, INDEX_TOPK), dtype=torch.float32),
+        meta0,
+        return_global=True,
+    )
+    # Column 2046 must be canonicalized to 2046 (not rank 3's 2043).
+    assert int(merged_global[0, 2046].item()) == 2046
+    assert int(merged_global[0, 2047].item()) == -1
+
+    # Separately construct the replicated DCP=1 ascending selection for pos=2046.
+    replicated_global = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32)
+    replicated_global[0, :2047] = torch.arange(2047, dtype=torch.int32)
+    dcp1_topk = (replicated_global, torch.tensor([2047], dtype=torch.int32))
+    dcp4_global = (merged_global, merged_len)
     active = torch.tensor([True])
 
     for step_i in range(1, 6):
@@ -797,9 +826,11 @@ def test_glm54_dcp4_mtp_index_share_2048_saturation_boundary():
         dcp1_topk = _append_draft_slot(dcp1_topk, new_t, active, step_index=step_i)
         dcp4_global = _append_draft_slot(dcp4_global, new_t, active, step_index=step_i)
 
-        # Every rank filters dcp4_global[0] by (p % 4 == rank) & (0 <= p <= new_pos).
         g_idx, g_len = dcp4_global
         assert int(g_len[0].item()) == INDEX_TOPK
+        assert torch.equal(g_idx, dcp1_topk[0]), (
+            f"step={step_i} pos={new_pos}: DCP=4 evicted different column/key than replicated"
+        )
         union_across_ranks: set[int] = set()
         total_rank_count = 0
         for r in range(DCP_DEGREE):
@@ -809,12 +840,138 @@ def test_glm54_dcp4_mtp_index_share_2048_saturation_boundary():
             union_across_ranks.update(owned)
 
         dcp1_set = set(dcp1_topk[0][0, : int(dcp1_topk[1][0].item())].tolist())
-        assert total_rank_count == INDEX_TOPK, (
-            f"step={step_i} pos={new_pos}: DCP=4 attended {total_rank_count} records, expected {INDEX_TOPK}"
+        assert total_rank_count == INDEX_TOPK
+        assert union_across_ranks == dcp1_set
+
+
+def test_glm54_dcp4_prefill_attention_max_kv_rows_covers_virtual_pool(monkeypatch):
+    """R3 SF1 regression: DCP prefill PreparedSparseMLA max_kv_rows >= device-wide state.cache rows."""
+    from hyperflare_recipes.recipes.glm54 import mla as mla_mod
+    from hyperflare_recipes.recipes.glm54.batch import IndexMetadata
+    from hyperflare_recipes.recipes.glm54.mla import MLAScratch, PreparedGlm54MLA
+    from hyperflare_recipes.recipes.glm54.state import LoopMLAState, MLAState
+
+    seen_caps = []
+
+    def _fake_sparse_mla(q, cache, sel, vis, sel_len, out, *, caps, **kw):
+        seen_caps.append((caps.max_kv_rows, int(cache.shape[0]) * PAGE_RECORDS, caps.has_extra_cache))
+        assert caps.max_kv_rows >= int(cache.shape[0]) * PAGE_RECORDS
+        return SimpleNamespace(plan=None, output=out, return_lse=caps.return_lse)
+
+    monkeypatch.setattr(mla_mod, "PreparedSparseMLA", _fake_sparse_mla)
+    monkeypatch.setattr(mla_mod, "PreparedSwaSlotBuilder", lambda *a, **kw: SimpleNamespace())
+
+    dev = torch.device("cpu")
+    # Single-request context = 4,096 tokens (16 superpages * 256), while device-wide virtual pool
+    # holds 80 local pages (5,120 rows > 4,096)!
+    dcp_stub = SimpleNamespace(dcp_size=4, max_superpages=16, coordinator=None, examples={})
+    for dual in (False, True):
+        obj = object.__new__(PreparedGlm54MLA)
+        obj.dcp = dcp_stub
+        obj.dcp_size = 4
+        obj.mode = "prefill"
+        obj.rows = 16
+        obj.heads = 16
+        obj.device = dev
+        obj.blocks_per_page = 1
+        obj.module = SimpleNamespace(scaling=1.0)
+        obj._extra_page_size = LOOP_SWA_WINDOW
+        obj._paged_swa = False
+
+        loop_st = LoopMLAState.allocate(80, dev, page_tokens=256, ring_capacity=LOOP_SWA_WINDOW, dcp_size=4) if dual else None
+        state = MLAState(
+            cache=torch.zeros((80, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device=dev),
+            index=None,
+            loop=loop_st,
         )
-        assert union_across_ranks == dcp1_set, (
-            f"step={step_i} pos={new_pos}: DCP=4 union diverged from DCP=1 IndexShare"
+        scratch = MLAScratch.allocate(
+            16, 16, 16, "prefill", dev, page_tokens=256, has_indexer=False, has_swa=dual, dcp_size=4
         )
+        meta = IndexMetadata.allocate(16, 1, 16, dev)
+        obj._init_attention(
+            scratch=scratch, state=state, metadata=meta, session=None, name=f"test_sf1_d{int(dual)}",
+            workspace=None, dual_bank=dual, swa_slot_builder=None, max_cache_pages=16,
+        )
+    assert len(seen_caps) == 2
+    assert all(cap >= cache_rows for cap, cache_rows, _ in seen_caps)
+    assert all(cap == 80 * PAGE_RECORDS for cap, _, _ in seen_caps)
+
+
+def test_glm54_dcp4_standalone_prefill_rejects_missing_linear_slabs():
+    """R3 SF2 regression: DCP prefill MLA (and standalone MTP prefill) fails closed before KV write."""
+    from hyperflare_recipes.recipes.glm54.batch import IndexMetadata
+    from hyperflare_recipes.recipes.glm54.mla import PreparedGlm54MLA
+    from hyperflare_recipes.recipes.glm54.mtp import PreparedGlm54MTP
+
+    writer_called = False
+
+    def _boom_writer(*a, **kw):
+        nonlocal writer_called
+        writer_called = True
+
+    mla = object.__new__(PreparedGlm54MLA)
+    mla.cache_only = False
+    mla.dual_bank = False
+    mla._functional = True
+    mla.dcp = SimpleNamespace(dcp_size=4)
+    mla.mode = "prefill"
+    mla.indexer = object()
+    mla.writer = _boom_writer
+    mla.state = SimpleNamespace(cache=torch.full((2, 64, 656), 0x44, dtype=torch.uint8))
+    before = mla.state.cache.clone()
+    meta = IndexMetadata.allocate(1, 1, 2, torch.device("cpu"))
+    dummy = torch.zeros((4, 64, 656), dtype=torch.uint8)
+
+    with pytest.raises(ValueError, match=r"linear_latent_cache"):
+        mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta)
+    with pytest.raises(ValueError, match=r"linear_index_cache"):
+        mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta, linear_latent_cache=dummy)
+    assert not writer_called
+    assert torch.equal(mla.state.cache, before)
+
+    # Standalone PreparedGlm54MTP(mode="prefill", cache_only=False, dcp=ctx) calling attention without slabs
+    # must fail closed before mutating cache!
+    mtp = object.__new__(PreparedGlm54MTP)
+    mtp.cache_only = False
+    mtp.dcp = mla.dcp
+    mtp.attention = mla
+    mtp.attention_reduce = object()
+    mtp.moe = object()
+    mtp.mlp_reduce = object()
+    mtp.head = object()
+    mtp.post_attention_layernorm_weight = torch.ones((6144,), dtype=torch.bfloat16)
+    mtp.shared_head_norm_weight = torch.ones((6144,), dtype=torch.bfloat16)
+    mtp._embed_and_project = lambda m: (
+        torch.zeros((1, 6144), dtype=torch.bfloat16),
+        torch.zeros((1, 6144), dtype=torch.bfloat16),
+    )
+    with pytest.raises(ValueError, match=r"linear_latent_cache"):
+        mtp.forward(SimpleNamespace(indexed=meta))
+    assert not writer_called
+
+
+def test_glm54_dcp4_sm120_exact_admission_rejects_sm110_and_mixed():
+    """R3 SF3 regression: DCP topology admission requires every known GPU capability == (12, 0)."""
+    from hyperflare_recipes.recipes.glm54.dcp import dcp_topology_error, validate_dcp_topology
+    from hyperflare_recipes.recipes.glm54.recipe import RECIPE
+
+    sm110_4 = tuple(_gpu_stub((11, 0), i) for i in range(4))
+    mixed_4 = (_gpu_stub((12, 0), 0), _gpu_stub((12, 0), 1), _gpu_stub((12, 0), 2), _gpu_stub((11, 0), 3))
+    unknown_4 = tuple(_gpu_stub(None, i) for i in range(4))
+    sm120_4 = tuple(_gpu_stub((12, 0), i) for i in range(4))
+
+    assert dcp_topology_error(world_size=4, gpus=sm120_4) is None
+    assert dcp_topology_error(world_size=4, gpus=unknown_4) is None
+
+    for bad_gpus in (sm110_4, mixed_4):
+        err = dcp_topology_error(world_size=4, gpus=bad_gpus)
+        assert err is not None and "SM120" in err
+        with pytest.raises(ValueError, match=r"SM120"):
+            validate_dcp_topology(world_size=4, gpus=bad_gpus)
+        from dataclasses import replace as _replace
+        params = _replace(RECIPE.parameters, dcp=True)
+        with pytest.raises(UsageError, match=r"SM120"):
+            params.validate(ParameterContext(recipe=RECIPE, world_size=4, gpus=bad_gpus))
 
 
 def test_glm54_dcp4_release_declaration_examples(monkeypatch):
@@ -1934,6 +2091,41 @@ def _dcp4_4gpu_worker() -> None:
                     assert got_local == list(range(16)), f"rank={rank} row={r_i} local mismatch"
                 assert torch.equal(g_phys_out, e_phys)
                 assert torch.equal(g_len_out, e_len)
+
+                # R3 Blocker 1 4-GPU check: feed actual rank-major 4-GPU merge_dcp(return_global=True)
+                # at pos=2046 (2047 total keys across 4 ranks: 512/512/512/511) vs separately built
+                # replicated selection across 3 draft steps crossing 2047 -> 2048 -> 2049!
+                sat_ids = torch.full((merge_rows, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+                sat_scores = torch.full((merge_rows, INDEX_TOPK), float("-inf"), dtype=torch.float32, device=device)
+                owned_2047 = [p // 4 for p in range(2047) if p % 4 == rank]
+                sat_ids[0, : len(owned_2047)] = torch.tensor(owned_2047, dtype=torch.int32, device=device)
+                sat_scores[0, : len(owned_2047)] = torch.arange(len(owned_2047), dtype=torch.float32, device=device)
+                sat_meta = IndexMetadata.allocate(merge_rows, merge_rows, 16, device)
+                sat_meta.positions.copy_(torch.tensor([2046, -1, -1, -1], dtype=torch.int64, device=device))
+                sat_meta.requests.copy_(torch.arange(merge_rows, dtype=torch.int32, device=device))
+                sat_meta.block_table.copy_(
+                    torch.arange(16, dtype=torch.int32, device=device).unsqueeze(0).expand(merge_rows, -1)
+                )
+                _, _, merged_g0, merged_l0 = idx_stub.merge_dcp(
+                    sat_ids, sat_scores, sat_meta, return_global=True
+                )
+                torch.cuda.synchronize()
+                assert int(merged_g0[0, 2046].item()) == 2046, f"rank={rank} col 2046 was {int(merged_g0[0, 2046].item())}"
+                assert int(merged_g0[0, 2047].item()) == -1
+
+                rep_g = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+                rep_g[0, :2047] = torch.arange(2047, dtype=torch.int32, device=device)
+                rep_state = (rep_g, torch.tensor([2047], dtype=torch.int32, device=device))
+                dcp_state = (merged_g0[:1].clone(), merged_l0[:1].clone())
+                act1 = torch.tensor([True], device=device)
+                for step_i in range(1, 4):
+                    np_t = torch.tensor([2046 + step_i], dtype=torch.int64, device=device)
+                    rep_state = _append_draft_slot(rep_state, np_t, act1, step_index=step_i)
+                    dcp_state = _append_draft_slot(dcp_state, np_t, act1, step_index=step_i)
+                    assert torch.equal(dcp_state[0], rep_state[0]), (
+                        f"4-GPU MTP step={step_i} rank={rank}: evicted different key than replicated!"
+                    )
+                    assert torch.equal(dcp_state[1], rep_state[1])
             dcp_clean = True
         finally:
             if dcp_clean and dcp_ctx is not None:

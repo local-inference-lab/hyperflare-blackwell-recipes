@@ -95,13 +95,19 @@ def dcp_topology_error(
     paged_swa: bool = False,
 ) -> str | None:
     """Return an admission error message when a topology cannot run GLM-5.4 TP=4 pure DCP=4."""
-    if any(getattr(gpu, "capability", None) == (10, 3) for gpu in gpus):
-        return (
-            "GLM-5.4 --dcp is not supported on SM103 topologies "
-            "(Sm103SparseIndexer does not emit DCP merge scores)"
-        )
-    if any(getattr(gpu, "capability", None) == (12, 1) for gpu in gpus):
-        return "GLM-5.4 --dcp is not supported on SM121 integrated topologies"
+    for gpu in gpus:
+        cap = getattr(gpu, "capability", None)
+        if cap is None:
+            continue
+        if cap == (10, 3):
+            return (
+                "GLM-5.4 --dcp is not supported on SM103 topologies "
+                "(Sm103SparseIndexer does not emit DCP merge scores)"
+            )
+        if cap == (12, 1):
+            return "GLM-5.4 --dcp is not supported on SM121 integrated topologies"
+        if cap != (12, 0):
+            return f"GLM-5.4 --dcp requires SM120 GPUs (got SM{cap[0] * 10 + cap[1]})"
     if multi_host:
         return "GLM-5.4 --dcp currently requires a single-host PCIe TP=4 topology"
     if paged_swa:

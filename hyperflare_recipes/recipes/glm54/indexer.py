@@ -780,8 +780,16 @@ class PreparedGlm54Indexer:
             self.dcp_size,
         )
         if return_global:
+            # Canonicalize rank-major owner output into ascending logical order with -1
+            # padding at the tail so speculative _append_draft_slot() evicts the exact
+            # same column/key as replicated IndexShare across both underfull and
+            # saturated rows.
+            sentinel = (1 << 31) - 1
+            sortable = torch.where(global_topk >= 0, global_topk, sentinel)
+            sorted_ids = torch.sort(sortable, dim=-1).values
+            canonical_global = torch.where(sorted_ids < sentinel, sorted_ids, -1)
             global_lengths = (metadata.positions + 1).clamp_min(0).clamp_max(INDEX_TOPK).to(torch.int32)
-            return out_phys, out_lengths, global_topk, global_lengths
+            return out_phys, out_lengths, canonical_global, global_lengths
         return out_phys, out_lengths
 
     def forward(

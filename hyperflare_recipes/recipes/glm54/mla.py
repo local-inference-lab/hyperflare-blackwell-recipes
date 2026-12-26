@@ -695,7 +695,10 @@ class PreparedGlm54MLA:
         dcp_decode = self.dcp is not None and self.mode == "decode"
         dcp_prefill = self.dcp is not None and self.mode == "prefill"
         if dcp_prefill:
-            max_kv_rows = self.dcp.max_superpages * self.dcp_size * PAGE_RECORDS
+            max_kv_rows = max(
+                int(state.cache.shape[0]),
+                int(self.dcp.max_superpages) * self.dcp_size,
+            ) * PAGE_RECORDS
         else:
             max_kv_rows = max(state.cache.shape[0], self.blocks_per_page * (max_cache_pages or 0)) * PAGE_RECORDS
         sparse_mode = "decode" if self.mode == "decode" else "extend"
@@ -1119,6 +1122,14 @@ class PreparedGlm54MLA:
             raise ValueError(
                 "linear_latent_cache and linear_index_cache overrides require functional() execution"
             )
+        if self.dcp is not None and self.mode == "prefill":
+            if linear_latent_cache is None or (
+                self.indexer is not None and linear_index_cache is None
+            ):
+                raise ValueError(
+                    "DCP prefill PreparedGlm54MLA requires reconstructed linear_latent_cache "
+                    "(and linear_index_cache when indexed)"
+                )
         if not self.dual_bank and (extra_cache is not None or extra_slots is not None):
             raise ValueError("extra_cache and extra_slots require dual-bank GLM-5.4 MLA")
         if (swa_selected_indices is None) != (swa_selected_lengths is None):
