@@ -334,19 +334,32 @@ class PreparedLingKDA:
         )
         self.conv_bytes = 0
         self.recurrence_bytes = 0
+        self._scratch_finalized = False
         register_finalizer(session, self._finalize_scratch)
         if workspace is not None:
             workspace.register_preparation_release(self._release_bindings)
 
     def _finalize_scratch(self) -> None:
-        self.conv_bytes = sum(spec.nbytes for spec in self.conv_plan.scratch_specs())
-        self.recurrence_bytes = sum(spec.nbytes for spec in self.plan.scratch_specs())
+        conv_specs = tuple(self.conv_plan.scratch_specs())
+        rec_specs = tuple(self.plan.scratch_specs())
+        if len(conv_specs) > 1 or len(rec_specs) > 1:
+            raise ValueError(
+                f"PreparedLingKDA expects at most one scratch spec per plan, "
+                f"got conv={len(conv_specs)}, recurrence={len(rec_specs)}"
+            )
+        self.conv_bytes = sum(spec.nbytes for spec in conv_specs)
+        self.recurrence_bytes = sum(spec.nbytes for spec in rec_specs)
+        self._scratch_finalized = True
 
     def _release_bindings(self) -> None:
         self.convolution_binding = None
         self.recurrence_binding = None
 
     def __call__(self, source: torch.Tensor, metadata: KDAMetadata) -> torch.Tensor:
+        if not self._scratch_finalized:
+            raise RuntimeError(
+                "PreparedLingKDA invoked before session.tune() finalized scratch sizes"
+            )
         tokens = source.shape[0]
         device = source.device
         heads, width = self.heads, self.width

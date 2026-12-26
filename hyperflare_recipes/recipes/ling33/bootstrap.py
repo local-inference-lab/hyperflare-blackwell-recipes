@@ -55,7 +55,9 @@ from ignition.components.capacity import (
     request_capacity,
 )
 from ignition.components.completion import VECTOR_TOKENS_FIELD, CompletionOutputs
-from ignition.components.grammar_delivery import publish_grammar_proposals
+from ignition.components.grammar_delivery import (
+    publish_single_token_grammar_proposals,
+)
 from ignition.components.sampling import (
     AdmissionBuffers,
     DeviceRequestState,
@@ -64,7 +66,7 @@ from ignition.components.sampling import (
 from ignition.components.state import save_hidden
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.bootstrap import BasePreparationConfig
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.frontend import prepare_frontend
@@ -86,7 +88,7 @@ from .decoder import PreparedLingDecoder
 from .frontend import chat_template_asset
 from .kda import KDAMetadata
 from .pool import Ling33Pool, continuation_layout, page_bytes
-from .recipe import RECIPE, Ling33Parameters
+from .recipe import RECIPE, SUPPORTED_CAPABILITIES, Ling33Parameters
 from .state import StepMetadata, shared_decl
 from .weights import Ling33WeightLoader
 
@@ -233,6 +235,7 @@ def _dedupe_close_resources(*resources) -> tuple[object, ...]:
 
 @dataclass
 class _RankPreparation:
+    trials: dict = field(default_factory=dict)
     serving: dict = field(default_factory=dict)
     session: RecordedPreparationSession | None = None
     grammar_delivery: object | None = None
@@ -244,7 +247,7 @@ def _close_failed_preparation(*, device, rank_resources):
     try:
         yield rank
     except BaseException:
-        graphs = tuple(rank.serving.values())
+        graphs = (*rank.trials.values(), *rank.serving.values())
         owners = _dedupe_close_resources(
             rank.session, *rank_resources(), rank.grammar_delivery
         )
@@ -376,7 +379,9 @@ class _PreparedTextStep:
         self.batch.functional()
         gd = getattr(batch.requests, "grammar_delivery", None) if self.sample else None
         self._grammar_delivery = gd
-        self._grammar_mailbox = None if gd is None else gd.mailbox.device_view
+        self.compilation_variant = (
+            ("sample.g" if gd is not None else "sample") if self.sample else "record"
+        )
 
         self.prompt_scorer = None
         if scoring is not None:
@@ -387,12 +392,10 @@ class _PreparedTextStep:
                 torch.bfloat16,
                 pool.backing.device,
             )
-            local_vocab = int(decoder.weights.head.shape[0])
-            world = decoder.weights.shard.world_size
             self.prompt_scorer = scoring.prepare(
                 score_decl,
                 decoder.weights.head,
-                vocabulary=local_vocab * world,
+                vocabulary=vocab,
                 valid_vocabulary=vocab,
                 session=session,
                 coordinator=coordinator,
@@ -404,28 +407,15 @@ class _PreparedTextStep:
         validation, present = self.batch.validate()
         totals = self.validation(validation)
         meta = self.batch.begin(totals, present=present)
-        if (
-            self.sample
-            and self._grammar_delivery is not None
-            and self._grammar_mailbox is not None
-        ):
+        if self.sample:
             b = self.batch.inputs
-            gd = self._grammar_delivery
-            publish_grammar_proposals(
+            publish_single_token_grammar_proposals(
+                self.batch.requests,
                 b.row_slot_ids[: self.rows],
                 b.row_generations[: self.rows],
-                gd.single_row_offsets[: self.rows],
-                gd.single_row_counts[: self.rows],
                 b.live_rows,
-                b.live_rows,
-                gd.last_emitted_tokens[: self.rows, :0],
-                self.batch.requests.generation,
-                self.batch.requests.status,
-                gd.last_commit_seq,
-                gd.last_emitted_count,
-                gd.last_emitted_tokens,
-                self._grammar_mailbox,
                 self.sequence,
+                grammar_delivery=self._grammar_delivery,
             )
         _bind_step_metadata(meta, self.kda_meta, self.step_meta, mode=self.mode)
         token_ids = meta.token_ids[: self.tokens]
@@ -701,6 +691,12 @@ def prepare_rank(
     shard = TensorParallelShard(rank, world_size)
     device = torch.device(f"cuda:{config.devices[rank]}")
     torch.cuda.set_device(device)
+    capability = torch.cuda.get_device_capability(device)
+    if capability not in SUPPORTED_CAPABILITIES:
+        raise ValueError(
+            "Ling-3.3-flash requires SM120/SM121 (Blackwell) GPUs for native "
+            f"Block-FP8 MoE kernels; got sm_{capability[0]}{capability[1]}"
+        )
     dcp_size = config.dcp_size
     page_tokens = config.page_tokens
 
@@ -851,8 +847,8 @@ def prepare_rank(
         session.__enter__()
         register_benchmark_state(
             session,
-            pool.backing,
-            storage=pool.backing,
+            pool.reserved_backing,
+            storage=pool.reserved_backing,
             restore=pool.clear_for_preparation,
         )
 
@@ -1014,6 +1010,7 @@ def prepare_rank(
                         name=gname,
                         workspace=arena,
                         sample_rows=rows,
+                        sample=sample,
                     )
                     decoders[gname] = dec
                     step = _PreparedTextStep(
@@ -1137,12 +1134,63 @@ def prepare_rank(
         torch.cuda.empty_cache()
         arena.release_preparation()
 
-        # Compute realized KV page capacity across all ranks before capture.
+        stream = torch.cuda.Stream(device=device)
+        graph_pool = (
+            torch.cuda.graph_pool_handle()
+            if core_storage is None
+            else core_storage.graph_pool.id
+        )
+        capture_collective = _combine_capture_collectives(
+            collective,
+            prefill_collective,
+            vocabulary_collective,
+            dcp_heads,
+            dcp_candidates,
+            dcp_roce,
+            None if scoring is None else scoring.runtime,
+        )
+
+        # In non-core_storage mode with auto KV sizing, capture uncompiled trial graphs
+        # first so graph-pool memory is deducted before sizing KV pages (glm54 pattern).
+        if core_storage is None and config.pages is None:
+            preparation.trials, _ = capture_forwards(
+                forwards,
+                signatures,
+                session=session,
+                device=device,
+                stream=stream,
+                pool=graph_pool,
+                collective=capture_collective,
+                coordinator=coordinator,
+                compile_decoder=False,
+                progress=progress,
+                label="Measure graph memory",
+                warmup_storage=None,
+            )
+            torch.cuda.empty_cache()
+
+        from ignition.preparation.host_memory import (
+            COMPILED_FORWARD_BYTES,
+            device_memory_info,
+        )
+
+        # Compute realized KV page capacity across all ranks before serving capture.
         per_page = page_bytes(cfg.layer_types)
         if core_storage is not None:
             pages = initial_pages
         else:
-            free_now, _ = torch.cuda.mem_get_info(device)
+            free_now = device_memory_info(device)[0]
+            if (
+                torch.cuda.get_device_properties(device).is_integrated
+                and config.compile_decoder
+            ):
+                compiled_kinds = frozenset(
+                    {"prefill", "terminal_prefill", "scored_prefill", "decode"}
+                )
+                free_now -= (
+                    sum(sig.kind in compiled_kinds for sig in signatures.values())
+                    * COMPILED_FORWARD_BYTES
+                )
             if virtual_pages is not None:
                 free_now += (
                     virtual_pages.nbytes
@@ -1176,22 +1224,11 @@ def prepare_rank(
                 virtual_pages.grow("KV_PAGES", pages)
             pool.page_capacity = pages
             pool.memory_capacity[1] = pages
+            if preparation.trials:
+                reset_captured_graphs(preparation.trials, drain_device=device)
+                preparation.trials.clear()
+            torch.cuda.empty_cache()
 
-        stream = torch.cuda.Stream(device=device)
-        graph_pool = (
-            torch.cuda.graph_pool_handle()
-            if core_storage is None
-            else core_storage.graph_pool.id
-        )
-        capture_collective = _combine_capture_collectives(
-            collective,
-            prefill_collective,
-            vocabulary_collective,
-            dcp_heads,
-            dcp_candidates,
-            dcp_roce,
-            None if scoring is None else scoring.runtime,
-        )
         preparation.serving, compiled = capture_forwards(
             forwards,
             signatures,
@@ -1261,7 +1298,6 @@ def prepare_rank(
         else:
             eos_token_ids = list(cfg.eos_token_ids)
 
-        preproc_path = snapshot / "preprocessor_config.json"
         cache_regions = pool.history_regions(
             buffers, page_tokens=page_tokens, replicated=(dcp_size == 1)
         )
@@ -1278,7 +1314,6 @@ def prepare_rank(
             "frontend": prepare_frontend(
                 snapshot,
                 eos_token_ids=eos_token_ids,
-                preprocessor=preproc_path if preproc_path.is_file() else None,
             ),
             "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
             "assets": assets,

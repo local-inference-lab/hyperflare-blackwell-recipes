@@ -234,8 +234,8 @@ def _sm12x_moe_scratch_shapes(
 )
 def _sm12x_block_fp8_moe_op(
     x: torch.Tensor,
-    topk_idx: torch.Tensor,
-    topk_weight: torch.Tensor,
+    route_idx: torch.Tensor,
+    route_w: torch.Tensor,
     w1_weight: torch.Tensor,
     w1_weight_sf: torch.Tensor,
     w2_weight: torch.Tensor,
@@ -245,7 +245,6 @@ def _sm12x_block_fp8_moe_op(
     q1: torch.Tensor,
     sf1: torch.Tensor,
     output: torch.Tensor,
-    expert_offset: int,
     swiglu_limit: float,
 ) -> None:
     from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc1_act_q1 import (
@@ -263,16 +262,8 @@ def _sm12x_block_fp8_moe_op(
     num_experts = int(w1_weight.shape[0])
     limit_arg = None if swiglu_limit <= 0.0 else float(swiglu_limit)
 
-    # Mark out-of-range peer EP expert IDs with sentinel -1 unconditionally (including rank 0
-    # where offset == 0). FlashInfer's route metadata kernels skip negative expert IDs cleanly,
-    # avoiding wasted expert-0 compute while finalizing all-remote tokens to exact zeros.
-    local_idx = topk_idx.to(torch.int32) - int(expert_offset)
-    in_range = (local_idx >= 0) & (local_idx < num_experts)
-    route_idx = torch.where(in_range, local_idx, -1).contiguous()
-    route_w = torch.where(in_range, topk_weight.float(), 0.0).contiguous()
-
     offsets, token_map, route_weights, a_q, a_scale = fp8_q0_route_triton(
-        x.contiguous(),
+        x,
         route_idx,
         route_w,
         num_experts,
@@ -309,8 +300,8 @@ def _sm12x_block_fp8_moe_op(
 @_sm12x_block_fp8_moe_op.register_fake
 def _fake_sm12x_block_fp8_moe_op(
     x: torch.Tensor,
-    topk_idx: torch.Tensor,
-    topk_weight: torch.Tensor,
+    route_idx: torch.Tensor,
+    route_w: torch.Tensor,
     w1_weight: torch.Tensor,
     w1_weight_sf: torch.Tensor,
     w2_weight: torch.Tensor,
@@ -320,10 +311,24 @@ def _fake_sm12x_block_fp8_moe_op(
     q1: torch.Tensor,
     sf1: torch.Tensor,
     output: torch.Tensor,
-    expert_offset: int,
     swiglu_limit: float,
 ) -> None:
     pass
+
+
+def _mask_ep_routes(
+    topk_idx: torch.Tensor,
+    topk_weight: torch.Tensor,
+    *,
+    expert_offset: int,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shift global expert IDs by ``expert_offset`` and mask peer EP IDs to ``-1`` (fusable under Inductor)."""
+    local_idx = topk_idx.to(torch.int32) - int(expert_offset)
+    in_range = (local_idx >= 0) & (local_idx < int(num_experts))
+    route_idx = torch.where(in_range, local_idx, -1).contiguous()
+    route_w = torch.where(in_range, topk_weight.float(), 0.0).contiguous()
+    return route_idx, route_w
 
 
 class PreparedLingMoE:
@@ -444,6 +449,9 @@ class PreparedLingMoE:
                 dtype=torch.float32,
                 device=device,
             )
+            route_idx, route_w = _mask_ep_routes(
+                topk_idx, topk_w, expert_offset=offset, num_experts=num_experts
+            )
             ws13 = torch.empty(shape13, dtype=torch.bfloat16, device=device)
             ws2 = torch.empty(shape2, dtype=torch.bfloat16, device=device)
             q1 = torch.empty(q1_shape, dtype=torch.float8_e4m3fn, device=device)
@@ -451,8 +459,8 @@ class PreparedLingMoE:
             out = torch.empty_like(x)
             _sm12x_block_fp8_moe_op(
                 x,
-                topk_idx,
-                topk_w,
+                route_idx,
+                route_w,
                 exp.w1_weight,
                 exp.w1_weight_sf,
                 exp.w2_weight,
@@ -462,7 +470,6 @@ class PreparedLingMoE:
                 q1,
                 sf1,
                 out,
-                offset,
                 limit_val,
             )
 
@@ -489,15 +496,21 @@ class PreparedLingMoE:
             shape13, shape2, q1_shape, sf1_shape = _sm12x_moe_scratch_shapes(
                 tokens, self.num_experts_per_tok, hidden, intermediate, num_experts
             )
+        route_idx, route_w = _mask_ep_routes(
+            topk_idx,
+            topk_weight,
+            expert_offset=int(exp.expert_offset),
+            num_experts=num_experts,
+        )
         ws13 = torch.empty(shape13, dtype=torch.bfloat16, device=source.device)
         ws2 = torch.empty(shape2, dtype=torch.bfloat16, device=source.device)
         q1 = torch.empty(q1_shape, dtype=torch.float8_e4m3fn, device=source.device)
         sf1 = torch.empty(sf1_shape, dtype=torch.float32, device=source.device)
         routed = torch.empty_like(source)
         _sm12x_block_fp8_moe_op(
-            source,
-            topk_idx.to(torch.int32),
-            topk_weight,
+            source.contiguous(),
+            route_idx,
+            route_w,
             exp.w1_weight,
             exp.w1_weight_sf,
             exp.w2_weight,
@@ -507,7 +520,6 @@ class PreparedLingMoE:
             q1,
             sf1,
             routed,
-            int(exp.expert_offset),
             0.0
             if self.expert_swiglu_limit is None
             else float(self.expert_swiglu_limit),

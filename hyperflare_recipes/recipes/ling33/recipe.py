@@ -75,8 +75,10 @@ _GRAPH_BYTES = 4096 << 20
 # Feasible multi-GPU topologies for 540 GiB Block-FP8 text weights.
 _SUPPORTED_WORLD_SIZES = (4, 8, 16)
 _SUPPORTED_DCP_SIZES = (1, 2, 4, 8, 16)
+_SUPPORTED_CAPABILITIES = ((12, 0), (12, 1))
 SUPPORTED_WORLD_SIZES = _SUPPORTED_WORLD_SIZES
 SUPPORTED_DCP_SIZES = _SUPPORTED_DCP_SIZES
+SUPPORTED_CAPABILITIES = _SUPPORTED_CAPABILITIES
 
 
 def _align256(nbytes: int) -> int:
@@ -220,6 +222,20 @@ class Ling33Parameters(RecipeParameters):
         if self.speculation is not None:
             raise UsageError(
                 "Ling-3.3-flash speculative decoding is not supported yet; omit speculation flags"
+            )
+        unsupported = sorted(
+            {
+                gpu.capability
+                for gpu in context.gpus
+                if gpu.capability is not None
+                and gpu.capability not in _SUPPORTED_CAPABILITIES
+            }
+        )
+        if unsupported:
+            caps = ", ".join(f"sm_{maj}{min_}" for maj, min_ in unsupported)
+            raise UsageError(
+                "Ling-3.3-flash requires SM120/SM121 (Blackwell) GPUs for native "
+                f"Block-FP8 MoE kernels; unsupported compute capability: {caps}"
             )
 
 

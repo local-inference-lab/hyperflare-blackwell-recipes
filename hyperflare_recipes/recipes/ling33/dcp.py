@@ -89,7 +89,9 @@ class ContextShards:
         """Map global positions to local physical KV record indices, or -1 if owned by another rank."""
         owner = (positions // GROUP) % self.world
         local = (positions // (GROUP * self.world)) * GROUP + (positions % GROUP)
-        column = (local // PAGE_RECORDS).clamp(0, tables.shape[-1] - 1).long()
+        raw_column = local // PAGE_RECORDS
+        in_bounds = (raw_column >= 0) & (raw_column < tables.shape[-1])
+        column = raw_column.clamp(0, tables.shape[-1] - 1).long()
         if requests is not None:
             req = requests.long().clamp(0, tables.shape[0] - 1)
             if column.ndim > req.ndim:
@@ -99,7 +101,7 @@ class ContextShards:
             page = tables.gather(-1, column[..., None]).squeeze(-1).long()
         else:
             page = tables.gather(-1, column).long()
-        live = (positions >= 0) & (owner == self.owner) & (page >= 0)
+        live = (positions >= 0) & in_bounds & (owner == self.owner) & (page >= 0)
         return torch.where(live, page * PAGE_RECORDS + (local % PAGE_RECORDS), -1)
 
     def pool_slots(
@@ -112,9 +114,9 @@ class ContextShards:
         """Map global C4 pool indices to local physical index cache slots, or -1 if non-local."""
         owner = global_pools % self.world
         local_pool = global_pools // self.world
-        column = (
-            (local_pool // INDEX_POOLS_PER_PAGE).clamp(0, tables.shape[-1] - 1).long()
-        )
+        raw_column = local_pool // INDEX_POOLS_PER_PAGE
+        in_bounds = (raw_column >= 0) & (raw_column < tables.shape[-1])
+        column = raw_column.clamp(0, tables.shape[-1] - 1).long()
         if requests is not None:
             req = requests.long().clamp(0, tables.shape[0] - 1)
             if column.ndim > req.ndim:
@@ -124,7 +126,7 @@ class ContextShards:
             page = tables.gather(-1, column[..., None]).squeeze(-1).long()
         else:
             page = tables.gather(-1, column).long()
-        live = (global_pools >= 0) & (owner == self.owner) & (page >= 0)
+        live = (global_pools >= 0) & in_bounds & (owner == self.owner) & (page >= 0)
         return torch.where(
             live,
             page * INDEX_POOLS_PER_PAGE + (local_pool % INDEX_POOLS_PER_PAGE),

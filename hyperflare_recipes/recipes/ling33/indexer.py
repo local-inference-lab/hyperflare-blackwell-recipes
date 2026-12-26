@@ -428,6 +428,8 @@ class PreparedLingCSAIndexer:
 
         if metadata.block_table.shape[0] == 1:
             token_tables = metadata.block_table[:1].expand(rows, -1)
+        elif self.mode == "decode" and metadata.block_table.shape[0] == rows:
+            token_tables = metadata.block_table.contiguous()
         else:
             token_tables = metadata.block_table[metadata.requests.long()].contiguous()
         total_complete_pools = (

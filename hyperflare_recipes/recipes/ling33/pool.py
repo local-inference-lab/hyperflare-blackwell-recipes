@@ -84,6 +84,7 @@ class Ling33Pool:
 
     layout: StateLayout
     backing: torch.Tensor
+    reserved_backing: torch.Tensor
     pages: dict[str, torch.Tensor]
     decoder: DecoderState
     last_hidden: torch.Tensor
@@ -99,6 +100,15 @@ class Ling33Pool:
 
     def region(self, name: str) -> torch.Tensor:
         return self._base.region(name)
+
+    def reserved_region(self, name: str) -> torch.Tensor:
+        """Return a view of ``name`` spanning the full reserved ``STATE_ROWS`` extent."""
+        region = self.layout.region(name)
+        return (
+            self.reserved_backing[:, region.offset : region.offset + region.nbytes]
+            .view(region.dtype)
+            .view(self.reserved_backing.shape[0], *region.shape)
+        )
 
     def partial_pages(self) -> tuple[tuple[str, torch.Tensor], ...]:
         """Pair each paged continuation region with its live ``[pages, page_bytes]`` uint8 plane."""
@@ -147,6 +157,7 @@ class Ling33Pool:
         storage=None,
         maximum_pages: int | None = None,
         maximum_rows: int | None = None,
+        backed_slots: int | None = None,
         virtual=None,
     ) -> Ling33Pool:
         if type(pages) is not int or pages <= 0:
@@ -164,7 +175,35 @@ class Ling33Pool:
             device,
             storage=storage,
             maximum_slots=maximum_rows,
+            backed_slots=backed_slots,
         )
+        reserved_backing = base.backing
+        if storage is not None:
+            from ignition.preparation.storage_views import (
+                tensor_from_pointer as _tensor_from_pointer,
+            )
+
+            region = next(
+                r
+                for r in storage.dynamic_regions
+                if r.address == base.backing.data_ptr()
+            )
+            reserved_backing = _tensor_from_pointer(
+                region.address,
+                shape=(region.maximum, layout.row_bytes),
+                dtype=torch.uint8,
+                device=base.backing.device,
+                nbytes=region.maximum * layout.row_bytes,
+            )
+
+        def reserved_view(name: str) -> torch.Tensor:
+            field = layout.region(name)
+            return (
+                reserved_backing[:, field.offset : field.offset + field.nbytes]
+                .view(field.dtype)
+                .view(reserved_backing.shape[0], *field.shape)
+            )
+
         page_storage = storage if storage is not None else virtual
         maximum = pages if page_storage is None else maximum_pages
         if page_storage is not None and (maximum is None or maximum < pages):
@@ -191,8 +230,8 @@ class Ling33Pool:
             if kind == "kda":
                 layer_states.append(
                     DeltaState(
-                        convolution=base.region(f"layer{index}.convolution"),
-                        recurrent=base.region(f"layer{index}.recurrent"),
+                        convolution=reserved_view(f"layer{index}.convolution"),
+                        recurrent=reserved_view(f"layer{index}.recurrent"),
                     )
                 )
             else:
@@ -213,8 +252,10 @@ class Ling33Pool:
                         cache=latent.view(-1, 64, LATENT_RECORD_BYTES),
                         index=CSAIndexState(
                             cache=idx_cache,
-                            tail=base.region(f"layer{index}.index_tail"),
-                            tail_positions=base.region(f"layer{index}.index_tail_pos"),
+                            tail=reserved_view(f"layer{index}.index_tail"),
+                            tail_positions=reserved_view(
+                                f"layer{index}.index_tail_pos"
+                            ),
                         ),
                     )
                 )
@@ -224,10 +265,11 @@ class Ling33Pool:
         return cls(
             layout=layout,
             backing=base.backing,
+            reserved_backing=reserved_backing,
             pages=page_map,
             decoder=DecoderState(layers=tuple(layer_states)),
-            last_hidden=base.region("last_hidden"),
-            consumed_tokens=base.region("consumed_tokens"),
+            last_hidden=reserved_view("last_hidden"),
+            consumed_tokens=reserved_view("consumed_tokens"),
             page_capacity=pages,
             page_bytes=per_page,
             memory_capacity=base.memory_capacity,

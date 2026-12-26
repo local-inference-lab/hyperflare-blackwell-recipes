@@ -1644,15 +1644,15 @@ def _run_prepare_rank_end_to_end(tmp_path_str: str, compile_decoder: bool) -> No
     params = replace(
         RECIPE.parameters,
         max_concurrency=2,
-        prefill_chunk=128,
+        prefill_chunk=512,
         compiled_forwards=compile_decoder,
-        prompt_logprobs=PromptLogprobsParameters(enabled=not compile_decoder),
+        prompt_logprobs=PromptLogprobsParameters(enabled=True),
     )
     prep_cfg = PreparationConfig(
         parameters=params,
         devices=(0,),
-        context=1024,
-        pages=12,
+        context=2048,
+        pages=16,
         minimum_pages=8,
         kernel_cache=tmp_path / "kcache",
     )
@@ -1669,19 +1669,19 @@ def _run_prepare_rank_end_to_end(tmp_path_str: str, compile_decoder: bool) -> No
         try:
             rank_usage = usage(prepared)
             assert len(rank_usage) == 1
-            assert rank_usage[0].pages == 12
+            assert rank_usage[0].pages == 16
             assert rank_usage[0].free_bytes > 0
             kinds = {sig.kind for sig in prepared.signatures.values()}
             expected_kinds = {
                 "prefill",
+                "terminal_prefill",
+                "scored_prefill",
                 "decode",
                 "resume",
                 "init",
                 "restore",
                 "snapshot",
             }
-            if not compile_decoder:
-                expected_kinds.add("scored_prefill")
             assert expected_kinds <= kinds
             assert "vision" not in kinds and "speculative" not in kinds
             assert "model_contract" in prepared.server_config
@@ -1753,9 +1753,116 @@ def test_prepare_rank_end_to_end_text_and_padded_step(tmp_path, compile_decoder)
         [sys.executable, "-c", script, __file__, str(tmp_path)],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=300,
     )
     assert proc.returncode == 0, (
         f"CoreStorage compile_decoder=True worker failed (exit={proc.returncode}):\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+@torch.no_grad()
+def test_ling33_pool_reserved_backing_and_dynamic_state_rows_growth():
+    """Verify Blocker #1: Ling33Pool binds reserved_backing so STATE_ROWS can grow without recapture."""
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
+    from ignition.preparation.virtual_storage import VirtualStorage
+
+    device = torch.device("cuda:0")
+    layer_types = ("kda", "csa_mla")
+    declared, backed, max_rows = 12, 8, 24
+    pages, max_pages = 8, 16
+    storage = VirtualStorage(device)
+    try:
+        pool = Ling33Pool.allocate(
+            layer_types,
+            world_size=1,
+            slots=declared,
+            pages=pages,
+            device=device,
+            num_heads=4,
+            head_dim=128,
+            hidden_size=512,
+            storage=storage,
+            maximum_pages=max_pages,
+            maximum_rows=max_rows,
+            backed_slots=backed,
+        )
+        assert pool.backing.shape == (declared, pool.layout.row_bytes)
+        assert pool.reserved_backing.shape == (max_rows, pool.layout.row_bytes)
+        assert pool.reserved_backing.data_ptr() == pool.backing.data_ptr()
+
+        # Verify every KDA, CSA tail, last_hidden, and consumed_tokens view spans max_rows.
+        kda_state = pool.decoder.layers[0]
+        mla_state = pool.decoder.layers[1]
+        assert kda_state.convolution.shape[0] == max_rows
+        assert kda_state.recurrent.shape[0] == max_rows
+        assert mla_state.index.tail.shape[0] == max_rows
+        assert mla_state.index.tail_positions.shape[0] == max_rows
+        assert pool.last_hidden.shape[0] == max_rows
+        assert pool.consumed_tokens.shape[0] == max_rows
+        assert pool.reserved_region("last_hidden").shape == (max_rows, 512)
+
+        # Prepare a KDA decode layer and confirm max_state_slots == max_rows (not declared/backed).
+        w_kda = _make_kda_weights(4, 512, device, block_fp8=False)
+        session = _new_session(device, "ling33-state-growth")
+        workspace = ScratchArena(device)
+        session.register_scratch(workspace)
+        kda_meta = KDAMetadata.allocate(1, device)
+        x_dec = torch.randn(1, 512, dtype=torch.bfloat16, device=device) * 0.2
+        kda_op = PreparedLingKDA(
+            w_kda,
+            x_dec,
+            kda_state,
+            kda_meta,
+            mode="decode",
+            session=session,
+            name="growth_kda",
+            workspace=workspace,
+        )
+        _finalize_session(session, workspace)
+        assert kda_op.state.convolution.shape[0] == max_rows
+        assert kda_op.state.recurrent.shape[0] == max_rows
+
+        # Snapshot/transfer + dynamically grow STATE_ROWS past initial backed_slots without recapture.
+        requests = DeviceRequestState.allocate(device, vocab_size=128, capacity=2)
+        commands = StateCommands.allocate(device, capacity=2)
+        states = (
+            torch.tensor([[1], [2]], dtype=torch.int64, device=device)
+            .expand(-1, 8)
+            .contiguous()
+        )
+        tables = torch.zeros((2, 2), dtype=torch.int32, device=device)
+        transfer = PreparedStateTransfer(
+            pool,
+            commands,
+            tables,
+            pages=pool.partial_pages(),
+            page_tokens=256,
+            state_rows=states,
+            requests=requests,
+        )
+        transfer.prepare()
+
+        pool.clear_for_preparation()
+        grown_row = max_rows - 1  # strictly >= declared and >= backed
+        storage.grow("STATE_ROWS", max_rows)
+        pool.memory_capacity[0] = max_rows
+        pool.reserved_backing[grown_row].zero_()
+
+        # Execute KDA decode directly on the dynamically grown state row.
+        kda_meta.query_start_loc.copy_(
+            torch.tensor([0, 1], dtype=torch.int32, device=device)
+        )
+        kda_meta.convolution_slots.fill_(grown_row)
+        kda_meta.fresh.fill_(True)
+        kda_meta.state_indices.fill_(grown_row)
+        kda_meta.accepted_tokens.fill_(1)
+        kda_meta.num_seqs.fill_(1)
+        kda_meta.num_tokens.fill_(1)
+        out = kda_op(x_dec, kda_meta)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        assert kda_state.recurrent[grown_row].abs().sum().item() > 0.0
+    finally:
+        storage.close()

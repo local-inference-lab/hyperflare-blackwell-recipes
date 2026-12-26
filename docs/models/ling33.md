@@ -60,8 +60,10 @@ KDA + CSA Sparse MLA + 512-expert MoE).
 
 ## Preparation flags and qualification scope
 
-- **Supported topologies:** `world_size ∈ {4, 8, 16}` (feasible for the 540 GiB
-  Block-FP8 text weights).
+- **Supported GPUs & topologies:** SM120/SM121 (Blackwell) GPUs only (native
+  FlashInfer SM12x Block-FP8 MoE kernels; non-SM12x GPUs such as SM103 are
+  rejected at planning and preparation time); `world_size ∈ {4, 8, 16}`
+  (feasible for the 540 GiB Block-FP8 text weights).
 - `--dcp-size {1,2,4,8,16}` / `--no-context-parallel`: selects decode context
   parallelism over divisors of `world_size` and `64` MLA heads.
 - `--native-dense-activations` / `--prompt-logprobs`: supported through the

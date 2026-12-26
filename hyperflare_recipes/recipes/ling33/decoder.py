@@ -200,6 +200,7 @@ class PreparedLingDecoder:
         name: str = "decoder",
         workspace: ScratchArena | None = None,
         sample_rows: int | None = None,
+        sample: bool = True,
     ) -> None:
         cfg = weights.config
         device = source.device
@@ -248,56 +249,61 @@ class PreparedLingDecoder:
         )
 
         self.sample_rows = rows if sample_rows is None else int(sample_rows)
-        head_source = (
-            source
-            if self.sample_rows == rows
-            else shared_decl(
+        self.head = None
+        if sample:
+            head_source = (
+                source
+                if self.sample_rows == rows
+                else shared_decl(
+                    session,
+                    "decoder.head_in",
+                    (self.sample_rows, cfg.hidden_size),
+                    torch.bfloat16,
+                    device,
+                )
+            )
+            local_vocab = int(weights.head.shape[0])
+            world = (
+                1
+                if vocabulary_collective is None
+                else getattr(vocabulary_collective, "world_size", 1)
+            )
+            local_logits_decl = shared_decl(
                 session,
-                "decoder.head_in",
-                (self.sample_rows, cfg.hidden_size),
+                "decoder.1",
+                (self.sample_rows, local_vocab),
                 torch.bfloat16,
                 device,
             )
-        )
-        local_vocab = int(weights.head.shape[0])
-        world = (
-            1
-            if vocabulary_collective is None
-            else getattr(vocabulary_collective, "world_size", 1)
-        )
-        local_logits_decl = shared_decl(
-            session,
-            "decoder.1",
-            (self.sample_rows, local_vocab),
-            torch.bfloat16,
-            device,
-        )
-        if vocabulary_collective is not None and world > 1:
-            full_logits_decl = shared_decl(
-                session,
-                "decoder.2",
-                (self.sample_rows, local_vocab * world),
-                torch.bfloat16,
-                device,
-            )
-            self.head = PreparedVocabularyProjection(
-                head_source,
-                weights.head,
-                local_logits_decl,
-                full_logits_decl,
-                runtime=vocabulary_collective,
-                session=session,
-                coordinator=coordinator,
-                name=f"{name}.lm_head",
-            ).functional(session=session)
-        else:
-            self.head = UnquantizedProjection(
-                head_source,
-                weights.head,
-                local_logits_decl,
-                session=session,
-                name=f"{name}.lm_head",
-            ).functional(session=session)
+            if vocabulary_collective is not None and world > 1:
+                # Pass exact unpadded vocab_size so PreparedVocabularyProjection sets
+                # padded=True when local_vocab * world > vocab_size (e.g. TP=16) and
+                # returns a contiguous (sample_rows, vocab_size) tensor.
+                full_logits_decl = shared_decl(
+                    session,
+                    "decoder.2",
+                    (self.sample_rows, cfg.vocab_size),
+                    torch.bfloat16,
+                    device,
+                )
+                self.head = PreparedVocabularyProjection(
+                    head_source,
+                    weights.head,
+                    local_logits_decl,
+                    full_logits_decl,
+                    runtime=vocabulary_collective,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{name}.lm_head",
+                ).functional(session=session)
+            else:
+                self.head = UnquantizedProjection(
+                    head_source,
+                    weights.head,
+                    local_logits_decl,
+                    session=session,
+                    name=f"{name}.lm_head",
+                ).functional(session=session)
 
     def forward_hidden(
         self,
@@ -335,4 +341,11 @@ class PreparedLingDecoder:
 
     def project_logits(self, normed_rows: torch.Tensor) -> torch.Tensor:
         """Project sampled post-norm hidden rows ``[sample_rows, H]`` through vocabulary-sharded ``lm_head``."""
-        return self.head(normed_rows)[:, : self.config.vocab_size]
+        if self.head is None:
+            raise RuntimeError(
+                "project_logits called on a non-sampling decoder (sample=False)"
+            )
+        logits = self.head(normed_rows)
+        if logits.shape[1] != self.config.vocab_size:
+            return logits[:, : self.config.vocab_size].contiguous()
+        return logits

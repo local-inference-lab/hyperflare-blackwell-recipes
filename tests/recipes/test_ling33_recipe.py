@@ -1163,3 +1163,236 @@ def test_token_and_pool_slots_direct_request_lookup_matches_gathered_tables():
             direct_2d = shards.token_slots(pos2d, tables, requests=requests)
             ref_2d = shards.token_slots(pos2d, gathered)
             assert torch.equal(direct_2d, ref_2d)
+
+
+def test_ling33_rejects_non_sm12x_gpus_and_allows_deferred_capability():
+    """Verify SF1: SM103/SM110 fail fast at planning time while SM120/SM121 and None pass."""
+    resolved = resolve("ling-3.3-flash")
+    params = resolved.recipe.parameters
+
+    for bad_cap in ((10, 3), (11, 0), (9, 0)):
+        gpus = tuple(
+            planning.Gpu(i, "Unsupported", f"GPU-{i}", 180 << 30, 178 << 30, bad_cap)
+            for i in range(4)
+        )
+        with pytest.raises(UsageError, match="SM120/SM121"):
+            params.validate(
+                planning.ParameterContext(
+                    recipe=RECIPE,
+                    checkpoint=resolved.checkpoint,
+                    world_size=4,
+                    gpus=gpus,
+                )
+            )
+
+    for ok_cap in ((12, 0), (12, 1), None):
+        gpus = tuple(
+            planning.Gpu(i, "Blackwell", f"GPU-{i}", 180 << 30, 178 << 30, ok_cap)
+            for i in range(4)
+        )
+        params.validate(
+            planning.ParameterContext(
+                recipe=RECIPE,
+                checkpoint=resolved.checkpoint,
+                world_size=4,
+                gpus=gpus,
+            )
+        )
+
+
+def test_tp16_padded_vocabulary_projection_prompt_scoring_and_non_sampling_head(
+    monkeypatch,
+):
+    """Verify Blocker #2 & S1: TP=16 padded vocab uses exact vocab_size in lm_head and PromptScoring, and sample=False omits head."""
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.ling33 import bootstrap, decoder as ling_decoder
+
+    vocab = 157_184
+    world = 16
+    start, local_vocab = TensorParallelShard(0, world).padded_partition(
+        vocab, alignment=64
+    )
+    assert start == 0
+    assert local_vocab == 9856
+    assert local_vocab * world == 157_696 > vocab
+
+    captured_vocab_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    class _FakeVocabProj:
+        def __init__(
+            self,
+            source,
+            weight,
+            local_out,
+            full_out,
+            *,
+            runtime,
+            session,
+            coordinator,
+            name,
+        ):
+            captured_vocab_calls.append((tuple(local_out.shape), tuple(full_out.shape)))
+            self.padded = local_out.shape[1] * runtime.world_size != full_out.shape[1]
+            self.out_cols = full_out.shape[1]
+
+        def functional(self, *, session):
+            out_cols = self.out_cols
+
+            def _run(x):
+                return torch.zeros(
+                    (x.shape[0], out_cols), dtype=torch.bfloat16, device=x.device
+                )
+
+            return _run
+
+    monkeypatch.setattr(ling_decoder, "PreparedVocabularyProjection", _FakeVocabProj)
+
+    cfg = Ling33Config.from_dict(
+        {
+            "text_config": {
+                "num_hidden_layers": 0,
+                "hidden_size": 128,
+                "vocab_size": vocab,
+                "num_attention_heads": 64,
+                "qk_rope_head_dim": 64,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 20_000_000,
+                "layer_group_size": [],
+            }
+        }
+    )
+    fake_weights = SimpleNamespace(
+        config=cfg,
+        head=torch.zeros((local_vocab, 128), dtype=torch.bfloat16),
+        norm=torch.ones(128, dtype=torch.bfloat16),
+        embedding=torch.zeros((vocab, 128), dtype=torch.bfloat16),
+        layers=(),
+        shard=TensorParallelShard(0, world),
+    )
+    fake_state = SimpleNamespace(layers=())
+    fake_runtime = SimpleNamespace(world_size=world)
+    src = torch.zeros((4, 128), dtype=torch.bfloat16)
+
+    dec_sample = ling_decoder.PreparedLingDecoder(
+        fake_weights,
+        src,
+        fake_state,
+        None,
+        None,
+        mode="decode",
+        shards=ContextShards(0, 1),
+        vocabulary_collective=fake_runtime,
+        session=None,
+        name="tp16_dec",
+        sample_rows=4,
+        sample=True,
+    )
+    assert captured_vocab_calls == [((4, 9856), (4, vocab))]
+    logits = dec_sample.project_logits(src)
+    assert logits.shape == (4, vocab)
+    assert logits.is_contiguous()
+    assert logits.stride() == (vocab, 1)
+
+    dec_nosample = ling_decoder.PreparedLingDecoder(
+        fake_weights,
+        src,
+        fake_state,
+        None,
+        None,
+        mode="prefill",
+        shards=ContextShards(0, 1),
+        vocabulary_collective=fake_runtime,
+        session=None,
+        name="tp16_pre",
+        sample_rows=1,
+        sample=False,
+    )
+    assert dec_nosample.head is None
+    with pytest.raises(RuntimeError, match="sample=False"):
+        dec_nosample.project_logits(src[:1])
+
+    # Verify _PreparedTextStep passes exact vocabulary=vocab, valid_vocabulary=vocab to PromptScoring.
+    scoring_kwargs: list[dict] = []
+
+    class _FakeScoring:
+        def prepare(self, *args, **kwargs):
+            scoring_kwargs.append(kwargs)
+            return lambda x: None
+
+    class _FakeAllReduce:
+        def __init__(self, *a, **kw):
+            pass
+
+        def functional(self, *, session):
+            return lambda x: x
+
+    class _FakeSampling:
+        def __init__(self, *a, **kw):
+            pass
+
+        def prepare(self):
+            pass
+
+        def functional(self, *, session):
+            pass
+
+    monkeypatch.setattr(bootstrap, "PreparedAllReduce", _FakeAllReduce)
+    monkeypatch.setattr(bootstrap, "PreparedSampling", _FakeSampling)
+    monkeypatch.setattr(bootstrap, "prepare_sampling_broadcast", lambda *a, **kw: None)
+
+    fake_batch = SimpleNamespace(
+        validation_input=torch.zeros(2, dtype=torch.int32),
+        validation_sum=torch.zeros(2, dtype=torch.int32),
+        requests=SimpleNamespace(grammar_delivery=None),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.zeros(4, dtype=torch.int32),
+            row_generations=torch.zeros(4, dtype=torch.int64),
+            live_rows=torch.zeros(1, dtype=torch.int32),
+            sample_enabled=torch.ones(4, dtype=torch.bool),
+        ),
+        functional=lambda: None,
+    )
+    fake_pool = SimpleNamespace(backing=torch.zeros((2, 16), dtype=torch.uint8))
+    step = bootstrap._PreparedTextStep(
+        "prefill",
+        1,
+        4,
+        dec_sample,
+        fake_batch,
+        None,
+        None,
+        fake_pool,
+        None,
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+        sample=True,
+        runtime=None,
+        vocabulary_runtime=fake_runtime,
+        coordinator=None,
+        session=None,
+        name="tp16_scored",
+        scoring=_FakeScoring(),
+    )
+    assert step.compilation_variant == "sample"
+    assert len(scoring_kwargs) == 1
+    assert scoring_kwargs[0]["vocabulary"] == vocab
+    assert scoring_kwargs[0]["valid_vocabulary"] == vocab
+
+
+def test_token_and_pool_slots_out_of_bounds_page_column_returns_minus_one():
+    """Verify Nit 2: out-of-range positions/pools return -1 instead of clamping onto the last page."""
+    tables = torch.tensor(
+        [[0, 1]], dtype=torch.int32
+    )  # 2 pages -> 512 tokens, 128 pools
+    reqs = torch.zeros(4, dtype=torch.int32)
+    shards = ContextShards(0, 1)
+    tok = shards.token_slots(
+        torch.tensor([0, 511, 512, 1024], dtype=torch.int64), tables, requests=reqs
+    )
+    assert tok.tolist() == [0, 511, -1, -1]
+    pool = shards.pool_slots(
+        torch.tensor([0, 127, 128, 256], dtype=torch.int64), tables, requests=reqs
+    )
+    assert pool.tolist() == [0, 127, -1, -1]
