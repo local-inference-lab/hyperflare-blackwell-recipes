@@ -1136,15 +1136,17 @@ def test_populate_mixed_metadata_dcp_interleaved_shards_cpu(width: int, scenario
         assert mqa.local_positions is not None
         assert int(mixed_meta.gdp.num_tokens.item()) == expected_total_live
 
-        # Verify every live token's interleaved slot, local cache length, local position, and page table.
+        # Verify every live token's grouped-superpage slot (GROUP=16), local cache length, local position, and page table.
+        group_tokens = 16
         t = 0
         for r in range(live_rows):
             s = slot_perm[r]
             for within in range(row_lengths[r]):
                 gpos = row_consumed[r] + within
-                expected_local_len = (gpos + 1) // world + (1 if ((gpos + 1) % world) > rank else 0)
-                if gpos % world == rank:
-                    local_idx = gpos // world
+                expected_local_len = sum(1 for p in range(gpos + 1) if (p // group_tokens) % world == rank)
+                grp = gpos // group_tokens
+                if grp % world == rank:
+                    local_idx = (grp // world) * group_tokens + (gpos % group_tokens)
                     pcol = local_idx // PAGE_TOKENS
                     phys = int(inputs.page_tables[s, pcol].item())
                     expected_slot = phys * PAGE_TOKENS + (local_idx % PAGE_TOKENS)

@@ -225,6 +225,15 @@ class UngatedMLPScratch:
             w2_mx=None if self.w2_mx is None else self.w2_mx.rows(tokens),
         )
 
+    def slice_rows(self, start: int, end: int) -> UngatedMLPScratch:
+        """Return a contiguous ``[start, end)`` row slice."""
+        return UngatedMLPScratch(
+            self.projected[start:end],
+            None if self.intermediate is None else self.intermediate[start:end],
+            self.output[start:end],
+            w2_mx=None if self.w2_mx is None else self.w2_mx.slice_rows(start, end),
+        )
+
 
 class PreparedUngatedMLP:
     """Prepared non-gated clamped squared-ReLU MLP for dense FFNs and shared experts.

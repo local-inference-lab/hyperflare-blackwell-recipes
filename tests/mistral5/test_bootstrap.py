@@ -990,17 +990,21 @@ def test_context_shards_mapping_cpu(world: int) -> None:
     totals = sum(s.local_tokens(lengths) for s in shards)
     assert torch.equal(totals, lengths)
 
-    # Every global token position maps to exactly one rank with consistent page/slot indexing.
+    # Every global token position maps to exactly one rank with consistent grouped-superpage indexing (GROUP=16).
+    from hyperflare_recipes.recipes.mistral5.dcp import GROUP_TOKENS
+
     pt = PAGE_TOKENS * world
     pages = torch.tensor([[3, 7, 11]], dtype=torch.int32)
     positions = torch.arange(pt * 2 + 13, dtype=torch.int64)
     for rank, shard in enumerate(shards):
         slots = shard.token_slots(positions, pages)
         for pos in range(positions.numel()):
-            owner = pos % world
+            grp = pos // GROUP_TOKENS
+            owner = grp % world
             if owner == rank:
                 logical_page = pos // pt
-                local_in_page = (pos % pt) // world
+                local_idx = (grp // world) * GROUP_TOKENS + (pos % GROUP_TOKENS)
+                local_in_page = local_idx % PAGE_TOKENS
                 expected = int(pages[0, logical_page].item()) * PAGE_TOKENS + local_in_page
                 assert int(slots[pos].item()) == expected
             else:

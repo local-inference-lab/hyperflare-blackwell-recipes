@@ -225,8 +225,8 @@ def _nano_checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_NANO_STORED_BYTES,
         device_bytes=_NANO_DEVICE_BYTES,
+        scale_compressed_device_bytes=MappingProxyType({"csf": _NANO_CSF_DEVICE_BYTES}),
         draft_bytes=_NANO_DRAFT_BYTES,
-        scale_compressed_device_bytes={"csf": _NANO_CSF_DEVICE_BYTES},
         ranks=_NANO_RANKS,
         plain_ranks=_NANO_PLAIN_RANKS,
         served_model_name=_NANO_SERVED_NAME,
@@ -241,8 +241,8 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_FLASH_STORED_BYTES,
         device_bytes=_FLASH_DEVICE_BYTES,
+        scale_compressed_device_bytes=MappingProxyType({"csf": _FLASH_CSF_DEVICE_BYTES}),
         draft_bytes=_FLASH_DRAFT_BYTES,
-        scale_compressed_device_bytes={"csf": _FLASH_CSF_DEVICE_BYTES},
         ranks=_FLASH_RANKS,
         plain_ranks=_FLASH_PLAIN_RANKS,
         served_model_name=_FLASH_SERVED_NAME,
@@ -613,13 +613,57 @@ class LMHeadQuantizationParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class _Mistral5ContextParallelParameters(ContextParallelParameters):
+    """Mistral 5 grouped-superpage DCP supporting full TP or subgroup DCP (e.g. DCP=2 on TP=4)."""
+
+    allow_disable: bool = True
+    size: int | None = param(
+        None,
+        flag="--dcp-size",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        choices=(2, 4),
+        manifest_key="context_parallel_size",
+        dict_key="context_parallel_size",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="tensor-parallel size",
+        help="decode context-parallel ranks per group (e.g. 2 for PIX subgroups or 4 for full TP4)",
+    )
+
+    def effective_size(self, world_size: int | None) -> int:
+        if self.size is not None:
+            return self.size
+        if world_size is None:
+            return 1
+        return 4 if world_size > 4 else world_size
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.enabled and self.size is not None and context.world_size is not None:
+            if context.world_size == 1:
+                raise UsageError("--dcp-size requires tensor-parallel world size > 1")
+            if self.size not in (2, 4) or context.world_size % self.size != 0:
+                raise UsageError(
+                    f"Mistral 5 supports --dcp-size in (2, 4) dividing TP={context.world_size}, got {self.size}"
+                )
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled and self.allow_disable:
+            return ["--no-context-parallel"]
+        if self.enabled and self.size is not None and context.world_size is not None and self.size != context.world_size:
+            return ["--dcp-size", str(self.size)]
+        return []
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    context_parallel: ContextParallelParameters = ContextParallelParameters()
+    context_parallel: ContextParallelParameters = _Mistral5ContextParallelParameters()
     mixed_prefill: MixedPrefillParameters = _Mistral5MixedPrefillParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
@@ -631,6 +675,20 @@ class Mistral5Parameters(RecipeParameters):
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    moe_w2_compact: str | None = param(
+        None,
+        flag="--moe-w2-compact",
+        metavar="MODE",
+        choices=("auto", "e4m1", "e3m1"),
+        group="capacity and compression",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help=(
+            "pack routed MoE experts into unified static-dead-pruned jagged W1 (MXFP4+CSF) + "
+            "K-major compact W2_T ('auto': E4M1 on >=10% dead layers / E3M1 on dense layers; "
+            "'e4m1': 6-bit bit-exact; 'e3m1': 5-bit) for dynamic ReLU2 sparse decode and prefill"
+        ),
+        status_label=lambda v: f"compact-sparse MoE ({v})" if v else None,
+    )
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -661,6 +719,15 @@ class Mistral5Parameters(RecipeParameters):
                 self,
                 "mixed_prefill",
                 _Mistral5MixedPrefillParameters(enabled=self.mixed_prefill.enabled),
+            )
+        if type(self.context_parallel) is ContextParallelParameters:
+            object.__setattr__(
+                self,
+                "context_parallel",
+                _Mistral5ContextParallelParameters(
+                    enabled=self.context_parallel.enabled,
+                    size=self.context_parallel.size,
+                ),
             )
         if self.steering_sidecar is not None and (
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
@@ -698,6 +765,14 @@ class Mistral5Parameters(RecipeParameters):
                     "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
                 )
         if self.tiered_moe_offload.enabled:
+            if self.expert_scale_compression.encoding is not None:
+                raise UsageError(
+                    "--expert-scale-compression cannot be combined with tiered MoE offload"
+                )
+            if self.moe_w2_compact is not None:
+                raise UsageError(
+                    "--moe-w2-compact cannot be combined with tiered MoE offload"
+                )
             if self.tiered_moe_offload.predictor_weights is not None:
                 raise UsageError(
                     "--offload-predictor-weights is not supported for Mistral 5 "
@@ -781,6 +856,25 @@ class Mistral5Parameters(RecipeParameters):
             )
         if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
             weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
+        if self.moe_w2_compact is not None:
+            world = max(1, context.world_size or 1)
+            # When compact W2 replaces native scales (even if --expert-scale-compression csf was omitted),
+            # account for W1 CSF + dead-neuron pruning + E4M1/E3M1 net bytes delta conservatively.
+            has_csf = self.expert_scale_compression.encoding == "csf"
+            if is_flash:
+                # Net vs MXFP4+CSF: -2.05 GiB/GPU on TP4 for auto (~8.2 GiB total); +3.0 GiB total for e4m1; -10.0 GiB for e3m1.
+                delta_vs_csf = (
+                    -7_600_000_000
+                    if self.moe_w2_compact == "auto"
+                    else (-9_500_000_000 if self.moe_w2_compact == "e3m1" else 3_200_000_000)
+                )
+                delta = delta_vs_csf + (0 if has_csf else -10_300_000_000)
+                weights_bytes = max(0, weights_bytes + delta // world)
+            else:
+                # Nano (29 MoE layers, 2.09% mean dead): e3m1/auto adds ~2.1 GiB total vs CSF, e4m1 adds ~6.0 GiB total.
+                delta_vs_csf = 2_400_000_000 if self.moe_w2_compact in ("auto", "e3m1") else 6_200_000_000
+                delta = delta_vs_csf + (0 if has_csf else -2_250_000_000)
+                weights_bytes = max(0, weights_bytes + delta // world)
         if self.uses_low_vram_host_mapped_weights(context):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)

@@ -30,7 +30,7 @@ autoregressive rollout with zero dynamic allocations, and TP1/TP2/TP4/TP8 shardi
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import math
 from typing import TYPE_CHECKING
@@ -40,9 +40,11 @@ import triton
 import triton.language as tl
 from b12x.attention import dsa_indexer, qsa
 from b12x.attention.qsa import split_row_limit
+from b12x.decode import M5_ACTIVE_POSITIONS_I64, M5_EPILOGUE_MTP_1STREAM
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, compile_only_launches
 
+from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
@@ -63,6 +65,7 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import DSAConfig, Mistral5Config, MTPConfig
 from .dcp import (
+    GROUP_TOKENS,
     SLICE_ROWS,
     ContextParallel,
     ContextShards,
@@ -82,8 +85,16 @@ from .localspark import (
     _write_local_ring_kv_kernel,
 )
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
+from .moe import _rms_norm_slice_kernel
+from .persistent_finish import PreparedMistral5Finish, inspect_mistral5_finish
+from .persistent_routed import (
+    PreparedMistral5CompactPrefillExperts,
+    PreparedMistral5RoutedLocal,
+    inspect_mistral5_routed_local,
+)
 from .pool import SparseMQACacheView
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 if TYPE_CHECKING:
     from b12x.moe.fused_moe import PreparedExperts
@@ -473,9 +484,14 @@ def _init_rollout_state_kernel(
     if WORLD > 1:
         rank = tl.load(rank_ptr).to(tl.int64)
         length = pos + 1
-        local_len = length // WORLD + ((length % WORLD) > rank).to(tl.int64)
-        local_pos = pos // WORLD
-        owned = active & ((pos % WORLD) == rank)
+        span = 16 * WORLD
+        full_c = length // span
+        rem = length - full_c * span
+        tail = tl.minimum(tl.maximum(rem - rank * 16, 0), 16)
+        local_len = full_c * 16 + tail
+        grp = pos // 16
+        local_pos = (grp // WORLD) * 16 + (pos - grp * 16)
+        owned = active & ((grp % WORLD) == rank)
     else:
         local_len = pos + 1
         local_pos = pos
@@ -555,9 +571,14 @@ def _advance_rollout_step_kernel(
         if WORLD > 1:
             rank = tl.load(rank_ptr).to(tl.int64)
             next_len = next_pos + 1
-            local_len = next_len // WORLD + ((next_len % WORLD) > rank).to(tl.int64)
-            local_pos = next_pos // WORLD
-            owned = active & ((next_pos % WORLD) == rank)
+            span = 16 * WORLD
+            full_c = next_len // span
+            rem = next_len - full_c * span
+            tail = tl.minimum(tl.maximum(rem - rank * 16, 0), 16)
+            local_len = full_c * 16 + tail
+            grp = next_pos // 16
+            local_pos = (grp // WORLD) * 16 + (next_pos - grp * 16)
+            owned = active & ((grp % WORLD) == rank)
         else:
             local_len = next_pos + 1
             local_pos = next_pos
@@ -617,8 +638,9 @@ def _pack_absorb_batch_kernel(
 
     if WORLD > 1:
         rank = tl.load(rank_ptr).to(tl.int64)
-        owned = active & ((pos % WORLD) == rank)
-        local_pos = pos // WORLD
+        grp = pos // 16
+        owned = active & ((grp % WORLD) == rank)
+        local_pos = (grp // WORLD) * 16 + (pos - grp * 16)
     else:
         owned = active
         local_pos = pos
@@ -685,8 +707,9 @@ def _pack_absorb_packed_kernel(
 
     if WORLD > 1:
         rank = tl.load(rank_ptr).to(tl.int64)
-        owned = emit & ((draft_pos % WORLD) == rank)
-        local_pos = draft_pos // WORLD
+        grp = draft_pos // 16
+        owned = emit & ((grp % WORLD) == rank)
+        local_pos = (grp // WORLD) * 16 + (draft_pos - grp * 16)
     else:
         owned = emit
         local_pos = draft_pos
@@ -910,10 +933,10 @@ class MTPMetadata:
                 valid, (pos + 1).to(torch.int32), torch.zeros(batch, dtype=torch.int32, device=dev)
             )
         else:
-            local_pos = pos.clamp(min=0) // shards.world
-            page_col = (local_pos // MTP_PAGE_SIZE).clamp(0, max_pages - 1)
+            page_col_raw = torch.div(pos.clamp(min=0), shards.page_tokens, rounding_mode="trunc")
+            page_col = page_col_raw.clamp(0, max_pages - 1)
             phys_page = pt.gather(1, page_col.unsqueeze(1)).squeeze(1).to(torch.int64)
-            valid = active & ((local_pos // MTP_PAGE_SIZE) < max_pages) & (phys_page >= 0)
+            valid = active & (page_col_raw < max_pages) & (phys_page >= 0)
             slot_mapping = shards.token_slots(torch.where(valid, pos, -1), pt)
             cache_lengths = torch.where(
                 valid,
@@ -967,7 +990,9 @@ def _ensure_clamped_relu2_experts(
     config: Mistral5Config,
 ) -> PreparedExperts | OffloadedLayerScales:
     """Ensure routed experts are prepared with Mistral 5's clamped_relu2 activation."""
-    if bool(getattr(experts, "_is_offloaded_layer_scales", False)):
+    from b12x.decode import Mistral5CompactMoEWeights
+
+    if bool(getattr(experts, "_is_offloaded_layer_scales", False)) or isinstance(experts, Mistral5CompactMoEWeights):
         return experts
     clamp_scale = float(config.squared_relu_tanh_clamp_scale)
     if isinstance(experts, RoutedMXFP4Weights):
@@ -1542,6 +1567,9 @@ class _MTPLane(_MTPCacheWriteLane):
         activation_mode: str,
         name: str,
         context: ContextParallel | None = None,
+        moe_workspace: ScratchArena | None = None,
+        runtime=None,
+        local_sync_pool: dict[tuple, torch.Tensor] | None = None,
     ) -> None:
         self.mode = mode
         self.max_pages = max_pages
@@ -1687,17 +1715,18 @@ class _MTPLane(_MTPCacheWriteLane):
                 self.exchange_send = None
                 self.exchange_received = None
             else:
+                dcp_q_heads = local_q_heads * context.shards.world
                 slice_cap = min(rows, SLICE_ROWS)
                 slice_counts = sorted({end - start for start, end in context.slices(rows)})
                 max_splits = max(_select_qsa_splits(c, kv_heads=1, selection_width=topk) for c in slice_counts)
                 self.splits = max_splits
                 self.partial_output = (
-                    torch.zeros((slice_cap, max_splits, total_q_heads, head_dim), dtype=torch.float32, device=device)
+                    torch.zeros((slice_cap, max_splits, dcp_q_heads, head_dim), dtype=torch.float32, device=device)
                     if max_splits > 1
                     else None
                 )
                 self.partial_lse = (
-                    torch.zeros((slice_cap, max_splits, total_q_heads), dtype=torch.float32, device=device)
+                    torch.zeros((slice_cap, max_splits, dcp_q_heads), dtype=torch.float32, device=device)
                     if max_splits > 1
                     else None
                 )
@@ -1707,14 +1736,14 @@ class _MTPLane(_MTPCacheWriteLane):
                     (slice_cap, context.shards.world * topk), dtype=torch.float32, device=device
                 )
                 self.merge_gate = torch.zeros((1,), dtype=torch.int32, device=device)
-                self.q_gathered = torch.zeros((slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+                self.q_gathered = torch.zeros((slice_cap, dcp_q_heads, head_dim), dtype=torch.bfloat16, device=device)
                 self.attn_partial_out = torch.zeros(
-                    (slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device
+                    (slice_cap, dcp_q_heads, head_dim), dtype=torch.bfloat16, device=device
                 )
-                self.attn_lse = torch.zeros((slice_cap, total_q_heads), dtype=torch.float32, device=device)
+                self.attn_lse = torch.zeros((slice_cap, dcp_q_heads), dtype=torch.float32, device=device)
                 self.local_query_positions = torch.full((rows,), -1, dtype=torch.int64, device=device)
                 if context.remote:
-                    width = pack_width(context.shards.world, total_q_heads, head_dim)
+                    width = pack_width(context.shards.world, dcp_q_heads, head_dim)
                     self.exchange_send = torch.zeros((slice_cap, width), dtype=torch.bfloat16, device=device)
                     self.exchange_received = torch.zeros(
                         (slice_cap, context.shards.world * width), dtype=torch.bfloat16, device=device
@@ -1738,7 +1767,24 @@ class _MTPLane(_MTPCacheWriteLane):
             if self._use_disjoint_reduce
             else self.routed_latent
         )
-        self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+        up_w = weights.ffn.routed_expert_up_proj
+        up_cols = int(up_w.shape[1]) if isinstance(up_w, torch.Tensor) else int(up_w.weight.values.shape[1])
+        self._k_sharded_up = up_cols < latent_dim
+        self._up_col_start = 0
+        self._up_col_end = latent_dim
+        self._fused_addmm_up = False
+        self._up_weight_t: torch.Tensor | None = None
+        if self._k_sharded_up:
+            col_start, col_end = shard.partition(latent_dim, alignment=32)
+            if up_cols != col_end - col_start:
+                raise ValueError(
+                    f"MTP K-sharded routed_expert_up_proj has {up_cols} cols, expected {col_end - col_start}"
+                )
+            self._up_col_start = col_start
+            self._up_col_end = col_end
+            self.routed_normed = torch.zeros((rows, up_cols), dtype=torch.bfloat16, device=device)
+        else:
+            self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
         self.routed_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
         self.shared_scratch = UngatedMLPScratch.allocate(
             rows,
@@ -1801,7 +1847,10 @@ class _MTPLane(_MTPCacheWriteLane):
             workspace=workspace,
             activation_mode=activation_mode,
         )
+        from b12x.decode import Mistral5CompactMoEWeights
+
         is_offloaded_experts = bool(getattr(prepared_experts, "_is_offloaded_layer_scales", False))
+        is_compact_experts = isinstance(prepared_experts, Mistral5CompactMoEWeights)
         self.tiered_local_ids = (
             torch.zeros((rows, moe_cfg.num_experts_per_tok), dtype=torch.int32, device=device)
             if is_offloaded_experts
@@ -1817,32 +1866,40 @@ class _MTPLane(_MTPCacheWriteLane):
             if is_offloaded_experts
             else {}
         )
-        self.routed_experts = PreparedRoutedExperts(
-            self.latent_in,
-            prepared_experts,
-            self.topk_ids,
-            self.topk_weights,
-            self.local_routed_latent,
-            session=session,
-            name=f"{name}.routed_experts",
-            workspace=workspace,
-            **tiered_kwargs,
-        )
+        self.routed_experts = None
+        if not is_compact_experts:
+            self.routed_experts = PreparedRoutedExperts(
+                self.latent_in,
+                prepared_experts,
+                self.topk_ids,
+                self.topk_weights,
+                self.local_routed_latent,
+                session=session,
+                name=f"{name}.routed_experts",
+                workspace=workspace,
+                **tiered_kwargs,
+            )
         self._is_tiered_experts = bool(getattr(self.routed_experts, "_is_tiered_routed_experts", False))
         self.tiered_prefill_acc = (
             torch.zeros((rows, moe_cfg.expert_latent_dim), dtype=torch.float32, device=device)
             if self._is_tiered_experts and getattr(self.routed_experts, "is_tiled_prefill", False)
             else None
         )
-        self.up_proj = prepare_projection(
-            self.routed_normed,
-            weights.ffn.routed_expert_up_proj,
-            self.routed_out,
-            session=session,
-            name=f"{name}.routed_up",
-            workspace=workspace,
-            activation_mode=activation_mode,
-        )
+        if self._k_sharded_up and isinstance(up_w, torch.Tensor) and up_w.dtype == torch.bfloat16:
+            record_numeric_tensor(up_w)
+            self._fused_addmm_up = True
+            self._up_weight_t = up_w.t()
+            self.up_proj = None
+        else:
+            self.up_proj = prepare_projection(
+                self.routed_normed,
+                weights.ffn.routed_expert_up_proj,
+                self.routed_out,
+                session=session,
+                name=f"{name}.routed_up",
+                workspace=workspace,
+                activation_mode=activation_mode,
+            )
         self.shared_mlp = PreparedUngatedMLP(
             self.normed,
             weights.ffn.shared_experts.w1,
@@ -1857,6 +1914,98 @@ class _MTPLane(_MTPCacheWriteLane):
             activation_mode=activation_mode,
             w2_mx=self.shared_scratch.w2_mx,
         )
+
+        self._persistent_routed: PreparedMistral5RoutedLocal | None = None
+        self._persistent_finish: PreparedMistral5Finish | None = None
+        self._routed_task: side_streams.Task | None = None
+        if (
+            mode == "decode"
+            and (not is_offloaded_experts)
+            and (self._k_sharded_up or shard.world_size == 1)
+            and (runtime is not None or shard.world_size == 1)
+        ):
+            ffn_with_prepared = replace(weights.ffn, experts=prepared_experts)
+            r_insp = inspect_mistral5_routed_local(
+                ffn_with_prepared,
+                moe_cfg,
+                tokens=rows,
+                mode="decode",
+                device=device,
+                active_mode=M5_ACTIVE_POSITIONS_I64,
+                bias_in_logit_space=(moe_cfg.router_bias_space == "logit"),
+                ascending_tie_break=True,
+                clamp_scale=config.squared_relu_tanh_clamp_scale,
+            )
+            f_insp = inspect_mistral5_finish(
+                weights.ffn,
+                moe_cfg,
+                tokens=rows,
+                mode="decode",
+                shard=shard,
+                runtime=runtime,
+                device=device,
+                epilogue_mode=M5_EPILOGUE_MTP_1STREAM,
+                store_streams=True,
+                has_read2=False,
+                emit_next_mxfp8=False,
+                active_mode=M5_ACTIVE_POSITIONS_I64,
+                allow_fuse_shared=True,
+                clamp_scale=config.squared_relu_tanh_clamp_scale,
+                max_forget=0.0,
+                norm_eps=config.norm_eps,
+            )
+            if r_insp is not None and f_insp is not None:
+                r_spec, r_tensors = r_insp
+                f_spec, f_tensors = f_insp
+                can_overlap = (
+                    (moe_workspace is not None)
+                    and (moe_workspace is not workspace)
+                    and (mtp_cfg.shortcut_moe or not f_spec.fuse_shared)
+                )
+                self._persistent_routed = PreparedMistral5RoutedLocal(
+                    r_spec,
+                    r_tensors,
+                    session=session,
+                    workspace=moe_workspace if can_overlap else workspace,
+                    name=f"{name}.routed_local",
+                    local_sync_pool=local_sync_pool,
+                )
+                self._persistent_finish = PreparedMistral5Finish(
+                    f_spec,
+                    f_tensors,
+                    norm_w1=weights.norm,
+                    runtime=runtime,
+                    session=session,
+                    workspace=workspace,
+                    name=f"{name}.finish",
+                    local_sync_pool=local_sync_pool,
+                )
+                if can_overlap:
+                    pr_ref = self._persistent_routed
+                    def _run_mtp_side(inputs, outputs, _pr=pr_ref):
+                        _pr.run_eager(
+                            shortcut_in=inputs[0],
+                            valid_or_pos=inputs[1],
+                            out_latent=outputs[0],
+                        )
+                    self._routed_task = side_streams.register(
+                        _run_mtp_side,
+                        "mistral5-mtp-moe",
+                        device,
+                        low_priority=True,
+                    )
+        if is_compact_experts and (self._persistent_routed is None or self._persistent_finish is None):
+            self.routed_experts = PreparedMistral5CompactPrefillExperts(
+                self.latent_in,
+                prepared_experts,
+                self.topk_ids,
+                self.topk_weights,
+                self.local_routed_latent,
+                session=session,
+                name=f"{name}.routed_experts",
+                workspace=workspace,
+                clamp_scale=config.squared_relu_tanh_clamp_scale,
+            )
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
         self.logits_rounded: torch.Tensor | None = None
@@ -2012,16 +2161,21 @@ class _MTPLane(_MTPCacheWriteLane):
                 assert self.packed_scores is not None and self.gathered_scores is not None and self.merge_gate is not None
                 assert self.q_gathered is not None and self.attn_partial_out is not None and self.attn_lse is not None
                 world = context.shards.world
+                self._dcp_rank_major = context.candidates_rank_major
                 cand_gathers = []
                 attn_slices = []
                 compiled_qsa_by_count: dict[int, dict] = {}
                 for start, end in context.slices(rows):
                     count = end - start
-                    packed_bf16 = self.packed_scores[:count].view(torch.bfloat16).view(count, 2 * topk)
-                    gathered_bf16 = self.gathered_scores[:count].view(torch.bfloat16).view(count, 2 * topk * world)
+                    if self._dcp_rank_major:
+                        packed_in = self.packed_scores[:count]
+                        gathered_out = self.gathered_scores[:count].reshape(world, count, topk)
+                    else:
+                        packed_in = self.packed_scores[:count].view(torch.bfloat16).view(count, 2 * topk)
+                        gathered_out = self.gathered_scores[:count].view(torch.bfloat16).view(count, 2 * topk * world)
                     cand_g = PreparedAllGather(
-                        packed_bf16,
-                        gathered_bf16,
+                        packed_in,
+                        gathered_out,
                         runtime=context.candidates,
                         session=session,
                         coordinator=context.coordinator,
@@ -2087,8 +2241,13 @@ class _MTPLane(_MTPCacheWriteLane):
                     self.packed_scores[:first_end],
                     gate=gate_tensor,
                 )
+                first_gathered = (
+                    self.gathered_scores[:first_end].reshape(world, first_end, topk)
+                    if self._dcp_rank_major
+                    else self.gathered_scores[:first_end]
+                )
                 self._dcp_merge_compiled, self._dcp_merge_opts = prepare_merge_owned_topk(
-                    self.gathered_scores[:first_end],
+                    first_gathered,
                     self.selected_positions[:first_end],
                     self.metadata.cache_lengths[:first_end],
                     self.selected_positions[:first_end],
@@ -2106,19 +2265,42 @@ class _MTPLane(_MTPCacheWriteLane):
             else self.router_logits[0]
         )
 
-        self._rms_latent_opts = dict(DIM=latent_dim, EPS=config.norm_eps, BLOCK=latent_block, num_warps=4)
-        self._rms_latent_prog = prepare_triton(
-            _rms_norm_kernel,
-            (
-                self.routed_latent,
-                weights.ffn.routed_expert_norm,
-                self.routed_normed,
-                self.routed_latent.stride(0),
-                self.routed_normed.stride(0),
-            ),
-            (rows, 1, 1),
-            **self._rms_latent_opts,
-        ).compiled
+        if self._k_sharded_up:
+            self._rms_latent_opts = dict(
+                DIM=latent_dim,
+                COL_START=self._up_col_start,
+                COL_END=self._up_col_end,
+                EPS=config.norm_eps,
+                BLOCK=latent_block,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            self._rms_latent_prog = prepare_triton(
+                _rms_norm_slice_kernel,
+                (
+                    self.routed_latent,
+                    weights.ffn.routed_expert_norm,
+                    self.routed_normed,
+                    self.routed_latent.stride(0),
+                    self.routed_normed.stride(0),
+                ),
+                (rows, 1, 1),
+                **self._rms_latent_opts,
+            ).compiled
+        else:
+            self._rms_latent_opts = dict(DIM=latent_dim, EPS=config.norm_eps, BLOCK=latent_block, num_warps=4)
+            self._rms_latent_prog = prepare_triton(
+                _rms_norm_kernel,
+                (
+                    self.routed_latent,
+                    weights.ffn.routed_expert_norm,
+                    self.routed_normed,
+                    self.routed_latent.stride(0),
+                    self.routed_normed.stride(0),
+                ),
+                (rows, 1, 1),
+                **self._rms_latent_opts,
+            ).compiled
 
         self._res_add_rms_opts = dict(DIM=dim, EPS=config.norm_eps, BLOCK=dim_block, num_warps=8)
         self._res_add_rms_prog = prepare_triton(
@@ -2137,22 +2319,38 @@ class _MTPLane(_MTPCacheWriteLane):
         ).compiled
 
         self._res_add2_rms_opts = dict(DIM=dim, EPS=config.norm_eps, BLOCK=dim_block, num_warps=8)
-        self._res_add2_rms_prog = prepare_triton(
-            _residual_add_two_rms_norm_kernel,
-            (
-                self.residual,
-                self.routed_out,
-                self.reduced_shared_out,
-                weights.norm,
-                self.output_hidden,
-                self.residual.stride(0),
-                self.routed_out.stride(0),
-                self.reduced_shared_out.stride(0),
-                self.output_hidden.stride(0),
-            ),
-            (rows, 1, 1),
-            **self._res_add2_rms_opts,
-        ).compiled
+        if self._k_sharded_up:
+            self._res_add2_rms_prog = prepare_triton(
+                _residual_add_rms_norm_kernel,
+                (
+                    self.residual,
+                    self.reduced_shared_out,
+                    weights.norm,
+                    self.output_hidden,
+                    self.residual.stride(0),
+                    self.reduced_shared_out.stride(0),
+                    self.output_hidden.stride(0),
+                ),
+                (rows, 1, 1),
+                **self._res_add2_rms_opts,
+            ).compiled
+        else:
+            self._res_add2_rms_prog = prepare_triton(
+                _residual_add_two_rms_norm_kernel,
+                (
+                    self.residual,
+                    self.routed_out,
+                    self.reduced_shared_out,
+                    weights.norm,
+                    self.output_hidden,
+                    self.residual.stride(0),
+                    self.routed_out.stride(0),
+                    self.reduced_shared_out.stride(0),
+                    self.output_hidden.stride(0),
+                ),
+                (rows, 1, 1),
+                **self._res_add2_rms_opts,
+            ).compiled
 
         if not self.is_local:
             assert weights.attention.indexer is not None
@@ -2238,6 +2436,12 @@ class _MTPLane(_MTPCacheWriteLane):
         ).compiled
 
         self._dummy_bias = dummy_bias
+
+    def close(self) -> None:
+        """Deregister side-stream routed task if active."""
+        if self._routed_task is not None:
+            self._routed_task.close()
+            self._routed_task = None
 
     def rebind_pool(self, pool: MTPPool | LocalMTPPool) -> None:
         """Bind replacement paged KV+DSA or local ring-buffer pool views."""
@@ -2367,6 +2571,8 @@ class _MTPLane(_MTPCacheWriteLane):
         assert pos_buf is not None
 
         early_tiered_demand: tuple[torch.Tensor, torch.Tensor] | None = None
+        side_ins: list[torch.Tensor] | None = None
+        side_outs: list[torch.Tensor] | None = None
         if not self.is_local and self.global_kv_tap is None:
             # Standard paged MTP path: reuse run_cache_write() for prologue, attention_norm,
             # QKV/KV write, and DSA index-K write.
@@ -2386,7 +2592,11 @@ class _MTPLane(_MTPCacheWriteLane):
                     (self.rows, 1, 1),
                     **self._rms_dim_opts,
                 )
-                if self._is_tiered_experts and self.routed_experts.can_split_demand:
+                if self._routed_task is not None:
+                    side_ins = [self.shortcut_in, pos_buf]
+                    side_outs = [self.local_routed_latent]
+                    self._routed_task.launch(self.residual, side_ins, side_outs)
+                elif self._is_tiered_experts and self.routed_experts.can_split_demand:
                     # Launch MTP router + demand DMA BEFORE DSA indexer, Sparse MQA, wo_proj,
                     # shared_mlp, and down_proj so cold MTP expert H2D overlaps with the entire layer.
                     self._run_shortcut_router()
@@ -2437,7 +2647,11 @@ class _MTPLane(_MTPCacheWriteLane):
                         **self._rms_dim_opts,
                     )
 
-            if self.mtp_cfg.shortcut_moe and self._is_tiered_experts and self.routed_experts.can_split_demand:
+            if self.mtp_cfg.shortcut_moe and self._routed_task is not None:
+                side_ins = [self.shortcut_in, pos_buf]
+                side_outs = [self.local_routed_latent]
+                self._routed_task.launch(self.residual, side_ins, side_outs)
+            elif self.mtp_cfg.shortcut_moe and self._is_tiered_experts and self.routed_experts.can_split_demand:
                 self._run_shortcut_router()
                 early_tiered_demand = self.routed_experts.launch_demand(self.topk_ids, self.topk_weights)
 
@@ -2568,9 +2782,14 @@ class _MTPLane(_MTPCacheWriteLane):
                         compiled=self._dcp_pack_compiled,
                         options=self._dcp_pack_opts,
                     )
-                    cand_g(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+                    if self._dcp_rank_major:
+                        cand_g(packed, gate=gate)
+                        gathered_in = self.gathered_scores[:count].reshape(self.context.shards.world, count, topk)
+                    else:
+                        cand_g(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+                        gathered_in = self.gathered_scores[:count]
                     merge_owned_topk(
-                        self.gathered_scores[:count],
+                        gathered_in,
                         self.selected_positions[start:end],
                         self.metadata.cache_lengths[start:end],
                         self.selected_positions[start:end],
@@ -2667,64 +2886,158 @@ class _MTPLane(_MTPCacheWriteLane):
             **self._res_add_rms_opts,
         )
 
-        # Shortcut Latent MoE (routed MXFP4 experts + MXFP8 shared expert).
-        if early_tiered_demand is not None:
-            # Overlap shared_mlp and down_proj with any remaining cold MTP expert H2D DMA.
-            self.shared_mlp(self.normed)
-            self._reduce(self.shared_scratch.output, self.reduced_shared_out)
-            self.down_proj(self.shortcut_in)
-            local_ids, local_weights = early_tiered_demand
-            self.routed_experts.finish_staged(self.latent_in, local_ids, local_weights)
-        else:
-            self._run_shortcut_router()
-            self.down_proj(self.shortcut_in)
-            if self._is_tiered_experts:
-                self.routed_experts(
-                    self.latent_in,
-                    self.topk_ids,
-                    self.topk_weights,
-                    prefill_acc=self.tiered_prefill_acc,
+        # Shortcut / Sequential Latent MoE (routed MXFP4 experts + shared expert).
+        if self._persistent_routed is not None and self._persistent_finish is not None:
+            if self._persistent_finish.fuse_shared:
+                if side_ins is not None and side_outs is not None:
+                    assert self._routed_task is not None
+                    self._routed_task.join(self.normed, side_ins, side_outs)
+                    local_lat = side_outs[0]
+                else:
+                    local_lat = self._persistent_routed(
+                        shortcut_in=self.shortcut_in,
+                        valid_or_pos=pos_buf,
+                        out_latent=self.local_routed_latent,
+                    )
+                self._persistent_finish(
+                    local_latent=local_lat,
+                    shared_local=None,
+                    ffn_in=self.normed,
+                    valid_or_pos=pos_buf,
+                    streams_or_resid=self.residual,
+                    out1=self.output_hidden,
                 )
             else:
-                self.routed_experts(self.latent_in, self.topk_ids, self.topk_weights)
-        self._reduce(self.local_routed_latent, self.routed_latent)
-        launch_triton(
-            _rms_norm_kernel,
-            self._rms_latent_prog,
-            (
-                self.routed_latent,
-                self.weights.ffn.routed_expert_norm,
-                self.routed_normed,
-                self.routed_latent.stride(0),
-                self.routed_normed.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._rms_latent_opts,
-        )
-        self.up_proj(self.routed_normed)
+                if side_ins is None and self._routed_task is not None:
+                    side_ins = [self.shortcut_in, pos_buf]
+                    side_outs = [self.local_routed_latent]
+                    self._routed_task.launch(self.residual, side_ins, side_outs)
+                self.shared_mlp(self.normed)
+                if side_ins is not None and side_outs is not None:
+                    assert self._routed_task is not None
+                    self._routed_task.join(self.shared_scratch.output, side_ins, side_outs)
+                    local_lat = side_outs[0]
+                else:
+                    local_lat = self._persistent_routed(
+                        shortcut_in=self.shortcut_in,
+                        valid_or_pos=pos_buf,
+                        out_latent=self.local_routed_latent,
+                    )
+                self._persistent_finish(
+                    local_latent=local_lat,
+                    shared_local=self.shared_scratch.output,
+                    ffn_in=None,
+                    valid_or_pos=pos_buf,
+                    streams_or_resid=self.residual,
+                    out1=self.output_hidden,
+                )
+        else:
+            if early_tiered_demand is not None:
+                # Overlap shared_mlp and down_proj with any remaining cold MTP expert H2D DMA.
+                self.shared_mlp(self.normed)
+                if not self._k_sharded_up:
+                    self._reduce(self.shared_scratch.output, self.reduced_shared_out)
+                self.down_proj(self.shortcut_in)
+                local_ids, local_weights = early_tiered_demand
+                self.routed_experts.finish_staged(self.latent_in, local_ids, local_weights)
+            else:
+                self._run_shortcut_router()
+                self.down_proj(self.shortcut_in)
+                if self._is_tiered_experts:
+                    self.routed_experts(
+                        self.latent_in,
+                        self.topk_ids,
+                        self.topk_weights,
+                        prefill_acc=self.tiered_prefill_acc,
+                    )
+                else:
+                    self.routed_experts(self.latent_in, self.topk_ids, self.topk_weights)
+            self._reduce(self.local_routed_latent, self.routed_latent)
+            if self._k_sharded_up:
+                launch_triton(
+                    _rms_norm_slice_kernel,
+                    self._rms_latent_prog,
+                    (
+                        self.routed_latent,
+                        self.weights.ffn.routed_expert_norm,
+                        self.routed_normed,
+                        self.routed_latent.stride(0),
+                        self.routed_normed.stride(0),
+                    ),
+                    (self.rows, 1, 1),
+                    **self._rms_latent_opts,
+                )
+                if early_tiered_demand is None:
+                    self.shared_mlp(self.normed)
+                if self._fused_addmm_up:
+                    assert self._up_weight_t is not None
+                    torch.addmm(
+                        self.shared_scratch.output,
+                        self.routed_normed,
+                        self._up_weight_t,
+                        out=self.shared_scratch.output,
+                    )
+                else:
+                    assert self.up_proj is not None
+                    self.up_proj(self.routed_normed)
+                    self.shared_scratch.output.add_(self.routed_out)
+                self._reduce(self.shared_scratch.output, self.reduced_shared_out)
 
-        if early_tiered_demand is None:
-            self.shared_mlp(self.normed)
-            self._reduce(self.shared_scratch.output, self.reduced_shared_out)
+                # Final residual add + mtp_norm readout (combined routed+shared update).
+                launch_triton(
+                    _residual_add_rms_norm_kernel,
+                    self._res_add2_rms_prog,
+                    (
+                        self.residual,
+                        self.reduced_shared_out,
+                        self.weights.norm,
+                        self.output_hidden,
+                        self.residual.stride(0),
+                        self.reduced_shared_out.stride(0),
+                        self.output_hidden.stride(0),
+                    ),
+                    (self.rows, 1, 1),
+                    **self._res_add2_rms_opts,
+                )
+            else:
+                launch_triton(
+                    _rms_norm_kernel,
+                    self._rms_latent_prog,
+                    (
+                        self.routed_latent,
+                        self.weights.ffn.routed_expert_norm,
+                        self.routed_normed,
+                        self.routed_latent.stride(0),
+                        self.routed_normed.stride(0),
+                    ),
+                    (self.rows, 1, 1),
+                    **self._rms_latent_opts,
+                )
+                assert self.up_proj is not None
+                self.up_proj(self.routed_normed)
 
-        # Final residual add + mtp_norm readout.
-        launch_triton(
-            _residual_add_two_rms_norm_kernel,
-            self._res_add2_rms_prog,
-            (
-                self.residual,
-                self.routed_out,
-                self.reduced_shared_out,
-                self.weights.norm,
-                self.output_hidden,
-                self.residual.stride(0),
-                self.routed_out.stride(0),
-                self.reduced_shared_out.stride(0),
-                self.output_hidden.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._res_add2_rms_opts,
-        )
+                if early_tiered_demand is None:
+                    self.shared_mlp(self.normed)
+                    self._reduce(self.shared_scratch.output, self.reduced_shared_out)
+
+                # Final residual add + mtp_norm readout.
+                launch_triton(
+                    _residual_add_two_rms_norm_kernel,
+                    self._res_add2_rms_prog,
+                    (
+                        self.residual,
+                        self.routed_out,
+                        self.reduced_shared_out,
+                        self.weights.norm,
+                        self.output_hidden,
+                        self.residual.stride(0),
+                        self.routed_out.stride(0),
+                        self.reduced_shared_out.stride(0),
+                        self.output_hidden.stride(0),
+                    ),
+                    (self.rows, 1, 1),
+                    **self._res_add2_rms_opts,
+                )
 
         if compute_logits and self.lm_head_proj is not None:
             self.lm_head_proj(self.output_hidden)
@@ -2779,6 +3092,8 @@ class PreparedMistral5MTP:
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
         context: ContextParallel | None = None,
+        moe_workspace: ScratchArena | None = None,
+        runtime=None,
     ) -> None:
         if config.mtp is None:
             raise ValueError("Mistral5Config does not declare an MTP drafter")
@@ -2891,6 +3206,7 @@ class PreparedMistral5MTP:
 
         self._decode_capacities: tuple[int, ...] = decode_caps
         self._decode_lanes: dict[int, _MTPLane] = {}
+        mtp_sync_pool: dict[tuple, torch.Tensor] = {}
         for cap in reversed(decode_caps):
             lane_name = f"{name}.decode" if decode_batch_capacities is None else f"{name}.decode{cap}"
             self._decode_lanes[cap] = _MTPLane(
@@ -2913,6 +3229,9 @@ class PreparedMistral5MTP:
                 activation_mode=activation_mode,
                 name=lane_name,
                 context=context,
+                moe_workspace=moe_workspace,
+                runtime=runtime,
+                local_sync_pool=mtp_sync_pool,
             )
         self._decode = self._decode_lanes[decode_caps[-1]]
 
@@ -3070,7 +3389,9 @@ class PreparedMistral5MTP:
         return self._full_logits[:rows]
 
     def close(self) -> None:
-        """Release an internally owned PreparationSession."""
+        """Release side-stream tasks and any internally owned PreparationSession."""
+        for lane in self._decode_lanes.values():
+            lane.close()
         if self._owned_session is not None:
             self._owned_session.close()
             self._owned_session = None

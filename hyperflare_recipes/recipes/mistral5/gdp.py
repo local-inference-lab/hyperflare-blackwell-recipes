@@ -775,6 +775,7 @@ class PreparedGDP:
         activation_mode: str = "auto",
         runtime=None,
         coordinator=None,
+        skip_proj_out: bool = False,
     ) -> None:
         if mode not in ("prefill", "decode", "verify", "mixed"):
             raise ValueError(
@@ -1351,8 +1352,12 @@ class PreparedGDP:
             norm_before_gate=False,
             encoded=gated_mx_rows,
         )
-        if gated_mx_rows is not None:
-            self.proj_out: UnquantizedProjection | QuantizedProjection = QuantizedProjection(
+        self._skip_proj_out = bool(skip_proj_out)
+        if self._skip_proj_out:
+            self.proj_out: UnquantizedProjection | QuantizedProjection | None = None
+            self.all_reduce = None
+        elif gated_mx_rows is not None:
+            self.proj_out = QuantizedProjection(
                 scratch.recurrence.view(self.tokens, self.output_dim),
                 weights.wo,
                 scratch.output,
@@ -1361,6 +1366,18 @@ class PreparedGDP:
                 workspace=workspace,
                 encoded=gated_mx_rows,
                 activation_mode="quantized",
+            )
+            self.all_reduce = (
+                PreparedAllReduce(
+                    scratch.output,
+                    scratch.reduced_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.all_reduce",
+                )
+                if runtime is not None and getattr(runtime, "world_size", 1) > 1
+                else None
             )
         else:
             assert scratch.gated is not None
@@ -1373,18 +1390,18 @@ class PreparedGDP:
                 workspace=workspace,
                 activation_mode=activation_mode,
             )
-        self.all_reduce = (
-            PreparedAllReduce(
-                scratch.output,
-                scratch.reduced_output,
-                runtime=runtime,
-                coordinator=coordinator,
-                session=session,
-                name=f"{name}.all_reduce",
+            self.all_reduce = (
+                PreparedAllReduce(
+                    scratch.output,
+                    scratch.reduced_output,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.all_reduce",
+                )
+                if runtime is not None and getattr(runtime, "world_size", 1) > 1
+                else None
             )
-            if runtime is not None and getattr(runtime, "world_size", 1) > 1
-            else None
-        )
         self._functional_requested = False
         self._functional_ready = False
         self._conv_scratch_layouts: tuple[tuple[tuple[int, ...], tuple[int, ...], torch.dtype], ...] = ()
@@ -1665,8 +1682,21 @@ class PreparedGDP:
             local = self.proj_out(proj_in)
             return local if self.all_reduce is None else self.all_reduce(local)
 
-        if self.conv_binding is None or self.recurrent_binding is None:
+        local = self.run_local(source, encoded_bases=encoded_bases)
+        return self.run_all_reduce(local)
+
+    def run_local(
+        self,
+        source: torch.Tensor,
+        *,
+        encoded_bases=None,
+    ) -> torch.Tensor:
+        """Run bound GDP through local ``proj_out`` without running TP all-reduce."""
+        if self._functional_requested or self.mode == "mixed":
+            raise RuntimeError("PreparedGDP.run_local supports bound non-mixed modes only")
+        if self.conv_binding is None or self.recurrent_binding is None or self.scratch is None:
             raise RuntimeError("PreparedGDP requires completed session finalization before execution")
+        qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         self.proj_qkv_gate(source, **qkv_kwargs)
         self.proj_decay_beta(source)
         short_conv.run(self.conv_binding)
@@ -1691,8 +1721,44 @@ class PreparedGDP:
             else self.scratch.gated
         )
         assert proj_in is not None
-        local = self.proj_out(proj_in)
+        assert self.proj_out is not None
+        return self.proj_out(proj_in)
+
+    def run_all_reduce(self, local: torch.Tensor) -> torch.Tensor:
+        """Run TP all-reduce on local GDP output (no-op when TP=1)."""
         return local if self.all_reduce is None else self.all_reduce(local)
+
+    def run_gated(
+        self,
+        source: torch.Tensor,
+        *,
+        encoded_bases=None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run GDP through output_norm and return ``(gated_values, gated_scale_rows_or_None)``.
+
+        Preserves ``decode`` and ``verify`` (including ``commit``) behavior identically while
+        handing off directly to ``PreparedMistral5GdpWoAr`` (wo + Tile-AR + WideRes).
+        """
+        if self._functional_requested or self.mode not in ("decode", "verify"):
+            raise RuntimeError("PreparedGDP.run_gated supports bound decode/verify modes only")
+        if self.conv_binding is None or self.recurrent_binding is None or self.scratch is None:
+            raise RuntimeError("PreparedGDP requires completed session finalization before execution")
+        qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
+        self.proj_qkv_gate(source, **qkv_kwargs)
+        self.proj_decay_beta(source)
+        short_conv.run(self.conv_binding)
+        gdp_decode.run(
+            self.recurrent_binding,
+            scale=self.scale,
+            eps=self.l2_eps,
+            decay_lower_bound=self.decay_lower_bound,
+        )
+        self.output_norm()
+        if self._use_gated_mx:
+            assert self.scratch.gated_mx is not None
+            return self.scratch.gated_mx.values, self.scratch.gated_mx.scale_rows
+        assert self.scratch.gated is not None
+        return self.scratch.gated, None
 
 
 __all__ = [

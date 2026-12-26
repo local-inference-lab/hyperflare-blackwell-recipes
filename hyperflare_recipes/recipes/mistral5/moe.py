@@ -10,11 +10,14 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
+from b12x.decode import Mistral5CompactMoEWeights
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -22,9 +25,105 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import MoEConfig
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .persistent_routed import PreparedMistral5CompactPrefillExperts
 from .weights import LatentMoEWeights
 
 _INT64_MIN = tl.constexpr(-(2**63))
+
+
+@triton.jit
+def _rms_norm_slice_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    x_stride,
+    out_stride,
+    DIM: tl.constexpr,
+    COL_START: tl.constexpr,
+    COL_END: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Exact full-row FP32 RMSNorm writing only the rank-local [COL_START, COL_END) slice."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < DIM
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    var = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], DIM, tl.float32))
+    out = (x * libdevice.rsqrt(var + EPS) * w).to(tl.bfloat16)
+    in_shard = mask & (cols >= COL_START) & (cols < COL_END)
+    tl.store(out_ptr + row * out_stride + (cols - COL_START), out, mask=in_shard)
+
+
+class _PreparedRMSNormSlice:
+    """Prepared rank-local RMSNorm slice for K-sharded routed_expert_up_proj."""
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        weight: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        col_start: int,
+        col_end: int,
+        eps: float,
+    ) -> None:
+        self.source: torch.Tensor | None = source
+        self.weight = weight.contiguous()
+        self.output: torch.Tensor | None = output
+        self.device = source.device
+        self.tokens = int(source.shape[0])
+        self.dim = int(source.shape[1])
+        self.col_start = int(col_start)
+        self.col_end = int(col_end)
+        self.slice_cols = self.col_end - self.col_start
+        self._output_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
+        self._grid = (self.tokens, 1, 1)
+        self._options = dict(
+            DIM=self.dim,
+            COL_START=self.col_start,
+            COL_END=self.col_end,
+            EPS=float(eps),
+            BLOCK=triton.next_power_of_2(self.dim),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        self._compiled = prepare_triton(
+            _rms_norm_slice_kernel,
+            (
+                source,
+                self.weight,
+                output,
+                int(source.stride(0)),
+                int(output.stride(0)),
+            ),
+            self._grid,
+            **self._options,
+        ).compiled
+
+    def functional(self, *, session: PreparationSession) -> _PreparedRMSNormSlice:
+        del session
+        if self.output is not None:
+            self._output_layout = (tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype)
+            self.source = None
+            self.output = None
+        return self
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.output
+        if out is None:
+            assert self._output_layout is not None
+            shape, stride, dtype = self._output_layout
+            out = torch.empty_strided(shape, stride, dtype=dtype, device=self.device)
+        launch_triton(
+            _rms_norm_slice_kernel,
+            self._compiled,
+            (x, self.weight, out, int(x.stride(0)), int(out.stride(0))),
+            self._grid,
+            **self._options,
+        )
+        return out
 
 
 @triton.jit
@@ -370,6 +469,27 @@ class LatentMoEScratch:
             tiered_prefill_acc=None if self.tiered_prefill_acc is None else self.tiered_prefill_acc[:tokens],
         )
 
+    def slice_rows(self, start: int, end: int) -> LatentMoEScratch:
+        """Return a contiguous ``[start, end)`` row slice."""
+        return LatentMoEScratch(
+            router_logits=self.router_logits[start:end],
+            routes=RouterScratch(
+                self.routes.selected_logits[start:end],
+                self.routes.ids[start:end],
+                self.routes.weights[start:end],
+            ),
+            latent=self.latent[start:end],
+            expert_out=self.expert_out[start:end],
+            reduced_expert_out=self.reduced_expert_out[start:end],
+            normed_latent=self.normed_latent[start:end],
+            routed_output=self.routed_output[start:end],
+            shared=self.shared.slice_rows(start, end),
+            reduced_shared_output=self.reduced_shared_output[start:end],
+            tiered_local_ids=None if self.tiered_local_ids is None else self.tiered_local_ids[start:end],
+            tiered_local_weights=None if self.tiered_local_weights is None else self.tiered_local_weights[start:end],
+            tiered_prefill_acc=None if self.tiered_prefill_acc is None else self.tiered_prefill_acc[start:end],
+        )
+
 
 class PreparedLatentMoE:
     """Prepared Mistral 5 Shortcut Latent MoE with decoupled routed and shared execution.
@@ -410,6 +530,7 @@ class PreparedLatentMoE:
         reserve_sms: int = 0,
         runtime=None,
         coordinator=None,
+        shard: TensorParallelShard | None = None,
     ) -> None:
         if moe.renorm_strategy != "NORMALIZED_SIGMOID":
             raise ValueError(f"Unsupported MoE renorm_strategy: {moe.renorm_strategy!r}")
@@ -422,9 +543,11 @@ class PreparedLatentMoE:
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
             raise ValueError("PreparedLatentMoE requires matching BF16 shortcut and FFN sources")
         is_offloaded = bool(getattr(weights.experts, "_is_offloaded_layer_scales", False))
-        if not is_offloaded and not hasattr(weights.experts, "plan"):
+        is_compact = isinstance(weights.experts, Mistral5CompactMoEWeights)
+        if not is_offloaded and not is_compact and not hasattr(weights.experts, "plan"):
             raise TypeError(
-                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True) or OffloadedLayerScales"
+                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True), "
+                "Mistral5CompactMoEWeights, or OffloadedLayerScales"
             )
 
         self.weights = weights
@@ -486,18 +609,32 @@ class PreparedLatentMoE:
             if is_offloaded
             else {}
         )
-        self.experts = PreparedRoutedExperts(
-            scratch.latent,
-            weights.experts,
-            scratch.routes.ids,
-            scratch.routes.weights,
-            scratch.expert_out,
-            session=session,
-            name=f"{name}.experts",
-            workspace=routed_workspace,
-            reserve_sms=reserve_sms,
-            **tiered_kwargs,
-        )
+        if is_compact:
+            self.experts = PreparedMistral5CompactPrefillExperts(
+                scratch.latent,
+                weights.experts,
+                scratch.routes.ids,
+                scratch.routes.weights,
+                scratch.expert_out,
+                session=session,
+                name=f"{name}.experts",
+                workspace=routed_workspace,
+                clamp_scale=clamp_scale,
+                reserve_sms=reserve_sms,
+            )
+        else:
+            self.experts = PreparedRoutedExperts(
+                scratch.latent,
+                weights.experts,
+                scratch.routes.ids,
+                scratch.routes.weights,
+                scratch.expert_out,
+                session=session,
+                name=f"{name}.experts",
+                workspace=routed_workspace,
+                reserve_sms=reserve_sms,
+                **tiered_kwargs,
+            )
         self._is_tiered_experts = bool(getattr(self.experts, "_is_tiered_routed_experts", False))
         self.routed_all_reduce = (
             PreparedAllReduce(
@@ -511,28 +648,82 @@ class PreparedLatentMoE:
             if has_tp
             else None
         )
-        self.routed_norm = (
-            PreparedTorchRMSNorm(
-                scratch.reduced_expert_out,
-                weights.routed_expert_norm,
-                scratch.normed_latent,
-                eps=norm_eps,
-                session=session,
-                name=f"{name}.routed_norm",
+        up_w = weights.routed_expert_up_proj
+        up_cols = int(up_w.shape[1]) if isinstance(up_w, torch.Tensor) else int(up_w.weight.values.shape[1])
+        self.k_sharded_up = up_cols < moe.expert_latent_dim
+        self._up_col_start = 0
+        self._up_col_end = moe.expert_latent_dim
+        self._fused_addmm_up = False
+        self._up_weight_t: torch.Tensor | None = None
+        if self.k_sharded_up:
+            if not has_tp:
+                raise ValueError("K-sharded routed_expert_up_proj requires TP runtime (world_size > 1)")
+            if shard is None:
+                rank = getattr(runtime, "rank", None)
+                ws = int(getattr(runtime, "world_size", 1))
+                if rank is None:
+                    raise ValueError("K-sharded routed_expert_up_proj requires shard=TensorParallelShard(...)")
+                shard = TensorParallelShard(int(rank), ws)
+            col_start, col_end = shard.partition(moe.expert_latent_dim, alignment=32)
+            if up_cols != col_end - col_start:
+                raise ValueError(
+                    f"K-sharded routed_expert_up_proj has {up_cols} cols, expected {col_end - col_start}"
+                )
+            self._up_col_start = col_start
+            self._up_col_end = col_end
+            normed_slice = scratch.normed_latent.view(-1)[: self.tokens * up_cols].view(self.tokens, up_cols)
+            self._normed_slice = normed_slice
+            self.routed_norm = (
+                _PreparedRMSNormSlice(
+                    scratch.reduced_expert_out,
+                    weights.routed_expert_norm,
+                    normed_slice,
+                    col_start=col_start,
+                    col_end=col_end,
+                    eps=norm_eps,
+                )
+                if moe.expert_latent_rms_norm
+                else None
             )
-            if moe.expert_latent_rms_norm
-            else None
-        )
-        up_source = scratch.normed_latent if self.routed_norm is not None else scratch.reduced_expert_out
-        self.proj_up = prepare_projection(
-            up_source,
-            weights.routed_expert_up_proj,
-            scratch.routed_output,
-            session=session,
-            name=f"{name}.routed_up",
-            workspace=routed_workspace,
-            activation_mode=activation_mode,
-        )
+            if isinstance(up_w, torch.Tensor) and up_w.dtype == torch.bfloat16:
+                record_numeric_tensor(up_w)
+                self._fused_addmm_up = True
+                self._up_weight_t = up_w.t()
+                self.proj_up = None
+            else:
+                self.proj_up = prepare_projection(
+                    normed_slice,
+                    up_w,
+                    scratch.routed_output,
+                    session=session,
+                    name=f"{name}.routed_up",
+                    workspace=routed_workspace,
+                    activation_mode=activation_mode,
+                )
+        else:
+            self._normed_slice = None
+            self.routed_norm = (
+                PreparedTorchRMSNorm(
+                    scratch.reduced_expert_out,
+                    weights.routed_expert_norm,
+                    scratch.normed_latent,
+                    eps=norm_eps,
+                    session=session,
+                    name=f"{name}.routed_norm",
+                )
+                if moe.expert_latent_rms_norm
+                else None
+            )
+            up_source = scratch.normed_latent if self.routed_norm is not None else scratch.reduced_expert_out
+            self.proj_up = prepare_projection(
+                up_source,
+                up_w,
+                scratch.routed_output,
+                session=session,
+                name=f"{name}.routed_up",
+                workspace=routed_workspace,
+                activation_mode=activation_mode,
+            )
 
         self.shared_mlp = PreparedUngatedMLP(
             ffn_source,
@@ -586,7 +777,8 @@ class PreparedLatentMoE:
                 self.routed_all_reduce.functional(session=session)
             if self.routed_norm is not None:
                 self.routed_norm.functional(session=session)
-            self.proj_up.functional(session=session)
+            if self.proj_up is not None:
+                self.proj_up.functional(session=session)
         if shared and not self._shared_functional:
             self._shared_functional = True
             self.shared_mlp.functional(session=session)
@@ -668,7 +860,56 @@ class PreparedLatentMoE:
         """All-reduce (if TP > 1), normalize, and up-project routed latent outputs."""
         reduced = local_latent if self.routed_all_reduce is None else self.routed_all_reduce(local_latent)
         normed = reduced if self.routed_norm is None else self.routed_norm(reduced)
+        if self.proj_up is None:
+            assert self._up_weight_t is not None
+            dst = output if output is not None else (
+                torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
+                if self.scratch is None
+                else self.scratch.routed_output
+            )
+            torch.mm(normed, self._up_weight_t, out=dst)
+            return dst
         return self.proj_up(normed) if output is None else self.proj_up(normed, output=output)
+
+    def run_shared_local(
+        self,
+        ffn_source: torch.Tensor,
+        *,
+        encoded_bases=None,
+    ) -> torch.Tensor:
+        """Execute rank-local shared expert MLP without collective reduction."""
+        return self.shared_mlp(ffn_source, encoded_bases=encoded_bases)
+
+    def run_norm_and_addmm(
+        self,
+        reduced_latent: torch.Tensor,
+        shared_local: torch.Tensor,
+    ) -> torch.Tensor:
+        """Norm rank-local latent slice and accumulate K-sharded up_proj into ``shared_local`` (no AR)."""
+        assert self.k_sharded_up
+        if self.routed_norm is not None:
+            normed = self.routed_norm(reduced_latent)
+        else:
+            normed = reduced_latent[:, self._up_col_start : self._up_col_end].contiguous()
+        if self._fused_addmm_up:
+            assert self._up_weight_t is not None
+            torch.addmm(shared_local, normed, self._up_weight_t, out=shared_local)
+        else:
+            assert self.proj_up is not None
+            routed_part = self.proj_up(normed)
+            shared_local.add_(routed_part)
+        return shared_local
+
+    def finish_routed_and_combine(
+        self,
+        local_latent: torch.Tensor,
+        shared_local: torch.Tensor,
+    ) -> torch.Tensor:
+        """All-reduce latent, norm local slice, fuse K-sharded up_proj + shared_local, and all-reduce once."""
+        assert self.k_sharded_up and self.shared_all_reduce is not None
+        reduced = local_latent if self.routed_all_reduce is None else self.routed_all_reduce(local_latent)
+        combined = self.run_norm_and_addmm(reduced, shared_local)
+        return self.shared_all_reduce(combined)
 
     def run_routed(
         self,

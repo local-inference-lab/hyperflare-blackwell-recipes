@@ -33,6 +33,7 @@ from hyperflare_recipes.recipes.mistral5.attention import (
 )
 from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
 from hyperflare_recipes.recipes.mistral5.dcp import (
+    GROUP_TOKENS,
     ContextParallel,
     ContextShards,
     compute_merge_gate,
@@ -161,7 +162,9 @@ def _mini_config() -> Mistral5Config:
 def test_context_shards_mapping(world: int):
     device = torch.device("cuda:0")
     tables = torch.tensor([[10, 20, 30, 40]], dtype=torch.int32, device=device)
-    positions = torch.tensor([-1, 0, 1, 2, 3, 63, 64, 127, 128, 129, 255, 256, 257], dtype=torch.int64, device=device)
+    positions = torch.tensor(
+        [-1, 0, 1, 15, 16, 17, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257], dtype=torch.int64, device=device
+    )
 
     all_slots = []
     for r in range(world):
@@ -172,7 +175,7 @@ def test_context_shards_mapping(world: int):
         lengths = torch.where(positions >= 0, positions + 1, 0).to(torch.int32)
         local_lens = shards.local_tokens(lengths).cpu().tolist()
         for pos, ll in zip(positions.cpu().tolist(), local_lens):
-            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if t % world == r)
+            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if (t // GROUP_TOKENS) % world == r)
             assert ll == expected_ll
 
     # Every non-negative global position is owned by exactly one rank at its expected physical slot.
@@ -181,10 +184,12 @@ def test_context_shards_mapping(world: int):
         if pos < 0:
             assert owners == []
         else:
-            assert owners == [pos % world]
-            local = pos // world
+            grp = pos // GROUP_TOKENS
+            owner = grp % world
+            assert owners == [owner]
+            local = (grp // world) * GROUP_TOKENS + (pos % GROUP_TOKENS)
             expected_slot = int(tables[0, local // PAGE_TOKENS].item()) * PAGE_TOKENS + (local % PAGE_TOKENS)
-            assert all_slots[pos % world][i] == expected_slot
+            assert all_slots[owner][i] == expected_slot
 
 
 @pytest.mark.skipif(
