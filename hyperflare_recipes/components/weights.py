@@ -1085,7 +1085,7 @@ class DirectWeightLoader:
         raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
         return quantized_layers(raw) if raw.get("quantization_config") is not None else {}
 
-    def _resolve_scale_name(self, prefix: str, scale_name: str) -> str:
+    def _resolve_scale_name(self, scale_name: str) -> str:
         """Resolve the default ``"weight_scale"`` sentinel from checkpoint metadata when present.
 
         Explicit non-default ``scale_name`` values pass through unchanged; ``"weight_scale"``
@@ -1095,7 +1095,7 @@ class DirectWeightLoader:
         if scale_name != "weight_scale":
             return scale_name
         if "quantization" in self.__dict__ or getattr(self.manifest, "metadata_path", None) is not None:
-            return weight_scale_name(self.quantization, prefix)
+            return weight_scale_name(self.quantization)
         return scale_name
 
     def load_linear(self, prefix, *, rows=None, columns=None, temporary=False, retain_scale_rows=True):
@@ -1741,7 +1741,7 @@ class DirectWeightLoader:
         weights, block_scales = [], []
         for prefix, row_range in zip(prefixes, row_ranges, strict=True):
             weight = self._sources[f"{prefix}.weight"]
-            scale = self._sources[f"{prefix}.{self._resolve_scale_name(prefix, scale_name)}"]
+            scale = self._sources[f"{prefix}.{self._resolve_scale_name(scale_name)}"]
             if weight.ndim != 2 or weight.dtype != dtype:
                 raise ValueError(f"{prefix}: {fmt.upper()} weight must be a {dtype} matrix")
             rows, stored_columns = weight.shape
@@ -1981,9 +1981,7 @@ class DirectWeightLoader:
             )
             for projection, values, scales in part_targets:
                 source = self._sources[f"{prefix}.{projection}.{weight_name}"]
-                scale = self._sources[
-                    f"{prefix}.{projection}.{self._resolve_scale_name(f'{prefix}.{projection}', scale_name)}"
-                ]
+                scale = self._sources[f"{prefix}.{projection}.{self._resolve_scale_name(scale_name)}"]
                 is_down = projection == down_name
                 rows, columns = ((hidden_size, intermediate_size) if is_down
                                  else (intermediate_size, hidden_size))

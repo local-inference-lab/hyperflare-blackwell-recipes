@@ -713,7 +713,7 @@ class Glm54WeightLoader(DirectWeightLoader):
         elif kv_fmt == "mxfp8":
             from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-            scale_suffix = weight_scale_name(self.quantization, kv_prefix)
+            scale_suffix = weight_scale_name(self.quantization)
             kv_w_src = self._sources[f"{kv_prefix}.weight"]
             kv_s_src = self._sources[f"{kv_prefix}.{scale_suffix}"]
             full_kv_shape = (text.num_attention_heads * kv_head_width, text.kv_lora_rank)
