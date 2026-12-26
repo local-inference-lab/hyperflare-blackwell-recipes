@@ -555,6 +555,7 @@ class PreparedGlm54Indexer:
                 allgather_runtime=self.dcp.topk_allgather,
                 fused=True,
                 group_records=1,
+                cutoff_last=True,
                 session=session,
                 coordinator=self.dcp.coordinator,
                 name=f"{name}.dcp_topk",
@@ -780,14 +781,18 @@ class PreparedGlm54Indexer:
             self.dcp_size,
         )
         if return_global:
-            # Canonicalize rank-major owner output into ascending logical order with -1
-            # padding at the tail so speculative _append_draft_slot() evicts the exact
-            # same column/key as replicated IndexShare across both underfull and
-            # saturated rows.
+            # For underfull rows (visible <= INDEX_TOPK), canonicalize rank-major owner
+            # output into ascending logical order with -1 padding at the tail, matching
+            # the replicated selector fast path column-for-column. For saturated rows
+            # (visible > INDEX_TOPK), preserve owner_topk's cutoff_last ordering so
+            # speculative _append_draft_slot() evicts the minimum-scoring cutoff key at
+            # column INDEX_TOPK - 1 rather than the highest logical position.
             sentinel = (1 << 31) - 1
             sortable = torch.where(global_topk >= 0, global_topk, sentinel)
             sorted_ids = torch.sort(sortable, dim=-1).values
-            canonical_global = torch.where(sorted_ids < sentinel, sorted_ids, -1)
+            underfull_global = torch.where(sorted_ids < sentinel, sorted_ids, -1)
+            is_underfull = (metadata.positions + 1) <= INDEX_TOPK
+            canonical_global = torch.where(is_underfull[:, None], underfull_global, global_topk)
             global_lengths = (metadata.positions + 1).clamp_min(0).clamp_max(INDEX_TOPK).to(torch.int32)
             return out_phys, out_lengths, canonical_global, global_lengths
         return out_phys, out_lengths
@@ -806,6 +811,17 @@ class PreparedGlm54Indexer:
             raise RuntimeError(
                 "DCP decode PreparedGlm54Indexer requires score_local_dcp() + merge_dcp(), not forward()"
             )
+        if self.dcp is not None and self.mode == "prefill":
+            if not self._functional:
+                raise ValueError(
+                    "DCP prefill PreparedGlm54Indexer requires functional() mode with "
+                    "reconstructed linear_index_cache and linear_page_table"
+                )
+            if linear_index_cache is None or linear_page_table is None:
+                raise ValueError(
+                    "DCP prefill PreparedGlm54Indexer requires both linear_index_cache "
+                    "and linear_page_table before writing keys"
+                )
         rows = int(source.shape[0])
         device = source.device
         pos_ids = self._position_ids(metadata)

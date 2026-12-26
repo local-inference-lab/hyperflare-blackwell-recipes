@@ -56,9 +56,9 @@ from .contract import (
     LOOP_SWA_WINDOW,
     PAGE_RECORDS,
 )
+from .dcp_topology import DCP_DEGREE, dcp_topology_error
 from .indexer import INDEX_TOPK
 
-DCP_DEGREE = 4
 DCP_PAGE_TOKENS = PAGE_RECORDS * DCP_DEGREE  # 256
 DCP_SWA_EXTRA_WIDTH = LOOP_SWA_WINDOW // DCP_DEGREE  # 32
 _INDEX_DATA_BYTES = 128
@@ -85,36 +85,6 @@ def dcp_page_tokens(dcp_size: int) -> int:
     if dcp_size == DCP_DEGREE:
         return DCP_PAGE_TOKENS
     raise ValueError(f"GLM-5.4 DCP supports dcp_size in (1, {DCP_DEGREE}), got {dcp_size!r}")
-
-
-def dcp_topology_error(
-    *,
-    world_size: int | None,
-    multi_host: bool = False,
-    gpus=(),
-    paged_swa: bool = False,
-) -> str | None:
-    """Return an admission error message when a topology cannot run GLM-5.4 TP=4 pure DCP=4."""
-    for gpu in gpus:
-        cap = getattr(gpu, "capability", None)
-        if cap is None:
-            continue
-        if cap == (10, 3):
-            return (
-                "GLM-5.4 --dcp is not supported on SM103 topologies "
-                "(Sm103SparseIndexer does not emit DCP merge scores)"
-            )
-        if cap == (12, 1):
-            return "GLM-5.4 --dcp is not supported on SM121 integrated topologies"
-        if cap != (12, 0):
-            return f"GLM-5.4 --dcp requires SM120 GPUs (got SM{cap[0] * 10 + cap[1]})"
-    if multi_host:
-        return "GLM-5.4 --dcp currently requires a single-host PCIe TP=4 topology"
-    if paged_swa:
-        return "GLM-5.4 --dcp requires ring cycle-1 SWA (incompatible with --paged-swa)"
-    if world_size is not None and world_size != DCP_DEGREE:
-        return f"GLM-5.4 --dcp requires TP={DCP_DEGREE} (got world_size={world_size})"
-    return None
 
 
 def validate_dcp_topology(

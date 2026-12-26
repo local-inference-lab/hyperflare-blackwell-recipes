@@ -138,6 +138,32 @@ def test_glm54_registration_aliases_and_lazy_import():
     assert result.returncode == 0, result.stderr
 
 
+def test_glm54_dcp_validation_stays_torch_free():
+    """Validating --dcp topology admission must not import torch or triton."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys;"
+            " from types import SimpleNamespace;"
+            " from ignition.parameters import ParameterContext;"
+            " from hyperflare_recipes.recipes.glm54.recipe import Glm54Parameters;"
+            " ctx = ParameterContext("
+            "   world_size=4,"
+            "   gpus=(SimpleNamespace(capability=(12, 0)),) * 4,"
+            "   explicit_flags=frozenset({'--dcp'}),"
+            " );"
+            " Glm54Parameters(dcp=True).validate(ctx);"
+            " assert not {'torch', 'triton'} & set(sys.modules), sorted({'torch', 'triton'} & set(sys.modules))",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_glm54_cached_checkpoint_bytes_match_declaration():
     model = resolve("glm-5.4-nvfp4")
     hub = _find_cached_hub(model)

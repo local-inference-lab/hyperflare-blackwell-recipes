@@ -411,7 +411,7 @@ class Glm54Parameters(RecipeParameters):
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
         if self.dcp:
-            from .dcp import dcp_topology_error
+            from .dcp_topology import dcp_topology_error
 
             error = dcp_topology_error(
                 world_size=context.world_size,

@@ -1473,6 +1473,88 @@ def test_glm54_dcp4_filter_topk_and_index_repack_cuda_graph():
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_glm54_dcp4_standalone_indexer_prefill_rejects_incomplete_before_write():
+    """R4 Should Fix 1: standalone DCP prefill indexer must fail closed before writing keys."""
+    from hyperflare_recipes.recipes.glm54.indexer import PreparedGlm54Indexer
+    from hyperflare_recipes.recipes.glm54.state import IndexMetadata
+
+    for functional_mode, pass_cache, pass_table in (
+        (False, True, True),
+        (True, False, True),
+        (True, True, False),
+        (True, False, False),
+    ):
+        idx = object.__new__(PreparedGlm54Indexer)
+        idx.dcp = object()
+        idx.dcp_size = DCP_DEGREE
+        idx.mode = "prefill"
+        idx._functional = functional_mode
+        sentinel = torch.full((4, PAGE_RECORDS, INDEX_RECORD_BYTES), 0x5A, dtype=torch.uint8)
+        idx.cache = sentinel.clone()
+        write_called = {"called": False}
+
+        def _fail_proj(_x):
+            write_called["called"] = True
+            raise AssertionError("key_projection must not run before DCP prefill validation")
+
+        idx.key_projection = _fail_proj
+        meta = IndexMetadata.allocate(4, 1, 4, torch.device("cpu"))
+        meta.positions.copy_(torch.tensor([0, 1, 2, 3], dtype=torch.int64))
+        src = torch.zeros((4, 6144), dtype=torch.bfloat16)
+        q_res = torch.zeros((4, 6144), dtype=torch.bfloat16)
+        lin_cache = torch.zeros((4, PAGE_RECORDS, INDEX_RECORD_BYTES), dtype=torch.uint8) if pass_cache else None
+        lin_pt = torch.zeros((1, 4), dtype=torch.int32) if pass_table else None
+
+        with pytest.raises(ValueError, match="DCP prefill PreparedGlm54Indexer"):
+            idx.forward(
+                src,
+                q_res,
+                meta,
+                linear_index_cache=lin_cache,
+                linear_page_table=lin_pt,
+            )
+        assert not write_called["called"]
+        assert torch.equal(idx.cache, sentinel)
+
+
+def test_glm54_dcp4_owner_topk_cutoff_last_cpu():
+    """R4 Should Fix 2: owner_topk_fused(cutoff_last=True) places exact minimum surviving key at col K-1."""
+    from hyperflare_recipes.components.owner_topk import owner_topk_fused
+
+    rows, owner_rows, world, local_topk, topk = 4, 1, 4, 16, 16
+    width = world * local_topk
+    # Make scores share identical upper 24 bits near the cutoff to verify full 32-bit refinement!
+    ids = torch.arange(width, dtype=torch.int32).reshape(1, width)
+    # 64 distinct scores: 100.0 + i * 1e-4, scrambled across ranks
+    perm = torch.tensor([(i * 19 + 7) % width for i in range(width)], dtype=torch.int64)
+    scores_flat = torch.empty((width,), dtype=torch.float32)
+    for rank_pos, orig_idx in enumerate(perm.tolist()):
+        scores_flat[orig_idx] = 100.0 + float(rank_pos) * 1e-4
+    scores = scores_flat.reshape(1, width)
+    active = torch.tensor([True, False, False, False], dtype=torch.bool)
+    rank = torch.tensor([0], dtype=torch.int64)
+
+    out_default = torch.full((owner_rows, topk), -1, dtype=torch.int32)
+    out_cutoff = torch.full((owner_rows, topk), -1, dtype=torch.int32)
+    owner_topk_fused(
+        ids, scores, None, active, rank, out_default,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, group_records=0, cutoff_last=False,
+    )
+    owner_topk_fused(
+        ids, scores, None, active, rank, out_cutoff,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, group_records=0, cutoff_last=True,
+    )
+    # Exact same K-element set
+    assert set(out_cutoff[0].tolist()) == set(out_default[0].tolist())
+    # Exact 16th-highest-scoring (minimum surviving) entry MUST sit at column K-1
+    expected_min_id = int(perm[width - topk].item())
+    assert int(out_cutoff[0, topk - 1].item()) == expected_min_id
+
+
 def _dcp4_4gpu_worker() -> None:
     """4-rank distributed worker verifying reconstruct + head-exchange + MLA parity & CUDA graphs."""
     from b12x._lib.utils.device import limit_active_sm_count
@@ -2044,6 +2126,7 @@ def _dcp4_4gpu_worker() -> None:
                     allgather_runtime=dcp_ctx.topk_allgather,
                     fused=True,
                     group_records=1,
+                    cutoff_last=True,
                     session=merge_session,
                     coordinator=coordinator,
                     name="dcp4_test.merge_dcp.topk",
@@ -2126,6 +2209,214 @@ def _dcp4_4gpu_worker() -> None:
                         f"4-GPU MTP step={step_i} rank={rank}: evicted different key than replicated!"
                     )
                     assert torch.equal(dcp_state[1], rep_state[1])
+
+            # R4 Should Fix 2: overfull (> 2,048 visible keys, permuted physical page table,
+            # distinct scores at cutoff) end-to-end real PreparedSparseIndexer (replicated
+            # physical vs 4-GPU DCP logical + merge_dcp(return_global=True)) across 3 draft appends.
+            from b12x.attention import dsa_indexer
+            from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+            from hyperflare_recipes.recipes.glm54.indexer import (
+                INDEX_HEAD_DIM,
+                INDEX_NUM_HEADS,
+            )
+
+            vis_over = 2304  # 9 superpages (36 replicated 64-record pages) > 2,048
+            rep_pages = 48
+            dcp_sp_pages = 16
+            vis_rep_pages = vis_over // PAGE_RECORDS  # 36
+            vis_dcp_pages = vis_over // (PAGE_RECORDS * DCP_DEGREE)  # 9
+
+            # Deterministic permuted physical page tables (identical across all 4 ranks)
+            g_cpu = torch.Generator(device="cpu").manual_seed(202604)
+            rep_perm = torch.randperm(rep_pages, generator=g_cpu, dtype=torch.int32).to(device)
+            dcp_perm = torch.randperm(dcp_sp_pages, generator=g_cpu, dtype=torch.int32).to(device)
+
+            rep_pt = torch.full((1, rep_pages), -1, dtype=torch.int32, device=device)
+            rep_pt[0, :vis_rep_pages] = rep_perm[:vis_rep_pages]
+            dcp_pt = torch.full((1, dcp_sp_pages), -1, dtype=torch.int32, device=device)
+            dcp_pt[0, :vis_dcp_pages] = dcp_perm[:vis_dcp_pages]
+
+            # Populate identical 132B index keys with distinct scores separated across radix bins.
+            one_u8 = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+            rep_k_cache = torch.zeros(
+                (rep_pages, PAGE_RECORDS * INDEX_RECORD_BYTES), dtype=torch.uint8, device=device
+            )
+            dcp_k_cache = torch.zeros(
+                (dcp_sp_pages, PAGE_RECORDS * INDEX_RECORD_BYTES), dtype=torch.uint8, device=device
+            )
+            score_by_logical: dict[int, float] = {}
+            phys_to_logical: dict[int, int] = {}
+            for pos in range(vis_over):
+                sc = float(((pos * 173) % vis_over) + 10) * 100.0
+                score_by_logical[pos] = sc
+                sc_bytes = torch.tensor([sc], dtype=torch.float32, device=device).view(torch.uint8)
+                rpg = int(rep_perm[pos // PAGE_RECORDS].item())
+                roff = pos % PAGE_RECORDS
+                phys_to_logical[rpg * PAGE_RECORDS + roff] = pos
+                rep_k_cache[rpg, roff * 128] = one_u8
+                rep_k_cache[rpg, PAGE_RECORDS * 128 + roff * 4 : PAGE_RECORDS * 128 + roff * 4 + 4].copy_(sc_bytes)
+                if pos % DCP_DEGREE == rank:
+                    sp_i = pos // (PAGE_RECORDS * DCP_DEGREE)
+                    l_off = (pos // DCP_DEGREE) % PAGE_RECORDS
+                    dpg = int(dcp_perm[sp_i].item())
+                    dcp_k_cache[dpg, l_off * 128] = one_u8
+                    dcp_k_cache[dpg, PAGE_RECORDS * 128 + l_off * 4 : PAGE_RECORDS * 128 + l_off * 4 + 4].copy_(sc_bytes)
+
+            expected_sorted = sorted(score_by_logical.items(), key=lambda kv: kv[1], reverse=True)
+            expected_top2048_set = {k for k, _ in expected_sorted[:INDEX_TOPK]}
+            expected_cutoff_key = expected_sorted[INDEX_TOPK - 1][0]
+
+            q_fp8_over = torch.zeros((1, INDEX_NUM_HEADS, INDEX_HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
+            q_fp8_over[:, :, 0] = 1.0
+            w_over = torch.ones((1, INDEX_NUM_HEADS), dtype=torch.float32, device=device)
+            rep_clen = torch.tensor([vis_over], dtype=torch.int32, device=device)
+            dcp_clen = torch.tensor([vis_over // DCP_DEGREE], dtype=torch.int32, device=device)
+            rep_out_idx = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            dcp_local_idx = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            dcp_local_sc = torch.full((1, INDEX_TOPK), float("-inf"), dtype=torch.float32, device=device)
+
+            with RecordedPreparationSession(
+                device=device,
+                checkpoint="test-dcp4-overfull-sel",
+                forward_namespace={"test": "glm54_dcp4_overfull"},
+                workload_schema="test-dcp4-overfull-v1",
+                numerical_policy="default",
+                coordinator=coordinator,
+            ) as sel_session:
+                rep_sel = PreparedSparseIndexer(
+                    q_fp8_over,
+                    w_over,
+                    rep_k_cache,
+                    rep_pt,
+                    rep_clen,
+                    None,
+                    rep_out_idx,
+                    caps=dsa_indexer.Caps(
+                        device=device,
+                        num_q_heads=INDEX_NUM_HEADS,
+                        max_q_rows=1,
+                        max_page_table_width=rep_pages,
+                        topk=INDEX_TOPK,
+                        page_size=PAGE_RECORDS,
+                        output_index_space="physical",
+                        mode="decode",
+                    ),
+                    session=sel_session,
+                    name="dcp4_test.rep_sel_overfull",
+                    workspace=None,
+                )
+                dcp_sel = PreparedSparseIndexer(
+                    q_fp8_over,
+                    w_over,
+                    dcp_k_cache,
+                    dcp_pt,
+                    dcp_clen,
+                    None,
+                    dcp_local_idx,
+                    caps=dsa_indexer.Caps(
+                        device=device,
+                        num_q_heads=INDEX_NUM_HEADS,
+                        max_q_rows=1,
+                        max_page_table_width=dcp_sp_pages,
+                        topk=INDEX_TOPK,
+                        page_size=PAGE_RECORDS,
+                        output_index_space="logical",
+                        mode="decode",
+                    ),
+                    session=sel_session,
+                    name="dcp4_test.dcp_sel_overfull",
+                    workspace=None,
+                    scores=dcp_local_sc,
+                )
+                sel_session.tune()
+                sel_session.freeze()
+
+                rep_sel()
+                dcp_sel()
+                torch.cuda.synchronize()
+
+            # Feed real 4-GPU DCP selector outputs into real 4-GPU merge_dcp(return_global=True)
+            over_ids = torch.full((merge_rows, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            over_scores = torch.full((merge_rows, INDEX_TOPK), float("-inf"), dtype=torch.float32, device=device)
+            over_ids[0].copy_(dcp_local_idx[0])
+            over_scores[0].copy_(dcp_local_sc[0])
+            over_meta = IndexMetadata.allocate(merge_rows, merge_rows, dcp_sp_pages, device)
+            over_meta.positions.copy_(torch.tensor([vis_over - 1, -1, -1, -1], dtype=torch.int64, device=device))
+            over_meta.requests.copy_(torch.arange(merge_rows, dtype=torch.int32, device=device))
+            over_meta.block_table.copy_(dcp_pt.expand(merge_rows, -1))
+
+            _, _, over_dcp_g0, over_dcp_l0 = idx_stub.merge_dcp(
+                over_ids, over_scores, over_meta, return_global=True
+            )
+            torch.cuda.synchronize()
+
+            # Map replicated physical slots back to logical positions using the permuted page table
+            rep_log_list = [phys_to_logical[int(x)] for x in rep_out_idx[0].tolist()]
+            dcp_log_list = [int(x) for x in over_dcp_g0[0].tolist()]
+            assert set(rep_log_list) == expected_top2048_set
+            assert set(dcp_log_list) == expected_top2048_set
+            assert rep_log_list[-1] == expected_cutoff_key, (
+                f"replicated col 2047={rep_log_list[-1]} != expected cutoff {expected_cutoff_key}"
+            )
+            assert dcp_log_list[-1] == expected_cutoff_key, (
+                f"rank={rank} DCP col 2047={dcp_log_list[-1]} != expected cutoff {expected_cutoff_key}"
+            )
+
+            # Run 3 successive draft appends (+1, +2, +3) on both actual outputs!
+            rep_over_state = (
+                torch.tensor([rep_log_list], dtype=torch.int32, device=device),
+                torch.tensor([INDEX_TOPK], dtype=torch.int32, device=device),
+            )
+            dcp_over_state = (over_dcp_g0[:1].clone(), over_dcp_l0[:1].clone())
+            # Allocate extra superpage 9 for appended draft positions 2304..2306
+            over_pt_ext = dcp_pt.clone()
+            over_pt_ext[0, vis_dcp_pages] = dcp_perm[vis_dcp_pages]
+            for step_i in range(1, 4):
+                new_pos = vis_over - 1 + step_i
+                prev_rep = set(rep_over_state[0][0].tolist())
+                prev_dcp = set(dcp_over_state[0][0].tolist())
+                np_t = torch.tensor([new_pos], dtype=torch.int64, device=device)
+                rep_over_state = _append_draft_slot(rep_over_state, np_t, act1, step_index=step_i)
+                dcp_over_state = _append_draft_slot(dcp_over_state, np_t, act1, step_index=step_i)
+                cur_rep = set(rep_over_state[0][0].tolist())
+                cur_dcp = set(dcp_over_state[0][0].tolist())
+                evicted_rep = prev_rep - cur_rep
+                evicted_dcp = prev_dcp - cur_dcp
+                assert len(cur_rep) == INDEX_TOPK and len(cur_dcp) == INDEX_TOPK
+                assert new_pos in cur_rep and new_pos in cur_dcp
+                assert len(evicted_rep) == 1 and len(evicted_dcp) == 1
+                if step_i == 1:
+                    # Step 1 evicts column 2047 -> MUST be the exact same unique cutoff key!
+                    assert evicted_dcp == evicted_rep == {expected_cutoff_key}, (
+                        f"step=1 rank={rank} evicted_dcp={evicted_dcp} vs evicted_rep={evicted_rep}"
+                    )
+                    assert cur_dcp == cur_rep
+                # Verify 4-rank disjoint physical filtering across all 4 ranks sums to exact 2,048!
+                f_phys = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+                f_len = torch.zeros((1,), dtype=torch.int32, device=device)
+                dcp_filter_global_topk_op(
+                    dcp_over_state[0],
+                    torch.tensor([new_pos], dtype=torch.int64, device=device),
+                    torch.tensor([0], dtype=torch.int32, device=device),
+                    over_pt_ext,
+                    dcp_ctx.rank_tensor,
+                    f_phys,
+                    f_len,
+                    DCP_DEGREE,
+                )
+                torch.cuda.synchronize()
+                local_cnt = int(f_len[0].item())
+                # Map rank-local physical slots back to global logical positions and gather across ranks
+                inv_dcp_page = {int(dcp_perm[s].item()): s for s in range(vis_dcp_pages + 1)}
+                local_globals = [
+                    ((inv_dcp_page[slot // PAGE_RECORDS] * PAGE_RECORDS + (slot % PAGE_RECORDS)) * DCP_DEGREE + rank)
+                    for slot in f_phys[0, :local_cnt].tolist()
+                ]
+                gathered_lists = [None for _ in range(DCP_DEGREE)]
+                dist.all_gather_object(gathered_lists, local_globals)
+                flat_union = [g for part in gathered_lists for g in part]
+                assert len(flat_union) == INDEX_TOPK
+                assert set(flat_union) == cur_dcp
             dcp_clean = True
         finally:
             if dcp_clean and dcp_ctx is not None:
