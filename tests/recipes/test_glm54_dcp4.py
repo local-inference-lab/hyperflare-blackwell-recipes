@@ -40,7 +40,6 @@ from hyperflare_recipes.recipes.glm54.dcp import (
     DCP_SWA_EXTRA_WIDTH,
     Glm54DcpHeadExchange,
     PreparedGlm54DcpReconstruct,
-    _dcp_lse_rs_op,
     _dcp_q_ag_op,
     _dcp_reconstruct_slab_op,
     _repack_dcp_index_pages_op,
@@ -112,6 +111,19 @@ def test_glm54_dcp4_cli_and_topology_validation():
                 world_size=8,
                 gpus=tuple(_gpu_stub((12, 0), i) for i in range(8)),
             )
+        )
+    with pytest.raises(UsageError, match="SM103"):
+        params.validate(
+            ParameterContext(
+                recipe=RECIPE,
+                world_size=4,
+                gpus=tuple(_gpu_stub((10, 3), i) for i in range(4)),
+            )
+        )
+    with pytest.raises(ValueError, match="SM103"):
+        validate_dcp_topology(
+            world_size=4,
+            gpus=tuple(_gpu_stub((10, 3), i) for i in range(4)),
         )
     with pytest.raises(UsageError, match="SM121"):
         params.validate(
@@ -567,7 +579,8 @@ def test_glm54_dcp4_fake_tensor_meta_ops():
         p_out = torch.empty((8, 64, 512), dtype=torch.bfloat16, device="meta")
         p_lse = torch.empty((8, 64), dtype=torch.float32, device="meta")
         out_att = torch.empty((8, 16, 512), dtype=torch.bfloat16, device="meta")
-        _dcp_lse_rs_op(p_out, p_lse, out_att, 1, False)
+        from hyperflare_recipes.components.head_exchange import _lse_reduce_scatter
+        _lse_reduce_scatter(p_out, p_lse, out_att, 1)
 
         cache_lat = torch.empty((4, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device="meta")
         dst_lat = torch.empty((4, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device="meta")
@@ -575,6 +588,357 @@ def test_glm54_dcp4_fake_tensor_meta_ops():
         _dcp_reconstruct_slab_op(
             cache_lat, bt[:1], dst_lat, start_sp, end_sp, [cache_lat], 1, PAGE_RECORDS * LATENT_RECORD_BYTES, LATENT_RECORD_BYTES
         )
+
+
+def test_glm54_dcp4_real_decode_stack_and_cycle1_construction(monkeypatch):
+    """B1 regression: ordinary and speculative DCP decode stacks construct without PreparedSwaSlotBuilder."""
+    import hyperflare_recipes.recipes.glm54.mla as mla_mod
+    import hyperflare_recipes.recipes.glm54.stack as stack_mod
+    from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
+    from hyperflare_recipes.recipes.glm54.batch import DecoderMetadata
+    from hyperflare_recipes.recipes.glm54.model import Glm54Config, Glm54TextConfig
+    from hyperflare_recipes.recipes.glm54.stack import DecoderScratch, PreparedGlm54Stack
+    TensorParallelShard = stack_mod.TensorParallelShard
+
+    # Ensure PreparedSwaSlotBuilder is NEVER invoked on DCP decode (would reject width 32 < 128).
+    def _forbid_swa_builder(*args, **kwargs):
+        raise AssertionError("PreparedSwaSlotBuilder must not be constructed on DCP decode")
+
+    monkeypatch.setattr(stack_mod, "PreparedSwaSlotBuilder", _forbid_swa_builder)
+    monkeypatch.setattr(mla_mod, "PreparedSwaSlotBuilder", _forbid_swa_builder)
+
+    # Tiny 2-layer looped config: layer 0 dense, layer 1 in loop [1, 2) with cycle-1 SWA!
+    tc = Glm54TextConfig(
+        num_hidden_layers=2,
+        first_k_dense_replace=2,
+        loop_prelude_layers=1,
+        loop_layers=1,
+        loop_coda_layers=0,
+        loop_cycles=2,
+        loop_swa_window=128,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=2048,
+        indexer_types=("full", "full"),
+        layer_types=("indexed_attention", "indexed_attention"),
+        mlp_layer_types=("dense", "dense"),
+    )
+    cfg = Glm54Config(text_config=tc)
+
+    class _DummyOp:
+        def functional(self, *args, **kwargs):
+            return self
+
+    class _DummyLayer:
+        def __init__(self, *args, **kwargs):
+            assert kwargs.get("swa_slot_builder") is None
+            self.attention = SimpleNamespace(swa_slot_builder=None)
+
+        def prepare_cycle1(self, *args, **kwargs):
+            assert kwargs.get("swa_slot_builder") is None
+            return _DummyLayer()
+
+        def functional(self, *args, **kwargs):
+            return self
+
+    class _DummyGate:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *args, **kwargs):
+            return self
+
+    monkeypatch.setattr(stack_mod, "PreparedGlm54DecoderLayer", _DummyLayer)
+    monkeypatch.setattr(stack_mod, "PreparedLoopDampGate", _DummyGate)
+    monkeypatch.setattr(stack_mod, "PreparedEmbedding", lambda *a, **kw: _DummyOp())
+    monkeypatch.setattr(stack_mod, "PreparedVocabularyProjection", lambda *a, **kw: _DummyOp())
+    monkeypatch.setattr(stack_mod, "_warmup_ring_swa_staging", lambda *a, **kw: None)
+
+    head_ex = SimpleNamespace(declare_rows=lambda *a, **kw: None)
+    dcp = SimpleNamespace(
+        dcp_size=4,
+        rank=1,
+        rank_tensor=torch.tensor([1], dtype=torch.int64),
+        max_superpages=4,
+        head_exchange=head_ex,
+        kv_reconstruct=SimpleNamespace(declare=lambda *a, **kw: None),
+        coordinator=None,
+        examples={},
+    )
+    weights = SimpleNamespace(
+        config=cfg,
+        shard=SimpleNamespace(world_size=4, rank=1),
+        embedding=torch.zeros((16, 6144), dtype=torch.bfloat16),
+        host_embedding=None,
+        norm=torch.ones((6144,), dtype=torch.bfloat16),
+        head=torch.zeros((16, 6144), dtype=torch.bfloat16),
+        layers=[SimpleNamespace(mlp=SimpleNamespace()) for _ in range(2)],
+        loop_gates=[SimpleNamespace(weight=torch.zeros((6144,), dtype=torch.bfloat16), bias=torch.zeros((6144,), dtype=torch.bfloat16)) for _ in range(2)],
+        tiered_moe=None,
+        tree=SimpleNamespace(
+            model=SimpleNamespace(
+                language_model=SimpleNamespace(
+                    norm=SimpleNamespace(weight=None),
+                    layers=[SimpleNamespace(), SimpleNamespace()],
+                )
+            )
+        ),
+    )
+    loop_state = SimpleNamespace(ring_capacity=128, window_tokens=128, cache=torch.zeros((1, 128, 656), dtype=torch.uint8))
+    state = SimpleNamespace(
+        layers=[
+            SimpleNamespace(loop=None),
+            SimpleNamespace(loop=loop_state),
+        ],
+        paged_swa=False,
+        loop_start=1,
+        loop_end=2,
+    )
+
+    for record_swa, verif_w in ((False, 1), (True, 6)):
+        rows = 2 * verif_w
+        scratch = DecoderScratch.allocate(
+            rows,
+            4,
+            "decode",
+            torch.device("cpu"),
+            shard=TensorParallelShard(1, 4),
+            sample_rows=rows,
+            page_tokens=256,
+            loop_swa_window=128,
+            dcp_size=4,
+        )
+        assert scratch.mla.swa_selected_indices is not None
+        assert scratch.mla.swa_selected_indices.shape == (rows, 32)
+        metadata = DecoderMetadata.allocate(
+            rows,
+            2,
+            4,
+            torch.device("cpu"),
+            samples=rows,
+        )
+        stack = PreparedGlm54Stack(
+            weights,
+            scratch,
+            state,
+            metadata,
+            mode="decode",
+            session=None,
+            name=f"test_dcp_decode_w{verif_w}",
+            workspace=None,
+            page_tokens=256,
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            record_swa=record_swa,
+            verification_width=verif_w,
+            dcp=dcp,
+        )
+        assert stack.swa_slot_builder is None
+        stack.functional(session=None)
+        assert stack._functional is True
+
+    # Also verify PreparedGlm54MLA._init_attention(dual_bank=True) skips PreparedSwaSlotBuilder on DCP decode.
+    monkeypatch.setattr(mla_mod, "PreparedSparseMLA", lambda *a, **kw: _DummyOp())
+    mla_obj = object.__new__(mla_mod.PreparedGlm54MLA)
+    mla_obj.dcp = dcp
+    mla_obj.mode = "decode"
+    mla_obj.device = torch.device("cpu")
+    mla_obj.page_tokens = 256
+    mla_obj.blocks_per_page = 1
+    mla_obj.rows = 4
+    mla_obj.heads = 16
+    mla_obj.module = SimpleNamespace(scaling=0.1)
+    mla_obj.max_cache_pages = 4
+    mla_obj.dcp_size = 4
+    mla_obj._extra_page_size = 128
+    scratch_dec = DecoderScratch.allocate(
+        4, 4, "decode", torch.device("cpu"),
+        shard=TensorParallelShard(1, 4), sample_rows=4, page_tokens=256, loop_swa_window=128, dcp_size=4,
+    )
+    meta_dec = DecoderMetadata.allocate(4, 2, 4, torch.device("cpu"), samples=4)
+    layer_state = SimpleNamespace(
+        cache=torch.zeros((4, 64, 656), dtype=torch.uint8),
+        loop=loop_state,
+    )
+    attn_op, swa_builder = mla_obj._init_attention(
+        scratch=scratch_dec.mla,
+        state=layer_state,
+        metadata=meta_dec.indexed,
+        session=None,
+        name="cycle1_test",
+        workspace=None,
+        dual_bank=True,
+        swa_slot_builder=None,
+        max_cache_pages=4,
+    )
+    assert attn_op is not None
+    assert swa_builder is None
+    assert PreparedSwaSlotBuilder is not None  # sanity import kept
+
+
+def test_glm54_dcp4_mtp_index_share_2048_saturation_boundary():
+    """B2 regression: multi-step MTP IndexShare stays strictly capped at 2,048 across all 4 ranks."""
+    from hyperflare_recipes.recipes.glm54.speculative import _append_draft_slot
+
+    # Start at pos=2046 (2047 visible tokens: 0..2046), then draft 5 steps: 2047, 2048, 2049, 2050, 2051.
+    # Replicated DCP=1 uses physical slots equal to logical positions (identity page table).
+    initial_global = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32)
+    initial_global[0, :2047] = torch.arange(2047, dtype=torch.int32)
+    initial_len = torch.tensor([2047], dtype=torch.int32)
+
+    dcp1_topk = (initial_global.clone(), initial_len.clone())
+    dcp4_global = (initial_global.clone(), initial_len.clone())
+    active = torch.tensor([True])
+
+    for step_i in range(1, 6):
+        new_pos = 2046 + step_i  # 2047, 2048, 2049, 2050, 2051
+        new_t = torch.tensor([new_pos], dtype=torch.int64)
+        dcp1_topk = _append_draft_slot(dcp1_topk, new_t, active, step_index=step_i)
+        dcp4_global = _append_draft_slot(dcp4_global, new_t, active, step_index=step_i)
+
+        # Every rank filters dcp4_global[0] by (p % 4 == rank) & (0 <= p <= new_pos).
+        g_idx, g_len = dcp4_global
+        assert int(g_len[0].item()) == INDEX_TOPK
+        union_across_ranks: set[int] = set()
+        total_rank_count = 0
+        for r in range(DCP_DEGREE):
+            row = g_idx[0]
+            owned = row[(row >= 0) & (row <= new_pos) & ((row % DCP_DEGREE) == r)].tolist()
+            total_rank_count += len(owned)
+            union_across_ranks.update(owned)
+
+        dcp1_set = set(dcp1_topk[0][0, : int(dcp1_topk[1][0].item())].tolist())
+        assert total_rank_count == INDEX_TOPK, (
+            f"step={step_i} pos={new_pos}: DCP=4 attended {total_rank_count} records, expected {INDEX_TOPK}"
+        )
+        assert union_across_ranks == dcp1_set, (
+            f"step={step_i} pos={new_pos}: DCP=4 union diverged from DCP=1 IndexShare"
+        )
+
+
+def test_glm54_dcp4_release_declaration_examples():
+    """SF1 regression: Glm54DcpContext.release_declaration_examples drops cached tensors."""
+    from hyperflare_recipes.recipes.glm54.dcp import Glm54DcpContext
+
+    ctx = Glm54DcpContext(
+        dcp_size=4,
+        rank=0,
+        rank_tensor=torch.tensor([0], dtype=torch.int64),
+        max_superpages=4,
+        head_exchange=None,
+        topk_owner=None,
+        topk_allgather=None,
+        kv_reconstruct_runtime=None,
+        kv_reconstruct=None,
+        identity_page_table=torch.arange(16, dtype=torch.int32).view(1, 16),
+        coordinator=None,
+        examples={"a": torch.zeros((1024,), dtype=torch.uint8)},
+    )
+    assert len(ctx.examples) == 1
+    ctx.release_declaration_examples()
+    assert len(ctx.examples) == 0
+
+
+def test_glm54_dcp4_mtp_scratch_none_forwards_dcp_size(monkeypatch):
+    """SF2 regression: PreparedGlm54MTP(..., dcp=ctx, scratch=None) passes dcp_size=4 to MTPScratch.allocate."""
+    import hyperflare_recipes.recipes.glm54.mtp as mtp_mod
+    from hyperflare_recipes.recipes.glm54.model import Glm54Config, Glm54TextConfig
+    from hyperflare_recipes.recipes.glm54.mtp import DraftMetadata, MTPScratch, PreparedGlm54MTP
+
+    seen_dcp_sizes: list[int] = []
+    real_alloc = MTPScratch.allocate
+
+    def _spy_alloc(*args, **kwargs):
+        seen_dcp_sizes.append(int(kwargs.get("dcp_size", 1)))
+        return real_alloc(*args, **kwargs)
+
+    monkeypatch.setattr(MTPScratch, "allocate", classmethod(lambda cls, *a, **kw: _spy_alloc(*a, **kw)))
+    monkeypatch.setattr(mtp_mod, "PreparedEmbedding", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(mtp_mod, "prepare_projection", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(mtp_mod, "PreparedGlm54MLA", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+
+    tc = Glm54TextConfig(num_hidden_layers=4, first_k_dense_replace=3, loop_prelude_layers=1, loop_layers=2, loop_coda_layers=1, loop_cycles=2, indexer_types=("full", "shared", "full", "shared"), layer_types=("indexed_attention",) * 4, mlp_layer_types=("dense", "dense", "dense", "sparse"))
+    cfg = Glm54Config(text_config=tc)
+    dev = torch.device("cpu")
+    meta = DraftMetadata(2, 2, 4, dev, page_tokens=256)
+    dcp = SimpleNamespace(dcp_size=4, rank=0, rank_tensor=torch.tensor([0], dtype=torch.int64))
+    weights = SimpleNamespace(
+        config=cfg,
+        shard=SimpleNamespace(world_size=4, rank=0),
+        embedding=torch.zeros((16, 6144), dtype=torch.bfloat16),
+        host_embedding=None,
+        head=torch.zeros((16, 6144), dtype=torch.bfloat16),
+        mtp=SimpleNamespace(
+            tensors={
+                "enorm": torch.ones((6144,), dtype=torch.bfloat16),
+                "hnorm": torch.ones((6144,), dtype=torch.bfloat16),
+                "input_layernorm": torch.ones((6144,), dtype=torch.bfloat16),
+                "eh_proj": torch.zeros((6144, 12288), dtype=torch.bfloat16),
+            },
+            attention=SimpleNamespace(),
+            mlp=SimpleNamespace(),
+            draft_head=None,
+        ),
+    )
+    mtp_obj = PreparedGlm54MTP(
+        weights,
+        SimpleNamespace(),
+        meta,
+        mode="decode",
+        session=None,
+        name="mtp_dcp4_test",
+        workspace=None,
+        page_tokens=256,
+        scratch=None,
+        cache_only=True,
+        dcp=dcp,
+    )
+    assert seen_dcp_sizes == [4]
+    assert mtp_obj.scratch is not None
+    assert mtp_obj.scratch.attention.dcp_q_all is not None
+    assert mtp_obj.scratch.attention.dcp_attended_all is not None
+    assert mtp_obj.scratch.attention.dcp_lse_all is not None
+    assert mtp_obj.scratch.attention.index is not None
+    assert mtp_obj.scratch.attention.index.page_table.shape[1] == 4  # 1 block/superpage, NOT 4*4=16
+
+
+def test_glm54_dcp4_bound_mla_fails_before_cache_write():
+    """SF5 regression: bound (non-functional) DCP decode MLA fails closed before mutating cache."""
+    from hyperflare_recipes.recipes.glm54.batch import IndexMetadata
+    from hyperflare_recipes.recipes.glm54.mla import PreparedGlm54MLA
+
+    writer_called = False
+
+    def _boom_writer(*args, **kwargs):
+        nonlocal writer_called
+        writer_called = True
+
+    mla = object.__new__(PreparedGlm54MLA)
+    mla.cache_only = False
+    mla.dual_bank = False
+    mla._functional = False
+    mla.dcp = SimpleNamespace(dcp_size=4)
+    mla.mode = "decode"
+    mla.writer = _boom_writer
+    mla.state = SimpleNamespace(cache=torch.full((2, 64, 656), 0x33, dtype=torch.uint8))
+    before = mla.state.cache.clone()
+
+    meta = IndexMetadata.allocate(1, 1, 2, torch.device("cpu"))
+    with pytest.raises(RuntimeError, match=r"functional\(\)"):
+        mla.forward(torch.zeros((1, 6144), dtype=torch.bfloat16), meta)
+    assert not writer_called
+    assert torch.equal(mla.state.cache, before)
+
+
+def test_glm54_dcp4_identity_payload_preserves_default_off():
+    """Nit 2 regression: tuning/server identity payload omits 'dcp' when dcp=False."""
+    import inspect
+    from hyperflare_recipes.recipes.glm54 import bootstrap as glm54_boot
+
+    src = inspect.getsource(glm54_boot)
+    assert '**({"dcp": True} if config.dcp else {})' in src
+    assert '"dcp": config.dcp' not in src
 
 
 # ---------------------------------------------------------------------------
@@ -741,8 +1105,8 @@ def test_glm54_dcp4_filter_topk_and_index_repack_cuda_graph():
     assert out_l[3].item() == 0
     assert (out_p[3] == -1).all()
 
-    # Test 132B planar FP8 index repack bit-exactness across end_sp in {0, 1, 2}.
-    max_sp = 2
+    # Test 132B planar FP8 index repack bit-exactness across end_sp in {0, 16, 300} (> _REPACK_MAX_CTAS=256).
+    max_sp = 300
     page_bytes_idx = PAGE_RECORDS * INDEX_RECORD_BYTES
     raw = torch.randint(
         0, 256, (max_sp * DCP_DEGREE * page_bytes_idx,), dtype=torch.uint8, device=device
@@ -754,25 +1118,32 @@ def test_glm54_dcp4_filter_topk_and_index_repack_cuda_graph():
     # end_sp == 0 executes 0 writes.
     assert (dst == 0xAB).all()
 
-    end_sp.fill_(2)
-    _repack_dcp_index_pages_op(raw, dst, end_sp, max_sp, 4)
-    torch.cuda.synchronize()
-    raw_cpu = raw.cpu().view(max_sp, DCP_DEGREE, page_bytes_idx)
-    dst_cpu = dst.cpu().view(max_sp * DCP_DEGREE, page_bytes_idx)
-    for sp in range(max_sp):
-        for r in range(DCP_DEGREE):
-            for k in range(PAGE_RECORDS):
-                g_tok = k * DCP_DEGREE + r
-                g_page = sp * DCP_DEGREE + (g_tok // PAGE_RECORDS)
-                g_off = g_tok % PAGE_RECORDS
-                assert torch.equal(
-                    dst_cpu[g_page, g_off * 128 : (g_off + 1) * 128],
-                    raw_cpu[sp, r, k * 128 : (k + 1) * 128],
-                )
-                assert torch.equal(
-                    dst_cpu[g_page, 8192 + g_off * 4 : 8192 + (g_off + 1) * 4],
-                    raw_cpu[sp, r, 8192 + k * 4 : 8192 + (k + 1) * 4],
-                )
+    for active_sp in (16, 300):
+        dst.fill_(0xAB)
+        end_sp.fill_(active_sp)
+        _repack_dcp_index_pages_op(raw, dst, end_sp, max_sp, 4)
+        torch.cuda.synchronize()
+        raw_cpu = raw.cpu().view(max_sp, DCP_DEGREE, page_bytes_idx)
+        dst_cpu = dst.cpu().view(max_sp * DCP_DEGREE, page_bytes_idx)
+        # Verify complete active prefix on boundary and strided superpages (including > 256!)
+        check_sps = (0, 1, active_sp - 1) if active_sp <= 16 else (0, 1, 255, 256, active_sp - 1)
+        for sp in check_sps:
+            for r in range(DCP_DEGREE):
+                for k in range(PAGE_RECORDS):
+                    g_tok = k * DCP_DEGREE + r
+                    g_page = sp * DCP_DEGREE + (g_tok // PAGE_RECORDS)
+                    g_off = g_tok % PAGE_RECORDS
+                    assert torch.equal(
+                        dst_cpu[g_page, g_off * 128 : (g_off + 1) * 128],
+                        raw_cpu[sp, r, k * 128 : (k + 1) * 128],
+                    )
+                    assert torch.equal(
+                        dst_cpu[g_page, 8192 + g_off * 4 : 8192 + (g_off + 1) * 4],
+                        raw_cpu[sp, r, 8192 + k * 4 : 8192 + (k + 1) * 4],
+                    )
+        # Untouched suffix [active_sp * 4 :] remains 0xAB.
+        if active_sp < max_sp:
+            assert (dst_cpu[active_sp * DCP_DEGREE :] == 0xAB).all()
 
 
 # ---------------------------------------------------------------------------
@@ -804,6 +1175,7 @@ def _dcp4_4gpu_worker() -> None:
     coordinator = CollectivePreparation(group)
     head_ex = None
     recon_rt = None
+    clean_exit = False
     try:
         # 1. PreparedGlm54DcpReconstruct (session-declared) + CUDA graph + SM-40 parity.
         max_sp = 4
@@ -841,7 +1213,7 @@ def _dcp4_4gpu_worker() -> None:
         state_slots = torch.tensor([0], dtype=torch.int64, device=device)
 
         torch.manual_seed(9999)
-        q_full = torch.randn((rows, 64, 576), dtype=torch.bfloat16, device=device) * 0.3
+        q_full = torch.randn((rows, 64, 576), dtype=torch.bfloat16, device=device) * 0.25
         q_local = q_full[:, rank * 16 : (rank + 1) * 16, :].contiguous()
 
         g_vis = (q_pos + 1).clamp_min(0).to(torch.int32)
@@ -973,19 +1345,158 @@ def _dcp4_4gpu_worker() -> None:
                 dcp_attn.functional(session=session)
                 declared_pairs.append((dual, ref_attn, dcp_attn))
 
+            # Declare Section C (multi-step MTP IndexShare saturation boundary at rows=1) in the same session.
+            mtp_kv_tokens = 2056
+            mtp_sp = (mtp_kv_tokens + DCP_PAGE_TOKENS - 1) // DCP_PAGE_TOKENS
+            mtp_global_kv = torch.zeros(
+                (mtp_sp * DCP_DEGREE, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device=device
+            )
+            mtp_local_kv = torch.zeros(
+                (mtp_sp, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device=device
+            )
+            torch.manual_seed(99)
+            mtp_lat_all = torch.randn((mtp_kv_tokens, 512), dtype=torch.bfloat16, device=device) * 0.25
+            mtp_kpe_all = torch.randn((mtp_kv_tokens, 64), dtype=torch.bfloat16, device=device) * 0.25
+            mtp_pos_all = torch.arange(mtp_kv_tokens, dtype=torch.int64, device=device)
+            mtp_bt_l = torch.arange(mtp_sp, dtype=torch.int32, device=device).view(1, -1)
+            mtp_req_all = torch.zeros((mtp_kv_tokens,), dtype=torch.int32, device=device)
+            mtp_l_slots = compute_dcp_token_slots(
+                mtp_pos_all, mtp_bt_l, mtp_req_all, dcp_rank=rank, dcp_size=DCP_DEGREE, page_tokens=DCP_PAGE_TOKENS
+            )
+            mtp_q_full = torch.randn((1, 64, 576), dtype=torch.bfloat16, device=device) * 0.25
+            mtp_q_local = mtp_q_full[:, rank * 16 : (rank + 1) * 16, :].contiguous()
+            mtp_g_sel = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            mtp_g_sel[0, :2047] = torch.arange(2047, dtype=torch.int32, device=device)
+            mtp_g_len = torch.tensor([2047], dtype=torch.int32, device=device)
+            mtp_g_vis = torch.tensor([2047], dtype=torch.int32, device=device)
+            mtp_l_sel = torch.full((1, INDEX_TOPK), -1, dtype=torch.int32, device=device)
+            mtp_l_len = torch.zeros((1,), dtype=torch.int32, device=device)
+            mtp_l_vis = torch.tensor([512], dtype=torch.int32, device=device)
+            mtp_ref_out = torch.empty((1, 16, 512), dtype=torch.bfloat16, device=device)
+            mtp_dcp_out = torch.empty((1, 64, 512), dtype=torch.bfloat16, device=device)
+            mtp_dcp_lse = torch.empty((1, 64), dtype=torch.float32, device=device)
+
+            mtp_writer_g = PreparedGlmNsaLatentCacheWriter(
+                mtp_lat_all, mtp_kpe_all, mtp_global_kv, mtp_pos_all, session=session, name="mtp_w_g"
+            )
+            mtp_writer_g.functional(session=session)
+            mtp_writer_l = PreparedGlmNsaLatentCacheWriter(
+                mtp_lat_all, mtp_kpe_all, mtp_local_kv, mtp_l_slots, session=session, name="mtp_w_l"
+            )
+            mtp_writer_l.functional(session=session)
+            head_ex.declare_rows(1, session=session, coordinator=coordinator, natural_log=False)
+            mtp_ref_attn = PreparedSparseMLA(
+                mtp_q_local,
+                mtp_global_kv,
+                mtp_g_sel,
+                mtp_g_vis,
+                mtp_g_len,
+                mtp_ref_out,
+                caps=sparse_mla.Caps(
+                    device=device,
+                    num_q_heads=16,
+                    max_q_rows=1,
+                    max_width=INDEX_TOPK,
+                    softmax_scale=scale,
+                    max_batch=1,
+                    max_kv_rows=mtp_sp * DCP_DEGREE * PAGE_RECORDS,
+                    kv_dtype=torch.uint8,
+                    head_dim=576,
+                    v_head_dim=512,
+                    page_size=PAGE_RECORDS,
+                    model_type=sparse_mla.ModelType.GLM_NSA,
+                    cache_record_bytes=LATENT_RECORD_BYTES,
+                    has_extra_cache=False,
+                    return_lse=False,
+                    mode="decode",
+                ),
+                session=session,
+                name="mtp_ref_attn",
+                workspace=arena,
+            )
+            mtp_ref_attn.functional(session=session)
+            mtp_dcp_attn = PreparedSparseMLA(
+                mtp_q_full,
+                mtp_local_kv,
+                mtp_l_sel,
+                mtp_l_vis,
+                mtp_l_len,
+                mtp_dcp_out,
+                caps=sparse_mla.Caps(
+                    device=device,
+                    num_q_heads=64,
+                    max_q_rows=1,
+                    max_width=INDEX_TOPK,
+                    softmax_scale=scale,
+                    max_batch=1,
+                    max_kv_rows=mtp_sp * PAGE_RECORDS,
+                    kv_dtype=torch.uint8,
+                    head_dim=576,
+                    v_head_dim=512,
+                    page_size=PAGE_RECORDS,
+                    model_type=sparse_mla.ModelType.GLM_NSA,
+                    cache_record_bytes=LATENT_RECORD_BYTES,
+                    has_extra_cache=False,
+                    return_lse=True,
+                    mode="decode",
+                ),
+                session=session,
+                name="mtp_dcp_attn",
+                workspace=arena,
+                lse=mtp_dcp_lse,
+            )
+            mtp_dcp_attn.functional(session=session)
+
             session.tune()
 
             # A. Reconstruct bit-exactness across end_sp in {0, 3}, CUDA graph, AND SM-40.
-            lat_local = torch.empty((max_sp, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device=device)
-            idx_local = torch.empty((max_sp, PAGE_RECORDS, INDEX_RECORD_BYTES), dtype=torch.uint8, device=device)
-            idx_local_flat = idx_local.view(max_sp, PAGE_RECORDS * INDEX_RECORD_BYTES)
-            for sp in range(max_sp):
-                for k in range(PAGE_RECORDS):
-                    g_tok = sp * DCP_PAGE_TOKENS + k * DCP_DEGREE + rank
-                    lat_local[sp, k].fill_((g_tok * 3 + 7) & 0xFF)
-                    idx_local_flat[sp, k * 128 : (k + 1) * 128].fill_((g_tok * 5 + 11) & 0xFF)
-                    idx_local_flat[sp, 8192 + k * 4 : 8192 + (k + 1) * 4].fill_((g_tok * 7 + 13) & 0xFF)
+            # SF3: Generate deterministic data varying by physical page, record, rank, AND byte offset
+            # (non-periodic mod 256) and compare the COMPLETE reconstructed prefix + untouched suffix.
+            lat_byte_offs = torch.arange(LATENT_RECORD_BYTES, dtype=torch.int32)
+            idx_data_offs = torch.arange(128, dtype=torch.int32)
+            idx_scale_offs = torch.arange(4, dtype=torch.int32)
+
+            def _make_rank_pages(r_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+                lat_r = torch.empty((max_sp, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8)
+                idx_r = torch.empty((max_sp, PAGE_RECORDS * INDEX_RECORD_BYTES), dtype=torch.uint8)
+                for sp in range(max_sp):
+                    for k in range(PAGE_RECORDS):
+                        base = sp * 997 + k * 37 + r_id * 131
+                        lat_r[sp, k] = ((base + lat_byte_offs * 13) % 251).to(torch.uint8)
+                        idx_r[sp, k * 128 : (k + 1) * 128] = (
+                            (base * 3 + idx_data_offs * 17 + 7) % 241
+                        ).to(torch.uint8)
+                        idx_r[sp, 8192 + k * 4 : 8192 + (k + 1) * 4] = (
+                            (base * 5 + idx_scale_offs * 29 + 19) % 239
+                        ).to(torch.uint8)
+                return lat_r, idx_r
+
+            lat_local_cpu, idx_local_cpu = _make_rank_pages(rank)
+            lat_local = lat_local_cpu.to(device)
+            idx_local = idx_local_cpu.view(max_sp, PAGE_RECORDS, INDEX_RECORD_BYTES).to(device)
+
             pt = torch.tensor([[2, 0, 3, 1]], dtype=torch.int32, device=device)
+            pt_list = pt[0].cpu().tolist()
+            # Build complete expected prefix for logical_sp in 0..2 from all 4 ranks.
+            all_lat_ref = [_make_rank_pages(r_id)[0] for r_id in range(DCP_DEGREE)]
+            all_idx_ref = [_make_rank_pages(r_id)[1] for r_id in range(DCP_DEGREE)]
+            expected_lat = torch.empty((3 * DCP_DEGREE, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8)
+            expected_idx = torch.empty((3 * DCP_DEGREE, PAGE_RECORDS * INDEX_RECORD_BYTES), dtype=torch.uint8)
+            for logical_sp in range(3):
+                phys_sp = pt_list[logical_sp]
+                for g_off in range(DCP_PAGE_TOKENS):
+                    r_owner = g_off % DCP_DEGREE
+                    k_local = g_off // DCP_DEGREE
+                    g_page = logical_sp * DCP_DEGREE + (g_off // PAGE_RECORDS)
+                    p_off = g_off % PAGE_RECORDS
+                    expected_lat[g_page, p_off] = all_lat_ref[r_owner][phys_sp, k_local]
+                    expected_idx[g_page, p_off * 128 : (p_off + 1) * 128] = all_idx_ref[r_owner][
+                        phys_sp, k_local * 128 : (k_local + 1) * 128
+                    ]
+                    expected_idx[g_page, 8192 + p_off * 4 : 8192 + (p_off + 1) * 4] = all_idx_ref[r_owner][
+                        phys_sp, 8192 + k_local * 4 : 8192 + (k_local + 1) * 4
+                    ]
+
             end_sp = torch.tensor([0], dtype=torch.int32, device=device)
             dst_lat = torch.full(
                 (max_sp * DCP_DEGREE, PAGE_RECORDS, LATENT_RECORD_BYTES),
@@ -1023,20 +1534,14 @@ def _dcp4_4gpu_worker() -> None:
                     end_sp.fill_(3)
                     recon_graph.replay()
                     torch.cuda.synchronize()
-                pt_list = pt[0].cpu().tolist()
                 dst_lat_cpu = dst_lat.cpu()
                 dst_idx_cpu = dst_idx.cpu().view(max_sp * DCP_DEGREE, PAGE_RECORDS * INDEX_RECORD_BYTES)
-                for logical_sp in range(3):
-                    phys_sp = pt_list[logical_sp]
-                    for g_off in range(DCP_PAGE_TOKENS):
-                        r_owner = g_off % DCP_DEGREE
-                        k_local = g_off // DCP_DEGREE
-                        g_tok = phys_sp * DCP_PAGE_TOKENS + k_local * DCP_DEGREE + r_owner
-                        g_page = logical_sp * DCP_DEGREE + (g_off // PAGE_RECORDS)
-                        p_off = g_off % PAGE_RECORDS
-                        assert int(dst_lat_cpu[g_page, p_off, 0].item()) == ((g_tok * 3 + 7) & 0xFF)
-                        assert int(dst_idx_cpu[g_page, p_off * 128].item()) == ((g_tok * 5 + 11) & 0xFF)
-                        assert int(dst_idx_cpu[g_page, 8192 + p_off * 4].item()) == ((g_tok * 7 + 13) & 0xFF)
+                # Compare COMPLETE prefix across every page, record, and byte offset.
+                assert torch.equal(dst_lat_cpu[: 3 * DCP_DEGREE], expected_lat)
+                assert torch.equal(dst_idx_cpu[: 3 * DCP_DEGREE], expected_idx)
+                # Verify untouched suffix [3 * DCP_DEGREE :] remains poisoned.
+                assert (dst_lat_cpu[3 * DCP_DEGREE :] == 0x5A).all()
+                assert (dst_idx_cpu[3 * DCP_DEGREE :] == 0x3C).all()
 
             # B. Populate KV caches and test single-bank & dual-bank attention parity
             #    across full SM, SM-40, edge-case q_pos in {0, 1, 2, -1}, AND captured CUDA graph!
@@ -1102,14 +1607,62 @@ def _dcp4_4gpu_worker() -> None:
                     a = ref_res[active_row].float().reshape(-1)
                     b = out_graph[active_row].float().reshape(-1)
                     cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
+                    max_diff = float((a - b).abs().max().item())
                     assert cos >= 0.99999, f"graph rank={rank} dual={dual} row={active_row} cos={cos}"
+                    assert max_diff < 1e-2, f"graph rank={rank} dual={dual} row={active_row} max_diff={max_diff}"
                 assert torch.all(out_graph[3] == 0.0)
+
+            # C. Multi-step MTP IndexShare 4-GPU parity at the 2,048 saturation boundary
+            #    (pos = 2046 -> 2047 -> 2048 -> 2049): verify exact 2,048 global key union
+            #    AND matching 4-GPU SparseMLA + Glm54DcpHeadExchange draft attention outputs.
+            from hyperflare_recipes.recipes.glm54.speculative import _append_draft_slot
+
+            mtp_writer_g(mtp_lat_all, mtp_kpe_all, mtp_pos_all, cache=mtp_global_kv)
+            mtp_writer_l(mtp_lat_all, mtp_kpe_all, mtp_l_slots, cache=mtp_local_kv)
+            dcp1_state = (mtp_g_sel.clone(), mtp_g_len.clone())
+            dcp4_state = (mtp_g_sel.clone(), mtp_g_len.clone())
+            mtp_active = torch.tensor([True], device=device)
+            mtp_req0 = torch.tensor([0], dtype=torch.int32, device=device)
+            mtp_rank_t = torch.tensor([rank], dtype=torch.int64, device=device)
+
+            for step_i in range(1, 4):
+                new_pos = 2046 + step_i
+                new_pos_t = torch.tensor([new_pos], dtype=torch.int64, device=device)
+                dcp1_state = _append_draft_slot(dcp1_state, new_pos_t, mtp_active, step_index=step_i)
+                dcp4_state = _append_draft_slot(dcp4_state, new_pos_t, mtp_active, step_index=step_i)
+
+                dcp_filter_global_topk_op(
+                    dcp4_state[0], new_pos_t, mtp_req0, mtp_bt_l, mtp_rank_t, mtp_l_sel, mtp_l_len, DCP_DEGREE
+                )
+                torch.cuda.synchronize()
+                tot_len = mtp_l_len.cpu()
+                dist.all_reduce(tot_len, op=dist.ReduceOp.SUM, group=group)
+                assert int(tot_len[0].item()) == INDEX_TOPK, (
+                    f"MTP step {step_i}: total attended keys={int(tot_len[0].item())}, expected {INDEX_TOPK}"
+                )
+
+                mtp_g_vis.fill_(new_pos + 1)
+                mtp_l_vis.copy_(compute_dcp_local_visible(new_pos_t, dcp_rank=rank, dcp_size=DCP_DEGREE))
+                ref_o = mtp_ref_attn(mtp_q_local, dcp1_state[0], mtp_g_vis, dcp1_state[1], cache=mtp_global_kv)
+                q_all_m = head_ex.q_ag(mtp_q_local)
+                po_m, pl_m = mtp_dcp_attn(q_all_m, mtp_l_sel, mtp_l_vis, mtp_l_len, cache=mtp_local_kv)
+                dcp_o = head_ex.lse_reduce_scatter(po_m, pl_m, natural_log=False)
+                torch.cuda.synchronize()
+                a = ref_o.float().reshape(-1)
+                b = dcp_o.float().reshape(-1)
+                cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
+                md = float((a - b).abs().max().item())
+                assert cos >= 0.99999, f"MTP 4-GPU step={step_i} rank={rank} cos={cos}"
+                assert md < 1e-2, f"MTP 4-GPU step={step_i} rank={rank} max_diff={md}"
+
+        clean_exit = True
     finally:
-        if head_ex is not None:
-            head_ex.close()
-        if recon_rt is not None:
-            recon_rt.close()
-        dist.destroy_process_group()
+        if clean_exit:
+            if head_ex is not None:
+                head_ex.close()
+            if recon_rt is not None:
+                recon_rt.close()
+            dist.destroy_process_group()
 
 
 @pytest.mark.skipif(

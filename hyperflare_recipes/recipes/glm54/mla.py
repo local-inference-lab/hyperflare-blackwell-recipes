@@ -788,18 +788,22 @@ class PreparedGlm54MLA:
             extra_selected_lengths=scratch.swa_selected_lengths,
         )
         builder = (
-            swa_slot_builder
-            if swa_slot_builder is not None
-            else PreparedSwaSlotBuilder(
-                page_size=extra_page_size if state.loop.ring_capacity > 0 else self.page_tokens,
-                window_size=window_tokens,
-                max_window=int(scratch.swa_selected_indices.shape[1]),
-                ring_capacity=int(state.loop.ring_capacity),
-                device=self.device,
-                positions_dtype=metadata.positions.dtype,
-                requests_dtype=metadata.requests.dtype,
-                extra_selected_indices=scratch.swa_selected_indices,
-                extra_selected_lengths=scratch.swa_selected_lengths,
+            None
+            if (self.dcp is not None and self.mode == "decode")
+            else (
+                swa_slot_builder
+                if swa_slot_builder is not None
+                else PreparedSwaSlotBuilder(
+                    page_size=extra_page_size if state.loop.ring_capacity > 0 else self.page_tokens,
+                    window_size=window_tokens,
+                    max_window=int(scratch.swa_selected_indices.shape[1]),
+                    ring_capacity=int(state.loop.ring_capacity),
+                    device=self.device,
+                    positions_dtype=metadata.positions.dtype,
+                    requests_dtype=metadata.requests.dtype,
+                    extra_selected_indices=scratch.swa_selected_indices,
+                    extra_selected_lengths=scratch.swa_selected_lengths,
+                )
             )
         )
         return attention, builder
@@ -1072,6 +1076,7 @@ class PreparedGlm54MLA:
         extra_slots: torch.Tensor | None = None,
         linear_latent_cache: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
+        return_global_topk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             source,
@@ -1085,6 +1090,7 @@ class PreparedGlm54MLA:
             extra_slots=extra_slots,
             linear_latent_cache=linear_latent_cache,
             linear_index_cache=linear_index_cache,
+            return_global_topk=return_global_topk,
         )
 
     def forward(
@@ -1101,9 +1107,14 @@ class PreparedGlm54MLA:
         extra_slots: torch.Tensor | None = None,
         linear_latent_cache: torch.Tensor | None = None,
         linear_index_cache: torch.Tensor | None = None,
+        return_global_topk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.cache_only:
             raise RuntimeError("cache_only PreparedGlm54MLA only supports absorb()")
+        if not self._functional and self.dcp is not None and self.mode == "decode":
+            raise RuntimeError(
+                "DCP decode PreparedGlm54MLA requires functional() execution; bound forward() is unsupported"
+            )
         if not self.dual_bank and (extra_cache is not None or extra_slots is not None):
             raise ValueError("extra_cache and extra_slots require dual-bank GLM-5.4 MLA")
         if (swa_selected_indices is None) != (swa_selected_lengths is None):
@@ -1180,6 +1191,7 @@ class PreparedGlm54MLA:
                     if prev_topk_indices is None or prev_selected_lengths is None:
                         raise ValueError("dual-bank GLM-5.4 MLA requires cycle-0 (prev_topk_indices, prev_selected_lengths)")
                     topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    return_topk_indices, return_selected_lengths = topk_indices, selected_lengths
                     if swa_selected_indices is None:
                         assert self.state.loop is not None
                         swa_indices, swa_lengths = build_dcp_swa_indices(
@@ -1193,13 +1205,45 @@ class PreparedGlm54MLA:
                         )
                     else:
                         swa_indices, swa_lengths = swa_selected_indices, swa_selected_lengths
-                elif self.indexer is not None and reuse_topk is None:
+                elif reuse_topk is not None:
+                    from .dcp import dcp_filter_global_topk_op
+
+                    global_topk, global_lengths = reuse_topk
+                    out_phys = torch.empty(
+                        (rows, int(global_topk.shape[1])), dtype=torch.int32, device=device
+                    )
+                    out_lengths = torch.empty((rows,), dtype=torch.int32, device=device)
+                    dcp_filter_global_topk_op(
+                        global_topk,
+                        metadata.positions,
+                        metadata.requests,
+                        metadata.block_table,
+                        self.dcp.rank_tensor,
+                        out_phys,
+                        out_lengths,
+                        self.dcp_size,
+                    )
+                    topk_indices, selected_lengths = out_phys, out_lengths
+                    return_topk_indices, return_selected_lengths = global_topk, global_lengths
+                    swa_indices = swa_lengths = None
+                elif self.indexer is not None:
                     local_ids, local_scores = self.indexer.score_local_dcp(
                         source, query_residual, metadata, dcp_visible=visible
                     )
-                    topk_indices, selected_lengths = self.indexer.merge_dcp(
-                        local_ids, local_scores, metadata
-                    )
+                    if return_global_topk:
+                        (
+                            topk_indices,
+                            selected_lengths,
+                            return_topk_indices,
+                            return_selected_lengths,
+                        ) = self.indexer.merge_dcp(
+                            local_ids, local_scores, metadata, return_global=True
+                        )
+                    else:
+                        topk_indices, selected_lengths = self.indexer.merge_dcp(
+                            local_ids, local_scores, metadata
+                        )
+                        return_topk_indices, return_selected_lengths = topk_indices, selected_lengths
                     swa_indices = swa_lengths = None
                 else:
                     if prev_topk_indices is None or prev_selected_lengths is None:
@@ -1207,6 +1251,7 @@ class PreparedGlm54MLA:
                             "shared-indexer GLM-5.4 MLA requires (prev_topk_indices, prev_selected_lengths)"
                         )
                     topk_indices, selected_lengths = prev_topk_indices, prev_selected_lengths
+                    return_topk_indices, return_selected_lengths = topk_indices, selected_lengths
                     swa_indices = swa_lengths = None
 
                 assert self.attention is not None and self.value_expansion is not None
@@ -1227,6 +1272,7 @@ class PreparedGlm54MLA:
                     p_out, p_lse, natural_log=False
                 )
                 expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
+                topk_indices, selected_lengths = return_topk_indices, return_selected_lengths
             else:
                 if self.dual_bank:
                     if prev_topk_indices is None or prev_selected_lengths is None:

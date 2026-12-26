@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -65,7 +65,9 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from .batch import BatchInputs, PreparedBatch
-from hyperflare_recipes.components.collectives import enter_runtime_capture
+from hyperflare_recipes.components.collectives import (
+    capture_collective_target as _capture_collective_target,
+)
 
 from .contract import PAGE_RECORDS, prepare as prepare_contract
 from .dcp import DCP_DEGREE, DCP_PAGE_TOKENS, Glm54DcpContext, validate_dcp_topology
@@ -116,46 +118,6 @@ def _default_parameters() -> Glm54Parameters:
 
 
 
-class _CaptureCollectives:
-    """Enter multiple collective capture contexts for one ``capture_forwards()`` pass."""
-
-    def __init__(self, *items) -> None:
-        self._items = tuple(items)
-
-    @property
-    def spin_limit(self):
-        for item in self._items:
-            if hasattr(item, "spin_limit"):
-                return item.spin_limit
-        return None
-
-    @spin_limit.setter
-    def spin_limit(self, value) -> None:
-        for item in self._items:
-            if hasattr(item, "spin_limit"):
-                item.spin_limit = value
-
-    @contextmanager
-    def capture(self, stream=None):
-        with ExitStack() as stack:
-            for item in self._items:
-                stack.enter_context(enter_runtime_capture(item, stream=stream))
-            yield
-
-
-def _capture_collective_target(*collectives):
-    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
-    seen: set[int] = set()
-    unique = []
-    for item in collectives:
-        if item is not None and id(item) not in seen:
-            seen.add(id(item))
-            unique.append(item)
-    if not unique:
-        return None
-    if len(unique) == 1:
-        return unique[0]
-    return _CaptureCollectives(*unique)
 
 def _capture_trial_graphs(
     forwards,
@@ -826,7 +788,7 @@ def prepare_rank(
                 "expert_activation": expert_activation,
                 "paged_swa": config.paged_swa,
                 "host_embedding": config.host_embedding,
-                "dcp": config.dcp,
+                **({"dcp": True} if config.dcp else {}),
             }
             forward_namespace = dict(tiered.identity_fields())
             if config.mtp:
@@ -1283,6 +1245,8 @@ def prepare_rank(
             f"operator scratch={arena.nbytes >> 20} MiB"
         )
         arena.release_preparation()
+        if dcp_ctx is not None:
+            dcp_ctx.release_declaration_examples()
 
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id

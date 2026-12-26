@@ -99,6 +99,11 @@ def validate_dcp_topology(
         raise ValueError(
             f"GLM-5.4 --dcp requires TP={DCP_DEGREE} (got world_size={world_size})"
         )
+    if any(getattr(gpu, "capability", None) == (10, 3) for gpu in gpus):
+        raise ValueError(
+            "GLM-5.4 --dcp is not supported on SM103 topologies "
+            "(Sm103SparseIndexer does not emit DCP merge scores)"
+        )
     if any(getattr(gpu, "capability", None) == (12, 1) for gpu in gpus):
         raise ValueError("GLM-5.4 --dcp is not supported on SM121 integrated topologies")
     if multi_host:
@@ -582,6 +587,9 @@ def _dcp_filter_global_topk_fake(
     return None
 
 
+_REPACK_MAX_CTAS = 256
+
+
 @triton.jit(
     do_not_specialize_on_alignment=["raw_ptr", "dst_ptr", "end_sp_ptr"]
 )
@@ -597,24 +605,27 @@ def _repack_dcp_index_pages_kernel(
     page_bytes: tl.constexpr,
 ):
     """Interleave rank-major planar FP8 index pages ``[sp*D+r, 8448]`` into global planar pages."""
-    sp = tl.program_id(0).to(tl.int64)
     end_sp = tl.load(end_sp_ptr).to(tl.int64)
-    if sp >= end_sp:
+    pid = tl.program_id(0).to(tl.int64)
+    if pid >= end_sp:
         return
-
+    stride = tl.num_programs(0).to(tl.int64)
     byte_offs = tl.arange(0, data_bytes).to(tl.int64)
     scale_offs = tl.arange(0, scale_bytes).to(tl.int64)
-    for r in tl.static_range(dcp_size):
-        raw_page = raw_ptr + (sp * dcp_size + r) * page_bytes
-        for k in range(page_records):
-            g_tok = k * dcp_size + r
-            g_page = sp * dcp_size + (g_tok // page_records)
-            g_off = g_tok % page_records
-            dst_page = dst_ptr + g_page * page_bytes
-            data_vals = tl.load(raw_page + k * data_bytes + byte_offs)
-            tl.store(dst_page + g_off * data_bytes + byte_offs, data_vals)
-            sc = tl.load(raw_page + page_data_bytes + k * scale_bytes + scale_offs)
-            tl.store(dst_page + page_data_bytes + g_off * scale_bytes + scale_offs, sc)
+    sp = pid
+    while sp < end_sp:
+        for r in tl.static_range(dcp_size):
+            raw_page = raw_ptr + (sp * dcp_size + r) * page_bytes
+            for k in range(page_records):
+                g_tok = k * dcp_size + r
+                g_page = sp * dcp_size + (g_tok // page_records)
+                g_off = g_tok % page_records
+                dst_page = dst_ptr + g_page * page_bytes
+                data_vals = tl.load(raw_page + k * data_bytes + byte_offs)
+                tl.store(dst_page + g_off * data_bytes + byte_offs, data_vals)
+                sc = tl.load(raw_page + page_data_bytes + k * scale_bytes + scale_offs)
+                tl.store(dst_page + page_data_bytes + g_off * scale_bytes + scale_offs, sc)
+        sp += stride
 
 
 @torch.library.custom_op(
@@ -630,8 +641,9 @@ def _repack_dcp_index_pages_op(
 ) -> None:
     if max_superpages <= 0:
         return
+    grid_ctas = min(int(max_superpages), _REPACK_MAX_CTAS)
     with torch.cuda.device(raw.device):
-        _repack_dcp_index_pages_kernel[(int(max_superpages),)](
+        _repack_dcp_index_pages_kernel[(grid_ctas,)](
             raw,
             dst,
             end_sp,
@@ -664,30 +676,6 @@ def _dcp_q_ag_op(
 
 @_dcp_q_ag_op.register_fake
 def _dcp_q_ag_fake(local_q, out_q, dependencies, handle) -> None:
-    return None
-
-
-@torch.library.custom_op("flare::glm54_dcp_lse_rs", mutates_args=("out_attended",))
-def _dcp_lse_rs_op(
-    partial_out: torch.Tensor,
-    partial_lse: torch.Tensor,
-    out_attended: torch.Tensor,
-    handle: int,
-    natural_log: bool = False,
-) -> None:
-    _HEAD_EX_OWNERS[handle]._run_lse_rs(
-        partial_out, partial_lse, out_attended, natural_log=bool(natural_log)
-    )
-
-
-@_dcp_lse_rs_op.register_fake
-def _dcp_lse_rs_fake(
-    partial_out,
-    partial_lse,
-    out_attended,
-    handle,
-    natural_log=False,
-) -> None:
     return None
 
 
@@ -765,7 +753,7 @@ class Glm54DcpHeadExchange:
             ipc=ipc,
         )
         self._ag_plans: dict[int, object] = {}
-        self._lse_plans: dict[tuple[int, bool], object] = {}
+        self._lse_exchanges: dict[tuple[int, bool], object] = {}
         cap_fn = getattr(self.runtime, "capture", None)
         self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
         self.handle = next(_HEAD_EX_HANDLES)
@@ -839,7 +827,9 @@ class Glm54DcpHeadExchange:
                 )
 
         lse_key = (rows_i, nat)
-        if lse_key not in self._lse_plans:
+        if lse_key not in self._lse_exchanges:
+            from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
+
             p_out = declaration_tensor(
                 ex_map,
                 f"dcp_head_ex.p_out.{rows_i}",
@@ -861,34 +851,17 @@ class Glm54DcpHeadExchange:
                 torch.bfloat16,
                 self.device,
             )
-            lse_call = {
-                "partial_output": p_out,
-                "partial_lse": p_lse,
-                "out": out_att,
-                "is_lse_base_on_e": nat,
-            }
-            lse_query = pcie.query_from_runtime(
-                self.runtime, surface="DcpAllToAll.lse_reduce_scatter", call=lse_call
-            )
-            lse_plan = pcie.plan(lse_query, runtime=self.runtime)
-            self._lse_plans[lse_key] = lse_plan
-            if session is not None:
-                lse_name = f"{name}.lse_rs.{rows_i}.nat{int(nat)}"
-                declare(
-                    session,
-                    (
-                        lse_plan.request(
-                            name=lse_name,
-                            prepare_call=lambda state, c=lse_call, o=out_att, rt=self.runtime: PreparedCall(
-                                run=lambda: state.run(**c),
-                                output=o,
-                                owners=(rt, c["partial_output"], c["partial_lse"], o),
-                            ),
-                            collective=CollectiveRequirement(key=lse_name, ranks=ranks),
-                        ),
-                    ),
-                    coordinator=coordinator,
-                )
+            lse_ex = PreparedLseReduceScatter(
+                p_out,
+                p_lse,
+                out_att,
+                runtime=self.runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.lse_rs.{rows_i}.nat{int(nat)}",
+                is_lse_base_on_e=nat,
+            ).functional(session=session)
+            self._lse_exchanges[lse_key] = lse_ex
 
     def _run_q_ag(self, local_q: torch.Tensor, out_q: torch.Tensor) -> None:
         rows = int(local_q.shape[0])
@@ -927,68 +900,6 @@ class Glm54DcpHeadExchange:
         else:
             self.runtime.all_gather_heads(local_q, out=out_q, plan=plan)
 
-    def _run_lse_rs(
-        self,
-        partial_out: torch.Tensor,
-        partial_lse: torch.Tensor,
-        out_attended: torch.Tensor,
-        *,
-        natural_log: bool = False,
-    ) -> None:
-        rows = int(partial_out.shape[0])
-        if not 0 < rows <= self.max_rows:
-            raise ValueError(
-                f"Glm54DcpHeadExchange LseRS rows ({rows}) out of bounds [1, {self.max_rows}]"
-            )
-        key = (rows, bool(natural_log))
-        plan = self._lse_plans.get(key)
-        if plan is None:
-            if partial_out.is_cuda and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"Glm54DcpHeadExchange LseRS rows={rows} must be declared via declare_rows() before capture"
-                )
-            from b12x.comm import pcie
-
-            q = pcie.query_from_runtime(
-                self.runtime,
-                surface="DcpAllToAll.lse_reduce_scatter",
-                call={
-                    "partial_output": partial_out,
-                    "partial_lse": partial_lse,
-                    "out": out_attended,
-                    "is_lse_base_on_e": bool(natural_log),
-                },
-            )
-            plan = pcie.plan(q, runtime=self.runtime)
-            self._lse_plans[key] = plan
-        cap = getattr(self.runtime, "capture", None)
-        if (
-            partial_out.is_cuda
-            and torch.cuda.is_current_stream_capturing()
-            and callable(cap)
-            and not _runtime_in_capture_context(self.runtime)
-        ):
-            with enter_runtime_capture(
-                self.runtime,
-                stream=torch.cuda.current_stream(partial_out.device),
-                accepts_stream=self._accepts_stream,
-            ):
-                self.runtime.lse_reduce_scatter(
-                    partial_out,
-                    partial_lse,
-                    out=out_attended,
-                    is_lse_base_on_e=bool(natural_log),
-                    plan=plan,
-                )
-        else:
-            self.runtime.lse_reduce_scatter(
-                partial_out,
-                partial_lse,
-                out=out_attended,
-                is_lse_base_on_e=bool(natural_log),
-                plan=plan,
-            )
-
     def q_ag(
         self,
         local_q: torch.Tensor,
@@ -997,7 +908,7 @@ class Glm54DcpHeadExchange:
     ) -> torch.Tensor:
         rows = int(local_q.shape[0])
         out_q = torch.empty((rows, 64, 576), dtype=local_q.dtype, device=local_q.device)
-        _dcp_q_ag_op(local_q.contiguous(), out_q, list(dependencies), self.handle)
+        _dcp_q_ag_op(local_q, out_q, [*dependencies, local_q], self.handle)
         return out_q
 
     def lse_reduce_scatter(
@@ -1007,20 +918,21 @@ class Glm54DcpHeadExchange:
         *,
         natural_log: bool = False,
     ) -> torch.Tensor:
-        """Combine rank-local 64-head attention outputs via ``DcpAllToAll.lse_reduce_scatter``."""
         rows = int(partial_out.shape[0])
-        out_attended = torch.empty(
-            (rows, self.local_heads, 512), dtype=partial_out.dtype, device=partial_out.device
-        )
-        _dcp_lse_rs_op(
-            partial_out.contiguous(),
-            partial_lse.contiguous(),
-            out_attended,
-            self.handle,
-            bool(natural_log),
-        )
-        return out_attended
-
+        if not 0 < rows <= self.max_rows:
+            raise ValueError(
+                f"Glm54DcpHeadExchange LseRS rows ({rows}) out of bounds [1, {self.max_rows}]"
+            )
+        key = (rows, bool(natural_log))
+        lse_ex = self._lse_exchanges.get(key)
+        if lse_ex is None:
+            if partial_out.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"Glm54DcpHeadExchange LseRS rows={rows} must be declared via declare_rows() before capture"
+                )
+            self.declare_rows(rows, session=None, coordinator=None, natural_log=bool(natural_log))
+            lse_ex = self._lse_exchanges[key]
+        return lse_ex(partial_out, partial_lse)
 
 class PreparedGlm54DcpReconstruct:
     """Dynamic ``[0, end_sp)`` SM-P2P prefill slab reconstructor on stock ``PCIeDCPKVReconstruct``."""
@@ -1428,6 +1340,10 @@ class Glm54DcpContext:
                     with suppress(Exception):
                         close()
             raise
+
+    def release_declaration_examples(self) -> None:
+        """Drop cached declaration tensors (e.g., 788 MiB/rank recon examples) after tuning."""
+        self.examples.clear()
 
     def capture_collectives(self) -> tuple[object, ...]:
         return (

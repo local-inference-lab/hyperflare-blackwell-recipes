@@ -411,6 +411,11 @@ class Glm54Parameters(RecipeParameters):
         ):
             raise UsageError("--compress-expert-scales requires SM120/SM121 GPUs")
         if self.dcp:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "GLM-5.4 --dcp is not supported on SM103 topologies "
+                    "(Sm103SparseIndexer does not emit DCP merge scores)"
+                )
             if any(gpu.capability == (12, 1) for gpu in context.gpus):
                 raise UsageError("GLM-5.4 --dcp is not supported on SM121 integrated topologies")
             if self.multi_host:

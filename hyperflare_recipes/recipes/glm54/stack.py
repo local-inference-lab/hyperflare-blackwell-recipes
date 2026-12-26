@@ -1106,17 +1106,21 @@ class PreparedGlm54Stack:
         else:
             swa_builder_page_size = self._extra_page_size
 
-        self.swa_slot_builder = PreparedSwaSlotBuilder(
-            page_size=swa_builder_page_size,
-            window_size=self.loop_swa_window,
-            max_window=int(scratch.mla.swa_selected_indices.shape[1]),
-            ring_capacity=ring_capacity,
-            device=self.device,
-            positions_dtype=metadata.indexed.positions.dtype,
-            requests_dtype=metadata.indexed.requests.dtype,
-            extra_selected_indices=scratch.mla.swa_selected_indices,
-            extra_selected_lengths=scratch.mla.swa_selected_lengths,
-            warmup=True,
+        self.swa_slot_builder = (
+            None
+            if (self.dcp is not None and self.mode == "decode")
+            else PreparedSwaSlotBuilder(
+                page_size=swa_builder_page_size,
+                window_size=self.loop_swa_window,
+                max_window=int(scratch.mla.swa_selected_indices.shape[1]),
+                ring_capacity=ring_capacity,
+                device=self.device,
+                positions_dtype=metadata.indexed.positions.dtype,
+                requests_dtype=metadata.indexed.requests.dtype,
+                extra_selected_indices=scratch.mla.swa_selected_indices,
+                extra_selected_lengths=scratch.mla.swa_selected_lengths,
+                warmup=True,
+            )
         )
 
         if self._use_ring_swa_staging:
@@ -1217,7 +1221,8 @@ class PreparedGlm54Stack:
             self.embedding.functional(session=session, dynamic_inputs=True)
         for gate in self.loop_gates:
             gate.functional()
-        self.swa_slot_builder.functional()
+        if self.swa_slot_builder is not None:
+            self.swa_slot_builder.functional()
         for layer in self.layers:
             layer.functional(session=session)
         for layer in self.cycle1_layers:

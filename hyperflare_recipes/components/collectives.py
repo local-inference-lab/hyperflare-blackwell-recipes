@@ -12,6 +12,7 @@ one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+import contextlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 import inspect
@@ -3228,3 +3229,69 @@ class AsyncOrderedCollective:
         source, output = pending
         stream_event_wait([output], [source, *extra], self.done_ev.handle)
         return output
+
+
+class CaptureCollectives:
+    """Combine multiple collective runtimes into one capture and warmup handle."""
+
+    def __init__(self, *collectives):
+        seen: set[int] = set()
+        items = []
+        for item in collectives:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                items.append(item)
+        self._items = tuple(items)
+        self._saved_spin_limits: list[tuple[object, list[tuple[object, object]]]] = []
+
+    @property
+    def spin_limit(self):
+        limits = [
+            limit
+            for item in self._items
+            if (limit := getattr(item, "spin_limit", None)) is not None
+        ]
+        return min(limits) if limits else None
+
+    @spin_limit.setter
+    def spin_limit(self, value) -> None:
+        if self._saved_spin_limits and value == self._saved_spin_limits[-1][0]:
+            _, saved = self._saved_spin_limits.pop()
+            for item, prev in saved:
+                item.spin_limit = prev
+            return
+        targets = [
+            (item, getattr(item, "spin_limit"))
+            for item in self._items
+            if hasattr(item, "spin_limit")
+        ]
+        if value is None:
+            self._saved_spin_limits.clear()
+        elif targets:
+            non_none = [limit for _, limit in targets if limit is not None]
+            prev_key = min(non_none) if non_none else None
+            self._saved_spin_limits.append((prev_key, targets))
+        for item, _ in targets:
+            item.spin_limit = value
+
+    @contextlib.contextmanager
+    def capture(self, stream=None):
+        with contextlib.ExitStack() as stack:
+            for item in self._items:
+                stack.enter_context(enter_runtime_capture(item, stream=stream))
+            yield
+
+
+def capture_collective_target(*collectives):
+    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
+    seen: set[int] = set()
+    unique = []
+    for item in collectives:
+        if item is not None and id(item) not in seen:
+            seen.add(id(item))
+            unique.append(item)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+    return CaptureCollectives(*unique)

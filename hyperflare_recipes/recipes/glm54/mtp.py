@@ -432,6 +432,7 @@ class PreparedGlm54MTP:
         self.index_share_for_mtp_iteration = bool(text_config.index_share_for_mtp_iteration)
         self.mask_position_zero = bool(mask_position_zero)
         self.vocabulary_parallel = bool(vocabulary_parallel)
+        self.dcp = dcp
         self._functional = False
 
         rows = int(metadata.token_ids.numel())
@@ -458,6 +459,7 @@ class PreparedGlm54MTP:
                 device,
                 page_tokens=page_tokens,
                 moe=not cache_only,
+                dcp_size=1 if dcp is None else dcp.dcp_size,
             )
         self.scratch: MTPScratch | None = scratch
         self.embedded: torch.Tensor | None = scratch.embedded
@@ -736,6 +738,7 @@ class PreparedGlm54MTP:
             normalized,
             metadata.indexed,
             reuse_topk=reuse_topk,
+            return_global_topk=bool(return_topk and self.dcp is not None),
         )
 
         if self._functional:

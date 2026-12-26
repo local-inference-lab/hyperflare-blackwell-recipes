@@ -153,6 +153,12 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
   quantized draft proposal vocabulary head (`bf16` shares the target head).
 - `--host-embedding`: place BF16 `embed_tokens` in device-visible mapped host
   memory (`-1.77 GiB`/rank VRAM).
+- `--dcp`: enable opt-in `TP=4` interleaved Decode Context Parallelism (`DCP=4`)
+  on single-host PCIe SM120 topologies (rejects non-TP4, multi-host, SM103,
+  SM121, and `--paged-swa`). Scales logical page size from `64` to `256` tokens
+  (`64` local KV/index records per rank, `1,048,576 = 4,096 × 256`), sharding
+  full-context KV and index history `4×` across the 4 ranks while preserving
+  ring cycle-1 `SWA=128` (`32` owned SWA records per rank) and MTP-5 drafting.
 - `--paged-swa`: store the 28 cycle-1 `SWA=128` banks in paged `KV_PAGES`
   regions (`PAGED_LATENT`) instead of `state_pool` per-row rings.
 - `--enable-offload` (`--offload-only`, `--offload-predictor`,
@@ -178,10 +184,12 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
   `mrope_delta` + decode parity; SM120 CUDA synthetic looped-stack, dynamic
   `STATE_ROWS` ring-SWA, and 4-GPU TP4 collective parity suites; and
   single-rank real-checkpoint BF16-vs-MXFP8, NVFP4, and lossless CSF parity on
-  `RadixArk/GLM-5.4-NVFP4`.
+  `RadixArk/GLM-5.4-NVFP4`; and 4-GPU SM120 `TP=4` Pure `DCP=4` (`--dcp`)
+  reconstruct, head-exchange, dual-bank SWA, multi-step MTP `IndexShare`
+  saturation-boundary, CUDA-graph replay, and SM-40 component parity suites.
 - **Unqualified / unsupported:** Full 78-layer exported-core `flare run`
   serving (text, image, and MP4/NVDEC video; TP4 `--enable-offload --offload-only`
-  on 4× SM120, resident TP8 on 8× SM120, resident TP4 on `>= 128 GiB` GPUs,
-  SM121, and SM103), vision capacities `4096`–`32768` live serving,
-  `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving, and
-  decode context parallelism (DCP).
+  with and without `--dcp` on 4× SM120, resident TP8 on 8× SM120, resident TP4
+  on `>= 128 GiB` GPUs, SM121, and SM103), vision capacities `4096`–`32768` live
+  serving, `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving,
+  and `--dcp` on SM103, SM121, multi-host, or non-TP4 topologies.

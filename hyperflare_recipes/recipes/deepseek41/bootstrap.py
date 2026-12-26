@@ -52,7 +52,14 @@ from hyperflare_recipes.parameters import (
 )
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    CaptureCollectives,
+    capture_collective_target,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.compile_pool import worker_device_bytes_override
@@ -122,7 +129,6 @@ from .dcp import (
     DCP_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
     align_dcp_context,
-    enter_runtime_capture,
     page_tokens_for_dcp,
 )
 from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
@@ -1312,70 +1318,8 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     return collective, prefill, vocabulary, result, draft_vocabulary
 
 
-class _CaptureCollectives:
-    """Combine multiple collective runtimes into one capture and warmup handle."""
-
-    def __init__(self, *collectives):
-        seen: set[int] = set()
-        items = []
-        for item in collectives:
-            if item is not None and id(item) not in seen:
-                seen.add(id(item))
-                items.append(item)
-        self._items = tuple(items)
-        self._saved_spin_limits: list[tuple[object, list[tuple[object, object]]]] = []
-
-    @property
-    def spin_limit(self):
-        limits = [
-            limit
-            for item in self._items
-            if (limit := getattr(item, "spin_limit", None)) is not None
-        ]
-        return min(limits) if limits else None
-
-    @spin_limit.setter
-    def spin_limit(self, value) -> None:
-        if self._saved_spin_limits and value == self._saved_spin_limits[-1][0]:
-            _, saved = self._saved_spin_limits.pop()
-            for item, prev in saved:
-                item.spin_limit = prev
-            return
-        targets = [
-            (item, getattr(item, "spin_limit"))
-            for item in self._items
-            if hasattr(item, "spin_limit")
-        ]
-        if value is None:
-            self._saved_spin_limits.clear()
-        elif targets:
-            non_none = [limit for _, limit in targets if limit is not None]
-            prev_key = min(non_none) if non_none else None
-            self._saved_spin_limits.append((prev_key, targets))
-        for item, _ in targets:
-            item.spin_limit = value
-
-    @contextlib.contextmanager
-    def capture(self, stream=None):
-        with contextlib.ExitStack() as stack:
-            for item in self._items:
-                stack.enter_context(enter_runtime_capture(item, stream=stream))
-            yield
-
-
-def _capture_collective_target(*collectives):
-    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
-    seen: set[int] = set()
-    unique = []
-    for item in collectives:
-        if item is not None and id(item) not in seen:
-            seen.add(id(item))
-            unique.append(item)
-    if not unique:
-        return None
-    if len(unique) == 1:
-        return unique[0]
-    return _CaptureCollectives(*unique)
+_CaptureCollectives = CaptureCollectives
+_capture_collective_target = capture_collective_target
 
 
 def _admission_host_allocator(policy, host_allocator):

@@ -749,7 +749,8 @@ class PreparedGlm54Indexer:
         metadata: IndexMetadata,
         *,
         dependencies: tuple[torch.Tensor, ...] = (),
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_global: bool = False,
+    ):
         """Merge rank-local top-2048 candidates across DCP ranks and filter to local physical slots."""
         from .dcp import dcp_filter_global_topk_op
 
@@ -775,6 +776,9 @@ class PreparedGlm54Indexer:
             out_lengths,
             self.dcp_size,
         )
+        if return_global:
+            global_lengths = (metadata.positions + 1).clamp_min(0).clamp_max(INDEX_TOPK).to(torch.int32)
+            return out_phys, out_lengths, global_topk, global_lengths
         return out_phys, out_lengths
 
     def forward(

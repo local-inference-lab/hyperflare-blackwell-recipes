@@ -732,7 +732,9 @@ class PreparedSpeculativeDecode:
                 step_topk = (req_topk[0][req_of_tok], req_topk[1][req_of_tok])
                 step_topk = _append_draft_slot(
                     step_topk,
-                    draft_metadata.indexed.token_slots,
+                    draft_metadata.indexed.positions
+                    if o.dcp_size > 1
+                    else draft_metadata.indexed.token_slots,
                     tok_active,
                     step_index=i,
                 )
