@@ -1810,7 +1810,11 @@ class _MoEScheduleForward:
         result = self.moe._run_schedule(self.source_buf, schedule=self.schedule, **kwargs)
         if isinstance(result, tuple):
             routed, shared = result
-            self.output_buf.copy_(torch.add(routed, shared))
+            if self.output_buf.ndim == 3:
+                self.output_buf[0].copy_(routed)
+                self.output_buf[1].copy_(shared)
+            else:
+                torch.add(routed, shared, out=self.output_buf)
         else:
             self.output_buf.copy_(result)
 
@@ -1828,8 +1832,14 @@ def build_moe_schedule_trial(
     run_kwargs: Mapping[str, object] | None = None,
 ) -> SharedExpertScheduleTrial:
     """Build a standard BF16 MoE trial for ``SharedExpertScheduleTuning``."""
+    frozen_kwargs = dict(run_kwargs) if run_kwargs else {}
     source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
-        make_bf16_schedule_trial_buffers(tokens, hidden, device)
+        make_bf16_schedule_trial_buffers(
+            tokens, hidden, device,
+            combine_output=frozen_kwargs.get("combine_output", True),
+            prequant=frozen_kwargs.get("prequant"),
+            image_mask=frozen_kwargs.get("image_mask"),
+        )
     )
     live_counts = (
         torch.tensor([tokens], dtype=torch.int32, device=device)
@@ -1837,7 +1847,6 @@ def build_moe_schedule_trial(
         else None
     )
     trial_owners = (*owners, live_counts) if live_counts is not None else owners
-    frozen_kwargs = dict(run_kwargs) if run_kwargs else {}
 
     def build_candidate_forward(schedule: str):
         return _MoEScheduleForward(
@@ -2119,7 +2128,7 @@ def select_shared_expert_schedule(
 
     graphs: dict[str, object] = {} if owns_compiled else _precompiled[0]
     compiled: dict[str, object] = {} if owns_compiled else _precompiled[1]
-    expected_outputs: list[tuple[torch.Tensor, float, float, float]] = []
+    expected_outputs: list[tuple[tuple[torch.Tensor, float, float, float], ...]] = []
     active_step = [0]
 
     def _run_producer(index: int, fn: Callable[[], None]) -> None:
@@ -2160,8 +2169,10 @@ def select_shared_expert_schedule(
                 else default_schedule
             )
             reference_forward = compiled[forward_names[reference_schedule]]
+            # Routed reduction jitter must not widen the shared branch's tolerance.
+            outputs = output_tensor.unbind() if output_tensor.ndim == 3 else (output_tensor,)
             for idx, prod in enumerate((*wrapped_producers, *wrapped_holdouts)):
-                samples: list[torch.Tensor] = []
+                samples = []
                 for rep_idx in range(3):
                     prod()
                     reset_fn()
@@ -2179,23 +2190,17 @@ def select_shared_expert_schedule(
                         raise AssertionError(
                             f"reference schedule {reference_schedule!r} produced non-finite output"
                         )
-                    samples.append(output_tensor.clone())
-                expected_outputs.append(
+                    samples.append(tuple(output.clone() for output in outputs))
+                expected_outputs.append(tuple(
                     measure_reference_repeatability(
-                        samples,
-                        reference_schedule=reference_schedule,
-                        rtol=rtol,
-                        atol=atol,
+                        branch, reference_schedule=reference_schedule, rtol=rtol, atol=atol,
                     )
-                )
+                    for branch in zip(*samples, strict=True)
+                ))
 
             def validate_fn() -> None:
-                validate_schedule_output_close(
-                    output_tensor,
-                    expected_outputs[active_step[0]],
-                    rtol=rtol,
-                    atol=atol,
-                )
+                for output, reference in zip(outputs, expected_outputs[active_step[0]], strict=True):
+                    validate_schedule_output_close(output, reference, rtol=rtol, atol=atol)
         else:
             validate_fn = validate_output
 
@@ -2644,18 +2649,43 @@ def make_bf16_schedule_trial_buffers(
     seeds: tuple[int, ...] = (701, 702, 703),
     holdout_seeds: tuple[int, ...] = (704,),
     scale: float = 0.1,
+    combine_output: bool = True,
+    prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+    image_mask: torch.Tensor | None = None,
 ):
-    """Allocate deterministic BF16 trial input/output buffers and pattern producers."""
+    """Allocate deterministic BF16 trial inputs and combined or separate branch outputs."""
     source_buf = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
-    output_buf = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    output_shape = (rows, hidden) if combine_output else (2, rows, hidden)
+    output_buf = torch.empty(output_shape, dtype=torch.bfloat16, device=device)
+    owners = [source_buf, output_buf]
+    if prequant is not None:
+        from hyperflare_recipes.fixtures.fused_moe import quantize_mxfp8_fixture
 
-    def _pattern(seed: int) -> torch.Tensor:
+        owners.extend(prequant)
+    if image_mask is not None:
+        owners.append(image_mask)
+
+    def _producer(seed: int, *, holdout: bool):
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        return (torch.randn((rows, hidden), generator=gen, dtype=torch.bfloat16) * scale).to(device)
+        pattern = (torch.randn((rows, hidden), generator=gen, dtype=torch.bfloat16) * scale).to(device)
+        owners.append(pattern)
+        if prequant is not None:
+            # Split mHC supplies both encodings before the timed FFN starts.
+            values, scales = quantize_mxfp8_fixture(pattern)
+            owners.extend((values, scales))
 
-    bench_patterns = tuple(_pattern(seed) for seed in seeds)
-    holdout_patterns = tuple(_pattern(seed) for seed in holdout_seeds)
-    bench_producers = tuple(partial(source_buf.copy_, pattern) for pattern in bench_patterns)
-    holdout_producers = tuple(partial(source_buf.copy_, pattern) for pattern in holdout_patterns)
-    owners = (source_buf, output_buf, *bench_patterns, *holdout_patterns)
-    return source_buf, output_buf, bench_producers, holdout_producers, owners, sum(t.nbytes for t in owners)
+        def produce():
+            source_buf.copy_(pattern)
+            if prequant is not None:
+                prequant[0].copy_(values)
+                prequant[1].copy_(scales)
+            if image_mask is not None:
+                image_mask.zero_()
+                if holdout:
+                    image_mask[::2].fill_(True)
+
+        return produce
+
+    bench_producers = tuple(_producer(seed, holdout=False) for seed in seeds)
+    holdout_producers = tuple(_producer(seed, holdout=True) for seed in holdout_seeds)
+    return source_buf, output_buf, bench_producers, holdout_producers, tuple(owners), sum(t.nbytes for t in owners)

@@ -885,11 +885,15 @@
     `hyperflare_recipes/components/expert_overlap.py`, wired into
     `hyperflare_recipes/recipes/nemotron_h/`,
     `hyperflare_recipes/recipes/glm53/`, `hyperflare_recipes/recipes/glm54/`,
-    and `hyperflare_recipes/recipes/qwen38/`) through full-checkpoint Layer-3
-    `ignition export` + live `flare run CORE` on GB10 (SM121), discrete SM120,
-    SM103, and multi-GPU TP>1 topologies, and wire remaining overlap call sites
-    (including `hyperflare_recipes/recipes/deepseek41/decoder.py` with
-    `split_down=True` once open PR `#598` settles). Close once
+    `hyperflare_recipes/recipes/qwen38/`,
+    `hyperflare_recipes/recipes/minimax_m3/`,
+    `hyperflare_recipes/recipes/deepseek4/`,
+    `hyperflare_recipes/recipes/step5/`, and
+    `hyperflare_recipes/recipes/deepseek41/` standard FFN including
+    `split_down=True`) through full-checkpoint Layer-3 `ignition export` + live
+    `flare run CORE` on GB10 (SM121), discrete SM120, SM103, and multi-GPU
+    TP>1 topologies, and wire remaining unscheduled overlap call sites (such as
+    `ergo`, `ergo_parallax`, and row-shard prefill paths). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
 

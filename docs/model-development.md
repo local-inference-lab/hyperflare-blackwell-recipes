@@ -97,10 +97,19 @@ independently without a shared model framework:
     `split_down_pre_route` and `split_down_post_route` when `split_down=True`)
     via cold-L2 `race_compositions` once per unique `(hidden, sh_intermediate,
     routed_signature, rows, active_sms)` and materialized child-plan cohort
-    when autotuning is enabled (`nemotron_h` and `glm53` wire this after
-    `session.tune()`, while `--autotune-effort off` keeps conservative defaults
-    with zero extra compilation; DeepSeek V4.1 retains its static split-down
-    and 1–4 / 5–64 / 65–128 row crossovers pending follow-up wiring).
+    when autotuning is enabled. Compiled decoders in `nemotron_h`, `glm53`,
+    `glm54`, and `deepseek41` run the race after `session.tune()` binds the
+    child plans. `--autotune-effort off` keeps the conservative defaults
+    without compiling trials.
+  - DeepSeek V4.1 tunes standard FFNs with stream overlap through 128 physical
+    rows in decode, verify, draft, and overlap-enabled CUDA prefill. Decode,
+    verify, and draft include both split-down orders through 16 rows when RoCE
+    L2 prefetch is enabled. Split mHC supplies MXFP8 expert inputs when the
+    selected plan accepts them. Uncompiled decoders, offloaded or hot-mapped
+    experts, and experts prepared with explicit input scales keep their
+    default schedules. Standard FFNs run serially above 128 rows or without
+    overlap. Row-sharded DMA and RoCE prefill, pipelined FFNs, and persistent
+    decode use separate execution paths outside the tuner.
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
     vocabulary partitions across TP ranks before designated-rank sampling.

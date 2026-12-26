@@ -285,10 +285,15 @@ def test_trial_owns_inputs_after_declaration_release(session, prefill, grouped, 
     assert forward.run_kwargs == {"combine_output": grouped or combine_output}
     forward()
     source = forward.source_buf.float()
-    expected = source * (3.5 if grouped else 2.5)
-    if grouped:
-        expected[0] = source[0] * 2.5
-    torch.testing.assert_close(trial.output_tensor, expected.bfloat16())
+    if not grouped and not combine_output:
+        assert trial.output_tensor.shape == (2, *source.shape)
+        torch.testing.assert_close(trial.output_tensor[0], (source * 0.5).bfloat16())
+        torch.testing.assert_close(trial.output_tensor[1], (source * 2.0).bfloat16())
+    else:
+        expected = source * (3.5 if grouped else 2.5)
+        if grouped:
+            expected[0] = source[0] * 2.5
+        torch.testing.assert_close(trial.output_tensor, expected.bfloat16())
 
 
 def test_bootstrap_tunes_one_cohort_and_binds_both_layers(session, monkeypatch, tmp_path):

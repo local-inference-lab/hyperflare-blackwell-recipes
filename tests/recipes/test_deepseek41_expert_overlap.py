@@ -3,12 +3,21 @@
 
 """Decoder composition selects expert overlap from physical rows and execution mode."""
 
+import pickle
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from hyperflare_recipes.components import expert_overlap as overlap
+from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.recipes.deepseek41 import decoder
+from tests.components.test_shared_expert_schedule_tuning import (
+    _FakePlan,
+    _install_fake_race_harness,
+)
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 33, 48, 64, 96, 128, 129])
@@ -855,3 +864,682 @@ def test_layer_passes_prequant_mxfp8_flag_matching_split_mhc(monkeypatch, split_
     assert layer.split_mhc is split_mhc
     assert len(expert_kwargs) == 1
     assert expert_kwargs[0]["prequant_mxfp8"] is split_mhc
+
+
+class _ScheduleOp:
+    plan = None
+    ready = False
+    emit_mxfp8 = False
+
+    def __init__(self, *args, **kwargs):
+        self.events = kwargs["session"].events
+
+    def functional(self, **kwargs):
+        self.ready = True
+        return self
+
+
+class _Projection(_ScheduleOp):
+    def __call__(self, x):
+        self.events.append("logits")
+        return x.float() + 1
+
+
+class _Router(_ScheduleOp):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dynamic = {k for k in ("image_mask", "num_valid_tokens") if kwargs[k] is not None}
+
+    def __call__(self, logits, **kwargs):
+        self.events.append("route")
+        assert {k for k, value in kwargs.items() if value is not None} == self.dynamic
+        ids = torch.zeros_like(logits[:, :1], dtype=torch.int32)
+        if "image_mask" in self.dynamic:
+            ids[:, 0] = kwargs["image_mask"]
+        if "num_valid_tokens" in self.dynamic:
+            ids[torch.arange(len(ids)) >= kwargs["num_valid_tokens"]] = -1
+        return SimpleNamespace(ids=ids, weights=ids + 1, selected_logits=logits[:, :1])
+
+
+class _Routed(_ScheduleOp):
+    def __call__(self, source, ids, weights, *, router_logits, selected_logits, image_mask):
+        self.events.append("experts")
+        assert torch.equal(router_logits, source.float() + 1)
+        assert torch.equal(selected_logits, router_logits[:, :1])
+        if image_mask is not None:
+            assert torch.equal(ids[:, 0].clamp_min(0).bool(), image_mask & (ids[:, 0] >= 0))
+        return source * weights
+
+
+class _Shared(_ScheduleOp):
+    supports_residual = True
+
+    def __call__(self, source, *, residual=None):
+        assert self.ready
+        self.events.append("residual" if residual is not None else "shared")
+        out = source + 3
+        return out if residual is None else residual + out
+
+
+class _Overlap(overlap.ConcurrentSharedExpert):
+    def __init__(self, shared, *, defer_launch, split_down=False, **kwargs):
+        self.shared = shared
+        self.defer_launch = defer_launch
+        if split_down:
+            self.set_schedule("split_down_pre_route")
+
+    def functional(self, *, session):
+        self.events = session.events
+        return self
+
+    def start(self, source, *, anchors, launch_order=None):
+        order = self.launch_order if launch_order is None else launch_order
+        self.events.append(("fork", order, len(anchors)))
+        assert torch.equal(anchors[0], source.float() + 1)
+        if len(anchors) == 2:
+            assert anchors[1].dtype == torch.int32
+        return source
+
+    def finish(self, pending, routed, *, launch_order=None):
+        order = self.launch_order if launch_order is None else launch_order
+        self.events.append(("join", order))
+        return self.shared(pending)
+
+
+def _isolate_moe(monkeypatch):
+    """Pass the supplied rows through the non-MoE sublayers without changing their layout."""
+    class PassThrough:
+        plan = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, x, *args, **kwargs):
+            return (x, x, x, x) if "pre_out" in kwargs else x
+
+    class Attention(PassThrough):
+        def __call__(self, x, metadata, selection, **kwargs):
+            return x, None, selection
+
+    monkeypatch.setattr(decoder, "PreparedAttention", Attention)
+    monkeypatch.setattr(decoder, "PreparedMHC", PassThrough)
+    monkeypatch.setattr(decoder, "PreparedAllReduce", PassThrough)
+    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
+
+
+@pytest.fixture
+def schedule_layer(monkeypatch):
+    _isolate_moe(monkeypatch)
+    monkeypatch.setattr(decoder, "UnquantizedProjection", _Projection)
+    monkeypatch.setattr(decoder, "PreparedRouter", _Router)
+    monkeypatch.setattr(decoder, "PreparedRoutedExperts", _Routed)
+    monkeypatch.setattr(decoder, "PreparedMLP", _Shared)
+    monkeypatch.setattr(decoder, "ConcurrentSharedExpert", _Overlap)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda session, callback: session.finalizers.append(callback))
+    monkeypatch.setattr(side_streams, "side_stream", lambda device, name, **kw: name)
+
+    def build(session, *, mode="decode", rows=4, hidden=8, split=False, prefill_overlap=True, vision=False,
+              valid=False, reserve_sms=0, offload=None, world=4, steering=None, runtime=None, carry=False):
+        scratch = decoder.Scratch.allocate(rows, 1, world, "meta")
+        # CUDA declaration geometry selects the stream policy. The trial tensors stay on CPU.
+        output = SimpleNamespace(shape=(rows, 5120), dtype=torch.bfloat16, device=torch.device("cuda:0"))
+        scratch = replace(
+            scratch, attention=replace(scratch.attention, output=output),
+            ffn_hc=replace(scratch.ffn_hc, normalized=torch.empty((rows, hidden), dtype=torch.bfloat16)),
+        )
+        policy = decoder._default_policy(None, world_size=world, tokens=rows)
+        policy = replace(
+            policy, decode=replace(policy.decode, roce_l2_prefetch=split),
+            prefill=replace(policy.prefill, prefill_shared_overlap=prefill_overlap),
+        )
+        text = {
+            "rms_norm_eps": 1e-6, "hc_eps": 1e-6, "hc_sinkhorn_iters": 20, "scoring_func": "sqrtsoftplus",
+            "norm_topk_prob": True, "routed_scaling_factor": 2.5, "swiglu_limit": 10.,
+        }
+        norm = torch.empty(5120, dtype=torch.bfloat16, device="meta")
+        weights = SimpleNamespace(
+            engram=None, attention=None, residual={"attn_norm.weight": norm, "ffn_norm.weight": norm},
+            experts=SimpleNamespace(
+                vision_correction=torch.zeros(384) if vision else None, correction=None, shared=None,
+                router=torch.empty(384, hidden, device="meta"), hot_map=torch.arange(384) if offload == "map" else None,
+                experts=SimpleNamespace(_is_offloaded_layer_scales=offload == "scales"),
+            ),
+        )
+        metadata = SimpleNamespace(token_ids=torch.zeros(rows, dtype=torch.int64),
+                                   live_counts=torch.tensor([rows], dtype=torch.int32) if valid else None)
+        return decoder.PreparedLayer(
+            3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+            shard=SimpleNamespace(world_size=world), mode=mode, runtime=runtime, coordinator=None,
+            session=session, name="layer", workspace=decoder.ScratchArena("cpu", overlap=True),
+            carry=carry, defer_post=True, policy=policy, reserve_sms=reserve_sms, steering=steering,
+        )
+
+    return build
+
+
+def _session(*, effort="default"):
+    class Session:
+        autotune = True
+        autotune_effort = effort
+
+    session = Session()
+    session.events = []
+    session.finalizers = []
+    return session
+
+
+@pytest.mark.parametrize("mode", ["decode", "verify", "draft"])
+@pytest.mark.parametrize("rows, split, capability, world, expected", [
+    (4, False, (12, 0), 4, "overlap_deferred"),
+    (5, False, (12, 0), 4, "overlap_immediate"),
+    (64, False, (12, 0), 4, "overlap_immediate"),
+    (65, False, (12, 0), 4, "overlap_deferred"),
+    (128, False, (12, 0), 4, "overlap_deferred"),
+    (129, True, (12, 0), 4, "serial"),
+    (4, True, (12, 0), 4, "split_down_post_route"),
+    (16, True, (12, 1), 4, "split_down_pre_route"),
+    (16, True, (12, 1), 3, "split_down_post_route"),
+    (17, True, (12, 1), 4, "overlap_immediate"),
+])
+def test_schedule_off_preserves_decode_policy(monkeypatch, schedule_layer, mode, rows, split, capability, world, expected):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    session = _session(effort="off")
+    layer = schedule_layer(session, mode=mode, rows=rows, split=split, world=world)
+    assert layer.shared_expert_schedule == expected
+    assert layer._split_shared_after_route == (expected == "split_down_post_route")
+    assert getattr(layer.concurrent_shared, "launch_order", None) == overlap.schedule_launch_order(expected)
+    assert not overlap.has_shared_expert_schedule_targets(session)
+    assert layer._schedule_handle is None
+    layer.release_examples()
+    assert (layer.shared is None) == (expected != "serial")
+
+
+@pytest.mark.parametrize("rows, enabled, expected", [
+    (4, True, "overlap_immediate"), (128, True, "overlap_immediate"),
+    (129, True, "serial"), (4, False, "serial"),
+])
+def test_schedule_off_preserves_prefill_policy(schedule_layer, rows, enabled, expected):
+    session = _session(effort="off")
+    layer = schedule_layer(session, mode="prefill", rows=rows, split=True, prefill_overlap=enabled)
+    assert layer.shared_expert_schedule == expected
+    assert not layer._split_shared_after_route
+    assert layer._schedule_handle is None
+    assert getattr(layer.concurrent_shared, "launch_order", None) == overlap.schedule_launch_order(expected)
+
+
+def test_row_sharded_dma_prefill_reports_immediate_overlap(monkeypatch):
+    from tests.recipes.test_deepseek41_moe_sm_reservation import _setup_prepared_layer_sm_reservation_harness
+    from tests.recipes.test_deepseek41_persistent_decode import _FakeCudaTensor
+
+    rows = 1024
+    _, weights, text, scratch, metadata = _setup_prepared_layer_sm_reservation_harness(
+        monkeypatch, rows=rows, world_size=4, is_roce_fn=lambda runtime: False,
+    )
+    monkeypatch.setattr(decoder, "ConcurrentSharedExpert", _Overlap)
+    monkeypatch.setattr(side_streams, "side_stream", lambda device, name: name)
+    attention = replace(scratch.attention, output=_FakeCudaTensor(scratch.attention.output))
+    policy = decoder._default_policy(None, world_size=4, tokens=rows, row_shard_prefill=True)
+    session = _session()
+    layer = decoder.PreparedLayer(
+        3, weights, None, replace(scratch, attention=attention), metadata, SimpleNamespace(config=SimpleNamespace(text=text)),
+        None, shard=SimpleNamespace(world_size=4, rank=0), mode="prefill", runtime=None, coordinator=None,
+        session=session, name="layer", workspace=decoder.ScratchArena("cpu", overlap=True), carry=False, defer_post=True,
+        row_shard_dma=True, pipelined_ffn=True, pipelined_attn="full",
+        policy=replace(policy, prefill=replace(policy.prefill, prefill_shared_overlap=True)),
+    )
+    assert layer.shared_expert_schedule == layer.concurrent_shared.schedule == "overlap_immediate"
+    assert not overlap.has_shared_expert_schedule_targets(session)
+
+
+@pytest.mark.parametrize("offload", ["scales", "tiered", "map", "prequantized"])
+def test_nonlocal_or_encoded_experts_keep_default_schedule(monkeypatch, schedule_layer, offload):
+    monkeypatch.setattr(_Routed, "_is_tiered_routed_experts", offload == "tiered", raising=False)
+    monkeypatch.setattr(_Routed, "prequantized_input", offload == "prequantized", raising=False)
+    session = _session()
+    layer = schedule_layer(session, offload=offload)
+    assert not overlap.has_shared_expert_schedule_targets(session)
+    assert layer.shared_expert_schedule == "overlap_deferred"
+    assert layer.concurrent_shared.launch_order == 1
+
+
+def test_schedule_tuning_coalesces_matching_layers_only(monkeypatch, schedule_layer):
+    session = _session()
+    layers = [schedule_layer(session, **options) for options in (
+        {}, {}, {"split": True}, {"mode": "verify"}, {"mode": "draft"}, {"mode": "prefill"},
+        {"mode": "prefill", "vision": True}, {"valid": True}, {"reserve_sms": 3}, {"steering": object()}, {},
+    )]
+    assert overlap.has_shared_expert_schedule_targets(session)
+    # A materialized scale expansion plan separates otherwise identical layers.
+    layers[-1].experts.scale_plan = _FakePlan("scales")
+    for finalize in session.finalizers:
+        finalize()
+    events = _install_fake_race_harness(monkeypatch, winner="serial")
+    report = overlap.tune_shared_expert_schedules(session)
+    assert [item["targets"] for item in report] == [2] + [1] * 9
+    assert [len(candidates) for candidates, _ in events["race_calls"]] == [3, 5] + [3] * 8
+    assert len(events["capture_calls"]) == 1
+    assert not overlap.has_shared_expert_schedule_targets(session)
+    assert all(layer.concurrent_shared is None and layer.shared.ready for layer in layers)
+
+
+@pytest.mark.parametrize("schedule, order, after_route", [
+    ("serial", None, False), ("overlap_immediate", 0, False), ("overlap_deferred", 1, False),
+    ("split_down_pre_route", 2, False), ("split_down_post_route", 2, True),
+])
+def test_trial_and_bound_layer_use_same_fork_and_epilogue(schedule_layer, schedule, order, after_route):
+    session = _session()
+    layer = schedule_layer(session, split=True, valid=True)
+    shared, owner = layer.shared, layer.concurrent_shared
+    metadata = layer.metadata
+    metadata.live_counts.fill_(3)
+    layer.release_examples()
+    assert layer.shared is shared and shared.ready
+    assert layer._schedule_handle is not None
+    trial = layer._build_schedule_trial()
+    forward = trial.build_candidate_forward(schedule)
+    assert isinstance(forward.moe, decoder._DeepSeekMoEScheduleRunner)
+    assert isinstance(forward, overlap._MoEScheduleForward)
+    assert isinstance(pickle.loads(pickle.dumps(forward.moe)), decoder._DeepSeekMoEScheduleRunner)
+    # The attention and mHC objects are local classes and cannot cross a compiler process boundary.
+    restored = pickle.loads(pickle.dumps(forward))
+    restored.source_buf.fill_(2)
+    restored.live_counts.copy_(metadata.live_counts)
+    restored()
+    expected = torch.full_like(restored.output_buf, 7)
+    expected[-1].fill_(5)
+    assert torch.equal(restored.output_buf, expected)
+    if order is None:
+        sequence = ["logits", "route", "experts", "residual"]
+    else:
+        fork = ("fork", order, 2 if after_route else 1)
+        routing = ["route", fork] if after_route else [fork, "route"]
+        sequence = ["logits", *routing, "experts", ("join", order), "shared"]
+    assert restored.moe.router.events == sequence
+    assert owner.launch_order == 2
+    layer.apply_shared_expert_schedule(schedule)
+    assert layer._schedule_handle is None
+    assert layer.shared_expert_schedule == schedule
+    assert layer._split_shared_after_route is after_route
+    if order is None:
+        assert layer.shared is shared and layer.concurrent_shared is layer._overlap_owner is None
+    else:
+        assert layer.shared is None and layer.concurrent_shared is owner and owner.launch_order == order
+    layer.release_examples()
+    incoming, *_ = layer((restored.source_buf,), torch.zeros(4, 4), metadata, None, (None, None, None))
+    assert session.events == sequence
+    assert torch.equal(incoming[0], expected)
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["post-y", "allreduce-post-y"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["bf16", "mxfp8"])
+def test_split_mhc_trial_matches_bound_expert_dispatch(monkeypatch, schedule_layer, fused, encoded):
+    from b12x.norm import mhc
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from hyperflare_recipes.fixtures.fused_moe import quantize_mxfp8_fixture
+    from tests.components.test_moe_functional import _expert_owner
+
+    class MHC(_ScheduleOp):
+        @staticmethod
+        def fits(*args, **kwargs):
+            return fused
+
+        def __init__(self, *args, session, experts=None, **kwargs):
+            if experts is not None:
+                session.finalizers.append(lambda: setattr(self, "emit_mxfp8", encoded))
+
+        def post_y_norm(self, x, *args, **kwargs):
+            values, scales = quantize_mxfp8_fixture(x) if self.emit_mxfp8 else (None, None)
+            return x, x, values, scales
+
+        __call__ = post_y_norm
+
+        def start_sinkhorn(self, residual, *args, **kwargs):
+            return SimpleNamespace(pre_out=residual)
+
+        def finish_sinkhorn(self, pending, dep):
+            return dep, dep, pending.pre_out
+
+    monkeypatch.setattr(mhc, "supports_split_lagged", lambda *args: True)
+    monkeypatch.setattr(decoder, "SplitLaggedMHC", MHC)
+    monkeypatch.setattr(decoder, "PreparedFusedMhcAllReducePostYNorm", MHC)
+    session = _session()
+    layer = schedule_layer(session, runtime=object(), hidden=64)
+    metadata = layer.metadata
+    layer.experts = _expert_owner()
+    layer.experts.output_layout = ((4, 64), (64, 1), torch.bfloat16)
+    for finalize in session.finalizers:
+        finalize()
+    assert layer._schedule_handle.key.to_geometry()["routed_signature"]["prequant_mxfp8"] is encoded
+    trial = layer._build_schedule_trial()
+    assert trial.resident_bytes == sum(t.nbytes for t in trial.owners)
+    forward = trial.build_candidate_forward("overlap_immediate")
+    layer.apply_shared_expert_schedule("overlap_immediate")
+    plain = torch.ops.b12x.prepared_moe_out.default
+    prequant = torch.ops.b12x.prepared_moe_prequant_out.default
+    seen = []
+
+    class ObserveExperts(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func not in (plain, prequant):
+                return func(*args, **(kwargs or {}))
+            seen.append(func)
+            if func == prequant:
+                torch.testing.assert_close(args[1:3], quantize_mxfp8_fixture(args[0]), rtol=0, atol=0)
+            output = args[5] if func == prequant else args[3]
+            output.copy_(args[0])
+
+    for produce in (*trial.produce_inputs, *trial.holdout_producers):
+        produce()
+        seen.clear()
+        with ObserveExperts():
+            forward()
+            incoming, *_ = layer((forward.source_buf,), torch.zeros(4, 4), metadata, None, (None, None, None))
+        assert seen == [prequant if encoded else plain] * 2
+        assert torch.equal(trial.output_tensor, incoming[0])
+    restored = pickle.loads(pickle.dumps(forward))
+    with ObserveExperts():
+        restored()
+    assert torch.equal(restored.output_buf, trial.output_tensor)
+
+
+def test_compiled_stage_identity_distinguishes_all_launch_schedules(schedule_layer):
+    from hyperflare_recipes.recipes.deepseek41.staged import _layer_structural_signature
+
+    keys = set()
+    for schedule in overlap.ALL_SHARED_EXPERT_SCHEDULES:
+        layer = schedule_layer(_session(), split=True)
+        layer.release_examples()
+        layer.apply_shared_expert_schedule(schedule)
+        keys.add(_layer_structural_signature(layer, in_mode="single", out_mode="single"))
+    assert len(keys) == 5
+
+
+@pytest.mark.parametrize("vision", [True, False])
+@pytest.mark.parametrize("valid", [True, False])
+def test_prefill_trial_owns_dynamic_routes_and_preserves_pair_output(schedule_layer, vision, valid):
+    session = _session()
+    layer = schedule_layer(session, mode="prefill", vision=vision, valid=valid, steering=object())
+    layer.release_examples()
+    assert layer.image_mask is layer.metadata is layer.scratch is None
+    trial = layer._build_schedule_trial()
+    assert trial.signature_kind == "prefill"
+    assert trial.resident_bytes == sum(t.nbytes for t in trial.owners)
+    forward = trial.build_candidate_forward("serial")
+    mask = forward.run_kwargs["image_mask"]
+    assert (mask is not None) == vision
+    assert (forward.live_counts is not None) == valid
+    if vision:
+        assert mask.shape == (4,) and mask.dtype == torch.bool
+        assert any(t is mask for t in trial.owners)
+        trial.holdout_producers[0]()
+        assert mask.any() and not mask.all()
+        trial.produce_inputs[0]()
+        assert not mask.any()
+        trial.holdout_producers[0]()
+    if valid:
+        forward.live_counts.fill_(3)
+    forward.source_buf.fill_(2)
+    forward()
+    expected = torch.full_like(forward.source_buf, 2)
+    if vision:
+        expected[mask] = 4
+    if valid:
+        expected[-1].zero_()
+    assert torch.equal(forward.output_buf[0], expected)
+    assert torch.equal(forward.output_buf[1], forward.source_buf + 3)
+    assert session.events == ["logits", "route", "experts", "shared"]
+    routed, shared = forward.moe._run_schedule(
+        forward.source_buf, schedule="overlap_immediate", combine_output=False,
+        image_mask=mask, num_valid_tokens=forward.live_counts,
+    )
+    assert torch.equal(shared, forward.output_buf[1])
+    assert torch.equal(routed, forward.output_buf[0])
+
+
+@pytest.mark.parametrize("holdout", [False, True], ids=["benchmark", "image-holdout"])
+def test_tuner_rejects_swapped_branches_with_equal_sum(monkeypatch, schedule_layer, holdout):
+    session = _session()
+    layer = schedule_layer(session, mode="prefill", vision=True, steering=object())
+    for finalize in session.finalizers:
+        finalize()
+    race = _install_fake_race_harness(monkeypatch, winner="overlap_immediate")
+    run = decoder._DeepSeekMoEScheduleRunner._run_schedule
+
+    def swap_branches(self, source, *, schedule, **kwargs):
+        routed, shared = run(self, source, schedule=schedule, **kwargs)
+        if schedule == "overlap_immediate" and bool(kwargs["image_mask"].any()) == holdout:
+            return shared, routed
+        return routed, shared
+
+    monkeypatch.setattr(decoder._DeepSeekMoEScheduleRunner, "_run_schedule", swap_branches)
+    with pytest.raises(AssertionError, match="Tensor-likes are not close"):
+        overlap.tune_shared_expert_schedules(session)
+    assert ("overlap_immediate" in race["validated_schedules"]) is holdout
+    assert layer._schedule_handle is not None
+
+
+def test_schedule_trials_reject_unknown_or_unavailable_overlap(schedule_layer):
+    layer = schedule_layer(_session())
+    trial = layer._build_schedule_trial()
+    forward = trial.build_candidate_forward("serial")
+    runner = replace(forward.moe, overlap_owner=None)
+    with pytest.raises(ValueError, match="without an overlap owner"):
+        runner._run_schedule(forward.source_buf, schedule="overlap_deferred")
+    with pytest.raises(ValueError, match="unknown shared-expert schedule"):
+        runner._run_schedule(forward.source_buf, schedule="unknown")
+
+
+def test_linked_mhc_reductions_do_not_race_serial_residual_fusion(monkeypatch, schedule_layer):
+    from b12x.norm import mhc
+
+    class FusedMHC(_ScheduleOp):
+        @staticmethod
+        def fits(*args, **kwargs):
+            return True
+
+        def __init__(self, *args, runtime, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.runtime = runtime
+
+    monkeypatch.setattr(mhc, "supports_split_lagged", lambda *args: True)
+    monkeypatch.setattr(decoder, "SplitLaggedMHC", _ScheduleOp)
+    monkeypatch.setattr(decoder, "PreparedFusedMhcAllReducePostYNorm", FusedMHC)
+    session = _session()
+    runtime = object()
+    layers = [schedule_layer(session, runtime=runtime, carry=carry) for carry in (False, True)]
+    decoder._link_fused_mhc_layers(layers)
+    for finalize in session.finalizers:
+        finalize()
+    assert layers[0].defer_mlp_reduce and not layers[1].defer_mlp_reduce
+    for layer in layers:
+        trial = layer._build_schedule_trial()
+        trial.produce_inputs[0]()
+        trial.build_candidate_forward("serial")()
+        assert session.events[-1] == ("shared" if layer.defer_mlp_reduce else "residual")
+    _install_fake_race_harness(monkeypatch, winner="overlap_immediate")
+    report = overlap.tune_shared_expert_schedules(session)
+    assert [r["geometry"]["routed_signature"]["combine_output"] for r in report] == [False, True]
+
+
+@pytest.mark.parametrize("reference", [True, False], ids=["reference", "rank"])
+@pytest.mark.parametrize("compiled, registered", [(True, True), (False, True), (True, False)])
+def test_bootstrap_races_after_kernel_binding_before_scratch_release(
+    monkeypatch, tmp_path, schedule_layer, reference, compiled, registered,
+):
+    """Run both catalog builders up to scratch retirement with one CPU MoE target."""
+    from hyperflare_recipes.components import model, tiered_moe_offload
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as boot
+    from hyperflare_recipes.recipes.deepseek41 import (
+        reference_cache,
+        reference_engram,
+        reference_model,
+    )
+
+    class Released(Exception):
+        pass
+
+    events = []
+    scopes = []
+    tuning = {}
+    session = _session()
+    layer = schedule_layer(session) if registered else None
+    coordinator = None if reference else SimpleNamespace(spans_hosts=False, ranks=(0,), barrier=lambda *a: None)
+    config = boot.PreparationConfig(
+        parameters=replace(boot._default_parameters(), speculation=None, compiled_forwards=compiled),
+        policy=decoder._default_policy(None, world_size=4, tokens=128), kernel_cache=tmp_path,
+    )
+
+    @contextmanager
+    def scope(name):
+        scopes.append(name)
+        try:
+            yield
+        finally:
+            assert scopes.pop() == name
+
+    def tune(**kwargs):
+        events.append(("kernels", tuple(scopes)))
+        for finalize in session.finalizers:
+            finalize()
+        return tuning
+
+    def release():
+        events.append(("release", tuple(scopes)))
+        raise Released
+
+    race = _install_fake_race_harness(monkeypatch, winner="serial")
+    capture = overlap.capture_forwards
+
+    def capture_trials(*args, **kwargs):
+        events.append(("trials", tuple(scopes)))
+        assert layer.scratch is None and layer.shared.ready
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(overlap, "capture_forwards", capture_trials)
+    session.__enter__ = lambda: session
+    session.register_benchmark_resource = lambda *args, **kw: None
+    session.register_scratch = lambda arena: None
+    session.tune = tune
+    session.release_example_owners = lambda: events.append(("owners", tuple(scopes)))
+    monkeypatch.setattr(boot, "RecordedPreparationSession", lambda **kw: session)
+    monkeypatch.setattr(boot, "ScratchArena", lambda *a, **kw: SimpleNamespace(release_preparation=release))
+    monkeypatch.setattr(boot, "_tuning_growth_scope", lambda *a, **kw: scope("growth"))
+    monkeypatch.setattr(boot, "_compile_worker_scope", lambda *a, **kw: scope("workers"))
+    monkeypatch.setattr(boot, "serving_modes", lambda *args: ())
+    monkeypatch.setattr(boot, "virtual_device_memory", lambda *a, **kw: 128 << 30)
+    monkeypatch.setattr(boot, "release_unused", lambda: None)
+    monkeypatch.setattr(boot, "reset_failed_preparation_graphs", lambda *a, **kw: None)
+
+    class CpuDevice:
+        cuda = SimpleNamespace(set_device=lambda dev: None, Stream=lambda **kw: object(),
+                               memory_allocated=lambda dev: 0, empty_cache=lambda: None)
+
+        def device(self, *args):
+            return torch.device("cpu")
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    monkeypatch.setattr(boot, "torch", CpuDevice())
+    storage = SimpleNamespace(transient=lambda: scope("transient"), graph_pool=SimpleNamespace(id=1),
+                              peer_storage=None, host_allocate=None)
+    pool = SimpleNamespace(clear_for_preparation=lambda: None, backing=None, memory_capacity=None,
+                           reserved_region=lambda name: None)
+    layout = SimpleNamespace(row_bytes=1024, snapshot_capacity=lambda size: 4)
+
+    @dataclass
+    class Buffers:
+        readiness_runtime: object = None
+        share_token_map: bool = False
+        prefetch_mailboxes = None
+        grammar_mask = None
+        timings = None
+        geometry = SimpleNamespace(layer_ids=())
+
+        def buffers(self):
+            return {}
+
+    for cls in (boot.DeviceRequestState, boot.BatchInputs, boot.AdmissionBuffers, boot.StateCommands,
+                boot.CompletionOutputs):
+        monkeypatch.setattr(cls, "allocate", staticmethod(lambda *a, **kw: Buffers()))
+
+    if reference:
+        monkeypatch.setattr(reference_model, "_restore_reference_process_globals", lambda count: None)
+        monkeypatch.setattr(reference_cache.ReferenceCacheLayout, "from_config", staticmethod(
+            lambda *a, **kw: SimpleNamespace(continuation=layout, pages=(("kv", (4096,)),))
+        ))
+        monkeypatch.setattr(reference_cache.ReferenceCacheStorage, "allocate", staticmethod(lambda *a, **kw: pool))
+        monkeypatch.setattr(reference_engram.ReferenceEngramHistory, "from_config", staticmethod(lambda *a: None))
+        ref_model = SimpleNamespace(
+            experts=SimpleNamespace(mover=None), delivery=Buffers(), cfg=SimpleNamespace(vocab_size=129280),
+            draft=None, yoco_keep_tokens=None, bind_low_latency_fp8_projections=lambda **kw: None,
+            bind_sm103_decode_optimizations=lambda **kw: (), bind_prefill_staging=lambda *a, **kw: None,
+        )
+        with pytest.raises(Released):
+            boot._assemble_reference_prepared_model(
+                ref_model, config=config, metadata_path=tmp_path, snapshot_name="test", identity="test",
+                session=session, core_storage=storage, sequence=None, frame=None, weights_bytes=0,
+                tier_bytes=0, has_vision=False,
+            )
+    else:
+        (tmp_path / "config.json").write_text("{}")
+        manifest = SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path, shards=(), shard_paths=())
+        weights = SimpleNamespace(config=SimpleNamespace(decoder_start=None, is_exl3=False), vision=None)
+        tiered = SimpleNamespace(enabled=False, packer=None, shares_resident_slabs=False, identity_fields=dict,
+                                 bind_weights=lambda *a, **kw: None, register_buffers=lambda b: None, close=lambda: None)
+        monkeypatch.setattr(boot, "inspect_indexed_checkpoint", lambda path: manifest)
+        monkeypatch.setattr(model, "validate_max_position_embeddings", lambda *a, **kw: None)
+        monkeypatch.setattr(tiered_moe_offload.TieredMoeAttachment, "configure", staticmethod(lambda *a, **kw: tiered))
+        monkeypatch.setattr(boot.ModelWeights, "load", staticmethod(lambda *a, **kw: weights))
+        monkeypatch.setattr(boot, "persistent_zeros", lambda n, dtype, device: torch.zeros(n, dtype=dtype))
+        monkeypatch.setattr(boot.Tables, "prepare", staticmethod(lambda *a, **kw: Buffers()))
+        monkeypatch.setattr(boot, "continuation_layout", lambda *a, **kw: layout)
+        monkeypatch.setattr(boot, "page_bytes", lambda cfg: 4096)
+        monkeypatch.setattr(boot.ContinuationPool, "allocate", staticmethod(lambda *a, **kw: pool))
+        monkeypatch.setattr(boot, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
+        monkeypatch.setattr(boot, "CollectivePreparation", lambda group: coordinator)
+        monkeypatch.setattr(boot, "_collective_runtimes", lambda *a, **kw: (None,) * 5)
+        monkeypatch.setattr(boot, "_kv_gather_runtime", lambda *a, **kw: None)
+        monkeypatch.setattr(boot, "_context_gather_runtime", lambda *a, **kw: None)
+        monkeypatch.setattr(boot.Scratch, "allocate", staticmethod(lambda *a, **kw: None))
+        monkeypatch.setattr(boot.PromptScoring, "allocate", staticmethod(lambda *a, **kw: None))
+        with pytest.raises(Released):
+            boot._prepare_rank_impl(tmp_path, config, rank=0, group=object(), core_storage=storage, _dcp_cleanup=[])
+
+    growth = () if reference else ("growth",)
+    expected = [("kernels", (*growth, "transient"))]
+    if registered and compiled:
+        expected.append(("trials", ("transient",) if reference else ("growth", "workers", "transient")))
+        assert tuning["shared_expert_schedules"][0]["implementation"] == "serial"
+        assert layer.concurrent_shared is None and layer._overlap_owner is None
+        assert layer._schedule_handle is None and layer.shared.ready
+        _, kwargs = race["capture_calls"][0]
+        assert kwargs["coordinator"] is coordinator and kwargs["cache_root"] == tmp_path
+    else:
+        assert "shared_expert_schedules" not in tuning
+        assert not race["capture_calls"]
+        if registered:
+            assert not overlap.has_shared_expert_schedule_targets(session)
+            assert layer.shared is None and layer._schedule_handle is None
+            assert layer.concurrent_shared is layer._overlap_owner
+    if not reference:
+        expected.append(("owners", growth))
+    assert events == [*expected, ("release", growth)]
+
+
+def test_post_init_defer_ffn_sinkhorn_refreshes_schedule_key(monkeypatch, schedule_layer):
+    session = _session()
+    layer = schedule_layer(session)
+    layer.defer_ffn_sinkhorn = True
+    for finalize in session.finalizers:
+        finalize()
+    _install_fake_race_harness(monkeypatch, winner="overlap_immediate")
+    report = overlap.tune_shared_expert_schedules(session)
+    assert len(report) == 1
+    assert report[0]["geometry"]["routed_signature"]["combine_output"] is False
+    assert layer.shared is None and layer._schedule_handle is None

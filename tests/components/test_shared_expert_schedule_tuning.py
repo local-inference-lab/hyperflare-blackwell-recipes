@@ -1143,7 +1143,7 @@ def test_glm53_combine_output_false_eliminates_serial_residual_bias(monkeypatch)
     trial.produce_inputs[0]()
     trial.build_candidate_forward(SHARED_EXPERT_SCHEDULE_SERIAL)()
     assert residual_calls == [False]
-    assert torch.equal(trial.output_tensor, routed + shared)
+    assert torch.equal(trial.output_tensor, torch.stack((routed, shared)))
 
     # By contrast, combine_output=True DOES use residual=routed on serial when supports_residual=True.
     residual_calls.clear()
@@ -1151,6 +1151,7 @@ def test_glm53_combine_output_false_eliminates_serial_residual_bias(monkeypatch)
     trial_tp1.produce_inputs[0]()
     trial_tp1.build_candidate_forward(SHARED_EXPERT_SCHEDULE_SERIAL)()
     assert residual_calls == [True]
+    assert torch.equal(trial_tp1.output_tensor, routed + shared)
 
 
 def test_heterogeneous_layers_and_child_plan_differences_never_coalesce(monkeypatch):

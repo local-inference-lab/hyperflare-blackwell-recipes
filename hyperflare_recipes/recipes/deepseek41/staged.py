@@ -1064,6 +1064,7 @@ def _layer_structural_signature(
         None if shared is None else type(shared).__name__,
         bool(getattr(shared, "supports_residual", False)),
         getattr(layer, "concurrent_shared", None) is not None,
+        getattr(layer, "shared_expert_schedule", None),
         bool(getattr(layer, "shared_joins_before_experts", False)),
         bool(getattr(layer, "prefill_shared_preinit_scatter", False)),
         bool(getattr(layer, "prefill_reuse_w1_scales", False)),

@@ -1385,6 +1385,27 @@ def _admission_host_allocator(policy, host_allocator):
     return None
 
 
+def _tune_shared_expert_schedules(
+    session, tuning, *, config, core_storage, progress, coordinator=None, compile_scope=contextlib.nullcontext
+):
+    """Race local MoE forwards after kernel binding and before releasing preparation owners."""
+    from hyperflare_recipes.components.expert_overlap import (
+        bind_default_shared_expert_schedules,
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+
+    if not has_shared_expert_schedule_targets(session):
+        return
+    if config.compile_decoder:
+        with phase(progress, "Tune shared-expert overlap"), compile_scope(), core_storage.transient():
+            tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+                session, coordinator=coordinator, cache_root=config.kernel_cache,
+            )
+    else:
+        bind_default_shared_expert_schedules(session)
+
+
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
     if tight_tp3_resident:
@@ -2066,6 +2087,9 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     try:
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        _tune_shared_expert_schedules(
+            session, tuning, config=config, core_storage=core_storage, progress=progress,
+        )
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         arena.release_preparation()
         release_unused()
@@ -3828,18 +3852,14 @@ def _prepare_rank_impl(
             tuning_growth_mib=policy.memory.tuning_growth_mib if tight_tp3_resident else None,
         )
         if tight_tp3_resident and policy.memory.compiler_worker_device_bytes is not None:
-            compile_scope = worker_device_bytes_override(int(policy.memory.compiler_worker_device_bytes))
+            compile_scope = partial(worker_device_bytes_override, int(policy.memory.compiler_worker_device_bytes))
         else:
-            compile_scope = _compile_worker_scope(
-                device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
+            compile_scope = partial(
+                _compile_worker_scope, device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
                 is_trellismx=is_trellismx,
             )
-        with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool):
-            with (
-                growth_scope,
-                phase(progress, "Prepare and tune kernels") as stage,
-                core_storage.transient(),
-            ):
+        with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool), growth_scope:
+            with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
                 tuning = session.tune(
                     show_progress=progress is not None and rank == 0,
                     console=stage.console,
@@ -3866,6 +3886,10 @@ def _prepare_rank_impl(
             examples.clear()
             vision_max = vision_storage = None
             prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+            _tune_shared_expert_schedules(
+                session, tuning, config=config, core_storage=core_storage, progress=progress,
+                coordinator=coordinator, compile_scope=compile_scope,
+            )
             _release_preparation_session_owners(session, tight_tp3_resident=tight_tp3_resident)
             arena.release_preparation()
             _release_core_storage_preparation_caches(
@@ -3907,7 +3931,7 @@ def _prepare_rank_impl(
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-        with compile_scope:
+        with compile_scope():
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
                 progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,

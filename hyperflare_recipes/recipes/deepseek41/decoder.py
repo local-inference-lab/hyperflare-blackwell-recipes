@@ -39,7 +39,23 @@ from hyperflare_recipes.components.collectives import (
     row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    update_shared_expert_schedule_target_key,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
@@ -3213,6 +3229,52 @@ def _resolve_dcp_recon_index(attention, dcp_recon_index, device):
     return None
 
 
+@dataclass(frozen=True)
+class _DeepSeekMoEScheduleRunner:
+    """Keep attention, Engram and TP collectives out of the compiled MoE trial."""
+
+    router_projection: UnquantizedProjection
+    router: PreparedRouter
+    experts: PreparedRoutedExperts
+    shared: PreparedMLP
+    overlap_owner: ConcurrentSharedExpert | None
+    has_image_mask: bool
+    has_valid_tokens: bool
+
+    def _run_schedule(
+        self, source, *, schedule: str, num_valid_tokens=None, image_mask=None,
+        combine_output: bool = True, prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
+        order = schedule_launch_order(schedule)
+        overlap = None if order is None else self.overlap_owner
+        if order is not None and overlap is None:
+            raise ValueError(f"cannot run shared-expert schedule {schedule!r} without an overlap owner")
+        logits = self.router_projection(source)
+        after_route = schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+        if overlap is not None and not after_route:
+            pending = overlap.start(source, anchors=(logits,), launch_order=order)
+        router_kwargs = {}
+        if self.has_image_mask:
+            router_kwargs["image_mask"] = image_mask
+        if self.has_valid_tokens:
+            router_kwargs["num_valid_tokens"] = num_valid_tokens
+        route = self.router(logits, **router_kwargs)
+        if after_route:
+            pending = overlap.start(source, anchors=(logits, route.ids), launch_order=order)
+        prequant_kw = {} if prequant is None else {"prequant_a_values": prequant[0], "prequant_a_scales": prequant[1]}
+        routed = self.experts(
+            source, route.ids, route.weights, router_logits=logits, selected_logits=route.selected_logits,
+            image_mask=image_mask if self.has_image_mask else None, **prequant_kw,
+        )
+        if overlap is None:
+            if combine_output and getattr(self.shared, "supports_residual", False):
+                return self.shared(source, residual=routed)
+            shared = self.shared(source)
+        else:
+            shared = overlap.finish(pending, routed, launch_order=order)
+        return torch.add(routed, shared) if combine_output else (routed, shared)
+
+
 class PreparedLayer:
     hot_map = None
     steering = None
@@ -3969,6 +4031,11 @@ class PreparedLayer:
             if self.attn_fused_mhc is not None:
                 self.attn_fused_mhc.dense_projection = self.attention.projections["qkv_a"]
         self.hot_map = getattr(weights.experts, "hot_map", None)
+        self._overlap_owner = None
+        self._schedule_handle = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
+        self._split_shared_after_route = False
+        self.has_image_mask = self.image_mask is not None
         device = s.attention.output.device
         dtype = s.attention.output.dtype
         if self.persistent_decode is not None:
@@ -4624,6 +4691,7 @@ class PreparedLayer:
                         accept_external_encoded=ffn_shared_encoded is not None,
                         stage_strided_external_a=bool(self._strided_ffn_a_requested and not shared_native_strided_a),
                     )
+                    self.shared_expert_schedule = self.concurrent_shared.schedule
             self.mlp_reduce = None
             if self.is_asym_row_shard:
                 rs_in_0 = (
@@ -5542,14 +5610,9 @@ class PreparedLayer:
                 round_silu=False,
                 activation_mode="auto",
             )
-            self.concurrent_shared = None
-            self._split_shared_after_route = False
-            if (
-                mode in ("decode", "verify", "draft")
-                and s.ffn_hc.normalized.shape[0] <= 128
-                and workspace.overlap
-            ):
-                rows = s.ffn_hc.normalized.shape[0]
+            rows = s.ffn_hc.normalized.shape[0]
+            use_split_down = False
+            if mode in ("decode", "verify", "draft") and rows <= 128 and workspace.overlap:
                 use_split_down = bool(decode_pol.roce_l2_prefetch and rows <= 16)
                 up_proj = getattr(self.shared, "up_projection", None)
                 sh1_out = getattr(up_proj, "out_features", 0)
@@ -5566,8 +5629,13 @@ class PreparedLayer:
                 # router_projection drains L2 before routed MoE evicts it
                 # while leaving 12 SMs free for _route_topk and dispatch;
                 # wider TP=3 SH1 (N=1536 -> 96 CTAs) launches after routing.
-                self._split_shared_after_route = bool(
-                    use_split_down and not is_sm121_subwave_sh1
+                self._split_shared_after_route = bool(use_split_down and not is_sm121_subwave_sh1)
+                default_defer = False if use_split_down else (rows <= 4 or rows > 64)
+                self.shared_expert_schedule = default_shared_expert_schedule(
+                    overlap=True,
+                    defer_launch=default_defer,
+                    split_down=use_split_down,
+                    split_after_route=self._split_shared_after_route,
                 )
                 decode_shared_stream = None
                 if use_split_down and device.type == "cuda" and torch.cuda.is_available():
@@ -5581,19 +5649,19 @@ class PreparedLayer:
                     decode_shared_stream = side_streams.side_stream(
                         cuda_dev, "ds41-decode-shared", low_priority=True
                     )
-                self.concurrent_shared = ConcurrentSharedExpert(
+                self._overlap_owner = ConcurrentSharedExpert(
                     self.shared,
                     parallel_plans=(self.router.plan, self.experts.plan),
                     session=session,
                     workspace=workspace,
-                    defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
+                    defer_launch=default_defer,
                     **({"split_down": True, "stream": decode_shared_stream} if use_split_down else {}),
                 )
             elif (
                 mode == "prefill"
                 and device.type == "cuda"
                 and prefill_pol.prefill_shared_overlap
-                and s.ffn_hc.normalized.shape[0] <= 128
+                and rows <= 128
                 and isinstance(workspace, ScratchArena)
                 and workspace.overlap
             ):
@@ -5610,7 +5678,8 @@ class PreparedLayer:
                     )
                     if p is not None
                 )
-                self.concurrent_shared = ConcurrentSharedExpert(
+                self.shared_expert_schedule = default_shared_expert_schedule(overlap=True, defer_launch=False)
+                self._overlap_owner = ConcurrentSharedExpert(
                     self.shared,
                     parallel_plans=m128_shared_parallel,
                     session=session,
@@ -5618,6 +5687,7 @@ class PreparedLayer:
                     defer_launch=False,
                     stream=side_streams.side_stream(device, "ds41-prefill-shared"),
                 )
+            self.concurrent_shared = self._overlap_owner
             if use_padded_dma:
                 self.mlp_reduce = PreparedAllReduce(
                     mlp_in, mlp_out, runtime=runtime, coordinator=coordinator, session=session, name=name + ".mlp_reduce"
@@ -5658,6 +5728,11 @@ class PreparedLayer:
                     name=name + ".post",
                 )
             )
+
+            if self._overlap_owner is not None and session_autotune_enabled(session):
+                self._register_shared_expert_schedule(
+                    session, weights.experts, reserve_sms=reserve_sms, split_down=use_split_down
+                )
 
         if self.attention_hc is not None:
             self.attention_hc.functional()
@@ -5728,15 +5803,134 @@ class PreparedLayer:
             self.router.functional(session=session)
         if self.experts is not None:
             self.experts.functional(session=session)
-        if self.concurrent_shared is None:
-            if self.shared is not None:
-                self.shared.functional(session=session)
-        else:
+        if self.shared is not None and (self.concurrent_shared is None or self._schedule_handle is not None):
+            self.shared.functional(session=session)
+        if self.concurrent_shared is not None:
             self.concurrent_shared.functional(session=session)
         if self.post is not None:
             self.post.functional()
-        self.has_image_mask = self.image_mask is not None
         register_finalizer(session, self.release_examples)
+
+    def _register_shared_expert_schedule(self, session, weights, *, reserve_sms, split_down):
+        is_offloaded = (
+            getattr(weights.experts, "_is_offloaded_layer_scales", False)
+            or getattr(self.experts, "_is_offloaded_layer_scales", False)
+            or getattr(self.experts, "_is_tiered_routed_experts", False)
+            or self.hot_map is not None
+        )
+        if is_offloaded or getattr(self.experts, "prequantized_input", False):
+            return
+
+        scratch = self.scratch
+        source = scratch.ffn_hc.normalized
+        self._schedule_rows, self._schedule_hidden = source.shape
+        self._schedule_device = source.device
+        sh_intermediate = int(scratch.shared.intermediate.shape[-1])
+        signature = {
+            "recipe": "deepseek41",
+            "cls": "PreparedLayer",
+            "mode": self.mode,
+            "num_experts": int(scratch.router_logits.shape[-1]),
+            "top_k": int(scratch.router.ids.shape[-1]),
+            "routed_intermediate": int(getattr(weights.experts, "intermediate_size", sh_intermediate)),
+            "world_size": int(self.world_size),
+            "reserve_sms": 0 if reserve_sms is None else int(reserve_sms),
+            "split_mhc": self.split_mhc,
+            "has_image_mask": self.has_image_mask,
+            "has_num_valid_tokens": self.has_valid_tokens,
+            "shared_supports_residual": bool(getattr(self.shared, "supports_residual", False)),
+            "swiglu_limit": getattr(self.shared, "swiglu_limit", None),
+            "experts_format": weight_format_signature(weights.experts),
+            "shared_gate_up_format": weight_format_signature(getattr(weights.shared, "gate_up", None)),
+            "shared_down_format": weight_format_signature(getattr(weights.shared, "down", None)),
+            "router_dtype": str(getattr(weights.router, "dtype", None)),
+        }
+
+        initial_io = self._schedule_io()
+
+        def schedule_key(combine_output, prequant_mxfp8):
+            return make_shared_expert_schedule_key(
+                hidden=self._schedule_hidden,
+                sh_intermediate=sh_intermediate,
+                routed_signature={**signature, "combine_output": combine_output, "prequant_mxfp8": prequant_mxfp8},
+                rows=self._schedule_rows,
+                device=self._schedule_device,
+                split_down=split_down,
+            )
+
+        self._schedule_handle = register_shared_expert_schedule_target(
+            session,
+            key=schedule_key(*initial_io),
+            default_schedule=self.shared_expert_schedule,
+            make_trial=self._build_schedule_trial,
+            apply_schedule=self.apply_shared_expert_schedule,
+            plan_signature=self._schedule_plan_digest,
+        )
+        if self._schedule_handle is not None:
+            # Layer linking determines the epilogue. The finalized mHC producer determines the expert inputs.
+            def finalize_schedule_key():
+                final_io = self._schedule_io()
+                if self._schedule_handle is not None and final_io != initial_io:
+                    update_shared_expert_schedule_target_key(session, self._schedule_handle, key=schedule_key(*final_io))
+
+            register_finalizer(session, finalize_schedule_key)
+
+    def _schedule_io(self) -> tuple[bool, bool]:
+        combine_output = (
+            not self.defer_mlp_reduce
+            and not self.defer_ffn_sinkhorn
+            and self.steering is None
+            and not getattr(self.mlp_reduce, "fused_addend", False)
+            and self.full_pad_tokens == self.tokens
+        )
+        producer = self.ffn_fused_mhc if self.ffn_fused_mhc is not None else self.ffn_hc
+        return combine_output, self.split_mhc and producer.emit_mxfp8
+
+    def _schedule_plans(self) -> tuple[tuple[str, object], ...]:
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_projection,
+            router_role="router",
+            router=self.router,
+            experts=self.experts,
+            shared=self.shared,
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        runner = _DeepSeekMoEScheduleRunner(
+            self.router_projection, self.router, self.experts, self.shared, self._overlap_owner,
+            self.has_image_mask, self.has_valid_tokens,
+        )
+        image_mask = (
+            torch.zeros(self._schedule_rows, dtype=torch.bool, device=self._schedule_device)
+            if self.has_image_mask else None
+        )
+        combine_output, prequant_mxfp8 = self._schedule_io()
+        prequant = None
+        if prequant_mxfp8:
+            prequant = (
+                torch.empty((self._schedule_rows, self._schedule_hidden), dtype=torch.uint8, device=self._schedule_device),
+                torch.empty((self._schedule_rows, self._schedule_hidden // 32), dtype=torch.uint8, device=self._schedule_device),
+            )
+        return build_moe_schedule_trial(
+            runner,
+            tokens=self._schedule_rows,
+            hidden=self._schedule_hidden,
+            device=self._schedule_device,
+            plans=self._schedule_plans(),
+            has_num_valid_tokens=self.has_valid_tokens,
+            signature_kind="prefill" if self.mode == "prefill" else "decode",
+            run_kwargs={"combine_output": combine_output, "image_mask": image_mask, "prequant": prequant},
+        )
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        """Bind the shared branch and its routing dependency before compilation."""
+        bind_shared_expert_schedule(self, schedule)
+        self._split_shared_after_route = schedule == SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_POST_ROUTE
+        if self.concurrent_shared is not None:
+            self.shared = None
 
     def release_examples(self):
         self.prefill_shared_preinit_scatter = bool(
@@ -5783,7 +5977,8 @@ class PreparedLayer:
             and getattr(self.attention, "global_kv", None) is not None
         )
         self.scratch = self.metadata = self.image_mask = None
-        if self.concurrent_shared is not None:
+        # Kernel tuning releases declarations before the serial and overlap trials run.
+        if self.concurrent_shared is not None and self._schedule_handle is None:
             self.shared = None
 
     def __call__(
