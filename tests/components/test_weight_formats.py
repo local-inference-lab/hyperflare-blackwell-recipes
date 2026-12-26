@@ -195,9 +195,9 @@ def test_qwen_declares_ordinary_expert_storage(algo, group, scale_dtype):
     assert not any("csf" in name for name in tensors)
 
 
-@pytest.mark.parametrize("algo,group,mode", [("NVFP4", 16, "a4"),
-    ("W4A16_NVFP4", 16, "a16"), ("MXFP4", 32, "a8")])
-def test_mtp_experts_use_declared_format_and_mtp_scales(tmp_path, monkeypatch, algo, group, mode):
+@pytest.mark.parametrize("algo,group,calibrated,mode", [("NVFP4", 16, True, "a4"),
+    ("W4A16_NVFP4", 16, False, "a16"), ("W4A16_NVFP4", 16, True, "a4"), ("MXFP4", 32, False, "a8")])
+def test_mtp_experts_use_declared_format_and_mtp_scales(tmp_path, monkeypatch, algo, group, calibrated, mode):
     import torch
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.qwen38.mtp_weights import MTPWeightLoader
@@ -206,10 +206,11 @@ def test_mtp_experts_use_declared_format_and_mtp_scales(tmp_path, monkeypatch, a
     (tmp_path / "config.json").write_text(json.dumps(config({prefix: {"quant_algo": algo, "group_size": group}})))
     loader = MTPWeightLoader(SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path), "cpu", shard=TensorParallelShard(1, 2))
     loader._session = object()
+    suffixes = ("weight_scale_2", "input_scale") if calibrated else ("weight_scale_2",)
     loader._sources = {f"{prefix}.{expert}.{proj}.{suffix}": torch.tensor(value)
         for expert, value in ((7, .5), (4, .25))
         for proj in ("gate_proj", "up_proj", "down_proj")
-        for suffix in ("weight_scale_2", "input_scale")}
+        for suffix in suffixes}
     monkeypatch.setattr(loader, "load_fp4_experts", lambda prefixes, **kwargs: (prefixes, kwargs))
     prefixes, options = loader.load_experts(expert_ids=(7, 4))
     assert prefixes == (prefix + ".7", prefix + ".4")

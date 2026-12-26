@@ -1160,7 +1160,20 @@ class DirectWeightLoader:
             values.append(float(scalar.item()))
         return algorithm, tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, row_alignment=1):
+    def _load_nvfp4_group(
+        self,
+        prefixes,
+        *,
+        row_ranges,
+        columns=None,
+        temporary=False,
+        row_alignment=1,
+        weight_name="weight",
+        global_scale_name="weight_scale_2",
+        global_scale_reciprocal=False,
+        input_scale_name="input_scale",
+        input_scale_reciprocal=True,
+    ):
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         import torch
@@ -1173,10 +1186,10 @@ class DirectWeightLoader:
             raise ValueError("fused NVFP4 projections require identical weight and activation calibration")
         parts, sources = [], []
         for prefix, rows in zip(prefixes, row_ranges, strict=True):
-            source = self._sources[f"{prefix}.weight"]
+            source = self._sources[f"{prefix}.{weight_name}"]
             scale = self._sources[f"{prefix}.weight_scale"]
             if source.ndim != 2 or source.dtype != torch.uint8:
-                raise ValueError(f"{prefix}: NVFP4 weight must be a packed uint8 matrix")
+                raise ValueError(f"{prefix}: NVFP4 {weight_name} must be a packed uint8 matrix")
             n, packed_k = source.shape
             k = packed_k * 2
             if (k % 16 or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
@@ -1185,7 +1198,7 @@ class DirectWeightLoader:
             r0, r1 = _aligned_range(rows, n, 1)
             c0, c1 = _aligned_range(columns, k, 16)
             parts.append((source[r0:r1, c0 // 2:c1 // 2], scale[r0:r1, c0 // 16:c1 // 16]))
-            sources.append(dict(tensor=f"{prefix}.weight", ranges=((r0, r1), (c0 // 2, c1 // 2))))
+            sources.append(dict(tensor=f"{prefix}.{weight_name}", ranges=((r0, r1), (c0 // 2, c1 // 2))))
         logical_k = parts[0][0].shape[1] * 2
         if any(part.shape[1] * 2 != logical_k for part, _ in parts):
             raise ValueError("packed projections must share input width")
@@ -1203,17 +1216,22 @@ class DirectWeightLoader:
             self._copy(values[offset:end, :logical_k // 2], source)
             self._copy(scales[offset:end, :logical_k // 16], scale)
             offset = end
-        scalar = self._sources[f"{prefixes[0]}.weight_scale_2"]
+        scalar = self._sources[f"{prefixes[0]}.{global_scale_name}"]
+        if global_scale_reciprocal:
+            scalar = scalar.reciprocal()
+            if not bool((torch.isfinite(scalar) & (scalar > 0)).all()):
+                raise ValueError(f"{prefixes[0]}.{global_scale_name} reciprocal must remain positive and finite")
         gain = empty(scalar.shape, dtype=torch.float32, device=self.device)
         self._copy(gain, scalar)
         activation_scale = None
         if calibration[0] == "NVFP4":
-            activation = self._sources[f"{prefixes[0]}.input_scale"]
-            reciprocal = activation.reciprocal()
-            if not bool(torch.isfinite(reciprocal).all()):
-                raise ValueError(f"{prefixes[0]}.input_scale reciprocal must remain finite")
+            activation = self._sources[f"{prefixes[0]}.{input_scale_name}"]
+            if input_scale_reciprocal:
+                activation = activation.reciprocal()
+                if not bool(torch.isfinite(activation).all()):
+                    raise ValueError(f"{prefixes[0]}.{input_scale_name} reciprocal must remain finite")
             activation_scale = empty(activation.shape, dtype=activation.dtype, device=self.device)
-            self._copy(activation_scale, reciprocal)
+            self._copy(activation_scale, activation)
         self._session.flush()
         weight = pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="nvfp4",
                              global_scale=gain, global_scale_kind="multiplier",
