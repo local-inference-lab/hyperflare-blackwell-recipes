@@ -49,6 +49,20 @@ _REQUIRED_SHARD_TENSORS = (
 )
 
 
+_TOP_LEVEL_META_KEYS = (
+    "activation",
+    "clamp_scale",
+    "apply_h128_in",
+    "apply_h128_mid",
+    "w2_output_h512_fused",
+    "lut",
+    "sign_xor_mode",
+    "num_experts",
+    "hidden_in",
+    "intermediate",
+)
+
+
 @dataclass(frozen=True)
 class BvtLayerShardEntry:
     """Validated manifest entry for one ``(layer, rank)`` BVT shard."""
@@ -74,6 +88,20 @@ class BvtCheckpointSource:
     manifest_sha256: str
     lut_sha256: str
     shards: dict[tuple[int, int], BvtLayerShardEntry]
+    manifest_defaults: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def resolve_shard_meta(self, entry: BvtLayerShardEntry) -> dict[str, Any]:
+        """Merge top-level manifest/config defaults with per-shard overrides."""
+        merged = dict(self.manifest_defaults)
+        top_lut = merged.get("lut")
+        shard_meta = entry.meta
+        merged.update(shard_meta)
+        shard_lut = shard_meta.get("lut")
+        if isinstance(top_lut, dict) and isinstance(shard_lut, dict):
+            merged["lut"] = {**top_lut, **shard_lut}
+        elif isinstance(top_lut, dict) and "lut" not in shard_meta:
+            merged["lut"] = dict(top_lut)
+        return merged
 
     def require_tp_degree(self, world_size: int) -> None:
         """Fail closed when serving ``world_size`` does not match pre-sharded ``tp_degree``."""
@@ -198,6 +226,16 @@ def detect_bvt_checkpoint(
 
     manifest_lut = manifest.get("lut") if isinstance(manifest.get("lut"), dict) else {}
     qcfg_lut = qcfg.get("lut") if isinstance(qcfg.get("lut"), dict) else {}
+    manifest_defaults: dict[str, Any] = {}
+    for key in _TOP_LEVEL_META_KEYS:
+        if key == "lut":
+            merged_lut = {**qcfg_lut, **manifest_lut}
+            if merged_lut:
+                manifest_defaults["lut"] = merged_lut
+        elif key in manifest and manifest[key] is not None:
+            manifest_defaults[key] = manifest[key]
+        elif key in qcfg and qcfg[key] is not None:
+            manifest_defaults[key] = qcfg[key]
     lut_sha256 = str(
         manifest_lut.get("sha256")
         or qcfg_lut.get("sha256")
@@ -218,6 +256,7 @@ def detect_bvt_checkpoint(
         manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
         lut_sha256=lut_sha256,
         shards=shards,
+        manifest_defaults=manifest_defaults,
     )
     if world_size is not None:
         source.require_tp_degree(world_size)
@@ -239,11 +278,17 @@ def estimate_bvt_rank_bytes(source: BvtCheckpointSource, *, rank: int = 0) -> in
     total = 0
     for li in source.layers:
         entry = source.require_shard(li, rk)
-        ledger = entry.meta.get("byte_ledger")
+        meta = source.resolve_shard_meta(entry)
+        ledger = meta.get("byte_ledger")
         if isinstance(ledger, dict) and ledger.get("total_resident_bytes"):
-            total += int(ledger["total_resident_bytes"]) + int(
-                ledger.get("lut_bytes", 8192)
-            )
+            if "lut_bytes" in ledger:
+                lut_bytes = int(ledger["lut_bytes"])
+            else:
+                lut_cfg = meta.get("lut") if isinstance(meta.get("lut"), dict) else {}
+                lut_entries = int(lut_cfg.get("lut_entries", 4096))
+                num_luts = int(lut_cfg.get("num_luts", 1))
+                lut_bytes = lut_entries * 2 * num_luts
+            total += int(ledger["total_resident_bytes"]) + lut_bytes
         else:
             total += (source.root_dir / entry.file).stat().st_size
     return total
@@ -287,7 +332,7 @@ def load_bvt_pair8k_layer(
         for raw_k, hf_k in entry.key_mapping.items():
             cpu_tensors[raw_k] = fh.get_tensor(hf_k)
 
-    raw_meta = entry.meta
+    raw_meta = source.resolve_shard_meta(entry)
     w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
     activation = str(raw_meta.get("activation", "silu")).strip().lower()
     meta_str = {
