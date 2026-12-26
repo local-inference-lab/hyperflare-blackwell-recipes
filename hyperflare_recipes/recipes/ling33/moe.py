@@ -353,6 +353,11 @@ class PreparedLingMoE:
     ) -> None:
         rows, hidden = source.shape
         device = source.device
+        if weights.router_weight.dtype != torch.float32:
+            raise ValueError(
+                "PreparedLingMoE expects float32 router_weight (converted at load time), "
+                f"got {weights.router_weight.dtype}"
+            )
 
         self.weights = weights
         self.num_experts_per_tok = int(num_experts_per_tok)
@@ -476,7 +481,7 @@ class PreparedLingMoE:
         register_finalizer(session, _warmup)
 
     def __call__(self, source: torch.Tensor) -> torch.Tensor:
-        router_logits = F.linear(source.float(), self.weights.router_weight.float())
+        router_logits = F.linear(source.float(), self.weights.router_weight)
         topk_idx, topk_weight = route_group_limited_sigmoid(
             router_logits,
             self.weights.expert_bias,

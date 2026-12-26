@@ -662,7 +662,7 @@ class Ling33WeightLoader:
                     )
                 else:
                     with transient_storage_context(active_core_storage()):
-                        router_tmp = loader.load(f"{mp}.gate.weight")
+                        router_tmp = loader.load(f"{mp}.gate.weight").to(torch.float32)
                         bias_tmp = (
                             loader.load(f"{mp}.gate.expert_bias").to(torch.float32)
                             if loader.has(f"{mp}.gate.expert_bias")

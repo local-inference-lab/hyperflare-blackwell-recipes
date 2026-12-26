@@ -1409,3 +1409,306 @@ def test_token_and_pool_slots_out_of_bounds_page_column_returns_minus_one():
         torch.tensor([0, 127, 128, 256], dtype=torch.int64), tables, requests=reqs
     )
     assert pool.tolist() == [0, 127, -1, -1]
+
+
+def test_index_k_norm_eps_plumbed_separately_from_rms_norm_eps(monkeypatch):
+    """Verify Round-5 Nit #1: distinct index_k_norm_eps reaches PreparedLingCSAIndexer."""
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ling33 import decoder as dec_mod
+    from hyperflare_recipes.recipes.ling33 import mla as mla_mod
+    from hyperflare_recipes.recipes.ling33.config import Ling33Config
+    from hyperflare_recipes.recipes.ling33.dcp import ContextShards
+
+    cfg = Ling33Config.from_dict(
+        {
+            "text_config": {
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "num_attention_heads": 8,
+                "head_dim": 128,
+                "q_lora_rank": 128,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "vocab_size": 256,
+                "rope_theta": 20_000_000.0,
+                "rms_norm_eps": 1e-6,
+                "index_k_norm_eps": 1e-5,
+                "layer_group_size": [0],
+                "first_k_dense_replace": 1,
+                "num_experts": 0,
+                "num_experts_per_tok": 2,
+                "n_group": 2,
+                "topk_group": 1,
+                "routed_scaling_factor": 2.5,
+                "norm_topk_prob": True,
+                "kda_lower_bound": -5.0,
+            }
+        }
+    )
+    assert cfg.rms_norm_eps == 1e-6
+    assert cfg.index_k_norm_eps == 1e-5
+
+    captured_indexer_eps: list[float] = []
+    captured_mla_eps: list[tuple[float, float | None]] = []
+
+    class _DummyProj:
+        def __init__(self, *a, **kw):
+            pass
+
+        def functional(self, *, session):
+            return lambda x: x
+
+    class _FakeIndexer:
+        def __init__(self, *a, eps=1e-6, **kw):
+            captured_indexer_eps.append(eps)
+
+    monkeypatch.setattr(mla_mod, "prepare_projection", lambda *a, **kw: _DummyProj())
+    monkeypatch.setattr(mla_mod, "PreparedGlmNsaLatentCacheWriter", _DummyProj)
+    monkeypatch.setattr(mla_mod, "PreparedSparseMLA", _DummyProj)
+    monkeypatch.setattr(mla_mod, "PreparedLingCSAIndexer", _FakeIndexer)
+
+    orig_mla_init = mla_mod.PreparedLingMLA.__init__
+
+    def _spy_mla_init(self, *a, eps=1e-6, index_k_norm_eps=None, **kw):
+        captured_mla_eps.append((eps, index_k_norm_eps))
+        return orig_mla_init(self, *a, eps=eps, index_k_norm_eps=index_k_norm_eps, **kw)
+
+    monkeypatch.setattr(mla_mod.PreparedLingMLA, "__init__", _spy_mla_init)
+    monkeypatch.setattr(dec_mod, "PreparedLingDenseMLP", _DummyProj)
+
+    mla_w = SimpleNamespace(
+        q_a_proj=None,
+        q_a_layernorm=torch.ones(128),
+        q_b_proj=None,
+        kv_a_proj=SimpleNamespace(out_features=576),
+        kv_a_layernorm=torch.ones(512),
+        w_kc=torch.zeros(8, 128, 512),
+        w_vc=torch.zeros(8, 512, 128),
+        g_proj=None,
+        dense=None,
+        indexer=SimpleNamespace(),
+    )
+    layer_w = SimpleNamespace(
+        kind="csa_mla",
+        attention=mla_w,
+        mlp=dec_mod.DenseMLPWeights(gate_up_proj=None, down_proj=None),
+        input_layernorm=torch.ones(256),
+        post_attention_layernorm=torch.ones(256),
+    )
+    weights = SimpleNamespace(
+        config=cfg,
+        layers=(layer_w,),
+        embedding=torch.zeros(256, 256, dtype=torch.bfloat16),
+        norm=torch.ones(256, dtype=torch.bfloat16),
+        head=torch.zeros(256, 256, dtype=torch.bfloat16),
+    )
+    state = SimpleNamespace(
+        layers=(
+            mla_mod.MLAState(
+                cache=torch.zeros(1, 256, 656, dtype=torch.uint8),
+                index=SimpleNamespace(),
+            ),
+        )
+    )
+    step_meta = SimpleNamespace(block_table=torch.zeros(1, 4, dtype=torch.int32))
+    dec_mod.PreparedLingDecoder(
+        weights,
+        torch.zeros((2, 256), dtype=torch.bfloat16),
+        state,
+        None,
+        step_meta,
+        mode="decode",
+        shards=ContextShards(0, 1),
+        session=None,
+        name="eps_test",
+        sample=False,
+    )
+    assert captured_mla_eps == [(1e-6, 1e-5)]
+    assert captured_indexer_eps == [1e-5]
+
+
+def test_router_weight_converted_to_fp32_at_load_and_non_fp32_rejected(tmp_path):
+    """Verify Round-5 Nit #2: BF16 gate.weight loads as FP32 and PreparedLingMoE rejects non-FP32."""
+    import json
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.recipes.ling33.config import Ling33Config
+    from hyperflare_recipes.recipes.ling33.moe import PreparedLingMoE
+    from hyperflare_recipes.recipes.ling33.weights import (
+        BlockFP8ExpertsWeights,
+        Ling33WeightLoader,
+        MoELayerWeights,
+        TensorParallelShard,
+    )
+
+    hidden, vocab, heads, head_dim = 256, 256, 8, 128
+    raw_cfg = {
+        "text_config": {
+            "num_hidden_layers": 1,
+            "hidden_size": hidden,
+            "intermediate_size": 256,
+            "first_k_dense_replace": 0,
+            "moe_intermediate_size": 256,
+            "num_experts_per_tok": 2,
+            "num_attention_heads": heads,
+            "q_lora_rank": 128,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "num_experts": 4,
+            "rope_theta": 20_000_000.0,
+            "rms_norm_eps": 1e-6,
+            "head_dim": head_dim,
+            "vocab_size": vocab,
+            "routed_scaling_factor": 2.5,
+            "n_group": 2,
+            "topk_group": 1,
+            "moe_shared_expert_intermediate_size": 256,
+            "num_shared_experts": 1,
+            "layer_group_size": [1],
+            "short_conv_kernel_size": 4,
+            "no_kda_lora": True,
+            "kda_safe_gate": True,
+            "kda_lower_bound": -5.0,
+            "norm_topk_prob": True,
+            "expert_swiglu_limit_list": [0],
+            "share_expert_swiglu_limit_list": [0],
+        }
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw_cfg))
+
+    def _fp8(rows, cols):
+        return (
+            torch.zeros((rows, cols), dtype=torch.float8_e4m3fn),
+            torch.ones(((rows + 127) // 128, (cols + 127) // 128), dtype=torch.float32),
+        )
+
+    tensors: dict[str, torch.Tensor] = {
+        "model.word_embeddings.weight": torch.zeros(
+            vocab, hidden, dtype=torch.bfloat16
+        ),
+        "model.norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros(vocab, hidden, dtype=torch.bfloat16),
+        "model.layers.0.input_layernorm.weight": torch.ones(
+            hidden, dtype=torch.bfloat16
+        ),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones(
+            hidden, dtype=torch.bfloat16
+        ),
+        "model.layers.0.attention.b_proj.weight": torch.zeros(
+            heads, hidden, dtype=torch.bfloat16
+        ),
+        "model.layers.0.attention.A_log": torch.zeros(heads, dtype=torch.float32),
+        "model.layers.0.attention.dt_bias": torch.zeros(
+            heads * head_dim, dtype=torch.float32
+        ),
+        "model.layers.0.attention.o_norm.weight": torch.ones(
+            head_dim, dtype=torch.bfloat16
+        ),
+        # Deliberately store gate.weight as BF16 to verify load-time FP32 conversion.
+        "model.layers.0.mlp.gate.weight": torch.randn(4, hidden, dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate.expert_bias": torch.zeros(4, dtype=torch.bfloat16),
+    }
+    for proj in ("q_proj", "k_proj", "v_proj", "f_proj", "g_proj"):
+        w, s = _fp8(heads * head_dim, hidden)
+        tensors[f"model.layers.0.attention.{proj}.weight"] = w
+        tensors[f"model.layers.0.attention.{proj}.weight_scale_inv"] = s
+    w, s = _fp8(hidden, heads * head_dim)
+    tensors["model.layers.0.attention.o_proj.weight"] = w
+    tensors["model.layers.0.attention.o_proj.weight_scale_inv"] = s
+    for conv in ("q_conv1d", "k_conv1d", "v_conv1d"):
+        tensors[f"model.layers.0.attention.{conv}.weight"] = torch.zeros(
+            heads * head_dim, 1, 4, dtype=torch.bfloat16
+        )
+    for proj, r, c in (
+        ("shared_experts.gate_proj", 256, hidden),
+        ("shared_experts.up_proj", 256, hidden),
+        ("shared_experts.down_proj", hidden, 256),
+    ):
+        w, s = _fp8(r, c)
+        tensors[f"model.layers.0.mlp.{proj}.weight"] = w
+        tensors[f"model.layers.0.mlp.{proj}.weight_scale_inv"] = s
+    for e in range(4):
+        for proj, r, c in (
+            ("gate_proj", 256, hidden),
+            ("up_proj", 256, hidden),
+            ("down_proj", hidden, 256),
+        ):
+            w, s = _fp8(r, c)
+            tensors[f"model.layers.0.mlp.experts.{e}.{proj}.weight"] = w
+            tensors[f"model.layers.0.mlp.experts.{e}.{proj}.weight_scale_inv"] = s
+
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model.safetensors" for k in tensors}})
+    )
+
+    cfg = Ling33Config.load(tmp_path)
+    loaded = Ling33WeightLoader(
+        tmp_path, cfg, TensorParallelShard(0, 1), torch.device("cpu")
+    ).load()
+    assert loaded.layers[0].mlp.router_weight.dtype == torch.float32
+    assert loaded.layers[0].mlp.expert_bias.dtype == torch.float32
+
+    bad_moe = MoELayerWeights(
+        router_weight=torch.zeros(4, hidden, dtype=torch.bfloat16),
+        expert_bias=None,
+        experts=BlockFP8ExpertsWeights(
+            w1_weight=torch.zeros(4, 512, hidden, dtype=torch.float8_e4m3fn),
+            w1_weight_sf=torch.ones(4, 4, 2, dtype=torch.float32),
+            w2_weight=torch.zeros(4, hidden, 256, dtype=torch.float8_e4m3fn),
+            w2_weight_sf=torch.ones(4, 2, 2, dtype=torch.float32),
+        ),
+        shared_expert=None,
+    )
+    with pytest.raises(ValueError, match="float32 router_weight"):
+        PreparedLingMoE(
+            bad_moe,
+            torch.zeros(2, hidden, dtype=torch.bfloat16),
+            session=None,
+            name="bad_router",
+        )
+
+
+def test_decode1_skips_token_block_table_allocation():
+    """Verify Round-5 Nit #3: decode1 leaves token_block_table None while decode>1 allocates it."""
+    from hyperflare_recipes.components.paged_batch import Metadata as BatchMetadata
+    from hyperflare_recipes.recipes.ling33.bootstrap import (
+        _bind_step_metadata,
+        _needs_token_block_table,
+    )
+    from hyperflare_recipes.recipes.ling33.kda import KDAMetadata
+    from hyperflare_recipes.recipes.ling33.state import StepMetadata
+
+    assert _needs_token_block_table("prefill", 1) is False
+    assert _needs_token_block_table("decode", 1) is False
+    assert _needs_token_block_table("decode", 2) is True
+
+    step_dec1 = StepMetadata.allocate(
+        1, 1, 4, "cpu", token_table=_needs_token_block_table("decode", 1)
+    )
+    assert step_dec1.token_block_table is None
+    kda_dec1 = KDAMetadata.allocate(1, "cpu")
+    bmeta_dec1 = BatchMetadata.allocate(1, 1, 4, "cpu", steering=False)
+    bmeta_dec1.lengths.fill_(1)
+    bmeta_dec1.state_rows.fill_(2)
+    bmeta_dec1.page_table[0].copy_(torch.tensor([7, 8, -1, -1], dtype=torch.int32))
+    _bind_step_metadata(bmeta_dec1, kda_dec1, step_dec1, mode="decode")
+    assert step_dec1.block_table[0].tolist() == [7, 8, -1, -1]
+
+
+def test_dedupe_close_resources_filters_non_closeable_objects():
+    """Verify non-closeable coordinator objects are excluded from PreparedModel.close_resources."""
+    from hyperflare_recipes.recipes.ling33.bootstrap import _dedupe_close_resources
+
+    class _Closeable:
+        def close(self) -> None:
+            pass
+
+    a = _Closeable()
+    b = object()
+    assert _dedupe_close_resources(None, b, a, a) == (a,)

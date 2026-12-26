@@ -226,7 +226,7 @@ def _dedupe_close_resources(*resources) -> tuple[object, ...]:
     seen: set[int] = set()
     ordered: list[object] = []
     for res in resources:
-        if res is None or id(res) in seen:
+        if res is None or not callable(getattr(res, "close", None)) or id(res) in seen:
             continue
         seen.add(id(res))
         ordered.append(res)
@@ -260,6 +260,11 @@ def _close_failed_preparation(*, device, rank_resources):
                 except Exception:
                     pass
         raise
+
+
+def _needs_token_block_table(mode: str, rows: int) -> bool:
+    """Only multi-row decode needs a left-packed per-token page table copy."""
+    return mode == "decode" and rows > 1
 
 
 def _bind_step_metadata(
@@ -980,7 +985,7 @@ def prepare_rank(
                         rows,
                         blocks,
                         device,
-                        token_table=(mode == "decode"),
+                        token_table=_needs_token_block_table(mode, rows),
                     )
                     layer_runtime = (
                         prefill_collective
