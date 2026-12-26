@@ -1825,14 +1825,14 @@ def test_roce_fused_mhc_geometry_and_grid_blocks():
         _mhc_launch_geometry,
     )
 
-    assert _mhc_launch_geometry(4096, 4) == (1, 512, 512)
-    assert _mhc_launch_geometry(4128, 4) == (2, 288, 288)
-    assert _mhc_launch_geometry(5120, 4) == (2, 320, 320)
-    assert _mhc_launch_geometry(7168, 4) == (2, 448, 448)
-    assert _mhc_launch_geometry(8192, 4) == (2, 512, 512)
-    assert _mhc_launch_geometry(32, 16) == (1, 32, 32)
+    assert _mhc_launch_geometry(4096, 4, 2) == (1, 512, 512)
+    assert _mhc_launch_geometry(4128, 4, 2) == (2, 288, 288)
+    assert _mhc_launch_geometry(5120, 4, 2) == (2, 320, 320)
+    assert _mhc_launch_geometry(7168, 4, 2) == (2, 448, 448)
+    assert _mhc_launch_geometry(8192, 4, 2) == (2, 512, 512)
+    assert _mhc_launch_geometry(32, 16, 4) == (1, 32, 64)
     with pytest.raises(ValueError, match="divisible by 32"):
-        _mhc_launch_geometry(48, 4)
+        _mhc_launch_geometry(48, 4, 2)
 
     assert _mhc_grid_blocks(1, 8) == 1
     assert _mhc_grid_blocks(2, 8) == 2
@@ -1846,13 +1846,15 @@ def test_roce_fused_mhc_geometry_and_grid_blocks():
     assert _mhc_grid_blocks(6, 6) == 4
 
     with pytest.raises(ValueError, match="norm_eps"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, -1e-6, True, 2, 128)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, -1e-6, True, 2, 128, 2)
     with pytest.raises(ValueError, match="norm_eps"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, float("nan"), True, 2, 128)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, float("nan"), True, 2, 128, 2)
     with pytest.raises(ValueError, match="slots"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 4, 128)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 4, 128, 2)
     with pytest.raises(ValueError, match="flag_stride"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 0)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 0, 2)
+    with pytest.raises(ValueError, match="hca_count"):
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 128, 0)
 
 
 def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
@@ -1879,7 +1881,7 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
         with pytest.raises(ValueError, match="live RoCE one-shot runtime"):
             roce_prepare_mhc_post_y_norm(non_roce, 5120, 1e-6, torch.bfloat16)
 
-    for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES", "MAX_RAILS", "wait_slot_flags"):
+    for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES"):
         with monkeypatch.context() as patch:
             patch.delattr(_oneshot_cute, attr)
             assert _is_roce_fused_mhc_runtime(live) is False

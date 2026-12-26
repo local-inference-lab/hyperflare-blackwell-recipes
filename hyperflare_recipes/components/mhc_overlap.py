@@ -273,6 +273,7 @@ def _roce_mhc_launcher_args(
         norm_dtype,
         int(runtime._layout.slots),
         int(runtime._layout.flag_stride),
+        int(runtime.rail_count),
         device_index,
     )
     kwargs = {
@@ -317,7 +318,6 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     host_sleep = getattr(_roce_oneshot_cute, "HOST_POLL_SLEEP_NS", None)
     gpu_sleep = getattr(_roce_oneshot_cute, "GPU_WAKE_SLEEP_NS", None)
     pack_bytes = getattr(_roce_oneshot_cute, "PACK_BYTES", None)
-    max_rails = getattr(_roce_oneshot_cute, "MAX_RAILS", None)
     if (
         type(host_sleep) is not int
         or host_sleep < 0
@@ -325,9 +325,6 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
         or gpu_sleep < 0
         or type(pack_bytes) is not int
         or pack_bytes != 16
-        or type(max_rails) is not int
-        or max_rails <= 0
-        or not callable(getattr(_roce_oneshot_cute, "wait_slot_flags", None))
     ):
         return False
     for name in _ROCE_REQUIRED_INTRINSICS:
@@ -408,7 +405,7 @@ def _roce_geometry_supported(
 
     try:
         _roce_mhc_post_y_norm_cute._mhc_launch_geometry(
-            hidden_i, int(runtime.world_size)
+            hidden_i, int(runtime.world_size), int(runtime.rail_count)
         )
     except ValueError:
         return False
@@ -1859,7 +1856,7 @@ class PreparedFusedMhcAllReducePostYNorm:
     slot_bias in {0, 1})`` (CUDA graph capture) so graph capture performs zero
     compilation and tracks the live channel epoch identically to
     ``PCIeOneshotAllReduce``; RoCE runtimes pre-compile and load one
-    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-16
+    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-15
     double-buffered pinned slots.
     """
 

@@ -289,13 +289,27 @@ def test_decode_layer_keeps_zero_reserve_sms_with_active_arena_parallel(monkeypa
     )
     assert capacities[-1].reserve_sms == 6
 
-    # Non-pipelined prefill keeps arena-floor inheritance for packed Engram block-0 prefetch overlap.
-    decoder.PreparedLayer(
+    # Scoped ScratchArena reservations do not leak unrelated parallel edges into
+    # non-pipelined prefill when reserve_sms=None/0, while explicit reserve_sms=4
+    # (passed by PreparedDecoder for packed Engram block-0 prefetch) is honored and
+    # registering an unreserved prefill expert plan in a parallel edge still fails closed.
+    prefill_layer = decoder.PreparedLayer(
         3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
         shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
-        session=object(), name="layer3_prefill_inherit", workspace=arena, carry=False, defer_post=True,
+        session=object(), name="layer3_prefill_scoped", workspace=arena, carry=False, defer_post=True,
+    )
+    assert capacities[-1].reserve_sms == 0
+    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+        arena.register_parallel(SimpleNamespace(name="engram_blk0"), prefill_layer.experts.plan, reserve_sms=4)
+
+    prefill_overlapped = decoder.PreparedLayer(
+        4, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
+        session=object(), name="layer4_prefill_explicit", workspace=arena, carry=False, defer_post=True,
+        reserve_sms=4,
     )
     assert capacities[-1].reserve_sms == 4
+    arena.register_parallel(SimpleNamespace(name="engram_blk0"), prefill_overlapped.experts.plan, reserve_sms=4)
 
 
 @pytest.mark.parametrize(
@@ -657,10 +671,34 @@ def test_resolve_moe_reserve_sms_edge_cases():
         moe.resolve_moe_reserve_sms(arena, None)
     assert moe.resolve_moe_reserve_sms(arena, None, allow_none=True) == 0
 
-    # overlap=False delegates to workspace.resolve_reserve_sms() without dropping caller floor.
+    # overlap=False returns caller reserve_sms without inheriting min_reserve_sms.
     no_overlap = ScratchArena("cpu", overlap=False, min_reserve_sms=6)
+    assert moe.resolve_moe_reserve_sms(no_overlap, 0, exact_reserve_sms=False) == 0
+    assert moe.resolve_moe_reserve_sms(no_overlap, 6, exact_reserve_sms=False) == 6
     assert moe.resolve_moe_reserve_sms(no_overlap, 0, exact_reserve_sms=True) == 0
     assert moe.resolve_moe_reserve_sms(no_overlap, 6, exact_reserve_sms=True) == 6
+
+    # Unrelated parallel edges on an overlap arena do not leak into serial MoE calls,
+    # while per-plan edges apply when plan is supplied and exact_reserve_sms=False.
+    scoped = ScratchArena("cpu", overlap=True)
+    gather_plan = SimpleNamespace(name="attn_gather")
+    attn_plan = SimpleNamespace(name="attn_proj")
+    serial_moe_plan = SimpleNamespace(name="serial_decode_moe")
+    scoped.register_parallel(gather_plan, attn_plan, reserve_sms=4)
+    assert scoped.reserve_sms_floor == 4
+    assert moe.resolve_moe_reserve_sms(scoped, 0) == 0
+    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=serial_moe_plan) == 0
+    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=gather_plan) == 4
+    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=gather_plan, exact_reserve_sms=True) == 0
+    scoped.register_cooperative_plan(serial_moe_plan, reserve_sms=0)
+    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+        scoped.register_parallel(SimpleNamespace(name="roce_gather"), serial_moe_plan, reserve_sms=4)
+
+    # Explicit arena-wide min_reserve_sms still dominates both default and exact calls.
+    floored = ScratchArena("cpu", overlap=True, min_reserve_sms=6)
+    assert moe.resolve_moe_reserve_sms(floored, 0) == 6
+    assert moe.resolve_moe_reserve_sms(floored, 8) == 8
+    assert moe.resolve_moe_reserve_sms(floored, 0, exact_reserve_sms=True) == 6
 
     # Dual-probe prefers public min_reserve_sms before private _min_reserve_sms.
     class PublicFloorArena(ScratchArena):
@@ -669,11 +707,14 @@ def test_resolve_moe_reserve_sms_edge_cases():
             return 8
 
     pub_arena = PublicFloorArena("cpu", min_reserve_sms=2)
+    assert moe.resolve_moe_reserve_sms(pub_arena, 0) == 8
     assert moe.resolve_moe_reserve_sms(pub_arena, 0, exact_reserve_sms=True) == 8
 
     # Missing both attributes fails closed with AttributeError rather than silently dropping floor.
     broken = ScratchArena.__new__(ScratchArena)
     broken.overlap = True
+    with pytest.raises(AttributeError, match="min_reserve_sms"):
+        moe.resolve_moe_reserve_sms(broken, 0)
     with pytest.raises(AttributeError, match="min_reserve_sms"):
         moe.resolve_moe_reserve_sms(broken, 0, exact_reserve_sms=True)
 
@@ -928,7 +969,7 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
     def _stub_plan(name: str):
         return SimpleNamespace(name=name, memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
 
-    def _capture(exact_reserve_sms: bool):
+    def _capture(reserve_sms: int, exact_reserve_sms: bool):
         arena = ScratchArena(device, overlap=True)
         arena.register_parallel(_stub_plan("prev_gather"), _stub_plan("prev_router"), reserve_sms=4)
         out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
@@ -944,9 +985,9 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
         op = moe.PreparedRoutedExperts(
             x, experts, ids, probs, out,
             session=session, name="experts", workspace=arena,
-            reserve_sms=0, exact_reserve_sms=exact_reserve_sms,
+            reserve_sms=reserve_sms, exact_reserve_sms=exact_reserve_sms,
         )
-        assert op.reserve_sms == (0 if exact_reserve_sms else 4)
+        assert op.reserve_sms == reserve_sms
         session.tune(show_progress=False)
         arena.release_preparation()
         op()
@@ -957,8 +998,8 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
         torch.cuda.synchronize(device)
         return session, arena, graph, out
 
-    s_base, a_base, g_base, out_base = _capture(False)
-    s_exact, a_exact, g_exact, out_exact = _capture(True)
+    s_base, a_base, g_base, out_base = _capture(4, False)
+    s_exact, a_exact, g_exact, out_exact = _capture(0, True)
     try:
         for _ in range(3):
             x.normal_(0, 0.25)
@@ -1043,7 +1084,7 @@ def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
 
     decode_shared_stream = side_streams.side_stream(device, "ds41-decode-shared", low_priority=True)
 
-    def _capture(exact_reserve_sms: bool):
+    def _capture(reserve_sms: int, exact_reserve_sms: bool):
         arena = ScratchArena(device, overlap=True)
         arena.register_parallel(_stub_plan("prev_gather"), _stub_plan("prev_router"), reserve_sms=4)
         out_routed = torch.empty((M, H), dtype=torch.bfloat16, device=device)
@@ -1060,9 +1101,9 @@ def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
         op = moe.PreparedRoutedExperts(
             x, experts, ids, probs, out_routed,
             session=session, name="experts", workspace=arena,
-            reserve_sms=0, exact_reserve_sms=exact_reserve_sms,
+            reserve_sms=reserve_sms, exact_reserve_sms=exact_reserve_sms,
         )
-        assert op.reserve_sms == (0 if exact_reserve_sms else 4)
+        assert op.reserve_sms == reserve_sms
         shared_mlp = PreparedMLP(
             x, sh_weights, sh_scratch.gate_up, sh_scratch.intermediate, sh_scratch.output,
             session=session, name="shared", workspace=arena,
@@ -1094,8 +1135,8 @@ def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
         torch.cuda.synchronize(device)
         return session, arena, graph, g_routed, g_shared, (op, shared_mlp, concurrent_shared, sh_scratch)
 
-    s_base, a_base, g_base, routed_base, shared_base, _keep_base = _capture(False)
-    s_exact, a_exact, g_exact, routed_exact, shared_exact, _keep_exact = _capture(True)
+    s_base, a_base, g_base, routed_base, shared_base, _keep_base = _capture(4, False)
+    s_exact, a_exact, g_exact, routed_exact, shared_exact, _keep_exact = _capture(0, True)
     try:
         for _ in range(3):
             x.normal_(0, 0.25)

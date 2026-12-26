@@ -11,7 +11,7 @@ One launch replaces a standalone ``RoceOneshotAllReduce`` (with optional BF16
 input addend) followed by ``ClusterMhcPostYNorm`` (with optional bit-exact
 MXFP8 quantization and SM90+ programmatic dependent launch), eliminating the
 second kernel launch and the intermediate ``[tokens, hidden]`` BF16 HBM
-round-trip while speaking the rail-agnostic ABI-16 RoCE wire protocol
+round-trip while speaking the unchanged ABI-15 RoCE wire protocol
 (``KIND_ONESHOT = 0``):
 
 1. stage: each CTA stages its assigned token rows (``row = bidx, bidx + gdim, ...``)
@@ -112,6 +112,7 @@ from ignition.components.roce._cute_intrinsics import (
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
     spin_until_eq_acquire_gpu_u64,
+    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
@@ -121,9 +122,7 @@ from ignition.components.roce._cute_intrinsics import (
 from ignition.components.roce._oneshot_cute import (
     GPU_WAKE_SLEEP_NS,
     HOST_POLL_SLEEP_NS,
-    MAX_RAILS,
     PACK_BYTES,
-    wait_slot_flags,
 )
 
 _SmemAllocator = (
@@ -385,7 +384,7 @@ def _prefetch_range_until_ready_seq(
 
 
 def _mhc_launch_geometry(
-    hidden: int, world_size: int
+    hidden: int, world_size: int, hca_count: int
 ) -> tuple[int, int, int]:
     """Return ``(packs_per_thread, pass_packs, threads)`` for one CTA-per-row launch.
 
@@ -402,7 +401,7 @@ def _mhc_launch_geometry(
     packs_per_thread = (packs + MAX_FUSED_THREADS - 1) // MAX_FUSED_THREADS
     raw_pass_packs = (packs + packs_per_thread - 1) // packs_per_thread
     pass_packs = ((raw_pass_packs + 31) // 32) * 32
-    min_wait_threads = ((int(world_size) * MAX_RAILS + 31) // 32) * 32
+    min_wait_threads = ((int(world_size) * int(hca_count) + 31) // 32) * 32
     threads = max(pass_packs, min_wait_threads)
     if threads > 1024:
         raise ValueError(
@@ -435,7 +434,7 @@ def _mhc_grid_blocks(
 
 
 class RoceOneshotMhcPostYNormLaunch:
-    """Fused ABI-16 rail-agnostic RoCE one-shot all-reduce + lagged mHC post-Y RMSNorm [+ MXFP8]."""
+    """Fused ABI-15 RoCE one-shot all-reduce + lagged mHC post-Y RMSNorm [+ MXFP8]."""
 
     def __init__(
         self,
@@ -446,6 +445,7 @@ class RoceOneshotMhcPostYNormLaunch:
         norm_is_bf16: bool,
         slots: int,
         flag_stride: int,
+        hca_count: int,
         *,
         has_addend: bool = False,
         emit_mxfp8: bool = False,
@@ -476,12 +476,17 @@ class RoceOneshotMhcPostYNormLaunch:
         self._slots = int(slots)
         if self._slots != 2:
             raise ValueError(
-                f"fused RoCE mHC PostYNorm requires ABI-16 slots == 2, got {slots}"
+                f"fused RoCE mHC PostYNorm requires ABI-15 slots == 2, got {slots}"
             )
         self._flag_stride = int(flag_stride)
         if self._flag_stride <= 0:
             raise ValueError(
                 f"fused RoCE mHC PostYNorm requires positive flag_stride, got {flag_stride}"
+            )
+        self._hca_count = int(hca_count)
+        if self._hca_count <= 0:
+            raise ValueError(
+                f"fused RoCE mHC PostYNorm requires positive hca_count, got {hca_count}"
             )
         self._has_addend = bool(has_addend)
         self._emit_mxfp8 = bool(emit_mxfp8)
@@ -490,10 +495,10 @@ class RoceOneshotMhcPostYNormLaunch:
         self._wait_sinkhorn_flag = bool(wait_sinkhorn_flag)
         self._has_l2_prefetch = bool(has_l2_prefetch)
         self._packs_per_thread, self._pass_packs, self._threads = _mhc_launch_geometry(
-            self._hidden, self._world_size
+            self._hidden, self._world_size, self._hca_count
         )
         self._num_warps = self._threads // 32
-        self._poll_warps = (self._world_size * MAX_RAILS + 31) // 32
+        self._poll_warps = (self._world_size * self._hca_count + 31) // 32
         self._m1_prefetch_workers = (
             min(8, max(0, self._num_warps - 1)) if self._poll_warps == 1 else 0
         )
@@ -860,21 +865,26 @@ class RoceOneshotMhcPostYNormLaunch:
         poison_ptr: Int64,
         spin_limit: Uint32,
     ) -> None:
-        """Poll active per-peer/per-rail host RDMA arrival flags and latch timeout poison."""
-        wait_slot_flags(
-            tidx,
-            self._world_size,
-            self._rank,
-            self._slots,
-            self._flag_stride,
-            flag_base,
-            slot,
-            seq,
-            ctrl_base,
-            poison_ptr,
-            spin_limit,
-            sleep_ns=HOST_POLL_SLEEP_NS,
-        )
+        """Poll per-peer/per-HCA host RDMA arrival flags and latch timeout poison."""
+        if tidx < Int32(self._world_size * self._hca_count):
+            peer = tidx // Int32(self._hca_count)
+            hca = tidx - peer * Int32(self._hca_count)
+            if peer != Int32(self._rank):
+                flag_addr = flag_base + (
+                    (Int64(peer) * Int64(self._slots) + slot)
+                    * Int64(self._hca_count)
+                    + Int64(hca)
+                ) * Int64(self._flag_stride)
+                timed_out = spin_until_eq_acquire_sys_u64(
+                    flag_addr, seq, spin_limit, sleep_ns=HOST_POLL_SLEEP_NS
+                )
+                if timed_out != Uint32(0):
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                    st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                    fence_sc_sys()
+                    st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                    st_release_gpu_u64(poison_ptr, seq)
 
     @cute.jit
     def _wait_sinkhorn_done(
@@ -1325,6 +1335,7 @@ def _process_key(
     norm_dtype_name: str,
     slots: int,
     flag_stride: int,
+    hca_count: int,
     has_addend: bool,
     emit_mxfp8: bool,
     release_dependents: bool,
@@ -1341,6 +1352,7 @@ def _process_key(
         str(norm_dtype_name),
         int(slots),
         int(flag_stride),
+        int(hca_count),
         bool(has_addend),
         bool(emit_mxfp8),
         bool(release_dependents) and bool(use_pdl),
@@ -1359,6 +1371,7 @@ def launcher_process_key(
     norm_dtype: str | torch.dtype,
     slots: int,
     flag_stride: int,
+    hca_count: int,
     device_index: int,
     *,
     has_addend: bool = False,
@@ -1377,6 +1390,7 @@ def launcher_process_key(
         _normalize_norm_dtype(norm_dtype),
         slots,
         flag_stride,
+        hca_count,
         has_addend,
         emit_mxfp8,
         release_dependents,
@@ -1395,6 +1409,7 @@ def is_launcher_prepared(
     norm_dtype: str | torch.dtype,
     slots: int,
     flag_stride: int,
+    hca_count: int,
     device_index: int,
     *,
     has_addend: bool = False,
@@ -1414,6 +1429,7 @@ def is_launcher_prepared(
             norm_dtype,
             slots,
             flag_stride,
+            hca_count,
             device_index,
             has_addend=has_addend,
             emit_mxfp8=emit_mxfp8,
@@ -1435,6 +1451,7 @@ def get_launcher(
     norm_dtype: str | torch.dtype,
     slots: int,
     flag_stride: int,
+    hca_count: int,
     device_index: int,
     *,
     has_addend: bool = False,
@@ -1469,6 +1486,7 @@ def get_launcher(
         norm_dtype_name,
         slots,
         flag_stride,
+        hca_count,
         device_index,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
@@ -1486,6 +1504,7 @@ def get_launcher(
         norm_is_bf16,
         slots,
         flag_stride,
+        hca_count,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
         release_dependents=release_b,
@@ -1501,6 +1520,7 @@ def get_launcher(
         norm_dtype_name,
         int(slots),
         int(flag_stride),
+        int(hca_count),
         bool(has_addend),
         bool(emit_mxfp8),
         release_b,
@@ -1508,7 +1528,6 @@ def get_launcher(
         wait_sinkhorn_b,
         int(HOST_POLL_SLEEP_NS),
         int(GPU_WAKE_SLEEP_NS),
-        int(MAX_RAILS),
         has_l2_prefetch_b,
     )
     raise_if_kernel_resolution_frozen(
@@ -1551,7 +1570,7 @@ def get_launcher(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.oneshot_mhc_post_y_norm", 7, cache_key
+            "comm.roce.oneshot_mhc_post_y_norm", 6, cache_key
         ),
     )
 
