@@ -164,6 +164,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_megamoe_contracts.py \
+            tests/recipes/test_minimax_m3_nvfp4.py \
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_active_sm_awareness.py \
             tests/components/test_gdn_functional.py \

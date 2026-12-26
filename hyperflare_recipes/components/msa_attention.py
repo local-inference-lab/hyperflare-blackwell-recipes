@@ -58,6 +58,7 @@ def _prepare(
     V_TOKEN: tl.constexpr,
     IK_PAGE: tl.constexpr,
     IK_TOKEN: tl.constexpr,
+    KV_ROWS: tl.constexpr,
 ):
     row, role_head = tl.program_id(0), tl.program_id(1)
     dim = tl.arange(0, 128)
@@ -121,6 +122,13 @@ def _prepare(
             tl.minimum(tl.maximum(result, -448.0), 448.0),
             live & (page >= 0),
         )
+    elif KV_ROWS:
+        # Keep the normalized, rotated K and unmodified V in BF16 until the block-16 writer.
+        row_offset = (row * H_KV + role_head - H_Q) * 128 + dim
+        if value_role:
+            tl.store(V + row_offset - H_KV * 128, tl.where(live, result, 0))
+        else:
+            tl.store(K + row_offset, tl.where(live, result, 0))
     elif value_role:
         page = tl.load(Pages + request * TABLE_WIDTH + position // PAGE, live, other=0)
         offset = (
@@ -167,17 +175,18 @@ def _constants(tensors, q):
     return (
         x.stride(0),
         query.shape[1],
-        kc.shape[2],
+        kc.shape[-2],
         iq.shape[1],
         2 * inverse.numel(),
         q.epsilon,
-        kc.shape[1],
+        ik.shape[1],
         pages.shape[1],
         ipages.shape[1],
         pages.shape[0],
         *kc.stride()[:2],
         *vc.stride()[:2],
         *ik.stride()[:2],
+        kc.ndim == 3,
     )
 
 
@@ -272,6 +281,8 @@ def _fake(
 
 
 class PreparedPackedAttention:
+    """Write paged K/V directly or return BF16 token rows for a separate cache writer."""
+
     def __init__(
         self,
         projected,
@@ -296,7 +307,7 @@ class PreparedPackedAttention:
     ):
         heads, kv_heads, index_heads = (
             query.shape[1],
-            key_cache.shape[2],
+            key_cache.shape[-2],
             index_query.shape[1],
         )
         rows = projected.shape[0]
@@ -328,14 +339,22 @@ class PreparedPackedAttention:
             raise ValueError(
                 "main cache must have matching BF16 or E4M3 key/value planes"
             )
+        self.kv_rows = key_cache.ndim == 3
+        if self.kv_rows:
+            if (key_cache.shape != (rows, kv_heads, 128) or key_cache.dtype != torch.bfloat16
+                    or k_descale is not None or v_descale is not None):
+                raise ValueError("token-local K/V outputs require unscaled BF16 [rows, kv_heads, 128]")
+        elif key_cache.ndim != 4 or key_cache.shape[-1] != 128:
+            raise ValueError("paged K/V outputs require [pages, page_size, kv_heads, 128]")
         if (
-            key_cache.stride()[1:] != (kv_heads * 128, 128, 1)
-            or value_cache.stride()[1:] != key_cache.stride()[1:]
+            key_cache.stride()[-3:] != (kv_heads * 128, 128, 1)
+            or value_cache.stride()[-3:] != key_cache.stride()[-3:]
         ):
             raise ValueError("main cache token and head dimensions must be contiguous")
         if (
             index_cache.ndim != 3
-            or index_cache.shape[1:] != (key_cache.shape[1], 128)
+            or index_cache.shape[-1] != 128
+            or (not self.kv_rows and index_cache.shape[1] != key_cache.shape[1])
             or index_cache.dtype != torch.float8_e4m3fn
             or index_cache.stride(-1) != 1
         ):
@@ -427,7 +446,7 @@ class PreparedPackedAttention:
                 values = list(declaration)
                 batch, width = metadata.page_table.shape
                 pages_per_request = min(
-                    width, triton.cdiv(triton.cdiv(rows, batch), key_cache.shape[1])
+                    width, triton.cdiv(triton.cdiv(rows, batch), index_cache.shape[1])
                 )
                 count = batch * pages_per_request
                 for i in (0, 7, 8):
@@ -447,7 +466,7 @@ class PreparedPackedAttention:
                         rows, device=projected.device, dtype=metadata.positions.dtype
                     )
                     // batch
-                ) % (pages_per_request * key_cache.shape[1])
+                ) % (pages_per_request * index_cache.shape[1])
                 table = (
                     torch.arange(
                         batch * width,
@@ -460,7 +479,7 @@ class PreparedPackedAttention:
                 for i in (9, 10, 11):
                     t = values[i]
                     values[i] = torch.empty_strided(
-                        (count, *t.shape[1:]),
+                        t.shape if self.kv_rows and i != 11 else (count, *t.shape[1:]),
                         t.stride(),
                         dtype=t.dtype,
                         device=t.device,
@@ -489,9 +508,10 @@ class PreparedPackedAttention:
         )
 
     def functional(self, *, session):
-        self.query_layouts = tuple((tuple(t.shape), t.dtype) for t in self.arguments[7:9])
+        first_cache = 11 if self.kv_rows else 9
+        self.output_layouts = tuple((tuple(t.shape), t.dtype) for t in self.arguments[7:first_cache])
         self.constants = self.arguments[1:3]
-        self.cache = self.arguments[9:]
+        self.cache = self.arguments[first_cache:]
         register_finalizer(session, self._release_examples)
         return self
 
@@ -502,13 +522,13 @@ class PreparedPackedAttention:
         if self.arguments is not None:
             _execute(*self.arguments, self.plan.handle)
             return self.output
-        query, index_query = (torch.zeros(shape, dtype=dtype, device=projected.device)
-                              for shape, dtype in self.query_layouts)
+        outputs = tuple(torch.empty(shape, dtype=dtype, device=projected.device)
+                        for shape, dtype in self.output_layouts)
         m = metadata
         pages = m.page_table if index_page_table is None else index_page_table
         _execute(projected, *self.constants, m.requests, m.positions, m.page_table, pages,
-                 query, index_query, *self.cache, self.plan.handle)
-        return query, index_query
+                 *outputs, *self.cache, self.plan.handle)
+        return outputs
 
 
 class PreparedMSAIndexer:

@@ -103,6 +103,24 @@ def _fake_attend_nvfp4(q, key, k_scales, value, v_scales, pages, lengths, cu, si
     pass
 
 
+@torch.library.custom_op("flare::paged_attention_nvfp4_sparse", mutates_args=("output", "scratch"))
+def _attend_nvfp4_sparse(q: torch.Tensor, key: torch.Tensor, k_scales: torch.Tensor,
+                         value: torch.Tensor, v_scales: torch.Tensor,
+                         pages: torch.Tensor, lengths: torch.Tensor, cu: torch.Tensor,
+                         selected_blocks: torch.Tensor, output: torch.Tensor, scratch: list[torch.Tensor],
+                         handle: int, decode: bool) -> None:
+    reader = paged_decode if decode else paged_nvfp4
+    reader.run(reader.bind(plan_from_handle(handle), q=q, k_cache=key, k_scales=k_scales,
+        v_cache=value, v_scales=v_scales, page_table=pages, cache_seqlens=lengths,
+        cu_seqlens_q=cu, q2k_indices=selected_blocks, output=output, scratch=scratch))
+
+
+@_attend_nvfp4_sparse.register_fake
+def _fake_attend_nvfp4_sparse(q, key, k_scales, value, v_scales, pages, lengths, cu,
+                              selected_blocks, output, scratch, handle, decode):
+    pass
+
+
 class PreparedPagedAttention:
     def __init__(self, q, key, value, pages, lengths, cu, output, *, sink=None, mode,
                  window=-1, width=1, causal=True, k_descale=None, v_descale=None,
@@ -132,8 +150,6 @@ class PreparedPagedAttention:
         if self.nvfp4:
             if k_descale is not None or v_descale is not None:
                 raise ValueError("nvfp4_4o6k paged attention uses k_scales/v_scales, not FP8 k_descale/v_descale")
-            if selected_blocks is not None:
-                raise ValueError("nvfp4_4o6k paged attention does not support selected-block sparse attention")
             if tail_key is not None:
                 raise ValueError("nvfp4_4o6k paged attention does not support private tail pages")
             if not causal:
@@ -182,8 +198,9 @@ class PreparedPagedAttention:
             if (selected_blocks.shape != (key.shape[2], q.shape[0], 16)
                     or selected_blocks.dtype != torch.int32 or not selected_blocks.is_contiguous()):
                 raise ValueError("selected blocks must be contiguous int32 [kv_heads, query_capacity, 16]")
-            if not causal or window != -1 or sink is not None or relative_bias is not None or relative_bias_factors is not None:
-                raise ValueError("selected-block attention requires causal full-context GQA without sinks")
+            if (not causal or window != -1 or sink is not None or relative_bias is not None
+                    or relative_bias_factors is not None or tree_mask is not None):
+                raise ValueError("selected-block attention requires causal full-context GQA without sinks or tree masks")
             if mode in ("decode", "verify"):
                 mode = "decode" if width == 1 else "verify"
             else:
@@ -191,12 +208,13 @@ class PreparedPagedAttention:
         sink_layout = "row" if sink is not None and sink.ndim == 2 else "head"
         kv_dtype_arg = "nvfp4_4o6k" if self.nvfp4 else key.dtype
         tree_kw = {"has_tree_mask": True} if tree_mask is not None else {}
-        self.decode = selected_blocks is None and mode in ("decode", "verify") and paged_decode.supports(
+        sparse = selected_blocks is not None
+        self.decode = (not sparse or self.nvfp4) and mode in ("decode", "verify") and paged_decode.supports(
             num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
             head_dim_vo=head_dim_vo, page_size=key.shape[1], kv_dtype=kv_dtype_arg,
             max_q_per_req=width, window_left=window, causal=causal, has_sinks=sink is not None,
             has_relative_bias=relative_bias is not None, sink_layout=sink_layout,
-            tail_pages_per_request=tail_pages, **tree_kw)
+            tail_pages_per_request=tail_pages, msa_block_sparse=sparse, **tree_kw)
         if self.nvfp4 and mode in ("decode", "verify") and not self.decode:
             raise ValueError("nvfp4_4o6k decode/verify requires a supported paged_decode geometry")
         if self.nvfp4 and not self.decode:
@@ -212,7 +230,7 @@ class PreparedPagedAttention:
                 head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo, page_size=key.shape[1],
                 max_q_per_req=max_q_per_req, window_left=window, causal=causal,
                 has_sinks=sink is not None, sink_layout=sink_layout,
-                has_factored_relative_bias=relative_bias_factors is not None,
+                has_factored_relative_bias=relative_bias_factors is not None, msa_block_sparse=sparse,
             ):
                 raise ValueError("nvfp4_4o6k prefill requires a supported paged_nvfp4 geometry")
             self.nvfp4_prefill = True
@@ -252,8 +270,8 @@ class PreparedPagedAttention:
                     self.arguments["tree_mask"] = tree_mask
             else:
                 self.arguments.update(relative_bias_factors=relative_bias_factors, relative_bias_projection=relative_bias_projection)
-            if selected_blocks is not None:
-                self.arguments["q2k_indices"] = selected_blocks
+        if sparse:
+            self.arguments["q2k_indices"] = selected_blocks
         if self.decode:
             if self.nvfp4 and tree_mask is not None:
                 self.arguments["tree_mask"] = tree_mask
@@ -264,7 +282,7 @@ class PreparedPagedAttention:
                 window_left=window, has_sinks=sink is not None, causal=causal, kv_dtype=kv_dtype_arg,
                 caller_owned_placeholders=caller_owned_placeholders, has_relative_bias=relative_bias is not None,
                 sink_layout=sink_layout,
-                tail_pages_per_request=tail_pages, **tree_kw))
+                tail_pages_per_request=tail_pages, msa_block_sparse=sparse, **tree_kw))
         elif self.nvfp4_prefill:
             self.plan = paged_nvfp4.plan(paged_nvfp4.Caps(
                 device=q.device, kv_format="nvfp4_4o6k",
@@ -273,7 +291,7 @@ class PreparedPagedAttention:
                 page_size=key.shape[1], max_batch=pages.shape[0],
                 max_q_per_req=max_q_per_req, window_left=window,
                 causal=causal, has_sinks=sink is not None, sink_layout=sink_layout,
-                has_factored_relative_bias=relative_bias_factors is not None,
+                has_factored_relative_bias=relative_bias_factors is not None, msa_block_sparse=sparse,
                 caller_owned_placeholders=caller_owned_placeholders,
             ))
         else:
@@ -450,6 +468,11 @@ class PreparedPagedAttention:
             return output
         a = self.arguments
         if self.nvfp4:
+            if self.selected_blocks is not None:
+                _attend_nvfp4_sparse(a["q"], a["k_cache"], a["k_scales"], a["v_cache"], a["v_scales"],
+                    a["page_table"], a["cache_seqlens"], a["cu_seqlens_q"], self.selected_blocks,
+                    a["output"], self.scratch, self.plan.handle, self.decode)
+                return a["output"]
             _attend_nvfp4(a["q"], a["k_cache"], a["k_scales"], a["v_cache"], a["v_scales"],
                 a["page_table"], a["cache_seqlens"], a["cu_seqlens_q"],
                 a["attention_sink_bias"], a["output"], self.scratch,
@@ -466,8 +489,8 @@ class PreparedPagedAttention:
                 self.selected_blocks.copy_(torch.where(active[None, :, None], selected[:, indices], -1))
         _attend(a["q"], a["k_cache"], a["v_cache"], a["page_table"], a["cache_seqlens"],
                 a["cu_seqlens_q"], a["attention_sink_bias"], a["output"], self.scratch,
-                a["k_descale"], a["v_descale"], self.selected_blocks,
-                self.plan.handle, self.decode, self.window, self.schedule_storage, self.schedule_slot, None, [], [], None, a["relative_attention_bias"],
+                a["k_descale"], a["v_descale"], self.selected_blocks, self.plan.handle, self.decode, self.window, self.schedule_storage,
+                self.schedule_slot, None, [], [], None, a.get("relative_attention_bias"),
                 a.get("relative_bias_factors"), a.get("relative_bias_projection"),
                 a.get("tail_k_cache"), a.get("tail_v_cache"), a.get("tree_mask"))
         if self.compact_decode is not None:
@@ -570,6 +593,13 @@ class _FunctionalPagedAttention:
         cu = a["cu_seqlens_q"] if cu_seqlens_q is None else cu_seqlens_q
         if key is None or value is None or lengths is None or pages is None or cu is None:
             raise ValueError("functional paged attention requires cache tensors and metadata at invocation")
+        selected = self.selected_blocks if self.compact_decode is None else self.compact_decode[1]
+        if selected_blocks is not None:
+            selected = selected_blocks
+        if ((selected is None) != (self.selected_shape is None)
+                or selected is not None and (tuple(selected.shape) != self.selected_shape
+                    or selected.dtype != torch.int32 or not selected.is_contiguous())):
+            raise ValueError("functional selected blocks differ from prepared geometry")
         output = (torch.empty(self.kernel_output_shape, dtype=self.output_dtype, device=q.device) if self.tma
                   else torch.zeros(self.kernel_output_shape, dtype=self.output_dtype, device=q.device))
         scratch = [torch.empty(shape, dtype=dtype, device=q.device) for shape, dtype in self.scratch_layout]
@@ -578,6 +608,10 @@ class _FunctionalPagedAttention:
             val_scales = a["v_scales"] if v_scales is None else v_scales
             if key_scales is None or val_scales is None:
                 raise ValueError("functional nvfp4_4o6k paged attention requires k_scales and v_scales at invocation")
+            if selected is not None:
+                _attend_nvfp4_sparse(q, key, key_scales, value, val_scales, pages, lengths, cu,
+                    selected, output, scratch, self.plan.handle, self.decode)
+                return output
             _attend_nvfp4(q, key, key_scales, value, val_scales, pages, lengths, cu,
                 optional_operands["attention_sink_bias"], output, scratch,
                 self.plan.handle, self.decode,
@@ -586,19 +620,11 @@ class _FunctionalPagedAttention:
                 optional_operands["relative_bias_projection"],
                 optional_operands["tree_mask"])
             return output
-        selected = self.selected_blocks if selected_blocks is None else selected_blocks
-        if self.compact_decode is not None:
-            selected = self.compact_decode[1] if selected_blocks is None else selected_blocks
-        if ((selected is None) != (self.selected_shape is None)
-                or selected is not None and (tuple(selected.shape) != self.selected_shape
-                    or selected.dtype != torch.int32 or not selected.is_contiguous())):
-            raise ValueError("functional selected blocks differ from prepared geometry")
         schedules = self.schedule_storage if schedule_storage is None else schedule_storage
         if self.schedule_slot >= 0 and schedules is None:
             raise ValueError("functional paged attention requires shared scheduling storage")
         if self.compact_decode is not None:
-            bound_cu, bound_selected = self.compact_decode
-            selected = bound_selected if selected_blocks is None else selected_blocks
+            bound_cu = self.compact_decode[0]
             cu = cu if bound_cu is None else bound_cu
             indices = cu[:-1].long().clamp(0, q.shape[0] - 1)
             active = cu[1:] > cu[:-1]

@@ -121,11 +121,11 @@ def test_prepared_paged_attention_and_writer_reject_invalid_nvfp4_combinations()
             mode="decode", k_scales=k_scales, v_scales=v_scales, k_descale=unit,
             session=None, workspace=None, name="a",
         )
-    with pytest.raises(ValueError, match="selected-block"):
+    with pytest.raises(ValueError, match="selected blocks"):
         PreparedPagedAttention(
             q, k_cache, v_cache, pages, lengths, cu, out,
             mode="decode", k_scales=k_scales, v_scales=v_scales,
-            selected_blocks=torch.zeros((2, 4, 16), dtype=torch.int32),
+            selected_blocks=torch.zeros((2, 4, 8), dtype=torch.int32),
             session=None, workspace=None, name="a",
         )
     with pytest.raises(ValueError, match="private tail pages"):
@@ -243,6 +243,7 @@ def test_cli_planning_kv_cache_dtype_adjusts_costs_and_metadata(
     ("ergo", 4),
     ("inkling-2-mini", 1),
     ("inkling-2-small-nvfp4", 4),
+    ("minimax-m3-1-flash", 4),
 ])
 def test_kv_cache_dtype_nvfp4_accepts_sm121_and_rejects_sm103(alias, world):
     resolved = _lookup_alias(alias)
@@ -263,10 +264,9 @@ def test_kv_cache_dtype_nvfp4_accepts_sm121_and_rejects_sm103(alias, world):
         planning.plan(recipe, checkpoint, sm103_gpus, selected=tuple(range(world)), parameters=params)
 
 
-@pytest.mark.parametrize("alias", ["inkling-2-small-parallax", "minimax-m3-1-flash"])
-def test_excluded_recipes_do_not_expose_kv_cache_dtype(alias):
+def test_inkling_parallax_does_not_expose_kv_cache_dtype():
     with pytest.raises(UsageError, match="--kv-cache-dtype is not supported"):
-        parse_args(["export", alias, "--kv-cache-dtype", "nvfp4"], recipes=official_recipes())
+        parse_args(["export", "inkling-2-small-parallax", "--kv-cache-dtype", "nvfp4"], recipes=official_recipes())
 
 
 def test_kv_cache_dtype_parameters_fail_closed_for_unconfigured_world_size():

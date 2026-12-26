@@ -95,6 +95,9 @@ recipe's resolved CLI flags and defaults offline with
 flare run CACHE_ENTRY --gpus 0
 ```
 
+- **[MiniMax M3](models/minimax_m3.md) TP4 cache precision:** Export with
+  `--kv-cache-dtype nvfp4` to pack target keys and values while retaining
+  FP8 sparse index and draft caches. The default is `fp8`.
 - **Unified multi-TP export and relocation:** `--tp N[,N...]` exports multiple
   tensor-parallel sizes into one signed core sharing canonical LCM weight shards
   (`--fail-on-divergence` rejects per-TP byte divergence).

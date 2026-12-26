@@ -10,6 +10,7 @@ from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.parameters import (
+    ParameterContext,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
@@ -18,9 +19,22 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     ExpertScaleCompressionParameters,
+    KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
 )
+
+
+# Each TP4 rank stores one K/V head and one independent FP8 index key per layer.
+FP8_KV_PAGE_BYTES = 60 * 2 * 128 * 128
+FP8_PAGE_BYTES = FP8_KV_PAGE_BYTES + 60 * 128 * 128
+
+
+@dataclass(frozen=True)
+class _MiniMaxKVCache(KvCacheDtypeParameters):
+    def manifest_parameters(self, context: ParameterContext):
+        # FP8 is implicit in MiniMax M3 preparation manifests.
+        return [] if self.dtype == "fp8" else super().manifest_parameters(context)
 
 
 @dataclass(frozen=True)
@@ -30,6 +44,7 @@ class MiniMaxM3Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    kv_cache_dtype: _MiniMaxKVCache = _MiniMaxKVCache(nvfp4_global_page_bytes=((4, FP8_KV_PAGE_BYTES),))
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -88,6 +103,6 @@ RECIPE = Recipe(
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    ranks=MappingProxyType({4: RankCosts(8_265_984, 2_949_120, 8 << 30)}),
-    plain_ranks=MappingProxyType({4: RankCosts(3_023_104, 2_949_120, 8 << 30)}),
+    ranks=MappingProxyType({4: RankCosts(8_265_984, FP8_PAGE_BYTES, 8 << 30)}),
+    plain_ranks=MappingProxyType({4: RankCosts(3_023_104, FP8_PAGE_BYTES, 8 << 30)}),
 )

@@ -294,6 +294,12 @@
     NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB reports 281 cached tokens for a repeated
     287-token prompt; image answers and token identity assertions pass.
 
+[ ] Qualify MiniMax M3 TP4 `--kv-cache-dtype nvfp4` on SM120. Close when
+    sparse prefill, decode and verification replay match dequantized attention,
+    snapshot and restore preserve all data, scale and index planes, and
+    `ignition export` and native `flare run` pass checkpoint parity and
+    prefix-reuse checks with DSpark and `--no-mtp`.
+
 [ ] Run live native debug-serve launches (PreparedModel.start_server) for
     Step-5, MiniMax M3, MiMo V2, Qwen3.8 dense, and DeepSeek V4.1 checkpoints;
     descriptors emit verified sha256 hashes (covered by helper and
