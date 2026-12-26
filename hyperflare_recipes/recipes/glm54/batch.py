@@ -17,7 +17,7 @@ from ignition.components.sampling import ERROR, RUNNING, DeviceRequestState
 from ignition.components.state import gather_rows, scatter_rows
 
 from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
-from .indexer import IndexMetadata
+from .indexer import IndexMetadata, compute_active_width
 from .state import (
     DEFAULT_PAGE_TOKENS,
     MROPE_DELTA_REGION,
@@ -744,6 +744,7 @@ class PreparedBatch:
                 valid_mask=live_token,
             )
 
+        active_width = compute_active_width(packed_positions) if self.mode == "prefill" else None
         return DecoderMetadata(
             token_ids=torch.where(live_token, tokens.to(torch.int64), 0),
             sample_indices=(ends - 1).clamp(min=0).to(torch.int64),
@@ -759,6 +760,7 @@ class PreparedBatch:
                 swa_block_table=swa_block_table,
                 num_tokens=ends[-1:].to(torch.int32),
                 num_seqs=b.live_rows.clamp(0, self.rows).to(torch.int32),
+                active_width=active_width,
             ),
             steering_scale=steering_scale,
         )

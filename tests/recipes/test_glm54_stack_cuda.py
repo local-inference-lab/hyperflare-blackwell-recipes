@@ -3358,6 +3358,7 @@ def test_glm54_indexer_32h_prefill_fused_and_fallback_cuda_graph_replay(monkeypa
             # (positions 512..4607) exercises chunked continuation across 4,608 visible tokens.
             state.cache.zero_()
             trials = [
+                ("all_padded_0", 0, 0, []),
                 ("short_padded_300", 0, 300, [0, 1, 63, 150, 299]),
                 ("mid_padded_2560", 0, 2560, [0, 511, 512, 2048, 2559]),
                 ("full_4096_offset512", 512, 4096, [0, 511, 512, 2047, 3072, 4095]),
@@ -3365,23 +3366,23 @@ def test_glm54_indexer_32h_prefill_fused_and_fallback_cuda_graph_replay(monkeypa
             for label, start_pos, active_rows, sample_rows in trials:
                 source_buf.zero_()
                 q_resid_buf.zero_()
-                source_buf[:active_rows].copy_(source_all[start_pos : start_pos + active_rows])
-                q_resid_buf[:active_rows].copy_(q_resid_all[start_pos : start_pos + active_rows])
-
                 meta.positions.fill_(-1)
                 meta.mrope_positions.fill_(-1)
                 meta.token_slots.fill_(-1)
-                active_pos = torch.arange(start_pos, start_pos + active_rows, dtype=torch.int64, device=device)
-                meta.positions[:active_rows].copy_(active_pos)
-                meta.mrope_positions[:, :active_rows].copy_(active_pos.unsqueeze(0).expand(3, -1))
-                meta.token_slots[:active_rows].copy_(
-                    compute_token_slots(
-                        active_pos,
-                        block_table.unsqueeze(0),
-                        torch.zeros(active_rows, dtype=torch.int32, device=device),
-                        page_tokens=PAGE_RECORDS,
+                if active_rows > 0:
+                    source_buf[:active_rows].copy_(source_all[start_pos : start_pos + active_rows])
+                    q_resid_buf[:active_rows].copy_(q_resid_all[start_pos : start_pos + active_rows])
+                    active_pos = torch.arange(start_pos, start_pos + active_rows, dtype=torch.int64, device=device)
+                    meta.positions[:active_rows].copy_(active_pos)
+                    meta.mrope_positions[:, :active_rows].copy_(active_pos.unsqueeze(0).expand(3, -1))
+                    meta.token_slots[:active_rows].copy_(
+                        compute_token_slots(
+                            active_pos,
+                            block_table.unsqueeze(0),
+                            torch.zeros(active_rows, dtype=torch.int32, device=device),
+                            page_tokens=PAGE_RECORDS,
+                        )
                     )
-                )
 
                 graph.replay()
                 torch.cuda.synchronize(device)
@@ -3394,6 +3395,10 @@ def test_glm54_indexer_32h_prefill_fused_and_fallback_cuda_graph_replay(monkeypa
                     assert bool((scratch.topk_indices[active_rows:] == -1).all().item()), (
                         f"{label} (fused={use_fused}): padded rows must emit all -1"
                     )
+
+                if not sample_rows:
+                    assert int(op._active_width.item()) == 0
+                    continue
 
                 # Verify exact physical-slot reference parity on sampled active rows spanning selector slices.
                 row_idx = torch.tensor(sample_rows, dtype=torch.long, device=device)
@@ -3440,3 +3445,219 @@ def test_glm54_indexer_32h_prefill_fused_and_fallback_cuda_graph_replay(monkeypa
         fused_scores = _run_mode(True)
         for label in fused_scores:
             assert (fused_scores[label] - fallback_scores[label]).abs().max().item() <= 1e-3
+
+
+def test_glm54_stack_prefill_active_width_computed_once_cuda() -> None:
+    """Multi-layer PreparedGlm54Stack computes prefill active_width once across bound graph capture and functional runs."""
+    from dataclasses import replace
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from hyperflare_recipes.recipes.glm54.indexer import compute_active_width
+
+    device = torch.device("cuda:0")
+    config = _make_glm54_config()  # _CANONICAL_6L_INDEXERS: 3 full-indexer layers (prelude, loop0, coda)
+    weights, _ = _get_cached_bundle(config=config, device=device, base_seed=54786)
+
+    tokens = 256
+    blocks = 8
+    block_table = _permuted_block_table(blocks, seed=54786, device=device)
+    prompt = _random_tokens(tokens, seed=54787, device=device)
+
+    class _StackActiveWidthTrace(TorchDispatchMode):
+        def __init__(self, target_aw: torch.Tensor | None = None):
+            super().__init__()
+            self.target_aw = target_aw
+            self.int_amax_count = 0
+            self.aw_copy_count = 0
+            self.sparse_indexer_active_widths: list[torch.Tensor | None] = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = {} if kwargs is None else kwargs
+            if func is torch.ops.aten.amax.default and args and isinstance(args[0], torch.Tensor):
+                if args[0].dtype in (torch.int32, torch.int64):
+                    self.int_amax_count += 1
+            if (
+                self.target_aw is not None
+                and func is torch.ops.aten.copy_.default
+                and args
+                and args[0] is self.target_aw
+            ):
+                self.aw_copy_count += 1
+            if func is torch.ops.flare.sparse_indexer.default:
+                self.sparse_indexer_active_widths.append(args[5])
+            return func(*args, **kwargs)
+
+    def _fill_chunk(meta: DecoderMetadata, *, start_pos: int, active_rows: int) -> None:
+        meta.token_ids.zero_()
+        meta.sample_indices.zero_()
+        meta.indexed.block_table.fill_(-1)
+        meta.indexed.block_table[0].copy_(block_table)
+        meta.indexed.swa_block_table.fill_(-1)
+        meta.indexed.swa_block_table[0].copy_(block_table)
+        meta.indexed.requests.zero_()
+        meta.indexed.state_slots.fill_(1 if active_rows > 0 else -1)
+        meta.indexed.query_start_loc.zero_()
+        meta.indexed.query_start_loc[1] = active_rows
+        meta.indexed.num_tokens.fill_(active_rows)
+        meta.indexed.num_seqs.fill_(1 if active_rows > 0 else 0)
+        meta.indexed.positions.fill_(-1)
+        meta.indexed.mrope_positions.fill_(-1)
+        meta.indexed.token_slots.fill_(-1)
+        meta.indexed.swa_token_slots.fill_(-1)
+        if active_rows > 0:
+            meta.token_ids[:active_rows].copy_(prompt[:active_rows])
+            meta.sample_indices[0] = active_rows - 1
+            active_pos = torch.arange(start_pos, start_pos + active_rows, dtype=torch.int64, device=device)
+            meta.indexed.positions[:active_rows].copy_(active_pos)
+            meta.indexed.mrope_positions[:, :active_rows].copy_(active_pos.unsqueeze(0).expand(3, -1))
+            slots = compute_token_slots(
+                active_pos,
+                block_table.unsqueeze(0),
+                torch.zeros(active_rows, dtype=torch.int32, device=device),
+                page_tokens=PAGE_RECORDS,
+            )
+            meta.indexed.token_slots[:active_rows].copy_(slots)
+            meta.indexed.swa_token_slots[:active_rows].copy_(slots)
+
+    # 1. Bound multi-layer CUDA graph capture & replay (paged_swa=True supports bound prefill directly).
+    state_bound = DecoderState.allocate(config, pages=blocks, device=device, slots=4, paged_swa=True)
+    arena_bound = ScratchArena(device, overlap=False)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="glm54-stack-active-width-bound",
+        workload_schema="glm54-stack-aw-bound",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena_bound)
+        meta_bound = DecoderMetadata.allocate(tokens, 1, blocks, device, samples=1, swa_blocks=blocks)
+        scratch_bound = DecoderScratch.allocate(
+            tokens, blocks, "prefill", device, shard=weights.shard, sample_rows=1
+        )
+        stack_bound = PreparedGlm54Stack(
+            weights,
+            scratch_bound,
+            state_bound,
+            meta_bound,
+            mode="prefill",
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=session,
+            name="prefill_bound_aw",
+            workspace=arena_bound,
+        )
+        full_indexers = [layer.attention.indexer for layer in stack_bound.layers if layer.attention.indexer is not None]
+        assert len(full_indexers) == 3
+        shared_aw = scratch_bound.mla.index.active_width
+        assert shared_aw is not None
+        assert stack_bound._index_active_width is shared_aw
+        assert stack_bound._use_index_active_width is True
+        assert all(op._active_width is shared_aw for op in full_indexers)
+        assert all(sel.inputs["active_width"] is shared_aw for op in full_indexers for sel in op.selectors)
+
+        session.tune()
+        arena_bound.release_preparation()
+
+        state_bound.clear_for_preparation()
+        _fill_chunk(meta_bound, start_pos=0, active_rows=64)
+        stack_bound(meta_bound)
+        torch.cuda.synchronize(device)
+
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        graph = torch.cuda.CUDAGraph()
+        with _StackActiveWidthTrace(shared_aw) as capture_trace:
+            with session.capture(), torch.cuda.graph(graph, stream=stream):
+                out_h, out_l, _, _ = stack_bound(meta_bound)
+        torch.cuda.synchronize(device)
+        session.freeze()
+
+        # Across 3 full-indexer layers (prelude, loop cycle 0, coda), active_width is reduced and copied ONCE.
+        assert capture_trace.int_amax_count == 1, (
+            f"expected 1 integer amax in bound 3-full-indexer capture, got {capture_trace.int_amax_count}"
+        )
+        assert capture_trace.aw_copy_count == 1, (
+            f"expected 1 active_width copy in bound 3-full-indexer capture, got {capture_trace.aw_copy_count}"
+        )
+
+        # Replay changing lengths including an all-padded (-1) chunk -> active_width == 0.
+        state_bound.clear_for_preparation()
+        for start_pos, active_rows, expected_aw in (
+            (0, 64, 64),
+            (64, 192, 256),
+            (0, 0, 0),
+        ):
+            _fill_chunk(meta_bound, start_pos=start_pos, active_rows=active_rows)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert int(shared_aw.item()) == expected_aw
+            assert out_h is not None and out_l is not None
+            assert torch.isfinite(out_h).all() and torch.isfinite(out_l).all()
+
+    # 2. Functional multi-layer trace: active_width computed once and shared by all 3 full-indexer layers.
+    state_func = DecoderState.allocate(config, pages=blocks, device=device, slots=4, paged_swa=True)
+    arena_func = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="glm54-stack-active-width-func",
+        workload_schema="glm54-stack-aw-func",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena_func)
+        meta_func = DecoderMetadata.allocate(tokens, 1, blocks, device, samples=1, swa_blocks=blocks)
+        scratch_func = DecoderScratch.allocate(
+            tokens, blocks, "prefill", device, shard=weights.shard, sample_rows=1
+        )
+        stack_func = PreparedGlm54Stack(
+            weights,
+            scratch_func,
+            state_func,
+            meta_func,
+            mode="prefill",
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=session,
+            name="prefill_func_aw",
+            workspace=arena_func,
+        )
+        stack_func.functional(session=session)
+        assert stack_func._index_active_width is None
+        assert stack_func._use_index_active_width is True
+        session.tune()
+        arena_func.release_preparation()
+        session.freeze()
+
+        state_func.clear_for_preparation()
+        for start_pos, active_rows, expected_aw in ((0, 96, 96), (0, 0, 0)):
+            _fill_chunk(meta_func, start_pos=start_pos, active_rows=active_rows)
+            with _StackActiveWidthTrace() as func_trace:
+                h_f, l_f, _, _ = stack_func(meta_func)
+            torch.cuda.synchronize(device)
+            assert func_trace.int_amax_count == 1, (
+                f"expected 1 integer amax in functional 3-full-indexer pass, got {func_trace.int_amax_count}"
+            )
+            assert len(func_trace.sparse_indexer_active_widths) >= 3
+            first_aw = func_trace.sparse_indexer_active_widths[0]
+            assert first_aw is not None
+            assert all(aw is first_aw for aw in func_trace.sparse_indexer_active_widths)
+            assert int(first_aw.item()) == expected_aw
+            assert h_f is not None and l_f is not None
+            assert torch.isfinite(h_f).all() and torch.isfinite(l_f).all()
+
+        # Precomputed metadata.indexed.active_width (as produced by PreparedBatch.begin): 0 amax inside stack.
+        _fill_chunk(meta_func, start_pos=0, active_rows=128)
+        precomputed_aw = compute_active_width(meta_func.indexed.positions)
+        meta_pre = replace(meta_func, indexed=replace(meta_func.indexed, active_width=precomputed_aw))
+        with _StackActiveWidthTrace() as pre_trace:
+            h_p, l_p, _, _ = stack_func(meta_pre)
+        torch.cuda.synchronize(device)
+        assert pre_trace.int_amax_count == 0
+        assert len(pre_trace.sparse_indexer_active_widths) >= 3
+        assert all(aw is precomputed_aw for aw in pre_trace.sparse_indexer_active_widths)
+        assert int(precomputed_aw.item()) == 128
+        assert h_p is not None and l_p is not None
+        assert torch.isfinite(h_p).all() and torch.isfinite(l_p).all()

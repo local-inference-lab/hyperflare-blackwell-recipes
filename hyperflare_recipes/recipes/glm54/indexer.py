@@ -48,6 +48,30 @@ def _supports_32h_prefill_fused() -> bool:
     )
 
 
+def compute_active_width(positions: torch.Tensor) -> torch.Tensor:
+    """Return the invocation's int32[1] active cache width from positions (0 for all-padded rows)."""
+    return (positions.amax() + 1).clamp_min(0).reshape(1).to(torch.int32)
+
+
+def _validate_active_width(
+    active_width: torch.Tensor,
+    device: torch.device,
+    *,
+    label: str,
+) -> torch.Tensor:
+    if (
+        not isinstance(active_width, torch.Tensor)
+        or active_width.shape != (1,)
+        or active_width.dtype != torch.int32
+        or active_width.device != device
+        or not active_width.is_contiguous()
+    ):
+        raise ValueError(
+            f"GLM-5.4 indexer {label} active_width must be contiguous int32 [1] on {device}"
+        )
+    return active_width
+
+
 def _validate_blocks_per_page(page_tokens: int) -> int:
     if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
         raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
@@ -114,6 +138,7 @@ class IndexMetadata:
     swa_block_table: torch.Tensor
     num_tokens: torch.Tensor
     num_seqs: torch.Tensor
+    active_width: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -156,6 +181,7 @@ class IndexScratch:
     topk_indices: torch.Tensor
     selected_lengths: torch.Tensor
     page_table: torch.Tensor
+    active_width: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -187,6 +213,7 @@ class IndexScratch:
             topk_indices=alloc((tokens, INDEX_TOPK), dtype=torch.int32, device=device),
             selected_lengths=alloc((tokens,), dtype=torch.int32, device=device),
             page_table=alloc((table_rows, index_blocks), dtype=torch.int32, device=device),
+            active_width=alloc((1,), dtype=torch.int32, device=device) if mode == "prefill" else None,
         )
 
     def rows(self, tokens: int, mode: str) -> IndexScratch:
@@ -208,6 +235,7 @@ class IndexScratch:
             topk_indices=self.topk_indices[:tokens],
             selected_lengths=self.selected_lengths[:tokens],
             page_table=self.page_table[:table_rows],
+            active_width=self.active_width if mode == "prefill" else None,
         )
 
 
@@ -477,11 +505,24 @@ class PreparedGlm54Indexer:
             if (mode != "prefill" or self._use_prefill_fused)
             else min(select_chunk_rows, rows)
         )
-        self._active_width = (
-            torch.full((1,), index_blocks * PAGE_RECORDS, dtype=torch.int32, device=device)
-            if self._use_active_width
-            else None
-        )
+        if self._use_active_width:
+            bound_active_width = (
+                metadata.active_width
+                if metadata.active_width is not None
+                else scratch.active_width
+            )
+            if bound_active_width is not None:
+                self._active_width = _validate_active_width(
+                    bound_active_width,
+                    device,
+                    label="metadata" if metadata.active_width is not None else "scratch",
+                )
+            else:
+                self._active_width = torch.full(
+                    (1,), index_blocks * PAGE_RECORDS, dtype=torch.int32, device=device
+                )
+        else:
+            self._active_width = None
         self._slices = tuple(
             (start, min(start + self.select_step, rows))
             for start in range(0, rows, self.select_step)
@@ -662,9 +703,13 @@ class PreparedGlm54Indexer:
             )
             page_table = self._build_page_table(metadata, rows)
             flat_cache = self.cache.view(self.cache.shape[0], -1)
-            active_width = (
-                cache_lengths.amax().reshape(1) if self._use_active_width else None
-            )
+            active_width = None
+            if self._use_active_width:
+                active_width = (
+                    _validate_active_width(metadata.active_width, device, label="metadata")
+                    if metadata.active_width is not None
+                    else cache_lengths.amax().reshape(1)
+                )
             chunks = []
             for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
                 selected = selector(
@@ -712,7 +757,12 @@ class PreparedGlm54Indexer:
         s.cache_lengths.copy_(cache_lengths)
         s.selected_lengths.copy_(selected_lengths)
         if self._active_width is not None:
-            self._active_width.copy_(cache_lengths.amax().reshape(1))
+            if metadata.active_width is None:
+                self._active_width.copy_(cache_lengths.amax().reshape(1))
+            elif metadata.active_width is not self._active_width:
+                self._active_width.copy_(
+                    _validate_active_width(metadata.active_width, device, label="metadata")
+                )
         if self.mode == "prefill":
             s.page_table.copy_(self._expand_block_table(metadata.block_table[:1]))
             page_table = s.page_table.expand(rows, -1)
@@ -738,4 +788,5 @@ __all__ = [
     "IndexScratch",
     "IndexState",
     "PreparedGlm54Indexer",
+    "compute_active_width",
 ]

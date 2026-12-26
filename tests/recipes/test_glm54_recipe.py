@@ -1085,10 +1085,10 @@ def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> N
     assert fused.select_step == rows
     assert fused._use_prefill_fused is True
     assert fused._use_active_width is True
-    assert fused._active_width is not None
+    assert fused._active_width is scratch.active_width
     assert fused.selectors[0].caps.route == "prefill_fused"
     assert fused.selectors[0].caps.max_q_rows == rows
-    assert fused.selectors[0].active_width is fused._active_width
+    assert fused.selectors[0].active_width is scratch.active_width
     fused.functional(session=SimpleNamespace())
     assert fused._active_width is None
 
@@ -1110,10 +1110,10 @@ def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> N
     assert fallback.select_step == 512
     assert fallback._use_prefill_fused is False
     assert fallback._use_active_width is True
-    assert fallback._active_width is not None
+    assert fallback._active_width is scratch.active_width
     assert all(sel.caps.route == "auto" for sel in fallback.selectors)
     assert all(sel.caps.max_q_rows == 512 for sel in fallback.selectors)
-    assert all(sel.active_width is fallback._active_width for sel in fallback.selectors)
+    assert all(sel.active_width is scratch.active_width for sel in fallback.selectors)
 
     # Legacy Caps without a `route` field must construct cleanly in both prefill fallback and decode modes.
     monkeypatch.setattr(dsa_indexer, "Caps", _LegacyDsaIndexerCaps)
@@ -1197,3 +1197,246 @@ def test_indexer_benchmark_inputs_updates_active_width_per_trial() -> None:
     inputs.producers[1]()
     assert int(inputs.arguments["active_width"].item()) == pages * 64
     assert bool((inputs.arguments["cache_lengths"] == pages * 64).all().item())
+
+
+def test_glm54_indexer_shared_active_width_computed_once(monkeypatch) -> None:
+    """Prefill active_width is computed once per invocation and shared across bound and functional layers."""
+    from dataclasses import replace
+
+    from b12x.attention import dsa_indexer
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from hyperflare_recipes.recipes.glm54 import indexer as glm54_indexer
+
+    rows = 64
+    blocks = 4
+    device = torch.device("cpu")
+
+    # 1. compute_active_width contract (active rows, padded tail, all-padded -1, negative positions).
+    pos_mixed = torch.full((rows,), -1, dtype=torch.int64, device=device)
+    pos_mixed[:17] = torch.arange(10, 27, dtype=torch.int64, device=device)
+    aw_mixed = glm54_indexer.compute_active_width(pos_mixed)
+    assert aw_mixed.shape == (1,) and aw_mixed.dtype == torch.int32 and aw_mixed.is_contiguous()
+    assert int(aw_mixed.item()) == 27
+
+    aw_all_padded = glm54_indexer.compute_active_width(torch.full((rows,), -1, dtype=torch.int64, device=device))
+    assert aw_all_padded.shape == (1,) and aw_all_padded.dtype == torch.int32
+    assert int(aw_all_padded.item()) == 0
+
+    aw_all_neg = glm54_indexer.compute_active_width(torch.full((rows,), -5, dtype=torch.int64, device=device))
+    assert int(aw_all_neg.item()) == 0
+
+    # 2. IndexScratch.allocate / rows active_width contract for prefill vs decode.
+    prefill_scratch = glm54_indexer.IndexScratch.allocate(rows, blocks, "prefill", device)
+    assert prefill_scratch.active_width is not None
+    assert prefill_scratch.active_width.shape == (1,)
+    assert prefill_scratch.active_width.dtype == torch.int32
+    assert prefill_scratch.rows(rows // 2, "prefill").active_width is prefill_scratch.active_width
+    assert prefill_scratch.rows(1, "decode").active_width is None
+    decode_scratch = glm54_indexer.IndexScratch.allocate(4, blocks, "decode", device)
+    assert decode_scratch.active_width is None
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return SimpleNamespace()
+
+    class _FakeProjection:
+        def __init__(self, out_dim: int):
+            self.out_dim = out_dim
+            self.plan = _FakePlan()
+
+        def functional(self, **_kwargs):
+            return self
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((x.shape[0], self.out_dim), dtype=torch.bfloat16, device=x.device)
+
+    class _FakeWeightProjection:
+        plan = _FakePlan()
+
+        def functional(self, **_kwargs):
+            return self
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((x.shape[0], glm54_indexer.INDEX_NUM_HEADS), dtype=torch.float32, device=x.device)
+
+    seen_functional_aw: list[torch.Tensor | None] = []
+
+    class _FakeSelector:
+        def __init__(self, q_fp8, weights, cache, page_table, cache_lengths, active_width, topk_indices, **kwargs):
+            self.q_rows = int(q_fp8.shape[0])
+            self.active_width = active_width
+            self.topk_indices = topk_indices
+            self.caps = kwargs["caps"]
+            self.plan = _FakePlan()
+            self._functional = False
+
+        def functional(self, **_kwargs):
+            self._functional = True
+            return self
+
+        def __call__(self, *args, **_kwargs):
+            if self._functional:
+                seen_functional_aw.append(args[4])
+                return torch.full(
+                    (self.q_rows, glm54_indexer.INDEX_TOPK), -1, dtype=torch.int32, device=args[0].device
+                )
+            return self.topk_indices
+
+    def _fake_proj(_src, weight, _out, **_kwargs):
+        return _FakeProjection(int(weight.shape[0]))
+
+    monkeypatch.setattr(dsa_indexer, "Caps", _RouteDsaIndexerCaps)
+    monkeypatch.setattr(glm54_indexer.sm103, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: True)
+    monkeypatch.setattr(glm54_indexer, "prepare_projection", _fake_proj)
+    monkeypatch.setattr(glm54_indexer, "UnquantizedProjection", lambda *_a, **_kw: _FakeWeightProjection())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_write_keys", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_prepare_queries", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "write_unpooled_keys", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "prepare_unpooled_queries", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer, "PreparedSparseIndexer", _FakeSelector)
+    monkeypatch.setattr(glm54_indexer, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(glm54_indexer, "persistent_copy", lambda t: t)
+
+    module = SimpleNamespace(
+        hidden_size=glm54_indexer.INDEX_HIDDEN_SIZE,
+        n_heads=glm54_indexer.INDEX_NUM_HEADS,
+        head_dim=glm54_indexer.INDEX_HEAD_DIM,
+        qk_rope_head_dim=glm54_indexer.INDEX_ROPE_DIM,
+        index_topk=glm54_indexer.INDEX_TOPK,
+        k_norm=SimpleNamespace(eps=glm54_indexer.INDEX_K_NORM_EPS),
+    )
+    weights = {
+        "indexer.wk": torch.empty((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.bfloat16, device=device),
+        "indexer.wq_b": torch.empty(
+            (glm54_indexer.INDEX_NUM_HEADS * glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.bfloat16, device=device
+        ),
+        "indexer.weights_proj": torch.empty((glm54_indexer.INDEX_NUM_HEADS,), dtype=torch.bfloat16, device=device),
+        "indexer.k_norm.weight": torch.ones((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+        "indexer.k_norm.bias": torch.zeros((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+    }
+    source = torch.zeros((rows, glm54_indexer.INDEX_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+    query_residual = torch.zeros((rows, glm54_indexer.INDEX_Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+    state = glm54_indexer.IndexState.allocate(blocks, device)
+    meta = glm54_indexer.IndexMetadata.allocate(rows, 1, blocks, device)
+
+    class _ActiveWidthTrace(TorchDispatchMode):
+        def __init__(self, target_aw: torch.Tensor | None = None):
+            super().__init__()
+            self.target_aw = target_aw
+            self.int_amax_count = 0
+            self.aw_copy_count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = {} if kwargs is None else kwargs
+            if func is torch.ops.aten.amax.default and args and isinstance(args[0], torch.Tensor):
+                if args[0].dtype in (torch.int32, torch.int64):
+                    self.int_amax_count += 1
+            if (
+                self.target_aw is not None
+                and func is torch.ops.aten.copy_.default
+                and args
+                and args[0] is self.target_aw
+            ):
+                self.aw_copy_count += 1
+            return func(*args, **kwargs)
+
+    # 3. Bound multi-layer sharing via shared IndexScratch.active_width.
+    indexers = [
+        glm54_indexer.PreparedGlm54Indexer(
+            module,
+            weights,
+            source,
+            query_residual,
+            prefill_scratch,
+            state,
+            meta,
+            mode="prefill",
+            session=SimpleNamespace(),
+            name=f"idx_l{i}",
+            workspace=None,
+        )
+        for i in range(3)
+    ]
+    shared_aw = prefill_scratch.active_width
+    assert shared_aw is not None
+    assert all(op._active_width is shared_aw for op in indexers)
+    assert all(sel.active_width is shared_aw for op in indexers for sel in op.selectors)
+
+    # Compute once + share across 3 layers: 1 reduction + 1 copy total, 0 inside the 3 layers.
+    for pos, expected in (
+        (pos_mixed, 27),
+        (torch.full((rows,), -1, dtype=torch.int64, device=device), 0),
+    ):
+        meta.positions.copy_(pos)
+        with _ActiveWidthTrace(shared_aw) as trace:
+            shared_aw.copy_(glm54_indexer.compute_active_width(meta.positions))
+            shared_meta = replace(meta, active_width=shared_aw)
+            for op in indexers:
+                op(source, query_residual, shared_meta)
+        assert int(shared_aw.item()) == expected
+        assert trace.int_amax_count == 1
+        assert trace.aw_copy_count == 1
+
+    # Standalone bound caller (metadata.active_width is None) falls back locally, including all-padded -> 0.
+    meta.positions.fill_(-1)
+    shared_aw.fill_(99)
+    with _ActiveWidthTrace(shared_aw) as trace:
+        indexers[0](source, query_residual, meta)
+    assert int(shared_aw.item()) == 0
+    assert trace.int_amax_count == 1
+    assert trace.aw_copy_count == 1
+
+    # Explicit metadata.active_width at __init__ time binds separate scratches to one shared scalar.
+    explicit_aw = torch.zeros((1,), dtype=torch.int32, device=device)
+    explicit_meta = replace(meta, active_width=explicit_aw)
+    sep_ops = [
+        glm54_indexer.PreparedGlm54Indexer(
+            module,
+            weights,
+            source,
+            query_residual,
+            glm54_indexer.IndexScratch.allocate(rows, blocks, "prefill", device),
+            state,
+            explicit_meta,
+            mode="prefill",
+            session=SimpleNamespace(),
+            name=f"idx_sep_{i}",
+            workspace=None,
+        )
+        for i in range(2)
+    ]
+    assert all(op._active_width is explicit_aw for op in sep_ops)
+    assert all(sel.active_width is explicit_aw for op in sep_ops for sel in op.selectors)
+
+    # 4. Functional multi-layer sharing passes the single computed active_width to all layers.
+    for op in indexers:
+        op.functional(session=SimpleNamespace())
+        assert op._active_width is None
+
+    for pos, expected in (
+        (pos_mixed, 27),
+        (torch.full((rows,), -1, dtype=torch.int64, device=device), 0),
+    ):
+        meta.positions.copy_(pos)
+        seen_functional_aw.clear()
+        with _ActiveWidthTrace() as trace:
+            precomputed = glm54_indexer.compute_active_width(meta.positions)
+            shared_meta = replace(meta, active_width=precomputed)
+            for op in indexers:
+                op(source, query_residual, shared_meta)
+        assert trace.int_amax_count == 1
+        assert len(seen_functional_aw) == 3
+        assert all(aw is precomputed for aw in seen_functional_aw)
+        assert int(precomputed.item()) == expected
+
+    # Standalone functional caller (metadata.active_width is None) falls back locally.
+    meta.positions.fill_(-1)
+    seen_functional_aw.clear()
+    with _ActiveWidthTrace() as trace:
+        indexers[0](source, query_residual, meta)
+    assert trace.int_amax_count == 1
+    assert len(seen_functional_aw) == 1 and seen_functional_aw[0] is not None
+    assert int(seen_functional_aw[0].item()) == 0

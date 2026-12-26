@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -28,7 +28,7 @@ from ignition.preparation.triton import warmup_triton
 
 from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
 from .decoder import DEFAULT_DENSE_INTERMEDIATE_SIZE, LayerScratch, PreparedGlm54DecoderLayer
-from .indexer import IndexMetadata
+from .indexer import IndexMetadata, _validate_active_width, compute_active_width
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
 from .model import Glm54Config, Glm54TextConfig
 from .moe import MoeScratch
@@ -1178,6 +1178,18 @@ class PreparedGlm54Stack:
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/{num_layers}")
 
+        self._index_active_width: torch.Tensor | None = None
+        for layer in self.layers:
+            indexer = layer.attention.indexer
+            if indexer is not None and indexer._active_width is not None:
+                if self._index_active_width is None:
+                    self._index_active_width = indexer._active_width
+                elif indexer._active_width is not self._index_active_width:
+                    raise RuntimeError(
+                        "GLM-5.4 prefill full indexers must share one bound active_width buffer"
+                    )
+        self._use_index_active_width = self._index_active_width is not None
+
         self.lm_head = (
             PreparedVocabularyProjection(
                 scratch.hidden,
@@ -1218,6 +1230,7 @@ class PreparedGlm54Stack:
         self.scratch = None
         self.metadata = None
         self.feedback = None
+        self._index_active_width = None
         self._functional = True
         return self
 
@@ -1430,6 +1443,21 @@ class PreparedGlm54Stack:
             raise ValueError("steering-enabled GLM-5.4 decoder requires per-token steering_scale metadata")
 
         indexed = metadata.indexed
+        if self._use_index_active_width:
+            if self._functional:
+                if indexed.active_width is None:
+                    indexed = replace(indexed, active_width=compute_active_width(indexed.positions))
+                else:
+                    _validate_active_width(indexed.active_width, self.device, label="metadata")
+            elif self._index_active_width is not None:
+                width = (
+                    _validate_active_width(indexed.active_width, self.device, label="metadata")
+                    if indexed.active_width is not None
+                    else compute_active_width(indexed.positions)
+                )
+                if width is not self._index_active_width:
+                    self._index_active_width.copy_(width)
+                indexed = replace(indexed, active_width=self._index_active_width)
         num_valid_tokens = indexed.num_tokens
         token_scale = metadata.steering_scale
 
