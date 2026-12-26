@@ -127,8 +127,9 @@ independently without a shared model framework:
   columns of `read_basis` and subtract the FP32 correction from the partial
   output before reduction. The write basis stays replicated. Row-sharded
   attention uses all read columns and only its own token scales. Neither
-  layout requires a scale collective. See [GLM-5.3](models/glm53.md) for
-  checkpoint dimensions and qualification limits.
+  layout requires a scale collective. Schema v3 can combine these directions
+  with attention LoRA updates from `components/lora.py` under the same scale.
+  See [GLM-5.3](models/glm53.md) for dimensions and qualification limits.
   [Qwen3.8 Flash Next and Qwen4-35B-A3B](models/qwen38.md#attention-output-steering)
   bound both scalar and vector strengths to `[0, 2]` for v2 and retain the
   uncapped scalar for rank-2 v1 files.

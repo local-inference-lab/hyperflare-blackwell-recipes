@@ -5,6 +5,7 @@
 """CPU lowered-storage dependency-graph tests for dual-stream overlap barriers."""
 
 from collections import deque
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -688,7 +689,65 @@ def test_concurrent_gather_shards_anchors_main_stream_input(clone):
     )
 
 
-def test_glm53_mla_forward_dependency_paths_and_negative_control(monkeypatch):
+@pytest.mark.parametrize("step", [4, 2])
+@pytest.mark.parametrize("flagged", [False, True])
+def test_glm53_query_lora_precedes_absorption_on_auxiliary_stream(monkeypatch, step, flagged):
+    from hyperflare_recipes.components import sm103_projection
+
+    events = []
+    main = SimpleNamespace(wait_stream=lambda other: events.append(("join", other is auxiliary)))
+    auxiliary = SimpleNamespace(wait_stream=lambda other: events.append(("fork", other is main)))
+
+    @contextmanager
+    def stream(active):
+        assert active is auxiliary
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    def project(x, w, output, workspace, handle):
+        events.append("project")
+        torch.mm(x, w.T, out=output)
+
+    def absorb(q, *, output, weight):
+        events.append("absorb")
+        torch.bmm(q, weight, out=output)
+
+    def project_flagged(x, w, output, handle, *, flags, workspace):
+        assert flags is chain.persistent_flags
+        project(x, w, output, workspace, handle)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: main)
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device: auxiliary)
+    monkeypatch.setattr(torch.cuda, "stream", stream)
+    monkeypatch.setattr(sm103_projection, "_dense_out_workspace", project)
+    monkeypatch.setattr(sm103_projection, "bf16_out", project_flagged)
+    chain = object.__new__(glm_mla.QueryChain)
+    chain.source = chain.gather = None
+    chain.gather_on_main = False
+    chain.workspace_nbytes = 16
+    chain.encoded_layouts = ()
+    chain.handle = next(glm_mla._CHAIN_HANDLES)
+    chain.stream_handle = 37
+    monkeypatch.setitem(glm_mla._CHAINS, chain.handle, chain)
+    chain.projection = SimpleNamespace(dense=not flagged, plan=SimpleNamespace(handle=1))
+    chain.persistent_flags = torch.zeros(1, dtype=torch.uint32) if flagged else None
+    chain.absorb = absorb
+    chain.query_lora = glm_mla.LoraProjection(torch.tensor([[1., -1.]]), torch.tensor([[1.], [-1.]]))
+    x = torch.tensor([[1., 2.], [2., 1.], [3., 1.], [1., 3.]], dtype=torch.bfloat16)
+    scale = torch.tensor([[0.], [1.], [0.5], [0.25]])
+    weights = SimpleNamespace(q_b_proj=x.new_tensor([[2., 0.], [0., 3.]]), absorb=x.new_tensor([[[2.], [-1.]]]))
+    pending = chain.start(x, x.new_empty((step, 1, 2)), x.new_empty((4, 1, 1)), x.new_empty((1,)),
+                          dependencies=(x.new_empty((1,)),), runtime_weights=weights, token_scale=scale)
+    result = chain.finish(pending, x.new_empty((1,)))
+    left, right = x.float().unbind(1)
+    expected = 4 * left - 3 * right + 3 * scale[:, 0] * (left - right)
+    torch.testing.assert_close(result[:, 0, 0].float(), expected)
+    assert events == [("fork", True), "enter", *(["project", "absorb"] * (4 // step)), "exit", ("join", True)]
+
+
+@pytest.mark.parametrize("adapted", [False, True])
+def test_glm53_mla_forward_dependency_paths_and_negative_control(monkeypatch, adapted):
     attn = object.__new__(glm_mla.PreparedGlmMLA)
     device = torch.device("cpu")
     rows, heads, blocks = 1, 16, 4
@@ -716,6 +775,14 @@ def test_glm53_mla_forward_dependency_paths_and_negative_control(monkeypatch):
     chain.gather = None
     chain.gather_on_main = False
     attn.query_chain = chain
+    scale = None
+    operands = ()
+    if adapted:
+        pair = glm_mla.LoraProjection(torch.ones(1, 1536), torch.ones(heads * 256, 1))
+        attn.attention_lora = glm_mla.LayerAttentionLora({"q_b_proj": pair}, heads)
+        chain.query_lora = pair
+        scale = torch.ones(rows, 1)
+        operands = (pair.lora_a, pair.lora_b, scale)
 
     proj_out = torch.zeros((rows, 2208), dtype=torch.bfloat16)
     attn.projections = {
@@ -745,7 +812,11 @@ def test_glm53_mla_forward_dependency_paths_and_negative_control(monkeypatch):
     )
 
     def forward():
-        out, _ = attn.forward(source, metadata)
+        for operand in operands:
+            _dep_read_write(source, operand)
+        out, _ = attn.forward(source, metadata, token_scale=scale)
+        for operand in operands:
+            _attn_qb_stub(source, operand)
         return out
 
     lowered_ops, names, adj = _trace_storage_dag(forward)
@@ -761,6 +832,13 @@ def test_glm53_mla_forward_dependency_paths_and_negative_control(monkeypatch):
     assert _has_dep_path(adj, start_h, writer_h)
     assert _has_dep_path(adj, start_h, indexer_h)
     assert _has_dep_path(adj, indexer_h, join_h)
+    if adapted:
+        # Each factor and scale must be produced before the fork and cannot be reused until the join.
+        producers = [i for i, n in enumerate(names) if n == "flare::test_dep_read_write"]
+        reuses = [i for i, n in enumerate(names) if n == "flare::test_attn_qb_stub"]
+        assert len(producers) == len(reuses) == len(operands)
+        assert all(_has_dep_path(adj, i, start_h) for i in producers)
+        assert all(_has_dep_path(adj, join_h, i) for i in reuses)
 
     # Negative control: disabling order_barrier breaks EVERY path from start_glm_query_chain to main work.
     monkeypatch.setattr(glm_mla, "order_barrier", lambda anchor, deps: None)

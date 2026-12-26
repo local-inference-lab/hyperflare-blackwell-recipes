@@ -676,6 +676,7 @@ def test_async_ordered_collective_addend_paths_guards_and_fullgraph_compile(monk
 def test_glm53_pre_projection_preserves_pipelined_mhc_and_reductions(monkeypatch, patched_roce):
     from hyperflare_recipes.components import mhc
     from hyperflare_recipes.recipes.glm53 import decoder
+    from hyperflare_recipes.recipes.glm53.lora import LayerAttentionLora, LoraProjection
     from hyperflare_recipes.recipes.glm53.steering import LayerSteering
     from hyperflare_recipes.recipes.glm53.weights import MoEWeights
 
@@ -684,8 +685,8 @@ def test_glm53_pre_projection_preserves_pipelined_mhc_and_reductions(monkeypatch
         projections = {}
         conv_plan, recurrent_plan = "conv", "kda"
 
-        def __init__(self, *args, steering, overlap_gate, **kwargs):
-            self.steering, self.overlap_gate = steering, overlap_gate
+        def __init__(self, *args, steering, attention_lora, overlap_gate, **kwargs):
+            self.steering, self.attention_lora, self.overlap_gate = steering, attention_lora, overlap_gate
 
     class Experts:
         router_projection = shared = None
@@ -719,7 +720,8 @@ def test_glm53_pre_projection_preserves_pipelined_mhc_and_reductions(monkeypatch
     basis = torch.eye(1, hidden)
     pre = LayerSteering(1.0, basis, torch.eye(1, 2048), "pre_o_proj")
     post = LayerSteering(1.0, basis)
-    for steering in (None, pre, post):
+    lora = LayerAttentionLora({"o_proj": LoraProjection(torch.eye(1, 2048), torch.ones(hidden, 1))}, heads=64)
+    for steering, adapter in ((None, None), (pre, None), (post, None), (None, lora), (pre, lora), (post, lora)):
         parallel = []
         workspace = SimpleNamespace(overlap=True, auxiliary_stream=SimpleNamespace(cuda_stream=99),
                                     register_parallel=lambda op, other, reserve_sms: parallel.append((other, reserve_sms)))
@@ -727,9 +729,10 @@ def test_glm53_pre_projection_preserves_pipelined_mhc_and_reductions(monkeypatch
             module, {}, MoEWeights(None, None, None, None), {}, full[:rows], scratch.mlp_hc.residual,
             scratch, None, None, mode="prefill", runtime=runtime, coordinator=SimpleNamespace(hosts=()),
             session=[], name="layer", workspace=workspace, gathered_input=full, pipelined=True,
-            carry=scratch.mlp_hc, defer_post=True, steering=steering,
+            carry=scratch.mlp_hc, defer_post=True, steering=steering, attention_lora=adapter,
         )
         assert layer.attention.steering is steering
+        assert layer.attention.attention_lora is adapter
         assert layer.attention_hc.operation == layer.mlp_hc.operation == "post_pre"
         assert layer.defer_post and layer.post is None
         assert layer.mlp_reduce_a.fused_addend and layer.mlp_reduce_b.fused_addend
@@ -739,7 +742,7 @@ def test_glm53_pre_projection_preserves_pipelined_mhc_and_reductions(monkeypatch
                       layer.cr_mlp_reduce_a, layer.cr_mlp_reduce_b)
         layout = (type(layer.attention_hc), type(layer.mlp_hc), layer.attention.overlap_gate, parallel,
                   [(type(op), type(op.op), op.kind, op.stream_handle) for op in operations])
-        if steering is None:
+        if steering is None and adapter is None:
             baseline = layout
         else:
             assert layout == baseline

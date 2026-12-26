@@ -51,7 +51,8 @@ reasoning effort is `max`.
   use `core_parameters.steering_scale` in `[0, 1]`, defaulting to zero.
   - `post_o_proj` (default) reads the reduced attention output using the write
     basis or an optional unnormalized `read_basis` of the same shape.
-  - `pre_o_proj` requires `schema_version="2"` and a `read_basis` per steered
+  - In a steering-only file, `pre_o_proj` requires `schema_version="2"`. Both
+    v2 and v3 require a `read_basis` for each `pre_o_proj` steering
     layer. The checkpoint's `block_type` determines the width. KDA reads
     `linear_num_heads * linear_head_dim`
     (8,192) gated BF16 values and MLA reads `num_attention_heads * v_head_dim`
@@ -81,6 +82,43 @@ reasoning effort is `max`.
   that revision. Non-offload native serving, TP2 native serving, TP4, SM103,
   SM121, and rebuilding a preparation cache with a second sidecar remain open
   in [docs/TODO.txt](../TODO.txt).
+
+  Schema v3 Attention-LoRA (`format=flare-runtime-steering-v3`,
+  `schema_version=3`) targets any subset of decoder KDA `q_proj`, `k_proj`,
+  `v_proj`, `o_proj` and MLA `q_b_proj`, `kv_a_proj_with_mqa`, `o_proj`.
+  KDA gates and the MTP draft are outside the adapter. MLA preserves the
+  sparse indexer and its shared `q_a_proj` input; `kv_b_proj` is absorbed.
+  Supply FP32, FP16 or BF16 factors of rank 1..32 as `layers.L.PROJ.lora_a`
+  `[rank, input]` and `layers.L.PROJ.lora_b` `[output, rank]`. PEFT keys
+  end in `layers.L.self_attn.PROJ.lora_A.weight` and `lora_B.weight`
+  (optional `.default` before `.weight`). Each projection uses one naming
+  style. LoRA-only files also accept either v3 field alone, `format=3`,
+  `format=pt` or no schema header. Explicit formats and versions must agree.
+  If `lora_alpha` is present, the loader multiplies B by `lora_alpha / rank`
+  in FP32 before converting both factors to BF16. Set `scale_folded_into_b`
+  or `alpha_folded` to `true` to skip that multiplication. Both flags accept
+  `true` and `false` case-insensitively and must agree if both are present.
+
+  A single file can also include `layers.L.basis`, `layers.L.strength` and
+  `layers.L.read_basis` under the v2 rules. Mixed files require an explicit
+  `schema_version=3` or `format=flare-runtime-steering-v3`. The `read_site`
+  field applies only to steering. The file's SHA-256 identifies both sets of
+  weights. Both use the same per-token `core_parameters.steering_scale`.
+  Zero scale preserves projection bits. LoRA updates precede steering:
+  `pre_o_proj` reads the unchanged input and corrects each adapted partial,
+  while `post_o_proj` reads the reduced result.
+
+  Row owners use full factors and local token scales. At TP2 and TP4, head
+  owners use local B rows or `o_proj` A columns with full token scales.
+  MLA replicates `kv_a_proj_with_mqa` and adapts `q_b_proj` before query
+  absorption on the projection stream. KDA adapters for multiple Q/K/V
+  projections share one down projection. Fused MXFP8 prefill also writes
+  BF16 gated values when `o_proj` LoRA or `pre_o_proj` needs them.
+  Schema v3 has CPU, Triton-interpreter, and single-GPU SM120 CUDA coverage
+  (`FLARE_RUN_CUDA_TESTS=1`, including `QueryChain` auxiliary-stream graph
+  replay, cross-rank AOT guard rebinding, strided `CUDAGraph` replay, and
+  kernel parity/A-B), but is not qualified for serving. Layer-3 exported-core
+  and multi-GPU TP qualification remain open in [qualification](../TODO.txt).
 - `--no-context-parallel`, `--no-stream-overlap`, `--native-dense-activations`.
 
 ## Prefill context transport race

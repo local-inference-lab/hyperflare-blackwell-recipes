@@ -432,6 +432,16 @@
     request scales matches unfused `routed + steer_shared_expert(shared, ...)`
     outputs across each topology.
 
+[ ] Qualify GLM-5.3 schema v3 Attention-LoRA before admission. CPU tests and
+    single-GPU SM120 CUDA tests (`FLARE_RUN_CUDA_TESTS=1`, including
+    `QueryChain` auxiliary-stream graph replay, cross-rank AOT rebinding,
+    strided `CUDAGraph` replay, and BF16 Tensor-Core LoRA parity) pass. Close
+    when SM120 TP1, TP2, and TP4 `ignition export` and native `flare run`
+    serving pass numerical checks with real adapters alone and combined with
+    both steering read sites. Check zero-scale rows against an unadapted core.
+    At TP2 and TP4, exercise row-sharded prefill with both head-parallel
+    and row-owned attention.
+
 [ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
     export at 8192-token prefill and 64 active requests. Verify the signed packed
     core with text and vision, ordinary decoding and five MTP draft tokens.

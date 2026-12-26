@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
+import hashlib
+import json
+from math import prod
+import re
 from pathlib import Path
 from types import MappingProxyType
 
@@ -26,6 +29,7 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.components.steering_header import STEERING_KEY, is_schema_v3_sidecar, read_sidecar_header
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
@@ -45,6 +49,47 @@ _TARGET_PAGE_LAYERS = 11
 _GRAPH_BYTES = 6656 << 20
 _VOCAB_SIZE = 154_880
 _HIDDEN_SIZE = 4_096
+
+
+_NATIVE = re.compile(r"layers\.([0-9]+)\.([a-z_]+)\.lora_([ab])")
+_PEFT = re.compile(
+    r"(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?"
+    r"layers\.([0-9]+)\.self_attn\.([a-z_]+)\.lora_([AB])(?:\.default)?\.weight"
+)
+
+
+def pop_steering_tensors(tensors):
+    """Separate steering entries from the adapter's header or decoded tensors."""
+    keys = [key for key in tensors if STEERING_KEY.fullmatch(key)]
+    return {key: tensors.pop(key) for key in keys}
+
+
+def lora_pairs(tensors):
+    """Pair factors by decoder layer and projection for both planning and loading."""
+    pairs = {}
+    for key, tensor in tensors.items():
+        match = _NATIVE.fullmatch(key) or _PEFT.fullmatch(key)
+        if match is None:
+            raise ValueError(f"unexpected GLM LoRA tensor key: {key!r}")
+        layer, name, factor = match.groups()
+        style, factors = pairs.setdefault((int(layer), name), (factor.isupper(), {}))
+        if style != factor.isupper():
+            raise ValueError(f"mixed native and PEFT LoRA keys for layer {layer} {name}")
+        if factor.lower() in factors:
+            raise ValueError(f"duplicate GLM LoRA factor: {key}")
+        factors[factor.lower()] = tensor
+    if not pairs:
+        raise ValueError("GLM schema v3 requires attention LoRA factors")
+    for (index, name), (_, factors) in sorted(pairs.items()):
+        if len(factors) != 2:
+            raise ValueError(f"layer {index} {name} requires both LoRA factors")
+        yield index, name, factors["a"], factors["b"]
+
+
+def head_factor(name: str) -> str | None:
+    if name == "kv_a_proj_with_mqa":
+        return None
+    return "a" if name == "o_proj" else "b"
 
 
 def _nvfp4_draft_head_bytes(world_size: int) -> int:
@@ -132,8 +177,9 @@ class Glm53Parameters(RecipeParameters):
         group="advanced options",
         scope=ParameterScope.COMBINE,
         help="path to a steering safetensors sidecar; v2 supports rank 1..3 orthonormal directions, scalar or vector"
-             " strength, optional post_o_proj read_basis or required pre_o_proj read_basis (not qualified for serving),"
-             " with per-request scaling by core_parameters.steering_scale in [0, 1]",
+             " strength, optional post_o_proj read_basis or required pre_o_proj read_basis; v3 adds rank 1..32"
+             " attention LoRA alone or with steering. Both use core_parameters.steering_scale in [0, 1]."
+             " Neither pre_o_proj nor v3 is qualified for serving",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
@@ -200,6 +246,43 @@ class Glm53Parameters(RecipeParameters):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
+    def _inspect_attention_lora_sidecar(self, *, world_size: int | None = None,
+                                        with_digest: bool = False) -> tuple[int, str | None]:
+        if self.steering_sidecar is None:
+            return 0, None
+        path = Path(self.steering_sidecar).expanduser()
+        try:
+            if not path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {path}")
+            with path.open("rb") as stream:
+                metadata, tensors = read_sidecar_header(stream)
+                if not is_schema_v3_sidecar(metadata, tensors):
+                    return 0, None
+                total = 0
+                sharded = world_size is not None and world_size > 1
+                for key, entry in pop_steering_tensors(tensors).items():
+                    # Scalar strength is a Python constant. Vector strengths and both bases are FP32.
+                    if entry["shape"]:
+                        nbytes = 4 * prod(entry["shape"])
+                        total += nbytes
+                        if sharded and key.endswith(".read_basis") and metadata.get("read_site") == "pre_o_proj":
+                            total += nbytes // world_size
+                for _, name, a, b in lora_pairs(tensors):
+                    for factor, entry in (("a", a), ("b", b)):
+                        if entry["dtype"] not in ("F32", "F16", "BF16"):
+                            raise ValueError("LoRA factors must be FP32, FP16 or BF16")
+                        nbytes = 2 * prod(entry["shape"])
+                        total += nbytes
+                        if sharded and factor == head_factor(name):
+                            total += nbytes // world_size
+                digest = None
+                if with_digest:
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                return total, digest
+        except (OSError, ValueError) as exc:
+            raise UsageError(f"cannot read --steering-sidecar {path}: {exc}") from exc
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if context.world_size is not None and context.world_size > 1:
@@ -215,10 +298,14 @@ class Glm53Parameters(RecipeParameters):
             and context.world_size is not None
         ):
             weights_bytes += _nvfp4_draft_head_bytes(context.world_size)
-        return weights_bytes
+        factor_bytes, _ = self._inspect_attention_lora_sidecar(world_size=context.world_size)
+        return weights_bytes + factor_bytes
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
+        _, digest = self._inspect_attention_lora_sidecar(with_digest=True)
+        if digest is not None:
+            entries.append(("glm53.attention_lora_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.draft_projection_quantization"]
         if self.speculation is None or not self.vocabulary_parallel_sampling:

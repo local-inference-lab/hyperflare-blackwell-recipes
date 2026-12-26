@@ -23,12 +23,14 @@ from hyperflare_recipes.components.linear import (
     prepare_projection,
 )
 from hyperflare_recipes.components import sm103
+from hyperflare_recipes.components.lora import apply_lora_cuda_, lora_launch_geometry
 from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, _workspace_bytes
 from hyperflare_recipes.components.sparse_mla import PreparedLatentCacheWriter, PreparedSparseMLA
 from hyperflare_recipes.components.sparse_mla_sm103 import Sm103PrefillSparseMLA, Sm103SparseMLA
 from ignition.preparation.tuning import register_finalizer
 
 from .indexer import IndexMetadata, IndexScratch, IndexState, PreparedGlmIndexer
+from .lora import LayerAttentionLora, LoraProjection
 from .steering import project_attention_output
 
 
@@ -179,7 +181,7 @@ def _start_query_chain(source: torch.Tensor, query: torch.Tensor, absorbed: torc
     auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
-        _CHAINS[handle].run(source, query, absorbed, gathered, workspace, encoded, extra_weights)
+        _CHAINS[handle].run(source, query, absorbed, gathered, workspace, encoded, extra_weights, dependencies)
 
 
 @_start_query_chain.register_fake
@@ -213,7 +215,7 @@ def _start_query_chain_flags(
     auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
-        _CHAINS[handle].run(source, query, absorbed, gathered, workspace, encoded, extra_weights, flags=flags)
+        _CHAINS[handle].run(source, query, absorbed, gathered, workspace, encoded, extra_weights, dependencies, flags=flags)
 
 
 @_start_query_chain_flags.register_fake
@@ -389,22 +391,25 @@ class SelectShardChain:
 
 
 class QueryChain:
-    """Project and absorb decode queries while the main stream selects records.
+    """Project and absorb queries while the main stream selects or gathers records.
 
-    The chain reads only the normalized low-rank query and writes the query, absorbed query and gathered
-    heads, which the main stream's latent writes and record selection never touch. Its projection uses
+    The chain reads the normalized query and optional adapter inputs. It writes the query, absorbed query
+    and gathered heads, which the main stream's latent writes and record selection never touch. Its projection uses
     a disjoint arena suffix and the absorption BMM none. PCIe head exchange uses a separate channel on
     the auxiliary stream. RoCE gathers run after the join on the main stream because the runtime shares
     one ordered transport channel with the model's other collectives.
     """
 
+    query_lora: LoraProjection | None = None
+
     def __init__(self, projection, absorb, source, query,
-                 absorbed, gather=None, gathered=None, *, session, workspace, parallel_plans):
+                 absorbed, gather=None, gathered=None, *, session, workspace, parallel_plans, query_lora=None):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         if projection.bias is not None:
             raise ValueError("the query chain requires an unbiased query projection")
         self.projection, self.absorb, self.gather = projection, absorb, gather
+        self.query_lora = query_lora
         self.gather_on_main = gather is not None and not gather.single and gather.roce
         if isinstance(projection, QuantizedProjection):
             values, scales, gain, fp4 = _weight_parts(projection.weight)
@@ -484,9 +489,12 @@ class QueryChain:
             items.append(ab)
         return items
 
-    def run(self, source, query, absorbed, gathered, workspace, encoded, extra_weights=(), *, flags=None):
+    def run(self, source, query, absorbed, gathered, workspace, encoded, extra_weights=(), dependencies=(), *, flags=None):
         from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace, _dense_out_workspace
 
+        if self.query_lora is not None:
+            a, b, token_scale = dependencies[-3:]
+            encoded, partials = encoded[:-1], encoded[-1]
         step = query.shape[0]
         total_rows = source.shape[0]
         proj_flags = getattr(self, "persistent_flags", None) if flags is None else flags
@@ -536,6 +544,12 @@ class QueryChain:
                     flags=proj_flags,
                     workspace=workspace,
                 )
+            if self.query_lora is not None:
+                scale = token_scale if total_rows == step else token_scale[start:end]
+                if output.is_cuda:
+                    apply_lora_cuda_(output, src_slice, a, b, scale, partials=partials)
+                else:
+                    LoraProjection(a, b).apply(output, src_slice, scale)
             absorb_w = None
             if extra_weights:
                 rem = extra_weights[idx:]
@@ -544,7 +558,7 @@ class QueryChain:
         if self.gather is not None and not self.gather_on_main:
             self.gather(absorbed.view(absorbed.shape[0], -1), output=gathered.view(gathered.shape[0], -1))
 
-    def start(self, source, query, absorbed, gathered, *, dependencies=(), runtime_weights=None):
+    def start(self, source, query, absorbed, gathered, *, dependencies=(), runtime_weights=None, token_scale=None):
         if self.source is None:
             workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
         else:
@@ -552,6 +566,16 @@ class QueryChain:
         encoded = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.encoded_layouts]
         extra = self._pack_extra_weights(runtime_weights)
         deps = list(dependencies)
+        if self.query_lora is not None:
+            if (token_scale is None or token_scale.shape != (source.shape[0], 1)
+                    or token_scale.dtype != torch.float32 or token_scale.device != source.device):
+                raise ValueError("GLM attention LoRA requires per-token scale metadata in FP32 [M,1] on the query device")
+            # Both barriers retain the read operands and the writable split-K buffer. Slices reuse it serially.
+            a, b = self.query_lora.lora_a, self.query_lora.lora_b
+            deps.extend((a, b, token_scale))
+            rows, rank = query.shape[0], a.shape[0]
+            split_k = lora_launch_geometry(rows, source.shape[1], rank).split_k
+            encoded.append(torch.empty((split_k, rows, rank), dtype=torch.float32, device=source.device))
         proj_flags = getattr(self, "persistent_flags", None)
         if proj_flags is not None:
             _start_query_chain_flags(source, query, absorbed, gathered, workspace, encoded, proj_flags,
@@ -599,10 +623,12 @@ class PreparedGlmMLA:
     """
 
     steering = None
+    attention_lora: LayerAttentionLora | None = None
 
     def __init__(self, module, weights, source, scratch: MLAScratch, state: MLAState,
                  metadata: IndexMetadata, *, mode, session, name, workspace, max_cache_pages=None, context=None,
-                 row_shard_rows=None, replicated_weights=None, runtime_weights=False, steering=None):
+                 row_shard_rows=None, replicated_weights=None, runtime_weights=False, steering=None,
+                 attention_lora: LayerAttentionLora | None = None):
         self.steering = steering
         rows, heads = scratch.query.shape[:2]
         self.row_shard = row_shard_rows is not None
@@ -628,7 +654,8 @@ class PreparedGlmMLA:
                 or _output_width(active_weights["kv_b_proj"]) != heads * 512):
             raise ValueError("GLM MLA cache or head partition geometry mismatch")
         self.module, self.scratch, self.state, self.cache, self.metadata = module, scratch, state, state.cache, metadata
-        # Decode projects and absorbs queries while records are selected; shared RoCE gathers follow the join.
+        self.attention_lora = attention_lora
+        query_lora = None if attention_lora is None else attention_lora.projections.get("q_b_proj")
         self.query_chain = self.select_chain = None
         # Only context-parallel prefill gathers context into a slab.
         self.context_gather = None
@@ -729,7 +756,7 @@ class PreparedGlmMLA:
                 self.query_chain = QueryChain(
                     self.projections["q_b_proj"], self.query_absorption,
                     scratch.query_residual[:rs_s], scratch.query[:rs_s], scratch.absorbed_query[:rs_s],
-                    session=session, workspace=workspace, parallel_plans=parallel_plans)
+                    session=session, workspace=workspace, parallel_plans=parallel_plans, query_lora=query_lora)
                 self.select_chain = SelectShardChain(
                     self.indexer, workspace=workspace, parallel_plans=cg_plans)
             self.attention = PreparedSparseMLA(scratch.absorbed_query[:rs_s], scratch.slab.view(-1, 64, 528),
@@ -756,7 +783,7 @@ class PreparedGlmMLA:
             if mode != "prefill" and workspace.overlap:
                 self.query_chain = QueryChain(self.projections["q_b_proj"], self.query_absorption,
                     scratch.query_residual, scratch.query, scratch.absorbed_query, session=session,
-                    workspace=workspace, parallel_plans=self.indexer.scratch_plans)
+                    workspace=workspace, parallel_plans=self.indexer.scratch_plans, query_lora=query_lora)
             return
         if mode == "prefill":
             # Prefill gathers every rank's records of the context into the slab, where a record's index is its
@@ -818,7 +845,7 @@ class PreparedGlmMLA:
             start, end, absorb, gather = self.slices[0][:4]
             self.query_chain = QueryChain(self.projections["q_b_proj"], absorb, scratch.query_residual,
                 scratch.query, scratch.absorbed_query[:end - start], gather, scratch.gathered[:end - start],
-                session=session, workspace=workspace, parallel_plans=self.indexer.scratch_plans)
+                session=session, workspace=workspace, parallel_plans=self.indexer.scratch_plans, query_lora=query_lora)
 
     def attend_gathered_context(self, s, m, query, physical, selected_lengths):
         """Attend one prefill request over its context gathered from every rank, one query slice at a time."""
@@ -886,6 +913,22 @@ class PreparedGlmMLA:
     def _release_runtime_templates(self):
         self.absorb_weights = self.expand_weights = None
 
+    def _project(self, name, source, token_scale, *, weight=None):
+        projection = self.projections[name]
+        output = projection(source) if weight is None else projection(source, weight=weight)
+        if self.attention_lora is not None:
+            packed = name == "qkv_a_proj"
+            adapter = self.attention_lora.projections.get("kv_a_proj_with_mqa" if packed else name)
+            if adapter is not None:
+                target = output
+                if packed:
+                    # The packed group places KV after q_a and before both indexer projections.
+                    start = self.module.q_lora_rank
+                    end = start + self.module.kv_lora_rank + self.module.qk_rope_head_dim
+                    target = output[:, start:end]
+                adapter.apply(target, source, token_scale)
+        return output
+
     def __call__(self, source, metadata, *, token_scale=None):
         output, _ = self.forward(source, metadata, token_scale=token_scale)
         return output
@@ -896,22 +939,21 @@ class PreparedGlmMLA:
         s = MLAScratch.allocate(source.shape[0], self.heads, self.blocks, self.mode, self.device,
             context_ranks=self.context_ranks, remote=self.remote,
             gather_context=gather is not None and gather.uses_records, empty=True)
-        p = self.projections
-        projected = p["qkv_a_proj"](source)
+        projected = self._project("qkv_a_proj", source, token_scale)
         s.projected_input.copy_(projected)
         rms_norm(s.query_input, self.module.q_a_layernorm.weight, s.query_residual,
             self.module.q_a_layernorm.variance_epsilon, round_before_weight=True)
         chain = self.query_chain
         chain_pending = None
         if chain is not None:
-            chain_pending = chain.start(s.query_residual, s.query, s.absorbed_query, s.gathered)
+            chain_pending = chain.start(s.query_residual, s.query, s.absorbed_query, s.gathered, token_scale=token_scale)
             # Anchor the auxiliary query-chain fork ahead of main-stream latent norm, cache write,
             # and indexer stages so TorchInductor cannot sink start_glm_query_chain to its join.
             order_barrier(s.projected_input, [s.absorbed_query])
             order_barrier(s.query_residual, [s.absorbed_query])
             query = s.query
         else:
-            query = p["q_b_proj"](s.query_residual).view(source.shape[0], self.heads, 256)
+            query = self._project("q_b_proj", s.query_residual, token_scale).view(source.shape[0], self.heads, 256)
             if self.context is None:
                 absorbed_query = self.query_absorption(query.transpose(0, 1)).transpose(0, 1)
                 s.absorbed_query.copy_(absorbed_query)
@@ -949,15 +991,16 @@ class PreparedGlmMLA:
                 attended = combine(partial, lse)
                 expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
                 s.expanded[start:end].copy_(expanded)
-        output = project_attention_output(p["o_proj"], s.expanded, self.steering, token_scale)
+        output = project_attention_output(self.projections["o_proj"], s.expanded, self.steering, token_scale,
+                                          attention_lora=self.attention_lora)
         return output, replace(s, output=output)
 
 
-    def project_shard(self, source_sh):
+    def project_shard(self, source_sh, *, token_scale=None):
         """Project this rank's owned rows for MLA queries and narrow cache-write payloads [S, 768]."""
         rows = source_sh.shape[0]
         device = source_sh.device
-        projected = self.projections["qkv_a_proj"](source_sh)
+        projected = self._project("qkv_a_proj", source_sh, token_scale)
         query_res = torch.empty((rows, 1536), dtype=torch.bfloat16, device=device)
         rms_norm(projected[:, :1536].contiguous(), self.module.q_a_layernorm.weight, query_res,
             self.module.q_a_layernorm.variance_epsilon, round_before_weight=True)
@@ -970,29 +1013,30 @@ class PreparedGlmMLA:
         cache_payload = torch.cat((latent, norm_key, gate), dim=-1)
         return query_res, idx_query, weight_in, cache_payload
 
-    def _prepare_query_slice(self, query_res_s, *, out=None, weights=None):
+    def _prepare_query_slice(self, query_res_s, *, out=None, weights=None, token_scale=None):
         rows = query_res_s.shape[0]
         qb_w = None if weights is None else weights.q_b_proj
         ab_w = None if weights is None else weights.absorb
-        query = self.projections["q_b_proj"](query_res_s, weight=qb_w).view(rows, 64, 256)
+        query = self._project("q_b_proj", query_res_s, token_scale, weight=qb_w).view(rows, 64, 256)
         if out is not None:
             self.query_absorption(query.transpose(0, 1), output=out.transpose(0, 1), weight=ab_w)
             return out
         return self.query_absorption(query.transpose(0, 1), weight=ab_w).transpose(0, 1).contiguous()
 
-    def prepare_query_shard(self, query_res_sh, *, weights=None):
+    def prepare_query_shard(self, query_res_sh, *, weights=None, token_scale=None):
         """Project and absorb 64-head queries on owned rows (independent of cache/context gathers)."""
         rows = query_res_sh.shape[0]
         step = self.row_shard_slice
         if rows == step:
-            return self._prepare_query_slice(query_res_sh, weights=weights)
+            return self._prepare_query_slice(query_res_sh, weights=weights, token_scale=token_scale)
         absorbed = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=query_res_sh.device)
         for start in range(0, rows, step):
             end = start + step
-            self._prepare_query_slice(query_res_sh[start:end], out=absorbed[start:end], weights=weights)
+            scale = None if token_scale is None else token_scale[start:end]
+            self._prepare_query_slice(query_res_sh[start:end], out=absorbed[start:end], weights=weights, token_scale=scale)
         return absorbed
 
-    def start_query_shard(self, query_res_sh, *, dependencies=(), weights=None):
+    def start_query_shard(self, query_res_sh, *, dependencies=(), weights=None, token_scale=None):
         """Launch 64-head query projection and absorption on the auxiliary stream."""
         if self.query_chain is None:
             return None
@@ -1002,13 +1046,14 @@ class PreparedGlmMLA:
         absorbed = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=device)
         gathered = torch.empty((1,), dtype=torch.bfloat16, device=device)
         return self.query_chain.start(
-            query_res_sh, query, absorbed, gathered, dependencies=dependencies, runtime_weights=weights)
+            query_res_sh, query, absorbed, gathered, dependencies=dependencies, runtime_weights=weights,
+            token_scale=token_scale)
 
-    def finish_query_shard(self, pending, query_res_sh, dependency, *, weights=None):
+    def finish_query_shard(self, pending, query_res_sh, dependency, *, weights=None, token_scale=None):
         """Join an in-flight auxiliary query chain or compute synchronously."""
         if pending is not None:
             return self.query_chain.finish(pending, dependency)
-        return self.prepare_query_shard(query_res_sh, weights=weights)
+        return self.prepare_query_shard(query_res_sh, weights=weights, token_scale=token_scale)
 
     def write_and_gather_pools(self, cache_payload_all, metadata):
         """Write full-chunk caches and gather global C4 pools on main stream (or return local cache at CP=1)."""
@@ -1081,7 +1126,8 @@ class PreparedGlmMLA:
         if attach_o is not None:
             weights = attach_o(expanded)
         o_w = None if weights is None else weights.o_proj
-        output = project_attention_output(self.projections["o_proj"], expanded, self.steering, token_scale, weight=o_w)
+        output = project_attention_output(self.projections["o_proj"], expanded, self.steering, token_scale,
+                                          weight=o_w, attention_lora=self.attention_lora)
         return output, weights
 
     def attend_prepared_shard(self, absorbed_sh, physical, selected_lengths, positions_sh, slab, *,
@@ -1097,10 +1143,10 @@ class PreparedGlmMLA:
         output = torch.empty((rows, 4096), dtype=torch.bfloat16, device=absorbed_sh.device)
         for start in range(0, rows, step):
             end = start + step
+            scale = None if token_scale is None else token_scale[start:end]
             out_s, _ = self._attend_prepared_slice(
                 absorbed_sh[start:end], physical[start:end], selected_lengths[start:end],
-                positions_sh[start:end], cache, weights=weights,
-                token_scale=None if token_scale is None else token_scale[start:end])
+                positions_sh[start:end], cache, weights=weights, token_scale=scale)
             output[start:end].copy_(out_s)
         return output
 
@@ -1111,7 +1157,7 @@ class PreparedGlmMLA:
         step = self.row_shard_slice
         cache = slab.view(-1, 64, 528)
         if rows == step:
-            absorbed = self._prepare_query_slice(query_res_sh, weights=weights)
+            absorbed = self._prepare_query_slice(query_res_sh, weights=weights, token_scale=token_scale)
             out, _ = self._attend_prepared_slice(
                 absorbed, physical, selected_lengths, positions_sh, cache,
                 weights=weights, attach_o=attach_o, token_scale=token_scale)
@@ -1120,11 +1166,11 @@ class PreparedGlmMLA:
         output = torch.empty((rows, 4096), dtype=torch.bfloat16, device=query_res_sh.device)
         for start in range(0, rows, step):
             end = start + step
-            absorbed_s = self._prepare_query_slice(query_res_sh[start:end], weights=weights)
+            scale = None if token_scale is None else token_scale[start:end]
+            absorbed_s = self._prepare_query_slice(query_res_sh[start:end], weights=weights, token_scale=scale)
             out_s, weights = self._attend_prepared_slice(
                 absorbed_s, physical[start:end], selected_lengths[start:end],
-                positions_sh[start:end], cache, weights=weights,
-                attach_o=attach_o if start == 0 else None,
-                token_scale=None if token_scale is None else token_scale[start:end])
+                positions_sh[start:end], cache, weights=weights, token_scale=scale,
+                attach_o=attach_o if start == 0 else None)
             output[start:end].copy_(out_s)
         return output

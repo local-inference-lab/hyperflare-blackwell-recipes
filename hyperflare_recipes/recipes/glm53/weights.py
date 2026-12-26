@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     import torch
     from b12x.moe.fused_moe import PreparedExperts
     from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
+    from .lora import AttentionLoraSidecar
     from .steering import SteeringSidecar
 
 TEXT_PREFIX = "model.language_model"
@@ -55,6 +56,37 @@ class MTPWeights:
     draft_head: object | None = None
 
 
+def _load_sidecar(path, device, language, manifest, *, shard: TensorParallelShard = TensorParallelShard(0, 1)):
+    import hashlib
+    from safetensors.torch import load, save
+    from hyperflare_recipes.components.steering_header import is_schema_v3_sidecar, read_sidecar_bytes, read_sidecar_header
+    from .lora import AttentionLoraSidecar
+    from .recipe import pop_steering_tensors
+    from .steering import SteeringSidecar, projection_input_widths
+
+    def load_steering(image):
+        return SteeringSidecar.load(image, device, hidden_size=int(language.config.hidden_size),
+                                    pre_o_proj_widths=projection_input_widths(language), shard=shard)
+
+    # Dispatch, validate and hash the same image even if the file is replaced during preparation.
+    raw = read_sidecar_bytes(path)
+    metadata, header = read_sidecar_header(raw)
+    if not is_schema_v3_sidecar(metadata, header):
+        return load_steering(raw), None
+    tensors = load(raw)
+    directions = pop_steering_tensors(tensors)
+    adapter = AttentionLoraSidecar.parse(
+        tensors, metadata, hashlib.sha256(raw).digest(), config=language.config, manifest=manifest, shard=shard,
+        block_types=tuple(layer.block_type for layer in language.layers),
+    )
+    steering = None
+    if directions:
+        # Validate both namespaces before committing any persistent device storage.
+        fields = {"schema_version": "2", "read_site": metadata.get("read_site", "post_o_proj")}
+        steering = replace(load_steering(save(directions, metadata=fields)), sha256=adapter.sha256)
+    return steering, adapter.materialize(device)
+
+
 @dataclass(frozen=True)
 class ModelWeights:
     """One text rank's canonical modules and all packed decoder weights.
@@ -74,6 +106,7 @@ class ModelWeights:
     mtp: MTPWeights | None = None
     vision: object | None = None
     steering: SteeringSidecar | None = None
+    attention_lora: AttentionLoraSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
@@ -150,17 +183,10 @@ class ModelWeights:
                                     progress=progress if shard.rank == 0 else None,
                                     progress_label="Load vision weights") as loader:
                 vision = VisionWeights.load(tree.model.visual, loader)
-        steering = None
+        steering = attention_lora = None
         if steering_sidecar is not None:
-            from .steering import SteeringSidecar, projection_input_widths
-
-            steering = SteeringSidecar.load(
-                steering_sidecar,
-                device,
-                hidden_size=int(tree.model.language_model.config.hidden_size),
-                pre_o_proj_widths=projection_input_widths(tree.model.language_model),
-                shard=shard,
-            )
+            steering, attention_lora = _load_sidecar(steering_sidecar, device, tree.model.language_model, manifest,
+                                                      shard=shard)
         torch.cuda.synchronize(device)
         return cls(
             tree,
@@ -172,6 +198,7 @@ class ModelWeights:
             draft,
             vision,
             steering,
+            attention_lora,
         )
 
 

@@ -51,7 +51,6 @@ from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 
 from .recipe import Glm53Parameters, RECIPE
 from hyperflare_recipes.parameters import ContextParallelParameters
@@ -75,6 +74,14 @@ from .vision import PreparedVision, VisionMetadata, VisionScratch
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
+
+
+def _sidecar_namespace(weights: ModelWeights) -> dict[str, str]:
+    if weights.attention_lora is not None:
+        return {"attention_lora_sidecar_sha256": weights.attention_lora.sha256.hex()}
+    if weights.steering is not None:
+        return {"steering_sidecar_sha256": weights.steering.sha256.hex()}
+    return {}
 
 
 _COMPILED_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision", "init", "restore", "snapshot")
@@ -503,7 +510,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             state_rows + 1, pages, device, mtp=config.mtp, storage=core_storage,
             maximum_pages=max_cache_pages, context_ranks=context_ranks, virtual=virtual_pages)
         requests = DeviceRequestState.allocate(device, vocab_size=154880, capacity=slots)
-        has_steering = weights.steering is not None
+        sidecar_namespace = _sidecar_namespace(weights)
+        has_steering = bool(sidecar_namespace)
         inputs = BatchInputs.allocate(
             config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering
         )
@@ -583,8 +591,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             forward_namespace["draft_projection_quantization"] = config.draft_projection_quantization
         if use_vp_sampling:
             forward_namespace["vocabulary_parallel_sampling"] = True
-        if weights.steering is not None:
-            forward_namespace["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+        forward_namespace.update(sidecar_namespace)
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity = hashlib.sha256(json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
@@ -991,7 +998,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         'head': 'head',
         'mtp': 'mtp',
         'vision': 'vision',
-        **({'steering': 'steering'} if has_steering else {}),
+        **({'steering': 'steering'} if weights.steering is not None else {}),
+        **({'attention_lora': 'attention_lora'} if weights.attention_lora is not None else {}),
     }
     return PreparedModel(rebuild_weights=declare_weights(weights, components=rebuild_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, grammar_delivery=grammar_delivery, resources=resources, session=session, **tiered_export,

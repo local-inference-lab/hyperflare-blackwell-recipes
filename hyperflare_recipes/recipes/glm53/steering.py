@@ -61,7 +61,7 @@ class SteeringSidecar:
     @classmethod
     def load(
         cls,
-        path: str | Path,
+        path: str | Path | bytes,
         device: torch.device,
         *,
         hidden_size: int,
@@ -118,10 +118,16 @@ def steer_attention(
     )
 
 
-def project_attention_output(o_proj, values, steering, token_scale, *, weight=None):
-    """Subtract each head partition's contribution before the attention reduction."""
+def project_attention_output(o_proj, values, steering, token_scale, *, weight=None, attention_lora=None):
     h = values.reshape(values.shape[0], -1)
     output = o_proj(h) if weight is None else o_proj(h, weight=weight)
+    return correct_attention_output(output, h, steering, token_scale, attention_lora=attention_lora)
+
+
+def correct_attention_output(output, h, steering, token_scale, *, attention_lora=None):
+    """Adapt the partial output, then read the original BF16 input before reduction."""
+    if attention_lora is not None and "o_proj" in attention_lora.projections:
+        output = attention_lora.projections["o_proj"].apply(output, h, token_scale)
     if steering is None or not steering.is_pre_o_proj:
         return output
     # Dynamo cannot compare storage objects. Functional projections allocate a fresh tensor;

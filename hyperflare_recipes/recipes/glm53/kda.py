@@ -27,7 +27,8 @@ from hyperflare_recipes.components.recurrent import (
     prepare_sequence_binding,
     run_short_conv,
 )
-from .steering import project_attention_output, steer_attention
+from .lora import LayerAttentionLora
+from .steering import correct_attention_output, project_attention_output
 
 # Row-owned contiguous single-segment SP-KDA exchange shapes (BF16 contiguous, 16-byte row aligned).
 # Sinit packs this rank's 16-head FP32 initial recurrent state as BF16 [64, 8192] = 1.0 MiB/rank
@@ -140,12 +141,14 @@ class PreparedGlmKDA:
     _split_input_proj: bool = False
     _split_prefill_input_proj: bool = False
     steering = None
+    attention_lora: LayerAttentionLora | None = None
 
     def __init__(self, module, weights, source, scratch: KDAScratch, state: DeltaState,
                  metadata: DeltaMetadata, *, mode, session, name, workspace, checkpoint_export=False,
                  records=None, overlap_gate=True, row_shard=False, rank_index=None, segment_eye=None,
                  half_tokens=None, segment_pool=None, local_conv=None, seg_qkv=None, seg_beta=None,
-                 output_tokens=None, single_segment=False, runtime_weights=False, steering=None):
+                 output_tokens=None, single_segment=False, runtime_weights=False, steering=None,
+                 attention_lora: LayerAttentionLora | None = None):
         if (source.ndim != 2 or source.shape[1] != 4096 or source.dtype != torch.bfloat16
                 or source.device.type != "cuda"):
             raise ValueError("GLM KDA requires BF16 [token_capacity, 4096] CUDA input")
@@ -195,6 +198,7 @@ class PreparedGlmKDA:
         if records is not None and mode != "decode":
             raise ValueError("KDA verification records belong to decode rounds")
         self.module, self.weights, self.scratch = module, weights, scratch
+        self.attention_lora = attention_lora
         self.arena = workspace
         self.recording = records is not None
         self.records = self.fused_plan = self.fused = None
@@ -217,7 +221,9 @@ class PreparedGlmKDA:
             and weights["o_proj"].padded_in_features == out_scratch.gated.shape[1]
         ):
             encoded_o_proj = out_scratch.shared_encoded_o_proj(o_rows)
-        write_gated = steering is not None and steering.is_pre_o_proj
+        write_gated = (steering is not None and steering.is_pre_o_proj) or (
+            attention_lora is not None and "o_proj" in attention_lora.projections
+        )
         split_input = _has_split_input_proj(weights["input_proj"], self.width, self.heads)
         self._split_input_proj = self.row_shard and split_input
         self._split_decode_input_proj = not self.row_shard and mode == "decode" and split_input
@@ -271,7 +277,8 @@ class PreparedGlmKDA:
             ("o_proj", out_scratch.gated, out_scratch.output),
         ):
             self.projections[key] = prepare_projection(input, weights[key], output,
-                session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto",
+                session=session, name=f"{name}.{key}", workspace=workspace,
+                activation_mode="auto",
                 encoded=encoded_o_proj if key == "o_proj" else None)
         # The output-gate chain runs beside the input projections; in split decode mode, all four
         # small BF16 side projections (beta/forget + f_b + g_a + g_b) overlap behind qkv_proj on
@@ -510,11 +517,25 @@ class PreparedGlmKDA:
         if self.runtime_weights:
             self.weights = None
 
+    def _apply_qkv_lora(self, qkv, source, token_scale):
+        if self.attention_lora is None:
+            return
+        # These views also back the row-owned segment used for halo exchange and convolution.
+        width = qkv.shape[1] // 3
+        views = (qkv[:, :width], qkv[:, width:2 * width], qkv[:, 2 * width:])
+        self.attention_lora.apply_qkv(views, source, token_scale)
+
+    def _project_gated(self, gated, token_scale, *, weight=None):
+        return project_attention_output(
+            self.projections["o_proj"], gated, self.steering, token_scale,
+            weight=weight, attention_lora=self.attention_lora,
+        )
+
     def _project_output(self, rec, z, live, *, weight=None, token_scale=None):
         """Apply prefill gated RMSNorm and output projection, using fused MXFP8 rows when prepared."""
-        o_proj = self.projections["o_proj"]
-        rows = rec.shape[0]
         if self.output_norm.encoded:
+            o_proj = self.projections["o_proj"]
+            rows = rec.shape[0]
             encoded_bases = tuple(
                 torch.empty(shape, dtype=dtype, device=rec.device)
                 for shape, dtype in o_proj.encoded_layout
@@ -523,10 +544,11 @@ class PreparedGlmKDA:
             output = o_proj(rec.reshape(rows, -1), encoded_bases=encoded_bases, weight=weight)
             if gated is None:
                 return output
-            # The functional projection owns a fresh output disjoint from the BF16 norm result.
-            return steer_attention(output, self.steering, token_scale, read_input=gated.view(rows, -1), inplace=True)
+            return correct_attention_output(
+                output, gated.view(rows, -1), self.steering, token_scale, attention_lora=self.attention_lora,
+            )
         gated = self.output_norm(rec, z, live=live)
-        return project_attention_output(o_proj, gated, self.steering, token_scale, weight=weight)
+        return self._project_gated(gated, token_scale, weight=weight)
 
     def __call__(self, source, metadata, *, records=None, token_scale=None):
         if self._split_input_proj:
@@ -564,6 +586,7 @@ class PreparedGlmKDA:
                 z = self.projections["g_b_proj"](gate_input)
             else:
                 z = self.gate_overlap.finish(pending, raw_g)
+        self._apply_qkv_lora(projected_qkv, source, token_scale)
         raw_g = raw_g.view(tokens, self.heads, 128)
         z = z.view(tokens, self.heads, 128)
         gated = torch.empty((tokens, self.heads, 128), dtype=torch.bfloat16, device=device)
@@ -574,7 +597,7 @@ class PreparedGlmKDA:
                 metadata.convolution_slots, metadata.fresh, metadata.accepted_tokens,
                 metadata.state_indices, metadata.num_seqs, metadata.num_tokens],
                 self.state.recurrent, gated, *records, self.state.convolution, self.handle)
-            return project_attention_output(self.projections["o_proj"], gated, self.steering, token_scale)
+            return self._project_gated(gated, token_scale)
         convolved_qkv = torch.empty((tokens, 3 * self.width), dtype=torch.bfloat16, device=device)
         conv_args = dict(x=projected_qkv, conv_weight=self.weights["conv1d.weight"],
             query_start_loc=metadata.query_start_loc, state_slot_ids=metadata.convolution_slots,
@@ -610,7 +633,7 @@ class PreparedGlmKDA:
                 metadata.num_tokens], recurrence_scratch, self.state.recurrent, recurrence,
                 self.recurrent_plan.handle, -5.0, None, 1e-6, None, None)
             return self._project_output(recurrence, z, metadata.num_tokens, token_scale=token_scale)
-        return project_attention_output(self.projections["o_proj"], gated, self.steering, token_scale)
+        return self._project_gated(gated, token_scale)
 
 
     def pack_initial_state(self, metadata):
@@ -639,7 +662,7 @@ class PreparedGlmKDA:
     def segment_projected_width(self):
         return 24576 if self._split_input_proj else 24768
 
-    def project_input_shard(self, source, *, out=None, weights=None):
+    def project_input_shard(self, source, *, out=None, weights=None, token_scale=None):
         """Run 64-head input projection on one half-segment of owned rows."""
         if self._split_input_proj:
             w0 = w1 = None
@@ -649,13 +672,16 @@ class PreparedGlmKDA:
             qkv_proj = self.projections["qkv_proj"]
             qkv = qkv_proj(source, output=out, weight=w0) if out is not None else qkv_proj(source, weight=w0)
             beta_forget = self.projections["beta_forget_proj"](source, weight=w1)
-            return qkv, beta_forget[:, :64].contiguous(), beta_forget[:, 64:].contiguous()
-        proj = self.projections["input_proj"]
-        w = None if weights is None else weights.input_proj
-        projected = proj(source, output=out, weight=w) if out is not None else proj(source, weight=w)
-        qkv = projected[:, :24576]
-        raw_beta = projected[:, 24576:24640]
-        forget_in = projected[:, -128:].contiguous()
+            raw_beta = beta_forget[:, :64].contiguous()
+            forget_in = beta_forget[:, 64:].contiguous()
+        else:
+            proj = self.projections["input_proj"]
+            w = None if weights is None else weights.input_proj
+            projected = proj(source, output=out, weight=w) if out is not None else proj(source, weight=w)
+            qkv = projected[:, :24576]
+            raw_beta = projected[:, 24576:24640]
+            forget_in = projected[:, -128:].contiguous()
+        self._apply_qkv_lora(qkv, source, token_scale)
         return qkv, raw_beta, forget_in
 
     def pack_conv_halo(self, qkv_b, metadata):

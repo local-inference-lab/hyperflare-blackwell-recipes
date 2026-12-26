@@ -1269,8 +1269,11 @@ def test_forward_pipelined_row_shard_mla_matches_real_finish_select_shards_signa
         ),
     ],
 )
-def test_call_pipelined_prefetches_weights_across_head_parallel_transition(sequence, contiguous_shards):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_call_pipelined_prefetches_weights_across_head_parallel_transition(sequence, contiguous_shards, mixed):
     from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
+    from hyperflare_recipes.recipes.glm53.lora import LayerAttentionLora, LoraProjection
+    from hyperflare_recipes.recipes.glm53.steering import LayerSteering, project_attention_output
 
     tokens = 16
     half = tokens // 2
@@ -1336,8 +1339,11 @@ def test_call_pipelined_prefetches_weights_across_head_parallel_transition(seque
             return SimpleNamespace(layer_index=weights.layer_index, o_proj=f"o_{pending.layer_index}")
 
     observed_rs = []
+    observed_heads = []
 
     class _RowShardLayer:
+        steering = attention_lora = None
+
         def __init__(self, idx, block_type, *, has_carry, is_last):
             self.idx = idx
             self.module = SimpleNamespace(block_type=block_type)
@@ -1393,16 +1399,27 @@ def test_call_pipelined_prefetches_weights_across_head_parallel_transition(seque
         layer.contiguous_shards = contiguous_shards
         layer.half_tokens = half
         layer.shard_tokens = rows
-        layer.steering = None
+        if mixed:
+            layer.steering = LayerSteering(1.0, torch.eye(1, hidden))
+            pair = LoraProjection(torch.eye(1, hidden), torch.ones(hidden, 1))
+            layer.attention_lora = LayerAttentionLora({"o_proj": pair}, heads=1)
         if has_carry:
             layer.attention_hc = lambda mlp, r, p, c: (r, p, c, mlp)
         else:
             layer.attention_hc = lambda src: (src[:, 0, :], src[:, 0, :], src[:, 0, :], src[:, 0, :])
-        layer.mlp_hc = lambda att, r, p, c: (r, p, c, att)
+
+        def mlp_hc(att, *carry):
+            observed_heads.append(att)
+            return (*carry, att)
+
+        def project(x, scale):
+            return project_attention_output(torch.clone, x, layer.steering, scale, attention_lora=layer.attention_lora)
+
+        layer.mlp_hc = mlp_hc
         layer.attention = (
-            (lambda x, meta, *, records=None, token_scale=None: x.clone())
+            (lambda x, meta, *, records=None, token_scale=None: project(x, token_scale))
             if block_type == "linear_attention"
-            else (lambda x, meta, *, token_scale=None: x.clone())
+            else (lambda x, meta, *, token_scale=None: project(x, token_scale))
         )
         layer.mlp = lambda x: x.clone()
         layer.mlp_reduce_a = SimpleNamespace(fused_addend=False)
@@ -1446,11 +1463,23 @@ def test_call_pipelined_prefetches_weights_across_head_parallel_transition(seque
     recurrent.num_tokens.fill_(tokens)
     recurrent.query_start_loc[1] = tokens
     indexed = SimpleNamespace(positions=torch.arange(tokens, dtype=torch.int64))
-    metadata = SimpleNamespace(recurrent=recurrent, indexed=indexed)
-    embedded = torch.randn((tokens, hidden), dtype=torch.bfloat16)
+    scales = torch.arange(tokens).float()[:, None] / tokens if mixed else None
+    metadata = SimpleNamespace(recurrent=recurrent, indexed=indexed, steering_scale=scales)
+    embedded = torch.arange(tokens * hidden, dtype=torch.bfloat16).view(tokens, hidden)
 
     out = decoder._call_pipelined(SimpleNamespace(), embedded, metadata)
     assert out == (None, None, None, None)
+
+    # Row-sharded layers preserve their inputs. Head layers reduce back to rank zero's two row ranges.
+    owned = torch.cat((decoder.shard_rows_a, decoder.shard_rows_b))
+    expected = embedded[owned]
+    scale = scales[owned] if mixed else None
+    assert len(observed_heads) == 2 * sum(not is_rs for _, is_rs in sequence)
+    for i in range(0, len(observed_heads), 2):
+        if mixed:
+            expected = (expected.float() + scale * expected[:, :1].float()).bfloat16()
+            expected[:, :1] = expected[:, :1].float() * (1 - scale)
+        assert torch.equal(torch.cat(observed_heads[i:i + 2]), expected)
 
     rs_indices = [idx for idx, (_, is_rs) in enumerate(sequence) if is_rs]
     assert [row[0] for row in observed_rs] == rs_indices

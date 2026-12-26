@@ -23,6 +23,7 @@ from hyperflare_recipes.recipes.glm53 import contract as glm_contract
 from hyperflare_recipes.recipes.glm53 import decoder as glm_decoder
 from hyperflare_recipes.recipes.glm53 import stack as glm_stack
 from hyperflare_recipes.recipes.glm53.batch import BatchInputs, PreparedBatch
+from hyperflare_recipes.recipes.glm53.lora import LayerAttentionLora, LoraProjection
 from hyperflare_recipes.recipes.glm53.speculative import PreparedRound
 from hyperflare_recipes.recipes.glm53.steering import (
     LayerSteering, SteeringSidecar, project_attention_output, projection_input_widths, steer_attention,
@@ -541,24 +542,32 @@ def _check_kda_prefill():
             mp.setattr(backend, "invocation_from_tensors", lambda **inputs: inputs)
             mp.setattr(backend, "plan", lambda caps, invocation: (caps, invocation))
         mp.setattr(kda, "prepare_sequence_binding", lambda plan, *args, **kwargs: plan)
-        for steering in (None, LayerSteering(1.0, basis), pre):
+        lora = LayerAttentionLora({"o_proj": LoraProjection(torch.eye(1, width, dtype=torch.bfloat16),
+                                                            torch.ones(2, 1, dtype=torch.bfloat16))}, heads=heads)
+        for steering, adapter in ((None, None), (LayerSteering(1.0, basis), None), (pre, None),
+                                  (None, lora), (pre, lora)):
             op = kda.PreparedGlmKDA(module, weights, source, scratch, state, metadata, mode="prefill",
-                                    session=None, name="kda", workspace=SimpleNamespace(overlap=False), steering=steering)
+                                    session=None, name="kda", workspace=SimpleNamespace(overlap=False),
+                                    steering=steering, attention_lora=adapter)
             encoded = op.projections["o_proj"].encoded
             assert encoded is not None and encoded is scratch.shared_encoded_o_proj(rows)
             project.encoded_layout = tuple((t.shape, t.dtype) for t in op.output_norm.args[6:])
             op.projections["o_proj"] = project
             norm = op.output_norm.functional(dynamic_live=True)
-            assert norm.encoded and norm.writes_output == (steering is pre)
+            needs_gated = steering is pre or adapter is not None
+            assert norm.encoded and norm.writes_output == needs_gated
             actual = op._project_output(rec, gate, live, token_scale=scales)
             expected = torch.full((rows, 2), 0.5, dtype=torch.bfloat16)
             expected[-1].zero_()
-            if steering is pre:
+            if needs_gated:
                 reference = (0.5 * module.o_norm.weight).bfloat16().expand_as(rec).clone()
                 reference[-1].zero_()
                 assert gated[-1].dtype == torch.bfloat16 and gated[-1].storage_offset() == 0
                 assert torch.equal(gated[-1], reference)
-                expected[:, 0] -= scales[:, 0] * reference[:, 0, 0]
+                if adapter is not None:
+                    expected += scales * reference[:, 0, :1]
+                if steering is pre:
+                    expected[:, 0] -= scales[:, 0] * reference[:, 0, 0]
             else:
                 assert gated[-1] is None
             assert torch.equal(actual, expected)
@@ -780,15 +789,19 @@ def test_glm53_batch_inputs_speculative_metadata_and_contract_bindings() -> None
     assert not any(inp["buffer"] == STEERING_BUFFER for inp in by_name["snapshot2"]["inputs"])
 
 
+def _output_adapter(width, hidden):
+    # The first input column contributes to every output column.
+    return LayerAttentionLora({"o_proj": LoraProjection(torch.eye(1, width), torch.ones(hidden, 1))}, heads=1)
+
+
 @pytest.mark.parametrize("sharded", [False, True])
 @pytest.mark.parametrize("pre,row_attention", [(False, False), (True, False), (True, True)])
 def test_glm53_decoder_serial_and_sharded_steering_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
     sharded: bool,
     pre: bool,
     row_attention: bool,
 ) -> None:
-    """PreparedDecoder passes full or shard-indexed token_scale to steered layers and fails closed if missing."""
+    """Head projections use all rows. Row-owned attention and post-projection reads use residual rows."""
     hidden = 16
     basis = _orthonormal_basis(2, hidden, seed=5)
     steering = SteeringSidecar(
@@ -798,6 +811,8 @@ def test_glm53_decoder_serial_and_sharded_steering_dispatch(
     recorded: list[tuple[int, list[float]]] = []
 
     class _StubLayer:
+        attention_lora = None
+
         def __init__(self, idx: int, layer_steering: LayerSteering | None) -> None:
             self.idx = idx
             self.steering = layer_steering
@@ -805,10 +820,12 @@ def test_glm53_decoder_serial_and_sharded_steering_dispatch(
             self.row_shard_kda = row_attention and sharded
             self.row_shard_mla = False
 
-        def __call__(self, source, _meta, _carry=None, *, token_scale=None, **_kw):
+        def __call__(self, source, _meta, _carry=None, *, full_scale, owned_scale, **_kw):
             if self.steering is not None:
-                att = glm_decoder.PreparedGlmLayer._apply_attention_steering(self, source[:, 0, :], token_scale)
-                recorded.append((self.idx, token_scale.squeeze(1).tolist()))
+                assert full_scale is scales
+                att = glm_decoder.PreparedGlmLayer._apply_attention_steering(self, source[:, 0, :], owned_scale)
+                scale = full_scale if pre and not self.row_shard_kda else owned_scale
+                recorded.append((self.idx, scale.squeeze(1).tolist()))
                 source = att[:, None, :].expand(-1, 4, -1).contiguous()
             return source, None
 
@@ -853,6 +870,69 @@ def test_glm53_decoder_serial_and_sharded_steering_dispatch(
         dec(meta_missing)
 
 
+@pytest.mark.parametrize("async_roce", [False, True])
+@pytest.mark.parametrize("pre", [False, True])
+def test_glm53_serial_head_lora_and_steering_share_scale_rows(monkeypatch, async_roce, pre):
+    """LoRA sees gathered rows even when steering reads the reduced shard on the same layer."""
+    basis = torch.eye(1, 4)
+    layer = object.__new__(glm_decoder.PreparedGlmLayer)
+    layer.module = SimpleNamespace(block_type="linear_attention")
+    layer.steering = LayerSteering(1.0, basis, basis, "pre_o_proj") if pre else LayerSteering(1.0, basis)
+    layer.attention_lora = _output_adapter(4, 4)
+    layer.has_carry = layer.row_shard_kda = layer.row_shard_mla = False
+    layer.attention_hc = lambda x: (x, x, x, x[:, 0])
+    layer.mlp_hc = lambda att, *carry: (*carry, att)
+    layer.mlp_gather = None
+    layer.mlp = layer.mlp_reduce = torch.nn.Identity()
+    rows = torch.tensor([1, 3, 5])
+    values = torch.arange(1, 7).float()[:, None].expand(-1, 4).contiguous()
+
+    def gather(source):
+        assert torch.equal(source, values[rows])
+        return values
+
+    gather.single = True
+    layer.attention_gather = gather
+    layer.attention_reduce = lambda x: x[rows]
+    projected = []
+
+    def project(x, metadata, *, records, token_scale):
+        y = project_attention_output(torch.clone, x, layer.steering, token_scale, attention_lora=layer.attention_lora)
+        projected.append(y)
+        return y
+
+    layer.attention = project
+    reduced = []
+
+    def post(mlp, *carry):
+        reduced.append(mlp)
+        return mlp
+
+    layer.post = post
+    dec = object.__new__(glm_stack.PreparedDecoder)
+    dec.weights = SimpleNamespace(tree=SimpleNamespace(model=SimpleNamespace(language_model=None)),
+                                  steering=layer.steering, attention_lora=layer.attention_lora)
+    dec.layers = [layer]
+    dec.embedding = lambda token_ids, num_rows: values
+    dec._tiered_moe = dec.vision = None
+    dec.pipelined = dec.need_final_norm = False
+    dec.shard_rows, dec.device = rows, values.device
+    dec.weight_gather = SimpleNamespace(async_roce=True) if async_roce else None
+    monkeypatch.setattr(glm_stack, "order_barrier", lambda *args: None)
+    scales = torch.tensor([0.0, 0.25, 1.0, 0.75, 0.5, 0.0])[:, None]
+    meta = SimpleNamespace(token_ids=torch.arange(6), recurrent=SimpleNamespace(num_tokens=torch.tensor([6])),
+                           indexed=None, steering_scale=scales)
+    dec(meta)
+    expected = values + scales * values[:, :1]
+    if pre:
+        expected[:, :1] -= scales * values[:, :1]
+    assert torch.equal(projected[0], expected)
+    owned = expected[rows]
+    if not pre:
+        owned[:, :1] *= 1 - scales[rows]
+    assert torch.equal(reduced[0], owned)
+
+
 @pytest.mark.parametrize("mlp_quarters", [False, True])
 def test_glm53_decoder_pipelined_passes_exact_shard_scales(
     monkeypatch: pytest.MonkeyPatch,
@@ -874,8 +954,9 @@ def test_glm53_decoder_pipelined_passes_exact_shard_scales(
             self.row_shard_kda = False
             self.row_shard_mla = False
 
-        def forward_pipelined(self, incoming, _meta, *, scale_a=None, scale_b=None, **_kw):
+        def forward_pipelined(self, incoming, _meta, *, scale_a=None, scale_b=None, full_scale=None, **_kw):
             if self.steering is not None:
+                assert full_scale is scales
                 assert scale_a is not None and scale_b is not None
                 recorded_halves.append((scale_a.squeeze(1).tolist(), scale_b.squeeze(1).tolist()))
             return incoming, None
@@ -913,6 +994,8 @@ def test_glm53_decoder_pipelined_passes_exact_shard_scales(
     assert len(recorded_halves) == 1
     assert recorded_halves[0][0] == pytest.approx([0.1, 0.3])
     assert recorded_halves[0][1] == pytest.approx([0.6, 0.8])
+
+
 class _MockAsyncCR:
     """Lightweight async collective double for CPU execution of PreparedGlmLayer pipelined paths."""
 
@@ -999,7 +1082,7 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
 
     src = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
     carry = (src, src, src) if has_carry else None
-    layer(src, SimpleNamespace(), carry=carry, token_scale=token_scale)
+    layer(src, SimpleNamespace(), carry=carry, full_scale=token_scale, owned_scale=token_scale)
 
     assert len(seen_mlp_att) == 1
     expected = steer_attention(raw_att, layer_steering, token_scale)
@@ -1007,26 +1090,29 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
     # Row 0 (scale=0.0) must remain bitwise identical to raw_att.
     assert torch.equal(seen_mlp_att[0][0].view(torch.uint16), raw_att[0].view(torch.uint16))
 
-    # Fail closed if token_scale is None while steering is enabled.
+    # A full-chunk scale cannot substitute for missing post-reduction metadata.
     with pytest.raises(ValueError, match="requires per-token scale metadata"):
-        layer(src, SimpleNamespace(), carry=carry, token_scale=None)
+        layer(src, SimpleNamespace(), carry=carry, full_scale=token_scale)
 
-    # Unsteered layer passes raw_att untouched even when token_scale is None.
     seen_mlp_att.clear()
     layer.steering = None
-    layer(src, SimpleNamespace(), carry=carry, token_scale=None)
+    layer(src, SimpleNamespace(), carry=carry)
     assert torch.equal(seen_mlp_att[0].view(torch.uint16), raw_att.view(torch.uint16))
 
 
-@pytest.mark.parametrize("block_type,contiguous_shards,pre", [
-    ("linear_attention", False, False), ("linear_attention", True, False), ("linear_attention", False, True),
-    ("indexed_attention", False, False), ("indexed_attention", True, False), ("indexed_attention", False, True),
-    ("indexed_attention", True, True),
+@pytest.mark.parametrize("block_type,contiguous_shards,pre,lora", [
+    ("linear_attention", False, False, False), ("linear_attention", True, False, False),
+    ("linear_attention", False, True, False), ("linear_attention", False, False, True),
+    ("linear_attention", False, True, True),
+    ("indexed_attention", False, False, False), ("indexed_attention", True, False, False),
+    ("indexed_attention", False, True, False), ("indexed_attention", True, True, False),
+    ("indexed_attention", True, False, True), ("indexed_attention", True, True, True),
 ])
 @pytest.mark.parametrize("has_carry", [False, True])
 def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     block_type: str,
     pre: bool,
+    lora: bool,
     contiguous_shards: bool,
     has_carry: bool,
 ) -> None:
@@ -1079,6 +1165,7 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     layer.half_tokens = half_tokens
     layer.module = SimpleNamespace(block_type=block_type)
     layer.steering = layer_steering
+    layer.attention_lora = _output_adapter(2 * hidden, hidden) if lora else None
     layer.attention_hc = _attention_hc
     layer.mlp_hc = _mlp_hc
     layer.cr_attention_gather_a = _MockAsyncCR(_ag_expand)
@@ -1097,7 +1184,8 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
         calls = iter([h])
 
     def project(_norm, _meta, records=None, token_scale=None):
-        return project_attention_output(lambda x: x @ proj_w.T, next(calls), layer_steering, token_scale)
+        return project_attention_output(lambda x: x @ proj_w.T, next(calls), layer_steering, token_scale,
+                                        attention_lora=layer.attention_lora)
 
     layer.attention = project
 
@@ -1123,16 +1211,20 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
 
     assert len(seen_mlp_att) == 2
     raw = h @ proj_w.T
+    if lora:
+        raw = (raw.float() + full_scales * h[:, :1].float()).to(raw.dtype)
     coeffs = (h if pre else raw).float() @ read_basis.T
     expected = (raw.float() - (coeffs * (full_scales * 0.9)) @ basis).to(raw.dtype)
     for actual, rows in zip(seen_mlp_att, (rows_a, rows_b), strict=True):
         assert torch.equal(actual.view(torch.uint16), expected[rows].view(torch.uint16))
 
 
+@pytest.mark.parametrize("lora", [False, True])
 @pytest.mark.parametrize("mlp_quarters", [False, True])
 @pytest.mark.parametrize("has_carry", [False, True])
 def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
     monkeypatch: pytest.MonkeyPatch,
+    lora: bool,
     mlp_quarters: bool,
     has_carry: bool,
 ) -> None:
@@ -1191,12 +1283,18 @@ def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
         else [raw_a, raw_b]
     )
     chunk_iter = iter(raw_chunks)
+    layer.attention_lora = _output_adapter(hidden, hidden) if lora else None
+
+    def output_shard(*args, token_scale, **kwargs):
+        return project_attention_output(torch.clone, next(chunk_iter), layer_steering, token_scale,
+                                        attention_lora=layer.attention_lora)
+
     layer.attention = SimpleNamespace(
         zero_copy_segment=False,
         segment_projected_width=hidden,
         segment_raw_g_width=hidden,
         pack_initial_state=lambda _m: torch.zeros(1),
-        project_input_shard=lambda x, out=None, weights=None: (x, x, x),
+        project_input_shard=lambda x, out=None, weights=None, token_scale=None: (x, x, x),
         project_forget_shard=lambda x, out=None, weights=None: x,
         pack_conv_halo=lambda x, _m: x,
         summarize_segment=lambda *a, **kw: (a[0], a[0]),
@@ -1209,7 +1307,7 @@ def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
             torch.zeros(1),
             torch.zeros(1),
         ),
-        output_shard=lambda *a, **kw: next(chunk_iter),
+        output_shard=output_shard,
         commit_state=lambda *a, **kw: None,
     )
 
@@ -1246,14 +1344,18 @@ def test_prepared_glm_layer_row_shard_kda_pipelined_executes_real_steering(
     )
     assert len(seen_mlp_att) == len(raw_chunks)
     for got, raw, sc in zip(seen_mlp_att, raw_chunks, expected_scales):
+        if lora:
+            raw = (raw.float() + sc * raw[:, :1].float()).to(raw.dtype)
         exp = steer_attention(raw, layer_steering, sc)
         assert torch.equal(got.view(torch.uint16), exp.view(torch.uint16))
 
 
+@pytest.mark.parametrize("lora", [False, True])
 @pytest.mark.parametrize("mlp_quarters", [False, True])
 @pytest.mark.parametrize("has_carry", [False, True])
 def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     monkeypatch: pytest.MonkeyPatch,
+    lora: bool,
     mlp_quarters: bool,
     has_carry: bool,
 ) -> None:
@@ -1309,17 +1411,27 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     layer._finish_pipelined_ffn = lambda ffn_a, ffn_b, ca, cb, **_kw: ((ffn_a, ffn_b), None, None)
     layer._finish_pipelined_ffn_quarters = lambda ffns, ffn_shs, carries, **_kw: (ffns, None, None)
 
-    attend_iter = iter([raw_a, raw_b])
+    queries = iter([raw_a, raw_b])
+    if lora:
+        pair = LoraProjection(torch.eye(1, hidden), torch.ones(hidden, 1))
+        layer.attention_lora = LayerAttentionLora({"q_b_proj": pair}, heads=1)
+
+    def project_query(x, *, token_scale=None, **kwargs):
+        return pair.apply(x.clone(), x, token_scale) if lora else x
+
+    def start_query(x, *, token_scale=None, **kwargs):
+        return SimpleNamespace(absorbed=project_query(x, token_scale=token_scale)) if lora else None
+
     layer.attention = SimpleNamespace(
-        project_shard=lambda x: (x, x, x, torch.zeros((x.shape[0], 768), dtype=torch.bfloat16)),
-        prepare_query_shard=lambda x, weights=None: x,
-        start_query_shard=lambda *a, **kw: None,
+        project_shard=lambda x, token_scale=None: (next(queries), x, x, x.new_zeros((len(x), 768))),
+        prepare_query_shard=project_query,
+        start_query_shard=start_query,
         write_and_gather_pools=lambda x, _m: (x, torch.zeros(1)),
-        finish_query_shard=lambda _p, qres, _g, weights=None: qres,
+        finish_query_shard=lambda p, qres, _g, **kw: p.absorbed if p is not None else qres,
         start_select_shards=lambda *a, **kw: None,
         gather_slab=lambda _m, _end: torch.zeros(1),
         finish_select_shards=lambda *a, metadata=None: ((a[1], a[1]), (a[4], a[4])),
-        attend_prepared_shard=lambda *a, **kw: next(attend_iter),
+        attend_prepared_shard=lambda absorbed, *a, **kw: absorbed,
     )
 
     if mlp_quarters:
@@ -1363,6 +1475,8 @@ def test_prepared_glm_layer_row_shard_mla_pipelined_executes_real_steering(
     )
     assert len(seen_mlp_att) == len(raw_chunks)
     for got, raw, sc in zip(seen_mlp_att, raw_chunks, expected_scales):
+        if lora:
+            raw = (raw.float() + sc * raw[:, :1].float()).to(raw.dtype)
         exp = steer_attention(raw, layer_steering, sc)
         assert torch.equal(got.view(torch.uint16), exp.view(torch.uint16))
 
