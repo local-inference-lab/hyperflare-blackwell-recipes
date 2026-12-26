@@ -459,6 +459,449 @@ def test_loop_gate_torch_compile_and_storage_backend_cuda():
         assert torch.equal(b2, eager_b) and torch.equal(o2, eager_o)
 
 
+@torch.no_grad()
+def test_loop_gate_aliasing_self_overlap_direct_custom_ops_and_compile_cuda():
+    """Aliasing, self-overlap, and lazy-view guards hold across eager, direct custom ops, and torch.compile."""
+    device = _require_cuda()
+    torch.manual_seed(4101)
+    tokens, hidden_size = 4, 256
+
+    buf = torch.randn((tokens + 1, hidden_size), dtype=torch.bfloat16, device=device)
+    w = torch.randn((1, hidden_size), dtype=torch.bfloat16, device=device) * (hidden_size**-0.5)
+    b = torch.randn((1,), dtype=torch.bfloat16, device=device) * 0.25
+    beta = torch.full((tokens, 1), 0.35, dtype=torch.float32, device=device)
+
+    # 1. compute_loop_gate_beta rejects out_beta overlapping cycle_input, weight, or bias (including mixed dtype).
+    # Direct view onto first row of buf as FP32 [1, 1]: shares exact storage with buf[0, :2].
+    beta_in_alias = buf[0:1, :2].view(torch.float32).view(1, 1)
+    with pytest.raises(ValueError, match="overlap cycle_input"):
+        compute_loop_gate_beta(buf[0:1], w, b, beta_in_alias)
+    with pytest.raises(ValueError, match="overlap weight"):
+        compute_loop_gate_beta(buf[0:1], w, b, w[:, :1])
+    with pytest.raises(ValueError, match="overlap bias"):
+        compute_loop_gate_beta(buf[0:1], w, b, b.view(1, 1))
+    with pytest.raises(ValueError, match="overlap weight"):
+        torch.ops.flare.loop_gate_beta.default(buf[0:1], w, b, w[:, :1], DEFAULT_LOOP_GATE_EPS)
+
+    # 2. In-place fast paths must reject cross-row partial overlap with the other activation and beta overlap.
+    x_part = buf[0:tokens]
+    y_part = buf[1 : tokens + 1]
+    with pytest.raises(ValueError, match="partially overlap cycle_input"):
+        apply_loop_damp_residual(x_part, y_part, beta, out=y_part)
+    with pytest.raises(ValueError, match="partially overlap cycle_output"):
+        apply_loop_damp_residual(x_part, y_part, beta, out=x_part)
+    with pytest.raises(ValueError, match="partially overlap cycle_input"):
+        torch.ops.flare.loop_damp_residual_inplace.default(x_part, y_part, beta)
+    with pytest.raises(ValueError, match="partially overlap cycle_output"):
+        torch.ops.flare.loop_damp_residual_inplace_input.default(x_part, y_part, beta)
+
+    beta_bf16_alias = y_part[0:1, :1]
+    with pytest.raises(ValueError, match="overlap beta"):
+        apply_loop_damp_residual(buf[0:1].clone(), y_part[0:1], beta_bf16_alias, out=y_part[0:1])
+
+    # 3. Runtime guards reject partial overlap under both Inductor and aot_eager functionalization
+    # without mutating destination storage on rejection.
+    x_ok = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+    y_ok = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+    expected = apply_loop_damp_residual(x_ok, y_ok.clone(), beta)
+    for backend in ("inductor", "aot_eager"):
+        torch._dynamo.reset()
+
+        def compiled_inplace(a, c, bt):
+            return apply_loop_damp_residual(a, c, bt, out=c)
+
+        compiled_fn = torch.compile(compiled_inplace, backend=backend, fullgraph=True, dynamic=False)
+        got = compiled_fn(x_ok, y_ok.clone(), beta)
+        assert torch.equal(got, expected)
+        buf_snap = buf.clone()
+        with pytest.raises(ValueError, match="partially overlap"):
+            compiled_fn(x_part, y_part, beta)
+        assert torch.equal(buf.view(torch.uint8), buf_snap.view(torch.uint8))
+
+        # Distinct view sharing storage with input also rejected without mutation.
+        torch._dynamo.reset()
+
+        def compiled_out(a, c, bt, dst):
+            return apply_loop_damp_residual(a, c, bt, out=dst)
+
+        compiled_out_fn = torch.compile(compiled_out, backend=backend, fullgraph=True, dynamic=False)
+        got_out = compiled_out_fn(x_ok, y_ok, beta, torch.empty_like(x_ok))
+        assert torch.equal(got_out, expected)
+        with pytest.raises(ValueError, match="partially overlap"):
+            compiled_out_fn(x_part, y_ok, beta, y_part)
+        assert torch.equal(buf.view(torch.uint8), buf_snap.view(torch.uint8))
+
+        # Direct mutating custom ops reject aliased storage (both shared-storage views and distinct
+        # DLPack wrappers covering the same CUDA memory) under both backends without mutating bytes.
+        w_direct_snap = w.clone()
+        w_dlpack_alias = torch.from_dlpack(w)
+        assert w_dlpack_alias.data_ptr() == w.data_ptr()
+        assert w_dlpack_alias.untyped_storage() is not w.untyped_storage()
+        buf_dlpack_alias = torch.from_dlpack(buf)
+        assert buf_dlpack_alias.data_ptr() == buf.data_ptr()
+        assert buf_dlpack_alias.untyped_storage() is not buf.untyped_storage()
+        y_part_dlpack = buf_dlpack_alias[1 : tokens + 1]
+
+        torch._dynamo.reset()
+
+        def direct_beta(a, wt, bs, dst_b):
+            torch.ops.flare.loop_gate_beta.default(a, wt, bs, dst_b, DEFAULT_LOOP_GATE_EPS)
+            return dst_b
+
+        compiled_direct_beta = torch.compile(direct_beta, backend=backend, fullgraph=True, dynamic=False)
+        compiled_direct_beta(x_ok[:1], w, b, torch.empty((1, 1), dtype=torch.bfloat16, device=device))
+        with pytest.raises((ValueError, RuntimeError), match="overlap weight"):
+            compiled_direct_beta(x_ok[:1], w, b, w[:, :1])
+        assert torch.equal(w.view(torch.uint8), w_direct_snap.view(torch.uint8))
+        with pytest.raises((ValueError, RuntimeError), match="overlap weight"):
+            compiled_direct_beta(x_ok[:1], w, b, w_dlpack_alias[:, :1])
+        assert torch.equal(w.view(torch.uint8), w_direct_snap.view(torch.uint8))
+
+        for mode_name, direct_fn, call_ok, call_bad_shared, call_bad_dlpack in (
+            (
+                "disjoint",
+                lambda a, c, bt, d: (torch.ops.flare.loop_damp_residual.default(a, c, bt, d), d)[1],
+                (x_ok, y_ok, beta, torch.empty_like(x_ok)),
+                (x_part, y_ok, beta, y_part),
+                (x_part, y_ok, beta, y_part_dlpack),
+            ),
+            (
+                "inplace",
+                lambda a, c, bt: (torch.ops.flare.loop_damp_residual_inplace.default(a, c, bt), c)[1],
+                (x_ok, y_ok.clone(), beta),
+                (x_part, y_part, beta),
+                (x_part, y_part_dlpack, beta),
+            ),
+            (
+                "inplace_input",
+                lambda a, c, bt: (torch.ops.flare.loop_damp_residual_inplace_input.default(a, c, bt), a)[1],
+                (x_ok.clone(), y_ok, beta),
+                (x_part, y_part, beta),
+                (x_part, y_part_dlpack, beta),
+            ),
+        ):
+            torch._dynamo.reset()
+            compiled_direct = torch.compile(direct_fn, backend=backend, fullgraph=True, dynamic=False)
+            compiled_direct(*call_ok)
+            with pytest.raises((ValueError, RuntimeError), match="partially overlap"):
+                compiled_direct(*call_bad_shared)
+            assert torch.equal(buf.view(torch.uint8), buf_snap.view(torch.uint8)), mode_name
+            with pytest.raises((ValueError, RuntimeError), match="partially overlap"):
+                compiled_direct(*call_bad_dlpack)
+            assert torch.equal(buf.view(torch.uint8), buf_snap.view(torch.uint8)), mode_name
+
+    # 4. Self-overlapping writable outputs and lazy neg views are rejected; identical & disjoint padded views work.
+    with pytest.raises(ValueError, match="self-overlap"):
+        apply_loop_damp_residual(x_ok, y_ok, beta, out=y_ok[:1].expand(tokens, hidden_size))
+    neg_x = torch._neg_view(x_ok)
+    assert neg_x.is_neg()
+    with pytest.raises(ValueError, match="negated or conjugated"):
+        compute_loop_gate_beta(neg_x, w, b)
+    with pytest.raises(ValueError, match="negated or conjugated"):
+        torch.ops.flare.loop_gate_beta.default(neg_x, w, b, beta, DEFAULT_LOOP_GATE_EPS)
+
+    # Contiguous transposed singleton-column beta [T, 1] with stride=(1, T) works end-to-end.
+    beta_transposed = torch.empty((1, tokens), dtype=torch.float32, device=device).T
+    assert beta_transposed.stride() == (1, tokens) and beta_transposed.is_contiguous()
+    got_beta_t = compute_loop_gate_beta(x_ok, w, b, beta_transposed)
+    assert got_beta_t is beta_transposed
+    assert torch.equal(got_beta_t, compute_loop_gate_beta(x_ok, w, b))
+
+    # Identical cycle_input == cycle_output == out is race-free and preserves x_ok.
+    ident_buf = x_ok.clone()
+    ident_out = apply_loop_damp_residual(ident_buf, ident_buf, beta, out=ident_buf)
+    assert ident_out is ident_buf
+    assert torch.equal(ident_out, x_ok)
+
+    # Disjoint padded 2D views sharing one storage buffer succeed and match contiguous reference bit-for-bit.
+    padded = torch.randn((tokens, hidden_size * 3), dtype=torch.bfloat16, device=device)
+    p_in = padded[:, :hidden_size]
+    p_out_src = padded[:, hidden_size : 2 * hidden_size]
+    p_dst = padded[:, 2 * hidden_size :]
+    got_padded = apply_loop_damp_residual(p_in, p_out_src, beta, out=p_dst)
+    ref_padded = apply_loop_damp_residual(p_in.contiguous(), p_out_src.contiguous(), beta)
+    assert got_padded is p_dst
+    assert torch.equal(got_padded, ref_padded)
+
+    # PreparedLoopDampGate protects persistent weight and bias from prepared and per-call output aliasing.
+    with pytest.raises(ValueError, match="overlap weight"):
+        PreparedLoopDampGate(w, b, out=w, warmup=False)
+    with pytest.raises(ValueError, match="overlap bias"):
+        PreparedLoopDampGate(w, b, out_beta=b.view(1, 1), warmup=False)
+    shared_out = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="overlap out_beta"):
+        PreparedLoopDampGate(w, b, out_beta=shared_out[:, :1], out=shared_out, warmup=False)
+    gate = PreparedLoopDampGate(w, b, beta_dtype=torch.float32, warmup=False)
+    with pytest.raises(ValueError, match="overlap weight"):
+        gate.apply_residual(x_ok[:1], y_ok[:1], beta[:1], out=w)
+
+    # Compiled PreparedLoopDampGate.apply_residual protects persistent weight/bias under both
+    # Inductor and aot_eager functionalization, leaving protected weights byte-for-byte unchanged.
+    w_snap = w.clone()
+    for backend in ("inductor", "aot_eager"):
+        torch._dynamo.reset()
+
+        def compiled_prepared_residual(a, c, bt, dst):
+            return gate.apply_residual(a, c, bt, out=dst)
+
+        compiled_prep = torch.compile(
+            compiled_prepared_residual, backend=backend, fullgraph=True, dynamic=False
+        )
+        ok_dst = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+        got_prep = compiled_prep(x_ok[:1], y_ok[:1], beta[:1], ok_dst)
+        assert torch.equal(got_prep, apply_loop_damp_residual(x_ok[:1], y_ok[:1], beta[:1]))
+        with pytest.raises((ValueError, RuntimeError), match="overlap weight"):
+            compiled_prep(x_ok[:1], y_ok[:1], beta[:1], w[:])
+        assert torch.equal(w.view(torch.uint8), w_snap.view(torch.uint8))
+
+        # Compiled compute_loop_gate_beta rejects out_beta overlapping weight without mutating weight.
+        torch._dynamo.reset()
+
+        def compiled_beta_out(a, dst_beta):
+            return compute_loop_gate_beta(a, w, b, dst_beta)
+
+        compiled_beta_fn = torch.compile(
+            compiled_beta_out, backend=backend, fullgraph=True, dynamic=False
+        )
+        ok_beta = torch.empty((1, 1), dtype=torch.bfloat16, device=device)
+        got_beta = compiled_beta_fn(x_ok[:1], ok_beta)
+        assert torch.equal(got_beta, compute_loop_gate_beta(x_ok[:1], w, b, beta_dtype=torch.bfloat16))
+        with pytest.raises((ValueError, RuntimeError), match="overlap weight"):
+            compiled_beta_fn(x_ok[:1], w[:, :1])
+        assert torch.equal(w.view(torch.uint8), w_snap.view(torch.uint8))
+
+    # Standalone make_fx(tracing_mode="fake", _allow_non_fake_inputs=True) and ignition compile_forward
+    # support mixing concrete weights/buffers with fake arguments across PreparedLoopDampGate.compute_beta,
+    # bound output buffers, and zero-arg closures, while default FakeTensorMode(allow_non_fake_inputs=False)
+    # and escaped permissive FakeTensors outside their owning mode continue to reject mixed fake/concrete operands.
+    from ignition.preparation.compilation import compile_forward
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    x_one = x_ok[:1].contiguous()
+    y_one = y_ok[:1].contiguous()
+    beta_one = beta[:1].contiguous()
+
+    with FakeTensorMode(allow_non_fake_inputs=False):
+        fake_x = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+        with pytest.raises(ValueError, match="FakeTensorMode"):
+            gate.compute_beta(fake_x)
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        escaped_x = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        gate.compute_beta(escaped_x)
+    with pytest.raises(ValueError, match="FakeTensorMode"):
+        compute_loop_gate_beta(escaped_x, w, b)
+
+    # Eager mutations through PreparedLoopDampGate preserve PyTorch autograd version tracking
+    # when a non-grad destination buffer was saved for backward.
+    with torch.enable_grad():
+        dst_saved = torch.randn((1, hidden_size), dtype=torch.bfloat16, device=device)
+        p_res = torch.randn((1, hidden_size), dtype=torch.bfloat16, device=device, requires_grad=True)
+        loss_res = (p_res * dst_saved).sum()
+        v_dst_before = dst_saved._version
+        gate.apply_residual(x_one, y_one, beta_one, out=dst_saved)
+        assert dst_saved._version > v_dst_before
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_res.backward()
+
+        beta_saved = torch.randn((1, 1), dtype=torch.float32, device=device)
+        p_beta = torch.randn((1, 1), dtype=torch.float32, device=device, requires_grad=True)
+        loss_beta = (p_beta * beta_saved).sum()
+        v_beta_before = beta_saved._version
+        gate.compute_beta(x_one, out_beta=beta_saved)
+        assert beta_saved._version > v_beta_before
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_beta.backward()
+
+        # Identical-storage aliases created via set_() have independent version counters; both
+        # cycle_output and cycle_input in-place alias paths must increment the caller's out version.
+        y_set_base = y_one.clone()
+        dst_set_out = torch.empty(0, device=device, dtype=torch.bfloat16).set_(y_set_base)
+        p_set_out = torch.randn_like(dst_set_out, requires_grad=True)
+        loss_set_out = (p_set_out * dst_set_out).sum()
+        v_set_out = dst_set_out._version
+        gate.apply_residual(x_one, y_set_base, beta_one, out=dst_set_out)
+        assert dst_set_out._version > v_set_out
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_set_out.backward()
+
+        x_set_base = x_one.clone()
+        dst_set_in = torch.empty(0, device=device, dtype=torch.bfloat16).set_(x_set_base)
+        p_set_in = torch.randn_like(dst_set_in, requires_grad=True)
+        loss_set_in = (p_set_in * dst_set_in).sum()
+        v_set_in = dst_set_in._version
+        apply_loop_damp_residual(x_set_base, y_one, beta_one, out=dst_set_in)
+        assert dst_set_in._version > v_set_in
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_set_in.backward()
+
+        y_set_inplace = y_one.clone()
+        dst_set_inplace = torch.empty(0, device=device, dtype=torch.bfloat16).set_(y_set_inplace)
+        p_set_inplace = torch.randn_like(dst_set_inplace, requires_grad=True)
+        loss_set_inplace = (p_set_inplace * dst_set_inplace).sum()
+        v_set_inplace = dst_set_inplace._version
+        gate.apply_residual(x_one, y_set_inplace, beta_one, out=dst_set_inplace, inplace=True)
+        assert dst_set_inplace._version > v_set_inplace
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            loss_set_inplace.backward()
+
+    # Post-construction eps mutation on PreparedLoopDampGate is still rejected at launch.
+    gate_bad_eps = PreparedLoopDampGate(w, b, beta_dtype=torch.float32, warmup=False)
+    gate_bad_eps.eps = 0.0
+    with pytest.raises(ValueError, match="eps"):
+        gate_bad_eps.compute_beta(x_one)
+
+    def fx_prepared_beta(a):
+        return gate.compute_beta(a)
+
+    traced_beta_fx = make_fx(fx_prepared_beta, tracing_mode="fake", _allow_non_fake_inputs=True)(x_one)
+    assert torch.equal(traced_beta_fx(x_one), gate.compute_beta(x_one))
+
+    bound_beta = torch.empty((1, 1), dtype=torch.float32, device=device)
+    bound_out = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    bound_gate = PreparedLoopDampGate(
+        w, b, beta_dtype=torch.float32, out_beta=bound_beta, out=bound_out, warmup=False
+    )
+
+    def fx_bound_gate(a, c):
+        bt = bound_gate.compute_beta(a)
+        return bound_gate.apply_residual(a, c, bt)
+
+    traced_bound_fx = make_fx(fx_bound_gate, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        x_one, y_one
+    )
+    expected_beta = gate.compute_beta(x_one)
+    expected_bound = apply_loop_damp_residual(x_one, y_one, expected_beta)
+    assert torch.equal(traced_bound_fx(x_one, y_one), expected_bound)
+
+    def fx_zero_arg_functional():
+        bt = compute_loop_gate_beta(x_one, w, b)
+        return apply_loop_damp_residual(x_one, y_one, bt)
+
+    traced_zero_arg_fx = make_fx(
+        fx_zero_arg_functional, tracing_mode="fake", _allow_non_fake_inputs=True
+    )()
+    assert torch.equal(traced_zero_arg_fx(), expected_bound)
+
+    # ignition compile_forward (ForwardTracer) compiles both functional and bound PreparedLoopDampGate closures.
+    cf_readback = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+
+    def cf_functional_gate():
+        bt = gate.compute_beta(x_one)
+        cf_readback.copy_(gate.apply_residual(x_one, y_one, bt))
+
+    compiled_cf_func = compile_forward(cf_functional_gate)
+    cf_readback.zero_()
+    compiled_cf_func()
+    assert torch.equal(cf_readback, expected_bound)
+
+    def cf_bound_gate():
+        bt = bound_gate.compute_beta(x_one)
+        cf_readback.copy_(bound_gate.apply_residual(x_one, y_one, bt))
+
+    compiled_cf_bound = compile_forward(cf_bound_gate)
+    bound_beta.fill_(float("nan"))
+    bound_out.fill_(float("nan"))
+    cf_readback.zero_()
+    compiled_cf_bound()
+    assert torch.equal(bound_beta, expected_beta)
+    assert torch.equal(bound_out, expected_bound)
+    assert torch.equal(cf_readback, expected_bound)
+
+    def fx_prepared_residual(a, c, bt, dst):
+        return gate.apply_residual(a, c, bt, out=dst)
+
+    traced_fx = make_fx(fx_prepared_residual, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        x_ok[:1], y_ok[:1], beta[:1], torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    )
+    ok_fx = traced_fx(x_ok[:1], y_ok[:1], beta[:1], torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device))
+    assert torch.equal(ok_fx, apply_loop_damp_residual(x_ok[:1], y_ok[:1], beta[:1]))
+    w_dlpack = torch.from_dlpack(w)
+    assert w_dlpack.data_ptr() == w.data_ptr()
+    assert w_dlpack.untyped_storage() is not w.untyped_storage()
+    with pytest.raises(ValueError, match="overlap weight"):
+        traced_fx(x_ok[:1], y_ok[:1], beta[:1], w_dlpack)
+    assert torch.equal(w.view(torch.uint8), w_snap.view(torch.uint8))
+
+    # Tracing an identical-view destination preserves explicit destination semantics on replay with
+    # a distinct destination and DLPack-backed activation, never mutating the read-only activation.
+    traced_ident_view = make_fx(fx_prepared_residual, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        x_ok[:1], y_ok[:1], beta[:1], y_ok[:1].view_as(y_ok[:1])
+    )
+    replay_dst = torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device)
+    got_replay = traced_ident_view(x_ok[:1], w_dlpack, beta[:1], replay_dst)
+    ref_replay = apply_loop_damp_residual(x_ok[:1], w.clone(), beta[:1])
+    assert got_replay is replay_dst
+    assert torch.equal(replay_dst, ref_replay)
+    assert torch.equal(w.view(torch.uint8), w_snap.view(torch.uint8))
+
+    # Read-only guard custom ops satisfy torch.library.opcheck.
+    opcheck_checks = ("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_static")
+    torch.library.opcheck(
+        torch.ops.flare.loop_gate_guard_beta.default,
+        (x_ok, w, b, beta),
+        test_utils=opcheck_checks,
+    )
+    torch.library.opcheck(
+        torch.ops.flare.loop_gate_guard_residual.default,
+        (x_ok, y_ok, beta, torch.empty_like(x_ok), w, b),
+        test_utils=opcheck_checks,
+    )
+
+
+@torch.no_grad()
+def test_loop_gate_unaligned_slices_odd_hidden_and_single_cubin_cuda():
+    """Odd hidden sizes, padded strides, and 2-byte offset slices share 1 cubin without divisibility assumptions."""
+    device = _require_cuda()
+    torch.manual_seed(4202)
+
+    beta_kernel = loop_gate._loop_gate_beta_kernel
+    res_kernel = loop_gate._loop_damp_residual_kernel
+    beta_kernel.device_caches.clear()
+    res_kernel.device_caches.clear()
+
+    # Warm on aligned 256, then execute on odd hidden=257 with padded stride and 2-byte / 4-byte offset slices.
+    w256 = torch.randn((1, 256), dtype=torch.bfloat16, device=device) * (256**-0.5)
+    b0 = torch.tensor([0.125], dtype=torch.bfloat16, device=device)
+    PreparedLoopDampGate(w256, b0, beta_dtype=torch.float32)
+
+    tokens, odd_hidden = 11, 257
+    backing = torch.randn((tokens, odd_hidden + 7), dtype=torch.bfloat16, device=device)
+    backing_out = torch.randn((tokens, odd_hidden + 11), dtype=torch.bfloat16, device=device)
+    dst_backing = torch.empty((tokens, odd_hidden + 5), dtype=torch.bfloat16, device=device)
+    beta_backing = torch.empty((tokens + 3, 1), dtype=torch.float32, device=device)
+    w_backing = torch.randn((odd_hidden + 3,), dtype=torch.bfloat16, device=device) * (odd_hidden**-0.5)
+    b_backing = torch.randn((3,), dtype=torch.bfloat16, device=device) * 0.25
+
+    x_in = backing[:, 1 : 1 + odd_hidden]
+    x_out = backing_out[:, 3 : 3 + odd_hidden]
+    dst = dst_backing[:, 1 : 1 + odd_hidden]
+    out_beta = beta_backing[1 : 1 + tokens]
+    w_odd = w_backing[1 : 1 + odd_hidden]
+    b_odd = b_backing[1:2]
+    assert x_in.data_ptr() % 16 != 0
+    assert out_beta.data_ptr() % 16 != 0
+    assert w_odd.data_ptr() % 16 != 0
+
+    beta = compute_loop_gate_beta(x_in, w_odd, b_odd, out_beta)
+    out = apply_loop_damp_residual(x_in, x_out, beta, dst)
+    ref_beta, ref_out = _reference_loop_gate_fp32(
+        x_in.contiguous(), x_out.contiguous(), w_odd.contiguous(), b_odd.contiguous()
+    )
+    torch.testing.assert_close(beta, ref_beta, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out, ref_out, rtol=1e-2, atol=1e-2)
+
+    # Single cubin preserved across aligned (256) and unaligned/odd-stride (257) invocations,
+    # and live warmed TTIR emits zero tt.divisibility assumptions.
+    assert len(_triton_cache_entries(beta_kernel)) == 1
+    assert len(_triton_cache_entries(res_kernel)) == 1
+    for kernel in (beta_kernel, res_kernel):
+        compiled_obj = next(iter(kernel.device_caches[0][0].values()))
+        assert "tt.divisibility" not in compiled_obj.asm["ttir"]
+
+
 # ---------------------------------------------------------------------------
 # SWA slot builder CUDA tests
 # ---------------------------------------------------------------------------
