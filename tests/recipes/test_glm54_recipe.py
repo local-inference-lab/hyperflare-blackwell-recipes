@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -942,9 +942,29 @@ def test_glm54_multimodal_contract_and_frontend():
         assert frontend_cfg["video"]["framing"] == proto.TIMESTAMPED_BRACKETED_VIDEO_FRAMING
 
 
+@dataclass(frozen=True)
+class _LegacyDsaIndexerCaps:
+    device: object
+    num_q_heads: int
+    max_q_rows: int
+    max_page_table_width: int
+    topk: int
+    page_size: int
+    output_index_space: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class _RouteDsaIndexerCaps(_LegacyDsaIndexerCaps):
+    route: str = "auto"
+
+
 def test_glm54_indexer_detects_32h_prefill_fused_support(monkeypatch) -> None:
+    from b12x.attention import dsa_indexer
+
     from hyperflare_recipes.recipes.glm54.indexer import _supports_32h_prefill_fused
 
+    monkeypatch.setattr(dsa_indexer, "Caps", _RouteDsaIndexerCaps)
     mod_name = "b12x.attention.dsa_indexer.fp8_prefill_fused"
     # Missing optional submodule fails closed to False.
     monkeypatch.setitem(sys.modules, mod_name, None)
@@ -980,26 +1000,14 @@ def test_glm54_indexer_detects_32h_prefill_fused_support(monkeypatch) -> None:
     assert seen_kwargs == [expected, expected]
 
     # Legacy b12x Caps lacking a `route` field fails closed to False even if the submodule predicate returns True.
-    from dataclasses import dataclass
-    from b12x.attention import dsa_indexer
-
-    @dataclass(frozen=True)
-    class _LegacyCaps:
-        device: object
-        num_q_heads: int
-        max_q_rows: int
-        max_page_table_width: int
-        topk: int
-        page_size: int
-        output_index_space: str
-        mode: str
-
     monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(supports_fp8_prefill_fused=_probe_true))
-    monkeypatch.setattr(dsa_indexer, "Caps", _LegacyCaps)
+    monkeypatch.setattr(dsa_indexer, "Caps", _LegacyDsaIndexerCaps)
     assert _supports_32h_prefill_fused() is False
 
 
 def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> None:
+    from b12x.attention import dsa_indexer
+
     from hyperflare_recipes.recipes.glm54 import indexer as glm54_indexer
 
     rows = 4096
@@ -1027,6 +1035,7 @@ def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> N
         def functional(self, **_kwargs):
             return self
 
+    monkeypatch.setattr(dsa_indexer, "Caps", _RouteDsaIndexerCaps)
     monkeypatch.setattr(glm54_indexer.sm103, "is_sm103", lambda _dev: False)
     monkeypatch.setattr(glm54_indexer, "prepare_projection", lambda *_a, **_kw: _FakeProjection())
     monkeypatch.setattr(glm54_indexer, "UnquantizedProjection", lambda *_a, **_kw: _FakeProjection())
@@ -1107,21 +1116,7 @@ def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> N
     assert all(sel.active_width is fallback._active_width for sel in fallback.selectors)
 
     # Legacy Caps without a `route` field must construct cleanly in both prefill fallback and decode modes.
-    from dataclasses import dataclass
-    from b12x.attention import dsa_indexer
-
-    @dataclass(frozen=True)
-    class _LegacyCaps:
-        device: object
-        num_q_heads: int
-        max_q_rows: int
-        max_page_table_width: int
-        topk: int
-        page_size: int
-        output_index_space: str
-        mode: str
-
-    monkeypatch.setattr(dsa_indexer, "Caps", _LegacyCaps)
+    monkeypatch.setattr(dsa_indexer, "Caps", _LegacyDsaIndexerCaps)
     monkeypatch.setattr(
         glm54_indexer,
         "_supports_32h_prefill_fused",
@@ -1148,7 +1143,7 @@ def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> N
     )
     assert len(legacy_prefill.selectors) == 8
     assert legacy_prefill._use_prefill_fused is False
-    assert all(isinstance(sel.caps, _LegacyCaps) for sel in legacy_prefill.selectors)
+    assert all(isinstance(sel.caps, _LegacyDsaIndexerCaps) for sel in legacy_prefill.selectors)
 
     decode_rows = 4
     decode_src = torch.empty((decode_rows, glm54_indexer.INDEX_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
@@ -1172,7 +1167,7 @@ def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> N
     assert legacy_decode._use_prefill_fused is False
     assert legacy_decode._use_active_width is False
     assert legacy_decode._active_width is None
-    assert isinstance(legacy_decode.selectors[0].caps, _LegacyCaps)
+    assert isinstance(legacy_decode.selectors[0].caps, _LegacyDsaIndexerCaps)
 
 
 def test_indexer_benchmark_inputs_updates_active_width_per_trial() -> None:
