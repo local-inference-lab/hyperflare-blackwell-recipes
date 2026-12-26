@@ -6,15 +6,17 @@
 Tokens are interleaved across tensor-parallel ranks with GROUP=1: global position ``t``
 belongs to rank ``t % W`` at local index ``t // W``. Each rank stores ``PAGE_TOKENS = 64``
 local records per physical KV/index page, so one shared logical page covers ``64 * W``
-global positions across the rank group (128 tokens at TP2, 256 at TP4).
+global positions across the rank group (128 tokens at TP2, 256 at TP4, 512 at TP8).
 
 During Sparse MQA and MTP attention, every rank scores its local index cache, sanitizes
 its top-2048 float32 scores (4 bytes/candidate), all-gathers scores across ranks (skipping
 the exchange completely via a device gate when all rows have ``global_pos < topk``),
-merges the exact global top-2048 via a deterministic total-order bitonic split, and
-filters/compacts the local indices it owns. Queries are all-gathered across head shards,
-attended locally with ``output_lse`` (base e), and combined back to each rank's head shard
-via ``PreparedLseReduceScatter``.
+finds its exact owned prefix in the global top-2048 under the deterministic total order
+``(score, -rank, -local_idx)`` via one local sort and a rank-local cutoff binary search,
+and writes its owned indices front-compacted in descending ``(score, -local_idx)`` order
+with ``-1`` padding. Downstream selected-position attention accepts arbitrary index order.
+Queries are all-gathered across head shards, attended locally with ``output_lse`` (base e),
+and combined back to each rank's head shard via ``PreparedLseReduceScatter``.
 """
 
 from __future__ import annotations
@@ -31,8 +33,10 @@ from .pool import PAGE_TOKENS
 
 # Rows per collective slice: bounds head-exchange and candidate-gather scratch during chunked prefill.
 SLICE_ROWS = 256
+_SUPPORTED_MERGE_WORLDS = (2, 4, 8)
 _EMPTY_KEY = tl.constexpr(-9223372036854775808)
-_LOCAL_IDX_MASK = tl.constexpr(0x3FFFFFFF)  # 30 bits -> supports >1B local tokens (2B-4B global context)
+_INVALID_ORD = tl.constexpr(-2147483648)  # INT32_MIN < ord(-FLT_MAX) - 1 = -2139095041
+_LOCAL_IDX_MASK = tl.constexpr(0x3FFFFFFF)  # 30 bits -> supports >1B local tokens (2B-8B global context)
 
 
 @dataclass(frozen=True)
@@ -86,8 +90,10 @@ class ContextShards:
 
 @triton.jit
 def _orderable(scores):
+    """Map non-NaN float32 scores to order-preserving signed int32 keys (``-0.0`` canonicalized to ``+0.0``)."""
     bits = scores.to(tl.int32, bitcast=True)
-    return tl.where(bits < 0, bits ^ 2147483647, bits)
+    ord_s = tl.where(bits < 0, bits ^ 2147483647, bits)
+    return tl.where(scores == 0.0, 0, ord_s)
 
 
 @triton.jit
@@ -138,14 +144,6 @@ def _pack_scores_kernel(
 
 
 @triton.jit
-def _score_to_key(score, rank_tag: tl.constexpr, own_idx_enc, is_valid):
-    """Build monotonic descending int64 key: ``(orderable_f32 << 32) | (rank_tag << 30) | own_idx_enc``."""
-    ord_s = _orderable(score).to(tl.int64)
-    key = (ord_s << 32) | (tl.full((), rank_tag, dtype=tl.int64) << 30) | own_idx_enc.to(tl.int64)
-    return tl.where(is_valid, key, _EMPTY_KEY)
-
-
-@triton.jit
 def _merge_owned_topk_kernel(
     gathered_scores_ptr,
     own_indices_ptr,
@@ -158,14 +156,17 @@ def _merge_owned_topk_kernel(
     out_stride,
     WORLD: tl.constexpr,
     TOPK: tl.constexpr,
+    ITERS: tl.constexpr,
     HAS_GATE: tl.constexpr,
 ):
-    """Merge ``WORLD`` rank score lists into the exact global top-``TOPK`` and compact this rank's owned indices.
+    """Select this rank's exact owned entries in the global top-``TOPK`` and write them front-compacted.
 
-    Uses a deterministic total order across all ranks: ``(orderable_f32(score), 3 - rank, -local_idx)``.
-    Because distinct ranks have distinct ``3 - rank`` tags in bits ``[31:30]``, peer indices never
-    affect cross-rank comparisons, so every rank agrees on the exact same global top-``TOPK`` partition
-    while only exchanging 4-byte float32 scores over the interconnect.
+    All ranks agree on the deterministic descending total order ``(score, -rank, -local_idx)``
+    over valid candidates (``0 <= local_idx < local_len``, non-NaN, ``score > -inf``). Each rank
+    sorts only its own ``TOPK`` candidates once, then binary-searches over ``[0, num_own_valid]``
+    for the largest prefix ``lo`` whose element ``lo - 1`` has global rank ``<= TOPK`` across all
+    ``WORLD`` ranks. Valid owned indices are written front-compacted in descending
+    ``(score, -local_idx)`` order followed by ``-1`` padding.
     """
     if HAS_GATE:
         if tl.load(gate_ptr) == 0:
@@ -177,42 +178,49 @@ def _merge_owned_topk_kernel(
     base_g = gathered_scores_ptr + row * gathered_stride
 
     own_idx = tl.load(own_indices_ptr + row * own_stride + cols).to(tl.int32)
-    own_valid = (own_idx >= 0) & (own_idx < local_len)
-    own_enc = tl.where(own_valid, _LOCAL_IDX_MASK - own_idx, 0)
+    s_own = tl.load(base_g + rank.to(tl.int64) * TOPK + cols).to(tl.float32)
+    own_valid = (own_idx >= 0) & (own_idx < local_len) & (s_own > -float("inf")) & (s_own == s_own)
+    # _LOCAL_IDX_MASK is (1 << 30) - 1, so XOR reverses valid 30-bit local_idx order without underflow.
+    own_enc = tl.where(own_valid, own_idx ^ _LOCAL_IDX_MASK, 0).to(tl.int64)
+    own_key = tl.where(own_valid, (_orderable(s_own).to(tl.int64) << 32) | own_enc, _EMPTY_KEY)
 
-    s0 = tl.load(base_g + cols).to(tl.float32)
-    s1 = tl.load(base_g + TOPK + cols).to(tl.float32)
-    is_r0 = rank == 0
-    is_r1 = rank == 1
-    v0 = (s0 > -float("inf")) & (s0 == s0) & tl.where(is_r0, own_valid, True)
-    v1 = (s1 > -float("inf")) & (s1 == s1) & tl.where(is_r1, own_valid, True)
-    k0 = tl.sort(_score_to_key(s0, 3, tl.where(is_r0, own_enc, 0), v0), descending=True)
-    k1 = tl.sort(_score_to_key(s1, 2, tl.where(is_r1, own_enc, 0), v1), descending=False)
-    top = tl.maximum(k0, k1)
+    k_own = tl.sort(own_key, descending=True)
+    ord_own_sorted = (k_own >> 32).to(tl.int32)
+    idx_own_sorted = (k_own & _LOCAL_IDX_MASK).to(tl.int32) ^ _LOCAL_IDX_MASK
+    num_own_valid = tl.sum((k_own != _EMPTY_KEY).to(tl.int32), axis=0)
 
-    if WORLD == 4:
-        s2 = tl.load(base_g + 2 * TOPK + cols).to(tl.float32)
-        s3 = tl.load(base_g + 3 * TOPK + cols).to(tl.float32)
-        is_r2 = rank == 2
-        is_r3 = rank == 3
-        v2 = (s2 > -float("inf")) & (s2 == s2) & tl.where(is_r2, own_valid, True)
-        v3 = (s3 > -float("inf")) & (s3 == s3) & tl.where(is_r3, own_valid, True)
-        k2 = tl.sort(_score_to_key(s2, 1, tl.where(is_r2, own_enc, 0), v2), descending=True)
-        k3 = tl.sort(_score_to_key(s3, 0, tl.where(is_r3, own_enc, 0), v3), descending=False)
-        top23 = tl.maximum(k2, k3)
-        top = tl.maximum(tl.sort(top, descending=True), tl.sort(top23, descending=False))
+    if WORLD == 2:
+        peer = 1 - rank
+        s_peer = tl.load(base_g + peer.to(tl.int64) * TOPK + cols).to(tl.float32)
+        peer_valid = (s_peer > -float("inf")) & (s_peer == s_peer)
+        # Sentinelize invalid peer slots to INT32_MIN so peer_valid does not stay live across ITERS.
+        ord_peer = tl.where(peer_valid, _orderable(s_peer), _INVALID_ORD)
+        peer_higher = (peer < rank).to(tl.int32)
 
-    own_tag = 3 - rank
-    valid = top != _EMPTY_KEY
-    owner_tag = ((top >> 30) & 3).to(tl.int32)
-    owned = valid & (owner_tag == own_tag)
-    local_idx = (_LOCAL_IDX_MASK - (top & _LOCAL_IDX_MASK)).to(tl.int32)
+    lo = tl.zeros((), dtype=tl.int32)
+    hi = num_own_valid
+    for _ in range(ITERS):
+        if lo < hi:
+            mid = (lo + hi + 1) >> 1
+            pivot = tl.sum(tl.where(cols == (mid - 1), ord_own_sorted, 0), axis=0)
+            if WORLD == 2:
+                # Lower ranks win cross-rank score ties: ord_peer >= pivot iff ord_peer > pivot - 1.
+                # Valid scores (> -inf) satisfy ord >= -2139095040, so pivot - 1 >= -2139095041 > _INVALID_ORD.
+                thresh = pivot - peer_higher
+                global_rank = mid + tl.sum((ord_peer > thresh).to(tl.int32), axis=0)
+            else:
+                global_rank = mid
+                for p in range(WORLD):
+                    if p != rank:
+                        s_p = tl.load(base_g + p * TOPK + cols).to(tl.float32)
+                        v_p = (s_p > -float("inf")) & (s_p == s_p)
+                        thresh = pivot - (p < rank).to(tl.int32)
+                        global_rank += tl.sum((v_p & (_orderable(s_p) > thresh)).to(tl.int32), axis=0)
+            fits = global_rank <= TOPK
+            lo = tl.where(fits, mid, lo)
+            hi = tl.where(fits, hi, mid - 1)
 
-    # Compact owned indices to the front via descending sort on validity bit.
-    compact_keys = (owned.to(tl.int64) << 32) | tl.where(owned, (_LOCAL_IDX_MASK - local_idx).to(tl.int64), 0)
-    compacted = tl.sort(compact_keys, descending=True)
-    keep = (compacted >> 32) != 0
-    out_idx = tl.where(keep, (_LOCAL_IDX_MASK - (compacted & _LOCAL_IDX_MASK)).to(tl.int32), -1)
+    out_idx = tl.where(cols < lo, idx_own_sorted, -1)
     tl.store(out_indices_ptr + row * out_stride + cols, out_idx)
 
 
@@ -250,6 +258,11 @@ def compute_merge_gate(
         _launch(_compute_merge_gate_kernel, (1,), (positions, gate), ROWS=rows, TOPK=int(topk), BLOCK=block, num_warps=4)
 
 
+def _validate_topk(topk: int) -> None:
+    if topk < 1 or (topk & (topk - 1)) != 0:
+        raise ValueError(f"Mistral 5 DCP requires a positive power-of-two topk, got {topk}")
+
+
 def prepare_pack_scores(
     indices: torch.Tensor,
     scores: torch.Tensor,
@@ -259,6 +272,7 @@ def prepare_pack_scores(
     gate: torch.Tensor | None = None,
 ):
     rows, topk = int(indices.shape[0]), int(indices.shape[1])
+    _validate_topk(topk)
     gate_arg = local_lens if gate is None else gate
     has_gate = gate is not None
     options = dict(TOPK=topk, HAS_GATE=has_gate, num_warps=4)
@@ -306,7 +320,16 @@ def pack_scores(
         assert options is not None
         launch_triton(_pack_scores_kernel, compiled, args, (rows, 1, 1), **options)
     else:
+        _validate_topk(topk)
         _launch(_pack_scores_kernel, (rows,), args, TOPK=topk, HAS_GATE=gate is not None, num_warps=4)
+
+
+def _validate_merge_args(shards: ContextShards, topk: int) -> int:
+    if shards.world not in _SUPPORTED_MERGE_WORLDS:
+        raise ValueError(f"Mistral 5 DCP merge supports world sizes 2, 4, and 8, got {shards.world}")
+    _validate_topk(topk)
+    # Range [0, topk] has topk + 1 outcomes; bit_length() == ceil(log2(topk + 1)) guarantees lo == hi.
+    return topk.bit_length()
 
 
 def prepare_merge_owned_topk(
@@ -318,13 +341,18 @@ def prepare_merge_owned_topk(
     *,
     gate: torch.Tensor | None = None,
 ):
-    if shards.world not in (2, 4):
-        raise ValueError(f"Mistral 5 DCP merge supports world sizes 2 and 4, got {shards.world}")
-    assert shards.index is not None
     rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
-    num_warps = 8 if shards.world == 2 else 16
+    iters = _validate_merge_args(shards, topk)
+    assert shards.index is not None
+    num_warps = 8
     gate_arg = local_lens if gate is None else gate
-    options = dict(WORLD=shards.world, TOPK=topk, HAS_GATE=gate is not None, num_warps=num_warps)
+    options = dict(
+        WORLD=shards.world,
+        TOPK=topk,
+        ITERS=iters,
+        HAS_GATE=gate is not None,
+        num_warps=num_warps,
+    )
     compiled = prepare_triton(
         _merge_owned_topk_kernel,
         (
@@ -355,11 +383,10 @@ def merge_owned_topk(
     compiled=None,
     options: dict | None = None,
 ) -> None:
-    if shards.world not in (2, 4):
-        raise ValueError(f"Mistral 5 DCP merge supports world sizes 2 and 4, got {shards.world}")
-    assert shards.index is not None
     rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
-    num_warps = 8 if shards.world == 2 else 16
+    if compiled is None:
+        iters = _validate_merge_args(shards, topk)
+    assert shards.index is not None
     gate_arg = local_lens if gate is None else gate
     args = (
         gathered_scores,
@@ -382,8 +409,9 @@ def merge_owned_topk(
             args,
             WORLD=shards.world,
             TOPK=topk,
+            ITERS=iters,
             HAS_GATE=gate is not None,
-            num_warps=num_warps,
+            num_warps=8,
         )
 
 

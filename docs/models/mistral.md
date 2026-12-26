@@ -149,7 +149,7 @@
   live-verified on single-GPU SM120 TP1 (`nemochonk-nano`) and verified at
   Layer-2 SM120 CUDA on both TP1 and TP2 (`vocabulary_parallel`, DCP `world=2`,
   and `stream_overlap`); TP > 1 live `flare run` serving remains unverified.
-- **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
+- **Decode Context Parallelism (DCP):** On TP2/TP4/TP8 (`--no-context-parallel` to
   disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
   (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
   4-byte float32 scores only (2× lower collective volume than 8-byte keys) with
