@@ -10,6 +10,7 @@ import os
 import pytest
 import torch
 
+from hyperflare_recipes.components.mixed_batch import combine_mixed_metadata, mixed_token_capacity
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.window_attention import PreparedWindowAttention, commit_circular_kv
@@ -17,7 +18,11 @@ from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.compilation import compile_forward
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
-from hyperflare_recipes.recipes.gemma4.config import PAGE_TOKENS
+from hyperflare_recipes.recipes.gemma4.attention import PreparedAttention, attention_descales
+from hyperflare_recipes.recipes.gemma4.config import PAGE_TOKENS, ModelConfig
+from hyperflare_recipes.recipes.gemma4.decoder import PreparedDecoder
+from hyperflare_recipes.recipes.gemma4.pool import ContinuationPool
+from tests.recipes.test_gemma4 import _e2b_raw
 
 CUDA = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned GPU")
 
@@ -39,6 +44,276 @@ def _ref_sliding_unit_scale(q, k_full, v_full, positions, window):
             logits = q[i, h].float() @ ks[:, g].T  # unit attention scaling (1.0)
             out[i, h] = logits.softmax(-1) @ vs[:, g]
     return out
+
+
+def _pack_rows(starts, lengths, states, width, *, capacity=None):
+    device = torch.device("cuda:0")
+    batch = len(starts)
+    return Metadata.pack(
+        torch.tensor(starts, dtype=torch.int64, device=device),
+        torch.tensor(lengths, dtype=torch.int32, device=device),
+        torch.tensor(states, dtype=torch.int64, device=device),
+        torch.zeros((batch, 8), dtype=torch.int32, device=device),
+        torch.zeros((batch, width), dtype=torch.int64, device=device),
+        torch.tensor([batch], dtype=torch.int32, device=device),
+        token_capacity=batch * width if capacity is None else capacity,
+        sample_count=batch,
+        max_query_tokens=width,
+    )
+
+
+def _assert_sliding_output(actual, query, history, candidates, metadata):
+    """Unroll each ring in absolute position order, independent of the staging page table."""
+    window = history[0].shape[1]
+    starts = metadata.starts.tolist()
+    states = metadata.state_rows.tolist()
+    offsets = metadata.query_start_loc.tolist()
+    for row, (start, state) in enumerate(zip(starts, states, strict=True)):
+        begin, end = offsets[row : row + 2]
+        if begin == end:
+            continue
+        prefix = torch.arange(max(0, start - window), start, device=query.device) % window
+        key, value = (
+            torch.cat((ring[state].float()[prefix], current[begin:end].float()))
+            for ring, current in zip(history, candidates, strict=True)
+        )
+        positions = range(prefix.numel(), prefix.numel() + end - begin)
+        ref = _ref_sliding_unit_scale(query[begin:end], key, value, positions, window)
+        atol, rtol = (0.01, 0.01) if history[0].dtype == torch.bfloat16 else (0.02, 0.03)
+        torch.testing.assert_close(actual[begin:end].float(), ref, atol=atol, rtol=rtol)
+    assert not actual[offsets[-1] :].any()
+
+
+def _replay_sliding_pair(cases, kv_dtype, *, window=512):
+    """Run a donor and its shared consumer on changing request layouts in one capture."""
+    final, committed = cases[-1]
+    width = final.mixed_decode_width
+    mode = "prefill" if width is None else "extend"
+    device = final.starts.device
+    tokens, batch = final.token_ids.numel(), final.lengths.numel()
+    metadata = Metadata.allocate(
+        tokens, batch, 8, device, max_query_tokens=final.max_query_tokens, mixed_decode_width=width
+    )
+    sliding_counts = torch.empty_like(metadata.lengths) if width is not None and width > 1 else None
+    heads, groups, dim = 4, 2, 256
+    raw = _e2b_raw()
+    raw["text_config"].update(
+        hidden_size=heads * dim,
+        num_attention_heads=heads,
+        num_key_value_heads=groups,
+        num_hidden_layers=4,
+        num_kv_shared_layers=2,
+        layer_types=["sliding_attention", "full_attention"] * 2,
+        sliding_window=window,
+    )
+    config = ModelConfig.from_dict(raw)
+    pool = ContinuationPool.for_model(config, batch + 1, 1, device, kv_dtype=kv_dtype)
+    history = pool.attention(0, config)
+    initial = tuple(
+        torch.randn(ring.shape, device=device) * scale for ring, scale in zip(history, (0.1, 0.2), strict=True)
+    )
+    starts, states = final.starts.tolist(), final.state_rows.tolist()
+    offsets = final.query_start_loc.tolist()
+    for row, count in enumerate(committed):
+        if count and count < offsets[row + 1] - offsets[row]:
+            # The oldest visible entry at follow-up decode aliases the second rejected candidate.
+            slot = (starts[row] + count + 1) % window
+            initial[0][states[row], slot, :, 0] = 12
+            initial[1][states[row], slot] = 2
+    initial = tuple(t.to(kv_dtype) for t in initial)
+
+    # Signed unit inputs make RMS normalization exact at BF16 precision. Rotate Q by
+    # half a head so that the queries are not copies of the keys they attend to.
+    source = torch.randint(2, (tokens, config.hidden), device=device).bfloat16().mul_(2).sub_(1)
+    identity = torch.eye(config.hidden, device=device).bfloat16()
+    weights = dict(
+        q_norm=torch.full((dim,), 0.25, dtype=source.dtype, device=device),
+        k_norm=torch.full((dim,), 0.1, dtype=source.dtype, device=device),
+        q_proj=identity.roll(dim // 2, 0),
+        k_proj=identity[: groups * dim],
+        v_proj=identity[groups * dim :],
+        o_proj=identity,
+    )
+    cos = torch.ones((tokens, dim), device=device, dtype=source.dtype)
+    sin = torch.zeros_like(cos)
+    unit, descale, _ = attention_descales(config, device)
+    outputs = (torch.empty_like(source), torch.empty_like(source))
+    query = source.roll(dim // 2, 1).view(tokens, heads, dim) * weights["q_norm"]
+    key, value = source.view(tokens, heads, dim).split(groups, dim=1)
+    candidates = ((key * weights["k_norm"]).to(kv_dtype), value.to(kv_dtype))
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint=f"gemma4-{mode}-{kv_dtype}", workload_schema="gemma4", numerical_policy="default"
+    ) as session:
+        session.register_scratch(arena)
+        examples = {}
+        donor, consumer = (
+            PreparedAttention(
+                layer,
+                weights,
+                config,
+                source,
+                metadata,
+                pool,
+                mode=mode,
+                session=session,
+                name=f"layer{layer}",
+                workspace=arena,
+                examples=examples,
+                cache_metadata=None,
+                unit_scale=unit,
+                k_descale=descale,
+            )
+            for layer in (0, 2)
+        )
+        assert consumer.staging is None
+        if width is not None:
+            pages = 67 if width == 1 else 21
+            assert donor.staging.page_shapes == ((pages, PAGE_TOKENS, groups, dim),) * 2
+            assert donor.attention.tuning_page_count == consumer.attention.tuning_page_count == pages
+        session.tune()
+        examples.clear()
+        arena.release_preparation()
+
+        def forward():
+            shared = []
+            deferred = [] if sliding_counts is not None else None
+            args = dict(metadata=metadata, cache_metadata=None, sliding_donor=shared, deferred_sliding=deferred)
+            outputs[0].copy_(donor(source, cos, sin, **args))
+            outputs[1].copy_(consumer(-source, cos, sin, **args))
+            if deferred is not None:
+                assert len(deferred) == 1
+                PreparedDecoder.commit_sliding(deferred, metadata, sliding_counts)
+
+        def reset(case, accepted):
+            for name in ("starts", "state_rows", "lengths", "query_start_loc"):
+                getattr(metadata, name).copy_(getattr(case, name))
+            if width is not None:
+                metadata.mixed_prompt_row.copy_(case.mixed_prompt_row)
+            if sliding_counts is not None:
+                sliding_counts.copy_(torch.tensor(accepted, device=device, dtype=torch.int32))
+            for ring, seed in zip(history, initial, strict=True):
+                ring.copy_(seed)
+            for output in outputs:
+                output.fill_(float("nan"))
+
+        reset(*cases[0])
+        compiled = compile_forward(forward)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        try:
+            for case, accepted in cases:
+                reset(case, accepted)
+                torch.cuda.synchronize()
+                before = torch.cuda.memory_stats()["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+                for output, q in zip(outputs, (query, -query), strict=True):
+                    _assert_sliding_output(output.view_as(q), q, initial, candidates, case)
+
+                expected = tuple(seed.clone() for seed in initial)
+                offsets = case.query_start_loc.tolist()
+                states = case.state_rows.tolist()
+                for ring, ref, current in zip(history, expected, candidates, strict=True):
+                    for row, count in enumerate(accepted):
+                        keep = min(count, window)
+                        slots = (case.starts[row] + torch.arange(count - keep, count, device=device)) % window
+                        end = offsets[row] + count
+                        ref[states[row]].view(torch.uint8)[slots] = current[end - keep : end].view(torch.uint8)
+                    # Rejected candidates must leave even the oldest visible history byte intact.
+                    assert torch.equal(ring.view(torch.uint8), ref.view(torch.uint8))
+        finally:
+            graph.reset()
+    return history, expected
+
+
+@CUDA
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])
+@torch.no_grad()
+def test_packed_sliding_prefill_multi_request_wraparound_and_inactive_parity(kv_dtype):
+    torch.manual_seed(707)
+    lengths = [128, 91, 113, 0]
+    metadata = _pack_rows([691, 479, 0, 539], lengths, [3, 1, 4, 2], 128, capacity=384)
+    _replay_sliding_pair([(metadata, lengths)], kv_dtype)
+
+
+def _mixed_sliding_cases(width, prefill):
+    device = torch.device("cuda:0")
+    starts = [1023, 447, 715, 641] if width == 4 else [2047, 1022, 1040, 0]
+    states = [3, 1, 4, 2]
+    cases = []
+    for role in (0, 2, 3, -1, 1):
+        row = max(0, role)
+        length = 0 if role < 0 else (prefill if role == 0 else 223)
+        prompt = _pack_rows([starts[row]], [length], [states[row]], prefill)
+        lengths = [width] * 4
+        accepted = [2, 4, 1, 3] if width == 4 else [1] * 4
+        if length:
+            lengths[row] = 0
+            accepted[row] = length
+        if role == 1:
+            lengths[3] = accepted[3] = 0
+        decode = _pack_rows(starts, lengths, states, width)
+        combined, _ = combine_mixed_metadata(
+            prompt, decode, prompt_row=torch.tensor([row], device=device),
+            tokens=mixed_token_capacity(4, width, prefill), width=width,
+            live_rows=torch.tensor([3 if role == 1 else 4], dtype=torch.int32, device=device),
+        )
+        cases.append((combined, accepted))
+    return cases
+
+
+@CUDA
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])
+@torch.no_grad()
+def test_mixed_extend_sliding_inline_commit_prompt_rotation_and_decode_only(kv_dtype):
+    torch.manual_seed(809)
+    _replay_sliding_pair(_mixed_sliding_cases(1, 4096), kv_dtype, window=1024)
+
+
+@CUDA
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])
+@torch.no_grad()
+def test_mixed_extend_sliding_deferred_commit_rollback_and_followup_decode_parity(kv_dtype):
+    torch.manual_seed(808)
+    device = torch.device("cuda:0")
+    batch = 4
+    cases = _mixed_sliding_cases(4, 256)
+    assert cases[-1][0].query_start_loc.tolist() == [0, 4, 227, 231, 231]
+    history, expected = _replay_sliding_pair(cases, kv_dtype)
+
+    # Aim the first and third requests at the oldest entry that survived rejection.
+    followup = _pack_rows([1025, 670, 716, 641], [1, 1, 1, 0], [3, 1, 4, 2], 1)
+    query = torch.zeros((batch, 4, 256), dtype=torch.bfloat16, device=device)
+    query[:, :, 0] = 1
+    key = (torch.randn(batch, 2, 256, device=device) * 0.1).bfloat16()
+    value = (torch.randn(batch, 2, 256, device=device) * 0.2).bfloat16()
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint=f"gemma4-followup-{kv_dtype}", workload_schema="gemma4", numerical_policy="default"
+    ) as session:
+        session.register_scratch(arena)
+        attention = PreparedWindowAttention(
+            query,
+            key,
+            value,
+            *history,
+            followup,
+            torch.empty_like(query),
+            softmax_scale=1.0,
+            session=session,
+            workspace=arena,
+            name="followup",
+        ).functional(session=session)
+        session.tune()
+        arena.release_preparation()
+        actual = attention(query, key, value, followup)
+        torch.cuda.synchronize()
+    _assert_sliding_output(actual, query, expected, (key, value), followup)
+    assert (actual[[0, 2]] > 1.9).all()
 
 
 @CUDA

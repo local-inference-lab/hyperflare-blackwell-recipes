@@ -18,6 +18,7 @@ from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from hyperflare_recipes.recipes import resolve
 from hyperflare_recipes.recipes.gemma4.attention import (
+    _mixed_staged_pages,
     apply_rotary_pos_emb,
     attention_descales,
     rms_norm,
@@ -1201,19 +1202,237 @@ def test_rank_costs_match_circular_pool_for_all_variants_and_tp():
             assert costs.page_bytes == page_bytes(config, shard), f"{alias} TP{ws}"
 
 
-@pytest.mark.parametrize("flag", ["packed_prefill", "mixed_prefill"])
-def test_gemma4_parameters_reject_packed_and_mixed_prefill_with_usage_error(flag):
-    from ignition.parameters import ParameterContext, UsageError
+@pytest.mark.parametrize(
+    "flags", [("--packed-prefill",), ("--mixed-prefill",), ("--packed-prefill", "--mixed-prefill")]
+)
+@pytest.mark.parametrize("mtp", [False, True])
+def test_gemma4_prefill_plan_and_preparation_catalog(flags, mtp, tmp_path):
+    from ignition.cli import parse_args, preparation
+    from ignition.parameters import ParameterContext
+    from ignition.preparation.bootstrap import common_preparation_kwargs
 
-    model = resolve("gemma-4-31b-nvfp4")
-    group = replace(getattr(model.recipe.parameters, flag), enabled=True)
-    params = replace(model.recipe.parameters, **{flag: group})
-    context = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)
-    with pytest.raises(UsageError, match="circular sliding-window KV does not support"):
-        params.validate(context)
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.gemma4.bootstrap import PreparationConfig
+
+    alias = "gemma-4-31b-nvfp4"
+    model = resolve(alias)
+    spec = ["--mtp-draft-tokens", "3", "--speculative-token-capacity", "16"] if mtp else ["--no-mtp"]
+    args = parse_args(["export", alias, "--gpus", "0", "--max-concurrency", "4", *spec, *flags], recipes=recipes())
+    params = preparation.resolve_parameters(model, args)
+    params.validate(ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint, root=params))
     gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
-    with pytest.raises(UsageError, match="circular sliding-window KV does not support"):
-        planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+    plan = planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+    assert plan.fits
+    config = PreparationConfig(
+        **common_preparation_kwargs(plan, kernel_cache=None, retain_graphs=False),
+        draft_checkpoint=tmp_path if mtp else None,
+    )
+    packed = "--packed-prefill" in flags
+    mixed = "--mixed-prefill" in flags
+    assert config.packed_prefill_shapes == (((4, 128, 512),) if packed else ())
+    assert config.mixed_shapes == plan.mixed_shapes
+    assert any(w == 1 for _, _, w, _ in config.mixed_shapes) == mixed
+    assert any(enabled and w == 4 for enabled, _, w, _ in config.mixed_shapes) == (mtp and mixed)
+    assert config.token_capacity == config.prefill_chunk_size + (3 if mixed else 0)
+    assert config.mixed_max_samples == ((17 if mtp else 5) if mixed else 0)
+    for _, batch, width, prefill in config.mixed_shapes:
+        tokens = prefill + (batch - 1) * width
+        assert tokens <= config.token_capacity
+        if width > 1:
+            assert tokens <= config.all_reduce_tokens
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_gemma4_mixed_staged_pages_follow_prompt_row(dtype):
+    config = ModelConfig.from_dict(_dense_31b_raw())
+    prompt_row = torch.zeros((), dtype=dtype)
+    pages_for = torch.compile(_mixed_staged_pages, backend="eager", fullgraph=True, dynamic=False)
+    for row in range(4):
+        prompt_row.fill_(row)
+        pages = pages_for(prompt_row, 4, 40, 9)
+        assert pages.shape == (4, 40) and pages.dtype == torch.int32 and pages.is_contiguous()
+        torch.testing.assert_close(pages[row], torch.arange(40, dtype=torch.int32))
+        decode = pages[torch.arange(4) != row]
+        torch.testing.assert_close(decode[:, :9], torch.arange(40, 67, dtype=torch.int32).view(3, 9))
+        assert (decode[:, 9:] == decode[:, 8:9]).all()
+        slots = pages.unique().numel() * PAGE_TOKENS
+        assert slots * config.layer_kv_heads(0) * config.layer_head_dim(0) * 2 * 2 == 134 << 20
+
+
+@pytest.fixture
+def sliding_decoder_weights(monkeypatch):
+    """Run the decoder's metadata, layer and sampling paths with CPU embedding and head operations."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.gemma4 import decoder
+
+    raw = _e2b_raw()
+    raw["text_config"].update(hidden_size=4, vocab_size=64, hidden_size_per_layer_input=0)
+    config = ModelConfig.from_dict(raw)
+    embedding = torch.arange(256, dtype=torch.bfloat16).reshape(64, 4)
+    monkeypatch.setattr(
+        decoder, "PreparedEmbedding", Mock(return_value=Mock(side_effect=lambda **kw: embedding[kw["token_ids"]]))
+    )
+    monkeypatch.setattr(
+        decoder, "PreparedVocabularyProjection", Mock(return_value=Mock(side_effect=lambda x: x @ embedding.T))
+    )
+    return SimpleNamespace(
+        config=config,
+        shard=TensorParallelShard(0, 1),
+        embedding=embedding,
+        head=embedding,
+        norm=torch.ones(config.hidden),
+        ple=None,
+        layers=(),
+    )
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode", "verify", "extend"])
+@pytest.mark.parametrize("defer", [None, False, True])
+def test_gemma4_decoder_sliding_commit_modes(sliding_decoder_weights, mode, defer):
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.gemma4.decoder import PreparedDecoder, Scratch
+
+    weights = sliding_decoder_weights
+    metadata = Metadata.allocate(4, 2, 1, "cpu")
+    scratch = Scratch.allocate(4, 2, weights.config, device="cpu", examples={})
+    options = dict(mode=mode, session=None, name="target", workspace=None, examples={})
+    if defer is not None:
+        options["defer_sliding"] = defer
+    if defer and mode in ("prefill", "decode"):
+        with pytest.raises(ValueError, match="deferred circular sliding KV commits require verify or extend mode"):
+            PreparedDecoder(weights, scratch, metadata, None, **options)
+        return
+    if defer is False and mode == "verify":
+        with pytest.raises(ValueError, match="verify mode requires deferred circular sliding KV commits"):
+            PreparedDecoder(weights, scratch, metadata, None, **options)
+        return
+    decoder = PreparedDecoder(weights, scratch, metadata, None, **options)
+    _, _, deferred, _ = decoder(metadata)
+    assert (deferred is not None) == (mode == "verify" if defer is None else defer)
+
+
+@pytest.mark.parametrize(
+    "prompt_row,prompt_length,emitted,expected",
+    [
+        (0, 7, [0, 2, 4, 0], [7, 2, 4, 0]),
+        (1, 7, [2, 0, 1, 0], [2, 7, 1, 0]),
+        (2, 7, [2, 1, 0, 4], [2, 1, 7, 4]),
+        (3, 7, [1, 3, 2, 0], [1, 3, 2, 7]),
+        (-1, 0, [2, 4, 1, 0], [2, 4, 1, 0]),
+        (0, 7, [0, 0, 0, 0], [7, 0, 0, 0]),
+    ],
+)
+def test_gemma4_mixed_round_sliding_commits(
+    monkeypatch, sliding_decoder_weights, prompt_row, prompt_length, emitted, expected
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ignition.components.sampling import RUNNING, DeviceRequestState
+
+    from hyperflare_recipes.components import paged_batch
+    from hyperflare_recipes.components.mixed_batch import mixed_token_capacity
+    from hyperflare_recipes.recipes.gemma4 import decoder, speculative
+
+    batch, width, prefill = 4, 4, 8
+    tokens = mixed_token_capacity(batch, width, prefill)
+    inputs = paged_batch.BatchInputs.allocate(tokens, 8, "cpu", capacity=batch, mixed=True)
+    requests = DeviceRequestState.allocate("cpu", vocab_size=64, capacity=batch)
+    starts = torch.tensor([511, 699, 128, 519])
+    requests.consumed_tokens.copy_(starts)
+    requests.status.fill_(RUNNING)
+    requests.pending_token.fill_(5)
+    lengths = torch.tensor([width if n else 0 for n in emitted], dtype=torch.int32)
+    if prompt_row >= 0:
+        lengths[prompt_row] = prompt_length
+        requests.pending_token[prompt_row] = -1
+    inputs.prefill_row.fill_(prompt_row)
+    inputs.row_slot_ids.copy_(torch.where(lengths > 0, torch.arange(batch), -1))
+    inputs.row_generations.copy_(requests.generation)
+    inputs.query_lengths.copy_(lengths)
+    inputs.live_rows.fill_(int((lengths > 0).sum()))
+    inputs.request_state_rows[:, 0] = torch.tensor([3, 1, 4, 2])
+    inputs.page_tables.copy_(torch.arange(32).view(batch, 8))
+    inputs.token_ids.fill_(7)
+
+    def gather(slots, generations, live_rows):
+        safe = slots.clamp_min(0).long()
+        active = (slots >= 0) & (torch.arange(slots.numel()) < live_rows) & (requests.status[safe] == RUNNING)
+        return requests.pending_token[safe], requests.consumed_tokens[safe], None, active
+
+    # Keep role validation and packing on the same path as the prepared round.
+    token_state = Mock()
+    token_state.gather.side_effect = gather
+    monkeypatch.setattr(paged_batch, "PreparedTokenState", Mock(return_value=token_state))
+    monkeypatch.setattr(speculative, "PreparedAssistant", Mock())
+    pool = SimpleNamespace(
+        backing=torch.zeros(1),
+        memory_capacity=torch.tensor([5, 32]),
+        last_hidden=torch.zeros(5, 4, dtype=torch.bfloat16),
+    )
+    owner = SimpleNamespace(
+        weights=sliding_decoder_weights,
+        inputs=inputs,
+        requests=requests,
+        pool=pool,
+        collectives=dict(runtime=None, coordinator=None),
+        session=None,
+        workspace=None,
+        examples={},
+        completion=Mock(),
+        frame=None,
+        sequence=None,
+        rng=None,
+        offset=torch.zeros_like(starts),
+        generation=torch.zeros_like(starts),
+    )
+    step = speculative.PreparedMixedRound(
+        owner, batch, width, prefill, "mixed", prompt_completion=None, decode_completion=None
+    )
+    assert step.metadata.max_query_tokens == prefill and step.metadata.mixed_decode_width == width
+    torch.testing.assert_close(step.metadata.mixed_prompt_row, torch.tensor(0, dtype=torch.int64))
+    step.validation.functional(session=None)
+    step.mixed_batch.functional()
+    history = torch.full((batch + 1, 512), -1, dtype=torch.long)
+
+    class PositionLayer:
+        is_sliding = True
+
+        def __call__(self, hidden, *args, metadata, deferred_sliding, **kwargs):
+            positions = metadata.positions[:, None, None]
+            deferred_sliding.append((history, history, positions, positions))
+            return hidden
+
+    step.decoder.layers.append(PositionLayer())
+    counts = torch.tensor(emitted, dtype=torch.int32)
+    target = SimpleNamespace(layout={}, run=lambda out, *a, **kw: out.update(probabilities=None, valid=None))
+    verify = SimpleNamespace(layout={}, run=Mock())
+    commit = Mock(return_value=SimpleNamespace(emitted_count=counts))
+    step.operations = target, (), verify, commit, Mock()
+
+    def store(key, value, hk, hv, metadata, accepted):
+        assert commit.called
+        assert accepted.dtype == torch.int32 and accepted.tolist() == expected
+        assert metadata.lengths.tolist() == lengths.tolist()
+        assert metadata.mixed_decode_width == width and metadata.max_query_tokens == prefill
+        torch.testing.assert_close(metadata.mixed_prompt_row, torch.tensor(max(prompt_row, 0)))
+        for row, count in enumerate(accepted.tolist()):
+            begin = int(metadata.query_start_loc[row])
+            slots = (metadata.starts[row] + torch.arange(count)) % 512
+            hk[metadata.state_rows[row], slots] = key[begin : begin + count, 0, 0]
+
+    monkeypatch.setattr(decoder, "commit_circular_kv", store)
+    step()
+    reference = torch.full_like(history, -1)
+    for row, count in enumerate(expected):
+        positions = starts[row] + torch.arange(count)
+        reference[inputs.request_state_rows[row, 0], positions % 512] = positions
+    assert torch.equal(history, reference)
+    assert counts.tolist() == emitted
+    assert pool.last_hidden.any(1).tolist() == (reference >= 0).any(1).tolist()
 
 
 def test_gemma4_parameters_validate_allows_none_mixed_prefill():

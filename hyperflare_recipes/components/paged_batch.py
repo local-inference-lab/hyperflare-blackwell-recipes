@@ -622,6 +622,8 @@ class Metadata:
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
     steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
+    mixed_prompt_row: torch.Tensor | None = None
+    mixed_decode_width: int | None = None
 
     @classmethod
     def allocate(
@@ -634,11 +636,14 @@ class Metadata:
         samples=None,
         buffers=None,
         max_query_tokens=None,
+        mixed_decode_width=None,
         steering=False,
     ):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
             raise ValueError("per-request query capacity must be a positive integer")
+        if mixed_decode_width is not None and (type(mixed_decode_width) is not int or mixed_decode_width < 1):
+            raise ValueError("mixed decode width must be a positive integer")
 
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device) if buffers is None else buffers.zeros(shape, dtype)
@@ -659,6 +664,8 @@ class Metadata:
             zeros(2),
             query_capacity,
             steering_scale=zeros((tokens, 1), torch.float32) if steering else None,
+            mixed_prompt_row=zeros((), torch.int64) if mixed_decode_width is not None else None,
+            mixed_decode_width=mixed_decode_width,
         )
 
     def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None):

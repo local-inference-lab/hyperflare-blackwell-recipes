@@ -298,7 +298,7 @@ def staged_image_sliding_spans(
 
 class PreparedDecoder:
     sample: bool = True
-    mode: str = "prefill"
+    defer_sliding: bool = False
 
     def __init__(
         self,
@@ -318,9 +318,15 @@ class PreparedDecoder:
         scoring=None,
         sample: bool = True,
         vision=None,
+        defer_sliding: bool | None = None,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
+        self.defer_sliding = mode == "verify" if defer_sliding is None else bool(defer_sliding)
+        if self.defer_sliding and mode not in ("verify", "extend"):
+            raise ValueError("deferred circular sliding KV commits require verify or extend mode")
+        if mode == "verify" and not self.defer_sliding:
+            raise ValueError("verify mode requires deferred circular sliding KV commits")
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
@@ -495,7 +501,7 @@ class PreparedDecoder:
             ple_inputs = (ple_proj + ple_tok) * self.ple_combine_scale
 
         sliding_donor = []
-        deferred_sliding = [] if self.mode == "verify" else None
+        deferred_sliding = [] if self.defer_sliding else None
         for index, layer in enumerate(self.layers):
             cos, sin = (sliding_cos, sliding_sin) if layer.is_sliding else (full_cos, full_sin)
             ple_layer = None if ple_inputs is None else ple_inputs[:, index, :]

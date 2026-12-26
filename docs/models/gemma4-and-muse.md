@@ -45,8 +45,13 @@
   reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
   (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
   `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
-  `--packed-prefill` and `--mixed-prefill` are rejected with circular
-  sliding-window KV; `--native-dense-activations` remains available.
+  `--packed-prefill` batches short text prompts. `--mixed-prefill` combines
+  one text prompt with decode or Assistant verification. Each request stages
+  its own sliding window. Verification commits the entire prompt and only
+  the accepted input prefix for each decode request. Both flags are opt-in;
+  SM120 packed and mixed sliding parity and rollback tests pass, while
+  exported-core serving remains unqualified. Image prompts and
+  prompt scoring use single-request prefill.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.

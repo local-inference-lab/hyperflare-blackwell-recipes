@@ -84,6 +84,78 @@ def test_compiled_mutable_staging(heads, dim, batch):
                 torch.testing.assert_close(t.view(torch.uint8), saved.view(torch.uint8), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])
+@pytest.mark.parametrize("zero_pad", [False, True])
+@torch.no_grad()
+def test_mixed_staging_bound_and_functional_replay(dtype, zero_pad):
+    """Both regions end inside a tile, so a missing capacity mask overwrites the next region."""
+    from hyperflare_recipes.components.paged_batch import Metadata
+
+    torch.manual_seed(824)
+    device = torch.device("cuda:0")
+    rows, window, heads, dim = 4, 32, 2, 128
+    prefill, width, page_size = 48, 4, 16
+    capacity, short = 80, 48
+    pages = (capacity + (rows - 1) * short) // page_size
+    tokens = prefill + (rows - 1) * width
+    history = tuple(torch.randn(rows + 1, window, heads, dim, device=device).to(dtype) for _ in range(2))
+    values = tuple(torch.randn(tokens, heads, dim, device=device).bfloat16() for _ in range(2))
+    storage = torch.empty((2, pages + 2, page_size, heads, dim), dtype=dtype, device=device)
+    outputs = tuple(t[1:-1] for t in storage)
+    observed = tuple(torch.empty_like(t) for t in outputs)
+    m = Metadata.allocate(tokens, rows, 1, device, max_query_tokens=prefill, mixed_decode_width=width)
+    m.starts.copy_(torch.tensor([31, 0, 97, 53], device=device))
+    m.state_rows.copy_(torch.tensor([3, 1, 4, 2], device=device))
+    options = dict(short_capacity=short, zero_pad=zero_pad, session=None, name="mixed")
+    bound = PreparedWindowStaging(*history, *values, *outputs, m, **options)
+    functional = PreparedWindowStaging(*history, *values, *outputs, m, **options).functional(session=None)
+
+    def forward():
+        bound()
+        key, value = functional(*values, metadata=m)
+        observed[0].copy_(key)
+        observed[1].copy_(value)
+
+    compiled = compile_forward(forward)
+    compiled()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    try:
+        for role in (0, 1, 2, 3, -1):
+            pr = max(role, 0)
+            m.mixed_prompt_row.fill_(pr)
+            m.lengths.fill_(width)
+            if role >= 0:
+                m.lengths[pr] = prefill
+                m.lengths[(pr + 1) % rows] = 0
+            m.query_start_loc[1:].copy_(m.lengths.cumsum(0))
+            storage.view(torch.uint8).fill_(0xAB)
+            before = torch.cuda.memory_stats()["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            assert (storage.view(torch.uint8)[:, (0, -1)] == 0xAB).all()
+            order = [pr, *(r for r in range(rows) if r != pr)]
+            for ring, candidate, out, result in zip(history, values, outputs, observed, strict=True):
+                ref = torch.empty((rows, capacity, heads, dim), dtype=dtype, device=device)
+                stage_windows(ring, candidate, ref, m)
+                base = 0
+                for row in order:
+                    size = capacity if row == pr else short
+                    length = int(m.lengths[row])
+                    live = min(int(m.starts[row]), window) + length if length else 0
+                    compare = size if zero_pad else live
+                    for staged in (out, result):
+                        region = staged.flatten(0, 1)[base : base + compare]
+                        assert torch.equal(region.view(torch.uint8), ref[row, :compare].view(torch.uint8))
+                    if not zero_pad:
+                        assert (out.flatten(0, 1)[base + live : base + size].view(torch.uint8) == 0xAB).all()
+                    base += size
+    finally:
+        graph.reset()
+
+
 @pytest.mark.parametrize('failure', ['misaligned', 'stride', 'overlap', 'external_overlap', 'empty', 'dtype', 'grid_y'])
 def test_reject_unsupported_staging_views(failure):
     history, values, outputs, m, storage = _fixture(8, 128, 1)
@@ -337,6 +409,7 @@ def test_window_stage_zero_spills_and_mutated_tensors():
                         ov.stride(0), ov.stride(1), ov.stride(2),
                         hk.shape[0], key.shape[0],
                         capacity, window, 0, heads, dim, dim_block, block_p, hist_fp8, zero_pad, out_fp8,
+                        None, 1, 0,
                     )
                     grid = ((capacity + block_p - 1) // block_p, rows * heads, 2)
                     compiled = _window_stage_kernel[grid](*args, num_warps=num_warps)
@@ -360,32 +433,39 @@ class _StagingAOTRunner:
         return self.staging(self.key, self.value, metadata=self.metadata)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 @torch.no_grad()
-def test_window_staging_tp_aot_guards_match_across_ranks():
+def test_window_staging_tp_aot_guards_match_across_ranks(mixed):
     """Functional PreparedWindowStaging compiled via aot_compile shares guards across distinct TP ranks."""
     from tests.components._triton_test_support import compile_and_check_aot_guards
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     rows, window, page_tokens, local_heads, dim, block = 4, 2048, 128, 4, 128, 8
+    max_query = 256 if mixed else block
     pages_per_row = (window + block + page_tokens - 1) // page_tokens
+    pages = (window + max_query + page_tokens - 1) // page_tokens + (rows - 1) * pages_per_row
 
     def build_rank(rank):
         torch.manual_seed(5500 + rank)
         hk = torch.zeros((rows + 2, window, local_heads, dim), dtype=torch.float8_e4m3fn, device=device)
         hv = torch.zeros_like(hk)
-        key = torch.randn((rows * block, local_heads, dim), dtype=torch.bfloat16, device=device)
+        key = torch.randn((max_query + (rows - 1) * block, local_heads, dim), dtype=torch.bfloat16, device=device)
         val = torch.randn_like(key)
-        ok = torch.empty((rows * pages_per_row, page_tokens, local_heads, dim), dtype=torch.float8_e4m3fn, device=device)
+        ok = torch.empty((pages, page_tokens, local_heads, dim), dtype=torch.float8_e4m3fn, device=device)
         ov = torch.empty_like(ok)
         metadata = SimpleNamespace(
             starts=torch.full((rows,), 384, dtype=torch.int64, device=device),
             state_rows=torch.arange(1, rows + 1, dtype=torch.int64, device=device),
             query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
             lengths=torch.full((rows,), block, dtype=torch.int32, device=device),
+            max_query_tokens=max_query,
+            mixed_prompt_row=torch.tensor(rank, dtype=torch.int32, device=device) if mixed else None,
+            mixed_decode_width=block if mixed else None,
         )
         staging = PreparedWindowStaging(
             hk, hv, key, val, ok, ov, metadata, zero_pad=False, session=None, name=f"stage_r{rank}",
+            short_capacity=pages_per_row * page_tokens if mixed else None,
         ).functional(session=None)
         return _StagingAOTRunner(staging, key, val, metadata)
 

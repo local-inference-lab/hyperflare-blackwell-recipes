@@ -23,10 +23,11 @@ class Query:
     first_position: int
     zero_pad: bool = True
     output_dtype: str = "float8_e4m3fn"
+    short_capacity: int | None = None
 
 
 CONTRACT = native_contract(
-    component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,), semantic_version=3
+    component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,), semantic_version=4
 )
 
 
@@ -37,6 +38,17 @@ def _load_history_u8(ptrs, mask, HIST_IS_FP8: tl.constexpr):
         raw = tl.load(ptrs, mask=mask, other=0.0).to(tl.uint8, bitcast=True)
         return tl.where(raw == 255, 127, raw)
     return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+
+
+@triton.jit
+def mixed_window_tile(PromptRow, ROWS: tl.constexpr, LONG: tl.constexpr, SHORT: tl.constexpr):
+    """Map the prompt-first grid to a request, a tile within it and a decode slot."""
+    pid = tl.program_id(0)
+    pr = tl.minimum(tl.maximum(tl.load(PromptRow), 0), ROWS - 1).to(tl.int32)
+    rem = tl.maximum(pid - LONG, 0)
+    slot = rem // SHORT
+    decode_row = tl.where(slot < pr, slot, slot + 1)
+    return tl.where(pid < LONG, pr, decode_row), tl.where(pid < LONG, pid, rem % SHORT), slot
 
 
 @triton.jit
@@ -51,26 +63,36 @@ def _window_stage_kernel(
     HEADS: tl.constexpr, DIM: tl.constexpr, DIM_BLOCK: tl.constexpr,
     BLOCK_P: tl.constexpr, HIST_IS_FP8: tl.constexpr, ZERO_PAD: tl.constexpr,
     OUT_IS_FP8: tl.constexpr = True,
+    PromptRow=None, ROWS: tl.constexpr = 1, SHORT_CAPACITY: tl.constexpr = 0,
 ):
     """Copy circular history and append candidates into linear FP8 or BF16 staged windows.
 
-    Grid is ``(cdiv(CAPACITY, BLOCK_P), rows * HEADS, 2)``, where ``program_id(2)`` selects
-    key (0) or value (1). When ``ZERO_PAD`` is False, tiles at or beyond ``live_len`` exit
-    without writing; downstream paged attention masks slots at or beyond ``live_len`` and
-    skips inactive rows.
+    Mixed batches pack the prompt tiles first, followed by one short region per decode
+    request. Uniform batches fold the request into the head axis. Without zero padding,
+    paged attention masks unwritten slots beyond each live length.
     """
-    tile_p = tl.program_id(0)
-    row_head = tl.program_id(1)
     is_value = tl.program_id(2)
-    row = row_head // HEADS
-    head = row_head % HEADS
+    if SHORT_CAPACITY:
+        long_tiles: tl.constexpr = tl.cdiv(CAPACITY, BLOCK_P)
+        short_tiles: tl.constexpr = tl.cdiv(SHORT_CAPACITY, BLOCK_P)
+        row, tile_p, slot = mixed_window_tile(PromptRow, ROWS, long_tiles, short_tiles)
+        is_prompt = tl.program_id(0) < long_tiles
+        base_tok = tl.where(is_prompt, 0, CAPACITY + slot * SHORT_CAPACITY)
+        row_cap = tl.where(is_prompt, CAPACITY, SHORT_CAPACITY)
+        head = tl.program_id(1)
+    else:
+        tile_p = tl.program_id(0)
+        row_head = tl.program_id(1)
+        row = row_head // HEADS
+        head = row_head % HEADS
+        row_cap = CAPACITY
     p0 = tile_p * BLOCK_P
 
     length = tl.load(Lengths + row)
     start = tl.load(Starts + row).to(tl.int64)
     count = tl.load(Counts + row).to(tl.int64)
     first = tl.maximum(start - WINDOW, FIRST_POS)
-    live_len = tl.where(length > 0, tl.minimum(tl.maximum(start + count - first, 0), CAPACITY), 0)
+    live_len = tl.where(length > 0, tl.minimum(tl.maximum(start + count - first, 0), row_cap), 0)
 
     if not ZERO_PAD:
         if p0 >= live_len:
@@ -78,11 +100,10 @@ def _window_stage_kernel(
 
     ps = p0 + tl.arange(0, BLOCK_P)
     cols = tl.arange(0, DIM_BLOCK)
-    p_in_cap = ps < CAPACITY
+    p_in_cap = ps < row_cap
     col_valid = cols < DIM
     tile_mask = p_in_cap[:, None] & col_valid[None, :]
 
-    row_i64 = row.to(tl.int64)
     head_i64 = head.to(tl.int64)
     if is_value == 0:
         hist_ptr, hist_sr, hist_sp, hist_sh = HK, HK_SR, HK_SP, HK_SH
@@ -93,7 +114,11 @@ def _window_stage_kernel(
         cand_ptr, cand_st, cand_sh = Value, V_ST, V_SH
         out_ptr, out_sr, out_sp, out_sh = OV, OV_SR, OV_SP, OV_SH
 
-    out_ptrs = out_ptr + row_i64 * out_sr + ps[:, None].to(tl.int64) * out_sp + head_i64 * out_sh + cols[None, :]
+    if SHORT_CAPACITY:
+        out_base = base_tok.to(tl.int64) * out_sp
+    else:
+        out_base = row.to(tl.int64) * out_sr
+    out_ptrs = out_ptr + out_base + ps[:, None].to(tl.int64) * out_sp + head_i64 * out_sh + cols[None, :]
 
     if p0 >= live_len:
         zero_dtype = tl.float8e4nv if OUT_IS_FP8 else tl.bfloat16
@@ -166,15 +191,19 @@ def _stage_config(rows: int, heads: int, capacity: int, dim: int) -> tuple[int, 
 
 def _launch_window_stage(
     history_key, history_value, key, value, output_key, output_value,
-    starts, states, offsets, lengths, counts,
-    *, rows: int, capacity: int, window: int, first_position: int, zero_pad: bool,
+    starts, states, offsets, lengths, counts, prompt_row,
+    *, rows: int, capacity: int, short_capacity: int | None, window: int, first_position: int, zero_pad: bool,
     ok_strides: tuple[int, int, int], ov_strides: tuple[int, int, int],
 ) -> None:
     heads, dim = key.shape[1], key.shape[2]
     dim_block, block_p, num_warps = _stage_config(rows, heads, capacity, dim)
     ok_sr, ok_sp, ok_sh = ok_strides
     ov_sr, ov_sp, ov_sh = ov_strides
-    grid = (triton.cdiv(capacity, block_p), rows * heads, 2)
+    tiles = triton.cdiv(capacity, block_p)
+    if short_capacity is None:
+        grid = (tiles, rows * heads, 2)
+    else:
+        grid = (tiles + (rows - 1) * triton.cdiv(short_capacity, block_p), heads, 2)
     torch.library.wrap_triton(_window_stage_kernel)[grid](
         history_key, history_value, key, value, output_key, output_value,
         starts, states, offsets, lengths, counts,
@@ -185,6 +214,7 @@ def _launch_window_stage(
         history_key.shape[0], key.shape[0],
         capacity, window, first_position, heads, dim, dim_block, block_p,
         history_key.dtype == torch.float8_e4m3fn, zero_pad, output_key.dtype == torch.float8_e4m3fn,
+        prompt_row, rows if short_capacity is not None else 1, short_capacity or 0,
         num_warps=num_warps,
     )
 
@@ -210,6 +240,14 @@ def _overlap(left, right):
     return False
 
 
+def _staging_prompt_row(metadata, device):
+    row = getattr(metadata, "mixed_prompt_row", None)
+    if (not isinstance(row, torch.Tensor) or row.ndim != 0 or row.dtype not in (torch.int32, torch.int64)
+            or row.device != device):
+        raise ValueError("mixed_prompt_row must be a scalar int32 or int64 tensor on the staging device")
+    return row
+
+
 _OPERAND_RANKS = (4, 4, 3, 3, 4, 4, 1, 1, 1, 1, 1)
 
 
@@ -217,12 +255,12 @@ class PreparedWindowStaging:
     """Gather paired history and candidates into staged FP8 or BF16 windows."""
 
     def __init__(self, history_key, history_value, key, value, output_key, output_value, metadata, *,
-                 counts=None, first_position=0, zero_pad=True, session, name):
+                 counts=None, first_position=0, zero_pad=True, short_capacity: int | None = None, session, name):
         _check_layout = paged_kv_write.check_layout
 
         m = metadata
         rows = m.starts.numel()
-        if (key.device.type != "cuda" or rows <= 0 or key.ndim != 3 or key.shape[0] <= 0 or key.shape != value.shape
+        if (rows <= 0 or key.ndim != 3 or key.shape[0] <= 0 or key.shape != value.shape
                 or key.dtype != torch.bfloat16 or value.dtype != key.dtype
                 or history_key.ndim != 4 or history_key.shape != history_value.shape
                 or history_key.shape[0] <= 0 or history_key.shape[1] <= 0
@@ -232,13 +270,33 @@ class PreparedWindowStaging:
                 or output_key.ndim != 4 or output_key.shape[2:] != key.shape[1:]
                 or output_key.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
                 or output_value.dtype != output_key.dtype
-                or output_key.shape[0] * output_key.shape[1] % rows or output_key.numel() == 0
-                or rows * key.shape[1] > 65535
+                or output_key.numel() == 0 or (rows if short_capacity is None else 1) * key.shape[1] > 65535
                 or type(first_position) is not int or first_position < 0 or type(zero_pad) is not bool):
             raise ValueError("window staging requires matching positive BF16 candidates, BF16/FP8 history and output geometry, and non-negative first_position")
-        capacity = output_key.shape[0] * output_key.shape[1] // rows
+        pages, page_tokens = output_key.shape[:2]
+        slots = pages * page_tokens
         self.page_shapes = tuple(output_key.shape), tuple(output_value.shape)
-        outputs = tuple(t.view(rows, capacity, *key.shape[1:]) for t in (output_key, output_value))
+        self.short_capacity = short_capacity
+        prompt_row = None
+        if short_capacity is None:
+            if slots % rows:
+                raise ValueError("uniform staging requires equal capacity per row")
+            capacity = slots // rows
+            outputs = tuple(t.view(rows, capacity, *key.shape[1:]) for t in (output_key, output_value))
+        else:
+            prompt_row = _staging_prompt_row(m, key.device)
+            long_tokens = history_key.shape[1] + min(key.shape[0], m.max_query_tokens)
+            capacity = triton.cdiv(long_tokens, page_tokens) * page_tokens
+            decode_width = getattr(m, "mixed_decode_width", None)
+            if (type(short_capacity) is not int or not 0 < short_capacity <= capacity
+                    or (decode_width is not None and short_capacity < history_key.shape[1] + min(key.shape[0], decode_width))
+                    or short_capacity % page_tokens or slots != capacity + (rows - 1) * short_capacity):
+                raise ValueError("mixed staging requires one prompt region and one short region per decode row")
+            outputs = output_key, output_value
+            if any(t.stride(0) != page_tokens * t.stride(1) for t in outputs):
+                raise ValueError("mixed staging requires contiguous pages along the token axis")
+        if key.device.type != "cuda":
+            raise ValueError("window staging requires CUDA tensors")
         counts = m.lengths if counts is None else counts
         checked = (history_key, history_value, key, value, *outputs,
                    m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
@@ -248,8 +306,11 @@ class PreparedWindowStaging:
                 (m.query_start_loc, torch.int32, rows + 1), (m.lengths, torch.int32, rows), (counts, torch.int32, rows)):
             if tensor.dtype != dtype or tensor.numel() != size:
                 raise ValueError("window staging metadata has incompatible dtype or row count")
+        sources = (*checked[:4], *checked[6:])
+        if prompt_row is not None:
+            sources = (*sources, prompt_row.view(1))
         for output in outputs:
-            if any(_overlap(output, source) for source in (*checked[:4], *checked[6:])):
+            if any(_overlap(output, source) for source in sources):
                 raise ValueError("window staging output must not overlap inputs")
         if _overlap(*outputs):
             raise ValueError("window staging outputs must not overlap")
@@ -259,7 +320,7 @@ class PreparedWindowStaging:
         self.first_position = first_position
         self.zero_pad = zero_pad
         self.arguments = (history_key, history_value, key, value, output_key, output_value,
-                          m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
+                          m.starts, m.state_rows, m.query_start_loc, m.lengths, counts, prompt_row)
         self.output_views = outputs
         self.output_strides = (tuple(outputs[0].stride()[:3]), tuple(outputs[1].stride()[:3]))
         self._functional = False
@@ -268,7 +329,7 @@ class PreparedWindowStaging:
             # RecordedPreparationSession.tune() requires at least one declared request when staging is prepared standalone.
             q = Query(key.shape[1], key.shape[2], capacity, self.window,
                       str(history_key.dtype).removeprefix("torch."), first_position, zero_pad,
-                      str(output_key.dtype).removeprefix("torch."))
+                      str(output_key.dtype).removeprefix("torch."), short_capacity)
             self.plan = native_plan(contract=CONTRACT, query=q, device=key.device,
                                     scratch_bytes=lambda t: 0, materialize=lambda t: None)
             declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(run=lambda: None)),))
@@ -292,7 +353,8 @@ class PreparedWindowStaging:
     def __call__(self, key=None, value=None, counts=None, metadata=None):
         if not self._functional:
             _launch_window_stage(
-                *self.arguments, rows=self.rows, capacity=self.capacity, window=self.window,
+                *self.arguments, rows=self.rows, capacity=self.capacity, short_capacity=self.short_capacity,
+                window=self.window,
                 first_position=self.first_position, zero_pad=self.zero_pad,
                 ok_strides=self.output_strides[0], ov_strides=self.output_strides[1],
             )
@@ -320,14 +382,15 @@ class PreparedWindowStaging:
                 or selected_counts.ndim != 1 or selected_counts.numel() != self.rows
                 or not selected_counts.is_contiguous()):
             raise ValueError("functional window staging counts must be a contiguous 1D int32 tensor matching prepared row count")
+        prompt_row = _staging_prompt_row(metadata, device) if self.short_capacity is not None else None
         output_key = torch.empty(self.page_shapes[0], dtype=self.output_dtype, device=device)
         output_value = torch.empty(self.page_shapes[1], dtype=self.output_value_dtype, device=device)
         heads, dim = key.shape[1], key.shape[2]
         contiguous_strides = (self.capacity * heads * dim, heads * dim, dim)
         _launch_window_stage(
             self.history_key, self.history_value, key, value, output_key, output_value,
-            starts, states, offsets, lengths, selected_counts,
-            rows=self.rows, capacity=self.capacity, window=self.window,
+            starts, states, offsets, lengths, selected_counts, prompt_row,
+            rows=self.rows, capacity=self.capacity, short_capacity=self.short_capacity, window=self.window,
             first_position=self.first_position, zero_pad=self.zero_pad,
             ok_strides=contiguous_strides, ov_strides=contiguous_strides,
         )

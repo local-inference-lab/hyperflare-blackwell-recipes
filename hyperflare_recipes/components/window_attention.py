@@ -26,6 +26,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 from .native_operator import native_contract, native_plan
 from .selected_attention import metadata_tensor, tensor_facts
+from .window_staging import mixed_window_tile
 
 
 def stage_windows(history, values, output, metadata, *, counts=None, first_position=0):
@@ -62,6 +63,19 @@ def commit_window(history, values, row, start, length):
     history[rows, offsets] = committed.to(history.dtype)
 
 
+def circular_kv_commit_grid(rows, key_tokens, window, width, max_tokens, *, mixed_decode_width=None, block=256):
+    """Bound the work per request by the number of candidate tokens its ring can retain."""
+    long_tokens = min(window, max_tokens, key_tokens)
+    blocks = triton.cdiv(width, block)
+    if rows > 1 and mixed_decode_width is not None:
+        if type(mixed_decode_width) is not int or mixed_decode_width < 1:
+            raise ValueError("mixed decode width must be a positive integer")
+        short_tokens = min(window, mixed_decode_width, key_tokens)
+        if long_tokens > short_tokens:
+            return long_tokens + (rows - 1) * short_tokens, 1, blocks
+    return rows, long_tokens, blocks
+
+
 @triton.jit
 def _commit_circular_kv(
     Keys,
@@ -81,8 +95,15 @@ def _commit_circular_kv(
     CLAMP_FP8: tl.constexpr,
     BLOCK: tl.constexpr,
     EVICT_LOADS: tl.constexpr,
+    PromptRow=None,
+    ROWS: tl.constexpr = 1,
+    LONG_TOKENS: tl.constexpr = 0,
+    SHORT_TOKENS: tl.constexpr = 0,
 ):
-    request, distance = tl.program_id(0), tl.program_id(1)
+    if SHORT_TOKENS:
+        request, distance, _ = mixed_window_tile(PromptRow, ROWS, LONG_TOKENS, SHORT_TOKENS)
+    else:
+        request, distance = tl.program_id(0), tl.program_id(1)
     dim = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     start = tl.load(Starts + request).to(tl.int64)
     count = tl.load(Counts + request).to(tl.int64)
@@ -136,16 +157,27 @@ def commit_circular_kv(key, value, history_key, history_value, metadata, counts=
         raise ValueError("circular KV commit counts and metadata row lengths must match")
     clamp_fp8 = history_key.dtype == torch.float8_e4m3fn
     max_tokens = getattr(metadata, "max_query_tokens", key.shape[0])
-    committed_tokens = min(window, max_tokens, key.shape[0])
-    read_bytes = counts.numel() * committed_tokens * width * key.element_size() * 2
+    rows = counts.numel()
+    prompt_row = getattr(metadata, "mixed_prompt_row", None)
+    decode_width = getattr(metadata, "mixed_decode_width", None) if prompt_row is not None else None
+    grid = circular_kv_commit_grid(rows, key.shape[0], window, width, max_tokens, mixed_decode_width=decode_width)
+    # Only the flattened mixed grid has more than one program per row on the first axis.
+    if grid[0] > rows:
+        if (not isinstance(prompt_row, torch.Tensor) or prompt_row.numel() != 1 or prompt_row.ndim > 1
+                or prompt_row.dtype not in (torch.int32, torch.int64) or prompt_row.device != key.device):
+            raise ValueError("mixed_prompt_row must be a single int32 or int64 tensor on the candidate device")
+        long_tokens = min(window, max_tokens, key.shape[0])
+        short_tokens = decode_width
+    else:
+        prompt_row = None
+        long_tokens = short_tokens = 0
+    read_bytes = grid[0] * grid[1] * width * key.element_size() * 2
     evict_loads = bool(
         key.device.type == "cuda"
         and torch.cuda.is_available()
         and read_bytes * 8 >= torch.cuda.get_device_properties(key.device).L2_cache_size
     )
-    torch.library.wrap_triton(_commit_circular_kv)[
-        (counts.numel(), committed_tokens, triton.cdiv(width, 256))
-    ](
+    torch.library.wrap_triton(_commit_circular_kv)[grid](
         flat_k,
         flat_v,
         history_key,
@@ -163,6 +195,10 @@ def commit_circular_kv(key, value, history_key, history_value, metadata, counts=
         clamp_fp8,
         256,
         evict_loads,
+        prompt_row,
+        rows if short_tokens else 1,
+        long_tokens,
+        short_tokens,
     )
 
 

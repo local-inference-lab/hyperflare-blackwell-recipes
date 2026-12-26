@@ -15,7 +15,8 @@ from hyperflare_recipes.components.window_attention import _commit_circular_kv
 
 @pytest.mark.parametrize(("hist_type", "clamp_fp8"), [("*bf16", False), ("*fp8e4nv", True)])
 @pytest.mark.parametrize("evict_loads", [True, False])
-def test_commit_circular_kv_sm120_ptx_evict_policy(hist_type, clamp_fp8, evict_loads):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_commit_circular_kv_sm120_ptx_evict_policy(hist_type, clamp_fp8, evict_loads, mixed):
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
 
@@ -39,7 +40,14 @@ def test_commit_circular_kv_sm120_ptx_evict_policy(hist_type, clamp_fp8, evict_l
         "CLAMP_FP8": clamp_fp8,
         "BLOCK": 256,
         "EVICT_LOADS": evict_loads,
+        "ROWS": 4 if mixed else 1,
+        "LONG_TOKENS": 1024 if mixed else 0,
+        "SHORT_TOKENS": 1 if mixed else 0,
     }
+    if mixed:
+        signature["PromptRow"] = "*i64"
+    else:
+        constexprs["PromptRow"] = None
     compiled = triton.compiler.compile(
         ASTSource(fn=_commit_circular_kv, signature=signature, constexprs=constexprs),
         target=GPUTarget("cuda", 120, 32),

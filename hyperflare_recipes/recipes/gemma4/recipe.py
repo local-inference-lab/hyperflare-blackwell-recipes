@@ -241,10 +241,6 @@ class Gemma4Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.packed_prefill.enabled or (self.mixed_prefill is not None and self.mixed_prefill.enabled):
-            raise UsageError(
-                "Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill"
-            )
         if self.vision is not None and not self.vision.language_model_only and not _vision_supported(context):
             if self.vision.image_concurrency is not None or "--image-concurrency" in context.explicit_flags:
                 raise UsageError(
