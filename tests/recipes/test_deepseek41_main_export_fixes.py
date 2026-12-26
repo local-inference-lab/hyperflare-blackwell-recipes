@@ -564,3 +564,187 @@ def test_capture_collectives_forwards_spin_limit_for_warmup_wait():
             raise RuntimeError("warmup failure")
     assert roce_a.spin_limit == 20_000_000
     assert roce_b.spin_limit == 30_000_000
+
+
+def _dfly2_cpu_model_config():
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        DFly2Config,
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+    )
+
+    draft = DFly2Config(
+        layers=3,
+        block_size=6,
+        noise_token=128799,
+        target_kv_layers=(28, 32, 36),
+        target_index_layers=(28, 32, 36),
+        index_topk=512,
+        experts=128,
+        top_k=3,
+        correction_intermediate=5120,
+        mtp_fusion="slot0",
+        max_block_slots=16,
+    )
+    text = {
+        "num_hidden_layers": 40,
+        "hidden_size": 5120,
+        "sliding_window": 128,
+        "rms_norm_eps": 1e-6,
+        **QUALIFIED_ENCODER_SCHEDULE,
+    }
+    return ModelConfig(text, {}, None, draft_override=draft)
+
+
+def test_dfly2_target_decoder_wiring_and_attention_guard(monkeypatch):
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import attention, decoder
+    from hyperflare_recipes.recipes.deepseek41.decoder import Scratch
+    from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
+
+    model_cfg = _dfly2_cpu_model_config()
+    captured_dfly_layers = []
+
+    class _CpuRingCommit:
+        def __init__(self, *args, staging=None, **_kwargs):
+            self.staging = staging
+
+        def functional(self, **_kwargs):
+            self.staging = None
+            return self
+
+    class _FakeLayer:
+        def __init__(self, index, layer_weights, tables, layer_scratch, layer_metadata, *args, **kwargs):
+            self.index = index
+            self.has_image_mask = False
+            self.pipelined_ffn = False
+            self.pipelined_attn = None
+            self.boundary = kwargs["boundary"]
+            self.engram = None
+            self.attention = SimpleNamespace(selectors=[object()], plans=lambda: ())
+            captured_dfly_layers.append(kwargs["dfly_target_layer"])
+
+    class _FakeBoundary:
+        def __init__(self, index, layer, source, target, packing, pool, rotary, **kwargs):
+            self.index = index
+            self.packing = packing
+
+    @dataclass(frozen=True)
+    class _FakeLayerWeights:
+        engram: object
+        attention: dict
+
+    monkeypatch.setattr(decoder, "PreparedRingCommit", _CpuRingCommit)
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        decoder,
+        "PreparedEmbedding",
+        lambda *args, **kwargs: SimpleNamespace(functional=lambda **kw: None),
+    )
+    monkeypatch.setattr(decoder, "Rotary", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder, "PreparedLayer", _FakeLayer)
+    monkeypatch.setattr(decoder, "PreparedDecoderBoundary", _FakeBoundary)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda *args, **kwargs: None)
+
+    pool = ContinuationPool.allocate(model_cfg, 8, 2, "cpu", dfly2=True)
+    layers = tuple(_FakeLayerWeights(engram=None, attention={}) for _ in range(40))
+    weights = SimpleNamespace(
+        config=model_cfg,
+        draft=SimpleNamespace(),
+        layers=layers,
+        shard=TensorParallelShard(0, 4),
+        embedding=torch.zeros((16, 5120), dtype=torch.bfloat16),
+        norm=torch.ones(5120, dtype=torch.bfloat16),
+        head=torch.zeros((16, 5120), dtype=torch.bfloat16),
+    )
+    meta = Metadata.allocate(16, 2, 2, "cpu", samples=12, max_query_tokens=6)
+    storage = Scratch.allocate(16, 12, 4, "cpu")
+    dec = decoder.PreparedDecoder(
+        weights,
+        None,
+        storage.rows(16, 12),
+        meta,
+        pool,
+        mode="verify",
+        runtime=None,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=None,
+        name="dfly2_verify",
+        workspace=None,
+        examples={},
+    )
+
+    assert dec.dfly2_indices is True
+    assert dec.index_capture_layers == model_cfg.draft.target_index_layers
+    assert dec.auxiliary_shape == (meta.token_ids.numel(), 3, 512)
+    assert dec.auxiliary_dtype is torch.int32
+    assert len(captured_dfly_layers) == 40
+    assert all(layer_id is None for layer_id in captured_dfly_layers)
+
+    with pytest.raises(ValueError, match="dfly_target_layer is only valid in draft attention mode"):
+        attention.PreparedAttention(
+            28,
+            {},
+            None,
+            storage.rows(16, 12),
+            meta,
+            pool,
+            None,
+            mode="verify",
+            world=4,
+            session=None,
+            name="verify_guard",
+            workspace=None,
+            dfly_target_layer=28,
+        )
+
+
+def test_dfly2_context_accepts_verify_pending_and_angles_on_cpu(monkeypatch):
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.deepseek41 import dfly2
+    from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
+
+    model_cfg = _dfly2_cpu_model_config()
+    pool = ContinuationPool.allocate(model_cfg, 8, 2, "cpu", dfly2=True)
+    for ordinal in range(3):
+        pool.draft_index(ordinal).fill_(-7)
+
+    def _cpu_save_hidden(src, dst, rows, active):
+        dst[rows[active]] = src[active]
+
+    monkeypatch.setattr(dfly2, "save_hidden", _cpu_save_hidden)
+
+    starts = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+    lengths = torch.tensor([6, 0, 4, 5], dtype=torch.int32)
+    state_rows = torch.tensor([2, 1, 5, 6], dtype=torch.int64)
+    pages = torch.zeros((4, 2), dtype=torch.int32)
+    toks = torch.zeros((4, 6), dtype=torch.int64)
+    meta = Metadata.pack(
+        starts,
+        lengths,
+        state_rows,
+        pages,
+        toks,
+        torch.tensor([4], dtype=torch.int32),
+        token_capacity=24,
+        sample_count=24,
+        max_query_tokens=6,
+    )
+    aux = torch.arange(24 * 3 * 512, dtype=torch.int32).view(24, 3, 512)
+    weights = SimpleNamespace(config=model_cfg)
+    ctx = dfly2.PreparedDFly2Context(
+        weights, aux, meta, pool, session=None, name="v", workspace=None, compact_prefill=False
+    )
+    counts = torch.tensor([3, 0, 4, 2], dtype=torch.int32)
+    angles = torch.zeros((24, 64), dtype=torch.float32)
+
+    ctx(aux, counts, meta, pending=None, angles=angles)
+
+    for ordinal in range(3):
+        assert torch.equal(pool.draft_index(ordinal)[2], aux[2, ordinal, :])
+        assert torch.all(pool.draft_index(ordinal)[1] == -7)
+        assert torch.equal(pool.draft_index(ordinal)[5], aux[9, ordinal, :])
+        assert torch.equal(pool.draft_index(ordinal)[6], aux[11, ordinal, :])

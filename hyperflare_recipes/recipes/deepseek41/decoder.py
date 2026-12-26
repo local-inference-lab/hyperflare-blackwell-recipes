@@ -10964,7 +10964,7 @@ class PreparedDecoder:
             raise ValueError("DeepSeek V4.1 DCP supports Target + DSpark only; DFly2 is unsupported")
         if self.dfly2_indices:
             self.aux_layers = ()
-            self.index_capture_layers = weights.config.draft.index_capture_layers
+            self.index_capture_layers = weights.config.draft.target_index_layers
             if self.packing is not None and any(layer < decoder_start for layer in self.index_capture_layers):
                 raise ValueError("bounded decoder feedback requires DFly2 index capture layers at or after its boundary")
             self.auxiliary_shape = (
@@ -11764,7 +11764,7 @@ class PreparedDecoder:
                 kv_runtime=layer_kv_runtime,
                 engram_min_gather_chunks=engram_min_chunks,
                 incoming_post=incoming_post,
-                dfly_target_layer=index if self.dfly2_indices else None,
+                dfly_target_layer=None,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
                 steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),

@@ -218,7 +218,8 @@ class PreparedDFly2Context:
     def functional(self):
         return self
 
-    def __call__(self, auxiliary, counts, metadata):
+    def __call__(self, auxiliary, counts, metadata, *, pending=None, angles=None):
+        del pending, angles
         m = metadata
         if self.compact:
             kept = counts[0].long().clamp(max=auxiliary.shape[0])
