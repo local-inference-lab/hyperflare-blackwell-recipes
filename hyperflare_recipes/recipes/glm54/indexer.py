@@ -35,6 +35,22 @@ INDEX_K_NORM_EPS = 1e-6
 _SELECT_ROWS = 512
 
 
+def _supports_32h_prefill_fused() -> bool:
+    try:
+        from b12x.attention.dsa_indexer.fp8_prefill_fused import supports_fp8_prefill_fused
+    except ImportError:
+        return False
+    return bool(
+        supports_fp8_prefill_fused(
+            num_heads=INDEX_NUM_HEADS,
+            head_dim=INDEX_HEAD_DIM,
+            page_size=PAGE_RECORDS,
+            topk=INDEX_TOPK,
+            shared_page_table=True,
+        )
+    )
+
+
 def _validate_blocks_per_page(page_tokens: int) -> int:
     if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
         raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
@@ -456,6 +472,17 @@ class PreparedGlm54Indexer:
         flat_cache = state.cache.view(state.cache.shape[0], -1)
         self._sm103 = sm103.is_sm103(device)
         selector_cls = Sm103SparseIndexer if self._sm103 else PreparedSparseIndexer
+        self._use_active_width = bool(mode == "prefill" and not self._sm103)
+        self._use_prefill_fused = bool(
+            mode == "prefill" and not self._sm103 and _supports_32h_prefill_fused()
+        )
+        if self._use_prefill_fused:
+            self.select_step = rows
+        self._active_width = (
+            torch.full((1,), index_blocks * PAGE_RECORDS, dtype=torch.int32, device=device)
+            if self._use_active_width
+            else None
+        )
         self._slices = tuple(
             (start, min(start + self.select_step, rows))
             for start in range(0, rows, self.select_step)
@@ -467,7 +494,7 @@ class PreparedGlm54Indexer:
                 flat_cache,
                 page_table[start:end],
                 scratch.cache_lengths[start:end],
-                None,
+                self._active_width,
                 scratch.topk_indices[start:end],
                 caps=None
                 if selector_cls is Sm103SparseIndexer
@@ -480,6 +507,7 @@ class PreparedGlm54Indexer:
                     page_size=PAGE_RECORDS,
                     output_index_space="physical",
                     mode=mode,
+                    route="prefill_fused" if self._use_prefill_fused else "auto",
                 ),
                 session=session,
                 name=f"{name}.select" if len(self._slices) == 1 else f"{name}.select{start}",
@@ -634,6 +662,9 @@ class PreparedGlm54Indexer:
             )
             page_table = self._build_page_table(metadata, rows)
             flat_cache = self.cache.view(self.cache.shape[0], -1)
+            active_width = (
+                cache_lengths.amax().reshape(1) if self._use_active_width else None
+            )
             chunks = []
             for selector, (start, end) in zip(self.selectors, self._slices, strict=True):
                 selected = selector(
@@ -641,7 +672,7 @@ class PreparedGlm54Indexer:
                     scaled_weights[start:end],
                     page_table[start:end],
                     cache_lengths[start:end],
-                    None,
+                    active_width,
                     cache=flat_cache,
                 )
                 if self._sm103:
@@ -680,6 +711,8 @@ class PreparedGlm54Indexer:
         )
         s.cache_lengths.copy_(cache_lengths)
         s.selected_lengths.copy_(selected_lengths)
+        if self._active_width is not None:
+            self._active_width.copy_(cache_lengths.amax().reshape(1))
         if self.mode == "prefill":
             s.page_table.copy_(self._expand_block_table(metadata.block_table[:1]))
             page_table = s.page_table.expand(rows, -1)

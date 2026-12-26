@@ -940,3 +940,14 @@ def test_glm54_multimodal_contract_and_frontend():
         assert frontend_cfg["video"]["min_pixels"] == 16 * 2 * 28 * 28
         assert frontend_cfg["video"]["max_pixels"] == 240_000 * 2 * 28 * 28
         assert frontend_cfg["video"]["framing"] == proto.TIMESTAMPED_BRACKETED_VIDEO_FRAMING
+
+
+def test_glm54_indexer_detects_32h_prefill_fused_support(monkeypatch) -> None:
+    from b12x.attention.dsa_indexer import fp8_prefill_fused
+
+    from hyperflare_recipes.recipes.glm54.indexer import _supports_32h_prefill_fused
+
+    monkeypatch.setattr(fp8_prefill_fused, "supports_fp8_prefill_fused", lambda **_kwargs: True)
+    assert _supports_32h_prefill_fused() is True
+    monkeypatch.setattr(fp8_prefill_fused, "supports_fp8_prefill_fused", lambda **_kwargs: False)
+    assert _supports_32h_prefill_fused() is False
