@@ -26,6 +26,7 @@ from hyperflare_recipes.components.tiered_moe_offload import (
     persist_p8_runtime_fields,
     trellismx_lcm_atom_bytes,
 )
+from ignition.preparation.host_memory import cpu_workers
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -228,6 +229,9 @@ def decode_row_base_csf_plane(
     return out.reshape(shape).contiguous()
 
 
+_CSF_ENCODE_ROWS = 16_384
+
+
 def encode_row_base_csf_plane(
     plane: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -235,6 +239,27 @@ def encode_row_base_csf_plane(
     if plane.dtype != torch.uint8:
         raise TypeError(f"UE8M0 scale plane must be uint8, got {plane.dtype}")
     flat = plane.detach().cpu().contiguous().reshape(-1, plane.shape[-1])
+    rows, cols = flat.shape
+    starts = range(0, rows, _CSF_ENCODE_ROWS)
+    # The loader runs PyTorch with one intra-op thread. Allow for larger teams in direct calls.
+    workers = min(len(starts), 16, cpu_workers() // torch.get_num_threads())
+    if workers <= 1:
+        return _encode_row_base_csf_rows(flat)
+
+    def encode(start):
+        return _encode_row_base_csf_rows(flat[start:start + _CSF_ENCODE_ROWS], start * cols)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        parts = list(pool.map(encode, starts))
+    base, bitplane, exceptions, exc_index = (torch.cat(tensors) for tensors in zip(*parts, strict=True))
+    return base, bitplane, exceptions, exc_index
+
+
+def _encode_row_base_csf_rows(
+    flat: torch.Tensor,
+    first_index: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode complete rows with exception indices relative to the full plane."""
     rows, cols = flat.shape
     base = torch.empty((rows,), dtype=torch.uint8)
     # Chunk histogram computation to keep peak host memory bounded for large [E, 2*I, H/32] planes.
@@ -257,10 +282,10 @@ def encode_row_base_csf_plane(
     bitplane = (bits.reshape(rows, -1, 8) << shifts).sum(dim=-1, dtype=torch.int16).to(torch.uint8).contiguous()
 
     exc_flat_idx = torch.nonzero((~in_range).reshape(-1), as_tuple=False).squeeze(-1).to(torch.int64)
-    if exc_flat_idx.numel() and int(exc_flat_idx.max().item()) >= (1 << 32):
+    if exc_flat_idx.numel() and int(exc_flat_idx.max().item()) + first_index >= (1 << 32):
         raise ValueError("row-base CSF plane exceeds uint32 exception addressing limit")
     exceptions = flat.reshape(-1)[exc_flat_idx].to(torch.uint8).contiguous()
-    exc_index = exc_flat_idx.to(torch.uint32).contiguous()
+    exc_index = (exc_flat_idx + first_index).to(torch.uint32).contiguous()
     return base.contiguous(), bitplane, exceptions, exc_index
 
 
