@@ -322,6 +322,24 @@ def preparation_identity(model, headers, **kwargs) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _resolve_context_factory(base_factory, *, mode, speculative_method, decoder, enabled):
+    """Attach row-sharded DSpark tap collectives to ``PreparedContext`` when active."""
+    if not enabled or base_factory is None:
+        return None
+    if (
+        mode == "prefill"
+        and speculative_method == "dspark"
+        and getattr(decoder, "sharded_taps", False)
+    ):
+        return partial(
+            base_factory,
+            row_shards=decoder.rows,
+            row_reduce=decoder.row_reduce,
+            row_reduce_dtype=decoder.reduction_dtype,
+        )
+    return base_factory
+
+
 class _Softcapped:
     def __init__(self, projection, softcap):
         self.projection, self.softcap = projection, softcap
@@ -536,7 +554,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
-                        ctx_factory = (prefill_context_factory if mode == "prefill" else decode_context_factory) if enabled else None
+                        ctx_factory = _resolve_context_factory(
+                            prefill_context_factory if mode == "prefill" else decode_context_factory,
+                            mode=mode,
+                            speculative_method=config.speculative_method,
+                            decoder=decoder,
+                            enabled=enabled,
+                        )
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=ctx_factory, sample=sample, absorb_context=enabled)

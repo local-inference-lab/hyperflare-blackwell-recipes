@@ -31,16 +31,67 @@ def norm(source, weight, output, *, eps, session, name):
     return PreparedRMSNorm(source, weight, output, eps=eps, session=session, name=name).functional()
 
 
-class PreparedContext:
-    """Overwrite accepted proposal positions with context projected from target taps."""
+def select_sharded_rows(local_values, indices, *, shards):
+    """Select global row indices from a rank's local row shard alongside an ownership mask."""
+    local_idx = indices.long() - shards.offset
+    owned = (local_idx >= 0) & (local_idx < shards.rows)
+    return local_values.index_select(0, local_idx.clamp(0, shards.rows - 1)), owned
 
-    def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace=None, examples=None, **kwargs):
+
+def reduce_owned_rows(values, owned, *, row_reduce, reduction_dtype):
+    """Zero non-owned rows, reduce across ranks in ``reduction_dtype``, and return BF16."""
+    masked = torch.where(owned[:, None], values, 0)
+    if masked.dtype != reduction_dtype:
+        masked = masked.to(reduction_dtype)
+    reduced = row_reduce(masked)
+    return reduced if reduced.dtype == torch.bfloat16 else reduced.to(torch.bfloat16)
+
+
+class PreparedContext:
+    """Overwrite accepted proposal positions with context projected from target taps.
+
+    Supports optional row-sharded target taps (``row_shards`` + ``row_reduce``) so
+    each rank runs ``mix_features`` on its local shard before gathering the five
+    mixed context stages and reducing the active ``draft.rnn_context`` row.
+    """
+
+    def __init__(
+        self,
+        weights,
+        auxiliary,
+        metadata,
+        pool,
+        *,
+        session,
+        name,
+        workspace=None,
+        examples=None,
+        row_shards=None,
+        row_reduce=None,
+        row_reduce_dtype=None,
+        **kwargs,
+    ):
+        del metadata, workspace, kwargs
         d, draft = weights.config.draft, weights.draft
         self.pool, self.alpha, self.window = pool, draft.alpha, d.window
         self.eps = d.text["rms_norm_eps"]
         self.recurrent_norm = draft.recurrent.context_norm
         self.inverse = inverse_frequencies(d, auxiliary.device)
-        tokens, hidden = auxiliary.shape[0], weights.config.text["hidden_size"]
+        self.row_shards = row_shards
+        self.row_reduce = row_reduce
+        self.row_reduce_dtype = torch.bfloat16 if row_reduce_dtype is None else row_reduce_dtype
+        if row_shards is not None:
+            if row_reduce is None:
+                raise ValueError("sharded PreparedContext requires row_reduce")
+            if auxiliary.shape[0] != row_shards.shards.rows:
+                raise ValueError("sharded PreparedContext auxiliary rows must match row_shards")
+            tokens = row_shards.shards.tokens
+            if tokens != row_shards.shards.rows * row_shards.shards.world:
+                raise ValueError("sharded PreparedContext total tokens must match row_shards geometry")
+        else:
+            tokens = auxiliary.shape[0]
+        self.tokens = tokens
+        hidden = weights.config.text["hidden_size"]
         kv_heads = d.kv_heads // weights.shard.world_size
         self.key_shape = (tokens, kv_heads, d.head_dim)
         device = auxiliary.device
@@ -70,12 +121,21 @@ class PreparedContext:
         local_slots = context_slots(m, counts, window=self.window)
         for index, (projection, key_norm, context_norm, writer, local) in enumerate(self.stages):
             context = mix_features(auxiliary, self.alpha[index], context_norm, self.eps)
+            if self.row_shards is not None:
+                context = self.row_shards.gather(context)
             key, value = projection(context).chunk(2, -1)
             key = key_norm(key.contiguous().view(-1, self.key_shape[-1])).view(self.key_shape)
             writer(rotary(key, m.positions, self.inverse), value.contiguous().view(self.key_shape),
                 local_slots if local else full_slots)
-        indices = (m.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, auxiliary.shape[0] - 1)
-        context = mix_features(auxiliary[indices], self.alpha[-1], self.recurrent_norm, self.eps)
+        indices = (m.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, self.tokens - 1)
+        if self.row_shards is not None:
+            picked, owned = select_sharded_rows(auxiliary, indices, shards=self.row_shards.shards)
+            local_ctx = mix_features(picked, self.alpha[-1], self.recurrent_norm, self.eps)
+            context = reduce_owned_rows(
+                local_ctx, owned, row_reduce=self.row_reduce, reduction_dtype=self.row_reduce_dtype
+            )
+        else:
+            context = mix_features(auxiliary[indices], self.alpha[-1], self.recurrent_norm, self.eps)
         save_hidden(context, self.pool.reserved_region("draft.rnn_context"), m.state_rows, counts > 0)
 
     def scratch_tensors(self):

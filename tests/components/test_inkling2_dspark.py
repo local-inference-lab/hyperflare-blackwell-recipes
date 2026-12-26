@@ -252,3 +252,41 @@ def test_prepared_context_reuses_declaration_tensor_examples(monkeypatch):
     assert kv8.untyped_storage().data_ptr() == kv16.untyped_storage().data_ptr()
     assert key8.untyped_storage().data_ptr() == key16.untyped_storage().data_ptr()
     assert len({t.untyped_storage().data_ptr() for t in examples.values()}) == 3
+
+
+def test_sharded_prepared_context_validates_shards_and_reducer():
+    draft_cfg = SimpleNamespace(
+        window=16,
+        theta=1e6,
+        text={"rms_norm_eps": 1e-6, "rope_theta": 1e6},
+        kv_heads=4,
+        head_dim=64,
+        local_layers=(),
+    )
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=draft_cfg, text={"hidden_size": 128}),
+        draft=SimpleNamespace(
+            alpha=torch.zeros(2, 1),
+            recurrent=SimpleNamespace(context_norm=torch.ones(128)),
+            layers=[],
+        ),
+        shard=TensorParallelShard(0, 4),
+    )
+    pool = SimpleNamespace()
+    good_shards = SimpleNamespace(shards=SimpleNamespace(rows=4, tokens=16, world=4))
+    with pytest.raises(ValueError, match="row_reduce"):
+        PreparedContext(
+            weights, torch.empty(4, 1, 128, dtype=torch.bfloat16), None, pool,
+            session=None, name="ctx", row_shards=good_shards, row_reduce=None,
+        )
+    with pytest.raises(ValueError, match="auxiliary rows must match"):
+        PreparedContext(
+            weights, torch.empty(8, 1, 128, dtype=torch.bfloat16), None, pool,
+            session=None, name="ctx", row_shards=good_shards, row_reduce=lambda x: x,
+        )
+    bad_total_shards = SimpleNamespace(shards=SimpleNamespace(rows=4, tokens=20, world=4))
+    with pytest.raises(ValueError, match="total tokens must match"):
+        PreparedContext(
+            weights, torch.empty(4, 1, 128, dtype=torch.bfloat16), None, pool,
+            session=None, name="ctx", row_shards=bad_total_shards, row_reduce=lambda x: x,
+        )

@@ -28,6 +28,7 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import LayerCache, PreparedAttention, VerifyBatchSlabs, batched_retain_kv_fp8
+from .dspark import reduce_owned_rows, select_sharded_rows
 from .pool import KV_DTYPE
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows, head_rows
@@ -287,6 +288,19 @@ class PreparedDecoder:
                                        name=name + ".rows", **collectives)
             route_gather = PreparedRouteGather(shards, text.experts_per_token, name=name + ".route_gather", **collectives)
         self.rows = rows
+        self.sharded_taps = rows is not None and weights.draft is not None and not self.compact_logits
+        self.row_reduce = (
+            None
+            if rows is None or self.compact_logits or not self.need_output
+            else PreparedChunkedAllReduce(
+                example("row_partial", (samples, text.hidden), self.reduction_dtype),
+                example("row_reduced", (samples, text.hidden), self.reduction_dtype),
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".row_reduce",
+            ).functional(session=session)
+        )
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
             session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
             rows=rows, route_gather=route_gather)
@@ -305,7 +319,8 @@ class PreparedDecoder:
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
-        self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
+        aux_rows = rows.shards.rows if self.sharded_taps else tokens
+        self.auxiliary = (example("auxiliary", (aux_rows, len(weights.config.draft.taps), text.hidden))
                           if weights.draft is not None else None)
         self.local_logits = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
         embedded = example("embedded", (tokens, text.hidden))
@@ -427,7 +442,11 @@ class PreparedDecoder:
         slabs = self._alloc_verify_slabs(hidden.device)
         for index, layer in enumerate(self.layers):
             if w.draft is not None and index in w.config.draft.taps:
-                taps.append(state.partial if self.rows is None else self.rows.gather(state.partial))
+                taps.append(
+                    state.partial
+                    if self.rows is None or self.sharded_taps
+                    else self.rows.gather(state.partial)
+                )
             if slabs is not None:
                 state, _ = layer(state, m, verify_batch=slabs.for_layer(index, self._verify_batch.local_indices[index]))
             else:
@@ -439,7 +458,7 @@ class PreparedDecoder:
         if not self.need_output:
             return None, None, None, commit_records
         normalized = self.output_mix((*state.blocks, state.partial))[0]
-        if self.rows is not None:
+        if self.rows is not None and self.compact_logits:
             normalized = self.rows.gather(normalized)
         if w.draft is not None:
             taps.append(normalized)
@@ -449,7 +468,13 @@ class PreparedDecoder:
         if self.compact_logits:
             local = self.logits(normalized)
             return normalized, local, auxiliary, commit_records
-        sampled_hidden = normalized[m.sample_indices]
+        if self.rows is not None:
+            picked, owned = select_sharded_rows(normalized, m.sample_indices, shards=self.rows.shards)
+            sampled_hidden = reduce_owned_rows(
+                picked, owned, row_reduce=self.row_reduce, reduction_dtype=self.reduction_dtype
+            )
+        else:
+            sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
         if self.vocabulary_parallel:
             logits = local
