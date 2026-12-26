@@ -450,7 +450,7 @@ class TieredMoeRuntime:
             + config.ring_capacity * async_transfer.COMMAND_BYTES
             + config.completion_slots * 8
         )
-        self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
+        self.prefill_wave_cap = config.prefill_wave_cap
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)

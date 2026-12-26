@@ -231,6 +231,55 @@ def test_expert_a4_prefill_terms_reaches_the_canonical_execution_query(monkeypat
         assert operation.plan.invocation["a4_prefill_terms"] == a4_prefill_terms
 
 
+def test_host_mapped_experts_mark_reaches_tuning_invocation_without_active_storage(monkeypatch):
+    from b12x.moe.fused_moe._impl import B12XFP4ExpertWeights, _PreparedWeightRepresentation
+    from b12x.moe.fused_moe.weights import PreparedExperts
+
+    api = moe.fused_moe
+    weight_plan = api.plan_weights(
+        source=api.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=api.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16, a4_prefill=False),
+        geometry=api.MoEGeometry(num_experts=2, hidden_size=256, intermediate_size=256))
+
+    def _make_experts():
+        w13 = torch.empty((2, 512, 128), dtype=torch.uint8, device="meta")
+        w2 = torch.empty((2, 256, 128), dtype=torch.uint8, device="meta")
+        scales13 = torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn, device="meta")
+        scales2 = torch.empty((2, 256, 16), dtype=torch.float8_e4m3fn, device="meta")
+        global_scales = torch.empty(2, device="meta")
+        representation = _PreparedWeightRepresentation(
+            quant_mode="w4a16",
+            layout=weight_plan._impl.required_weight_layout("w4a16"),
+            value=SimpleNamespace(w13=w13, w2=w2, w13_scale=scales13, w2_scale=scales2),
+        )
+        return PreparedExperts(plan=weight_plan, _impl=B12XFP4ExpertWeights(
+            plan=weight_plan._impl, w1_fp4=w13, w2_fp4=w2,
+            w1_blockscale=scales13, w2_blockscale=scales2, w1_alphas=global_scales,
+            w2_alphas=global_scales, a1_gscale=global_scales, a2_gscale=global_scales,
+            representation=representation, a4_prefill_scales=False))
+
+    mapped = _make_experts()
+    resident = _make_experts()
+    moe.mark_host_mapped_experts(mapped)
+
+    session = SimpleNamespace(prepare=lambda _requests: None)
+    monkeypatch.setattr(moe, "register_finalizer", lambda *_a, **_k: None)
+    source = torch.empty((8, 256), dtype=torch.bfloat16, device="meta")
+    ids = torch.empty((8, 1), dtype=torch.int32, device="meta")
+    weights = torch.empty((8, 1), dtype=torch.float32, device="meta")
+
+    mapped_op = moe.PreparedRoutedExperts(
+        source, mapped, ids, weights, torch.empty_like(source),
+        session=session, name="mapped", routing=api.RoutingSpec(deterministic_output=False),
+    )
+    resident_op = moe.PreparedRoutedExperts(
+        source, resident, ids, weights, torch.empty_like(source),
+        session=session, name="resident", routing=api.RoutingSpec(deterministic_output=False),
+    )
+    assert mapped_op.plan.invocation.get("host_mapped_weights") is True
+    assert "host_mapped_weights" not in resident_op.plan.invocation
+
+
 def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatch):
     tokens = 4
     source = torch.zeros((tokens, 32), dtype=torch.float8_e4m3fn)

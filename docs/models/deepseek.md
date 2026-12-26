@@ -99,6 +99,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--offload-miss-slots {64,72,96,128}`: reserve slots for expert misses on
+    TP1 TrellisMX with `--enable-offload --offload-only` (default 128). Each
+    prompt wave uses half the slots. Smaller reservations leave more room for
+    resident experts but can split a batch into more waves.
+  - `--offload-draft-experts {1,2,3}`: map the last N DSpark layers' routed
+    MXFP4 values in host memory on SM120 TP1 TrellisMX with
+    `--enable-offload --offload-only`. The default keeps them on the GPU.
+    Each mapped layer moves 2,160 MiB of values. Scales stay on the GPU.
+    Draft steps read those values over PCIe and can take longer.
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports by
     preserving parent `--max-concurrency` and explicit speculative budgets on

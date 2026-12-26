@@ -1165,6 +1165,11 @@ class TieredMoeConfig:
     def s_active_max(self) -> int:
         return max(self.s_active_decode, self.s_active_prefill)
 
+    @property
+    def prefill_wave_cap(self) -> int:
+        """Cold experts per bank when the next wave overlaps the present one."""
+        return max(1, min(self.num_experts, self.s_active_max) // 2)
+
 
 @dataclass(frozen=True)
 class _RepresentationSpec:

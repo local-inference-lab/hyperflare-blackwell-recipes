@@ -32,6 +32,7 @@ from typing import Any, ClassVar
 # DeepSeek-V4.1 physical byte sizes for host-offload planner accounting.
 EMBED_TOKENS_BYTES = 129_280 * 5120 * 2  # 1,323,827,200 B (~1.233 GiB BF16)
 MARKOV_EMBED_BYTES = 129_280 * 256 * 2  # 66,191,360 B (~63.1 MiB BF16)
+DRAFT_EXPERT_LAYER_BYTES = 128 * 3 * 5120 * 2304 // 2
 VISION_TOWER_BYTES = 970_506_240  # ~925.5 MiB BF16 (32 ViT blocks + patch + norm + aligner)
 VISION_ARENA_BYTES = 4 * 4096 * 5120 * 2  # 167,772,160 B (160 MiB at max_images=4)
 ENGRAM_STAGING_BYTES = 77_856_768  # ~74.25 MiB per rank across L1 + L14
@@ -280,6 +281,7 @@ class MemoryPlacementPolicy:
     # Host-mapped DSpark Markov embedding (-63 MiB) with per-step VRAM row staging.
     markov_embed_host: bool = False
     markov_stage_rows: bool = False
+    draft_expert_host_layers: int = 0
 
     # Host-mapped Engram staging (-74 MiB) and admission histogram (-8 MiB).
     engram_staging_host: bool = False
@@ -320,6 +322,8 @@ class MemoryPlacementPolicy:
             raise ValueError(f"vision_stage_copy must be 'memcpy' or 'kernel', got {self.vision_stage_copy!r}")
         if self.markov_stage_rows and not self.markov_embed_host:
             raise ValueError("markov_stage_rows requires markov_embed_host=True")
+        if not 0 <= self.draft_expert_host_layers <= 3:
+            raise ValueError("expected zero to three mapped DSpark expert layers")
         if self.embed_rows and not self.embed_host:
             raise ValueError("embed_rows requires embed_host=True")
         if self.shard_host_embed and not self.embed_rows:
@@ -334,7 +338,7 @@ class MemoryPlacementPolicy:
     @property
     def host_offload_bytes(self) -> int:
         """Per-rank weight/arena bytes offloaded to mapped host RAM for planner accounting."""
-        total = 0
+        total = self.draft_expert_host_layers * DRAFT_EXPERT_LAYER_BYTES
         if self.embed_host:
             total += EMBED_TOKENS_BYTES
         if self.markov_embed_host:
@@ -853,6 +857,7 @@ class DeepSeek41TP3Policy:
         is_sm121: bool = False,
         is_roce: bool = False,
         tiered_offload: bool = False,
+        draft_expert_host_layers: int = 0,
         shared_extents: bool = False,
         multi_tp: bool = False,
         trellismx: bool = False,
@@ -1425,6 +1430,11 @@ class DeepSeek41TP3Policy:
                 engram_projection_gather=False,
                 engram_full_projection=True,
                 peer_slab=sharded,
+                draft_expert_host_layers=(
+                    draft_expert_host_layers
+                    if (use_dspark_markov and not sharded and not is_sm121)
+                    else 0
+                ),
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
             )
@@ -1528,9 +1538,10 @@ class DeepSeek41TP3Policy:
 
     def draft_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant draft-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
-        return {
-            "markov_embed_host": self.memory.markov_embed_host,
-        }
+        fields: dict[str, Any] = {"markov_embed_host": self.memory.markov_embed_host}
+        if self.memory.draft_expert_host_layers:
+            fields["draft_expert_host_layers"] = self.memory.draft_expert_host_layers
+        return fields
 
     def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
         """Return True when target weight layout diverges from legacy default cores."""

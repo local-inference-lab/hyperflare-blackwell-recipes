@@ -39,6 +39,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
 from hyperflare_recipes.components.tiered_moe.packer import (
     OffloadedLayerScales,
     OffloadedTrellisLayer,
+    TieredMoeConfig,
 )
 from hyperflare_recipes.components.tiered_moe.runtime import (
     TieredMoeRuntime,
@@ -74,6 +75,14 @@ def _direct_pool_scratch_nbytes(specs: Any) -> int:
     if len(specs) != 1 or specs[0].dtype != torch.uint8:
         raise ValueError("direct-pool experts require one prepared byte workspace")
     return int(specs[0].nbytes)
+
+
+def _requires_tiling(config: TieredMoeConfig, tokens: int, top_k: int, *, variable_rate: bool) -> bool:
+    max_rows = getattr(config, "max_decode_tokens", 8)
+    # Demand-only variable-rate loads do not use the predictor's row scratch.
+    if variable_rate and config.predictor_mode == "none":
+        max_rows = max(max_rows, config.s_active_decode // max(1, top_k))
+    return tokens * top_k > config.s_active_decode or tokens > max_rows
 
 
 class PreparedTieredRoutedExperts:
@@ -233,13 +242,7 @@ class PreparedTieredRoutedExperts:
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
-        max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._is_trellis_p8:
-            # Demand-only TrellisMX P8 never runs the MAX_T=8 lookahead predictor scratch, so any
-            # batch whose worst-case active experts fit within s_active_decode runs in a single pass
-            # instead of falling into multi-wave tiled prefill.
-            max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
-        self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
+        self.is_tiled_prefill = _requires_tiling(runtime.config, self.tokens, self.top_k, variable_rate=self._is_trellis_p8)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
         self.reduces_into_shared = False
         self._supports_defer_join = True

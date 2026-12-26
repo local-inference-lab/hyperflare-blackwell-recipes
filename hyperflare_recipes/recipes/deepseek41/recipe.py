@@ -160,6 +160,28 @@ class DeepSeek41Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    offload_miss_slots: int | None = param(
+        None,
+        flag="--offload-miss-slots",
+        group="advanced options",
+        value_type=int,
+        choices=(64, 72, 96, 128),
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="128",
+        help="reserve temporary slots in the single-GPU TrellisMX pool; each prompt wave uses half",
+        status_label=lambda v: f"{v} expert miss slots" if v is not None else None,
+    )
+    offload_draft_experts: int | None = param(
+        None,
+        flag="--offload-draft-experts",
+        group="advanced options",
+        value_type=int,
+        choices=(1, 2, 3),
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="off",
+        help="map the last N DSpark layers' routed MXFP4 weights in host memory; active drafts read them over PCIe",
+    )
     expert_scale_compression: ExpertScaleCompressionParameters = _DeepSeek41ScaleCompressionParameters(
         encoding="csf", implicit_default=True,
     )
@@ -314,6 +336,10 @@ class DeepSeek41Parameters(RecipeParameters):
         )
 
     def __post_init__(self):
+        if self.offload_miss_slots is not None and type(self.offload_miss_slots) is not int:
+            raise TypeError("offload_miss_slots must be an integer")
+        if self.offload_draft_experts is not None and type(self.offload_draft_experts) is not int:
+            raise TypeError("offload_draft_experts must be an integer")
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
@@ -454,6 +480,7 @@ class DeepSeek41Parameters(RecipeParameters):
             is_sm121=resolved_sm121,
             is_roce=resolved_roce,
             tiered_offload=offload_enabled,
+            draft_expert_host_layers=self.offload_draft_experts or 0,
             shared_extents=shared_extents,
             multi_tp=multi_tp,
             trellismx=is_trellismx,
@@ -465,6 +492,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.offload_miss_slots is not None or self.offload_draft_experts is not None:
+            sizes = tuple(size for size in sizes if size == 1)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
@@ -522,8 +551,33 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size in (2, 3, 4))
         return sizes
 
+    def offload_staging(self, *, trellismx: bool) -> dict[str, int]:
+        """Size the shared bypass ring for both decode and tiled prompt loads."""
+        slots = self.offload_miss_slots
+        if slots is None:
+            slots = 128
+        elif not trellismx:
+            raise UsageError("--offload-miss-slots requires a TrellisMX checkpoint")
+        return {"s_active_decode": slots, "s_active_prefill": slots}
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.offload_miss_slots is not None or self.offload_draft_experts is not None:
+            offload = self.tiered_moe_offload
+            if (
+                not offload.enabled or not offload.offload_only
+                or self.tensor_parallel not in (None, 1)
+                or context.world_size not in (None, 1)
+                or context.lcm_shards not in (None, 1)
+            ):
+                flag = "--offload-miss-slots" if self.offload_miss_slots is not None else "--offload-draft-experts"
+                raise UsageError(f"{flag} requires single-GPU --enable-offload --offload-only")
+        if self.offload_draft_experts is not None:
+            spec = self.speculation
+            if spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1:
+                raise UsageError("--offload-draft-experts requires positive DSpark draft depth")
+            if any(gpu.capability != (12, 0) for gpu in context.gpus):
+                raise UsageError("--offload-draft-experts requires SM120")
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
@@ -947,6 +1001,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
         )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    if tmx_source is None:
+        if plan.parameters.offload_draft_experts is not None:
+            raise UsageError("--offload-draft-experts requires a TrellisMX checkpoint")
+        if plan.parameters.offload_miss_slots is not None:
+            raise UsageError("--offload-miss-slots requires a TrellisMX checkpoint")
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
