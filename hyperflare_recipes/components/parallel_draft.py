@@ -1090,7 +1090,8 @@ class PreparedParallelDraftRound:
             return None
         owner = getattr(self, "owner", None)
         weights = getattr(owner, "target_weights", None) or getattr(owner, "weights", None)
-        if weights is None:
+        # Early prediction indexes global token IDs without a cross-rank reduction.
+        if weights is None or getattr(weights, "shard_embed_tokens", False):
             return None
         emb_weight = getattr(weights, "embedding", None)
         if not isinstance(emb_weight, torch.Tensor):

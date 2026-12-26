@@ -547,8 +547,10 @@ class PreparedCompressedMLA:
                  indexed_lengths=None, page_table=None, request_ids=None, window=None, indexed=None, q_angles=None,
                  swa_history=None, swa_history_rows=None,
                  positions=None, cos_sin_cache=None,
-                 wo_scratch=None, wo_handle=None, inv_rope_angles=None):
+                 wo_scratch=None, wo_handle=None, inv_rope_angles=None, sink=None):
         if self.inputs is not None:
+            if sink is not None:
+                raise ValueError("a gathered attention sink requires functional MLA")
             return self._bound_call(
                 indexed=indexed,
                 swa_history=swa_history,
@@ -563,6 +565,7 @@ class PreparedCompressedMLA:
             swa_history_rows,
             required=False if (self.fused_mxfp8_wo or wo_scratch is not None) else self.swa_history_present,
         )
+        sink = self.sink if sink is None else sink
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
         active_indexed = self.indexed if indexed is None else indexed
         if self.fused_mxfp8_wo:
@@ -573,7 +576,7 @@ class PreparedCompressedMLA:
                 for shape, dtype in self.mxfp8_bases_layout
             )
             _attend_mxfp8_wo(query, self.window if window is None else window, indices, lengths, active_indexed,
-                indexed_indices, indexed_lengths, page_table, self.sink, positions, cos_sin_cache,
+                indexed_indices, indexed_lengths, page_table, sink, positions, cos_sin_cache,
                 values, scale_rows, scale_mma, scratch, self.scale, self.plan.handle)
             return values, scale_rows, scale_mma
         if wo_scratch is not None:
@@ -581,7 +584,7 @@ class PreparedCompressedMLA:
                 raise ValueError("fused MXFP8 MLA requires wo_scratch, wo_handle, and inv_rope_angles together")
             _attend_mxfp8(
                 query, self.window if window is None else window, indices, lengths, active_indexed,
-                indexed_indices, indexed_lengths, page_table, self.sink, wo_scratch, scratch,
+                indexed_indices, indexed_lengths, page_table, sink, wo_scratch, scratch,
                 inv_rope_angles, self.scale, self.plan.handle, wo_handle, q_angles, request_ids,
             )
             return wo_scratch
@@ -589,11 +592,11 @@ class PreparedCompressedMLA:
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
         if q_angles is None and request_ids is None:
             _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
-                    indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
+                    indexed_indices, indexed_lengths, page_table, sink, output, scratch, self.scale,
                     self.plan.handle, swa_history, swa_history_rows)
         else:
             _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
-                    indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
+                    indexed_indices, indexed_lengths, page_table, sink, output, scratch, self.scale,
                     self.plan.handle, swa_history, swa_history_rows, q_angles, request_ids)
         return output
 

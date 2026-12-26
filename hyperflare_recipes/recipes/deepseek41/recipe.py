@@ -36,7 +36,10 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .config import (
+    DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION,
+    TEXT_GEOMETRY, replicated_attention_bytes, token_embedding_rows,
+)
 from .tp3_policy import (
     DeepSeek41TP3Policy,
     SUPPORTED_DCP_DEGREES,
@@ -193,6 +196,14 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
         in_dict=False,
     )
+    shard_embed_tokens: bool = param(
+        False, flag="--shard-embed-tokens", group="advanced options", scope=ParameterScope.TARGET_WEIGHT,
+        help="partition GPU token embeddings by vocabulary row and reduce owner lookups across ranks",
+    )
+    zero_rep_attention: bool = param(
+        False, flag="--zero-rep-attention", group="advanced options", scope=ParameterScope.DEPLOYMENT,
+        help="gather encoder attention weights from decode shards on one host; requires --row-shard-attention",
+    )
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -314,6 +325,8 @@ class DeepSeek41Parameters(RecipeParameters):
         )
 
     def __post_init__(self):
+        if type(self.shard_embed_tokens) is not bool or type(self.zero_rep_attention) is not bool:
+            raise TypeError("shard_embed_tokens and zero_rep_attention must be booleans")
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
@@ -439,7 +452,7 @@ class DeepSeek41Parameters(RecipeParameters):
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
         spec = self.speculation
-        return DeepSeek41TP3Policy.resolve(
+        policy = DeepSeek41TP3Policy.resolve(
             world_size=world,
             prefill_chunk_size=self.prefill_chunk,
             row_shard_prefill=self.row_shard_prefill,
@@ -461,6 +474,17 @@ class DeepSeek41Parameters(RecipeParameters):
             dcp_degree=self.dcp_degree,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+        )
+        return self.embedding_placement(policy)
+
+    def embedding_placement(self, policy: DeepSeek41TP3Policy) -> DeepSeek41TP3Policy:
+        """An explicit device shard replaces only the automatic host token table."""
+        if not self.shard_embed_tokens or not policy.memory.embed_host:
+            return policy
+        return replace(
+            policy,
+            memory=replace(policy.memory, embed_host=False, embed_rows=False, shard_host_embed=False),
+            decode=replace(policy.decode, overlap_host_embed=False),
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
@@ -603,6 +627,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if self.zero_rep_attention and (not self.row_shard_attention or self.multi_host):
+            raise UsageError("--zero-rep-attention requires --row-shard-attention on a single host")
+        if self.shard_embed_tokens and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError("--shard-embed-tokens requires the SM120 or SM121 tensor-parallel recipe")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -677,8 +705,11 @@ class DeepSeek41Parameters(RecipeParameters):
                         child_params,
                         row_shard_prefill=False,
                         row_shard_attention=False,
+                        zero_rep_attention=False,
                     )
                     strip_flags.extend(("--row-shard-prefill", "--row-shard-attention"))
+                    if self.zero_rep_attention:
+                        strip_flags.append("--zero-rep-attention")
             elif self.resident_max_concurrency is not None:
                 target_mc = int(self.resident_max_concurrency)
                 base_mc = int(child_params.max_concurrency)
@@ -845,7 +876,14 @@ class DeepSeek41Parameters(RecipeParameters):
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
-        if self.row_shard_attention and context.world_size is not None:
+        if self.shard_embed_tokens and context.world_size is not None:
+            # The base checkpoint estimate already divides total bytes by TP; EXL3 counts a full table.
+            vocab = TEXT_GEOMETRY["vocab_size"]
+            row_bytes = TEXT_GEOMETRY["hidden_size"] * 2
+            rows = token_embedding_rows(vocab, context.world_size, context.lcm_shards)
+            included = vocab * row_bytes if exl3_estimate is not None else vocab * row_bytes // context.world_size
+            weights_bytes += rows * row_bytes - included
+        if self.row_shard_attention and not self.zero_rep_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
                 prompt_logprobs=bool(self.prompt_logprobs and self.prompt_logprobs.enabled),
@@ -870,6 +908,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
         else:
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
+        # Preserve the manifest of existing replicated exports, including target-weight reuse.
+        entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest

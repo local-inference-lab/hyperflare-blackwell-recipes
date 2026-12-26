@@ -70,6 +70,14 @@ QUALIFIED_ENCODER_SCHEDULE = {
 }
 
 
+def token_embedding_rows(vocab_size, world, lcm_shards):
+    """Pad the global vocabulary once so every TP width owns whole, identical row atoms."""
+    atoms = world if lcm_shards is None else lcm_shards
+    if type(atoms) is not int or atoms < 1 or atoms % world:
+        raise ValueError("embedding lcm_shards must be a positive multiple of the tensor-parallel size")
+    return ((vocab_size + atoms - 1) // atoms) * (atoms // world)
+
+
 def full_attention_encoder_layers(config):
     """Encoder layers without global KV compression or sparse indexing (`pipelined_attn == 'full'`)."""
     stop = config.decoder_start

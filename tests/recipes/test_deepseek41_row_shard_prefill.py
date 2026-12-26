@@ -1001,6 +1001,7 @@ def _build_roce_decoder_for_eligibility(
     encoder_only: bool = True,
     with_replicated_attn: bool = True,
     with_engram_full: bool = True,
+    weight_runtime=None,
 ):
     from hyperflare_recipes.components import collectives as recipe_collectives
 
@@ -1175,6 +1176,7 @@ def _build_roce_decoder_for_eligibility(
         coordinator=None,
         session=None,
         name=f"test_roce_{tokens}",
+        weight_runtime=weight_runtime,
         workspace=arena,
         scoring=scoring_obj,
         encoder_only=encoder_only,

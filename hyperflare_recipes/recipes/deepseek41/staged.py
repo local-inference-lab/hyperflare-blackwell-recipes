@@ -1159,6 +1159,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "persistent_incoming", False)),
         _persistent_decode_sig(getattr(layer, "persistent_decode", None)),
         _attention_sig(getattr(layer, "attention", None)),
+        *((layer.weight_gather.layout,) if getattr(layer, "weight_gather", None) is not None else ()),
         experts_sig,
         bool(is_aux),
         bool(is_deferred_aux),

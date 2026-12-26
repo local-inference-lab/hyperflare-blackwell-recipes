@@ -202,6 +202,11 @@
     memory measurement against default CSF; preparation wiring, native-scale
     memory costs, and CPU tests are complete).
 
+[ ] Qualify DeepSeek V4.1 multi-GPU serving with --shard-embed-tokens and
+    --zero-rep-attention separately and together. Export unified TP3 and TP4
+    cores and compare prefill and decode logits, KV capacity, and throughput
+    against replicated weights in `flare run`. Check offloaded entries with
+    sharded embeddings and without attention gathers.
 [ ] Review fusion of pooled DeepSeek V4.1 indexer lengths: captured graphs split
     clamp from amax and retain explicit copy kernels. Measure complete GPU steps
     before changing shared storage lowering.

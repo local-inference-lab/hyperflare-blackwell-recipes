@@ -95,6 +95,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     and `--row-shard-attention` while resident entries retain them. Qualified for
     text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
     RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
+  - `--shard-embed-tokens` (target-weight scope): partitions the GPU token
+    embedding table by vocabulary row on SM120 and SM121. The target and
+    drafter reduce lookup results across ranks. Device shards take precedence
+    over automatic host placement of the token table, without changing vision,
+    Markov or Engram placement. Unified exports pad the vocabulary to a common
+    multiple of the TP widths. Changing this layout requires a fresh weight
+    export. SM103 rejects the option.
+  - `--zero-rep-attention` (deployment scope): requires `--row-shard-attention`
+    on a single host. Eligible DMA prefill layers gather MXFP8 projections and
+    FP32 sinks from decode shards once for both halves. Without this flag,
+    automatic TP3 projection gathering retains the replicated sinks. Unified
+    exports strip the flag from offloaded entries. Both flags default to off;
+    multi-GPU qualification is tracked in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local

@@ -185,7 +185,8 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
     )
 
 
-def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypatch):
+@pytest.mark.parametrize("gathered", [False, True])
+def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypatch, gathered):
     """Functional tracing emits fused MLA->MXFP8 WO custom ops without a BF16 [M, H, 512] intermediate."""
     tokens, heads, groups, group_width, hidden = 64, 16, 2, 4096, 5120
     has_native_wo = (
@@ -238,13 +239,26 @@ def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypa
     positions = torch.arange(tokens, dtype=torch.int32)
     cos_sin_cache = torch.zeros((tokens, 64), dtype=torch.float32)
 
-    def forward(query, w_idx, w_len, pos, cs):
-        bases = mla_op(query, w_idx, w_len, positions=pos, cos_sin_cache=cs)
-        return wo_op(bases)
+    attention = object.__new__(ds_attention.PreparedAttention)
+    attention.attention, attention.output_projection = mla_op, wo_op
+    attention.fused_mxfp8_wo = True
+    sink, output_weight = mla_op.sink, wo_op.weights
+    if gathered:
+        mla_op.sink = wo_op.weights = None
+
+    def forward(query, w_idx, w_len, pos, cs, sink_input):
+        bases = attention._run_mla_block(
+            query, w_idx, w_len, idx_sel=None, idx_len=None, pt_sh=None, req_sh=None,
+            window_cache=None, positions=pos, layer_angles=cs, sink=sink_input if gathered else None,
+        )
+        return attention.run_output_projection(bases, weights=output_weight if gathered else None)
 
     gm = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
-        q, window_indices, window_lengths, positions, cos_sin_cache
+        q, window_indices, window_lengths, positions, cos_sin_cache, sink
     )
+    if gathered:
+        sink_arg = [node for node in gm.graph.nodes if node.op == "placeholder"][-1]
+        assert any(str(user.target) == "flare.compressed_mla_mxfp8_wo.default" for user in sink_arg.users)
     targets = [str(node.target) for node in gm.graph.nodes if node.op == "call_function"]
     assert "flare.compressed_mla_mxfp8_wo.default" in targets
     assert expected_wo_target in targets

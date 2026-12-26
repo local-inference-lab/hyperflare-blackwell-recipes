@@ -23,7 +23,6 @@ import triton.language as tl
 
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA
-from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -41,7 +40,7 @@ from .attention import (
     normalize,
     resolve_split_swa_h24,
 )
-from .decoder import PreparedLayer
+from .decoder import PreparedLayer, prepare_token_embedding
 
 
 @triton.jit
@@ -247,6 +246,7 @@ class PreparedDFly2Correction:
         name,
         workspace,
         mla_compute_mode="bf16",
+        examples=None,
     ):
         c = weights.draft.correction
         text = weights.config.text
@@ -292,9 +292,9 @@ class PreparedDFly2Correction:
         record_numeric_tensor(self.token_offsets)
         angles_tpl = torch.zeros((batch, 64), dtype=torch.float32, device=device)
 
-        self.embed = PreparedEmbedding(
-            weights.embedding, tok_tpl, emb_tpl, session=session, name=name + ".embed"
-        ).functional(session=session, dynamic_inputs=True)
+        self.embed = prepare_token_embedding(
+            weights, tok_tpl, emb_tpl, runtime=runtime, coordinator=coordinator, session=session,
+            name=name + ".embed", examples=examples)
         self.embed_norm = PreparedRMSNorm(
             emb_tpl, self.embed_norm_w, enorm_tpl, eps=self.eps, session=session, name=name + ".embed_norm"
         ).functional()
@@ -470,10 +470,9 @@ class PreparedDFly2Draft:
         self.hidden_size = weights.config.text["hidden_size"]
         self.target_kv_layers = draft_cfg.target_kv_layers
 
-        self.embedding = PreparedEmbedding(
-            weights.embedding, metadata.token_ids, scratch.embedding,
-            num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding",
-        ).functional(session=session, dynamic_inputs=True)
+        self.embedding = prepare_token_embedding(
+            weights, metadata.token_ids, scratch.embedding, runtime=runtime, coordinator=coordinator,
+            num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding", examples=examples)
 
         # MTPFusion on slot 0 (anchor slot)
         mf = weights.draft.mtp_fusion
@@ -549,7 +548,7 @@ class PreparedDFly2Draft:
         self.recurrent = PreparedDFly2Correction(
             weights, batch, metadata.page_table.shape[1], pool, rotary,
             runtime=runtime, coordinator=coordinator, session=session,
-            name=name + ".corr", workspace=workspace, mla_compute_mode=mla_compute_mode,
+            name=name + ".corr", workspace=workspace, mla_compute_mode=mla_compute_mode, examples=examples,
         )
 
         self.head_hidden_shape = (tokens, self.hidden_size)

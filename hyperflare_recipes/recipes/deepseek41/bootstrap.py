@@ -125,7 +125,7 @@ from .dcp import (
     enter_runtime_capture,
     page_tokens_for_dcp,
 )
-from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
+from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime, _require_encoder_attention_gather
 from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -376,7 +376,7 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 
 
 def _forward_factories(mla_compute_mode, *, vision,
-                       draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
+                       draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None, weight_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
                        policy: DeepSeek41TP3Policy | None = None,
                        dcp_context=None):
@@ -391,6 +391,7 @@ def _forward_factories(mla_compute_mode, *, vision,
         vision=vision,
         mla_compute_mode=mla_compute_mode,
         kv_runtime=kv_runtime,
+        weight_runtime=weight_runtime,
         engram_gather_runtime=engram_gather_runtime,
         examples=examples,
         row_shard_prefill=row_shard_prefill,
@@ -613,6 +614,12 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         if type(self.stream_overlap) is not bool:
             raise TypeError("stream_overlap must be a boolean")
+        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        if self.parameters.zero_rep_attention and (
+                not self.row_shard_attention or self.parameters.multi_host or spans_hosts):
+            raise ValueError("zero_rep_attention requires row_shard_attention on a single host")
+        if self.parameters.shard_embed_tokens and self.sm103 is not None:
+            raise ValueError("SM103 preparation requires a replicated token embedding")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
@@ -677,7 +684,6 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.is_dfly2 and len(self.devices) < 2:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
-        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         resolved_sm121: bool | None = None
         if self.dcp or self.policy is None:
             resolved_sm121 = (
@@ -741,7 +747,9 @@ class PreparationConfig(BasePreparationConfig):
                     else 64
                 ),
             )
-            object.__setattr__(self, "policy", resolved)
+        else:
+            resolved = self.policy
+        object.__setattr__(self, "policy", self.parameters.embedding_placement(resolved))
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:
@@ -1043,6 +1051,19 @@ def _prefill_dma_tokens(config) -> int:
         if _prefill_uses_dma(packed, world, stream_overlap=config.stream_overlap):
             needed = max(needed, _full_tokens(packed))
     return needed or _full_tokens(max(dma_caps))
+
+
+def _weight_gather_runtime(config, weights, group, device, *, coordinator, prefill_collective, ipc):
+    """Give weight planes a separate 10 MiB DMA ring while the previous FFN reduction runs."""
+    from b12x.comm import pcie
+
+    if not (config.parameters.zero_rep_attention and config.stream_overlap):
+        return None
+    _require_encoder_attention_gather(weights)
+    if not isinstance(prefill_collective, pcie.DmaAllReduce) or coordinator.spans_hosts:
+        return None
+    # Larger planes use multiple transfers rather than increasing the persistent IPC slab.
+    return create_dma_all_reduce_runtime(group, device, max_tokens=1024, hidden_size=5120, ipc=ipc)
 
 
 def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int:
@@ -2392,6 +2413,8 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    embedding_rows: int | None = None,
+    zero_rep_attention: bool = False,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2409,6 +2432,10 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if embedding_rows is not None:
+        payload["embedding_rows"] = embedding_rows
+    if zero_rep_attention:
+        payload["zero_rep_attention"] = True
     return payload
 
 
@@ -2910,6 +2937,8 @@ def _prepare_rank_impl(
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
+                                    zero_rep_attention=config.parameters.zero_rep_attention,
+                                    shard_embed_tokens=config.parameters.shard_embed_tokens,
                                     tiered_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
@@ -3083,6 +3112,9 @@ def _prepare_rank_impl(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             verification_samples=verification_samples, load_engram_full=load_engram_full,
             small_ipc=small_ipc)
+        weight_collective = _weight_gather_runtime(
+            config, weights, group, device, coordinator=coordinator, prefill_collective=prefill_collective,
+            ipc=core_storage.peer_storage)
         kv_collective = _kv_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             prefill_collective=prefill_collective, small_ipc=small_ipc)
@@ -3312,6 +3344,8 @@ def _prepare_rank_impl(
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
+            zero_rep_attention=config.parameters.zero_rep_attention,
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
@@ -3450,7 +3484,7 @@ def _prepare_rank_impl(
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
-            kv_runtime=kv_collective,
+            kv_runtime=kv_collective, weight_runtime=weight_collective,
             engram_gather_runtime=prefill_collective,
             examples=examples,
             row_shard_prefill=config.row_shard_prefill,
@@ -3903,6 +3937,7 @@ def _prepare_rank_impl(
         capture_collectives = _capture_collective_target(
             collective,
             prefill_collective,
+            weight_collective,
             *(dcp_context.capture_collectives() if dcp_context is not None else ()),
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
@@ -4000,6 +4035,8 @@ def _prepare_rank_impl(
         "mla_compute_mode": config.mla_compute_mode,
         "row_shard_prefill": config.row_shard_prefill,
         "row_shard_attention": config.row_shard_attention,
+        "zero_rep_attention": config.parameters.zero_rep_attention,
+        "shard_embed_tokens": config.parameters.shard_embed_tokens,
         "packed_prefill": config.packed_prefill,
         "packed_prefill_shapes": packed_shapes,
         "speculative_method": config.speculative_method,
@@ -4067,13 +4104,13 @@ def _prepare_rank_impl(
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, weight_collective, context_collective, small_peer_slab,
             *(dcp_context.close_resources() if dcp_context is not None else ()),
             dcp_subgroup_closer,
             coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, weight_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
              *(dcp_context.close_resources() if dcp_context is not None else ()),
              small_peer_slab, dcp_subgroup_closer,
              getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))

@@ -367,7 +367,7 @@ def test_prepared_draft_logit_slice_reuses_backbone_and_matches_full_block(monke
             head_calls.append((self.name, hidden.shape[0]))
             return torch.nn.functional.linear(hidden.float(), self.weight.float()).bfloat16()
 
-    monkeypatch.setattr(dspark, "PreparedEmbedding", FakeEmbedding)
+    monkeypatch.setattr("hyperflare_recipes.recipes.deepseek41.decoder.PreparedEmbedding", FakeEmbedding)
     monkeypatch.setattr(dspark, "Rotary", lambda cfg, dev: "rotary")
     monkeypatch.setattr(dspark, "AttentionIndices", FakeWindowMetadata)
     monkeypatch.setattr(dspark, "PreparedLayer", FakeLayer)

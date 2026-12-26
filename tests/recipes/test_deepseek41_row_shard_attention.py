@@ -394,6 +394,15 @@ def test_model_weights_replicated_attention_loading_and_misc_component_routing(m
     assert all(v["group"] == "misc" and v["storage"] == "stable" for v in rep_views)
     assert not any("replicated_attention" in name for name, *_ in declared_views(decl_off))
 
+    replicated_calls.clear()
+    gathered = ds_weights.ModelWeights.load(
+        manifest, "cpu", shard=TensorParallelShard(1, 4), row_shard_attention=True, zero_rep_attention=True,
+    )
+    assert not replicated_calls and gathered.replicated_attention is None
+    declared = declare_weights(gathered, components=("embedding", "norm", "head", "vision", "draft"))
+    assert [(v["name"], v["group"], v["storage"], v["element_bytes"], v["shape"], v["stride"])
+            for v in weight_payload_declaration(declared)["views"] if v["group"].startswith("layer-")] == layer_views_off
+
 
 def test_prepared_attention_shard_validation_and_rank_invariant_execution(monkeypatch):
     cfg = _qualified_model_config()

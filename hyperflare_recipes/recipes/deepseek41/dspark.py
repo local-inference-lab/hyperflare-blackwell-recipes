@@ -9,7 +9,6 @@ from weakref import WeakKeyDictionary
 
 import torch
 
-from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.persistent_decode import link_persistent_decode_layers
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -24,6 +23,7 @@ from .decoder import (
     initial_mix,
     mma_pad_layouts,
     persistent_mma_pads,
+    prepare_token_embedding,
 )
 from .tp3_policy import DeepSeek41TP3Policy
 
@@ -92,13 +92,13 @@ class PreparedDraft:
                     rows=metadata.token_ids.numel(),
                     noise_token=weights.config.draft.noise_token,
                 )
-                if policy is not None and policy.memory.embed_rows
+                if policy is not None and policy.memory.embed_rows and not getattr(weights, "shard_embed_tokens", False)
                 else None
             )
-            self.embedding = None if self.host_rows is not None else PreparedEmbedding(
-                weights.embedding, metadata.token_ids, scratch.embedding,
-                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding"
-            ).functional(session=session, dynamic_inputs=True)
+            self.embedding = None if self.host_rows is not None else prepare_token_embedding(
+                weights, metadata.token_ids, scratch.embedding, runtime=runtime, coordinator=coordinator,
+                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding", examples=examples,
+            )
             rotary = Rotary(weights.config, scratch.embedding.device)
             self.split_swa_h24 = resolve_split_swa_h24(
                 scratch=scratch,
