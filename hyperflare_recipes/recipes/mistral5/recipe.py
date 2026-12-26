@@ -285,9 +285,9 @@ def _mxfp8_gdp_weight_savings(
     qkv_rows = qkv_gate_rows // world_size
     o_cols = out_cols // world_size
     qkv_bf16 = qkv_rows * hidden_size * 2
-    qkv_mx = mxfp8_packed_bytes(qkv_rows, hidden_size)
+    qkv_mx = mxfp8_packed_bytes(qkv_rows, hidden_size, retain_scale_rows=False)
     wo_bf16 = hidden_size * o_cols * 2
-    wo_mx = mxfp8_packed_bytes(hidden_size, o_cols)
+    wo_mx = mxfp8_packed_bytes(hidden_size, o_cols, retain_scale_rows=False)
     return gdp_layers * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
 
 
@@ -318,7 +318,7 @@ class GDPQuantizationParameters(ParameterGroup):
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
         help="quantize GDP wqkv_gate and wo projections to MXFP8 while keeping w_decay_beta in BF16;"
-        " saves ~1.71 GiB / world_size (Nano) or ~6.55 GiB / world_size (Flash) and accelerates decode and prefill",
+        " saves ~1.77 GiB / world_size (Nano) or ~6.76 GiB / world_size (Flash) and accelerates decode and prefill",
         status_label=lambda v: f"GDP {v}" if v else None,
     )
 

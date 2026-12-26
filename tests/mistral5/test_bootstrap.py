@@ -3481,7 +3481,7 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
         _mxfp8_gdp_weight_savings,
     )
 
-    expected_savings = {1: 1_840_250_880, 2: 920_125_440, 4: 460_062_720}
+    expected_savings = {1: 1_901_592_576, 2: 950_796_288, 4: 475_398_144}
     assert _mxfp8_gdp_weight_savings(world_size) == expected_savings[world_size]
 
     cfg_path = tmp_path / "flare.toml"

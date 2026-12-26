@@ -20,12 +20,13 @@ from ignition.parameters import (
 )
 
 
-def mxfp8_packed_bytes(rows: int, cols: int) -> int:
-    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+def mxfp8_packed_bytes(rows: int, cols: int, *, retain_scale_rows: bool = True) -> int:
+    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus UE8M0 scales)."""
     if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
         raise ValueError("packed MXFP8 linear weights require positive 128-aligned dimensions")
     values = rows * cols
-    return values + 2 * (values // 32)
+    scale_planes = 2 if retain_scale_rows else 1
+    return values + scale_planes * (values // 32)
 
 
 def mxfp8_linear_bytes(rows: int, cols: int, *, retain_scale_rows: bool = True) -> int:
