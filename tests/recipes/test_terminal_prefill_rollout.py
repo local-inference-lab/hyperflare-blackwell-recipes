@@ -537,6 +537,7 @@ def test_functional_non_sampling_decoders_skip_head_during_forward():
     kimi.replay = None
     kimi.vision_state = None
     kimi.row_shard_prefill = False
+    kimi.pipeline_chunk = None
     kimi.auxiliary_layers = ()
     kimi.weights = SimpleNamespace(config=SimpleNamespace(text={"attn_res_block_size": 1, "rms_norm_eps": 1e-6}))
     kimi.embedding = SimpleNamespace(

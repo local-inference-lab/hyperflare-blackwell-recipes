@@ -407,10 +407,20 @@ class PreparedLayer:
         attended, records = self.attention(source, metadata, indices)
         attended = self.attention_reduce(attended)
         residual, post, comb, normalized = self.ffn_hc(attended, residual, post, comb)
-        routed, shared = self._run_ffn(
-            normalized, overlap=self.concurrent_shared, launch_order=None, metadata=metadata
-        )
-        output = self.mlp_reduce(routed, addend=shared)
+        if (
+            self.concurrent_shared is None
+            and not getattr(self.mlp_reduce, "fused_addend", False)
+            and getattr(self.shared, "supports_residual", False)
+        ):
+            routes = self.router(self.router_projection(normalized), metadata)
+            routed = self.experts(normalized, routes.ids, routes.weights)
+            summed = self.shared(normalized, residual=routed)
+            output = summed if self.mlp_reduce.single else self.mlp_reduce(summed)
+        else:
+            routed, shared = self._run_ffn(
+                normalized, overlap=self.concurrent_shared, launch_order=None, metadata=metadata
+            )
+            output = self.mlp_reduce(routed, addend=shared)
         if self.post is None:
             return (output, residual, post, comb), records
         result = self.post(output, residual, post, comb, torch.empty_like(residual))

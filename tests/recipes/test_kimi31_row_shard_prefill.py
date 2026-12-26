@@ -149,12 +149,13 @@ def _cpu_scale_columns(source, weight, out):
     return out
 
 
+@pytest.mark.parametrize("padding", [0, 3])
 @pytest.mark.parametrize("subchunks", [1, 2])
 @pytest.mark.parametrize("aux_stream", ["attn_res", "prefix"])
 @pytest.mark.parametrize("split_moe,split_kda", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("aux_layers", [(1, 3, 4), ()])
 def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
-    monkeypatch, subchunks, aux_stream, split_moe, split_kda, aux_layers
+    monkeypatch, subchunks, aux_stream, split_moe, split_kda, aux_layers, padding
 ):
     """Verify exact bit-for-bit parity of row-sharded prefill (M=2, subchunks=1,2) vs serial decoder."""
     monkeypatch.setattr(kimi_residual.ResidualStream, "mix", _cpu_mix)
@@ -167,16 +168,18 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
     reduce_step = 8  # 2 rows per rank per subchunk
     h = reduce_step * subchunks
     tokens = 2 * h
+    live = tokens - padding
     hidden = 16
     latent = 8
     c_local = latent // world
     eps = 1e-5
     block_size = 2
-    layer_kinds = ("kda", "kda", "kda", "dsa", "kda")  # Dense L0 + KDA->KDA->DSA->KDA MoE transitions
+    # The final KDA pair lets a split KDA with a pending tail prepare the next KDA's input.
+    layer_kinds = ("kda", "kda", "kda", "dsa", "kda", "kda")
 
     # Deterministic input embedding shared across ranks.
     embedding_full = torch.randn((tokens, hidden), dtype=torch.bfloat16)
-    sample_indices = torch.tensor([0, tokens // 2 - 1, tokens // 2, tokens - 1], dtype=torch.int64)
+    sample_indices = torch.tensor([0, h - 1, h, live - 1], dtype=torch.int64)
 
     # Shared layer weights.
     layer_weights = []
@@ -379,6 +382,13 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
                 def __call__(self, down, logits, *, dependencies=()):
                     return cluster_rg(rank, down, logits)
 
+            router_calls = []
+
+            def route(logits, *, num_valid_tokens):
+                rows = logits.shape[0]
+                router_calls.append((rows, num_valid_tokens.item()))
+                return SimpleNamespace(ids=torch.zeros((rows, 2), dtype=torch.int32), weights=torch.ones((rows, 2)))
+
             dec.layers = []
             for idx, (w, kind) in enumerate(zip(layer_weights, layer_kinds, strict=True)):
                 attn = FakeAttn(w, kind)
@@ -400,7 +410,7 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
                     mlp.router_projection = lambda x, _w=w: (x.float() @ _w["router_w"].float())
                     mlp.down = lambda x, _w=w: (x.float() @ _w["down_w"].float()).to(torch.bfloat16)
                     mlp.shared = _FakeShared(w["shared_w"])
-                    mlp.router = lambda log, *, num_valid_tokens=None: SimpleNamespace(ids=torch.zeros((log.shape[0], 2), dtype=torch.int32), weights=torch.ones((log.shape[0], 2)))
+                    mlp.router = route
                     expert_rows = []
                     mlp.expert_rows = expert_rows
 
@@ -425,14 +435,16 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
 
             meta = SimpleNamespace(
                 token_ids=torch.zeros(tokens, dtype=torch.int32),
-                live_counts=torch.tensor([tokens, 1], dtype=torch.int32),
+                live_counts=torch.tensor([live, 1], dtype=torch.int32),
                 starts=torch.zeros(1, dtype=torch.int32),
-                lengths=torch.tensor([tokens], dtype=torch.int32),
-                query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+                lengths=torch.tensor([live], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, live], dtype=torch.int32),
                 state_rows=torch.zeros(1, dtype=torch.int32),
                 sample_indices=sample_indices,
             )
             results[rank] = dec(meta)
+            expected_routes = [(h, h), (h, h - padding)] if row_shard and split_moe else [(tokens, live)]
+            assert router_calls == expected_routes * (len(layer_kinds) - 1)
             expected_rows = [h, h] if (row_shard and split_moe) else [tokens]
             for _, _, mlp_obj, _, _, _ in dec.layers:
                 if isinstance(mlp_obj, PreparedLatentMoE):

@@ -14,6 +14,39 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from hyperflare_recipes.components import block_fp8, expert_overlap, mlp, moe, moe_sm103
 
 
+@pytest.mark.parametrize("shape", [(), (1,)])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_slice_valid_tokens_device_offset(shape, dtype):
+    live = torch.tensor([13], dtype=torch.int32)
+    offset = torch.full(shape, 9, dtype=dtype)
+    result = moe.slice_valid_tokens(live, offset, 8)
+    torch.testing.assert_close(result, torch.tensor([4], dtype=torch.int32))
+    result.zero_()
+    torch.testing.assert_close(live, torch.tensor([13], dtype=torch.int32))
+    torch.testing.assert_close(offset, torch.full(shape, 9, dtype=dtype))
+
+
+@pytest.mark.parametrize("offset", [
+    1.5, True, torch.tensor(1.5), torch.tensor([True]), torch.tensor([1], dtype=torch.int16),
+    torch.empty(0, dtype=torch.int32), torch.tensor([1, 2]), torch.tensor([[1]]),
+    torch.tensor([1]).to_sparse(), torch.empty((), device="meta", dtype=torch.int64),
+])
+def test_slice_valid_tokens_rejects_invalid_offset(offset):
+    live = torch.tensor([7], dtype=torch.int32)
+    with pytest.raises(ValueError, match="slice offset"):
+        moe.slice_valid_tokens(live, offset, 8)
+    torch.testing.assert_close(live, torch.tensor([7], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("live,offset,expected", [
+    (2**32 + 5, 2**32, 5), (2**32, 0, 8),
+    (-2**63, torch.tensor([2**63 - 1]), 0), (2**63 - 1, 2**63, 0),
+])
+def test_slice_valid_tokens_clamps_before_narrowing(live, offset, expected):
+    result = moe.slice_valid_tokens(torch.tensor([live], dtype=torch.int64), offset, 8)
+    torch.testing.assert_close(result, torch.tensor([expected], dtype=torch.int32))
+
+
 @pytest.mark.parametrize("arena_owned", [False, True])
 def test_scale_priming_drops_binding_templates_from_arena_owned_payload(arena_owned):
     from b12x._lib.quant.csf_blocks_tuning import _Binding

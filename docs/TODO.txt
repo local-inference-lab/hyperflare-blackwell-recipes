@@ -215,9 +215,11 @@
     pin and matched TP4 SM120 PCIe export and serving pass parity and
     timing checks.
 
-[ ] Measure direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE;
-    pooled add-then-copy expressions can retain an extra device copy. Check
-    Step 5 separately because its expert sum uses FP32 intermediates.
+[ ] Measure direct expert-sum output writes in Qwen3.8 MoE and full exported
+    DeepSeek V4 cores; DeepSeek V4 now fuses `shared(normalized, residual=routed)`
+    when `supports_residual` is available without `fused_addend` or
+    `concurrent_shared`. Check Step 5 separately because its expert sum uses
+    FP32 intermediates.
 
 [ ] Qualify overlap of sparse selection with query projection in complete
     DeepSeek V4.1 exports. Compare exact selected IDs and attention output
@@ -557,13 +559,11 @@
     rejections in `Qwen38Parameters.validate` and `_validate_rotary_context`
     when a scaled core exports and serves on SM103.
 
-[ ] Wire `num_valid_tokens` (`metadata.live_counts[:1]`) into the remaining
-    `PreparedRouter` recipes (`deepseek4` on non-prefill modes, where prefill
-    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, and `step5`,
-    which pass `correction_bias` without `num_valid_tokens`; and
-    `qwen38`, which calls unbiased `PreparedRouter` without
-    `num_valid_tokens`). Plain-scale DeepSeek V4.1 checkpoints require SM103
-    MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4
+[ ] Qualify `num_valid_tokens` routing across complete multi-GPU exported cores
+    and SM103. The non-pipelined `PreparedRouter` paths were wired earlier, and
+    the pipelined and row-sharded prefill paths in `kimi3`, `glm53`, and
+    `qwen38` are now wired; full multi-rank checkpoint qualification remains
+    open. Plain-scale DeepSeek V4.1 checkpoints require SM103 MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4
     storage) before valid-token routing can be qualified on SM103; the `csf`
     scale-compression route is not blocked by this prerequisite. Repeat
     compiled-layer replay and signed TP4 serving on SM120 PCIe and SM121 RoCE

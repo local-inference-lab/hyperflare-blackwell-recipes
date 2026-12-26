@@ -333,12 +333,13 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
             return source if addend is None else (source + addend)
 
     class _StubGlmMoe:
-        def __init__(self, *args, **kwargs):
-            pass
+        def __init__(self, *args, num_valid_tokens, **kwargs):
+            assert num_valid_tokens is preparation_count
 
         def __call__(self, x, *, num_valid_tokens=None, combine_output=True):
             mlp_calls.append((num_valid_tokens, combine_output))
-            routed = x * 2
+            live = torch.arange(x.shape[0]) < num_valid_tokens
+            routed = (x * 2) * live[:, None]
             shared = x * 3
             if not combine_output:
                 return routed, shared
@@ -393,6 +394,7 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
         router=None, correction=None, shared=None, experts=None, experts_a4_prefill=False,
     )
     gathered_input = torch.zeros((tokens, hidden), dtype=torch.bfloat16) if row_sharded else None
+    preparation_count = torch.tensor([tokens], dtype=torch.int32)
     valid_tokens = torch.tensor([3], dtype=torch.int32)
     source = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
     output = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
@@ -403,7 +405,7 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
         mode="prefill", runtime=runtime, coordinator=SimpleNamespace(hosts=()), session=_Session(),
         name="layer0", workspace=SimpleNamespace(overlap=False),
         gathered_input=gathered_input,
-        num_valid_tokens=valid_tokens,
+        num_valid_tokens=preparation_count,
     )
 
     if row_sharded:
@@ -416,10 +418,11 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
     x = torch.ones((rows, hidden), dtype=torch.bfloat16)
     channel_token = torch.zeros(1, dtype=torch.int32) if with_channel_token else None
     out, _ = layer(x, metadata=None, channel_token=channel_token, num_valid_tokens=valid_tokens)
-    torch.testing.assert_close(out, torch.full((rows, hidden), 5.0, dtype=torch.bfloat16), rtol=0, atol=0)
+    expected = torch.full_like(x, 3)
+    expected[:3] += 2
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
-    expected_nvt = None if row_sharded else valid_tokens
-    assert mlp_calls == [(expected_nvt, not fused_addend)]
+    assert mlp_calls == [(valid_tokens, not fused_addend)]
     if row_sharded:
         # Runtime received addend iff fused_addend is enabled.
         assert (runtime.calls[-1][2] is not None) is fused_addend
@@ -841,6 +844,7 @@ def test_glm53_pipelined_ffn_wires_moe_addend_and_quarter_ops(monkeypatch, patch
     extra_kwargs = {}
     if mlp_quarters:
         extra_kwargs.update(
+            contiguous_shards=True,
             row_shard_attention=True,
             replicated_attention=SimpleNamespace(),
             context=SimpleNamespace(records=object(), shards=SimpleNamespace(world=2)),

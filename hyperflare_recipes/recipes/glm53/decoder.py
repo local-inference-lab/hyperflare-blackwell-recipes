@@ -26,6 +26,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.mhc import MHCScratch, MHCWeights, PreparedMHC, PreparedMHCPost
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
+from hyperflare_recipes.components.moe import slice_valid_tokens, strided_slice_valid_tokens
 
 from .kda import KDAScratch, PreparedGlmKDA
 from .mla import MLAScratch, PreparedGlmMLA
@@ -130,6 +131,21 @@ def _collect_plans(*operators):
     return tuple(p for p in plans if p is not None)
 
 
+def _pipelined_mlp_valid_tokens(live, *, half_tokens, shard_tokens, contiguous_shards, slices):
+    if live is None:
+        return (None,) * slices
+    if not contiguous_shards:
+        if slices != 2:
+            raise ValueError("non-contiguous rank shards only support 2 pipelined FFN slices")
+        return tuple(slice_valid_tokens(live, i * half_tokens, half_tokens) for i in range(2))
+    # A gather concatenates the same sub-slice of each rank's contiguous block.
+    block = 2 * shard_tokens
+    if block % slices != 0:
+        raise ValueError(f"rank block ({block}) must be divisible by slices ({slices})")
+    return tuple(strided_slice_valid_tokens(live, block_tokens=block, slice_index=i,
+                 slice_tokens=block // slices, max_tokens=2 * half_tokens // slices) for i in range(slices))
+
+
 class PreparedGlmLayer:
     """One GLM decoder layer with fused mHC pre/post mixing and TP reductions."""
 
@@ -146,6 +162,8 @@ class PreparedGlmLayer:
                  steering: LayerSteering | None = None):
         if module.block_type not in ("linear_attention", "indexed_attention"):
             raise ValueError("prepared GLM layer requires canonical KDA or sparse MLA attention")
+        if mlp_quarters and not contiguous_shards:
+            raise ValueError("quarter FFNs require contiguous rank shards")
         self.module, self.scratch, self.output = module, scratch, output
         self.has_carry, self.defer_post = carry is not None, defer_post
         self.pipelined = pipelined
@@ -293,7 +311,8 @@ class PreparedGlmLayer:
             )
             self.mlp = PreparedGlmMoe(module.mlp, mlp_buf, mlp_weights, scratch.mlp,
                                       session=session, name=f"{name}.moe", workspace=workspace,
-                                      prefill=mode == "prefill", reserve_sms=moe_reserve_sms)
+                                      prefill=mode == "prefill", reserve_sms=moe_reserve_sms,
+                                      num_valid_tokens=num_valid_tokens)
         else:
             self.mlp = PreparedMLP(mlp_buf, mlp_weights, scratch.mlp.gate_up,
                 scratch.mlp.intermediate, scratch.mlp.output, session=session, name=f"{name}.mlp",
@@ -510,7 +529,7 @@ class PreparedGlmLayer:
             self.mlp = PreparedGlmMoe(module.mlp, mlp_input, mlp_weights, scratch.mlp,
                                       session=session, name=f"{name}.moe", workspace=workspace,
                                       prefill=mode == "prefill", reserve_sms=moe_reserve_sms,
-                                      num_valid_tokens=num_valid_tokens if gathered_input is None else None)
+                                      num_valid_tokens=num_valid_tokens)
         else:
             self.mlp = PreparedMLP(mlp_input, mlp_weights, scratch.mlp.gate_up,
                 scratch.mlp.intermediate, scratch.mlp.output, session=session, name=f"{name}.mlp", workspace=workspace,
@@ -699,13 +718,13 @@ class PreparedGlmLayer:
         if isinstance(self.mlp, PreparedGlmMoe) and getattr(self.mlp_reduce, "fused_addend", False):
             routed, shared = self.mlp(
                 mlp_input,
-                num_valid_tokens=num_valid_tokens if self.mlp_gather is None else None,
+                num_valid_tokens=num_valid_tokens,
                 combine_output=False,
             )
             mlp = self._sync_reduce(self.mlp_reduce, routed, channel_token, addend=shared)
         else:
             mlp_out = (self.mlp(mlp_input, num_valid_tokens=num_valid_tokens)
-                       if isinstance(self.mlp, PreparedGlmMoe) and self.mlp_gather is None else self.mlp(mlp_input))
+                       if isinstance(self.mlp, PreparedGlmMoe) else self.mlp(mlp_input))
             mlp = self._sync_reduce(self.mlp_reduce, mlp_out, channel_token)
         out = mlp if self.post is None else self.post(mlp, mlp_residual, mlp_post, mlp_comb)
         carry_out = (mlp_residual, mlp_post, mlp_comb) if self.post is None else None
@@ -716,22 +735,25 @@ class PreparedGlmLayer:
     def forward_pipelined(self, incoming, metadata, *, meta_a=None, meta_b=None,
                           pos_a=None, pos_b=None, pending_mlp_b=None, records=None,
                           attn_weights=None, weight_gather=None, next_layer_index=None,
-                          pending_cur_o=None, channel_token=None, scale_a=None, scale_b=None, full_scale=None):
+                          pending_cur_o=None, channel_token=None, scale_a=None, scale_b=None, full_scale=None,
+                          mlp_valid_tokens=None):
         """Execute one layer over row-sharded microbatches with a single ordered DMA channel."""
         if channel_token is None:
             channel_token = torch.empty(1, dtype=torch.int32, device=incoming[0].device)
+        if mlp_valid_tokens is None:
+            mlp_valid_tokens = (None,) * (4 if self.mlp_quarters else 2)
         if self.row_shard_kda:
             return self._forward_pipelined_row_shard_kda(
                 incoming, metadata, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
                 pending_cur_o=pending_cur_o, channel_token=channel_token,
-                scale_a=scale_a, scale_b=scale_b)
+                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens)
         if self.row_shard_mla:
             return self._forward_pipelined_row_shard_mla(
                 incoming, metadata, pos_a=pos_a, pos_b=pos_b, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
                 pending_cur_o=pending_cur_o, channel_token=channel_token,
-                scale_a=scale_a, scale_b=scale_b)
+                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens)
         if self.has_carry:
             mlp_a, prev_res_a, prev_post_a, prev_comb_a, prev_res_b, prev_post_b, prev_comb_b = incoming
             res_a, post_a, comb_a, norm_a_sh = self.attention_hc(mlp_a, prev_res_a, prev_post_a, prev_comb_a)
@@ -794,13 +816,14 @@ class PreparedGlmLayer:
 
         out, pend_b, pending_next_w = self._finish_pipelined_ffn(
             ffn_a, ffn_b_sh, (mres_a, mpost_a, mcomb_a), (mres_b, mpost_b, mcomb_b),
-            weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token)
+            weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
+            mlp_valid_tokens=mlp_valid_tokens)
         return (out, pend_b, pending_next_w) if weight_gather is not None else (out, pend_b)
 
     def _forward_pipelined_row_shard_kda(self, incoming, metadata, *, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
                                          pending_cur_o=None, channel_token=None,
-                                         scale_a=None, scale_b=None):
+                                         scale_a=None, scale_b=None, mlp_valid_tokens=None):
         zero_copy = self.attention.zero_copy_segment
         half = self.shard_tokens
         device = incoming[0].device
@@ -939,6 +962,7 @@ class PreparedGlmLayer:
             out, pend_b, pending_next_w = self._finish_pipelined_ffn_quarters(
                 ffns, tuple(ffn_shs), tuple(mlp_carries),
                 weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
+                mlp_valid_tokens=mlp_valid_tokens,
             )
         else:
             att_a = self.attention.output_shard(rec_a, z_a, live_a, weights=attn_weights, token_scale=scale_a)
@@ -953,13 +977,14 @@ class PreparedGlmLayer:
             ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
             out, pend_b, pending_next_w = self._finish_pipelined_ffn(
                 ffn_a, ffn_b_sh, (mres_a, mpost_a, mcomb_a), (mres_b, mpost_b, mcomb_b),
-                weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token)
+                weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
+                mlp_valid_tokens=mlp_valid_tokens)
         return (out, pend_b, pending_next_w) if weight_gather is not None else (out, pend_b)
 
     def _forward_pipelined_row_shard_mla(self, incoming, metadata, *, pos_a, pos_b, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
                                          pending_cur_o=None, channel_token=None,
-                                         scale_a=None, scale_b=None):
+                                         scale_a=None, scale_b=None, mlp_valid_tokens=None):
         if self.mlp_quarters:
             if self.has_carry:
                 mlp_0, mlp_1, mlp_2, c0, c1, c2, c3 = incoming
@@ -1082,6 +1107,7 @@ class PreparedGlmLayer:
                 ffns, (ffn_0_sh, ffn_1_sh, ffn_2_sh, ffn_3_sh),
                 ((mr0, mp0, mk0), (mr1, mp1, mk1), (mr2, mp2, mk2), (mr3, mp3, mk3)),
                 weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
+                mlp_valid_tokens=mlp_valid_tokens,
             )
         else:
             att_a = self.attention.attend_prepared_shard(
@@ -1097,11 +1123,13 @@ class PreparedGlmLayer:
             ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
             out, pend_b, pending_next_w = self._finish_pipelined_ffn(
                 ffn_a, ffn_b_sh, (mres_a, mpost_a, mcomb_a), (mres_b, mpost_b, mcomb_b),
-                weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token)
+                weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token,
+                mlp_valid_tokens=mlp_valid_tokens)
         return (out, pend_b, pending_next_w) if weight_gather is not None else (out, pend_b)
 
     def _finish_pipelined_ffn_quarters(self, ffns, ffn_shs, carries, *,
-                                       weight_gather=None, p_w2a=None, channel_token=None):
+                                       weight_gather=None, p_w2a=None, channel_token=None,
+                                       mlp_valid_tokens):
         device = ffns[0].device
         r_shape, r_stride, r_dtype = self._op_layout(self.mlp_reduce_q[0])
         mlps = tuple(torch.empty_strided(r_shape, r_stride, dtype=r_dtype, device=device) for _ in range(4))
@@ -1117,7 +1145,11 @@ class PreparedGlmLayer:
                                   self._ev_reduce_q[idx - 2].handle)
                 g_deps = [mlps[idx - 2], ffn_shs[idx]]
             stream_event_wait([ffns[idx]], g_deps, self._ev_gather_q[idx].handle)
-            mlp_out_i = self.mlp(ffns[idx])
+            mlp_out_i = (
+                self.mlp(ffns[idx], num_valid_tokens=mlp_valid_tokens[idx])
+                if isinstance(self.mlp, PreparedGlmMoe)
+                else self.mlp(ffns[idx])
+            )
             mlp_outs.append(mlp_out_i)
             r_deps = [ffns[3], mlp_out_i] if idx == 0 else [mlps[idx - 1], mlp_out_i]
             dma_reduce_enqueue(mlp_out_i, mlps[idx], channel_token, r_deps,
@@ -1140,26 +1172,29 @@ class PreparedGlmLayer:
         return tuple(outs), None, pending_next_w
 
     def _finish_pipelined_ffn(self, ffn_a, ffn_b_sh, carry_a, carry_b, *,
-                              weight_gather=None, p_w2a=None, channel_token=None):
-        fuse_addend = isinstance(self.mlp, PreparedGlmMoe) and getattr(self.mlp_reduce_a, "fused_addend", False)
+                              weight_gather=None, p_w2a=None, channel_token=None,
+                              mlp_valid_tokens=(None, None)):
+        mlp_red_a = getattr(self, "mlp_reduce_a", getattr(self, "cr_mlp_reduce_a", None))
+        fuse_addend = isinstance(self.mlp, PreparedGlmMoe) and getattr(mlp_red_a, "fused_addend", False)
+        kw_a = {"num_valid_tokens": mlp_valid_tokens[0]} if (isinstance(self.mlp, PreparedGlmMoe) and mlp_valid_tokens[0] is not None) else {}
+        kw_b = {"num_valid_tokens": mlp_valid_tokens[1]} if (isinstance(self.mlp, PreparedGlmMoe) and mlp_valid_tokens[1] is not None) else {}
         p_ffn_b = self.cr_mlp_gather_b.start(ffn_b_sh, channel_token, dependencies=(ffn_a,))
         if fuse_addend:
-            routed_a, shared_a = self.mlp(ffn_a, combine_output=False)
+            routed_a, shared_a = self.mlp(ffn_a, combine_output=False, **kw_a)
             ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, (routed_a, shared_a))
             p_mlp_a = self.cr_mlp_reduce_a.start(routed_a, channel_token, dependencies=(ffn_b,), addend=shared_a)
-            routed_b, shared_b = self.mlp(ffn_b, combine_output=False)
+            routed_b, shared_b = self.mlp(ffn_b, combine_output=False, **kw_b)
             mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, (routed_b, shared_b))
             p_mlp_b = self.cr_mlp_reduce_b.start(routed_b, channel_token, dependencies=(mlp_a,), addend=shared_b)
             phase2b_deps = [routed_b, shared_b, mlp_a]
         else:
-            mlp_out_a = self.mlp(ffn_a)
+            mlp_out_a = self.mlp(ffn_a, **kw_a)
             ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, mlp_out_a)
             p_mlp_a = self.cr_mlp_reduce_a.start(mlp_out_a, channel_token, dependencies=(ffn_b,))
-            mlp_out_b = self.mlp(ffn_b)
+            mlp_out_b = self.mlp(ffn_b, **kw_b)
             mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, mlp_out_b)
             p_mlp_b = self.cr_mlp_reduce_b.start(mlp_out_b, channel_token, dependencies=(mlp_a,))
             phase2b_deps = [mlp_out_b, mlp_a]
-
         pending_next_w = (
             weight_gather.start_phase2b(p_w2a, phase2b_deps, channel_token=channel_token)
             if weight_gather is not None and p_w2a is not None else None

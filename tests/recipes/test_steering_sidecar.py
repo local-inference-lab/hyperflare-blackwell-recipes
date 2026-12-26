@@ -2053,7 +2053,7 @@ def _make_qwen38_decoder_stub(
     dec._tail_reductions = (_FakeCR(), _FakeCR())
     dec.row_shard_att_pack = tuple(SimpleNamespace(mode="bf16") for _ in dec.layers)
     dec.row_shard_ffn_pack = tuple("bf16" for _ in dec.layers)
-    dec._prepare_ffn_shard = lambda moe, mixed_shard: mixed_shard
+    dec._prepare_ffn_shard = lambda moe, mixed_shard, *, num_valid_tokens=None: mixed_shard
     dec._run_ffn_gathered = lambda moe, packed_full: torch.zeros((packed_full.shape[0], hidden_size), dtype=torch.bfloat16)
     dec.final_res_gather_a = _FakeCR(rows_out=half)
     dec.final_res_gather_b = _FakeCR(rows_out=half)

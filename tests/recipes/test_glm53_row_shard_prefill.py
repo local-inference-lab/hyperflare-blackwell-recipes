@@ -1404,7 +1404,7 @@ def test_call_pipelined_prefetches_weights_across_head_parallel_transition(seque
             if block_type == "linear_attention"
             else (lambda x, meta, *, token_scale=None: x.clone())
         )
-        layer.mlp = lambda x: x.clone()
+        layer.mlp = lambda x, *, num_valid_tokens=None: x.clone()
         layer.mlp_reduce_a = SimpleNamespace(fused_addend=False)
         layer.cr_attention_gather_a = _StubAsync(f"l{idx}.ag_a", gather_to_half=True)
         layer.cr_attention_gather_b = _StubAsync(f"l{idx}.ag_b", gather_to_half=True)
@@ -1439,6 +1439,7 @@ def test_call_pipelined_prefetches_weights_across_head_parallel_transition(seque
     decoder.half_tokens = half
     decoder.shard_rows_a = torch.arange(0, rows)
     decoder.shard_rows_b = torch.arange(rows, 2 * rows) if contiguous_shards else torch.arange(half, half + rows)
+    decoder.contiguous_shards = contiguous_shards
     decoder.need_final_norm = False
 
     recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
@@ -1510,6 +1511,7 @@ def test_call_pipelined_fails_closed_instead_of_reusing_stale_weights():
     decoder.half_tokens = half
     decoder.shard_rows_a = torch.arange(0, rows)
     decoder.shard_rows_b = torch.arange(rows, 2 * rows)
+    decoder.contiguous_shards = True
     decoder.need_final_norm = False
 
     recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))

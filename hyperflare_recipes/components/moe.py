@@ -317,6 +317,66 @@ class RouteRecord:
         self.words[:, self.top_k:].view(torch.float32).copy_(weights)
 
 
+def slice_valid_tokens(
+    num_valid_tokens: torch.Tensor,
+    offset: int | torch.Tensor,
+    length: int,
+) -> torch.Tensor:
+    """Count live rows in ``[offset, offset + length)``. Device offsets must hold a nonnegative row index."""
+    if type(length) is not int or length <= 0:
+        raise ValueError(f"slice length must be a positive int, got {length!r}")
+    if isinstance(offset, torch.Tensor):
+        if offset.dtype not in (torch.int32, torch.int64) or offset.layout != torch.strided:
+            raise ValueError("slice offset must be a strided int32 or int64 tensor")
+        if offset.shape not in ((), (1,)) or offset.device != num_valid_tokens.device:
+            raise ValueError("slice offset must have shape () or (1,) on the valid count's device")
+    elif not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("slice offset must be a nonnegative int or an integer tensor")
+    else:
+        offset = min(offset, torch.iinfo(torch.int64).max)
+    # Negative live counts denote an empty prefix; subtracting first can underflow int64.
+    live = num_valid_tokens.to(torch.int64).clamp_min(0)
+    return (live - offset).clamp(0, length).to(torch.int32)
+
+
+def strided_slice_valid_tokens(
+    num_valid_tokens: torch.Tensor,
+    *,
+    block_tokens: int,
+    slice_index: int,
+    slice_tokens: int,
+    max_tokens: int,
+) -> torch.Tensor:
+    """Compute exact valid token prefix count for a rank-gathered slice of contiguous rank blocks.
+
+    Each rank ``r`` owns ``block_tokens`` contiguous global tokens ``[r * block_tokens, (r + 1) * block_tokens)``
+    split into ``block_tokens // slice_tokens`` sub-slices of ``slice_tokens`` rows. After ``all_gather``
+    concatenates sub-slice ``slice_index`` across ranks ``0..world_size-1``, live tokens form a single
+    contiguous prefix of length:
+
+        (live // block_tokens) * slice_tokens + clamp(live % block_tokens - slice_index * slice_tokens, 0, slice_tokens)
+    """
+    for val, label in (
+        (block_tokens, "block_tokens"),
+        (slice_tokens, "slice_tokens"),
+        (max_tokens, "max_tokens"),
+    ):
+        if type(val) is not int or val <= 0:
+            raise ValueError(f"{label} must be a positive int, got {val!r}")
+    if block_tokens % slice_tokens != 0:
+        raise ValueError(
+            f"block_tokens ({block_tokens}) must be a multiple of slice_tokens ({slice_tokens})"
+        )
+    num_slices = block_tokens // slice_tokens
+    if type(slice_index) is not int or not 0 <= slice_index < num_slices:
+        raise ValueError(f"slice_index must be in [0, {num_slices}), got {slice_index!r}")
+    live = num_valid_tokens.to(torch.int64).clamp(min=0)
+    full_ranks = live // block_tokens
+    rem = live - full_ranks * block_tokens
+    count = full_ranks * slice_tokens + (rem - slice_index * slice_tokens).clamp(0, slice_tokens)
+    return count.clamp(0, max_tokens).to(torch.int32)
+
+
 class PreparedRouter:
     """Native top-k routing, FP32 weights, and descending-ID ties.
 

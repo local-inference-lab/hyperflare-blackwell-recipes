@@ -27,6 +27,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedReduceScatter,
     _roce,
 )
+from hyperflare_recipes.components.moe import slice_valid_tokens
 from ignition.preparation.examples import declaration_tensor
 
 
@@ -112,7 +113,7 @@ class RowShards:
         tail = TailRows(m.starts, m.lengths.clamp(max=halo),
             (torch.arange(requests + 1, dtype=torch.int64, device=device) * halo).to(starts.dtype), m.state_rows)
         return ShardMetadata(convolution, tail,
-            live_count=(m.live_counts[:1] - offset).clamp(0, rows).to(m.live_counts.dtype),
+            live_count=slice_valid_tokens(m.live_counts[:1], offset, rows).to(m.live_counts.dtype),
             tail_rows=(last - offset).clamp(0, rows - 1) + halo,
             tail_select=torch.arange(requests * halo, dtype=torch.int64, device=device) * self.world
                         + torch.div(last, rows, rounding_mode="floor"))

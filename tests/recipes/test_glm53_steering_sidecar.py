@@ -894,6 +894,7 @@ def test_glm53_decoder_pipelined_passes_exact_shard_scales(
     dec.vision = None
     dec.pipelined = True
     dec.mlp_quarters = mlp_quarters
+    dec.contiguous_shards = mlp_quarters
     dec.half_tokens = 4
     dec.shard_rows_a = torch.tensor([0, 2], dtype=torch.int64)
     dec.shard_rows_b = torch.tensor([5, 7], dtype=torch.int64)
@@ -960,6 +961,7 @@ def test_prepared_glm_layer_call_executes_real_attention_steering(
         block_type="indexed_attention" if "mla" in row_mode else "linear_attention"
     )
     layer.steering = layer_steering
+    layer.mlp_quarters = False
     layer.attention_hc = _attention_hc
     layer.mlp_hc = _mlp_hc
     layer.attention_gather = None
@@ -1079,6 +1081,7 @@ def test_prepared_glm_layer_forward_pipelined_executes_real_steering(
     layer.half_tokens = half_tokens
     layer.module = SimpleNamespace(block_type=block_type)
     layer.steering = layer_steering
+    layer.mlp_quarters = False
     layer.attention_hc = _attention_hc
     layer.mlp_hc = _mlp_hc
     layer.cr_attention_gather_a = _MockAsyncCR(_ag_expand)
