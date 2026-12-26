@@ -181,3 +181,106 @@ def test_b12x_cache_writers_feed_batched_commits_before_staging_reuse():
             worker.close()
         if graph is not None:
             graph.reset()
+
+
+@pytest.mark.parametrize("record,first_offset,staging_origin,padding", [
+    pytest.param(528, 256, 8, 0, id="aligned-u64"),
+    pytest.param(524, 256, 8, 0, id="byte-record"),
+    pytest.param(528, 260, 8, 0, id="host-byte-offset"),
+    pytest.param(528, 256, 1, 0, id="host-byte-staging-origin"),
+    pytest.param(528, 256, 8, 1, id="host-byte-staging-stride"),
+])
+@torch.no_grad()
+def test_compiled_ring_sliced_staging_replay(record, first_offset, staging_origin, padding):
+    device = torch.device("cuda:0")
+    window, capacity, max_rows = 3, 5, 5
+    offsets = (first_offset, first_offset + 2048)
+    requests = [(0, 1, 3), (1, 4, 0), (2, 2, 2), (3, 1, capacity), (4, 2**32 + 1, 4)]
+    batch = len(requests)
+    metadata = torch.zeros((batch, 3), dtype=torch.int64, device=device)
+    rows, starts, counts = metadata.unbind(1)
+    storage = torch.full((max_rows + 2, 4096), 0xA5, dtype=torch.uint8, device=device)
+    backing = storage[1:1 + max_rows, 8:-5]
+    operation = PreparedRingCommit(backing, offsets, rows, starts, token_capacity=capacity,
+                                   window_tokens=window, record_bytes=record).functional()
+    width = operation.staging_shape[2]
+    workspace = torch.full((len(offsets), batch + 1, width + 16 + padding),
+                           0xCC, dtype=torch.uint8, device=device)
+    staging = workspace[:, :batch, staging_origin:staging_origin + width]
+    source = torch.arange(staging.numel()).remainder(251).byte().view(len(offsets), batch, window + capacity, record)
+
+    def forward():
+        operation(counts, staging=staging, rows=rows, starts=starts)
+
+    compiled = compile_forward(forward)
+    compiled()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            compiled()
+        for batch_requests in (requests, requests[::-1]):
+            storage.fill_(0xA5)
+            metadata.copy_(torch.tensor(batch_requests, dtype=torch.int64))
+            staging.copy_(source.flatten(2))
+            expected = torch.full(storage.shape, 0xA5, dtype=torch.uint8)
+            for request, (row, start, count) in enumerate(batch_requests):
+                if row <= 0:
+                    continue
+                for region, offset in enumerate(offsets):
+                    for token in range(max(0, count - window), count):
+                        dst = 8 + offset + (start + token) % window * record
+                        expected[row + 1, dst:dst + record] = source[region, request, window + token]
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_stats()
+            for _ in range(2):
+                graph.replay()
+            torch.cuda.synchronize()
+            after = torch.cuda.memory_stats()
+            for key in ("allocation.all.allocated", "allocation.all.freed", "segment.all.allocated", "segment.all.freed"):
+                assert before[key] == after[key], key
+            assert torch.equal(storage.cpu(), expected)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.parametrize("request_major", [False, True], ids=["region-major", "request-major"])
+@torch.no_grad()
+def test_inductor_commits_in_place(request_major):
+    from torch._inductor.utils import run_and_get_code
+
+    device = torch.device("cuda:0")
+    window, capacity, record = 2, 2, 528
+    offsets = (256, 2048)
+    backing = torch.full((4, 4096), 0xA5, dtype=torch.uint8, device=device)
+    rows = torch.tensor([2, 1], dtype=torch.int64, device=device)
+    starts = torch.tensor([1, 0], dtype=torch.int64, device=device)
+    counts = torch.tensor([2, 1], dtype=torch.int32, device=device)
+    operation = PreparedRingCommit(backing, offsets, rows, starts, token_capacity=capacity,
+                                   window_tokens=window, record_bytes=record).functional()
+    shape = (rows.numel(), len(offsets), window + capacity, record)
+    records = torch.arange(torch.Size(shape).numel()).remainder(251).byte().view(shape)
+    staging = records.flatten(2).to(device).transpose(0, 1)
+    if not request_major:
+        staging = staging.contiguous()
+
+    expected = backing.cpu()
+    for region, offset in enumerate(offsets):
+        ring = expected[:, offset:offset + window * record].view(backing.shape[0], window, record)
+        ring[2, 1] = records[0, region, window]
+        ring[2, 0] = records[0, region, window + 1]
+        ring[1, 0] = records[1, region, window]
+
+    @torch.compile(fullgraph=True, dynamic=False)
+    def forward(staging):
+        operation(counts, staging=staging, rows=rows, starts=starts)
+
+    pointer = backing.data_ptr()
+    _, codes = run_and_get_code(forward, staging)
+    assert codes
+    for code in codes:
+        assert "clone" not in code
+        assert "aten.copy_" not in code
+        assert "empty_strided_cuda(" not in code
+    assert operation.backing is backing and backing.data_ptr() == pointer
+    assert torch.equal(backing.cpu(), expected)

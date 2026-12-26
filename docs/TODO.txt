@@ -1112,3 +1112,9 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+[ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
+    `tests/components/test_ring_commit_cuda.py` with qualification-enabled
+    Heliopause on discrete SM103 and SM121 hardware. Close once byte parity,
+    staging reuse after commit, and stable replay allocations pass across all
+    cases on both architectures.

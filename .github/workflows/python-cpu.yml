@@ -192,6 +192,7 @@ jobs:
             tests/components/test_column_pair_gather.py \
             tests/components/test_side_streams.py \
             tests/components/test_window_attention_ptx.py \
+            tests/components/test_ring_commit.py \
             tests/components/test_host_embedding.py \
             tests/components/test_gated_compression_ptx.py \
             tests/components/test_ds41_canonical_presplit.py \
