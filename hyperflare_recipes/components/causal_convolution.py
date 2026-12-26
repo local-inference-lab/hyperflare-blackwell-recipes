@@ -163,6 +163,122 @@ def _batched_commit_inplace(
         val = tl.where(start + relative >= 0, tl.where(from_batch, val_new, val_old), zero)
         tl.store(h_base + lag * CHANNELS, val, col_live)
 
+
+@triton.jit
+def _forward_prefill_ring(
+    X, Weight, Dynamic, History, Requests, Positions, QueryStarts, Slots, Y, Previous,
+    TOKENS: tl.constexpr, SEQS: tl.constexpr, CHANNELS: tl.constexpr,
+    XS: tl.constexpr, WS0: tl.constexpr, WS1: tl.constexpr,
+    DS0: tl.constexpr, DS1: tl.constexpr, DS2: tl.constexpr,
+    HS0: tl.constexpr, HS1: tl.constexpr, DYNAMIC: tl.constexpr,
+    GROUP: tl.constexpr, SCALE: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """Sliding-register-ring causal width-4 prefill convolution (1 read of X/token, zero spills)."""
+    pid_m = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    col_live = cols < CHANNELS
+
+    grid_m = tl.num_programs(0)
+    req_i = pid_m
+    while req_i < SEQS:
+        slot_s = tl.load(Slots + req_i).to(tl.int64)
+        for lag in tl.static_range(3):
+            val_s = tl.load(History + slot_s * HS0 + lag * HS1 + cols, col_live & (slot_s >= 0), other=0)
+            tl.store(Previous + (req_i * 3 + lag) * CHANNELS + cols, val_s, col_live)
+        req_i += grid_m
+
+    # Load all 4 channel weights once into registers for the entire BLOCK_M token tile.
+    if DYNAMIC:
+        w0 = tl.load(Weight + 0 * WS0 + cols * WS1, col_live, other=0).to(tl.float32)
+        w1 = tl.load(Weight + 1 * WS0 + cols * WS1, col_live, other=0).to(tl.float32)
+        w2 = tl.load(Weight + 2 * WS0 + cols * WS1, col_live, other=0).to(tl.float32)
+        w3 = tl.load(Weight + 3 * WS0 + cols * WS1, col_live, other=0).to(tl.float32)
+        dyn_h_off = (cols // GROUP) * DS1
+    else:
+        w0 = tl.load(Weight + cols * WS0 + 0 * WS1, col_live, other=0).to(tl.float32)
+        w1 = tl.load(Weight + cols * WS0 + 1 * WS1, col_live, other=0).to(tl.float32)
+        w2 = tl.load(Weight + cols * WS0 + 2 * WS1, col_live, other=0).to(tl.float32)
+        w3 = tl.load(Weight + cols * WS0 + 3 * WS1, col_live, other=0).to(tl.float32)
+
+    t0 = pid_m * BLOCK_M
+    t_last = t0 + BLOCK_M - 1
+    in_full = t_last < TOKENS
+    r_first = tl.load(Requests + t0, t0 < TOKENS, other=-1).to(tl.int32)
+    r_last = tl.load(Requests + t_last, in_full, other=-2).to(tl.int32)
+    p_first = tl.load(Positions + t0, t0 < TOKENS, other=-1)
+    p_last = tl.load(Positions + t_last, in_full, other=-1)
+
+    if in_full and (r_first >= 0) and (r_first < SEQS) and (r_first == r_last) and (p_first >= 0) and (p_last == p_first + BLOCK_M - 1):
+        # Fast path: contiguous live rows from a single request — stream X once via a 3-slot register ring.
+        begin = tl.load(QueryStarts + r_first)
+        slot = tl.load(Slots + r_first).to(tl.int64)
+        rel3 = t0 - begin - 3
+        rel2 = t0 - begin - 2
+        rel1 = t0 - begin - 1
+        x3 = tl.where(
+            p_first - 3 >= 0,
+            tl.load(X + (t0 - 3).to(tl.int64) * XS + cols, col_live & (rel3 >= 0) & (p_first - 3 >= 0), other=0).to(tl.float32)
+            if True else tl.zeros((BLOCK_C,), tl.float32),
+            0.0,
+        )
+        if (slot >= 0) and (rel3 < 0) and (p_first - 3 >= 0):
+            x3 = tl.load(History + slot * HS0 + (3 + rel3) * HS1 + cols, col_live, other=0).to(tl.float32)
+        x2 = tl.load(X + (t0 - 2).to(tl.int64) * XS + cols, col_live & (rel2 >= 0) & (p_first - 2 >= 0), other=0).to(tl.float32)
+        if (slot >= 0) and (rel2 < 0) and (p_first - 2 >= 0):
+            x2 = tl.load(History + slot * HS0 + (3 + rel2) * HS1 + cols, col_live, other=0).to(tl.float32)
+        x1 = tl.load(X + (t0 - 1).to(tl.int64) * XS + cols, col_live & (rel1 >= 0) & (p_first - 1 >= 0), other=0).to(tl.float32)
+        if (slot >= 0) and (rel1 < 0) and (p_first - 1 >= 0):
+            x1 = tl.load(History + slot * HS0 + (3 + rel1) * HS1 + cols, col_live, other=0).to(tl.float32)
+
+        for i in range(BLOCK_M):
+            row_i64 = (t0 + i).to(tl.int64)
+            x0 = tl.load(X + row_i64 * XS + cols, col_live, other=0).to(tl.float32)
+            if DYNAMIC:
+                d_base = Dynamic + row_i64 * DS0 + dyn_h_off
+                d0 = tl.load(d_base + 0 * DS2, col_live, other=0).to(tl.float32)
+                d1 = tl.load(d_base + 1 * DS2, col_live, other=0).to(tl.float32)
+                d2 = tl.load(d_base + 2 * DS2, col_live, other=0).to(tl.float32)
+                d3 = tl.load(d_base + 3 * DS2, col_live, other=0).to(tl.float32)
+                total = ((x0 * (w0 + d0) + x1 * (w1 + d1)) + x2 * (w2 + d2)) + x3 * (w3 + d3)
+            else:
+                total = ((x3 * w0 + x2 * w1) + x1 * w2) + x0 * w3
+            tl.store(Y + row_i64 * CHANNELS + cols, (total + x0) * SCALE, col_live)
+            x3 = x2
+            x2 = x1
+            x1 = x0
+    else:
+        # General fallback for partial tail tiles or tiles straddling request boundaries.
+        for i in range(BLOCK_M):
+            row = t0 + i
+            if row < TOKENS:
+                row_i64 = row.to(tl.int64)
+                req = tl.load(Requests + row).to(tl.int32)
+                pos = tl.load(Positions + row)
+                live = (pos >= 0) & (req >= 0) & (req < SEQS)
+                begin = tl.load(QueryStarts + req, live, other=0)
+                slot = tl.load(Slots + req, live, other=0).to(tl.int64)
+                cur = tl.load(X + row_i64 * XS + cols, col_live & live, other=0).to(tl.float32)
+                total = tl.zeros((BLOCK_C,), tl.float32)
+                for tap in tl.static_range(4):
+                    lag = tap if DYNAMIC else 3 - tap
+                    rel = row - begin - lag
+                    from_batch = rel >= 0
+                    valid = live & (pos - lag >= 0)
+                    val = tl.load(X + (row_i64 - lag) * XS + cols, col_live & valid & from_batch, other=0).to(tl.float32)
+                    old = tl.load(History + slot * HS0 + (3 + rel) * HS1 + cols, col_live & valid & ~from_batch & (slot >= 0), other=0).to(tl.float32)
+                    val = tl.where(from_batch, val, old)
+                    wt = w0 if tap == 0 else (w1 if tap == 1 else (w2 if tap == 2 else w3))
+                    if DYNAMIC:
+                        delta = tl.load(Dynamic + row_i64 * DS0 + dyn_h_off + tap * DS2, col_live & live, other=0).to(tl.float32)
+                        wt = wt + delta
+                    prod = val * wt
+                    if tap == 0:
+                        total = prod
+                    else:
+                        total = total + prod
+                res = (total + cur) * SCALE
+                tl.store(Y + row_i64 * CHANNELS + cols, tl.where(live, res, 0.0), col_live)
+
 @triton.jit
 def _commit(
     Previous, X, Starts, QueryStarts, Slots, Counts, History,
@@ -447,6 +563,18 @@ class PreparedCausalConvolution:
                     source, self.weight, dynamic, self.history,
                     metadata.requests, metadata.positions, metadata.query_start_loc, metadata.state_rows,
                     output, previous, addend0, addend1, group, float(self.scale),
+                )
+                return output
+            if self.width == 4 and not has_add0 and not has_add1 and tokens >= 1024 and tokens >= 64 * requests:
+                block_m = 32
+                block_c = 128
+                torch.library.wrap_triton(_forward_prefill_ring)[(triton.cdiv(tokens, block_m), triton.cdiv(self.channels, block_c))](
+                    source, self.weight, dynamic, self.history, metadata.requests, metadata.positions,
+                    metadata.query_start_loc, metadata.state_rows, output, previous,
+                    tokens, requests, self.channels, source.stride(0), *self.weight.stride(),
+                    *ds, self.history.stride(0), self.history.stride(1), bool(self.dynamic_heads),
+                    group, self.scale,
+                    block_m, block_c, num_warps=4, enable_fp_fusion=False,
                 )
                 return output
         rows = tokens if save_raw else max(tokens, requests)
