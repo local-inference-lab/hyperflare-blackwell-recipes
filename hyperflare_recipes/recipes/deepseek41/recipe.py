@@ -27,6 +27,7 @@ from ignition.parameters import (
     VisionParameters,
     param,
 )
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
@@ -435,6 +436,9 @@ class DeepSeek41Parameters(RecipeParameters):
         )
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
         lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
+        if lcm_shards is None:
+            # Weight estimates and rebuild manifests can omit the export's shard count.
+            lcm_shards = core_snapshot.current_lcm_shards()
         multi_tp = bool(lcm_shards is not None and int(lcm_shards) != int(world))
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
