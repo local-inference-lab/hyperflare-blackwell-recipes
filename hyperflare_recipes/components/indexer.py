@@ -4,7 +4,9 @@
 
 """Prepared FP8 sparse selection with shared scratch and caller-owned metadata."""
 
+import dataclasses
 from functools import partial
+import inspect
 
 import torch
 
@@ -14,6 +16,45 @@ from b12x.preparation import PreparedCall, plan_from_handle
 from hyperflare_recipes.fixtures import indexer as fixtures
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
+
+
+
+def _dsa_caps_supports_field(name: str) -> bool:
+    if dataclasses.is_dataclass(dsa_indexer.Caps):
+        return any(field.name == name for field in dataclasses.fields(dsa_indexer.Caps))
+    try:
+        sig = inspect.signature(dsa_indexer.Caps)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def supports_fp8_prefill_fused_route(
+    *,
+    num_heads: int,
+    head_dim: int,
+    page_size: int,
+    topk: int,
+    shared_page_table: bool = True,
+) -> bool:
+    """Return True when the installed b12x supports ``route="prefill_fused"`` for the given shape."""
+    if not _dsa_caps_supports_field("route"):
+        return False
+    try:
+        from b12x.attention.dsa_indexer.fp8_prefill_fused import supports_fp8_prefill_fused
+    except ImportError:
+        return False
+    return bool(
+        supports_fp8_prefill_fused(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            topk=topk,
+            shared_page_table=shared_page_table,
+        )
+    )
 
 
 @torch.library.custom_op("flare::sparse_indexer", mutates_args=("output", "scores", "scratch"))
