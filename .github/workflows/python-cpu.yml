@@ -182,6 +182,7 @@ jobs:
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
+            tests/components/test_isocast_attention.py \
             tests/components/test_packed_and_mixed_batch.py \
             tests/components/test_paged_batch_verify_pack.py \
             tests/components/test_paged_nvfp4_contracts.py \
