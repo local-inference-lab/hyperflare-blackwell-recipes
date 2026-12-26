@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+
 """A deterministic proposal backbone drives real validation and stochastic commit.
 
 The model-free fixture substitutes only proposal tokens and causal confidence.
@@ -589,12 +590,8 @@ def test_native_two_rounds_preserve_frames_lengths_and_terminal_state():
         graph.reset()
 
 
-@torch.no_grad()
-def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
-    f = _fixture(3)
+def _configure_parallel_owner(f):
     o = f.owner
-    o.inputs.live_rows.fill_(2)
-    o.inputs.query_lengths.copy_(torch.tensor([2, 1, 0, 0], dtype=torch.int32, device="cuda"))
     o.pool.backing = torch.empty(1, device="cuda")
     o.pool.last_hidden = torch.zeros((16, 4), device="cuda")
     o.weights.config = SimpleNamespace(draft=SimpleNamespace(noise_token=0), text=dict(hidden_size=4))
@@ -603,6 +600,15 @@ def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
         draft=_draft_factory, markov=None)
     o.tables, o.workspace, o.markov_runtime = None, None, None
     o.block_size, o.logit_offset, o.page_tokens, o.rng = 4, 0, 64, f.rng
+
+
+@torch.no_grad()
+def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
+    f = _fixture(3)
+    o = f.owner
+    o.inputs.live_rows.fill_(2)
+    o.inputs.query_lengths.copy_(torch.tensor([2, 1, 0, 0], dtype=torch.int32, device="cuda"))
+    _configure_parallel_owner(f)
     initial_state = {name: value.clone() for name, value in vars(f.state).items() if isinstance(value, torch.Tensor)}
     initial_rng = {name: value.clone() for name, value in vars(f.rng).items()}
     initial_offset, initial_generation = o.offset.clone(), o.generation.clone()

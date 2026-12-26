@@ -2728,6 +2728,18 @@ def _finish_distribution_batched(
 
 
 @triton.jit
+def _checked_drafts(length, PricedLimits, row, WIDTH: tl.constexpr):
+    # A length-L query exposes target distributions at 0..L-1. If
+    # allocation inspected the L-th proposal, it must be tested too,
+    # even when its price is the reason that its input row was declined.
+    paid = tl.maximum(length - 1, 0)
+    if PricedLimits is not None:
+        ceiling = tl.load(PricedLimits + row)
+        return tl.where((length < ceiling) & (length < WIDTH), length, paid)
+    return paid
+
+
+@triton.jit
 def _distribution_masses(
     TargetProbs,
     DraftProbs,
@@ -2735,6 +2747,7 @@ def _distribution_masses(
     TokenLimits,
     SampleIndices=None,
     SampleLimits=None,
+    PricedLimits=None,
     LOCAL: tl.constexpr = 256,
     WIDTH: tl.constexpr = 1,
     BLOCKS: tl.constexpr = 1,
@@ -2758,7 +2771,10 @@ def _distribution_masses(
     if HAS_LIMITS:
         lim = tl.load(TokenLimits + row)
         p_active = p_active & (pos < lim)
-        q_active = q_active & (pos < lim - 1)
+        if PricedLimits is not None:
+            q_active = q_active & (pos < _checked_drafts(lim, PricedLimits, row, WIDTH))
+        else:
+            q_active = q_active & (pos < lim - 1)
 
     phys = pid1.to(tl.int64)
     if HAS_INDICES:
@@ -2768,7 +2784,10 @@ def _distribution_masses(
         if PACKED_ROWS > 0:
             p_ok = p_ok & (raw_phys < PACKED_ROWS)
         p_active = p_active & p_ok
-        q_active = q_active & (pos < s_lim - 1)
+        if PricedLimits is not None:
+            q_active = q_active & (pos < s_lim)
+        else:
+            q_active = q_active & (pos < s_lim - 1)
         phys = tl.where(p_active, raw_phys, 0)
 
     p_mass = tl.full((), 0.0, tl.float32)
@@ -3472,7 +3491,7 @@ def _complete_block(
             if s_rev < offered - 1:
                 res_next_base = ((row.to(tl.int64) * WIDTH + (s_rev + 1)) * WORLD + ranks) * WORDS
                 weight = tl.sum(tl.load(Residual + res_next_base + 0, mask=in_r, other=0.0), axis=0)
-                denom = weight + 1.0 - pref_s
+                denom = weight + (1.0 - pref_s)
                 h_s = tl.where(denom > 0.0, tl.math.div_rn(weight, denom), 1.0)
             else:
                 h_s = pref_s
@@ -3550,6 +3569,7 @@ def _verify_stage1_selected_kernel(
     TokenLimits,
     SampleIndices,
     SampleLimits,
+    PricedLimits,
     LOCAL: tl.constexpr,
     VOCAB: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -3580,7 +3600,7 @@ def _verify_stage1_selected_kernel(
     if HAS_INDICES:
         s_lim = tl.load(SampleLimits + row)
         eff_L = tl.minimum(eff_L, tl.maximum(s_lim, 0))
-    eff_K = tl.maximum(eff_L - 1, 0)
+    eff_K = _checked_drafts(eff_L, PricedLimits, row, WIDTH)
 
     out_base = row.to(tl.int64) * WORDS
     c_off = tl.arange(0, MASS_CHUNK)
@@ -3746,6 +3766,7 @@ def _verify_stage2_residual_tiles_kernel(
     TokenLimits,
     SampleIndices,
     SampleLimits,
+    PricedLimits,
     LOCAL: tl.constexpr,
     VOCAB: tl.constexpr,
     BATCH: tl.constexpr,
@@ -3785,7 +3806,7 @@ def _verify_stage2_residual_tiles_kernel(
     if HAS_INDICES:
         s_lim = tl.load(SampleLimits + row)
         eff_L = tl.minimum(eff_L, tl.maximum(s_lim, 0))
-    eff_K = tl.maximum(eff_L - 1, 0)
+    eff_K = _checked_drafts(eff_L, PricedLimits, row, WIDTH)
 
     if pos >= eff_L:
         tl.store(ResPartials + out_base + 0 * BLOCKS, 0.0)
@@ -4004,6 +4025,7 @@ def _verify_stage3_complete_kernel(
     TokenLimits,
     SampleIndices,
     SampleLimits,
+    PricedLimits,
     Slots,
     Generations,
     LiveRows,
@@ -4049,8 +4071,13 @@ def _verify_stage3_complete_kernel(
     if HAS_INDICES:
         s_lim = tl.load(SampleLimits + row)
         lim_ok = lim_ok & (s_lim >= lim_raw)
+    if PricedLimits is not None:
+        ceiling = tl.load(PricedLimits + row)
+        # Negative ceiling is the original cap with draw pricing off.
+        lim_ok = lim_ok & (lim_raw <= tl.abs(ceiling)) & (tl.abs(ceiling) <= WIDTH)
     L = tl.where(lim_ok, lim_raw, 0)
-    K = tl.maximum(L - 1, 0)
+    paid = tl.maximum(L - 1, 0)
+    K = _checked_drafts(L, PricedLimits, row, WIDTH)
 
     sel_rbase = (row.to(tl.int64) * WORLD + ranks) * WORDS
     res_rbase = (row.to(tl.int64) * WORLD + ranks) * WORDS
@@ -4109,7 +4136,7 @@ def _verify_stage3_complete_kernel(
                 log_rho = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
                 rho_next = tl.where(log_rho == -float("inf"), 0.0, tl.exp(log_rho))
                 m_next = tl.sum(tl.load(ResidualGathered + res_rbase + 0 * PLANE + (s_fwd + 1), mask=in_w, other=0.0), axis=0)
-                denom = m_next + 1.0 - rho_next
+                denom = m_next + (1.0 - rho_next)
                 h_mid = tl.where(denom > 0.0, tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)), 1.0)
                 h_s = tl.where((s_fwd + 1) == K, rho_next, h_mid)
                 h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
@@ -4119,7 +4146,7 @@ def _verify_stage3_complete_kernel(
     suffix_survival = tl.full((), 0.0, tl.float32)
     if SURVIVAL > 0:
         for s_init in tl.static_range(SURVIVAL):
-            if s_init >= K:
+            if s_init >= paid:
                 tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_init, -1.0)
 
     if WIDTH > 1:
@@ -4130,7 +4157,8 @@ def _verify_stage3_complete_kernel(
                 suffix_survival = suffix_survival + h_s * (1.0 - suffix_survival)
                 if SURVIVAL > 0:
                     if s_rev < SURVIVAL:
-                        tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_rev, suffix_survival)
+                        tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_rev,
+                                 tl.where(s_rev < paid, suffix_survival, -1.0))
                 draw = base_off + s_rev
                 u_s = _philox_uniform_f32(
                     seed, draw.to(tl.uint32), (draw >> 32).to(tl.uint32),
@@ -4139,13 +4167,16 @@ def _verify_stage3_complete_kernel(
                 if (accepted == 0) & (u_s <= h_s):
                     accepted = s_rev + 1
 
-    z_r = tl.load(ResidualGathered + res_rbase + 1 * PLANE + accepted, mask=in_w, other=-float("inf"))
-    tk_r = tl.load(ResidualGathered + res_rbase + 2 * PLANE + accepted, mask=in_w, other=0.0).to(tl.int32, bitcast=True)
+    # A successful final draw is itself the bonus. No target row
+    # exists after that draw. Never read or publish a residual there.
+    needs_res = accepted < L
+    z_r = tl.load(ResidualGathered + res_rbase + 1 * PLANE + accepted, mask=in_w & needs_res, other=-float("inf"))
+    tk_r = tl.load(ResidualGathered + res_rbase + 2 * PLANE + accepted, mask=in_w & needs_res, other=0.0).to(tl.int32, bitcast=True)
     z_max, z_r_idx = tl.max(z_r, axis=0, return_indices=True, return_indices_tie_break_left=True)
     has_res = (z_max == z_max) & (z_max > -float("inf"))
     res_tok = tl.where(has_res, tl.sum(tl.where(ranks == z_r_idx, tk_r, 0), axis=0).to(tl.int64), 0)
 
-    if not has_res:
+    if needs_res & (~has_res):
         tl.store(OutValid + row, tl.full((), 0, tl.int1))
         tl.store(OutProposed + row, 0)
         tl.store(OutAccepted + row, 0)
@@ -4161,16 +4192,17 @@ def _verify_stage3_complete_kernel(
     for pos in tl.static_range(WIDTH):
         if pos < accepted:
             tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos)
-        elif pos == accepted:
+        elif (pos == accepted) & needs_res:
             tok = res_tok
         else:
             tok = tl.full((), -1, tl.int64)
         tl.store(OutTokens + row.to(tl.int64) * WIDTH + pos, tok)
 
     tl.store(OutValid + row, tl.full((), 1, tl.int1))
-    tl.store(OutProposed + row, accepted + 1)
-    tl.store(OutAccepted + row, accepted)
-    tl.store(OutOffered + row, K)
+    committed = tl.minimum(accepted, paid)
+    tl.store(OutProposed + row, committed + 1)
+    tl.store(OutAccepted + row, committed)
+    tl.store(OutOffered + row, paid)
     tl.store(OutRngInc + row, RESERVATION)
 
 
@@ -5478,6 +5510,7 @@ class PreparedVocabularyBlockVerification:
         sample_indices: torch.Tensor | None = None,
         sample_limits: torch.Tensor | None = None,
         point_mass_proposal: bool = False,
+        priced_limits: torch.Tensor | None = None,
         correction_block: int = DEFAULT_VERIFY_CORRECTION_BLOCK,
     ):
         if type(correction_block) is not int or correction_block not in ALLOWED_VERIFY_CORRECTION_BLOCKS:
@@ -5524,6 +5557,14 @@ class PreparedVocabularyBlockVerification:
             self.packed_rows = self.batch * self.width
 
         self.vocab = int(state.vocab_size)
+        if priced_limits is not None and (
+            self.world != 1 or not 1 <= self.batch <= 8 or self.width <= 1 or token_limits is None
+            or self.point_mass_proposal or tuple(priced_limits.shape) != (self.batch,)
+            or priced_limits.dtype != torch.int32 or priced_limits.device != token_limits.device
+            or not priced_limits.is_contiguous() or priced_limits.data_ptr() == token_limits.data_ptr()
+        ):
+            raise ValueError("draw pricing requires separate per-request proposal limits")
+        self.priced_limits = priced_limits
         self.capacity = int(state.capacity)
         self.parameters_cols = int(state.parameters.shape[1])
         self.has_limits = token_limits is not None
@@ -5623,6 +5664,7 @@ class PreparedVocabularyBlockVerification:
                     self.token_limits,
                     self.sample_indices,
                     self.sample_limits,
+                    self.priced_limits,
                 ),
                 (self.blocks, self.batch * self.width, 1),
                 LOCAL=self.local,
@@ -5657,6 +5699,7 @@ class PreparedVocabularyBlockVerification:
                 self.token_limits,
                 self.sample_indices,
                 self.sample_limits,
+                self.priced_limits,
             ),
             (self.batch * self.width, 1, 1),
             LOCAL=self.local,
@@ -5720,6 +5763,7 @@ class PreparedVocabularyBlockVerification:
                 self.token_limits,
                 self.sample_indices,
                 self.sample_limits,
+                self.priced_limits,
             ),
             (self._corr_blocks, self.batch * self.width, 1),
             LOCAL=self.local,
@@ -5770,6 +5814,7 @@ class PreparedVocabularyBlockVerification:
                 self.token_limits,
                 self.sample_indices,
                 self.sample_limits,
+                self.priced_limits,
                 self.slots,
                 self.generations,
                 self.live_rows,
@@ -5868,7 +5913,7 @@ class PreparedVocabularyBlockVerification:
         if self._mass_op is not None:
             _launch_op(
                 self._mass_op,
-                (target_probabilities, draft_probabilities, partials, token_limits, sample_indices, sample_limits),
+                (target_probabilities, draft_probabilities, partials, token_limits, sample_indices, sample_limits, self.priced_limits),
             )
 
         _launch_op(
@@ -5891,6 +5936,7 @@ class PreparedVocabularyBlockVerification:
                 token_limits,
                 sample_indices,
                 sample_limits,
+                self.priced_limits,
             ),
         )
 
@@ -5920,6 +5966,7 @@ class PreparedVocabularyBlockVerification:
                 token_limits,
                 sample_indices,
                 sample_limits,
+                self.priced_limits,
             ),
         )
 
@@ -5938,6 +5985,7 @@ class PreparedVocabularyBlockVerification:
                 token_limits,
                 sample_indices,
                 sample_limits,
+                self.priced_limits,
                 self.slots,
                 self.generations,
                 self.live_rows,

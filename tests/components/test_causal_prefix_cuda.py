@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Checked the CPU policy for measured single-rank replay.
+
 """Prepared GPU prefix allocation must match the scalar frontier oracle exactly."""
 
 import os
@@ -17,8 +19,9 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 
 
 @pytest.mark.parametrize("batch,depth", [(1, 1), (1, 7), (1, 15), (8, 15), (8, 3), (32, 1), (32, 5), (64, 7)])
+@pytest.mark.parametrize("fixed_cost_rows", [None, 2.5])
 @torch.no_grad()
-def test_eager_captured_prefix_oracle_and_allocation_stability(batch, depth):
+def test_eager_captured_prefix_oracle_and_allocation_stability(batch, depth, fixed_cost_rows):
     rng = random.Random(batch * 100 + depth)
     # Match a sliced host-mapped confidence plane with a larger retained depth.
     backing = torch.empty((batch, depth + 3), dtype=torch.float32, device="cuda")
@@ -31,7 +34,8 @@ def test_eager_captured_prefix_oracle_and_allocation_stability(batch, depth):
     valid = torch.empty_like(submitted)
     budget = 128 if (batch, depth) == (32, 1) else batch * (depth + 1) // 2
     operation = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid, limits,
-                                               lengths, valid, token_capacity=budget, request_capacity=64)
+                                               lengths, valid, token_capacity=budget, request_capacity=64,
+                                               fixed_cost_rows=fixed_cost_rows)
     confidence.fill_(1.)
     slots.copy_(torch.arange(batch, device="cuda"))
     submitted.fill_(True)
@@ -71,7 +75,7 @@ def test_eager_captured_prefix_oracle_and_allocation_stability(batch, depth):
         torch.cuda.synchronize()
         assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
         assert (lengths.tolist(), valid.tolist()) == allocate(confidence.cpu().tolist(), identities,
-                                                               active, checked, caps, budget, 64)
+                                                               active, checked, caps, budget, 64, fixed_cost_rows)
     graph.reset()
 
 

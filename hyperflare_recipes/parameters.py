@@ -704,6 +704,26 @@ class TieredMoeOffloadParameters(ParameterGroup):
     auto_extents_dir: bool = False
     unified_offload_child: bool = False
     unified_offload_max_concurrency: int | None = None
+    decayed_eviction: bool = param(
+        False,
+        flag="--offload-decayed-eviction",
+        manifest_key="offload_decayed_eviction",
+        dict_key="offload_decayed_eviction",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="rank eligible VRAM victims by decayed expert demand divided by age plus one "
+             "instead of frequency-shielded recency",
+    )
+    decayed_admission: bool = param(
+        False,
+        flag="--offload-decayed-admission",
+        manifest_key="offload_decayed_admission",
+        dict_key="offload_decayed_admission",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="keep a missed expert in VRAM when its decayed demand including this use reaches three "
+             "(requires decayed eviction or cross-layer slabs)",
+    )
     SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
 
     @property
@@ -885,6 +905,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.decayed_eviction and not self.enabled:
+            raise UsageError("--offload-decayed-eviction requires --enable-offload")
+        if self.decayed_admission and not (self.decayed_eviction or getattr(self, "cross_layer_slabs", False)):
+            raise UsageError("--offload-decayed-admission requires --offload-decayed-eviction")
         if self.offload_only and not self.enabled:
             raise UsageError("--offload-only requires --enable-offload")
         if self.offload_only and context.command is not None and context.command != "export":
@@ -1017,6 +1041,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             self,
             enabled=False,
             offload_only=False,
+            decayed_eviction=False,
+            decayed_admission=False,
             predictor_mode="auto",
             predictor_weights=None,
             extents_dir=extents_dir,
@@ -1066,6 +1092,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 strip_flags=(
                     "--enable-offload",
                     "--offload-only",
+                    "--offload-decayed-eviction",
+                    "--offload-decayed-admission",
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
@@ -1097,6 +1125,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
         args = ["--enable-offload"]
         if self.offload_only:
             args.append("--offload-only")
+        if self.decayed_eviction:
+            args.append("--offload-decayed-eviction")
+        if self.decayed_admission:
+            args.append("--offload-decayed-admission")
         if self.predictor_mode != "auto":
             args.extend(["--offload-predictor", self.predictor_mode])
         if self.predictor_weights is not None:
@@ -1115,6 +1147,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled:
             return ["shared slab extents"] if self._has_user_extents_dir else []
         mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
+        if self.decayed_eviction:
+            mode += ", decayed eviction"
+        if self.decayed_admission:
+            mode += ", decayed admission"
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]

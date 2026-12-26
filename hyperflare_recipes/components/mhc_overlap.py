@@ -1460,6 +1460,7 @@ class SplitLaggedMHC:
     emit_mxfp8_dense = False
     mxfp8_min_amax = 0.0
     dense_encoded_layout = None
+    use_b12x_counter = True
 
     def __init__(
         self,
@@ -1546,7 +1547,7 @@ class SplitLaggedMHC:
             )
         self.arrive_counter = (
             persistent_zeros((1,), torch.int32, self.device)
-            if (self.emit_done_flag or _supports_readonly_fn_fused_m18())
+            if (self.emit_done_flag or (self.use_b12x_counter and _supports_readonly_fn_fused_m18()))
             else None
         )
         self._finalized = False

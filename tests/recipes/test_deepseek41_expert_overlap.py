@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
 """Decoder composition selects expert overlap from physical rows and execution mode."""
@@ -11,15 +12,19 @@ import torch
 from hyperflare_recipes.recipes.deepseek41 import decoder
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 33, 48, 64, 96, 128, 129])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 16, 17, 33, 48, 64, 96, 128, 129])
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
 @pytest.mark.parametrize("overlap", [False, True])
-def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch, rows, mode, overlap):
-    scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
+@pytest.mark.parametrize("world,defer_shared", [(4, False), (1, False), (1, True)])
+def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(
+    monkeypatch, rows, mode, overlap, world, defer_shared
+):
+    scratch = decoder.Scratch.allocate(rows, 1, world, "meta")
     calls = []
 
     class Component:
         plan = object()
+        defer_shared_launch = defer_shared and rows <= 16
 
         def functional(self, **kwargs):
             return self
@@ -46,7 +51,7 @@ def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch,
     layer = decoder.PreparedLayer(3, weights, None, scratch,
         SimpleNamespace(token_ids=torch.empty(rows, device="meta")),
         SimpleNamespace(config=SimpleNamespace(text=text)), None,
-        shard=SimpleNamespace(world_size=4), mode=mode, runtime=None, coordinator=None,
+        shard=SimpleNamespace(world_size=world), mode=mode, runtime=None, coordinator=None,
         session=session, name="layer", workspace=workspace, carry=False, defer_post=True)
     expected = overlap and mode in ("decode", "verify", "draft") and rows <= 128
     assert (layer.concurrent_shared is not None) == expected
@@ -55,7 +60,7 @@ def test_layer_overlap_uses_physical_capacity_and_enabled_workspace(monkeypatch,
         assert shared is layer.shared
         assert options == dict(parallel_plans=(layer.router.plan,
             layer.experts.plan), session=session, workspace=workspace,
-            defer_launch=(rows <= 4) or (rows > 64))
+            defer_launch=(rows <= 4) or (rows > 64) or (defer_shared and rows <= 16 and mode != "draft"))
     assert not calls
 
 
@@ -179,7 +184,8 @@ def test_layer_passes_live_counts_at_runtime_when_enabled():
 
 @pytest.mark.parametrize("rows", [1, 8, 16, 32, 64, 128, 129])
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
-def test_layer_split_mhc_activation_tracks_b12x_support(monkeypatch, rows, mode):
+@pytest.mark.parametrize("single", [False, True])
+def test_layer_split_mhc_activation_tracks_b12x_support(monkeypatch, rows, mode, single):
     from b12x.norm import mhc
     from b12x.norm.mhc import _split_lagged
 
@@ -229,14 +235,26 @@ def test_layer_split_mhc_activation_tracks_b12x_support(monkeypatch, rows, mode)
             vision_correction=None, router=None, correction=None, experts=None, shared=None
         ),
     )
+    world = 1 if single else 4
+    policy = None
+    if single:
+        policy = decoder.DeepSeek41TP3Policy.resolve(
+            world_size=1, tiered_offload=True, trellismx=True, offload_split_mhc=True,
+        )
     layer = decoder.PreparedLayer(
         3, weights, None, scratch,
         SimpleNamespace(token_ids=torch.empty(rows, device="meta")),
         SimpleNamespace(config=SimpleNamespace(text=text)), None,
-        shard=SimpleNamespace(world_size=4), mode=mode, runtime=object(), coordinator=None,
+        shard=SimpleNamespace(world_size=world), mode=mode, runtime=None if single else object(),
+        coordinator=None, policy=policy,
         session=object(), name="layer", workspace=FakeArena(), carry=False, defer_post=True,
     )
     expected = mode in ("decode", "verify", "draft") and rows <= _split_lagged.SPLIT_LAGGED_MAX_TOKENS
+    if single:
+        expected = expected and mode != "draft" and rows <= 16
+        if expected:
+            assert split_calls[1][1]["experts"] is None
+    assert layer.overlap_mhc_sublayer is (single and expected)
     assert layer.split_mhc is expected
     assert len(split_calls) == (2 if expected else 0)
 
@@ -447,8 +465,9 @@ def test_layer_split_mhc_roce_token_cap_tracks_wide_grid_ctas(monkeypatch, rows,
     assert layer.split_mhc is expected
 
 
-@pytest.mark.parametrize("defer_mlp_reduce", [False, True])
-def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defer_mlp_reduce):
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("fused,defer_mlp_reduce", [(False, False), (True, False), (True, True)])
+def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(early, fused, defer_mlp_reduce):
     layer = object.__new__(decoder.PreparedLayer)
     layer.engram = layer.concurrent_shared = layer.boundary = layer.post = None
     layer.pipelined_ffn = False
@@ -459,15 +478,15 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
     layer.has_image_mask = False
     layer.defer_mlp_reduce = defer_mlp_reduce
 
-    pending = SimpleNamespace(pre_out=torch.zeros((4, 4)))
+    pending = SimpleNamespace(pre_out=torch.zeros((4, 4)), comb_out=torch.zeros((4, 4, 4)))
     layer.attention_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
-        start_sinkhorn=lambda *args, anchors=(): pending,
+        stream_handle=1, start_sinkhorn=lambda *args, anchors=(): pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
     layer.attention_reduce = lambda source, **kwargs: source
-    if defer_mlp_reduce:
+    if fused:
         layer.ffn_fused_mhc = lambda attended, res, post, comb, *, pre_mix, dependencies=(): (
             res, attended, None, None,
         )
@@ -476,7 +495,7 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
     sinkhorn_triggers = []
     layer.ffn_hc = SimpleNamespace(
         post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
-        start_sinkhorn=lambda *args, anchors=(): sinkhorn_triggers.append(args) or pending,
+        stream_handle=2, start_sinkhorn=lambda *args, anchors=(): sinkhorn_triggers.append(args) or pending,
         finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
     )
     layer.router_projection = lambda source: source
@@ -485,7 +504,23 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
         weights=torch.ones((4, 1), dtype=torch.float32),
         selected_logits=logits[:, :1],
     )
-    layer.experts = lambda source, ids, weights, **kwargs: source * 2
+    forecasts = []
+
+    def experts(source, ids, weights, **kwargs):
+        if early:
+            assert kwargs["early_forecast"]()[0] is pending.pre_out
+            forecasts.append("demand")
+        return source * 2
+
+    layer.experts = experts
+    if early:
+        layer.early_router = True
+        layer.router_norm = layer.next_router_norm = torch.ones(4)
+        experts.forecast_residents = lambda *args, **kwargs: forecasts.append("residents") or pending.pre_out
+        experts.runtime = SimpleNamespace(
+            feat_scratch=torch.zeros(1), join_pending_predict=lambda *a, **kw: forecasts.append("join"),
+        )
+        experts.mix_router = lambda *args, **kwargs: forecasts.append("next") or pending.pre_out
     shared_calls = []
 
     class FakeShared:
@@ -500,9 +535,11 @@ def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defe
     reduce_calls = []
     layer.mlp_reduce = lambda source, **kwargs: reduce_calls.append(source.clone()) or source
 
-    meta = SimpleNamespace(token_ids=torch.zeros(4, dtype=torch.int64))
+    meta = SimpleNamespace(token_ids=torch.zeros(4, dtype=torch.int64), live_counts=torch.tensor([3]))
     x = torch.ones((4, 4))
     incoming, _, _, _ = layer((x,), torch.zeros((4, 4)), meta, None, (torch.zeros((4, 1), dtype=torch.int32), None, None))
+    assert forecasts == (["residents", "join", "next", "demand"] if early else [])
+    assert len(sinkhorn_triggers) == 1
     if defer_mlp_reduce:
         assert shared_calls == [False]
         assert reduce_calls == []

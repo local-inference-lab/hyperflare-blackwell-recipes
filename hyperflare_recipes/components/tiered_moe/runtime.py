@@ -16,13 +16,19 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.offload_placement import PlacementProfile
+from hyperflare_recipes.components.tiered_moe.draft import DRAFT_SLOT_REFS, append_draft_directory
+from hyperflare_recipes.components.tiered_moe.macro import Lease
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
+    _op_idle_refill,
     _op_join_predict,
     _op_set_tok_surv,
     _op_shadow_init_ctx,
+    init_varrate,
     nvfp4_w1_rows,
 )
+from hyperflare_recipes.components.tiered_moe.prefetch import calibration_mode
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
     DEFAULT_PREDICTOR_MODELS,
@@ -36,6 +42,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     SHADOW_LAYER_KEYS,
     SHADOW_LAYER_QUANT_KEYS,
     SHADOW_SHARED_KEYS,
+    SizeClassLayout,
     TieredExpertExtentPacker,
     TieredMoeConfig,
     TrellisSlabLayout,
@@ -46,6 +53,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
+from hyperflare_recipes.components.trellis_prefill import EncoderWorkspace
 from ignition.components import async_transfer
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
@@ -370,7 +378,10 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
             layer.values() if isinstance(layer, Mapping)
             else (vars(layer).values() if hasattr(layer, "__dict__") else ())
         )
-        yield from children
+        # An early return from from_weights closes this generator. Delegating
+        # to a dict iterator makes Dynamo trace a close method it does not have.
+        for child in children:
+            yield child
     if include_mtp:
         mtp = getattr(weights, "mtp", None)
         if mtp is not None:
@@ -378,7 +389,8 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
                 mtp.values() if isinstance(mtp, Mapping)
                 else (vars(mtp).values() if hasattr(mtp, "__dict__") else ())
             )
-            yield from children
+            for child in children:
+                yield child
 
 
 class TieredMoeRuntime:
@@ -394,6 +406,7 @@ class TieredMoeRuntime:
         device: torch.device,
         kernel_cache: Path,
         core_storage: Any,
+        placement: PlacementProfile | None = None,
     ) -> None:
         self.config = config
         self.device = torch.device(device)
@@ -401,9 +414,36 @@ class TieredMoeRuntime:
         dir_path, self.seg_paths, self.layout = packer.finalize()
         if dir_path is None:
             raise RuntimeError("TieredMoeRuntime requires a finalized directory.bin artifact")
+        self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
+        if self.is_trellis_p8:
+            try:
+                from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
+                from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
+            except ImportError as exc:
+                raise RuntimeError(
+                    "TrellisMX P8 tiered MoE offload requires FlashInfer with "
+                    "prepare_trellismx_p8_external_experts (local-inference-lab/flashinfer#228)."
+                ) from exc
+        self.directory_layers = config.num_layers + int(bool(packer.draft_layers))
+        if packer.draft_layers:
+            dir_path, self.seg_paths, self.layout = append_draft_directory(
+                dir_path, self.seg_paths, self.layout, tuple(d.segment for d in packer.draft_layers),
+                config.num_layers, config.num_experts,
+            )
+            for draft in packer.draft_layers:
+                draft.bind_runtime(self)
         self.dir_path = dir_path
         self.seg_names: tuple[str, ...] = packer.segment_names
-        self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
+        self.has_size_classes = isinstance(self.layout, SizeClassLayout)
+        if config.single_prefill_bank and not self.has_size_classes:
+            raise ValueError("single-bank prefill requires a size-class expert pool")
+        if config.cross_layer_slabs and (not self.has_size_classes or self.layout.atoms_per_expert > 1):
+            raise ValueError("cross-layer slabs require single-extent size classes")
+        if placement is not None:
+            if not self.has_size_classes or (config.world_size != 1 and not config.cross_layer_slabs):
+                raise ValueError("--offload-placement-profile requires TP1 size classes or TP2 cross-layer slabs")
+            placement.check_rates(self.layout.rate_bytes, [row.tolist() for row in packer.expert_rates_cpu],
+                                  world_size=config.world_size)
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer, ...] = (
             tuple(packer.trellis_layers) if self.is_trellis_p8 else tuple(packer.layer_scales)
         )
@@ -435,10 +475,18 @@ class TieredMoeRuntime:
             if router_biases is not None
             else (None,) * config.num_layers
         )
+        if config.predictor_mode == "router" and (
+            not self.has_size_classes or any(b is None for b in self.router_biases)
+        ):
+            raise ValueError("router prediction requires size classes and a correction bias for each gate")
         self.mod = init_tiered_kernel(Path(self.cache_dir))
+        if config.latency_profile:
+            # Specialize admission in the planner, request and refill kernels.
+            # Both modules must be ready before the first capture.
+            init_tiered_kernel(Path(self.cache_dir), latency_profile=True)
 
         L, E = config.num_layers, config.num_experts
-        total_experts = L * E
+        total_experts = self.directory_layers * E
         self.atoms_per_expert = int(getattr(self.layout, "atoms_per_expert", 0))
         self.atom_bytes = int(getattr(self.layout, "atom_bytes", 0))
         self.sfb_bytes = int(getattr(self.layout, "sfb_aligned_bytes", 0))
@@ -450,28 +498,55 @@ class TieredMoeRuntime:
             + config.ring_capacity * async_transfer.COMMAND_BYTES
             + config.completion_slots * 8
         )
-        self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
+        self.prefill_wave_cap = config.prefill_wave_cap
+        self.lease = None
+        self.encoder_workspace = None
+        if config.prefill_tile:
+            if (
+                not self.is_trellis_p8 or self.atoms_per_expert > 1 or config.world_size != 1
+                or (E, config.top_k, config.hidden_size, config.intermediate_size) != (384, 6, 5120, 2304)
+                or self.prefill_wave_cap < 32 or config.prefill_ring_slots not in (24, 32) or core_storage is None
+            ):
+                raise ValueError("streaming prefill requires single-extent TP1 P8 with six routes and at least 64 slots")
+            # Shared slots can contain encoder experts at any offset, including the decoder prefix.
+            if not config.cross_layer_slabs:
+                bypass_bytes = config.s_active_max * self.layout.max_slab_bytes if packer.draft_layers else 0
+                self.lease = Lease.allocate(core_storage, config.macro_tokens, bypass_bytes=bypass_bytes)
+            else:
+                self.encoder_workspace = EncoderWorkspace(config.macro_tokens, self.device)
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)
         # so multi-hundred-GiB TP1 expert pools leave headroom for ContinuationPool dynamic regions.
-        if self.is_trellis_p8:
-            assert isinstance(self.layout, TrellisSlabLayout)
+        if config.prefill_workspace and (
+            core_storage is None or not self.is_trellis_p8 or packer.draft_layers or self.atoms_per_expert not in (0, 1)
+        ):
+            raise ValueError("the prefill workspace requires an exported single-extent TrellisMX target")
+        if self.has_size_classes:
+            assert isinstance(self.layout, SizeClassLayout)
             self.slab_bytes = 0
             self.direct_pool_nvfp4 = False
             self.direct_pool_w4a8_decode = False
             self.all_decode_direct_pool_w4a8 = False
             unit_bytes = 2 << 20  # 2 MiB VMM unit granularity for exact variable-rate packing
-            max_units = (self.layout.total_model_bytes + unit_bytes - 1) // unit_bytes
+            max_units = self.layout.pool_bytes // unit_bytes
             prep_bytes = min(
                 self.layout.total_model_bytes,
                 max(config.s_active_max, 64) * self.layout.max_slab_bytes,
             )
-            min_dummy_bytes = trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
+            min_dummy_bytes = (
+                trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size) if self.is_trellis_p8 else 0
+            )
             prep_units = min(
                 max_units,
                 max((min_dummy_bytes + unit_bytes - 1) // unit_bytes, (prep_bytes + unit_bytes - 1) // unit_bytes),
             )
+            if self.lease is not None:
+                prep_units = max(prep_units, (self.lease.end + unit_bytes - 1) // unit_bytes)
+            if config.prefill_workspace:
+                from .prefill_workspace import pool_bounds
+
+                prep_units, max_units = pool_bounds(config, self.layout, unit_bytes, prep_units, max_units)
             pool_shape = (prep_units, unit_bytes)
             pool_units = prep_units
             pool_maximum = max_units
@@ -518,12 +593,27 @@ class TieredMoeRuntime:
             self.control_tensor = self.control_region.device_view
             self._owns_control_region = True
 
+        if packer.draft_layers:
+            # Non-live W4A8 tuning can read staging before the first demand fills its planes.
+            prefix = (config.s_active_max // 2) * self.layout.max_slab_bytes
+            self.device_pool.view(-1)[:prefix].zero_()
+
         # 2. Persistent completion slots, slot-ownership tracker, directory metadata, and startup status buffer.
-        self.num_rates = len(self.layout.rate_bytes) if self.is_trellis_p8 else 1
-        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.is_trellis_p8 else (16 + 4 * L)
+        self.num_rates = len(self.layout.rate_bytes) if self.has_size_classes else 1
+        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.has_size_classes else (16 + 4 * L)
+        if packer.draft_layers:
+            dir_meta_len += 4 * (1 + self.num_rates) + DRAFT_SLOT_REFS
         self.device_completions = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.comp_slot_expected = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.dir_meta = persistent_zeros((dir_meta_len,), dtype=torch.int64, device=self.device)
+        self.trellis_pool_bytes: torch.Tensor | None = None
+        if self.is_trellis_p8 and config.fuse_trellis_experts:
+            # Warmup uses the preparation mapping. The startup graph publishes
+            # the size mapped by Helios before any expert offsets are consumed.
+            self.trellis_pool_bytes = persistent_copy(
+                torch.tensor([self.device_pool.nbytes], dtype=torch.int64, device=self.device)
+            )
+            record_numeric_tensor(self.trellis_pool_bytes)
         self.init_status = persistent_zeros((1,), dtype=torch.int32, device=self.device)
 
         # 3. Persistent 3-tier directory state (~10 MiB total across L * E experts and max_slots).
@@ -538,7 +628,32 @@ class TieredMoeRuntime:
         self.ram_inflight_slot = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))
         self.ram_inflight_comp = persistent_copy(torch.full((total_experts,), -1, dtype=torch.int32, device=self.device))
         self.ram_inflight_cookie = persistent_zeros((total_experts,), dtype=torch.int64, device=self.device)
-        self.admit_score = persistent_zeros((total_experts,), dtype=torch.int32, device=self.device)
+        self.refill = None
+        if config.idle_refill:
+            if not self.has_size_classes:
+                raise ValueError("idle refill requires size classes")
+            # Shared slabs track eight outstanding refills. Per-layer pools keep passing copies here.
+            tail = 4 if config.cross_layer_slabs else 4 * total_experts
+            self.refill = persistent_zeros((2 + 2 * 1024 + tail,), dtype=torch.int64, device=self.device)
+            record_numeric_tensor(self.refill)
+        self.rate_slabs = None
+        if config.cross_layer_slabs:
+            # Padded rate boundaries, slot IDs, owners, generations, passing copies and victim keys.
+            # Per layer and size: two int32 bounds and four owner/generation records.
+            # One int32 ticket per layer tracks outstanding early transfers.
+            saved = 0
+            if config.saved_victims:
+                saved = self.directory_layers * 8 * 9 + (self.directory_layers + 1) // 2
+            words = 5 + 7 * total_experts + 8 * 8 * 2 + saved
+            self.rate_slabs = persistent_zeros((words,), dtype=torch.int64, device=self.device)
+            record_numeric_tensor(self.rate_slabs)
+        history = config.decayed_eviction or config.idle_refill or config.cross_layer_slabs
+        admit_shape = (8, total_experts) if history else (total_experts,)
+        self.admit_score = persistent_zeros(admit_shape, dtype=torch.int32, device=self.device)
+        self.demand_window = None
+        if config.window_eviction:
+            self.demand_window = persistent_zeros((L, 1 + 2 * E), dtype=torch.int64, device=self.device)
+            record_numeric_tensor(self.demand_window)
 
         self.vram_owner = persistent_copy(torch.full((self.max_vram_slots,), -1, dtype=torch.int32, device=self.device))
         self.vram_last_use = persistent_zeros((self.max_vram_slots,), dtype=torch.int64, device=self.device)
@@ -558,10 +673,13 @@ class TieredMoeRuntime:
         self.ram_slot_format = persistent_zeros((self.max_ram_slots,), dtype=torch.uint8, device=self.device)
         self.vram_slot_needs_unpack = persistent_zeros((self.max_vram_slots,), dtype=torch.uint8, device=self.device)
 
-        if self.is_trellis_p8:
-            assert isinstance(self.layout, TrellisSlabLayout)
+        if self.has_size_classes:
+            assert isinstance(self.layout, SizeClassLayout)
+            rates = list(packer.expert_rates_cpu)
+            if packer.draft_layers:
+                rates.append(torch.full((E,), self.layout.rate_bytes.index(self.layout.max_slab_bytes), dtype=torch.int32))
             self.expert_rate_all: torch.Tensor | None = persistent_copy(
-                torch.cat(packer.expert_rates_cpu).to(device=self.device, dtype=torch.int32).contiguous()
+                torch.cat(rates).to(device=self.device, dtype=torch.int32).contiguous()
             )
             self.rate_bytes: torch.Tensor | None = persistent_copy(
                 torch.tensor(self.layout.rate_bytes, dtype=torch.int64, device=self.device)
@@ -614,12 +732,27 @@ class TieredMoeRuntime:
         self.k_dma = config.k_dma
         self.k_nvme = config.k_nvme
         raw_ckpt: dict[str, torch.Tensor] | None = None
+        self.residency_plan: torch.Tensor | None = None
         schema_info = {"d_model": 0, "e_dim": 0, "d_attn": 0, "max_embed_r": 0}
         if config.predictor_weights_path is not None:
             weights_path = Path(config.predictor_weights_path)
             if not weights_path.exists():
                 raise FileNotFoundError(f"offload predictor weights not found: {weights_path}")
             raw_ckpt = load_file(str(weights_path))
+            if "knapsack.fixed_residency" in raw_ckpt:
+                from hyperflare_recipes.components.trellis_residency import prepare_residency
+
+                if config.cross_layer_slabs:
+                    raise ValueError("cross-layer slabs require mutable residency")
+                if placement is not None:
+                    raise ValueError("--offload-placement-profile conflicts with knapsack.fixed_residency")
+                if packer.draft_layers:
+                    raise ValueError("tiered draft experts require mutable TrellisMX residency")
+                if not self.has_size_classes or config.world_size != 1 or self.atoms_per_expert > 1:
+                    raise ValueError("fixed residency requires a standalone TP1 size-class pool")
+                plan = prepare_residency(raw_ckpt, packer.expert_rates_cpu, self.layout.rate_bytes)
+                self.residency_plan = persistent_copy(plan.to(device=self.device))
+                record_numeric_tensor(self.residency_plan)
             schema_info = validate_offload_checkpoint(
                 raw_ckpt,
                 num_layers=L,
@@ -635,20 +768,36 @@ class TieredMoeRuntime:
         self.gather_src_slots = persistent_zeros((S_max,), dtype=torch.int32, device=self.device)
         self.wait_comp_slots = persistent_copy(torch.full((S_max,), -1, dtype=torch.int32, device=self.device))
         self.wait_cookies = persistent_zeros((S_max,), dtype=torch.int64, device=self.device)
-        self.wait_n_cmds = persistent_zeros((S_max,), dtype=torch.uint8, device=self.device)
+        # The second row marks H2D groups with separate gate/up and down completions.
+        split = self.is_trellis_p8 and config.cross_layer_slabs and config.single_pass_trellis_experts
+        self.wait_n_cmds = persistent_zeros((2, S_max) if split else (S_max,), dtype=torch.uint8, device=self.device)
         self.active_tensors: list[torch.Tensor] = [
             self.active_count, self.active_expert_ids, self.gather_src_slots,
             self.wait_comp_slots, self.wait_cookies, self.wait_n_cmds,
         ]
         self._active_reads: list[torch.Tensor] = self.active_tensors[1:]
 
-        wave_buf_len = 2 * max(self.prefill_wave_cap, min(E, config.s_active_max))
+        # Size-class pools use two banks of wave_cap entries, even for fully cold prompts.
+        wave_buf_len = 2 * (self.prefill_wave_cap if self.has_size_classes else min(E, config.s_active_max))
         self.prefill_expert_tile_base = persistent_zeros((E + 1,), dtype=torch.int32, device=self.device)
         self.prefill_slot_map = persistent_copy(torch.full((E,), -1, dtype=torch.int32, device=self.device))
         self.prefill_active_flag = persistent_zeros((1,), dtype=torch.int32, device=self.device)
         self.prefill_cold_experts = persistent_zeros((E,), dtype=torch.int32, device=self.device)
         self.prefill_cold_count = persistent_zeros((1,), dtype=torch.int32, device=self.device)
-        self.prefill_wave_slots = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
+        # Bank zero can carry an ordered prefix into the next layer.
+        # Retain the exact 16-expert handoff for tensor-parallel shards.
+        read_ahead = (
+            self.has_size_classes and config.prefill_workspace and self.prefill_wave_cap in (48, 64)
+            and 0 < config.decoder_start < config.num_layers
+        )
+        # Dynamo can trace one stage with a symbolic layer number. The GPU
+        # decides whether the next layer belongs to the same graph. Keep
+        # the encoder boundary outside the mutable handoff words.
+        slots = [-1] * wave_buf_len
+        if read_ahead:
+            lead = 32 if config.world_size == 1 else 16
+            slots.extend([-1] * (lead + 2) + [config.decoder_start])
+        self.prefill_wave_slots = persistent_copy(torch.tensor(slots, dtype=torch.int32, device=self.device))
         self.prefill_wave_comp = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
         self.prefill_wave_cookies = persistent_zeros((wave_buf_len,), dtype=torch.int64, device=self.device)
         self.prefill_wave_rslots = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
@@ -666,19 +815,32 @@ class TieredMoeRuntime:
             self.prefill_wave_n_cmds,
         )
 
+        router = config.predictor_mode == "router"
+        self.prediction_rows = rows = config.prediction_rows if self.has_size_classes else 8
         if config.predictor_mode == "learned":
             d_model = schema_info["d_model"]
             d_feat = max(d_model, schema_info["max_embed_r"], 8)
-            self.feat_scratch = persistent_zeros((2, 8, d_feat), dtype=torch.bfloat16, device=self.device)
+            self.feat_scratch = persistent_zeros((2, rows, d_feat), dtype=torch.bfloat16, device=self.device)
+            # Both horizons keep all logits. The eight-row tiles share temporary projections
+            # and use one extra word for the live row count in the second tile.
+            words = 2 * rows * E + 4 * 8 * d_model + 2 * 8 * 512 + int(rows > 8)
             self.logits_scratch = persistent_zeros(
-                (2 * 8 * E + 4 * 8 * d_model + 2 * 8 * 512,), dtype=torch.float32, device=self.device,
+                (words,), dtype=torch.float32, device=self.device,
             )
-            self.shadow_state = persistent_zeros((8, d_model), dtype=torch.float32, device=self.device)
-            self.shadow_kv_cache = persistent_zeros((L + 1, 2, 8, SHADOW_ATTN_DIM), dtype=torch.float32, device=self.device)
-        elif config.predictor_mode == "direct":
+            self.shadow_state = persistent_zeros((rows, d_model), dtype=torch.float32, device=self.device)
+            self.shadow_kv_cache = persistent_zeros(
+                (rows // 8 * (L + 1), 2, 8, SHADOW_ATTN_DIM), dtype=torch.float32, device=self.device,
+            )
+        elif router or config.predictor_mode == "direct":
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
-            self.logits_scratch = persistent_zeros((2 * 8 * E,), dtype=torch.float32, device=self.device)
-            self.shadow_state = persistent_zeros((1,), dtype=torch.float32, device=self.device)
+            # A private arrival counter selects combined scoring and issue.
+            # The latency profile uses the separate score launch.
+            combine = router and config.early_router and not config.latency_profile
+            words = (rows + 1 if router else 16) * E + int(combine)
+            self.logits_scratch = persistent_zeros((words,), dtype=torch.float32, device=self.device)
+            # Router mode has no learned state. Each layer owns a mean 4x4 attention mix and four pre weights.
+            state_shape = (L, 20) if config.early_router else (1,)
+            self.shadow_state = persistent_zeros(state_shape, dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((1,), dtype=torch.float32, device=self.device)
         else:
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
@@ -686,7 +848,7 @@ class TieredMoeRuntime:
             self.shadow_state = persistent_zeros((1,), dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((1,), dtype=torch.float32, device=self.device)
         self.pred_num_valid = persistent_zeros((1,), dtype=torch.int32, device=self.device)
-        self.step_tok_surv = persistent_zeros((8,), dtype=torch.float32, device=self.device)
+        self.step_tok_surv = persistent_zeros((rows,), dtype=torch.float32, device=self.device)
         self.pred_scratch: list[torch.Tensor] = [
             self.feat_scratch, self.logits_scratch, self.shadow_state, self.shadow_kv_cache,
             self.pred_num_valid, self.step_tok_surv,
@@ -712,15 +874,6 @@ class TieredMoeRuntime:
         self.staging_tensors: list[torch.Tensor] = []
         self.staged_experts_weights: fused_moe.PreparedExperts | None = None
         if self.is_trellis_p8:
-            try:
-                from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
-                from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
-            except ImportError as exc:
-                raise RuntimeError(
-                    "TrellisMX P8 tiered MoE offload requires FlashInfer with "
-                    "prepare_trellismx_p8_external_experts (local-inference-lab/flashinfer#228)."
-                ) from exc
-
             backend = in_tree_p8_backend()
             attached_layers: list[fused_moe.PreparedExperts] = []
             for lay in self.layer_scales:
@@ -740,7 +893,7 @@ class TieredMoeRuntime:
             if torch.cuda.is_available():
                 with torch.cuda.device(self.device):
                     torch.cuda.empty_cache()
-        elif not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
+        elif not self.has_size_classes and not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
             self.ensure_staging()
 
         # 6. Upload validated knapsack weights, priority order, and ShadowRecurDepthAttn / Embed-Reshaper tensors.
@@ -770,6 +923,8 @@ class TieredMoeRuntime:
                 self.k_nvme = max(1, int(raw_ckpt["predictor.k_nvme"].reshape(-1)[0].item()))
 
             if config.predictor_mode == "learned":
+                if config.cross_layer_slabs and self.k_dma != 1:
+                    raise ValueError("cross-layer slabs require a one-layer DMA horizon")
                 d_model = schema_info["d_model"]
                 e_dim = schema_info["e_dim"]
                 r_ins_ok = all(
@@ -813,7 +968,7 @@ class TieredMoeRuntime:
                     meta_k = f"L{layer_i}.meta"
                     if meta_k in raw_ckpt:
                         m = raw_ckpt[meta_k].float().tolist()
-                        use_cal = 1 if m[2] > 0.0 else 0
+                        use_cal = calibration_mode(m[2], config.prefetch_policy)
                         self.layer_pred_meta[layer_i] = (
                             float(m[0]), float(m[1]), float(m[2]), float(m[3]), float(m[4]), float(m[5]), use_cal,
                         )
@@ -821,6 +976,8 @@ class TieredMoeRuntime:
                             self.layer_inv_h_scale[layer_i] = float(m[6])
                     else:
                         self.layer_pred_meta[layer_i] = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0)
+                    if config.cross_layer_slabs and self.layer_pred_meta[layer_i][-1] != 2:
+                        raise ValueError(f"cross-layer slabs require calibrated prediction at layer {layer_i}")
                 if "ctx.norm_w" in raw_ckpt:
                     self.has_ctx_predictor = True
                     ctx_items: list[torch.Tensor | None] = []
@@ -837,8 +994,9 @@ class TieredMoeRuntime:
                         self.ctx_mode = int(round(float(raw_ckpt["ctx.meta"].float().reshape(-1)[0].item())))
                     else:
                         self.ctx_mode = 0
-                for el in (0, 1, 2, 3):
-                    if el < L and f"embed_L{el}.fc1_w" in raw_ckpt:
+                # Only the recurrent head follows a demand that pins all live readers.
+                for el in range(min(L, 4)):
+                    if not config.cross_layer_slabs and f"embed_L{el}.fc1_w" in raw_ckpt:
                         ed_list = []
                         for k in EMBED_RESHAPER_KEYS:
                             t = persistent_copy(
@@ -862,13 +1020,22 @@ class TieredMoeRuntime:
                             top_k_m = int(round(em[3])) if len(em) >= 4 else 0
                             gamma_ctx = float(em[4]) if len(em) >= 5 else 0.0
                             self.embed_pred_meta[el] = (
-                                float(em[0]), float(em[1]), float(em[2]), 1 if em[1] > 0.0 else 0, top_k_m, gamma_ctx,
+                                float(em[0]), float(em[1]), float(em[2]),
+                                calibration_mode(em[1], config.prefetch_policy), top_k_m, gamma_ctx,
                             )
                         else:
                             self.embed_pred_meta[el] = (1.0, 0.0, 0.0, 0, 0, 0.0)
 
+        if placement is not None:
+            layer_w_cpu = torch.tensor(placement.layer_weights, dtype=torch.float32)
+            prio_cpu = torch.tensor(placement.priority_order, dtype=torch.int32)
+        if packer.draft_layers:
+            if layer_w_cpu.shape != (L,) or prio_cpu.shape != (L, E):
+                raise ValueError("tiered draft requires target-only placement tables")
+            prio_cpu = torch.cat((prio_cpu, torch.arange(E, dtype=torch.int32).view(1, E)))
         self.layer_weights = persistent_copy(layer_w_cpu.to(device=self.device))
         self.priority_order = persistent_copy(prio_cpu.to(device=self.device))
+        self.pinned_draft_ids: torch.Tensor | None = None
         record_numeric_tensor(self.layer_weights)
         record_numeric_tensor(self.priority_order)
 
@@ -878,6 +1045,10 @@ class TieredMoeRuntime:
             self.stream_handle, self._prefetch_stream_raw = _create_dedicated_stream(self.device)
         else:
             self.stream_handle, self._prefetch_stream_raw = 0, None
+        if config.prefill_workspace:
+            from .prefill_workspace import PrefillWorkspace
+
+            core_storage.register_capture_workspace(PrefillWorkspace(self))
         self._init_graph: Any = None
         self._closed = False
 
@@ -1008,7 +1179,17 @@ class TieredMoeRuntime:
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Exclude runtime-initialized staging and scratch buffers from the exported core snapshot."""
         tensors: list[torch.Tensor] = []
-        if self.is_trellis_p8:
+        if self.rate_slabs is not None:
+            tensors.append(self.rate_slabs)
+        if self.refill is not None:
+            tensors.append(self.refill)
+        if self.demand_window is not None:
+            tensors.append(self.demand_window)
+        if self.lease is not None:
+            tensors.append(self.lease.shadow)
+        if self.encoder_workspace is not None:
+            tensors.extend(self.encoder_workspace.buffers)
+        if self.has_size_classes:
             assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
             tensors.extend((self.vram_slot_byte_off, self.ram_slot_byte_off))
             if self.trellis_unpack_scratch is not None:
@@ -1028,8 +1209,13 @@ class TieredMoeRuntime:
                 tensors.append(self.stg_csf_exp_w2s)
             if self.stg_csf_active_ids is not None:
                 tensors.append(self.stg_csf_active_ids)
+        for tensor in self.prefill_wave_tensors:
+            # Reset both banks and any mutable handoff at startup. The
+            # appended encoder boundary must survive the core snapshot.
+            if tensor is self.prefill_wave_slots and tensor.numel() > self.prefill_wave_comp.numel():
+                tensor = tensor[:-1]
+            tensors.append(tensor)
         tensors.extend((
-            *self.prefill_wave_tensors,
             self.wait_n_cmds,
             self.feat_scratch, self.logits_scratch, self.shadow_state, self.shadow_kv_cache,
             self.pred_num_valid, self.step_tok_surv,
@@ -1043,10 +1229,12 @@ class TieredMoeRuntime:
     def async_transfer_channel(self) -> AsyncTransferChannel:
         """Build the Helios Execution.async_transfers manifest entry."""
         max_ram = self.config.max_host_pool_bytes
+        if self.config.cross_layer_slabs and max_ram and max_ram < self.layout.pool_bytes:
+            raise ValueError("cross-layer slabs require a host pool covering every expert extent")
         if max_ram == 0:
-            if self.is_trellis_p8:
-                assert isinstance(self.layout, TrellisSlabLayout)
-                max_ram = self.layout.total_model_bytes
+            if self.has_size_classes:
+                assert isinstance(self.layout, SizeClassLayout)
+                max_ram = self.layout.pool_bytes if self.config.cross_layer_slabs else self.layout.total_model_bytes
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
                 max_ram = self.config.num_layers * self.config.num_experts * self.layout.slab_bytes
@@ -1070,6 +1258,20 @@ class TieredMoeRuntime:
             **extra,
         )
 
+    def pin_draft_experts(self, ids: tuple[int, ...] | None) -> None:
+        """Keep DSpark row IDs in the startup graph across device-pool resizes."""
+        if ids is None:
+            return
+        if (self.config.world_size != 1 or self.rate_slabs is None or self.config.num_experts != 384
+                or self.directory_layers != self.config.num_layers + 1):
+            raise ValueError("pinned DSpark requires TP1 shared slabs with a 384-expert draft row")
+        if (len(ids) != 200 or any(type(e) is not int or not 0 <= e < 384 for e in ids)
+                or tuple(sorted(set(ids))) != ids
+                or tuple(sum(e // 128 == layer for e in ids) for layer in range(3)) != (100, 64, 36)):
+            raise ValueError("expected sorted, unique DSpark IDs with 100, 64 and 36 per layer")
+        self.pinned_draft_ids = persistent_copy(torch.tensor(ids, dtype=torch.int32, device=self.device))
+        record_numeric_tensor(self.pinned_draft_ids)
+
     def build_startup_tuning_graph(
         self,
         *,
@@ -1079,40 +1281,47 @@ class TieredMoeRuntime:
         serving_graph_names: tuple[str, ...],
     ) -> tuple[dict[str, TuningGraph], dict[str, tuple[TunedBinding, ...]]]:
         """Capture tiered_moe_init into a startup TuningGraph executed after Helios maps pools."""
-        L, E = self.config.num_layers, self.config.num_experts
+        L, E = self.directory_layers, self.config.num_experts
         min_bypass = max(self.config.s_active_max, self.config.top_k * 8)
+        if self.lease is not None:
+            min_bypass = (min_bypass, self.config.decoder_start, self.lease.end)
         atoms_per_expert = self.atoms_per_expert
         atom_bytes = self.atom_bytes
         sfb_bytes = self.sfb_bytes
         i_atom = self.i_atom
         n64_repack = self.n64_repack
         canonical_presplit = self.canonical_presplit
+        workspace_end = 0
+        if self.config.prefill_workspace:
+            from .prefill_workspace import END as workspace_end
 
         def _launch():
-            if self.is_trellis_p8:
+            if self.config.early_router:
+                self.shadow_state.zero_()
+            if self.demand_window is not None:
+                self.demand_window.zero_()
+            if self.refill is not None:
+                self.refill.zero_()
+            if self.has_size_classes:
                 assert self.expert_rate_all is not None and self.rate_bytes is not None
                 assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
-                self.mod.tiered_moe_init_varrate(
-                    self.control_tensor, self.device_completions, self.dir_meta,
-                    self.layer_weights, self.priority_order,
-                    self.expert_rate_all, self.rate_bytes,
-                    self.vram_slot_byte_off, self.ram_slot_byte_off,
-                    self.vram_slot, self.ram_slot,
-                    self.inflight_slot, self.inflight_is_bypass, self.inflight_comp, self.inflight_cookie,
-                    self.ram_inflight_slot, self.ram_inflight_comp, self.ram_inflight_cookie,
-                    self.admit_score,
-                    self.vram_owner, self.vram_last_use, self.vram_pin_step, self.vram_slot_comp, self.vram_slot_cookie,
-                    self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
-                    self.init_status,
-                    L, E, self.num_rates, self.max_vram_slots, self.max_ram_slots,
-                    min_bypass, self.config.s_active_max,
-                    self.vram_slot_n_cmds, self.ram_slot_n_cmds,
-                    self.inflight_n_cmds, self.ram_inflight_n_cmds,
-                    self.ram_slot_format, self.vram_slot_needs_unpack,
-                    self.device_pool, self.trellis_unpack_scratch,
-                    atoms_per_expert, self.config.hidden_size, 1,
-                    self.comp_slot_expected,
+                init_varrate(
+                    self.mod, self.state_tensors, self.layer_weights, self.priority_order,
+                    self.expert_rate_all, self.rate_bytes, self.vram_slot_byte_off, self.ram_slot_byte_off,
+                    self.init_status, L, E, self.num_rates, self.max_vram_slots, self.max_ram_slots,
+                    min_bypass, self.config.s_active_max, self.device_pool, self.trellis_unpack_scratch,
+                    atoms_per_expert, self.config.hidden_size,
+                    pool_bytes_out=self.trellis_pool_bytes, residency_plan=self.residency_plan,
+                    rate_slabs=self.rate_slabs, pinned_draft_ids=self.pinned_draft_ids,
+                    workspace_end=workspace_end,
                 )
+                if atoms_per_expert > 1 and getattr(self.config, "single_pass_trellis_experts", False):
+                    # Raw multi-atom loads require unpacking after DMA. Polling the completion
+                    # alone is sufficient only with a fully canonical backing tier.
+                    self.mod.tiered_moe_check_backing(
+                        self.dir_meta, self.vram_slot, self.ram_slot,
+                        self.vram_slot_needs_unpack, self.ram_slot_format, self.init_status,
+                    )
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
                 self.mod.tiered_moe_init(
@@ -1224,9 +1433,8 @@ class TieredMoeRuntime:
         """Initialize optional Slot-0 draft context, per-token survival weights, and run ``embed_prefetch``."""
         if self.config.predictor_mode != "learned":
             return
-        if embedding.shape[0] > 8:
-            # Clear persistent survival weights when running decode graphs wider than 8 tokens
-            # (e.g. max_decode_tokens=16) so stale weights from an earlier speculative step never leak.
+        if embedding.shape[0] > getattr(self, "prediction_rows", 8):
+            # A demand-only step must not reuse the last draft's confidence.
             if embedding.shape[0] <= self.config.max_decode_tokens:
                 _op_set_tok_surv(
                     self.dir_meta,
@@ -1281,7 +1489,7 @@ class TieredMoeRuntime:
         if not self.supports_early_embed_prefetch:
             return False
         flat_ids = token_ids.reshape(-1)
-        if flat_ids.shape[0] > 8:
+        if flat_ids.shape[0] > getattr(self, "prediction_rows", 8):
             return False
         if (
             draft_ctx.ndim != 2
@@ -1321,7 +1529,9 @@ class TieredMoeRuntime:
         """Pre-warm Layers 0..3 from token embeddings right after the embedding lookup."""
         if self.config.predictor_mode != "learned" or not self.embed_pred_weights:
             return
-        if embedding.shape[0] > max(8, self.config.max_decode_tokens):
+        if embedding.shape[0] > getattr(self, "prediction_rows", 8) and (
+            self.has_size_classes or embedding.shape[0] > self.config.max_decode_tokens
+        ):
             return  # Decode / low-concurrency speculative path only.
         if (
             embedding.shape[0] == 1
@@ -1349,7 +1559,7 @@ class TieredMoeRuntime:
                 self.rate_bytes,
                 self.num_rates,
             )
-            if getattr(self, "is_trellis_p8", False)
+            if getattr(self, "has_size_classes", False)
             else ()
         )
         for el in sorted(self.embed_pred_weights):
@@ -1386,13 +1596,26 @@ class TieredMoeRuntime:
         tl_nvme = (layer + self.k_nvme) if (layer + self.k_nvme < L) else -1
         return tl_dma, tl_nvme
 
-    def join_pending_predict(self, pending: tuple[Any, ...], dep: torch.Tensor) -> None:
+    def join_pending_predict(
+        self, pending: tuple[Any, ...], dep: torch.Tensor, *, resident_estimate: torch.Tensor | None = None,
+    ) -> None:
         """Join an asynchronous predictor branch started by an earlier layer before dependent work."""
-        pred_source, ids, weights, num_valid_tokens = pending
+        pred_source, ids, weights, num_valid_tokens = pending[:4]
         _op_join_predict(
             self.dir_meta, self.feat_scratch,
             pred_source, ids, weights, num_valid_tokens,
-            dep, self.stream_handle,
+            dep, self.stream_handle, resident_estimate,
+        )
+        if len(pending) == 6:
+            self.idle_refill(pending[4], pending[5], dep)
+
+    def idle_refill(self, layer: int, rows: int, result: torch.Tensor, *, concurrent: bool = False) -> None:
+        """Load idle slots after ``result``. A concurrent refill runs on the prediction stream until the next join."""
+        _op_idle_refill(
+            self.dir_meta, self._state_reads, self.active_tensors, self.refill, result,
+            self.vram_slot_byte_off, self.ram_slot_byte_off, self.expert_rate_all, self.rate_bytes,
+            layer, self.config.num_experts, rows, self.config.refill_window_us, self.atoms_per_expert, self.cache_dir,
+            self.rate_slabs, self.stream_handle if concurrent else 0, self.config.latency_profile,
         )
 
     def __getstate__(self) -> dict[str, Any]:
@@ -1713,7 +1936,10 @@ class TieredMoeAttachment:
         external_experts: bool = False,
         s_active_decode: int = 64,
         s_active_prefill: int = 64,
+        single_prefill_bank: bool = False,
         max_decode_tokens: int = 8,
+        wide_prediction: bool = False,
+        grouped_demand: bool = False,
         is_sigmoid_router: bool = False,
         router_score_mode: str | None = None,
         k_dma: int = 2,
@@ -1729,6 +1955,14 @@ class TieredMoeAttachment:
         )
         if not needs_extents:
             return cls(params)
+        if getattr(params, "window_eviction", False) and not external_experts:
+            raise ValueError("--offload-window-eviction requires TrellisMX expert slabs")
+        if getattr(params, "cross_layer_slabs", False):
+            if not external_experts:
+                raise ValueError("--offload-cross-layer-slabs requires external expert sizes")
+            # A single atom per rank already is a complete local extent.
+            if lcm_shards == world_size:
+                lcm_shards = None
         if not external_experts and cls._manifest_has_preencoded_mxfp4_csf(manifest):
             if params.enabled:
                 raise ValueError("tiered MoE offload does not support pre-encoded MXFP4 CSF checkpoints")
@@ -1813,8 +2047,25 @@ class TieredMoeAttachment:
             extents_dir=extents_dir,
             predictor_mode=mode,
             predictor_weights_path=weights_path,
+            decayed_eviction=getattr(params, "decayed_eviction", False),
+            decayed_admission=getattr(params, "decayed_admission", False),
+            idle_refill=getattr(params, "idle_refill", False),
+            refill_window_us=getattr(params, "refill_window_us", 2800),
+            request_before_shared=getattr(params, "request_before_shared", False),
+            defer_shared_launch=getattr(params, "defer_shared_launch", False),
+            defer_predict_join=getattr(params, "defer_predict_join", False),
+            resident_first=getattr(params, "resident_first", False),
+            concurrent_wait=getattr(params, "concurrent_wait", False),
+            fuse_trellis_experts=getattr(params, "fuse_trellis_experts", False),
+            single_pass_trellis_experts=getattr(params, "single_pass_trellis_experts", False),
+            prefetch_policy=getattr(params, "prefetch_policy", "adaptive"),
+            router_threshold=getattr(params, "router_threshold", 1.1),
+            early_router=getattr(params, "early_router", False),
+            wide_prediction=wide_prediction,
+            grouped_demand=grouped_demand,
             s_active_decode=s_active_decode,
             s_active_prefill=s_active_prefill,
+            single_prefill_bank=single_prefill_bank,
             max_decode_tokens=max_decode_tokens,
             is_sigmoid_router=is_sigmoid_router,
             router_score_mode=router_score_mode,
@@ -1827,8 +2078,16 @@ class TieredMoeAttachment:
             model_tag=effective_tag,
             checkpoint_key=checkpoint_key,
             include_mtp=bool(include_mtp),
+            window_eviction=getattr(params, "window_eviction", False),
+            cross_layer_slabs=getattr(params, "cross_layer_slabs", False),
+            derived_scales=getattr(params, "derived_scales", False),
+            prefill_workspace=getattr(params, "prefill_workspace", False),
+            reuse_bypass_slots=getattr(params, "reuse_bypass_slots", False),
+            saved_victims=getattr(params, "saved_victims", False),
+            latency_profile=getattr(params, "latency_profile", False),
         )
-        return cls(params, cfg, TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards), kernel_cache=kernel_cache)
+        packer = TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards, group=group, kernel_cache=kernel_cache)
+        return cls(params, cfg, packer, kernel_cache=kernel_cache)
 
     @staticmethod
     def identity_fields_for(
@@ -1858,12 +2117,33 @@ class TieredMoeAttachment:
                     f"{DEFAULT_PREDICTOR_REPOSITORY}@{default_predictor_revision(default_tag)}:"
                     f"{default_tag}/model.safetensors"
                 )
+        flags = (
+            "idle_refill", "cross_layer_slabs", "reuse_bypass_slots", "derived_scales", "saved_victims",
+            "prefill_workspace", "latency_profile",
+            "decayed_eviction", "decayed_admission", "request_before_shared",
+            "defer_shared_launch", "defer_predict_join", "resident_first", "concurrent_wait",
+            "fuse_trellis_experts", "single_pass_trellis_experts",
+            "early_router",
+        )
+        options = {f"tiered_moe_{key}": "1" for key in flags if getattr(params, key, False)}
+        if getattr(params, "idle_refill", False):
+            options["tiered_moe_refill_window_us"] = str(params.refill_window_us)
+        if getattr(params, "prefetch_policy", "adaptive") != "adaptive":
+            options["tiered_moe_prefetch_policy"] = params.prefetch_policy
         fields = {
             "tiered_moe_offload": mode,
             "tiered_moe_weights": weights_id,
+            **options,
         }
+        if getattr(params, "window_eviction", False):
+            fields["tiered_moe_window_eviction"] = "32:4"
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
+        if mode == "router":
+            fields["tiered_moe_router_threshold"] = str(getattr(params, "router_threshold", 1.1))
+        if getattr(params, "placement_profile", None) is not None:
+            fields["tiered_moe_placement_sha256"] = params.placement_sha256
+            fields["tiered_moe_placement_rate_sha256"] = params.placement_rate_sha256
         return fields
 
     def identity_fields(self) -> dict[str, str]:
@@ -1886,6 +2166,15 @@ class TieredMoeAttachment:
             trellis_layout = self.trellis_layout
             if trellis_layout is not None:
                 fields["tiered_moe_format"] = "trellismx_p8"
+                if self.config is not None:
+                    if self.config.wide_prediction:
+                        fields["tiered_moe_wide_prediction"] = "1"
+                    if self.config.grouped_demand:
+                        fields["tiered_moe_grouped_demand"] = "1"
+                    if self.config.single_prefill_bank:
+                        fields["tiered_moe_single_prefill_bank"] = "1"
+                    if self.config.max_decode_tokens != 8:
+                        fields["tiered_moe_max_decode_tokens"] = str(self.config.max_decode_tokens)
                 fields["tiered_moe_trellis_rates"] = ",".join(str(b) for b in trellis_layout.rate_bytes)
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
@@ -2005,9 +2294,16 @@ class TieredMoeAttachment:
         if not self.enabled:
             return None
         assert self.config is not None and self.packer is not None and self.kernel_cache is not None
+        placement = None
+        if getattr(self.params, "placement_profile", None) is not None:
+            placement = PlacementProfile.read(self.params.placement_profile)
+            if (placement.sha256 != self.params.placement_sha256
+                    or placement.rate_sha256 != self.params.placement_rate_sha256):
+                raise ValueError("--offload-placement-profile changed after parameter resolution")
         self.runtime = TieredMoeRuntime(
             self.config,
             self.packer,
+            placement=placement,
             router_weights=tuple(router_weights),
             router_biases=None if router_biases is None else tuple(router_biases),
             device=device,

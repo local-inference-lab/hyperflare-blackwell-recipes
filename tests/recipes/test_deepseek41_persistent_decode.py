@@ -453,6 +453,113 @@ def test_decode_fusion_policy_persistent_decode_defaults_and_validation():
 # ---------------------------------------------------------------------------
 
 
+def test_persistent_offload_requires_sm120_tp1_trellismx_opt_in():
+    opts = dict(world_size=1, tiered_offload=True, trellismx=True)
+    assert not DeepSeek41TP3Policy.resolve(**opts).decode.persistent_decode
+    opts["offload_persistent_decode"] = True
+    for dspark in (False, True):
+        policy = DeepSeek41TP3Policy.resolve(**opts, dspark=dspark)
+        assert policy.tiered_offload and policy.decode.persistent_decode
+        assert policy.decode.persistent_decode_max_tokens == 128
+    for change in (
+        dict(trellismx=False),
+        dict(is_sm103=True),
+        dict(is_sm121=True),
+        dict(is_dfly2=True),
+        dict(is_roce=True),
+        dict(world_size=2),
+        dict(world_size=3),
+        dict(world_size=4),
+    ):
+        assert not DeepSeek41TP3Policy.resolve(**(opts | change)).decode.persistent_decode
+
+
+def test_offloaded_trellis_requires_a_bound_p8_pool():
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
+
+    # Only the descriptor is available before TieredMoeRuntime binds the pool.
+    fields = (
+        "w13_sfb", "w2_sfb", "scale_component_packed", "ones", "expert_rate",
+        "sentinel", "zero_lut", "zero_rotation",
+    )
+    layer = OffloadedTrellisLayer(
+        **{key: torch.empty(0, device="meta") for key in fields},
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=2304,
+        global_intermediate_size=2304,
+        top_k=6,
+        swiglu_limit=10.0,
+        layer=0,
+    )
+    assert pd_mod._tiered_p8_experts(layer, torch.device("cuda:0")) is None
+
+
+def test_persistent_draft_excludes_mapped_projections_independently(tmp_path):
+    mapped = torch.from_file(str(tmp_path / "draft"), shared=True, size=1024, dtype=torch.uint8)
+    local = torch.empty_like(mapped)
+    regions = [(mapped.data_ptr(), mapped.data_ptr() + mapped.nbytes)]
+    for count in range(4):
+        eligible = []
+        for i in range(3):
+            data = mapped if i >= 3 - count else local
+            eligible.append(pd_mod._draft_experts_resident(data[i * 128 :], data[512:], regions))
+        assert eligible == [True] * (3 - count) + [False] * count
+    assert not pd_mod._draft_experts_resident(local, mapped, regions)
+    assert not pd_mod._draft_experts_resident(mapped, local, regions)
+
+
+@pytest.mark.parametrize("rows,dtype", [(16, torch.float32), (32, torch.float16)])
+def test_tiered_p8_waves_preserve_router_input_and_route_bits(rows, dtype):
+    from b12x.decode._trellismx_layer import compute_trellismx_decode_scratch_layout
+    from hyperflare_recipes.components.tiered_moe.experts import PrepackedP8
+
+    layout = compute_trellismx_decode_scratch_layout(
+        max_tokens=rows, hidden_size=5120, local_groups=8, rank_dim=1024, shared_inter=2304, experts=384, top_k=6
+    )
+    buf = torch.empty(layout.total_bytes, dtype=torch.uint8)
+    x = torch.arange(rows * 5120).reshape(rows, 5120).remainder(251).bfloat16()
+    buf[layout.y_ffn_norm_off : layout.y_ffn_norm_off + x.nbytes].copy_(x.view(torch.uint8).flatten())
+    ref = torch.arange(rows * 6 * 5120).view(-1, 5120).remainder(997).to(dtype)
+    normalized, routes = pd_mod._tiered_ffn_views(layout, buf, rows, 5120, ref.nbytes)
+    words = torch.empty_like(ref).view(torch.float32)
+    packed = PrepackedP8(words.view(torch.uint8), None, routes)
+    ids = torch.arange(rows * 6, dtype=torch.int32).view(rows, 6)
+    ids[-1] = -1
+    for wave in range(5):
+        active = (ids >= 0) & (ids % 4 == wave)
+        words.fill_(float("nan"))
+        words[active.flatten()] = ref.view(torch.float32)[active.flatten()]
+        out = packed.collect(words, ids.masked_fill(~active, -1), first=wave == 0)
+    ref[-6:].zero_()
+    assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
+    assert torch.equal(normalized, x)
+
+
+def test_tiered_persistent_scratch_budget_all_decode_capacities():
+    from b12x.decode._trellismx_layer import compute_trellismx_decode_scratch_layout
+
+    target, draft = {}, {}
+    for rows in range(1, 129):
+        cap = pd_mod._compile_max_tokens_bucket(rows, 1)
+        assert rows <= cap <= 128
+        if cap not in draft:
+            geom = dict(hidden_size=5120, local_groups=8, rank_dim=1024, shared_inter=2304)
+            draft[cap] = pd_mod.W4A8DecodeLayerKernel(
+                **geom, max_tokens=cap, inter_local=2304, experts=128, top_k=3, world_size=1, rank=0,
+                csf_inline=True, transport="bypass", score_func="sqrtsoftplus", has_valid_tokens=True,
+            ).scratch_layout()
+            tile = min(cap, pd_mod._TIERED_TILE_ROWS)
+            target[tile] = compute_trellismx_decode_scratch_layout(**geom, max_tokens=tile, experts=384, top_k=6)
+    assert list(draft) == [2, 8, 16, 32, 64, 96, 128]
+    assert list(target) == [2, 8, 16, 32]
+    allocations = {
+        pd_mod._scratch_layout_key("trellismx_p8", layout): layout.total_bytes for layout in target.values()
+    }
+    allocations.update({pd_mod._scratch_layout_key("w4a8", layout): layout.sync_bytes for layout in draft.values()})
+    assert sum(allocations.values()) <= 40 << 20
+
+
 def test_inspect_persistent_decode_layer_fail_closed_guards(monkeypatch):
     cfg = _sample_text_config()
     shard = TensorParallelShard(0, 1)
@@ -774,6 +881,27 @@ def test_compile_max_tokens_bucketing_and_mlp_transport_plan_query_consistency(m
 # ---------------------------------------------------------------------------
 # 5. Staged carry layouts, schema_key stage-key non-collision, epilogues & tail
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rows", [33, 64, 95, 96, 127, 128])
+def test_tiered_tiles_match_padded_persistent_carry(rows):
+    dev = torch.device("cpu")
+    shapes = mxfp8.dense_rows_storage_shapes(rows, 5120)
+    layout = _CarryLayout(
+        tokens=rows, hidden=5120, has_mhc4=False, has_deferred5=False,
+        qkv_dense_layout=shapes, device=dev, has_persistent_norm=True,
+    )
+    bundle = layout.allocate(dev)
+    values = torch.arange(rows * 160).reshape(rows, 160).remainder(251).byte()
+    padded = torch.nn.functional.pad(values, (0, 0, 0, 128 - rows))
+    reference = padded.view(4, 32, 40, 4).permute(2, 1, 0, 3).reshape(shapes[-1])
+    for start in range(0, rows, 32):
+        tile = padded[start : start + 32].view(32, 40, 4).transpose(0, 1)
+        mma = torch.full(shapes[-1], 255, dtype=torch.uint8)
+        mma[..., 0, :] = tile
+        pd_mod._store_mma_tile(bundle[-1], mma, start, min(rows - start, 32))
+    incoming, _ = _unpack_incoming_from_carry(bundle, layout, "persistent_mxfp8")
+    assert torch.equal(incoming[-1], reference)
 
 
 def test_staged_carry_layout_persistent_bf16_mxfp8_and_schema_key_non_collision():

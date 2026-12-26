@@ -14,6 +14,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from hyperflare_recipes.recipes.deepseek41 import trellismx
 from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
 from hyperflare_recipes.recipes.deepseek41.recipe import (
     DeepSeek41Checkpoint,
@@ -281,6 +282,31 @@ def test_merge_tp2_layer_to_tp1_is_bit_exact_and_validates_invariants(tmp_path):
             torch.empty((0,), dtype=torch.uint32),
             shape=(1, 8),
         )
+
+
+@pytest.mark.parametrize("rows, cols", [(1, 8), (32_768, 16), (32_769, 13)])
+def test_row_base_csf_encoding_does_not_depend_on_the_row_split(rows, cols):
+    generator = torch.Generator().manual_seed(1214)
+    plane = torch.randint(100, 103, (rows, cols), dtype=torch.uint8, generator=generator)
+    plane[-1, -1] = 255
+    whole = trellismx._encode_row_base_csf_rows(plane)
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        split = trellismx.encode_row_base_csf_plane(plane)
+    finally:
+        torch.set_num_threads(threads)
+    for actual, expected in zip(split, whole, strict=True):
+        assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+    assert torch.equal(decode_row_base_csf_plane(*split, shape=(rows, cols)), plane)
+
+
+def test_row_base_csf_exception_limit_includes_the_chunk_offset():
+    plane = torch.tensor([[100, 101, 255]], dtype=torch.uint8)
+    *_, index = trellismx._encode_row_base_csf_rows(plane, (1 << 32) - 3)
+    assert index.item() == (1 << 32) - 1
+    with pytest.raises(ValueError, match="uint32"):
+        trellismx._encode_row_base_csf_rows(plane, (1 << 32) - 2)
 
 
 def test_has_trellismx_p8_attachment_handles_missing_optional_module(monkeypatch):

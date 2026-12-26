@@ -3857,6 +3857,226 @@ class _VarRateHostTransferWorker:
                 struct.pack_into("<Q", self.host_buf, 128, head)
 
 
+@pytest.mark.skipif(not os.environ.get("FLARE_DS41_SNAPSHOT"), reason="requires the DS41 TrellisMX checkpoint")
+def test_tiered_draft_checkpoint_replay(tmp_path):
+    torch.multiprocessing.spawn(_tiered_draft_checkpoint, args=(tmp_path,), nprocs=1)
+
+
+def _tiered_draft_checkpoint(rank, tmp_path, cross_layer_slabs=False):
+    from pathlib import Path
+
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.core_storage import CoreStorage
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.tiered_moe.packer import TieredExpertExtentPacker, TieredMoeConfig
+    from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+    from hyperflare_recipes.recipes.deepseek41.trellismx import ds41_inline_csf_options, load_trellismx_layer_payload
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    assert torch.cuda.get_device_capability(device) == (12, 0)
+    manifest = inspect_indexed_checkpoint(Path(os.environ["FLARE_DS41_SNAPSHOT"]))
+    cfg = TieredMoeConfig(
+        num_layers=1, num_experts=384, hidden_size=5120, intermediate_size=2304, top_k=6,
+        extents_dir=tmp_path / "extents", s_active_decode=96, s_active_prefill=96,
+        cross_layer_slabs=cross_layer_slabs,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    storage = CoreStorage(device=rank)
+
+    def load(layer, *, tiered):
+        prefix = f"mtp.{layer}.ffn.experts."
+        policy = DeepSeek41TP3Policy.resolve(
+            world_size=1, trellismx=True, tiered_offload=True, tiered_draft_experts=tiered,
+        )
+        with storage.transient(), DeepSeekWeightLoader(
+            manifest, device, shard=TensorParallelShard(0, 1), dspark=True, prefixes=(prefix,),
+            policy=policy, tiered_packer=packer if tiered else None, expert_scale_compression=None,
+        ) as loader:
+            if tiered and layer == 0:
+                source = loader.trellismx_source
+
+                def target(row, streams):
+                    # Checkpoint layer 15 supplies K4 slots for the single target row.
+                    tensors, metadata = load_trellismx_layer_payload(source, 15, streams, rank=rank)
+                    assert metadata["layer"] == "15"
+                    return tensors, dict(metadata, layer=str(row))
+
+                packer.ingest_trellismx_layer(
+                    0, target,
+                    global_intermediate_size=2304, swiglu_limit=loader.config.text["swiglu_limit"],
+                    device=device, manifest_sha256=source.manifest_sha256, options=ds41_inline_csf_options(),
+                )
+            return loader.load_experts([f"{prefix}{i}" for i in range(128)], (0, 2304), layer=layer, draft=True)
+
+    try:
+        with storage:
+            reference = load(2, tiered=False)
+            layers = [load(layer, tiered=True) for layer in range(3)]
+            rt = TieredMoeRuntime(
+                cfg, packer, router_weights=(), device=device, kernel_cache=tmp_path / "kernels", core_storage=None,
+            )
+            try:
+                _replay_shared_directory(rt, layers[2], reference)
+            finally:
+                rt.close()
+    finally:
+        packer.close()
+        storage.close()
+
+
+def _replay_shared_directory(rt, layer, reference):
+    # Back the bypass ring and every target expert. The worker feeds the actual packed directory.
+    slab = rt.layout.max_slab_bytes
+    device = reference.w1_fp4.device
+    assert slab == 17_694_720
+    target_bytes = rt.layout.total_model_bytes - 384 * slab
+    rt.device_pool = torch.zeros(target_bytes + 96 * slab, dtype=torch.uint8, device=device)
+    rt.layer_scales[0].p8_runtime.bind_external_stream_pool(rt.device_pool)
+    streams = [torch.from_file(str(path), size=path.stat().st_size, dtype=torch.uint8) for path in rt.seg_paths]
+    disk = [streams[seg][start:start + n] for seg, _, start, n in struct.iter_unpack("<IIQQ", rt.dir_path.read_bytes())]
+    assert len(disk) == 768
+    assert torch.equal(layer.w1_blockscale, reference.w1_blockscale)
+    assert torch.equal(layer.w2_blockscale, reference.w2_blockscale)
+    for i, item in enumerate(disk[-128:]):
+        expected = torch.cat([p[i].reshape(-1).view(torch.uint8) for p in (reference.w1_fp4, reference.w2_fp4)])
+        assert torch.equal(item, expected.cpu()), i
+
+    rt.build_startup_tuning_graph(
+        stream=torch.cuda.Stream(device=device), graph_pool=None, core_storage=None, serving_graph_names=("draft",),
+    )
+    worker = _VarRateHostTransferWorker(
+        control=rt.control_region, device_pool=rt.device_pool, device_completions=rt.device_completions,
+        disk_extents=disk, host_pool_bytes=rt.layout.total_model_bytes, ring_capacity=rt.config.ring_capacity,
+        completion_slots=rt.config.completion_slots,
+    )
+    worker.start()
+    try:
+        rt._init_graph.replay()
+        torch.cuda.synchronize(device)
+        assert rt.init_status.item() == 0
+        loans = 128 if rt.config.cross_layer_slabs else 0
+        assert (rt.vram_slot[:384] >= 0).sum() == 384 - loans and (rt.vram_slot[384:] < 0).all()
+        assert (rt.ram_slot >= 0).all()
+        for rows in (7, 14, 28, 64, 112):
+            _compare_draft_replay(layer, reference, rows, worker)
+        if loans:
+            slots = rt.vram_slot[384:]
+            assert (slots >= 0).sum() == loans
+            assert (rt.vram_slot[:384] >= 0).sum() == 384 - loans
+            assert not torch.isin(slots[slots >= 0], rt.vram_slot[:384]).any()
+        else:
+            _reclaim_draft_slots(rt, disk)
+    finally:
+        worker.stop()
+
+
+def _reclaim_draft_slots(rt, disk):
+    from hyperflare_recipes.components.tiered_moe.ops import _op_demand_and_remap, _op_wait_only
+
+    assert (rt.vram_slot[384:] >= 0).any()
+    k4 = torch.where(rt.expert_rate_all[:384] == rt.layout.rate_set.index("k4"))[0].int()
+    waits = [rt.active_expert_ids, rt.wait_comp_slots, rt.wait_cookies, rt.wait_n_cmds]
+    # A hot draft can retain up to (16 - 2) * 2 * 2 visits of frequency credit.
+    for _ in range(64):
+        for chunk in k4.split(96):
+            ids = chunk.view(-1, 1)
+            scores = torch.ones_like(ids, dtype=torch.float32)
+            local = torch.empty_like(ids)
+            _op_demand_and_remap(
+                rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                ids, scores, None, local, torch.empty_like(scores), 0, 384, 96, -1, -1, rt.cache_dir,
+                0, 0, 0, rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates, 1,
+            )
+            _op_wait_only(
+                rt.dir_meta, rt._state_reads, rt.active_count, waits, rt.gather_src_slots,
+                local, scores, 0, 384, rt.cache_dir,
+            )
+        torch.cuda.synchronize(rt.device)
+        if (rt.vram_slot[384:] < 0).all():
+            break
+    assert (rt.vram_slot[384:] < 0).all()
+    for expert in k4.tolist():
+        slot = rt.vram_slot[expert].item()
+        assert slot >= 0 and rt.vram_owner[slot].item() == expert
+        start = rt.vram_slot_byte_off[slot].item()
+        assert torch.equal(rt.device_pool[start:start + disk[expert].numel()].cpu(), disk[expert])
+
+
+def _compare_draft_replay(layer, reference, rows, worker):
+    from b12x.moe.fused_moe import RoutingSpec
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+
+    device = reference.w1_fp4.device
+    generator = torch.Generator(device=device).manual_seed(1214 + rows)
+    source = torch.randn((rows, 5120), device=device, dtype=torch.bfloat16, generator=generator)
+    ids = torch.arange(rows * 3, device=device, dtype=torch.int32).view(rows, 3) % 128
+    scores = torch.rand((rows, 3), device=device, generator=generator).softmax(-1)
+    arena = ScratchArena(device, overlap=True)
+    with RecordedPreparationSession(
+        device=device, checkpoint="ds41-tiered-draft", workload_schema="w4a8",
+        numerical_policy="checkpoint", compile_workers=1, autotune_effort="off",
+    ) as session:
+        session.register_scratch(arena)
+        tiered, resident = [
+            PreparedRoutedExperts(
+                source, weights, ids, scores, torch.empty_like(source),
+                session=session, name=name, workspace=arena, routing=RoutingSpec(deterministic_output=True),
+            ).functional(session=session)
+            for name, weights in (("tiered", layer), ("resident", reference))
+        ]
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        # Load b12x kernels before a compiled wait can block the host copy worker.
+        tiered(source, ids, scores)
+        torch.cuda.synchronize(device)
+        compiled = torch.compile(tiered, backend="eager", fullgraph=True)
+        compiled(source, ids, scores)
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            result = compiled(source, ids, scores)
+        for shift in (0, 97):
+            ids.add_(shift).remainder_(128)
+            expected = resident(source, ids, scores)
+            assert torch.isfinite(expected).all() and expected.count_nonzero()
+            for replay in range(4):
+                before = len(worker.commands_seen)
+                result.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert result.dtype == expected.dtype == torch.bfloat16
+                assert torch.isfinite(result).all()
+                if rows == 7 and replay == 3:
+                    assert len(worker.commands_seen) == before
+                if replay in (0, 3):
+                    _check_draft_error(result, expected, (rows, shift, replay))
+        graph.reset()
+
+
+def _check_draft_error(actual, expected, case):
+    x, y = actual.double(), expected.double()
+    diff = (x - y).abs()
+    cosine = torch.nn.functional.cosine_similarity(x.flatten(), y.flatten(), dim=0)
+    relative = diff.norm() / y.norm()
+    index = int(diff.argmax())
+    print({
+        "rows_shift_replay": case,
+        "max_abs_err": diff.max().item(),
+        "rel_err": (diff / y.abs().clamp_min(1e-30)).max().item(),
+        "rel_l2": relative.item(),
+        "cosine": cosine.item(),
+        "worst": (index, x.flatten()[index].item(), y.flatten()[index].item()),
+    })
+    assert cosine >= 0.9999 and relative <= 0.01
+
+
 def _alloc_varrate_harness(
     *,
     device: torch.device,
@@ -3958,6 +4178,85 @@ def _ref_unpack_trellismx_atoms(raw: torch.Tensor, *, atoms_per_expert: int, hid
             dst[half_local + d0 : half_local + d0 + row_bytes] = u[s0 : s0 + row_bytes]
         dst[2 * half_local + c * half_atom : 2 * half_local + (c + 1) * half_atom] = d
     return dst
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("direct_p8_mode", [1, 2])
+def test_trellis_demand_window_cuda(kernel_mod, rows, direct_p8_mode):
+    from .test_tiered_moe_eviction import window_events
+
+    device = torch.device("cuda:0")
+    experts, capacity, active_cap, size = 48, 8, 16, 12288
+    control, pool, status, weights, order, voff, roff, state, canon, active = _alloc_varrate_harness(
+        device=device, L=1, E=experts, num_rates=1,
+        device_pool_bytes=(capacity + active_cap) * size, s_active=active_cap,
+    )
+    rates = torch.zeros(experts, dtype=torch.int32, device=device)
+    sizes = torch.tensor([size], dtype=torch.int64, device=device)
+    window = torch.zeros((1, 1 + 2 * experts), dtype=torch.int64, device=device)
+    bases = torch.zeros(3 * experts, dtype=torch.int64, device=device)
+    data = [torch.full((size,), e + 1, dtype=torch.uint8) for e in range(experts)]
+    worker = _VarRateHostTransferWorker(
+        control=control, device_pool=pool, device_completions=state[1],
+        disk_extents=data, host_pool_bytes=experts * size,
+    )
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream())
+    worker.start()
+    try:
+        with torch.cuda.stream(stream):
+            kernel_mod.tiered_moe_init_varrate(
+                *state[:3], weights, order, rates, sizes, voff, roff, *state[3:], status,
+                1, experts, 1, experts, experts, active_cap, active_cap, *canon,
+            )
+            assert status.item() == 0
+            assert state[13][:capacity].tolist() == list(range(capacity))
+
+            def demand(tokens, history):
+                ids = torch.tensor(tokens, dtype=torch.int32, device=device).view(-1, 1)
+                valid = torch.tensor([rows], dtype=torch.int32, device=device)
+                values = torch.ones_like(ids, dtype=torch.float32)
+                kernel_mod.tiered_moe_demand_and_remap(
+                    *state, ids, values, valid, torch.empty_like(ids), torch.empty_like(values),
+                    *active[:5], 0, experts, active_cap, -1, -1, *canon, active[5], 0, 0, 0,
+                    None, voff, roff, rates, sizes, 1, direct_p8_mode, False, history,
+                )
+                kernel_mod.tiered_moe_wait_and_bind_p8(
+                    *state[:7], state[9], state[10], state[13], state[16], state[18], state[20],
+                    *active[:5], voff, rates, sizes, bases[:2 * experts], bases[2 * experts:],
+                    0, experts, *canon, active[5],
+                )
+                count = active[0].item()
+                for e, slot in zip(active[1][:count].tolist(), active[2][:count].tolist()):
+                    offset = voff[slot].item()
+                    assert torch.equal(pool[offset:offset + size].cpu(), data[e])
+                return set(state[13][:capacity].tolist())
+
+            if rows < 8:
+                # Padding an undersubscribed graph must not promote on the first touch.
+                assert demand([9] * 8, window) == set(range(capacity))
+                assert 9 in demand([9] * 8, window)
+                return
+
+            routes = [[(t * 5 + i % 6) % experts for i in range(rows)] for t in range(36)]
+            distinct = [list(dict.fromkeys(ids)) if rows == 8 else sorted(set(ids)) for ids in routes]
+            keep = set(range(capacity))
+            for t, (ids, (misses, evicted)) in enumerate(zip(routes, window_events(distinct, range(capacity)))):
+                before = keep
+                keep = demand(ids, window)
+                assert before - keep == set(evicted)
+                assert set(misses) == set(ids) - before
+                assert window[0, 0].item() == t + 1
+                if t == 12:
+                    saved = window.clone()
+                    demand([min(keep)] * rows, None)
+                    assert torch.equal(saved, window)
+            for e in range(experts):
+                mask = sum((e in ids) << j for j, ids in enumerate(reversed(routes[-32:])))
+                assert window[0, 1 + experts + e].item() == mask
+    finally:
+        worker.stop()
+        control.close()
 
 
 def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
@@ -4507,8 +4806,8 @@ def test_tiered_moe_cuda_startup_canonicalize_ram_trellismx(kernel_mod, atoms_pe
 
 
 @pytest.mark.parametrize("atoms_per_expert", [1, 2])
-@pytest.mark.parametrize("double_buffered", [False, True])
-def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_per_expert: int, double_buffered: bool):
+@pytest.mark.parametrize("bypass_slots", [2, 3, 4])
+def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_per_expert: int, bypass_slots: int):
     """Verify resident-first Pass-0 + overlapped Cold Waves + conditional BF16 accumulate for TrellisMX P8."""
     device = torch.device("cuda:0")
     mod = kernel_mod
@@ -4526,7 +4825,7 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
     expert_rates = [0, 0, 0, 0, 1, 1, 1, 1]
     num_rates = 2
 
-    gen = torch.Generator().manual_seed(9876 + C * 17 + int(double_buffered))
+    gen = torch.Generator().manual_seed(9876 + C * 17 + int(bypass_slots == 4))
     disk_extents: list[torch.Tensor] = []
     canonical_expected: list[torch.Tensor] = []
     for e in range(E):
@@ -4544,7 +4843,6 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
     total_model_bytes = sum(rate_list[r] for r in expert_rates)
     max_slab = max(rate_list)
     wave_cap = 2
-    bypass_slots = (2 * wave_cap) if double_buffered else wave_cap
     # Persistent VRAM holds 2 experts (e=0 rate 0, e=4 rate 1) + bypass_slots.
     dev_pool_bytes = bypass_slots * max_slab + rate_list[0] + rate_list[1]
     priority_list = [0, 4, 1, 5, 2, 6, 3, 7]
@@ -4689,9 +4987,13 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
                 assert not (seen_mask & w_mask).any().item()
                 seen_mask |= w_mask
                 assert sorted(set(wave_ids[w_mask].cpu().tolist())) == exp_list
+                spans = []
                 for e in exp_list:
                     nb = rate_list[expert_rates[e]]
                     g_off = int(layer_w13_base[2 * e + 0].item()) * 4
+                    assert 0 <= g_off < g_off + nb <= device_pool.numel()
+                    assert all(g_off + nb <= a or b <= g_off for a, b in spans)
+                    spans.append((g_off, g_off + nb))
                     assert torch.equal(device_pool[g_off : g_off + nb].cpu(), canonical_expected[e])
                 delta = torch.full_like(acc_bf16, 2.0)
                 before = acc_bf16.clone()

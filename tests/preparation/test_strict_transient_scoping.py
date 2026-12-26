@@ -540,7 +540,7 @@ def test_trellismx_dummy_pool_enters_retained_storage_before_detaching_core_stor
         SimpleNamespace(P8NativeTPMoE=_StubP8NativeTPMoE, P8TensorSource=_StubP8TensorSource),
     )
     monkeypatch.setattr(packer_mod, "trellis_min_dummy_pool_bytes", lambda E, H, inter: 1024)
-    monkeypatch.setattr(packer_mod, "persist_p8_runtime_fields", lambda p8_rt, include_streams=False: None)
+    monkeypatch.setattr(packer_mod, "persist_p8_runtime_fields", lambda p8_rt, include_streams=False, group=None: None)
 
     orig_temp = packer_mod.temporary_expert_loading
 

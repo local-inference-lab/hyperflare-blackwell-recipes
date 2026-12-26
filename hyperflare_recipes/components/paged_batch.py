@@ -617,7 +617,7 @@ class Metadata:
     requests: torch.Tensor
     positions: torch.Tensor
     page_table: torch.Tensor
-    token_page_table: torch.Tensor
+    token_page_table: torch.Tensor | None
     live_counts: torch.Tensor
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
@@ -635,6 +635,7 @@ class Metadata:
         buffers=None,
         max_query_tokens=None,
         steering=False,
+        token_pages=True,
     ):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
@@ -644,7 +645,9 @@ class Metadata:
             return torch.zeros(shape, dtype=dtype, device=device) if buffers is None else buffers.zeros(shape, dtype)
 
         pages = zeros((rows, blocks)).fill_(-1)
-        per_token = pages.expand(tokens, -1) if rows == 1 else zeros((tokens, blocks)).fill_(-1)
+        per_token = None
+        if token_pages:
+            per_token = pages.expand(tokens, -1) if rows == 1 else zeros((tokens, blocks)).fill_(-1)
         return cls(
             zeros(tokens, torch.int64),
             zeros(rows if samples is None else samples, torch.int64),
@@ -675,7 +678,7 @@ class Metadata:
         self.starts.copy_(starts)
         self.state_rows.copy_(torch.where(lengths > 0, state_rows, 0))
         self.page_table.copy_(pages)
-        if rows > 1:
+        if rows > 1 and self.token_page_table is not None:
             self.token_page_table.copy_(pages[request])
         self.live_counts[0:1].copy_(ends[-1:])
         self.live_counts[1:].copy_(live_rows.clamp(0, rows))
@@ -1142,6 +1145,7 @@ class Metadata:
 
 
 class PreparedBatch:
+    token_pages: bool = True
     _has_steering: bool = False
     functional_validation: bool = False
     fuse_decode_prologue: bool = False
@@ -1168,6 +1172,7 @@ class PreparedBatch:
         self.rows, self.tokens, self.mode = metadata.starts.numel(), metadata.token_ids.numel(), mode
         self.sample_count = metadata.sample_indices.numel()
         self.max_query_tokens = metadata.max_query_tokens
+        self.token_pages = metadata.token_page_table is not None
         self._has_steering = getattr(metadata, "steering_scale", None) is not None
         self.functional_validation = bool(functional_validation)
         self.fuse_decode_prologue = bool(fuse_decode_prologue)
@@ -1501,7 +1506,7 @@ class PreparedBatch:
             request,
             token_positions,
             pages,
-            pages.expand(self.tokens, -1) if self.rows == 1 else pages[request],
+            (pages.expand(self.tokens, -1) if self.rows == 1 else pages[request]) if self.token_pages else None,
             torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             self.max_query_tokens,
             steering_scale=steering_scale,

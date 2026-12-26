@@ -500,6 +500,11 @@ class PreparedRoutedExperts:
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
+            from hyperflare_recipes.components.tiered_moe.draft import DraftLayer
+            from hyperflare_recipes.components.tiered_moe.experts import PreparedDraftExperts
+
+            if isinstance(experts, DraftLayer):
+                return PreparedDraftExperts(source, experts, *args, **kwargs)
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,
                 OffloadedTrellisLayer,

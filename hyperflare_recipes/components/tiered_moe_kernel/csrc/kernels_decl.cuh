@@ -8,9 +8,38 @@
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstdint>
+#include <tuple>
+#include <variant>
 #include <vector>
 
 namespace tiered_moe {
+
+void tiered_moe_idle_refill(
+    std::vector<torch::Tensor> state, std::vector<torch::Tensor> active,
+    torch::Tensor refill, torch::Tensor vram_offsets, torch::Tensor ram_offsets,
+    torch::Tensor rates, torch::Tensor sizes, int layer, int experts, int rows,
+    int window_us, int atoms_per_expert, c10::optional<torch::Tensor> rate_slabs = c10::nullopt
+);
+
+void tiered_moe_arrivals(
+    torch::Tensor meta, torch::Tensor control, torch::Tensor completions, torch::Tensor count,
+    torch::Tensor active, torch::Tensor slots, torch::Tensor first, torch::Tensor cookies, torch::Tensor commands,
+    torch::Tensor unpack, torch::Tensor offsets, torch::Tensor rates, torch::Tensor sizes, torch::Tensor pool_bytes,
+    torch::Tensor w13, torch::Tensor w2, torch::Tensor table, int64_t layer,
+    c10::optional<torch::Tensor> resident = c10::nullopt
+);
+void tiered_moe_check_backing(
+    torch::Tensor meta, torch::Tensor vram, torch::Tensor ram, torch::Tensor unpack,
+    torch::Tensor format, torch::Tensor status
+);
+
+void split_p8_routes(
+    torch::Tensor meta, torch::Tensor count, torch::Tensor active, torch::Tensor slots,
+    torch::Tensor completions, torch::Tensor unpack, torch::Tensor offsets,
+    torch::Tensor rates, torch::Tensor sizes, torch::Tensor gate_up, torch::Tensor down,
+    torch::Tensor ids, torch::Tensor weights, torch::Tensor hits, torch::Tensor hit_weights,
+    torch::Tensor misses, torch::Tensor miss_weights, int layer
+);
 
 template <typename... Kernels>
 inline void prematerialize_kernels_once(std::atomic<uint64_t>& loaded_mask, Kernels... kernels) {
@@ -26,6 +55,22 @@ inline void prematerialize_kernels_once(std::atomic<uint64_t>& loaded_mask, Kern
         }
     }
 }
+
+void stream_release_prefix(
+    torch::Tensor meta, torch::Tensor offsets, torch::Tensor slabs, int64_t end,
+    torch::Tensor resident, torch::Tensor transfer, torch::Tensor passing, torch::Tensor commands,
+    torch::Tensor owner, torch::Tensor used, torch::Tensor pin, torch::Tensor ticket, torch::Tensor cookie,
+    torch::Tensor count, torch::Tensor unpack);
+void stream_drain(torch::Tensor control, torch::Tensor dev_comp, torch::Tensor expected, torch::Tensor directory);
+void stream_copy(torch::Tensor dst, torch::Tensor src, torch::Tensor status, torch::Tensor directory);
+void stream_groups(
+    torch::Tensor ids, torch::Tensor hits, c10::optional<torch::Tensor> valid,
+    torch::Tensor groups, int tile, int logical_width, bool direct);
+void stream_collect(
+    torch::Tensor ids, torch::Tensor selected, torch::Tensor partial, torch::Tensor saved, torch::Tensor seen, bool half);
+void stream_reduce(
+    torch::Tensor saved, torch::Tensor groups, torch::Tensor seen, torch::Tensor weights,
+    torch::Tensor scales, torch::Tensor output, bool half);
 
 void tiered_moe_init(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
@@ -56,6 +101,10 @@ void tiered_moe_init(
     int canonical_presplit = 0
 );
 
+// An integer is the standard bypass minimum. A streaming pool also specifies
+// the first idle layer and the exclusive end of its temporary byte range.
+using TrellisBypass = std::variant<int, std::tuple<int, int, int64_t>>;
+
 void tiered_moe_init_varrate(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor layer_weights, torch::Tensor priority_order,
@@ -71,7 +120,7 @@ void tiered_moe_init_varrate(
     torch::Tensor ram_owner, torch::Tensor ram_last_use,
     torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
     torch::Tensor status_out,
-    int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
+    int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, TrellisBypass bypass, int s_active_max,
     c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
     c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
     c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
@@ -81,7 +130,11 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> device_pool = c10::nullopt,
     c10::optional<torch::Tensor> unpack_scratch = c10::nullopt,
     int atoms_per_expert = 0, int hidden_size = 0, int canonicalize_ram = 0,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    c10::optional<torch::Tensor> pool_bytes_out = c10::nullopt,
+    c10::optional<torch::Tensor> residency_plan = c10::nullopt,
+    c10::optional<torch::Tensor> rate_slabs = c10::nullopt,
+    c10::optional<torch::Tensor> pinned_draft_ids = c10::nullopt, int64_t workspace_end = 0
 );
 
 void tiered_moe_demand_and_remap(
@@ -115,7 +168,12 @@ void tiered_moe_demand_and_remap(
     c10::optional<torch::Tensor> expert_rate_all = c10::nullopt,
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
-    int direct_p8_mode = 0
+    int direct_p8_mode = 0, bool decayed_admission = false,
+    c10::optional<torch::Tensor> demand_window = c10::nullopt,
+    c10::optional<torch::Tensor> refill = c10::nullopt,
+    c10::optional<torch::Tensor> rate_slabs = c10::nullopt,
+    c10::optional<torch::Tensor> groups = c10::nullopt, int wave = 0, bool reuse_bypass_slots = false,
+    c10::optional<torch::Tensor> l2_misses = c10::nullopt
 );
 
 void tiered_moe_demand_and_wait(
@@ -143,7 +201,8 @@ void tiered_moe_demand_and_wait(
     c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
     c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
     int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    bool decayed_admission = false
 );
 
 void tiered_moe_wait_and_gather(
@@ -166,7 +225,11 @@ void tiered_moe_wait_and_gather(
     c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
     c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
     int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
-    int hidden_size = 0, int i_atom = 0, int n64_repack = 0, int canonical_presplit = 0
+    int hidden_size = 0, int i_atom = 0, int n64_repack = 0, int canonical_presplit = 0,
+    c10::optional<torch::Tensor> slot_offsets = c10::nullopt,
+    c10::optional<torch::Tensor> scales1 = c10::nullopt,
+    c10::optional<torch::Tensor> scales2 = c10::nullopt,
+    c10::optional<torch::Tensor> rate_slabs = c10::nullopt
 );
 
 void tiered_moe_wait_only(
@@ -214,7 +277,8 @@ void tiered_moe_wait_and_bind_p8(
     int atoms_per_expert = 0,
     int hidden_size = 0,
     int enable_ram_writeback = 1,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    c10::optional<torch::Tensor> rate_slabs = c10::nullopt
 );
 
 void prematerialize_trellis_unpack_kernels();
@@ -390,6 +454,16 @@ void tiered_moe_prefill_prefetch_tile(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
+void tiered_moe_router_mix(
+    torch::Tensor residual, c10::optional<torch::Tensor> ffn, torch::Tensor attention, torch::Tensor pre,
+    torch::Tensor live, torch::Tensor history, torch::Tensor estimate, int layer
+);
+
+void early_router_scores(
+    torch::Tensor input, torch::Tensor norm, torch::Tensor weight, torch::Tensor bias,
+    torch::Tensor live, torch::Tensor scores
+);
+
 void tiered_moe_direct_prefetch(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -422,7 +496,10 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> expert_rate_all = c10::nullopt,
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
-    c10::optional<torch::Tensor> tok_surv = c10::nullopt
+    c10::optional<torch::Tensor> tok_surv = c10::nullopt,
+    int router_kind = -1, double router_threshold = 1.1, int router_top_k = 0,
+    c10::optional<torch::Tensor> rate_slabs = c10::nullopt,
+    c10::optional<torch::Tensor> early_norm = c10::nullopt
 );
 
 void tiered_moe_set_tok_surv(
@@ -497,7 +574,8 @@ void tiered_moe_predict_shadow_recur_and_issue(
     c10::optional<torch::Tensor> expert_rate_all = c10::nullopt,
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
-    c10::optional<torch::Tensor> tok_surv = c10::nullopt
+    c10::optional<torch::Tensor> tok_surv = c10::nullopt,
+    c10::optional<torch::Tensor> rate_slabs = c10::nullopt
 );
 
 void tiered_moe_embed_prefetch(
@@ -572,6 +650,12 @@ void tiered_moe_unpack_trellismx_from_atoms(
     torch::Tensor dst_slabs,
     int atoms_per_expert,
     int hidden_size
+);
+
+void restrict_draft_routes(
+    torch::Tensor logits, torch::Tensor bias, torch::Tensor offsets,
+    torch::Tensor selected, torch::Tensor ids, torch::Tensor weights,
+    int depth, double scale, bool normalize
 );
 
 void tiered_moe_mask_csf_active_ids(

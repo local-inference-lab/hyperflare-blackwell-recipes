@@ -2024,7 +2024,7 @@ class DirectWeightLoader:
                          global_scale_name="weight_scale_2", global_scale_kind="multiplier",
                          input_scale_name=None, activation_outer_scale="expert",
                          swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0,
-                         weight_pack: str | None = None):
+                         weight_pack: str | None = None, place_weights=None):
         """Prepare NVFP4 or MXFP4 experts, optionally compressing their block scales.
 
         The first two projection names fill the first and second w13 halves in that
@@ -2035,6 +2035,8 @@ class DirectWeightLoader:
         is read once per host (``SharedColumnReads``).
         ``a16_max_tokens`` retains an A16 execution view of the same NVFP4
         weights and selects it by default up to the inclusive token cutoff.
+        For in-place W4A8 packs, ``place_weights(name, tensor)`` can move the
+        two value tensors to their final storage after direct transfers finish.
         """
         import torch
         from b12x.moe import fused_moe as moe
@@ -2112,6 +2114,11 @@ class DirectWeightLoader:
             torch.zeros if padded_local != local else torch.empty)
         alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if reuse2[0] else (
             torch.zeros if padded_local != local else torch.empty)
+        if place_weights is not None:
+            if (format != "mxfp4" or sm103 or activation_mode != "a8" or padded_local != local
+                    or not reuse13[0] or not reuse2[0]):
+                raise ValueError("custom expert placement requires an in-place MXFP4 W4A8 pack")
+            alloc13 = alloc2 = torch.empty
         alloc_s13 = (persistent_zeros if padded_local != local else persistent_empty) if (
             reuse13[1] and scale_compression is None) else (torch.zeros if padded_local != local else torch.empty)
         alloc_s2 = (persistent_zeros if padded_local != local else persistent_empty) if (
@@ -2217,6 +2224,11 @@ class DirectWeightLoader:
             self._copy(target, values)
             device_scales.append(target)
         self._session.flush()
+        if place_weights is not None:
+            w13 = place_weights("w13", w13)
+            w2 = place_weights("w2", w2)
+            record_numeric_tensor(w13)
+            record_numeric_tensor(w2)
         if sm103:
             if swiglu_clamp_after_silu:
                 raise ValueError("SM103 FP4 experts do not support post-SiLU clamping")
@@ -2237,6 +2249,10 @@ class DirectWeightLoader:
         prepared = prepare_experts_weights(
             plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty, **pack_kwargs,
         )
+        if place_weights is not None and (
+            prepared.w1_fp4.data_ptr() != w13.data_ptr() or prepared.w2_fp4.data_ptr() != w2.data_ptr()
+        ):
+            raise RuntimeError("W4A8 packing replaced the requested expert storage")
         source_metadata = _snapshot_fp4_sources(self._sources, tuple(
             f'{prefix}.{projection}.{name}'
             for prefix in prefixes for projection in projection_names
@@ -2304,7 +2320,7 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
-        shared_columns=None, weight_pack: str | None = None,
+        shared_columns=None, weight_pack: str | None = None, place_weights=None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -2334,6 +2350,10 @@ class DirectWeightLoader:
             return name in compressed
         encoded = [encoded_scale(f"{prefix}.{projection}.{scale_name}")
                    for prefix in prefixes for projection in projection_names]
+        if place_weights is not None:
+            if any(encoded):
+                raise ValueError("custom MXFP4 placement does not support pre-encoded CSF scales")
+            pack_kwargs["place_weights"] = place_weights
         geometry = dict(hidden_size=hidden_size, intermediate_size=intermediate_size,
                         intermediate_range=intermediate_range, swiglu_limit=swiglu_limit,
                         scale_name=scale_name)

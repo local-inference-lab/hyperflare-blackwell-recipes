@@ -10,11 +10,78 @@ retain their complete continuation history; a truncated chunk establishes a
 fresh SWA boundary at its first retained row.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
 from hyperflare_recipes.components.paged_batch import Metadata
+
+
+def prefill_lanes(source):
+    """Convert a packed ragged input to independently padded attention lanes."""
+    batch = source.starts.numel()
+    width = source.max_query_tokens
+    if batch == 1:
+        return (source,)
+    if source.positions.numel() != batch * width:
+        raise ValueError("stationary prefill requires a full rectangular capacity")
+    offsets = torch.arange(width, device=source.positions.device)
+    lanes = []
+    for row in range(batch):
+        span = slice(row, row + 1)
+        length = source.lengths[span]
+        live = offsets < length
+        indices = (source.query_start_loc[row] + offsets).clamp_max(source.positions.numel() - 1)
+        pages = source.page_table[span]
+        lanes.append(replace(
+            source,
+            token_ids=torch.where(live, source.token_ids[indices], 0),
+            sample_indices=(length.long() - 1).clamp_min(0),
+            query_start_loc=torch.cat((length.new_zeros(1), length)),
+            state_rows=torch.where(length > 0, source.state_rows[span], 0),
+            starts=source.starts[span],
+            lengths=length,
+            requests=torch.zeros_like(offsets),
+            positions=torch.where(live, source.positions[indices], -1),
+            page_table=pages,
+            token_page_table=pages.expand(width, -1),
+            live_counts=torch.cat((length, (length > 0).int())),
+            rotary_positions=(
+                None if source.rotary_positions is None else torch.where(live[:, None], source.rotary_positions[indices], -1)
+            ),
+            steering_scale=(
+                None if source.steering_scale is None else torch.where(live[:, None], source.steering_scale[indices], 0)
+            ),
+        ))
+    return tuple(lanes)
+
+
+def prefill_tiles(source, width):
+    """Slice a solo prompt without rebasing absolute positions or the page table."""
+    tokens = source.positions.numel()
+    if source.starts.numel() != 1 or width <= 0 or tokens % width:
+        raise ValueError("a macro chunk requires whole tiles from one request")
+    tiles = []
+    for start in range(0, tokens, width):
+        span = slice(start, start + width)
+        lengths = (source.lengths - start).clamp(0, width)
+        tiles.append(replace(
+            source,
+            token_ids=source.token_ids[span],
+            state_rows=torch.where(lengths > 0, source.state_rows, 0),
+            steering_scale=None if source.steering_scale is None else source.steering_scale[span],
+            sample_indices=(lengths.long() - 1).clamp_min(0),
+            query_start_loc=torch.cat((lengths.new_zeros(1), lengths)),
+            starts=source.starts + source.lengths.clamp(max=start),
+            lengths=lengths,
+            requests=source.requests[span],
+            positions=source.positions[span],
+            token_page_table=source.page_table.expand(width, -1),
+            live_counts=torch.cat((lengths, source.live_counts[1:] * (lengths > 0))),
+            rotary_positions=None if source.rotary_positions is None else source.rotary_positions[span],
+            max_query_tokens=width,
+        ))
+    return tuple(tiles)
 
 
 @dataclass(frozen=True)
@@ -27,6 +94,16 @@ class DecoderSuffix:
     def gather(self, source):
         live = self.live.view((-1,) + (1,) * (source.ndim - 1))
         return torch.where(live, source[self.indices], 0)
+
+    def gather_tile(self, values, start, previous):
+        local = self.indices - start
+        width = values[0].shape[0]
+        live = self.live & (local >= 0) & (local < width)
+        indices = local.clamp(0, width - 1)
+        return tuple(
+            torch.where(live.view((-1,) + (1,) * (x.ndim - 1)), x[indices], 0 if previous is None else previous[j])
+            for j, x in enumerate(values)
+        )
 
 
 class PreparedDecoderSuffix:

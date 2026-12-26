@@ -10,6 +10,7 @@ import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall, plan_from_handle
 
+from hyperflare_recipes.components import packed_output
 from hyperflare_recipes.fixtures.resources import candidate_inputs, restore_seed
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -710,6 +711,8 @@ class PreparedGroupedOutputProjection:
                 f"got micro_chunks={self.micro_chunks}"
             )
         w = self.weights if weights is None else weights
+        if getattr(self, "packed_output", False):
+            w = packed_output.restore(w)
         output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
@@ -729,6 +732,8 @@ class PreparedGroupedOutputProjection:
         return self
 
     def _finalize_functional(self):
+        if getattr(self, "packed_output", False):
+            self.packed_bf16 = packed_output.supports_bf16(self)
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self.output = self.workspace = self.scratch = None
         if self.inv_rope:
@@ -754,6 +759,11 @@ class PreparedGroupedOutputProjection:
             else:
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=device)
             scratch, = (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self.scratch_layout)
+        if getattr(self, "packed_output", False):
+            if (self.packed_bf16 and cos_sin_cache is not None and cos_sin_cache.dtype == torch.float32
+                    and positions is not None and cos_sin_cache.shape[1] == 64):
+                return packed_output.run_bf16(self, source, w, positions, cos_sin_cache, output, scratch)
+            w = packed_output.restore(w)
         if self.prequantized:
             wo_projection.run_prequantized_out(source, w, out=output, scratch=scratch, plan=self.plan)
             return output

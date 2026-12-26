@@ -35,6 +35,7 @@ from hyperflare_recipes.components.tiered_moe_offload import (
     TieredMoeAttachment,
     TieredMoeConfig,
     TieredMoeRuntime,
+    SizeClassLayout,
     TrellisSlabLayout,
     default_predictor_revision,
     parse_hf_weights_uri,
@@ -46,6 +47,21 @@ from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.rebuild_manifest import weight_views
+
+
+@pytest.mark.parametrize("sizes", [(), (0,), (4095,), (4096,) * 9])
+def test_invalid_size_classes(sizes):
+    with pytest.raises(ValueError, match="1 to 8"):
+        SizeClassLayout(sizes, max(sizes, default=0), sum(sizes))
+
+
+def test_size_class_layout():
+    sizes = (8192, 4096, 16384)
+    layout = SizeClassLayout(sizes, 16384, sum(sizes))
+    assert layout.rate_bytes == sizes
+    assert isinstance(TrellisSlabLayout(sizes, 16384, sum(sizes)), SizeClassLayout)
+    with pytest.raises(ValueError, match="bypass"):
+        SizeClassLayout(sizes, 8192, sum(sizes))
 
 
 def _dummy_scales(layer: int = 0) -> OffloadedLayerScales:
@@ -157,6 +173,24 @@ def test_tiered_runtime_from_weights_handles_glm_qwen_and_direct_layouts():
     assert TieredMoeRuntime.from_weights(qwen_weights) is fake_rt
     assert TieredMoeRuntime.from_weights(direct_weights) is fake_rt
     assert TieredMoeRuntime.from_weights(plain_weights) is None
+
+
+@pytest.mark.parametrize("location", ["layers", "mtp"])
+def test_compiled_tiered_lookup_stops_at_first_bound_expert(location):
+    first, later = _dummy_scales(0), _dummy_scales(1)
+    first.bind_runtime(SimpleNamespace(bias=torch.tensor([3])))
+    later.bind_runtime(SimpleNamespace(bias=torch.tensor([9])))
+    children = {"empty": None, "router": SimpleNamespace(experts=first), "later": later}
+    weights = SimpleNamespace(
+        layers=[children] if location == "layers" else [],
+        mtp=children if location == "mtp" else None,
+    )
+
+    def lookup(x):
+        return x + TieredMoeRuntime.from_weights(weights).bias
+
+    compiled = torch.compile(lookup, backend="eager", fullgraph=True, dynamic=False)
+    torch.testing.assert_close(compiled(torch.tensor([2])), torch.tensor([5]))
 
 
 def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monkeypatch):
@@ -1777,6 +1811,7 @@ def _make_mock_runtime(
     rt.pred_router_weights = rt.router_weights
     rt.router_biases = (None,) * cfg.num_layers
     rt.is_trellis_p8 = False
+    rt.has_size_classes = False
     rt.atoms_per_expert = 0
     rt.atom_bytes = 0
     rt.sfb_bytes = 0
@@ -2914,7 +2949,7 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
 
     rt = SimpleNamespace(
         stream_handle=0,
-        is_trellis_p8=True,
+        is_trellis_p8=True, has_size_classes=True,
         layout=SimpleNamespace(atoms_per_expert=2, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
         config=cfg,
         layer_scales=(layer_meta,),
@@ -3454,7 +3489,12 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
     recorded_wait_calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(experts_mod, "_op_demand_and_remap", lambda *args: None)
     monkeypatch.setattr(experts_mod, "_op_fork_direct_prefetch", lambda *args: None)
-    monkeypatch.setattr(experts_mod, "_op_wait_and_bind_p8", lambda *args: recorded_wait_calls.append(args))
+
+    def record_wait(*args, rate_slabs):
+        assert rate_slabs is None
+        recorded_wait_calls.append(args)
+
+    monkeypatch.setattr(experts_mod, "_op_wait_and_bind_p8", record_wait)
 
     device_pool = torch.zeros((4,), dtype=torch.uint8)
     unpack_scratch = torch.zeros((4,), dtype=torch.uint8)
@@ -3486,6 +3526,7 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
         experts.runtime = rt
         experts._is_trellis_p8 = True
+        experts._has_size_classes = True
         experts._atoms_per_expert = 2
         experts._atom_bytes = 64
         experts._sfb_bytes = 16
@@ -4147,6 +4188,8 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
 
     def _build(predictor_mode: str, tokens: int) -> PreparedTieredRoutedExperts:
         cfg = TieredMoeConfig(
+            request_before_shared=True,
+            defer_shared_launch=True,
             num_layers=1,
             num_experts=E,
             hidden_size=H,
@@ -4161,7 +4204,7 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
         )
         rt = SimpleNamespace(
             stream_handle=0,
-            is_trellis_p8=True,
+            is_trellis_p8=True, has_size_classes=True,
             layout=SimpleNamespace(atoms_per_expert=3, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
             config=cfg,
             layer_scales=(lay,),
@@ -4186,8 +4229,9 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     assert _build("none", 22).is_tiled_prefill is True
 
     # Learned predictor preserves max_decode_tokens=8 bound because predictor scratch is MAX_T=8.
-    assert _build("learned", 8).is_tiled_prefill is False
-    assert _build("learned", 9).is_tiled_prefill is True
+    direct, tiled = _build("learned", 8), _build("learned", 9)
+    assert direct.is_tiled_prefill is False and direct.defer_shared_launch
+    assert tiled.is_tiled_prefill is True and not tiled.defer_shared_launch
 
 
 def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):

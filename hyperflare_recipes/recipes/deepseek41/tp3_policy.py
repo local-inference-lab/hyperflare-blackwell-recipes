@@ -32,6 +32,7 @@ from typing import Any, ClassVar
 # DeepSeek-V4.1 physical byte sizes for host-offload planner accounting.
 EMBED_TOKENS_BYTES = 129_280 * 5120 * 2  # 1,323,827,200 B (~1.233 GiB BF16)
 MARKOV_EMBED_BYTES = 129_280 * 256 * 2  # 66,191,360 B (~63.1 MiB BF16)
+DRAFT_EXPERT_LAYER_BYTES = 128 * 3 * 5120 * 2304 // 2
 VISION_TOWER_BYTES = 970_506_240  # ~925.5 MiB BF16 (32 ViT blocks + patch + norm + aligner)
 VISION_ARENA_BYTES = 4 * 4096 * 5120 * 2  # 167,772,160 B (160 MiB at max_images=4)
 ENGRAM_STAGING_BYTES = 77_856_768  # ~74.25 MiB per rank across L1 + L14
@@ -176,7 +177,7 @@ def default_trellismx_skip_suffix(
 
 def _trellismx_host_staging_kwargs(
     *,
-    use_dspark_markov: bool,
+    park_markov: bool,
     use_vp: bool,
     shard_host_embed: bool,
 ) -> dict[str, Any]:
@@ -191,8 +192,8 @@ def _trellismx_host_staging_kwargs(
         "vision_stage_copy": "kernel",
         "vision_arena_host": True,
         "shared_vision_slab": True,
-        "markov_embed_host": use_dspark_markov,
-        "markov_stage_rows": use_dspark_markov and use_vp,
+        "markov_embed_host": park_markov,
+        "markov_stage_rows": park_markov and use_vp,
         "engram_staging_host": True,
         "admission_histogram_host": True,
     }
@@ -267,6 +268,7 @@ class MemoryPlacementPolicy:
     # Host-mapped embedding table (-1.233 GiB/rank) via pure GPU Triton HostRowGather.
     embed_host: bool = False
     embed_rows: bool = False
+    batch_embedding_loads: bool = False
     host_embed_max_ctas: int = 128
     shard_host_embed: bool = False
 
@@ -280,6 +282,8 @@ class MemoryPlacementPolicy:
     # Host-mapped DSpark Markov embedding (-63 MiB) with per-step VRAM row staging.
     markov_embed_host: bool = False
     markov_stage_rows: bool = False
+    draft_expert_host_layers: int = 0
+    tiered_draft_experts: bool = False
 
     # Host-mapped Engram staging (-74 MiB) and admission histogram (-8 MiB).
     engram_staging_host: bool = False
@@ -320,6 +324,10 @@ class MemoryPlacementPolicy:
             raise ValueError(f"vision_stage_copy must be 'memcpy' or 'kernel', got {self.vision_stage_copy!r}")
         if self.markov_stage_rows and not self.markov_embed_host:
             raise ValueError("markov_stage_rows requires markov_embed_host=True")
+        if self.tiered_draft_experts and self.draft_expert_host_layers:
+            raise ValueError("DSpark expert values cannot be both mapped and tiered")
+        if not 0 <= self.draft_expert_host_layers <= 3:
+            raise ValueError("expected zero to three mapped DSpark expert layers")
         if self.embed_rows and not self.embed_host:
             raise ValueError("embed_rows requires embed_host=True")
         if self.shard_host_embed and not self.embed_rows:
@@ -334,7 +342,7 @@ class MemoryPlacementPolicy:
     @property
     def host_offload_bytes(self) -> int:
         """Per-rank weight/arena bytes offloaded to mapped host RAM for planner accounting."""
-        total = 0
+        total = self.draft_expert_host_layers * DRAFT_EXPERT_LAYER_BYTES
         if self.embed_host:
             total += EMBED_TOKENS_BYTES
         if self.markov_embed_host:
@@ -506,6 +514,10 @@ class DecodeFusionPolicy:
     overlap_host_embed: bool = False
     defer_aux_mhc: bool = False
 
+    offload_short_attention: bool = False
+    offload_cluster_mhc: bool = False
+    draft_int2_tensor_cores: bool = False
+
     # Sampling, draft-head activation, & verification kernel tuning.
     vocab_fused_summary: bool = False
     deferred_vocab_norm: bool = False
@@ -516,6 +528,11 @@ class DecodeFusionPolicy:
     verify_correction_block: int = 256
     logprob_single_exchange: bool = False
     single_row_commit: bool = False
+    fuse_chain_checks: bool = False
+    fuse_target_sampling: bool = False
+    dense_l2_prefetch_nonblocking: bool = False
+    dense_l2_prefetch_fused: bool = False
+    offload_split_mhc: bool = False
 
     # SM120 persistent post-attention decode megakernel (b12x.decode: W4A8 MXFP4 & TrellisMX P8).
     persistent_decode: bool = False
@@ -852,15 +869,27 @@ class DeepSeek41TP3Policy:
         is_sm103: bool = False,
         is_sm121: bool = False,
         is_roce: bool = False,
+        offload_short_attention: bool = False,
+        offload_cluster_mhc: bool = False,
+        draft_int2_tensor_cores: bool = False,
         tiered_offload: bool = False,
+        draft_expert_host_layers: int = 0,
+        tiered_draft_experts: bool = False,
+        batch_embedding_loads: bool = False,
         shared_extents: bool = False,
         multi_tp: bool = False,
         trellismx: bool = False,
         dcp: bool = False,
         dcp_degree: int | None = None,
         speculative_graph_budget: int = 64,
+        offload_persistent_decode: bool = False,
+        dense_l2_prefetch_nonblocking: bool = False,
+        dense_l2_prefetch_fused: bool = False,
+        offload_split_mhc: bool = False,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
+        fuse_chain_checks: bool = False,
+        fuse_target_sampling: bool = False,
     ) -> "DeepSeek41TP3Policy":
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
@@ -1264,8 +1293,10 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
+        # TP1 reads the table directly. A combined export must share its draft layout across ranks.
+        use_dspark_markov = bool(dspark and not is_dfly2)
+        park_markov = use_dspark_markov and (world > 1 or multi_tp)
         if is_trellismx_resident:
-            use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             use_rsa = bool(sharded and row_shard_prefill and row_shard_attention)
@@ -1286,7 +1317,7 @@ class DeepSeek41TP3Policy:
             )
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
-                    use_dspark_markov=use_dspark_markov,
+                    park_markov=park_markov,
                     use_vp=use_vp,
                     shard_host_embed=use_rs,
                 ),
@@ -1404,14 +1435,14 @@ class DeepSeek41TP3Policy:
             )
 
         if is_trellismx_offload:
-            use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
             tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
             memory = MemoryPlacementPolicy(
+                batch_embedding_loads=batch_embedding_loads and world == 1,
                 **_trellismx_host_staging_kwargs(
-                    use_dspark_markov=use_dspark_markov,
+                    park_markov=park_markov,
                     use_vp=use_vp,
                     shard_host_embed=False,
                 ),
@@ -1425,6 +1456,8 @@ class DeepSeek41TP3Policy:
                 engram_projection_gather=False,
                 engram_full_projection=True,
                 peer_slab=sharded,
+                draft_expert_host_layers=draft_expert_host_layers,
+                tiered_draft_experts=tiered_draft_experts,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
             )
@@ -1455,6 +1488,15 @@ class DeepSeek41TP3Policy:
                 qkva_split_k=5,
                 qkv_sk5_max_m=64,
                 qb_tile_n=128,
+                offload_short_attention=bool(
+                    offload_short_attention and world == 1 and not is_sm121 and not is_dfly2
+                    and not offload_persistent_decode
+                ),
+                offload_cluster_mhc=bool(
+                    offload_cluster_mhc and world == 1 and stream_overlap and not is_sm121 and not is_dfly2
+                    and not offload_persistent_decode and not offload_split_mhc
+                ),
+                draft_int2_tensor_cores=draft_int2_tensor_cores and world in (1, 2),
                 fuse_window_writer=True,
                 hoist_decode_l1_engram=sharded,
                 engram_side_layers=frozenset({1, 14}) if sharded else frozenset(),
@@ -1467,6 +1509,13 @@ class DeepSeek41TP3Policy:
                 dsa_r2_hoist_kva=True,
                 context_side_stream=use_dspark_markov,
                 defer_aux_mhc=True,
+                persistent_decode=bool(offload_persistent_decode and world == 1 and not is_sm121 and not is_dfly2),
+                dense_l2_prefetch_nonblocking=dense_l2_prefetch_nonblocking and world in (1, 2),
+                dense_l2_prefetch_fused=dense_l2_prefetch_fused and dense_l2_prefetch_nonblocking and world in (1, 2),
+                offload_split_mhc=bool(
+                    offload_split_mhc and world == 1 and stream_overlap
+                    and not is_sm121 and not is_dfly2 and not offload_persistent_decode
+                ),
                 vocab_fused_summary=use_vp,
                 deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
@@ -1474,6 +1523,8 @@ class DeepSeek41TP3Policy:
                 verify_score_block=2048,
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
+                fuse_chain_checks=bool(fuse_chain_checks and world == 1 and use_dspark_markov),
+                fuse_target_sampling=bool(fuse_target_sampling and world == 1 and use_dspark_markov),
                 single_row_commit=True,
             )
             return cls(
@@ -1500,6 +1551,10 @@ class DeepSeek41TP3Policy:
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
+            dense_l2_prefetch_nonblocking=dense_l2_prefetch_nonblocking and tiered_offload and world == 1,
+            dense_l2_prefetch_fused=(
+                dense_l2_prefetch_fused and dense_l2_prefetch_nonblocking and tiered_offload and world == 1
+            ),
         )
         return cls(
             world_size=world,
@@ -1528,9 +1583,12 @@ class DeepSeek41TP3Policy:
 
     def draft_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant draft-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
-        return {
-            "markov_embed_host": self.memory.markov_embed_host,
-        }
+        fields: dict[str, Any] = {"markov_embed_host": self.memory.markov_embed_host}
+        if self.memory.draft_expert_host_layers:
+            fields["draft_expert_host_layers"] = self.memory.draft_expert_host_layers
+        if self.memory.tiered_draft_experts:
+            fields["tiered_draft_experts"] = True
+        return fields
 
     def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
         """Return True when target weight layout diverges from legacy default cores."""

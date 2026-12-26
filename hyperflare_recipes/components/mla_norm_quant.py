@@ -320,6 +320,10 @@ class PreparedMLANormQuant:
         ))
         if ok:
             _set_split_k_write_scale_rows(projection, wsr)
+            if getattr(projection, "packed_qkv", None) is not None:
+                from .packed_qkv import can_project
+
+                projection.packed_qkv_direct = can_project(gemm, normalization)
         return ok
 
     def project_and_normalize(self, projection, source, encoded_bases, *, mma_pads=None,
@@ -332,12 +336,29 @@ class PreparedMLANormQuant:
         query, kv, bases = self._allocate_outputs(source.device, mma_pads)
         shape, stride, dtype = projection.output_layout
         projected = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        workspace = torch.empty(projection.workspace_nbytes, dtype=torch.uint8, device=source.device)
         if not prequantized:
             mxfp8.quantize_dense_rows(source, *encoded_bases, plan=projection.quantizer_plan)
+        if getattr(projection, "packed_qkv", None) is not None:
+            from . import packed_qkv
+
+            if projection.packed_qkv_direct:
+                partials = torch.empty((5, *shape), dtype=torch.float32, device=source.device)
+                torch.ops.flare.packed_qkv_out(
+                    encoded_bases[0], encoded_bases[2], projection.packed_qkv.stored, partials,
+                    getattr(projection, "short_attention", False),
+                )
+                packed_qkv.normalize(
+                    partials, *self.weights, projected, query, kv, *bases, angles, swa_cache, swa_slots,
+                    swa_page_size, write_projected, write_qbf, wsr, write_kv, skip_q8,
+                )
+                return projected, query, kv, bases
+            w_values, w_scales = packed_qkv.expanded_parts(projection.packed_qkv)
+        else:
+            w_values, w_scales = projection.parts[0], projection.parts[1]
+        workspace = torch.empty(projection.workspace_nbytes, dtype=torch.uint8, device=source.device)
         if swa_cache is not None:
             mla_norm_mxfp8.run_reduce_norm_with_swa(
-                encoded_bases[0], encoded_bases[2], projection.parts[0], projection.parts[1],
+                encoded_bases[0], encoded_bases[2], w_values, w_scales,
                 *self.weights, projected, workspace, query, kv, *bases, swa_cache, swa_slots,
                 projection.plan.handle, self.plan.handle, swa_page_size=swa_page_size,
                 angles=angles, write_projected=write_projected, write_qbf=write_qbf,
@@ -345,7 +366,7 @@ class PreparedMLANormQuant:
             )
         else:
             mla_norm_mxfp8.run_reduce_norm(
-                encoded_bases[0], encoded_bases[2], projection.parts[0], projection.parts[1],
+                encoded_bases[0], encoded_bases[2], w_values, w_scales,
                 *self.weights, projected, workspace, query, kv, *bases, projection.plan.handle, self.plan.handle,
                 angles=angles, write_projected=write_projected, write_qbf=write_qbf,
                 write_scale_rows=wsr, skip_q8=skip_q8,

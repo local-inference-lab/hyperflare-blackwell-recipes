@@ -21,6 +21,7 @@ import uuid
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.offload_placement import rate_digest
 from hyperflare_recipes.components.tiered_moe.ops import (
     require_nvfp4_w1_rows,
     temporary_expert_loading,
@@ -31,11 +32,12 @@ from hyperflare_recipes.components.weights import (
     normalize_w4a8_weight_pack as _normalize_w4a8_weight_pack,
     retained_storage_context,
 )
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import active_core_storage, persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 if TYPE_CHECKING:
+    from .draft import DraftLayer
     from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
 
 ALIGN_4K = 4096
@@ -1105,11 +1107,29 @@ class TieredMoeConfig:
     intermediate_size: int
     top_k: int
     extents_dir: Path
-    predictor_mode: str = "none"  # "learned", "direct", or "none"
+    predictor_mode: str = "none"
     predictor_weights_path: Path | None = None
     s_active_decode: int = 96
     s_active_prefill: int = 128
+    single_prefill_bank: bool = False
     max_decode_tokens: int = 8
+    decayed_eviction: bool = False
+    decayed_admission: bool = False
+    window_eviction: bool = False
+    idle_refill: bool = False
+    refill_window_us: int = 2800
+    grouped_demand: bool = False
+    wide_prediction: bool = False
+    request_before_shared: bool = False
+    defer_shared_launch: bool = False
+    defer_predict_join: bool = False
+    resident_first: bool = False
+    concurrent_wait: bool = False
+    fuse_trellis_experts: bool = False
+    single_pass_trellis_experts: bool = False
+    prefetch_policy: str = "adaptive"
+    router_threshold: float = 1.1
+    early_router: bool = False
     is_sigmoid_router: bool = False
     router_score_mode: str | None = None  # "softmax", "sigmoid", or "sqrtsoftplus"
     k_dma: int = 2
@@ -1126,9 +1146,83 @@ class TieredMoeConfig:
     model_tag: str = ""
     checkpoint_key: str | None = None
     include_mtp: bool = False
+    prefill_tile: int = 0
+    prefill_ring_slots: int = 0
+    macro_tokens: int = 0
+    decoder_start: int = 0
+    cross_layer_slabs: bool = False
+    derived_scales: bool = False
+    prefill_workspace: bool = False
+    reuse_bypass_slots: bool = False
+    saved_victims: bool = False
+    latency_profile: bool = False
 
     def __post_init__(self) -> None:
-        if self.predictor_mode not in ("learned", "direct", "none"):
+        if self.latency_profile and not (
+            self.world_size == 1 and self.saved_victims and self.single_pass_trellis_experts
+            and self.hidden_size == 5120 and self.num_experts == 384 and self.top_k == 6
+        ):
+            raise ValueError("latency profile requires TP1 single-pass DeepSeek V4.1 experts with saved victims")
+        if self.prefill_workspace and not (
+            self.cross_layer_slabs and self.derived_scales and self.hidden_size == 5120
+            and self.saved_victims and self.num_layers == 40 and self.num_experts == 384
+            and self.top_k == 6 and not self.prefill_tile and not self.include_mtp
+        ):
+            raise ValueError("prefill workspace requires DeepSeek V4.1 shared target slabs and resident draft")
+        if self.derived_scales and not (self.fuse_trellis_experts and self.cross_layer_slabs):
+            raise ValueError("Derived scales require fused TrellisMX experts and cross-layer slabs")
+        if self.reuse_bypass_slots and not self.cross_layer_slabs:
+            raise ValueError("bypass slot reuse requires cross-layer slabs")
+        if self.saved_victims and not (
+            self.cross_layer_slabs and self.decayed_admission and self.idle_refill
+            and self.num_experts == 384 and self.early_router
+        ):
+            raise ValueError("saved victims require 384 experts, early routing, slabs, decayed admission and refill")
+        if self.cross_layer_slabs:
+            if self.world_size not in (1, 2) or self.lcm_shards not in (None, 1, self.world_size):
+                raise ValueError("cross-layer slabs require one extent per expert on TP1 or TP2")
+            if self.prefill_tile and self.world_size != 1:
+                raise ValueError("tiled prefill requires TP1")
+            if self.predictor_mode not in ("none", "learned", "router") or self.window_eviction:
+                raise ValueError("cross-layer slabs exclude direct prediction and window eviction")
+            if self.predictor_mode in ("learned", "router") and self.prefetch_policy != "single-strict":
+                raise ValueError("prediction with cross-layer slabs requires single-strict prefetch")
+            if self.predictor_mode == "router" and self.router_threshold != 1.1:
+                raise ValueError("cross-layer slabs exclude same-layer copies; router threshold must be 1.1")
+        if type(self.early_router) is not bool:
+            raise TypeError("early_router must be a boolean")
+        if self.early_router and not (
+            self.predictor_mode == "router" and self.defer_predict_join and self.cross_layer_slabs
+            and self.hidden_size == 5120 and self.num_experts == 384 and self.top_k == 6
+            and (self.world_size == 1 or self.intermediate_size == 1152)
+        ):
+            raise ValueError("early router requires deferred shared-slot routing with width 5120, "
+                             "top six of 384 and 1152 local intermediate channels at TP2")
+        if self.decayed_admission and not (self.decayed_eviction or self.cross_layer_slabs):
+            raise ValueError("decayed admission requires decayed eviction")
+        if self.prefetch_policy not in ("adaptive", "single-strict"):
+            raise ValueError(f"unsupported prefetch policy {self.prefetch_policy!r}")
+        local = self.world_size == 1 or (self.cross_layer_slabs and self.world_size == 2)
+        if self.fuse_trellis_experts and not local:
+            raise ValueError("fused TrellisMX experts require a single GPU or TP2 cross-layer slabs")
+        if self.single_pass_trellis_experts and not (self.fuse_trellis_experts and self.concurrent_wait):
+            raise ValueError("single-pass TrellisMX experts require fused projection and concurrent wait")
+        if self.concurrent_wait and not self.resident_first:
+            raise ValueError("concurrent wait requires resident-first execution")
+        if self.predictor_mode == "router":
+            if (not local or self.predictor_weights_path is not None
+                    or not 0 <= self.router_threshold <= 1.1):
+                raise ValueError("router prediction requires TP1 or TP2 cross-layer slabs, "
+                                 "no predictor weights and threshold in [0, 1.1]")
+        elif self.wide_prediction and (self.max_decode_tokens != 16 or self.prefetch_policy != "single-strict"):
+            raise ValueError("wide prediction requires 16 decode rows and single-strict prefetch")
+        if not local and (self.grouped_demand or self.request_before_shared or self.resident_first):
+            raise ValueError("this expert schedule requires single-GPU offload or TP2 cross-layer slabs")
+        if (self.defer_predict_join or self.prefetch_policy == "single-strict") and not (
+            self.predictor_mode == "router" or (self.world_size == 1 and self.predictor_mode == "learned")
+        ):
+            raise ValueError("this prediction policy requires single-GPU learned offload or router prediction")
+        if self.predictor_mode not in ("learned", "direct", "none", "router"):
             raise ValueError(f"unsupported predictor_mode {self.predictor_mode!r}")
         if self.predictor_mode == "learned" and self.predictor_weights_path is None:
             raise ValueError("predictor_mode='learned' requires predictor_weights_path")
@@ -1149,12 +1243,24 @@ class TieredMoeConfig:
             raise ValueError("num_layers must be positive")
         if self.num_experts <= 0 or self.num_experts > MAX_SUPPORTED_EXPERTS:
             raise ValueError(f"num_experts must be in [1, {MAX_SUPPORTED_EXPERTS}], got {self.num_experts}")
+        if self.idle_refill and (not local or not 1 <= self.refill_window_us <= 10000):
+            raise ValueError("idle refill requires TP1 or TP2 cross-layer slabs and a window of 1 to 10000 microseconds")
         if self.s_active_decode <= 0 or self.s_active_prefill <= 0:
             raise ValueError("staging capacities must be positive")
         if self.s_active_max > 256:
             raise ValueError("staging capacity must not exceed 256")
+        if self.single_prefill_bank and (
+            self.s_active_decode < self.top_k * self.max_decode_tokens
+            or self.s_active_max >= 2 * min(self.num_experts, self.s_active_prefill)
+            or self.prefill_tile
+        ):
+            raise ValueError("single-bank prefill requires capacity for direct decode and one full prompt wave")
         if self.max_decode_tokens <= 0:
             raise ValueError("max_decode_tokens must be positive")
+
+    @property
+    def prediction_rows(self) -> int:
+        return 16 if self.predictor_mode == "router" or self.wide_prediction else 8
 
     @property
     def router_score_code(self) -> int:
@@ -1164,6 +1270,13 @@ class TieredMoeConfig:
     @property
     def s_active_max(self) -> int:
         return max(self.s_active_decode, self.s_active_prefill)
+
+    @property
+    def prefill_wave_cap(self) -> int:
+        """Cold experts per bank. A single bank is refilled after its reader completes."""
+        if self.single_prefill_bank:
+            return min(self.num_experts, self.s_active_prefill)
+        return max(1, min(self.num_experts, self.s_active_max) // 2)
 
 
 @dataclass(frozen=True)
@@ -1216,8 +1329,8 @@ class ExpertSlabLayout:
 
 
 @dataclass(frozen=True)
-class TrellisSlabLayout:
-    """Variable-rate per-expert byte geometry for zero-copy TrellisMX P8 offloading."""
+class SizeClassLayout:
+    """Per-class extent lengths in bytes. Class IDs index rate_bytes in checkpoint order."""
 
     rate_bytes: tuple[int, ...]
     max_slab_bytes: int
@@ -1225,11 +1338,83 @@ class TrellisSlabLayout:
     atoms_per_expert: int = 0
     first_atom: int = 0
     lcm_shards: int = 0
+
+    def __post_init__(self) -> None:
+        if not 1 <= len(self.rate_bytes) <= 8 or any(b <= 0 or b % ALIGN_4K for b in self.rate_bytes):
+            raise ValueError("expected 1 to 8 positive, 4 KiB aligned expert sizes")
+        if self.max_slab_bytes != max(self.rate_bytes):
+            raise ValueError("bypass slots must match the largest size class")
+
+    @property
+    def pool_bytes(self) -> int:
+        """Whole VMM pages needed to back every extent on this rank."""
+        return _round_up(self.total_model_bytes, 2 << 20)
+
+    def validate_rank_layout(
+        self, rates: list[torch.Tensor], world_size: int, group: Any, *,
+        layer_weights: torch.Tensor, priority_order: torch.Tensor,
+    ) -> None:
+        """Agree on physical size classes and initial placement before graph capture."""
+        import torch.distributed as dist
+
+        if dist.get_world_size(group) != world_size:
+            raise ValueError("cross-layer slab preparation requires the entire TP group")
+        digest = rate_digest(self.rate_bytes, [row.tolist() for row in rates])
+        placement = hashlib.sha256(layer_weights.cpu().numpy().tobytes())
+        placement.update(priority_order.cpu().numpy().tobytes())
+        layouts = [None] * world_size
+        dist.all_gather_object(layouts, (digest, self.total_model_bytes, placement.digest()), group=group)
+        if len(set(layouts)) != 1:
+            raise ValueError("cross-layer slab sizes, expert classes or priorities differ across TP ranks")
+
+
+@dataclass(frozen=True)
+class TrellisSlabLayout(SizeClassLayout):
+    """Variable-rate per-expert byte geometry for zero-copy TrellisMX P8 offloading."""
+
     rate_set: tuple[str, ...] = ()
     atom_rate_bytes: tuple[int, ...] = ()
 
 
-def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> None:
+def _tp_pad_1d(t: torch.Tensor | None, group: Any) -> torch.Tensor | None:
+    """Match the compiled scale binding without changing any payload offsets."""
+    if group is None:
+        return t
+    import torch.distributed as dist
+
+    if dist.get_world_size(group) != 2:
+        raise ValueError("TP2 scale padding requires both preparation ranks")
+    shapes = [None, None]
+    dist.all_gather_object(shapes, None if t is None else (t.dtype, t.shape), group=group)
+    if shapes[0] == shapes[1]:
+        return t
+    if None in shapes or any(dtype != t.dtype or len(shape) != 1 for dtype, shape in shapes):
+        raise ValueError("incompatible P8 scale bindings across TP ranks")
+    width = max(shape[0] for _, shape in shapes)
+    if t.numel() == width:
+        return t
+    padded = t.new_zeros(width)
+    padded[:t.numel()].copy_(t)
+    return padded
+
+
+def _persist_once(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a tensor in the core's persistent storage, copying only when it lies elsewhere.
+
+    During preparation b12x allocates kernel constants directly in persistent storage.
+    Another copy would leave the first one in every exported core without a reader.
+    """
+    regions = getattr(active_core_storage(), "persistent_regions", ())
+    if regions and tensor.numel():
+        start = tensor.data_ptr()
+        last = sum((size - 1) * step for size, step in zip(tensor.shape, tensor.stride(), strict=True))
+        end = start + (last + 1) * tensor.element_size()
+        if any(region.address <= start and end <= region.address + region.nbytes for region in regions):
+            return tensor
+    return persistent_copy(tensor)
+
+
+def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False, group: Any = None) -> None:
     """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata."""
     import dataclasses
 
@@ -1259,28 +1444,21 @@ def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> N
             .reshape(experts, hidden, w2_row_bytes)
         )
 
-    old_w13_p = getattr(p8_rt, "w13_csf_payload", None)
-    if old_w13_p is not None:
-        w13_storage = persistent_copy(old_w13_p.storage)
-        p8_rt.w13_csf_payload = dataclasses.replace(old_w13_p, storage=w13_storage)
-        del old_w13_p
-        p8_rt.w13_sfb = w13_storage.view(torch.int32).reshape(-1)
-    elif p8_rt.w13_sfb is not None:
-        old_w13_sfb = p8_rt.w13_sfb
-        p8_rt.w13_sfb = persistent_copy(old_w13_sfb)
-        del old_w13_sfb
-    old_w2_p = getattr(p8_rt, "w2_csf_payload", None)
-    if old_w2_p is not None:
-        w2_storage = persistent_copy(old_w2_p.storage)
-        p8_rt.w2_csf_payload = dataclasses.replace(old_w2_p, storage=w2_storage)
-        del old_w2_p
-        p8_rt.w2_sfb = w2_storage.view(torch.int32).reshape(-1)
-    elif p8_rt.w2_sfb is not None:
-        old_w2_sfb = p8_rt.w2_sfb
-        p8_rt.w2_sfb = persistent_copy(old_w2_sfb)
-        del old_w2_sfb
-    p8_rt.w13_scale_mx = p8_rt.w13_sfb
-    p8_rt.w2_scale_mx = p8_rt.w2_sfb
+    for prefix in ("w13", "w2"):
+        if getattr(p8_rt, f"{prefix}_derived", None) is not None:
+            # The prompt views already share the packer's persistent CSF workspace.
+            continue
+        payload = getattr(p8_rt, f"{prefix}_csf_payload", None)
+        scales = getattr(p8_rt, f"{prefix}_sfb", None)
+        storage = _tp_pad_1d(payload.storage if payload is not None else scales, group)
+        if storage is not None:
+            scales = persistent_copy(storage)
+            if payload is not None:
+                setattr(p8_rt, f"{prefix}_csf_payload", dataclasses.replace(payload, storage=scales))
+                scales = scales.view(torch.int32).reshape(-1)
+            setattr(p8_rt, f"{prefix}_sfb", scales)
+        setattr(p8_rt, f"{prefix}_scale_mx", scales)
+        del storage, payload
     if include_streams and torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -1297,7 +1475,7 @@ def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> N
     ):
         t = getattr(p8_rt, attr, None)
         if t is not None:
-            pt = persistent_copy(t)
+            pt = _persist_once(t)
             setattr(p8_rt, attr, pt)
             record_numeric_tensor(pt)
     if include_streams:
@@ -1453,8 +1631,13 @@ class TieredExpertExtentPacker:
         *,
         lcm_shards: int | None = None,
         canonical_segment_max_bytes: int = CANONICAL_SEGMENT_MAX_BYTES,
+        group: Any = None,
+        kernel_cache: Path | None = None,
     ) -> None:
         self.config = config
+        self.group = group
+        self.kernel_cache = kernel_cache
+        self.scale_buffers: dict[str, torch.Tensor] = {}
         eff_lcm = config.lcm_shards if lcm_shards is None else lcm_shards
         if eff_lcm is not None:
             if type(eff_lcm) is not int or eff_lcm <= 0:
@@ -1482,6 +1665,7 @@ class TieredExpertExtentPacker:
         self.layer_scales: list[OffloadedLayerScales] = []
         self._gen_id = f"gen-{uuid.uuid4().hex[:16]}"
         self.trellis_layers: list[OffloadedTrellisLayer] = []
+        self.draft_layers: list[DraftLayer] = []
         self.expert_rates_cpu: list[torch.Tensor] = []
         self._trellis_rate_set: tuple[str, ...] | None = None
         self._trellis_rate_bytes: tuple[int, ...] | None = None
@@ -2823,7 +3007,8 @@ class TieredExpertExtentPacker:
         w2_banks: dict[str, torch.Tensor] = {}
         scale_tensors: dict[str, torch.Tensor] = {}
 
-        want_streams = layer_idx == 0 or self._trellis_needs_weight_banks()
+        derive = self.config.derived_scales
+        want_streams = derive or layer_idx == 0 or self._trellis_needs_weight_banks()
         raw_tensors, metadata = layer_loader(layer_idx, want_streams)
         rate_set = normalize_trellis_rate_set(metadata["rate_set"])
         rate_bytes = self._register_trellis_geometry(layer_idx, rate_set, manifest_sha256)
@@ -2832,7 +3017,7 @@ class TieredExpertExtentPacker:
             and self._canonical_trellis_mode
             and any(self._trellis_atom_reuse.values())
         )
-        keep_weights = self._trellis_needs_weight_banks() or verify_reuse
+        keep_weights = derive or self._trellis_needs_weight_banks() or verify_reuse
         for k, v in raw_tensors.items():
             if k.startswith("w13_trellis_"):
                 if keep_weights:
@@ -2950,7 +3135,8 @@ class TieredExpertExtentPacker:
                     layer_dir_entries[e] = (layer_seg_k, cur_off + slot * ab, ab)
                 cur_off += len(slots_for_rate) * ab
             self._trellis_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
-            del w13_banks, w2_banks
+            if not derive:
+                del w13_banks, w2_banks
         elif not self._reuse_existing:
             layer_bytes = sum(rate_bytes[r] for r in local_rates)
             if self._cur_seg_file is None or (
@@ -2982,7 +3168,8 @@ class TieredExpertExtentPacker:
                     layer_dir_entries[e] = (self._cur_seg_idx, self._cur_seg_offset, nb)
                     self._cur_seg_offset += nb
             self._dir_entries.extend(entry for entry in layer_dir_entries if entry is not None)
-            del w13_banks, w2_banks
+            if not derive:
+                del w13_banks, w2_banks
 
         # Share one temporary placeholder external pool across all layers until TieredMoeRuntime binds device_pool.
         if self._trellis_dummy_pool is None:
@@ -3011,11 +3198,21 @@ class TieredExpertExtentPacker:
                 external_stream_pool=self._trellis_dummy_pool,
             )
             del scale_tensors
-            persist_p8_runtime_fields(p8_rt, include_streams=False)
+            tp2 = self.config.cross_layer_slabs and self.config.world_size == 2
+            if tp2 and self.group is None:
+                raise ValueError("TP2 cross-layer slabs require a preparation group")
+            if derive:
+                from .derived import prepare_scales
+
+                prepare_scales(
+                    p8_rt, self.kernel_cache, self.scale_buffers, (w13_banks, w2_banks),
+                    expert_rate_u8, expert_slot_u16, self.group if tp2 else None,
+                )
+            persist_p8_runtime_fields(p8_rt, group=self.group if tp2 else None)
 
         layer_obj = OffloadedTrellisLayer(
-            w13_sfb=p8_rt.w13_sfb,
-            w2_sfb=p8_rt.w2_sfb,
+            w13_sfb=p8_rt.w13_derived if derive else p8_rt.w13_sfb,
+            w2_sfb=p8_rt.w2_derived if derive else p8_rt.w2_sfb,
             scale_component_packed=p8_rt.scale_component_packed,
             ones=p8_rt.ones,
             expert_rate=p8_rt.expert_rate,

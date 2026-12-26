@@ -1,3 +1,9 @@
+[ ] Qualify DeepSeek V4.1 SM120 cross-layer slabs with packed
+    dense and vocabulary projections, and dense L2 prefetch on TP1 and TP2.
+    Include draft route cutoff.
+    Require checkpoint replay, no compute wait before logits, and mean absolute
+    forced-token logprob change below 0.001 nats on each independent start.
+
 [ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) on SM103 and SM121
     (non-FP8-TMA ViT fallback) and collapse temporary compatibility probes
     (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)
@@ -586,6 +592,12 @@
     (TP2 ConnectX-7 RoCE on SM121/GB10 is qualified). Close when
     `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py` and exported-core
     serving pass numerical parity on each remaining target.
+
+[ ] Qualify DeepSeek V4.1 cross-layer slabs on one SM120 with 128K context,
+    wide learned prediction, decayed admission, bypass reuse and idle refill.
+    Check four and eight size classes for exact routes and outputs, compare
+    host bytes per token and throughput at concurrency 1 through 16, and
+    measure directory time per layer in the captured decode graph.
 
 [ ] Measure native serving throughput and speculative acceptance for tiered MoE
     offload with default speculative draft depth 5 versus depth 3

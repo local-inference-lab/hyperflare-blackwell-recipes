@@ -2,8 +2,58 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "kernels_decl.cuh"
+#include "prefill_workspace.cuh"
+
+namespace {
+thread_local tiered_moe::CaptureWindow workspace;
+
+void begin_workspace(const torch::Tensor& storage, int64_t used) {
+    TORCH_CHECK(!workspace.base && storage.is_cuda() && storage.is_contiguous()
+                && storage.scalar_type() == torch::kUInt8 && storage.dim() == 1
+                && storage.numel() > 0 && used >= 0 && used <= storage.numel()
+                && !(used % 512) && !(reinterpret_cast<uintptr_t>(storage.data_ptr()) % 512),
+                "invalid or nested prefill workspace");
+    workspace = {reinterpret_cast<uintptr_t>(storage.data_ptr()), static_cast<size_t>(storage.numel()),
+                 static_cast<size_t>(used), storage.get_device(), false};
+}
+
+int64_t end_workspace() {
+    const auto previous = workspace;
+    workspace = {};
+    TORCH_CHECK(previous.base && !previous.failed, "prefill capture exceeded the expert workspace");
+    return static_cast<int64_t>(previous.used);
+}
+}  // namespace
+
+// Only the private prefill MemPool uses this allocator. The external device
+// region owns the storage for the entire lifetime of the exported graphs.
+extern "C" C10_EXPORT void* flare_prefill_allocate(size_t bytes, int device, void*) {
+    return workspace.take(bytes, device);
+}
+extern "C" C10_EXPORT void flare_prefill_free(void*, size_t, int, void*) {}
+
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("tiered_moe_idle_refill", &tiered_moe::tiered_moe_idle_refill,
+          py::arg("state"), py::arg("active"), py::arg("refill"), py::arg("vram_offsets"),
+          py::arg("ram_offsets"), py::arg("rates"), py::arg("sizes"), py::arg("layer"),
+          py::arg("experts"), py::arg("rows"), py::arg("window_us"), py::arg("atoms_per_expert"),
+          py::arg("rate_slabs") = c10::nullopt);
+    m.def("tiered_moe_arrivals", &tiered_moe::tiered_moe_arrivals,
+          py::arg("meta"), py::arg("control"), py::arg("completions"), py::arg("count"),
+          py::arg("active"), py::arg("slots"), py::arg("first"), py::arg("cookies"), py::arg("commands"),
+          py::arg("unpack"), py::arg("offsets"), py::arg("rates"), py::arg("sizes"), py::arg("pool_bytes"),
+          py::arg("w13"), py::arg("w2"), py::arg("table"), py::arg("layer"), py::arg("resident") = c10::nullopt);
+    m.def("tiered_moe_check_backing", &tiered_moe::tiered_moe_check_backing);
+    m.def("split_p8_routes", &tiered_moe::split_p8_routes);
+    m.def("begin_workspace", &begin_workspace);
+    m.def("end_workspace", &end_workspace);
+    m.def("stream_release_prefix", &tiered_moe::stream_release_prefix);
+    m.def("stream_drain", &tiered_moe::stream_drain);
+    m.def("stream_copy", &tiered_moe::stream_copy);
+    m.def("stream_groups", &tiered_moe::stream_groups);
+    m.def("stream_collect", &tiered_moe::stream_collect);
+    m.def("stream_reduce", &tiered_moe::stream_reduce);
     m.def(
         "tiered_moe_init", &tiered_moe::tiered_moe_init,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
@@ -62,7 +112,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("device_pool") = c10::nullopt,
         py::arg("unpack_scratch") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("hidden_size") = 0, py::arg("canonicalize_ram") = 0,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("pool_bytes_out") = c10::nullopt,
+        py::arg("residency_plan") = c10::nullopt,
+        py::arg("rate_slabs") = c10::nullopt,
+        py::arg("pinned_draft_ids") = c10::nullopt, py::arg("workspace_end") = 0);
 
     m.def(
         "tiered_moe_demand_and_remap", &tiered_moe::tiered_moe_demand_and_remap,
@@ -96,7 +150,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("direct_p8_mode") = 0);
+        // Keep the public keyword. Direct demand preserves expert IDs for any size-class pool.
+        py::arg("direct_p8_mode") = 0, py::arg("decayed_admission") = false,
+        py::arg("demand_window") = c10::nullopt, py::arg("refill") = c10::nullopt,
+        py::arg("rate_slabs") = c10::nullopt, py::arg("groups") = c10::nullopt, py::arg("wave") = 0,
+        py::arg("reuse_bypass_slots") = false, py::arg("l2_misses") = c10::nullopt);
 
     m.def(
         "tiered_moe_demand_and_wait", &tiered_moe::tiered_moe_demand_and_wait,
@@ -124,8 +182,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wait_n_cmds") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt, py::arg("decayed_admission") = false);
 
+    m.def("tiered_moe_router_mix", &tiered_moe::tiered_moe_router_mix);
     m.def(
         "tiered_moe_direct_prefetch", &tiered_moe::tiered_moe_direct_prefetch,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
@@ -155,7 +214,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("tok_surv") = c10::nullopt);
+        py::arg("tok_surv") = c10::nullopt,
+        py::arg("router_kind") = -1, py::arg("router_threshold") = 1.1, py::arg("router_top_k") = 0,
+        py::arg("rate_slabs") = c10::nullopt,
+        py::arg("early_norm") = c10::nullopt);
 
     m.def(
         "tiered_moe_set_tok_surv", &tiered_moe::tiered_moe_set_tok_surv,
@@ -220,7 +282,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("tok_surv") = c10::nullopt);
+        py::arg("tok_surv") = c10::nullopt,
+        py::arg("rate_slabs") = c10::nullopt);
 
     m.def(
         "tiered_moe_embed_prefetch", &tiered_moe::tiered_moe_embed_prefetch,
@@ -283,7 +346,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("wait_n_cmds") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
         py::arg("hidden_size") = 0, py::arg("i_atom") = 0, py::arg("n64_repack") = 0,
-        py::arg("canonical_presplit") = 0);
+        py::arg("canonical_presplit") = 0,
+        py::arg("slot_offsets") = c10::nullopt,
+        py::arg("scales1") = c10::nullopt,
+        py::arg("scales2") = c10::nullopt,
+        py::arg("rate_slabs") = c10::nullopt);
 
     m.def(
         "tiered_moe_wait_only", &tiered_moe::tiered_moe_wait_only,
@@ -331,7 +398,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("atoms_per_expert") = 0,
         py::arg("hidden_size") = 0,
         py::arg("enable_ram_writeback") = 1,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("rate_slabs") = c10::nullopt);
 
     m.def(
         "tiered_moe_prefill_plan", &tiered_moe::tiered_moe_prefill_plan,
@@ -492,6 +560,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "tiered_moe_add_bf16_if_active", &tiered_moe::tiered_moe_add_bf16_if_active,
         py::arg("dst"), py::arg("src"), py::arg("active_flag"));
+
+    m.def("restrict_draft_routes", &tiered_moe::restrict_draft_routes);
 
     m.def(
         "tiered_moe_mask_csf_active_ids", &tiered_moe::tiered_moe_mask_csf_active_ids,

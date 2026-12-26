@@ -6,7 +6,6 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
-from functools import partial
 import sys
 
 import torch
@@ -21,6 +20,8 @@ from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+from hyperflare_recipes.components.packed_dense import PackedMXFP8, selection
+from hyperflare_recipes.components.residual_head import ResidualHead, persist_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
@@ -192,7 +193,7 @@ class ModelWeights:
     shard: object
     embedding: torch.Tensor
     norm: torch.Tensor
-    head: torch.Tensor
+    head: torch.Tensor | ResidualHead
     layers: tuple[LayerWeights, ...]
     draft: DSparkWeights | None
     allocated_bytes: int
@@ -203,10 +204,13 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
+             pack_vocabulary_head=False,
+             pack_dense_weights=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None, draft_expert_ids=None, draft_quantization=None,
+             compact_expert_scales=False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -217,6 +221,9 @@ class ModelWeights:
         zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
+                                 draft_expert_ids=draft_expert_ids,
+                                 draft_quantization=draft_quantization,
+                                 compact_expert_scales=compact_expert_scales,
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer,
@@ -227,6 +234,16 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers) as loader:
+            local_packing = (
+                (shard.world_size == 1 or (shard.world_size == 2 and tiered_packer is not None
+                                           and tiered_packer.config.cross_layer_slabs))
+                and not row_shard_attention and lcm_shards in (None, 1, shard.world_size)
+                and torch.device(device).type == "cuda"
+                and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+            )
+            loader.pack_dense_weights = selection(pack_dense_weights) if (
+                pack_dense_weights and local_packing and policy is not None and not policy.decode.a16_qkv
+            ) else frozenset()
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -251,7 +268,13 @@ class ModelWeights:
                 vision = None
             if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
-            head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+            pair_head = (
+                pack_vocabulary_head and dspark and draft_head_quantization == "nvfp4"
+                and local_packing
+            )
+            head = loader.load_padded_tensor(
+                "head.weight", rows=shard.padded_partition(129280, alignment=64), temporary=pair_head,
+            )
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
@@ -260,6 +283,8 @@ class ModelWeights:
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
                     draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                    if pair_head:
+                        head = persist_head(head, draft.draft_head)
                 elif draft_head_quantization == "mxfp8":
                     draft = replace(draft, draft_head=mxfp8_draft_head(head))
                 if markov_head_quantization == "nvfp4":
@@ -291,6 +316,8 @@ class ModelWeights:
                 layer_count=len(layers),
             )
         )
+        if draft_expert_ids is not None and draft_quantization != "int2":
+            config = replace(config, draft_override=replace(config.draft, experts=len(draft_expert_ids[0])))
         result = cls(config, shard, embedding, norm, head, layers, draft,
                      allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
         annotate_deepseek41_weights(
@@ -299,17 +326,45 @@ class ModelWeights:
         return result
 
 
+def _draft_gate_rows(tensor, indices, *, pad=False):
+    """Use the same compact order as the expert prefixes, including both bias planes."""
+    if indices is None:
+        return tensor
+    rows = tensor.index_select(0, indices)
+    if pad:
+        # rcut and the shared DSpark scratch require 128 columns. The compact
+        # bank uses sorted local IDs; exclude its tail on both bias planes.
+        if tensor.shape[0] != 128 or tensor.ndim not in (1, 2):
+            raise ValueError("INT2 routing requires 128 checkpoint rows")
+        if tensor.ndim == 1 and tensor.dtype != torch.float32:
+            raise ValueError("INT2 routing requires FP32 corrections")
+        padded = torch.full_like(tensor, -torch.inf if tensor.ndim == 1 else 0)
+        padded[:len(indices)].copy_(rows)
+        rows = padded
+    return persistent_copy(rows)
+
+
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None, draft_expert_ids=None,
+                 draft_quantization=None, compact_expert_scales=False):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
+        self.draft_expert_ids = draft_expert_ids
+        self.draft_quantization = draft_quantization
+        self.compact_expert_scales = compact_expert_scales
+        if draft_quantization is not None and (
+            draft_quantization != "int2" or not dspark or self.config.is_exl3
+        ):
+            raise ValueError("INT2 requires resident MXFP4 DSpark experts")
+        if draft_expert_ids is not None and (not dspark or self.config.is_exl3):
+            raise ValueError("compact draft experts require MXFP4 DSpark weights")
         self.expert_scale_compression = expert_scale_compression
         if self.config.is_exl3:
             self.trellismx_source = None
@@ -662,6 +717,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
     def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
+        if draft and self.draft_quantization == "int2":
+            return self._load_int2_experts(prefixes, interval)
         if getattr(self.config, "is_exl3", False):
             from .exl3 import load_exl3_mul1_experts
 
@@ -693,11 +750,82 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 device=self.device,
             )
         compression = self.expert_scale_compression if scale_compression is ... else scale_compression
-        return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
+        place_weights = None
+        tiered = draft and self.policy is not None and self.policy.memory.tiered_draft_experts
+        if tiered:
+            if layer is None or self.tiered_packer is None:
+                raise ValueError("tiered DSpark experts require a layer index and target packer")
+            compression = None
+
+            def place_weights(name, tensor):
+                # Pack in temporary storage. Only the scales survive ingestion.
+                return tensor
+        elif draft and self.policy is not None and self.policy.memory.draft_expert_host_layers:
+            if layer is None or self._host_allocator is None:
+                raise ValueError("mapped DSpark experts require a layer index and host allocator")
+            if layer >= self.config.draft.layers - self.policy.memory.draft_expert_host_layers:
+                def place_weights(name, tensor):
+                    return _park_on_host(self._host_allocator, f"mtp.{layer}.ffn.experts.{name}", tensor)
+
+        prepared = self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
-            shared_columns=self._shared_reads())
+            shared_columns=self._shared_reads(), place_weights=place_weights)
+        if tiered:
+            from hyperflare_recipes.components.tiered_moe.draft import ingest_draft_layer
+
+            return ingest_draft_layer(self.tiered_packer, layer, prepared)
+        return prepared
+
+    def _load_int2_experts(self, prefixes, interval):
+        from ignition.preparation.persistent import persistent_empty
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+        from hyperflare_recipes.components.draft_int2 import Int2Experts, Int2Projection, pack_int2
+
+        first, last = interval
+        local = last - first
+        hidden = self.config.text["hidden_size"]
+        if first % 128 or local % 128 or hidden % 128:
+            raise ValueError("INT2 draft shards require multiples of 128")
+
+        def allocate(n, k):
+            return Int2Projection(
+                persistent_empty((len(prefixes), n, k // 4), torch.uint8, self.device),
+                persistent_empty((len(prefixes), n, k // 64), torch.uint8, self.device),
+                persistent_empty((len(prefixes), n), torch.float32, self.device),
+            )
+
+        gate_up = allocate(2 * local, hidden)
+        down = allocate(hidden, local)
+        intermediate = self.config.text["moe_intermediate_size"]
+        for i, prefix in enumerate(prefixes):
+            for name, p, rows in (("w1", gate_up, slice(0, local)), ("w3", gate_up, slice(local, None)),
+                                  ("w2", down, slice(None))):
+                extents = (
+                    ((slice(None), slice(first // 2, last // 2)), (slice(None), slice(first // 32, last // 32)))
+                    if p is down else (slice(first, last),) * 2
+                )
+                base = f"{prefix}.{name}"
+                n, k = (hidden, intermediate) if p is down else (intermediate, hidden)
+                w, s = self._sources[base + ".weight"], self._sources[base + ".scale"]
+                if (w.dtype not in (torch.int8, torch.uint8) or s.dtype not in (torch.float8_e8m0fnu, torch.uint8)
+                        or w.shape != (n, k // 2) or s.shape != (n, k // 32)):
+                    raise ValueError(f"{base}: expected packed MXFP4 weights and E8M0 scales")
+                parts = []
+                for tensor, extent in zip((w, s), extents, strict=True):
+                    source = tensor.view(torch.uint8)[extent]
+                    part = torch.empty(source.shape, dtype=torch.uint8, device=self.device)
+                    self._copy(part, source, numeric=False)
+                    parts.append(part)
+                self._session.flush()
+                packed = pack_int2(*parts)
+                for target, part in zip((p.values, p.groups, p.steps), packed, strict=True):
+                    target[i, rows].copy_(part)
+        for p in (gate_up, down):
+            for t in (p.values, p.groups, p.steps):
+                record_numeric_tensor(t)
+        return Int2Experts(gate_up, down, self.config.text["swiglu_limit"])
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
@@ -766,9 +894,25 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             if prepack_attn:
                 qb_kw["contiguous_pair"] = True
                 wo_kw["contiguous_pair"] = True
+        selected = getattr(self, "pack_dense_weights", frozenset()) if not draft and not prepack_attn else frozenset()
+        qkv_names = (attn + ".wq_a", attn + ".wkv")
+        if 0 in selected:
+            from hyperflare_recipes.components.packed_dense import persist_linear
+
+            qkv_a = persist_linear(self.load_linear_group(qkv_names, temporary=True), 0)
+        else:
+            qkv_a = self.load_linear_group(qkv_names)
+        if selected & {2, 3} and not wo_kw.get("retain_scale_rows", True):
+            wo_kw["pack_output"] = selected
+        if 1 in selected:
+            from hyperflare_recipes.components.packed_dense import persist_query
+
+            q_b = persist_query(self.load_linear_group((attn + ".wq_b",), temporary=True, **qb_kw))
+        else:
+            q_b = self.load_linear_group((attn + ".wq_b",), **qb_kw)
         result = {
-            "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
-            "q_b": self.load_linear_group((attn + ".wq_b",), **qb_kw),
+            "qkv_a": qkv_a,
+            "q_b": q_b,
             "output": self.load_attention_output(attn, groups, **wo_kw),
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
@@ -789,18 +933,29 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             result["index_q"] = self.load_linear(attn + ".indexer.wq_b")
             result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
         ffn = prefix + ".ffn"
+        resident = self.draft_expert_ids[layer] if draft and self.draft_expert_ids is not None else None
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
             if self.trellismx_source is not None:
                 from .trellismx import (
+                    compact_expert_scales,
                     ds41_inline_csf_options,
                     load_trellismx_layer_payload,
                     release_trellismx_layer_page_cache,
                 )
 
+                def load_payload(index, load_streams):
+                    payload = load_trellismx_layer_payload(self.trellismx_source, index, load_streams, rank=shard.rank)
+                    if not getattr(self, "compact_expert_scales", False):
+                        return payload
+                    return compact_expert_scales(
+                        *payload, experts=text["n_routed_experts"], hidden=text["hidden_size"],
+                        local=interval[1] - interval[0],
+                    )
+
                 experts = self.tiered_packer.ingest_trellismx_layer(
                     layer,
-                    partial(load_trellismx_layer_payload, self.trellismx_source, rank=shard.rank),
+                    load_payload,
                     global_intermediate_size=text["moe_intermediate_size"],
                     swiglu_limit=text["swiglu_limit"],
                     device=self.device,
@@ -836,8 +991,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 lcm_shards=self.lcm_shards,
                 trellismx=self.trellismx_source is not None,
             )
+            ids = resident if resident is not None else range(
+                self.config.draft.experts if draft else text["n_routed_experts"]
+            )
             experts = self.load_experts(
-                [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
+                [f"{ffn}.experts.{i}" for i in ids],
                 interval,
                 scale_compression=None if bypass_scale_compression else ...,
                 layer=layer,
@@ -848,8 +1006,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             if should_pack_unpadded_k64(interval[1] - interval[0], self.device)
             else self.load_linear(ffn + ".shared_experts.w2", columns=interval)
         )
-        shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
-            row_ranges=(interval, interval)), shared_down)
+        gate_up = self.load_linear_group(
+            (ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
+            row_ranges=(interval, interval), **({"temporary": True} if 4 in selected else {}),
+        )
+        if 4 in selected:
+            from hyperflare_recipes.components.packed_dense import persist_linear
+
+            gate_up = persist_linear(gate_up, 8 if shard.world_size == 2 else 4)
+        shared = MLPWeights(gate_up, shared_down)
         expert_trellis = None
         if getattr(self.config, "is_exl3", False):
             rep = getattr(experts, "representation", None)
@@ -857,9 +1022,16 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
             if expert_trellis is None:
                 raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
-        routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
-            self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+        indices = None
+        if resident is not None and len(resident) < self.config.draft.experts:
+            indices = torch.tensor(resident, device=self.device)
+
+        def gate(name):
+            tensor = self.load_tensor(f"{ffn}.gate.{name}", temporary=indices is not None)
+            return _draft_gate_rows(tensor, indices, pad=indices is not None and self.draft_quantization == "int2")
+
+        routed = ExpertWeights(gate("weight"), gate("bias"), experts, shared,
+            gate("bias_vl") if self.config.vision is not None else None,
             expert_trellis=expert_trellis)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
@@ -1008,6 +1180,8 @@ def _mxfp8_rows(linear):
 def _annotate_mxfp8_dim0(
     linear, lcm_shards: int, shard_indices: tuple[int, ...], *, unpadded: bool,
 ) -> None:
+    if isinstance(linear, PackedMXFP8):
+        return annotate_partition(linear.stored, Opaque())
     rows = _mxfp8_rows(linear)
     count = len(shard_indices)
     values = rows.values
@@ -1041,6 +1215,8 @@ def _annotate_mxfp8_dim0(
 def _annotate_wo_a(
     wo_a, lcm_shards: int, shard_indices: tuple[int, ...], *, groups: int, unpadded: bool,
 ) -> None:
+    if isinstance(wo_a, PackedMXFP8):
+        return annotate_partition(wo_a.stored, Opaque())
     count = len(shard_indices)
     can_split = unpadded and groups % count == 0
     # Physical storage is contiguous along the leading group axis for values, scale_rows, and scale_mma.
@@ -1063,6 +1239,8 @@ def _annotate_mxfp8_dim1(
     unpadded: bool,
     expected_k: int | None = None,
 ) -> None:
+    if isinstance(linear, PackedMXFP8):
+        return annotate_partition(linear.stored, Opaque())
     rows = _mxfp8_rows(linear)
     count = len(shard_indices)
     values = rows.values
@@ -1116,6 +1294,8 @@ def _annotate_mxfp8_dim1(
 def _annotate_mxfp8_dual_half(
     linear, lcm_shards: int, shard_indices: tuple[int, ...], *, local_intermediate: int, unpadded: bool,
 ) -> None:
+    if isinstance(linear, PackedMXFP8):
+        return annotate_partition(linear.stored, Opaque())
     rows = _mxfp8_rows(linear)
     count = len(shard_indices)
     values = rows.values
@@ -1154,6 +1334,8 @@ def _annotate_mxfp8_dual_half(
 
 
 _TRELLISMX_OPAQUE_ATTRS = (
+    "w13_derived",
+    "w2_derived",
     "w13_sfb",
     "w2_sfb",
     "w13_scale_mx",
@@ -1296,9 +1478,10 @@ def annotate_deepseek41_weights(
     opaque = Opaque()
 
     vocab_size = int(text["vocab_size"])
+    head = weights.head.residual if isinstance(weights.head, ResidualHead) else weights.head
     unpadded_vocab = (
         vocab_size % (lcm_shards * 64) == 0
-        and int(weights.head.shape[0]) * shard.world_size == vocab_size
+        and int(head.shape[0]) * shard.world_size == vocab_size
     )
     o_groups = int(text["o_groups"])
     unpadded_groups = o_groups % lcm_shards == 0
@@ -1308,8 +1491,10 @@ def annotate_deepseek41_weights(
 
     annotate_partition(weights.embedding, replicated)
     annotate_partition(weights.norm, replicated)
-    if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
-        annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
+    if isinstance(weights.head, ResidualHead):
+        annotate_partition(head, opaque)
+    elif unpadded_vocab and head.is_contiguous() and head.shape[0] % len(my_shards) == 0:
+        annotate_partition(head, partition_dim0(head, lcm_shards, my_shards))
     else:
         annotate_partition(weights.head, opaque)
 

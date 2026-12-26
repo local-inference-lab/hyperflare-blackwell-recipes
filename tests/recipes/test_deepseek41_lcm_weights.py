@@ -245,7 +245,13 @@ def test_pcie_offload_skips_dma_all_reduce_and_sizes_collective(monkeypatch):
         coordinator=coord, core_storage=storage, verification_samples=64,
     )
     assert prefill is None
-    assert collective == ("all_reduce_rt", max(offload_cfg.pcie_all_reduce_tokens, offload_cfg.prefill_chunk_size))
+    # Offload caps the PCIe peer all-reduce buffer at 1024 tokens to leave VRAM for experts;
+    # larger prefill and Engram reductions are split by PreparedChunkedAllReduce.
+    assert collective == (
+        "all_reduce_rt",
+        max(offload_cfg.pcie_all_reduce_tokens, min(offload_cfg.prefill_chunk_size, 1024)),
+    )
+    assert collective[1] == 1024
     assert not any(kind == "dma_all_reduce" for kind, *_ in calls)
     assert vocab is not None and result is not None and draft_vocab is not None
 

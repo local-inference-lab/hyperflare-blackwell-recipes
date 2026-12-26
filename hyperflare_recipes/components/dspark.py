@@ -736,6 +736,19 @@ def _fake_join_dspark_main_proj_flags(
     pass
 
 
+def packed_suffix_slots(metadata, counts):
+    """Return DSpark positions and ring slots for one 128-row suffix per request."""
+    rows = metadata.starts.numel()
+    offsets = torch.arange(128, device=metadata.positions.device)
+    count = counts[:rows].long()[:, None]
+    kept = count.clamp(max=128)
+    indices = metadata.query_start_loc[:rows, None] + count - kept + offsets
+    positions = metadata.positions[indices.clamp(0, metadata.positions.numel() - 1)]
+    live = (offsets < kept) & (positions >= 0)
+    slots = torch.where(live, metadata.state_rows[:, None] * 128 + positions % 128, -1)
+    return torch.where(live, positions, -1).flatten(), slots.flatten()
+
+
 class PreparedContext:
     """Project accepted target feedback into persistent draft context rings."""
 
@@ -753,8 +766,11 @@ class PreparedContext:
 
         self.runtime = runtime
         tokens, device = auxiliary.shape[0], auxiliary.device
-        self.compact = compact_prefill and metadata.starts.numel() == 1 and metadata.positions.numel() > 128
-        if self.compact and tokens != 128:
+        batch = metadata.starts.numel()
+        self.compact = compact_prefill and metadata.positions.numel() > 128 and (
+            batch == 1 or (tokens == batch * 128 and metadata.max_query_tokens > 128)
+        )
+        if self.compact and tokens != 128 * batch:
             raise ValueError("compact prefill feedback must contain the retained 128-row suffix")
         hidden = weights.config.text["hidden_size"]
         main_weight = weights.draft.main_projection
@@ -1276,7 +1292,9 @@ class PreparedContext:
     def __call__(self, auxiliary, counts, metadata, *, pending=None, angles=None):
         m = metadata
         compute_slot = self.fused_commit and not self.compact
-        if self.compact:
+        if self.compact and m.starts.numel() > 1:
+            positions, slots = packed_suffix_slots(m, counts)
+        elif self.compact:
             offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)
             count = counts[0].long()
             kept = count.clamp(max=128)

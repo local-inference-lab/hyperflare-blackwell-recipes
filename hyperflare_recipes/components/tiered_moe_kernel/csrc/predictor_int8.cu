@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "abi_ring.cuh"
+#include "early_router_score.cuh"
 #include "kernels_decl.cuh"
+#include "prediction_rows.cuh"
+#include "prefetch_policy.cuh"
+#include "rate_slabs.cuh"
+#include "vram_candidate.cuh"
 
 namespace tiered_moe {
 
@@ -1553,7 +1558,7 @@ __device__ __forceinline__ float router_score_activate(float lg, float rb, int s
     return lg;
 }
 
-template <typename WRouter, typename WPred, int MAX_T = 8>
+template <typename WRouter, typename WPred, int MAX_T = 8, bool TileEmbedding = false>
 __global__ void score_horizons_dual_kernel(
     const uint8_t* control_raw,
     const int64_t* dir_meta,
@@ -1592,7 +1597,16 @@ __global__ void score_horizons_dual_kernel(
         if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
     }
 
-    const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
+    int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
+    if constexpr (TileEmbedding) {
+        // The embedding predictor has only the near horizon and uses BF16 inputs.
+        const int first = blockIdx.z * MAX_T;
+        n_tok = min(n_tok - first, MAX_T);
+        h_in += first * H;
+        if (feat_dma_in) feat_dma_in += first * D_b;
+        if (ctx_in) ctx_in += first * H;
+        logits_dma_out += first * E;
+    }
     if (n_tok <= 0) return;
 
     const int warp = threadIdx.x >> 5;
@@ -2616,8 +2630,7 @@ __global__ void score_horizons_dual_mma_i8_kernel(
 #endif
 }
 
-// Populate tiny 8-float per-step token survival weights (from live DSpark draft_confidence & admitted lengths)
-// inside CUDA graphs with zero host sync. Passing tok_surv_in == nullptr clears to 0 (hardcoded surv fallback).
+// Negative means no survival input. Zero denotes a masked row.
 __global__ void set_tok_surv_kernel(
     const int64_t* dir_meta,
     float* __restrict__ tok_surv_out,
@@ -2625,11 +2638,10 @@ __global__ void set_tok_surv_kernel(
     const int32_t* __restrict__ num_valid_ptr,
     int in_len
 ) {
-    if (blockIdx.x != 0 || threadIdx.x >= 8) return;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const int t = threadIdx.x;
     if (tok_surv_in == nullptr || in_len <= 0) {
-        tok_surv_out[t] = 0.0f;
+        tok_surv_out[t] = -1.0f;
         return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(in_len, max(0, *num_valid_ptr)) : in_len;
@@ -2639,6 +2651,9 @@ __global__ void set_tok_surv_kernel(
     tok_surv_out[t] = v;
 }
 
+#ifndef FLARE_MOE_FIRST_DEMAND
+template<bool Forecast = false>
+#endif
 __global__ void issue_prefetch_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -2652,7 +2667,7 @@ __global__ void issue_prefetch_kernel(
     int32_t* ram_inflight_slot,
     int32_t* ram_inflight_comp,
     uint64_t* ram_inflight_cookie,
-    int32_t* admit_score,
+    int32_t* admit_score, int history_size,
     int32_t* vram_owner,
     uint64_t* vram_last_use,
     uint64_t* vram_pin_step,
@@ -2669,7 +2684,11 @@ __global__ void issue_prefetch_kernel(
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
     uint64_t* comp_slot_expected,
+#ifndef FLARE_MOE_FIRST_DEMAND
+    float* logits_in,   // [T, E], written before selection in the fused path
+#else
     const float* __restrict__ logits_in,   // [T, E]
+#endif
     const int32_t* __restrict__ num_valid_ptr,
     int target_layer, int E, int T_cap, int spec_width,
     int budget_m, int is_nvme_warm, int is_sigmoid, int max_bg_inflight,
@@ -2681,12 +2700,29 @@ __global__ void issue_prefetch_kernel(
     const int32_t* expert_rate_all = nullptr,
     const int64_t* rate_bytes = nullptr,
     int num_rates = 1,
-    const float* __restrict__ tok_surv = nullptr
+    const float* __restrict__ tok_surv = nullptr,
+#ifndef FLARE_MOE_FIRST_DEMAND
+    RouterPolicy router = {-1, 0.0}, float* probabilities = nullptr, RateSlabs slabs = {},
+    forecast::Gate gate = {}
+) {
+    if constexpr (Forecast) {
+        // The following layer's forecast runs alongside a persistent expert pass.
+        // A separate one-block issue launch may wait behind that entire pass.
+        if (T_cap <= 8)
+            forecast::score<8>(gate.input, gate.norm, gate.weights, gate.bias, num_valid_ptr, T_cap, logits_in);
+        else
+            forecast::score<16>(gate.input, gate.norm, gate.weights, gate.bias, num_valid_ptr, T_cap, logits_in);
+        if (!forecast::last_scorer(logits_in + 17 * forecast::experts)) return;
+    } else if (blockIdx.x != 0 || threadIdx.x >= 256) return;
+#else
+    RouterPolicy router = {-1, 0.0}, float* probabilities = nullptr, RateSlabs slabs = {}
 ) {
     if (blockIdx.x != 0 || threadIdx.x >= 256) return;
+#endif
 
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
 
+    const bool refresh = slabs.begin && router.early && router.kind == 0;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -2695,33 +2731,45 @@ __global__ void issue_prefetch_kernel(
     __shared__ int32_t s_n_tok;
     __shared__ uint64_t s_active_inflight;
     __shared__ uint64_t s_ring_queued;
-    __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
+    __shared__ EvictionSweep sweep;
+    __shared__ int64_t s_vbase, s_vcap, s_rbase, s_rcap;
     __shared__ int32_t s_is_dev;
     __shared__ uint64_t* s_comp;
     __shared__ uint64_t s_ring_cap;
     __shared__ uint64_t s_comp_slots;
     if (tid == 0) {
         s_n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
-        s_L = dir_meta[0];
+        sweep = EvictionSweep::read(dir_meta);
         s_vbase = m_vram_base(dir_meta, target_layer);
         s_vcap = m_vram_cap(dir_meta, target_layer);
         s_rbase = m_ram_base(dir_meta, target_layer);
         s_rcap = m_ram_cap(dir_meta, target_layer);
-        s_active_inflight = ld_acquire_sys_u64(&hdr->active_inflight);
-        uint64_t q_tail = hdr->cmd_tail;
-        uint64_t q_head = ld_acquire_sys_u64(&hdr->cmd_head);
-        s_ring_queued = (q_tail >= q_head) ? (q_tail - q_head) : 0ULL;
-        bool dev_c = is_dev_completions(hdr, dev_comp);
-        s_is_dev = dev_c ? 1 : 0;
-        s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
-        s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
-        s_comp_slots = static_cast<uint64_t>(hdr->completion_slots);
+        if (refresh) {
+            // A same-layer forecast only updates the device directory.
+            s_active_inflight = s_ring_queued = s_ring_cap = s_comp_slots = 0;
+            s_is_dev = 0;
+            s_comp = nullptr;
+        } else {
+            s_active_inflight = ld_acquire_sys_u64(&hdr->active_inflight);
+            uint64_t q_tail = hdr->cmd_tail;
+            uint64_t q_head = ld_acquire_sys_u64(&hdr->cmd_head);
+            s_ring_queued = (q_tail >= q_head) ? (q_tail - q_head) : 0ULL;
+            bool dev_c = is_dev_completions(hdr, dev_comp);
+            s_is_dev = dev_c ? 1 : 0;
+            s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
+            s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
+            s_comp_slots = static_cast<uint64_t>(hdr->completion_slots);
+        }
     }
     __syncthreads();
 
     const int n_tok = s_n_tok;
-    if (n_tok <= 0 || budget_m <= 0) return;
+    const auto limits = prefetch_limits(use_calibrated, s_rcap >= E, is_nvme_warm != 0, budget_m);
+    if (n_tok <= 0 || limits.budget == 0) return;
+    // The same-layer forecast refreshes replacement choices without submitting work.
+    if (slabs.begin && (s_rcap < E || (!refresh && slabs.pending(target_layer) >= 0))) return;
 
+    const bool calibrated_router = router.kind >= 0;
     const bool has_ram_tier = (s_rcap > 0);
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
     // When the target layer is 100% RAM-resident (s_rcap >= E) and a calibrated
@@ -2730,7 +2778,7 @@ __global__ void issue_prefetch_kernel(
     // 4-layer-ahead precision and wastes PCIe bandwidth if allowed to prefetch far.
     const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
-    const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
+    const VarrateDisjointFlags vr_flags = refresh ? VarrateDisjointFlags{} : query_varrate_disjoint_flags(
         hdr, dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
     const bool varrate_disjoint = vr_flags.varrate_disjoint;
     const bool varrate_full_fit = vr_flags.varrate_full_fit;
@@ -2764,16 +2812,16 @@ __global__ void issue_prefetch_kernel(
         if (no_nvme) return;
         if (total_pending >= static_cast<uint64_t>(nvme_cap)) return;
     } else {
-        if (s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;
-        if (s_vcap <= 0 && !use_bypass_prefetch) return;
-        if (total_pending >= static_cast<uint64_t>(link_cap)) return;
+        if (!slabs.begin && s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;
+        if (!slabs.begin && s_vcap <= 0 && !use_bypass_prefetch) return;
+        if ((!calibrated_router || (slabs.begin && !refresh)) && total_pending >= static_cast<uint64_t>(link_cap)) return;
     }
 
     __shared__ float s_union[SMEM_CAP];
     __shared__ float s_tmp[SMEM_CAP];
     __shared__ float s_red[8];
     __shared__ int32_t s_red_idx[8];
-    __shared__ float s_thresh[8];
+    __shared__ float s_thresh[16];
     __shared__ float s_sk;
     __shared__ float s_skp1;
     __shared__ int32_t s_pick_done;
@@ -2786,16 +2834,17 @@ __global__ void issue_prefetch_kernel(
     __shared__ int32_t s_red_u64_i[8];
 
     const float surv[8] = {1.0f, 0.72f, 0.52f, 0.37f, 0.27f, 0.20f, 0.15f, 0.12f};
-    __shared__ float s_tok_surv[8];
+    __shared__ float s_tok_surv[16];
     __shared__ int32_t s_has_live_surv;
-    if (tid < 8) {
+    const int tok_lim = min(n_tok, 16);
+    if (tid < tok_lim) {
         float v = (tok_surv != nullptr) ? tok_surv[tid] : 0.0f;
         s_tok_surv[tid] = (v > 0.0f) ? fminf(v, 1.0f) : 0.0f;
     }
     if (tid == 0) {
         int has_surv = 0;
         if (tok_surv != nullptr) {
-            for (int t = 0; t < 8; ++t) {
+            for (int t = 0; t < tok_lim; ++t) {
                 if (tok_surv[t] > 0.0f) {
                     has_surv = 1;
                     break;
@@ -2807,7 +2856,8 @@ __global__ void issue_prefetch_kernel(
     __syncthreads();
     const bool has_live_surv = (s_has_live_surv != 0);
 
-    const int tok_lim = min(n_tok, 8);
+    if (limits.probability_floor > 0.0f && tok_surv && tok_surv[0] >= 0.0f && !has_live_surv) return;
+
     const int64_t slab_bytes_gate = dir_meta[2];
     const bool large_slab = (slab_bytes_gate >= (8LL << 20))
         || (is_varrate_pool && slab_bytes_gate >= (4LL << 20));
@@ -2818,12 +2868,60 @@ __global__ void issue_prefetch_kernel(
         //   When top_k_margin > 0: shift row by exact top-k rank boundary 0.5 * (s_(k) + s_(k+1))
         //   before applying sigmoid(cal_alpha * margin + cal_beta).
         //   P_union(e) = 1 - prod_{t=0..tok_lim-1} (1 - surv[t] * p_{t,e})
-        if (E <= 1024 && tok_lim <= 8) {
+        if (router.early && slabs.saved && E == 384 && top_k_margin == 6) {
+            // Each warp owns twelve logits per lane. Only the two values at
+            // the cutoff are needed, so ties need no global expert ordering.
+            for (int t = warp; t < tok_lim; t += 8) {
+                const float* row = logits_in + t * 384;
+                float values[12];
+                #pragma unroll
+                for (int j = 0; j < 12; ++j) values[j] = row[32 * j + lane];
+                float sixth = 0.0f;
+                #pragma unroll 1
+                for (int rank = 0; rank < 7; ++rank) {
+                    float local = -1e30f;
+                    #pragma unroll
+                    for (int j = 0; j < 12; ++j) local = fmaxf(local, values[j]);
+                    float peak = local;
+                    #pragma unroll
+                    for (int delta = 16; delta; delta >>= 1)
+                        peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
+                    peak = __shfl_sync(0xffffffffu, peak, 0);
+                    if (rank == 5) sixth = peak;
+                    if (rank == 6) {
+                        if (lane == 0) s_thresh[t] = RouterPolicy::midpoint(sixth, peak);
+                        break;
+                    }
+                    const int winner = __ffs(__ballot_sync(0xffffffffu, peak == local)) - 1;
+                    bool remove = lane == winner;
+                    #pragma unroll
+                    for (int j = 0; j < 12; ++j) {
+                        if (remove && values[j] == peak) {
+                            values[j] = -1e30f;
+                            remove = false;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            for (int e = tid; e < 384; e += 256) {
+                float miss = 1.0f;
+                #pragma unroll 4
+                for (int t = 0; t < tok_lim; ++t) {
+                    const float margin = logits_in[t * 384 + e] - s_thresh[t];
+                    // Both calibrated curves are below the 0.12 floor for
+                    // margins below -0.08. Keep the row product in order.
+                    if (margin >= -0.08f) miss *= 1.0f - router.probability(margin);
+                }
+                s_union[e] = 1.0f - miss;
+            }
+            __syncthreads();
+        } else if (E <= 1024) {
             // Warp-parallel register top-k margin: 1 warp per token, zero block barriers inside the k loop.
-            if (warp < tok_lim) {
+            for (int token = warp; token < tok_lim; token += 8) {
                 float thresh = 0.0f;
                 if (top_k_margin > 0 && top_k_margin < E) {
-                    const float* row = logits_in + warp * E;
+                    const float* row = logits_in + token * E;
                     // Compile-time unrolled register array + 32-bit mask keeps all 32 entries in
                     // hardware registers (zero local-memory spill).
                     float reg_v[32];
@@ -2865,9 +2963,9 @@ __global__ void issue_prefetch_kernel(
                         if (r == top_k_margin - 1) sk = win_val;
                         if (r == top_k_margin) skp1 = win_val;
                     }
-                    thresh = 0.5f * (sk + skp1);
+                    thresh = RouterPolicy::midpoint(sk, skp1);
                 }
-                if (lane == 0) s_thresh[warp] = thresh;
+                if (lane == 0) s_thresh[token] = thresh;
             }
             __syncthreads();
             for (int e = tid; e < E; e += 256) {
@@ -2877,11 +2975,17 @@ __global__ void issue_prefetch_kernel(
                         ? s_tok_surv[t]
                         : surv[(spec_width > 1) ? (t % min(spec_width, 8)) : 0];
                     float sc_m = logits_in[t * E + e] - s_thresh[t];
+                    if (calibrated_router) {
+                        // The early gate uses the calibrated 0.12 row floor before union.
+                        // The post-FFN shared gate requires a 0.99 row on its own.
+                        const float p = router.probability(sc_m);
+                        if (!slabs.begin || router.early || p >= PrefetchLimits::row_floor(true)) u_prod *= 1.0f - p;
+                        continue;
+                    }
                     float p_te = 1.0f / (1.0f + __expf(-(cal_alpha * sc_m + cal_beta)));
                     // Suppress low-probability per-token noise before multi-token unioning so
-                    // speculative widths W=2..8 never amplify background noise across thresholds.
-                    if (p_te < 0.12f) p_te = 0.0f;
-                    u_prod *= (1.0f - sw * p_te);
+                    // weak scores from many rows do not trigger a transfer.
+                    u_prod *= limits.miss_probability(p_te, sw, slabs.begin != nullptr);
                 }
                 s_union[e] = 1.0f - u_prod;
             }
@@ -2930,8 +3034,7 @@ __global__ void issue_prefetch_kernel(
                 for (int e = tid; e < E; e += 256) {
                     float sc_m = row[e] - thresh;
                     float p_te = 1.0f / (1.0f + expf(-(cal_alpha * sc_m + cal_beta)));
-                    if (p_te < 0.12f) p_te = 0.0f;
-                    s_union[e] *= (1.0f - sw * p_te);
+                    s_union[e] *= limits.miss_probability(p_te, sw, slabs.begin != nullptr);
                 }
                 __syncthreads();
             }
@@ -3044,6 +3147,7 @@ __global__ void issue_prefetch_kernel(
     uint64_t* comp = s_comp;
     const uint32_t comp_slots_u32 = static_cast<uint32_t>(s_comp_slots);
     const uint64_t step_clock = static_cast<uint64_t>(dir_meta[7]);
+    VramEviction eviction{admit_score, history_size, target_layer, E, sweep.visits, step_clock};
     const uint64_t bypass_pin_h = static_cast<uint64_t>(max(1, pin_horizon - 2));
     const int eff_tok = min(n_tok, 8);
     const int dyn_cap = (E >= 512)
@@ -3062,7 +3166,33 @@ __global__ void issue_prefetch_kernel(
                                 : max(3, eff_tok * 2 - 2))));
     const int cmd_cost = (do_nvme_to_ram || !has_ram_tier) ? disk_cmds : 1;
     const int headroom = max(0, (link_cap - static_cast<int>(total_pending)) / cmd_cost);
-    const int cap_m = min(min(min(budget_m, dyn_cap), (E >= 512) ? 48 : 20), headroom);
+    if (refresh) {
+        for (int e = tid; e < E; e += 256) probabilities[e] = s_union[e];
+        __syncthreads();
+        slabs.remember(target_layer, num_rates, eviction.relative_to(0), s_union,
+                       vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_needs_unpack);
+        return;
+    }
+    if (calibrated_router && slabs.begin) {
+        min_prob = static_cast<float>(router.minimum());
+    } else if (calibrated_router) {
+        min_prob = fmaxf(0.12f, static_cast<float>(router.minimum()));
+        // A pin through the upcoming demand protects the slot even when issue has no headroom.
+        for (int e = tid; e < E; e += 256) {
+            probabilities[e] = s_union[e];
+            int idx = target_layer * E + e;
+            int s = vram_slot[idx];
+            if (s < 0 && !inflight_is_bypass[idx]) s = inflight_slot[idx];
+            if (s >= 0 && RouterPolicy::protect(s_union[e]) && vram_pin_step[s] < step_clock + 1) {
+                vram_pin_step[s] = step_clock + 1;
+            }
+        }
+        __syncthreads();
+        if (min_prob > 1.0f || total_pending >= static_cast<uint64_t>(link_cap)) return;
+    } else {
+        min_prob = fmaxf(limits.probability_floor, min_prob);
+    }
+    const int cap_m = min(min(min(limits.budget, dyn_cap), (E >= 512) ? 48 : 20), headroom);
     if (cap_m <= 0) return;
     // Keep NVMe lookahead strictly on the longer-horizon DISK_TO_HOST warm path when a RAM tier
     // exists so 1-hop NVMe reads cannot contend with layer l+1's demand batch or bg H2D lane.
@@ -3071,6 +3201,19 @@ __global__ void issue_prefetch_kernel(
     // Parallel filter across 256 threads: retire completed inflight transfers & apply confidence gate
     for (int e = tid; e < E; e += 256) {
         int idx = target_layer * E + e;
+        if (slabs.begin) {
+            // Selection consumes s_union. Retain resident probabilities for the victim scan.
+            s_tmp[e] = s_union[e];
+            if (!(s_union[e] >= min_prob) || vram_slot[idx] >= 0 || inflight_slot[idx] >= 0
+                || ram_slot[idx] < 0 || ram_inflight_slot[idx] >= 0
+                || slabs.copies[idx].reusable(
+                    idx, expert_rate_all[idx], dir_meta, step_clock + 1, slabs.generation,
+                    vram_owner, vram_slot_comp, vram_slot_needs_unpack, vram_slot_cookie,
+                    vram_pin_step, vram_last_use)) {
+                s_union[e] = -1.0f;
+            }
+            continue;
+        }
         int32_t r_inf = ram_inflight_slot[idx];
         if (r_inf >= 0 && slot_group_done(
                 comp, comp_slots_u32, ram_inflight_comp[idx],
@@ -3135,7 +3278,7 @@ __global__ void issue_prefetch_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_down_sync(0xffffffffu, best_v, off);
             int oi = __shfl_down_sync(0xffffffffu, best_i, off);
-            if (ov > best_v) { best_v = ov; best_i = oi; }
+            if (router.prefer(ov, oi, best_v, best_i)) { best_v = ov; best_i = oi; }
         }
         if (lane == 0) { s_red[warp] = best_v; s_red_idx[warp] = best_i; }
         __syncthreads();
@@ -3143,7 +3286,7 @@ __global__ void issue_prefetch_kernel(
             float gv = -1.0f;
             int gi = -1;
             for (int w = 0; w < 8; ++w) {
-                if (s_red[w] > gv) { gv = s_red[w]; gi = s_red_idx[w]; }
+                if (router.prefer(s_red[w], s_red_idx[w], gv, gi)) { gv = s_red[w]; gi = s_red_idx[w]; }
             }
             if (gi >= 0) {
                 s_top_ids[s_top_cnt] = gi;
@@ -3179,13 +3322,75 @@ __global__ void issue_prefetch_kernel(
 
     const uint64_t ring_cap = s_ring_cap;
 
+    if (slabs.begin) {
+        const int e = s_top_ids[0];
+        const int idx = target_layer * E + e;
+        const int rate = expert_rate_all[idx];
+        const int rs = ram_slot[idx];
+        if (rate < 0 || rate >= num_rates || ram_owner[rs] != e || ram_slot_comp[rs] >= 0) return;
+
+        // The concurrent wait can retire only slots pinned by this demand.
+        // Test the pin before reading any fields that retirement can change.
+        const auto history = eviction.relative_to(0);
+        const float heat = history.faded(idx);
+        // Saved eviction candidates refer to this layer's startup share.
+        // A forecast may replace one of them but must not move that share.
+        const auto* group = slabs.saved ? slabs.saved + target_layer * RateSlabs::max_rates + rate : nullptr;
+        const int first = group ? group->first : slabs.begin[rate];
+        const int end = group ? group->end : slabs.begin[rate + 1];
+        for (int i = first + tid; i < end; i += 256) {
+            const int s = slabs.slot_id[i];
+            slabs.keys[i] = UINT64_MAX;
+            if (vram_pin_step[s] >= step_clock || vram_slot_comp[s] >= 0 || vram_slot_needs_unpack[s]) continue;
+            const int old = slabs.owner_base[s];
+            if (old >= 0 && (vram_slot[old] != s || vram_owner[s] != old % E || inflight_slot[old] >= 0
+                             || ram_slot[old] < 0 || expert_rate_all[old] != rate
+                             || !router.can_replace(history.faded(old), heat))) continue;
+            const unsigned local = unsigned(old - target_layer * E);
+            const float probability = local < unsigned(E) ? s_tmp[local] : 0.0f;
+            slabs.keys[i] = limits.slab_key(history.score(old, vram_last_use[s]), i, probability);
+        }
+        __syncthreads();
+        slabs.select_range(rate, 1, first, end);
+        if (tid) return;
+        const auto victim = slabs.selected[rate * RateSlabs::batch];
+        const int s = victim.slot;
+        if (s < 0) return;
+        uint32_t cs;
+        uint64_t cookie;
+        uint8_t count;
+        if (!submit_expert_host_to_dev(
+                hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                s_tail, s_cached_head, dir_meta, atom_cfg, idx, rs, s, slab_bytes, PRIO_PREFETCH, epoch, false,
+                ram_slot_format, vram_slot_needs_unpack, cs, cookie, count,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) return;
+
+        if (victim.owner >= 0) {
+            vram_slot[victim.owner] = -1;
+            history.record_prefetch(victim.owner);
+        }
+        slabs.pending(target_layer) = slabs.owner_base[s] = idx;
+        slabs.generation[s] = cookie;
+        vram_owner[s] = e;
+        vram_last_use[s] = 1;
+        vram_pin_step[s] = step_clock + 1;
+        inflight_slot[idx] = s;
+        inflight_is_bypass[idx] = 0;
+        inflight_comp[idx] = vram_slot_comp[s] = ram_slot_comp[rs] = cs;
+        inflight_cookie[idx] = vram_slot_cookie[s] = ram_slot_cookie[rs] = cookie;
+        if (inflight_n_cmds) inflight_n_cmds[idx] = count;
+        if (vram_slot_n_cmds) vram_slot_n_cmds[s] = count;
+        if (ram_slot_n_cmds) ram_slot_n_cmds[rs] = count;
+        commit_ring_tail(hdr, ring_cap, s_tail);
+        return;
+    }
+
     const bool excl_d2h_mode = exclusive_ram && (bypass_cap >= 64)
         && (is_varrate_pool ? (s_vcap >= 4) : (s_vcap >= 8));
-    const int L_meta_ex = static_cast<int>(s_L);
+    const int L_meta_ex = sweep.layers;
     const bool var_rate_ex = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr
                               && vram_slot_byte_off != nullptr && ram_slot_byte_off != nullptr);
     const float promo_thr = (use_calibrated != 0) ? 0.48f : 1.40f;
-    const float direct_nv_thr = (use_calibrated != 0) ? 0.72f : 2.10f;
 
     if (use_bypass_prefetch) {
         // Exclusive 2-level bypass + direct persistent-VRAM promotion via clean-ring DEV_TO_HOST
@@ -3212,8 +3417,7 @@ __global__ void issue_prefetch_kernel(
                     }
                     if (!busy) {
                         int32_t own = vram_owner[s];
-                        int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
-                        sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                        sc = eviction.score(own, vram_last_use[s]);
                     }
                 }
                 s_slot_scores[i] = sc;
@@ -3363,6 +3567,7 @@ __global__ void issue_prefetch_kernel(
                                         inflight_is_bypass[old_idx] = 0;
                                         if (inflight_n_cmds != nullptr) inflight_n_cmds[old_idx] = 0;
                                     }
+                                    eviction.record_prefetch(old_e);
                                     admit_score[old_idx] = 0;
                                     vram_owner[vic_vram] = -1;
                                     vram_last_use[vic_vram] = 0;
@@ -3621,8 +3826,7 @@ __global__ void issue_prefetch_kernel(
                     if (varrate_disjoint) {
                         sc = UINT64_MAX;
                     } else {
-                        int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
-                        sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                        sc = eviction.score(own, vram_last_use[s]);
                     }
                 }
             }
@@ -3660,7 +3864,7 @@ __global__ void issue_prefetch_kernel(
     }
     __syncthreads();
 
-    const int L_meta = static_cast<int>(s_L);
+    const int L_meta = sweep.layers;
     const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr
                            && (do_nvme_to_ram ? (ram_slot_byte_off != nullptr) : (vram_slot_byte_off != nullptr)));
     // Parallel SMEM argmin + horizon-pinned staging + single batched ring commit (~3 us total!)
@@ -3720,15 +3924,11 @@ __global__ void issue_prefetch_kernel(
                 if (!staged) {
                     s_stop = 1;
                 } else {
-                    int32_t old_e = vram_owner[dst];
+                    const int old_e = VramCandidate{dst, target_layer * E}.replace(
+                        idx, vram_owner, vram_slot, inflight_slot, inflight_is_bypass, inflight_n_cmds);
                     if (old_e >= 0) {
-                        int old_idx = target_layer * E + old_e;
-                        if (vram_slot[old_idx] == dst) vram_slot[old_idx] = -1;
-                        if (inflight_slot[old_idx] == dst) {
-                            inflight_slot[old_idx] = -1;
-                            if (inflight_n_cmds != nullptr) inflight_n_cmds[old_idx] = 0;
-                        }
-                        admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
+                        eviction.record_prefetch(old_e);
+                        admit_score[target_layer * E + old_e] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                     }
                     if (rslot >= 0) {
                         ram_last_use[rslot] = step_clock + 3;
@@ -3739,7 +3939,6 @@ __global__ void issue_prefetch_kernel(
                     // Horizon-pinned cold-LRU: protected across the prefetch horizon (step_clock + 5)
                     // so later picks/layers NEVER cannibalize this prefetch before target_layer runs
                     // (supporting k_dma up to 3), while false positives expire immediately after (last_use = 1).
-                    vram_owner[dst] = best_e;
                     admit_score[idx] = ADMIT_THRESHOLD;
                     vram_pin_step[dst] = step_clock + static_cast<uint64_t>(pin_horizon > 0 ? pin_horizon : 5);
                     vram_last_use[dst] = 1;
@@ -3830,6 +4029,13 @@ __global__ void embed_reshaper_feat_kernel(
 }
 
 
+__global__ void activate_router_kernel(
+    const float* logits, const float* bias, float* scores, int elements, int experts, int mode
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < elements) scores[i] = router_score_activate(logits[i], bias[i % experts], mode);
+}
+
 void tiered_moe_direct_prefetch(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -3862,7 +4068,10 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    c10::optional<torch::Tensor> tok_surv
+    c10::optional<torch::Tensor> tok_surv,
+    int router_kind, double router_threshold, int router_top_k,
+    c10::optional<torch::Tensor> rate_slabs,
+    c10::optional<torch::Tensor> early_norm
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_direct_prefetch",
@@ -3889,14 +4098,66 @@ void tiered_moe_direct_prefetch(
     const int32_t* er_ptr = expert_rate_all.has_value() ? expert_rate_all->data_ptr<int32_t>() : nullptr;
     const int64_t* rb_ptr = rate_bytes.has_value() ? rate_bytes->data_ptr<int64_t>() : nullptr;
     const float* ts_ptr = (tok_surv.has_value() && tok_surv->numel() >= 8) ? tok_surv->data_ptr<float>() : nullptr;
-    int tok_grid = std::min(T_cap, 8);
+    const RouterPolicy router{router_kind, router_threshold, early_norm.has_value()};
+    const RateSlabs slabs = RateSlabs::bind(rate_slabs, vram_slot);
+    if (rate_slabs) {
+        TORCH_CHECK(((router_kind == 1 && tl_dma > 0) || (early_norm && router_kind == 0 && tl_dma >= 0))
+                    && router_threshold == 1.1 && nv_ptr && !tok_surv
+                    && history_stride(admit_score, vram_slot.numel()) && atoms_per_expert <= 1
+                    && vbo_ptr && rbo_ptr && er_ptr && rb_ptr && v_unpk_ptr && comp_expected_ptr
+                    && num_rates >= 1 && num_rates <= RateSlabs::max_rates && rate_bytes->numel() == num_rates
+                    && expert_rate_all->numel() == vram_slot.numel(),
+                    "cross-layer router prediction requires live rows, a calibrated gate and tracked single-extent slabs");
+    }
+    if (router_kind >= 0) {
+        TORCH_CHECK(router_kind <= 1 && T_cap >= 1 && T_cap <= 16 && E <= 1024 &&
+                    router_top_k > 0 && router_top_k < E && tl_dma >= 0 &&
+                    (tl_dma + 1) * E <= vram_slot.numel() && tl_nvme < 0 &&
+                    h_in.is_contiguous() && w_router_dma.is_contiguous() &&
+                    bias_dma && bias_dma->is_contiguous() && bias_dma->numel() == E &&
+                    H == (router_kind == 0 && !early_norm ? E : w_router_dma.size(1)) &&
+                    logits_scratch.numel() >= 17 * E, "invalid calibrated router inputs");
+        m_dma = router.budget();
+    }
+    int tok_grid = router_kind >= 0 ? T_cap : std::min(T_cap, 8);
     int score_blocks = (E + 7) / 8;
     const bool do_dma = (tl_dma >= 0 && m_dma > 0);
     const bool do_nvme = (tl_nvme >= 0 && m_nvme > 0 && w_router_nvme.has_value());
     float* lg_dma_ptr = logits_scratch.data_ptr<float>();
     float* lg_nvme_ptr = lg_dma_ptr + static_cast<size_t>(8) * E;
 
-    if (do_dma || do_nvme) {
+#ifndef FLARE_MOE_FIRST_DEMAND
+    forecast::Gate gate{};
+    const bool combine = early_norm && router_kind == 1 && do_dma && logits_scratch.numel() > 17 * E;
+#endif
+    if (early_norm) {
+        TORCH_CHECK(rate_slabs && router_kind >= 0 && router_top_k == 6 && h_in.device() == dir_meta.device(),
+                    "early router requires a top-six gate on shared slots");
+#ifndef FLARE_MOE_FIRST_DEMAND
+        if (combine) {
+            gate = forecast::checked_gate(h_in, *early_norm, w_router_dma, *bias_dma, *num_valid_tokens, logits_scratch);
+            // The two forecasts share a stream. Reset in the captured graph so
+            // repeated executions and arbitrary warm-up values are both safe.
+            C10_CUDA_CHECK(cudaMemsetAsync(lg_dma_ptr + 17 * E, 0, sizeof(float), stream));
+        } else {
+            early_router_scores(h_in, *early_norm, w_router_dma, *bias_dma, *num_valid_tokens, logits_scratch);
+        }
+#else
+        early_router_scores(h_in, *early_norm, w_router_dma, *bias_dma, *num_valid_tokens, logits_scratch);
+#endif
+    } else if (router_kind == 0) {
+        activate_router_kernel<<<(T_cap * E + 255) / 256, 256, 0, stream>>>(
+            h_in.data_ptr<float>(), bias_dma->data_ptr<float>(), lg_dma_ptr, T_cap * E, E, is_sigmoid);
+    } else if (router_kind == 1) {
+        dim3 grid(score_blocks, 1, (T_cap + 7) / 8);
+        score_horizons_dual_kernel<__nv_bfloat16, __nv_bfloat16, 8, true><<<grid, 256, 0, stream>>>(
+            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+            reinterpret_cast<const __nv_bfloat16*>(h_in.data_ptr<at::BFloat16>()),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nv_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(w_router_dma.data_ptr<at::BFloat16>()),
+            bias_dma->data_ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            lg_dma_ptr, nullptr, T_cap, H, E, 0, is_sigmoid, 0, 1.0f, 1.0f);
+    } else if (do_dma || do_nvme) {
         dim3 grid_s(score_blocks, do_nvme ? 2 : 1, 1);
         const bool router_i8 = (w_router_dma.scalar_type() == at::kChar);
         if (router_i8) {
@@ -3934,14 +4195,19 @@ void tiered_moe_direct_prefetch(
         }
     }
     if (do_dma) {
+#ifndef FLARE_MOE_FIRST_DEMAND
+        auto issue = combine ? issue_prefetch_kernel<true> : issue_prefetch_kernel<false>;
+        issue<<<combine ? score_blocks : 1, 256, 0, stream>>>(
+#else
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
+#endif
             control.data_ptr<uint8_t>(), reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
             dir_meta.data_ptr<int64_t>(), vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
             inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
             inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
             ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
             reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-            admit_score.data_ptr<int32_t>(),
+            admit_score.data_ptr<int32_t>(), history_stride(admit_score, vram_slot.numel()),
             vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
             reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
@@ -3950,8 +4216,13 @@ void tiered_moe_direct_prefetch(
             v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
-            0.0f, 0.0f, 0, 0, 5, atom_cfg,
-            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr);
+            0.0f, 0.0f, rate_slabs ? 2 : int(router_kind >= 0), router_top_k, 5, atom_cfg,
+            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr,
+#ifndef FLARE_MOE_FIRST_DEMAND
+            router, router_kind >= 0 ? lg_dma_ptr + 16 * E : nullptr, slabs, gate);
+#else
+            router, router_kind >= 0 ? lg_dma_ptr + 16 * E : nullptr, slabs);
+#endif
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
@@ -3961,7 +4232,7 @@ void tiered_moe_direct_prefetch(
             inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
             ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
             reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-            admit_score.data_ptr<int32_t>(),
+            admit_score.data_ptr<int32_t>(), history_stride(admit_score, vram_slot.numel()),
             vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
             reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
@@ -3984,16 +4255,17 @@ void tiered_moe_set_tok_surv(
     auto stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(tok_surv_out.numel() >= 8 && tok_surv_out.scalar_type() == at::kFloat,
                 "tiered_moe_set_tok_surv expects float32[>=8] output buffer");
+    const int capacity = tok_surv_out.numel() >= 16 ? 16 : 8;
     const float* in_ptr = nullptr;
     int in_len = 0;
     if (tok_surv_in.has_value()) {
         TORCH_CHECK(tok_surv_in->scalar_type() == at::kFloat && tok_surv_in->is_contiguous(),
                     "tiered_moe_set_tok_surv expects contiguous float32 input");
         in_ptr = tok_surv_in->data_ptr<float>();
-        in_len = std::min(static_cast<int>(tok_surv_in->numel()), 8);
+        in_len = std::min(static_cast<int>(tok_surv_in->numel()), capacity);
     }
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
-    set_tok_surv_kernel<<<1, 8, 0, stream>>>(
+    set_tok_surv_kernel<<<1, capacity, 0, stream>>>(
         dir_meta.data_ptr<int64_t>(),
         tok_surv_out.data_ptr<float>(),
         in_ptr,
@@ -4042,9 +4314,10 @@ void tiered_moe_shadow_init_ctx(
     TORCH_CHECK(ctx_fc1_b.numel() == R_ctx, "shadow_init_ctx ctx_fc1_b size mismatch");
     TORCH_CHECK(ctx_fc2_w.size(1) == R_ctx && ctx_fc2_b.numel() == D, "shadow_init_ctx ctx_fc2 shape mismatch");
     TORCH_CHECK(da_nw.numel() == D, "shadow_init_ctx da_nw size mismatch");
-    TORCH_CHECK(shadow_state.numel() >= static_cast<int64_t>(8 * D), "shadow_state too small");
-    TORCH_CHECK(shadow_kv_cache.numel() >= static_cast<int64_t>(2 * 8 * D_attn), "shadow_kv_cache too small");
-    TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(8 * R_ctx + 8 * D), "logits_scratch too small");
+    const PredictionRows rows(T_cap, shadow_state.dim() == 2 && shadow_state.size(0) == 16);
+    const auto kv_stride = rows.bank_stride(shadow_kv_cache, 1, D_attn);
+    TORCH_CHECK(shadow_state.numel() >= rows.capacity * D, "shadow_state too small");
+    TORCH_CHECK(logits_scratch.numel() >= 8 * R_ctx + 8 * D + (rows.count > 8), "logits_scratch too small");
     if (ctx_h0_gate.has_value()) {
         TORCH_CHECK(ctx_h0_gate->numel() == D, "shadow_init_ctx ctx_h0_gate size mismatch");
     }
@@ -4052,25 +4325,35 @@ void tiered_moe_shadow_init_ctx(
         TORCH_CHECK(ctx_h0_null->numel() == D, "shadow_init_ctx ctx_h0_null size mismatch");
     }
 
-    const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
+    const int32_t* valid = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
     auto bf16 = [](const torch::Tensor& t) -> const __nv_bfloat16* {
         return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>());
     };
 
     if (ctx_in.has_value()) {
-        TORCH_CHECK(ctx_in->dim() == 2 && ctx_in->size(1) == H && ctx_in->is_contiguous()
+        TORCH_CHECK(ctx_in->dim() == 2 && ctx_in->size(0) >= rows.count && ctx_in->size(1) == H && ctx_in->is_contiguous()
                         && ctx_in->scalar_type() == at::kBFloat16,
                     "shadow_init_ctx ctx_in must be contiguous BF16 [T, H]");
-        int tok_grid = std::min(static_cast<int>(ctx_in->size(0)), 8);
-        if (tok_grid <= 0) return;
+    }
+    for (int first = 0; first < rows.count; first += 8) {
+        const int tok_grid = std::min(rows.count - first, 8);
+        const auto* nv_ptr = prediction_tile_valid(valid, first, logits_scratch, stream);
+        if (!ctx_in.has_value()) {
+            if (ctx_mode == 1 && ctx_h0_null.has_value()) {
+                shadow_init_h0_null_kernel<<<(D + 255) / 256, 256, 0, stream>>>(
+                    control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+                    nv_ptr, bf16(*ctx_h0_null), shadow_state.data_ptr<float>() + first * D, tok_grid, D);
+            }
+            continue;
+        }
         float* a_buf = logits_scratch.data_ptr<float>();
         float* s_ctx_buf = a_buf + static_cast<size_t>(8) * R_ctx;
-        float* s_ptr = shadow_state.data_ptr<float>();
-        float* kv_ptr = shadow_kv_cache.data_ptr<float>();
+        float* s_ptr = shadow_state.data_ptr<float>() + first * D;
+        float* kv_ptr = shadow_kv_cache.data_ptr<float>() + (first / 8) * kv_stride;
 
         shadow_ctx_lo_kernel<<<(R_ctx + 7) / 8, 256, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            bf16(*ctx_in), nv_ptr, bf16(ctx_norm_w), bf16(ctx_fc1_w), bf16(ctx_fc1_b),
+            bf16(*ctx_in) + first * H, nv_ptr, bf16(ctx_norm_w), bf16(ctx_fc1_w), bf16(ctx_fc1_b),
             a_buf, tok_grid, H, R_ctx);
 
         shadow_ctx_hi_kernel<<<(D + 7) / 8, 256, 0, stream>>>(
@@ -4109,12 +4392,6 @@ void tiered_moe_shadow_init_ctx(
                 launch_slot0_kv.template operator()<__nv_bfloat16, 8>(bf16(da_kvw));
             }
         }
-    } else if (ctx_mode == 1 && ctx_h0_null.has_value()) {
-        int tok_grid = std::min(T_cap, 8);
-        if (tok_grid <= 0) return;
-        shadow_init_h0_null_kernel<<<(D + 255) / 256, 256, 0, stream>>>(
-            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            nv_ptr, bf16(*ctx_h0_null), shadow_state.data_ptr<float>(), tok_grid, D);
     }
 }
 
@@ -4163,7 +4440,8 @@ void tiered_moe_predict_shadow_recur_and_issue(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    c10::optional<torch::Tensor> tok_surv
+    c10::optional<torch::Tensor> tok_surv,
+    c10::optional<torch::Tensor> rate_slabs
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_predict_shadow_recur_and_issue",
@@ -4211,10 +4489,15 @@ void tiered_moe_predict_shadow_recur_and_issue(
                 "shadow_recur kv_slot must be in [0, ", MAX_DEPTH_SLOTS, "), got ", kv_slot);
     TORCH_CHECK(start_slot >= 0 && start_slot <= kv_slot,
                 "shadow_recur start_slot must be in [0, kv_slot], got start_slot=", start_slot, " kv_slot=", kv_slot);
-    TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(2 * 8 * E + 4 * 8 * D + 2 * 8 * 512), "logits_scratch too small");
-    TORCH_CHECK(feat_scratch.numel() >= static_cast<int64_t>(2 * 8 * D), "feat_scratch too small");
-    TORCH_CHECK(shadow_state.numel() >= static_cast<int64_t>(8 * D), "shadow_state too small");
-    TORCH_CHECK(shadow_kv_cache.numel() >= static_cast<int64_t>((kv_slot + 1) * 2 * 8 * D_attn), "shadow_kv_cache too small");
+    const PredictionRows rows(T_cap, shadow_state.dim() == 2 && shadow_state.size(0) == 16);
+    const auto kv_stride = rows.bank_stride(shadow_kv_cache, kv_slot + 1, D_attn);
+    TORCH_CHECK(logits_scratch.numel() >= 2 * rows.capacity * E + 4 * 8 * D + 2 * 8 * 512 + (rows.count > 8),
+                "logits_scratch too small");
+    TORCH_CHECK(feat_scratch.numel() >= 2 * 8 * D, "feat_scratch too small");
+    TORCH_CHECK(shadow_state.numel() >= rows.capacity * D, "shadow_state too small");
+    TORCH_CHECK(route_ids.numel() >= rows.count * top_k && route_weights.numel() >= rows.count * top_k,
+                "shadow_recur needs one set of routes per row");
+    TORCH_CHECK(!tok_surv.has_value() || tok_surv->numel() >= rows.count, "tok_surv too small");
 
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
     const int64_t* vbo_ptr = vram_slot_byte_off.has_value() ? vram_slot_byte_off->data_ptr<int64_t>() : nullptr;
@@ -4222,21 +4505,29 @@ void tiered_moe_predict_shadow_recur_and_issue(
     const int32_t* er_ptr = expert_rate_all.has_value() ? expert_rate_all->data_ptr<int32_t>() : nullptr;
     const int64_t* rb_ptr = rate_bytes.has_value() ? rate_bytes->data_ptr<int64_t>() : nullptr;
     const float* ts_ptr = (tok_surv.has_value() && tok_surv->numel() >= 8) ? tok_surv->data_ptr<float>() : nullptr;
-    int tok_grid = std::min(T_cap, 8);
     int d_blocks = (D + 3) / 4;
     int lo_blocks = std::max(R_in, E_dim);
     int qkv_blocks = (D_attn + 1) / 2;
 
+    const RateSlabs slabs = RateSlabs::bind(rate_slabs, vram_slot);
+    if (rate_slabs) {
+        TORCH_CHECK(use_calibrated == 2 && tl_dma == layer + 1 && (tl_dma + 1) * E <= vram_slot.numel()
+                    && history_stride(admit_score, vram_slot.numel()) && atoms_per_expert <= 1
+                    && vbo_ptr && rbo_ptr && er_ptr && rb_ptr && v_unpk_ptr && comp_expected_ptr
+                    && num_rates >= 1 && num_rates <= RateSlabs::max_rates && rate_bytes->numel() == num_rates
+                    && expert_rate_all->numel() == vram_slot.numel(),
+                    "cross-layer prediction requires a calibrated near head and tracked single-extent slabs");
+    }
     const bool do_dma = (tl_dma >= 0 && m_dma > 0);
-    const bool do_nvme = (
+    const bool do_nvme = !rate_slabs && (
         tl_nvme >= 0 && m_nvme > 0
         && w_router_nvme.has_value() && q_nvme_w.has_value()
         && nv_film_g.has_value() && nv_film_b.has_value()
     );
 
-    float* lg_dma_ptr = logits_scratch.data_ptr<float>();
-    float* lg_nvme_ptr = lg_dma_ptr + static_cast<size_t>(8) * E;
-    float* u_buf = lg_dma_ptr + static_cast<size_t>(2 * 8) * E;
+    float* dma_scores = logits_scratch.data_ptr<float>();
+    float* nvme_scores = dma_scores + rows.capacity * E;
+    float* u_buf = nvme_scores + rows.capacity * E;
     float* z_buf = u_buf + static_cast<size_t>(8) * D;
     float* rsn_buf = z_buf + static_cast<size_t>(8) * D;
     float* un_buf = rsn_buf + static_cast<size_t>(8) * D;
@@ -4246,8 +4537,6 @@ void tiered_moe_predict_shadow_recur_and_issue(
     float* q_buf = aux_lo;
     float* attn_out = aux_lo + static_cast<size_t>(8) * 512;
 
-    float* s_ptr = shadow_state.data_ptr<float>();
-    float* kv_ptr = shadow_kv_cache.data_ptr<float>();
     __nv_bfloat16* feat_dma = reinterpret_cast<__nv_bfloat16*>(feat_scratch.data_ptr<at::BFloat16>());
     __nv_bfloat16* feat_nvme = feat_dma + static_cast<size_t>(8) * D;
 
@@ -4261,7 +4550,9 @@ void tiered_moe_predict_shadow_recur_and_issue(
     const bool do_gru = (layer > 0) || (run_l0_gru != 0);
     const bool do_l0_add = (layer == 0) && !do_gru && (l0_add_ctx != 0);
 
-    auto run_step6_scalar = [&]<int MAX_T>() {
+    auto run_step6_scalar = [&]<int MAX_T>(const PredictionTile& tile) {
+        const int tok_grid = tile.count;
+        const int32_t* nv_ptr = tile.valid;
         int score_blocks = (E + 7) / 8;
         if (!(do_dma || do_nvme)) return;
         const size_t hq_bytes = static_cast<size_t>(tok_grid) * H;
@@ -4283,7 +4574,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
             hsc_s6 = reinterpret_cast<float*>(base_p); base_p += sc_al;
             quantize_bf16_rows_i8_kernel<<<tok_grid, 256, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                bf16(h_in), nv_ptr, hq_s6, hsc_s6, tok_grid, H);
+                tile.hidden, nv_ptr, hq_s6, hsc_s6, tok_grid, H);
             if (pred_i8) {
                 fdq = reinterpret_cast<int8_t*>(base_p); base_p += fq_al;
                 fdsc = reinterpret_cast<float*>(base_p); base_p += sc_al;
@@ -4317,7 +4608,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
         auto launch_score = [&]<typename WRouter, typename WPred>(auto rptr, auto pptr) {
             score_horizons_dual_kernel<WRouter, WPred, MAX_T><<<grid_s, 256, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                bf16(h_in), hq_s6, hsc_s6,
+                tile.hidden, hq_s6, hsc_s6,
                 feat_dma, do_nvme ? feat_nvme : nullptr,
                 fdq, fdsc, fnq, fnsc, nv_ptr,
                 rptr(w_router_dma),
@@ -4327,7 +4618,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
                 bias_nvme.has_value() ? bias_nvme->data_ptr<float>() : nullptr,
                 do_nvme ? pptr(*q_nvme_w) : nullptr,
                 (do_nvme && q_nvme_b.has_value()) ? bf16(*q_nvme_b) : nullptr,
-                lg_dma_ptr, do_nvme ? lg_nvme_ptr : nullptr,
+                tile.near_scores, do_nvme ? tile.far_scores : nullptr,
                 tok_grid, H, E, D, is_sigmoid, do_nvme ? tl_nvme : 0,
                 static_cast<float>(gamma_dma), static_cast<float>(gamma_nvme));
         };
@@ -4342,7 +4633,9 @@ void tiered_moe_predict_shadow_recur_and_issue(
         }
     };
 
-    auto run_all = [&]<int MAX_T>() {
+    auto run_all = [&]<int MAX_T>(const PredictionTile& tile) {
+        const int tok_grid = tile.count;
+        const int32_t* nv_ptr = tile.valid;
         // Scratch regions available for temporary int8 quantized h_in/feat_dma/feat_nvme:
         // Step 1 uses z_buf..aux_lo (3*8*D + 2*8*512 floats) which are free until GRU step 2;
         // Step 6 uses u_buf..aux_lo (4*8*D + 2*8*512 floats) which are dead once feat_dma/nvme are written.
@@ -4357,22 +4650,22 @@ void tiered_moe_predict_shadow_recur_and_issue(
                 if (can_hq_step1) {
                     quantize_bf16_rows_i8_kernel<<<tok_grid, 256, 0, stream>>>(
                         control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                        bf16(h_in), nv_ptr, hq_s1, hsc_s1, tok_grid, H);
+                        tile.hidden, nv_ptr, hq_s1, hsc_s1, tok_grid, H);
                 }
             }
             // 1. Input encoding: a = lora_A(h), e = sum_k w_k e_emb[ids_k], u = inv_s*shared_pin(h) + lora_B(a) + e_up(e) + b
             shadow_encode_lo_kernel<WType, MAX_T><<<lo_blocks, 32, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                bf16(h_in), hq_s1, hsc_s1,
-                route_ids.data_ptr<int32_t>(), route_weights.data_ptr<float>(), nv_ptr,
+                tile.hidden, hq_s1, hsc_s1,
+                tile.ids, tile.weights, nv_ptr,
                 wptr(lora_a), wptr(e_emb), a_buf, e_buf,
                 tok_grid, H, E, top_k, R_in, E_dim);
 
             shadow_encode_hi_kernel<WType, MAX_T><<<d_blocks, 128, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                bf16(h_in), hq_s1, hsc_s1, a_buf, e_buf, nv_ptr,
+                tile.hidden, hq_s1, hsc_s1, a_buf, e_buf, nv_ptr,
                 wptr(shared_w[0]), wptr(lora_b), wptr(shared_w[1]), bf16(p_in_b),
-                do_gru ? u_buf : s_ptr,
+                do_gru ? u_buf : tile.state,
                 tok_grid, H, D, R_in, E_dim, static_cast<float>(inv_h_scale),
                 do_l0_add ? 1 : 0);
 
@@ -4380,7 +4673,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
             if (do_gru) {
                 shadow_gru_norm_gate_kernel<WType, MAX_T><<<d_blocks, 128, 0, stream>>>(
                     control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                    s_ptr, u_buf, nv_ptr,
+                    tile.state, u_buf, nv_ptr,
                     bf16(shared_w[2]), bf16(shared_w[3]),
                     wptr(shared_w[4]), bf16(shared_w[5]),
                     wptr(shared_w[6]), bf16(shared_w[7]),
@@ -4388,23 +4681,23 @@ void tiered_moe_predict_shadow_recur_and_issue(
 
                 shadow_gru_cand_kernel<WType, MAX_T><<<d_blocks, 128, 0, stream>>>(
                     control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                    s_ptr, z_buf, rsn_buf, un_buf, nv_ptr,
+                    tile.state, z_buf, rsn_buf, un_buf, nv_ptr,
                     wptr(shared_w[8]), bf16(shared_w[9]), tok_grid, D);
             }
 
             // 3. Depth-axis 4-head causal self-attention over [start_slot .. kv_slot]
             shadow_depth_attn_qkv_kernel<WType, MAX_T><<<qkv_blocks, 64, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                s_ptr, nv_ptr, bf16(shared_w[10]), wptr(shared_w[11]), wptr(shared_w[12]),
-                q_buf, kv_ptr, kv_slot, tok_grid, D, D_attn);
+                tile.state, nv_ptr, bf16(shared_w[10]), wptr(shared_w[11]), wptr(shared_w[12]),
+                q_buf, tile.kv, kv_slot, tok_grid, D, D_attn);
 
             shadow_depth_attn_sdpa_kernel<<<dim3(4, tok_grid, 1), 32, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                q_buf, kv_ptr, nv_ptr, attn_out, kv_slot, start_slot, tok_grid, D_attn);
+                q_buf, tile.kv, nv_ptr, attn_out, kv_slot, start_slot, tok_grid, D_attn);
 
             shadow_depth_attn_out_kernel<WType, MAX_T><<<d_blocks, 128, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                s_ptr, attn_out, nv_ptr, wptr(shared_w[13]), u_buf, tok_grid, D, D_attn);
+                tile.state, attn_out, nv_ptr, wptr(shared_w[13]), u_buf, tok_grid, D, D_attn);
 
             // 4. Shared 4-block FiLM-modulated SwiGLU trunk (u_buf updated in-place; block 3 also writes feat_dma BF16)
             const __nv_bfloat16* fg_base = bf16(film_g);
@@ -4452,31 +4745,21 @@ void tiered_moe_predict_shadow_recur_and_issue(
         }
 
         // 6. Dual-horizon folded Q_eff scoring + row-relative top-k margin calibrated prefetch issue
-        run_step6_scalar.template operator()<MAX_T>();
+        run_step6_scalar.template operator()<MAX_T>(tile);
     };
 
-    // Fast SM80+/SM120 Tensor Core (mma.sync.m16n8k32) INT8 path: constant-time across T = 1..8!
-    const size_t hq_bytes_mma = static_cast<size_t>(tok_grid) * H;
-    const size_t step1_avail_mma = static_cast<size_t>(3 * 8 * D) * sizeof(float);
-    const size_t step6_avail_mma = static_cast<size_t>(4 * 8 * D + 2 * 8 * 512) * sizeof(float);
-    const size_t hq_al_mma = (hq_bytes_mma + 15) & ~size_t{15};
-    const size_t fq_al_mma = (static_cast<size_t>(tok_grid) * D + 15) & ~size_t{15};
-    const bool use_mma_trunk_i8 = pred_i8 && (tok_grid >= 2)
-        && (H % 32 == 0) && (D % 32 == 0) && (R_in % 32 == 0) && (E_dim % 32 == 0)
-        && (step1_avail_mma >= hq_al_mma + 64);
-    const bool use_mma_score_i8 = use_mma_trunk_i8 && router_i8 && (E % 16 == 0)
-        && (step6_avail_mma >= hq_al_mma + 32 + 2 * (fq_al_mma + 32));
-
-    if (use_mma_trunk_i8) {
+    auto run_mma = [&](const PredictionTile& tile, size_t hq_al_mma, size_t fq_al_mma, bool use_mma_score_i8) {
+        const int tok_grid = tile.count;
+        const int32_t* nv_ptr = tile.valid;
         int8_t* hq_s1 = reinterpret_cast<int8_t*>(z_buf);
         float* hsc_s1 = reinterpret_cast<float*>(hq_s1 + hq_al_mma);
         quantize_bf16_rows_i8_kernel<<<tok_grid, 256, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            bf16(h_in), nv_ptr, hq_s1, hsc_s1, tok_grid, H);
+            tile.hidden, nv_ptr, hq_s1, hsc_s1, tok_grid, H);
 
         shadow_encode_lo_mma_i8_kernel<<<(std::max(R_in, E_dim) + 15) / 16, 256, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            hq_s1, hsc_s1, route_ids.data_ptr<int32_t>(), route_weights.data_ptr<float>(), nv_ptr,
+            hq_s1, hsc_s1, tile.ids, tile.weights, nv_ptr,
             i8(lora_a), i8(e_emb), a_buf, e_buf,
             tok_grid, H, E, top_k, R_in, E_dim);
 
@@ -4485,14 +4768,14 @@ void tiered_moe_predict_shadow_recur_and_issue(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
             hq_s1, hsc_s1, a_buf, e_buf, nv_ptr,
             i8(shared_w[0]), i8(lora_b), i8(shared_w[1]), bf16(p_in_b),
-            do_gru ? u_buf : s_ptr,
+            do_gru ? u_buf : tile.state,
             tok_grid, H, D, R_in, E_dim, static_cast<float>(inv_h_scale),
             do_l0_add ? 1 : 0);
 
         if (do_gru) {
             shadow_gru_norm_gate_mma_i8_kernel<<<d16, 256, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                s_ptr, u_buf, nv_ptr,
+                tile.state, u_buf, nv_ptr,
                 bf16(shared_w[2]), bf16(shared_w[3]),
                 i8(shared_w[4]), bf16(shared_w[5]),
                 i8(shared_w[6]), bf16(shared_w[7]),
@@ -4500,22 +4783,22 @@ void tiered_moe_predict_shadow_recur_and_issue(
 
             shadow_gru_cand_mma_i8_kernel<<<d16, 256, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                s_ptr, z_buf, rsn_buf, un_buf, nv_ptr,
+                tile.state, z_buf, rsn_buf, un_buf, nv_ptr,
                 i8(shared_w[8]), bf16(shared_w[9]), tok_grid, D);
         }
 
         shadow_depth_attn_qkv_mma_i8_kernel<<<dim3((D_attn + 15) / 16, 3, 1), 128, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            s_ptr, nv_ptr, bf16(shared_w[10]), i8(shared_w[11]), i8(shared_w[12]),
-            q_buf, kv_ptr, kv_slot, tok_grid, D, D_attn);
+            tile.state, nv_ptr, bf16(shared_w[10]), i8(shared_w[11]), i8(shared_w[12]),
+            q_buf, tile.kv, kv_slot, tok_grid, D, D_attn);
 
         shadow_depth_attn_sdpa_kernel<<<dim3(4, tok_grid, 1), 32, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            q_buf, kv_ptr, nv_ptr, attn_out, kv_slot, start_slot, tok_grid, D_attn);
+            q_buf, tile.kv, nv_ptr, attn_out, kv_slot, start_slot, tok_grid, D_attn);
 
         shadow_depth_attn_out_mma_i8_kernel<<<d16, 128, 0, stream>>>(
             control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            s_ptr, attn_out, nv_ptr, i8(shared_w[13]), u_buf, tok_grid, D, D_attn);
+            tile.state, attn_out, nv_ptr, i8(shared_w[13]), u_buf, tok_grid, D, D_attn);
 
         const __nv_bfloat16* fg_base = bf16(film_g);
         const __nv_bfloat16* fb_base = bf16(film_b);
@@ -4565,7 +4848,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
 
                 quantize_bf16_rows_i8_kernel<<<tok_grid, 256, 0, stream>>>(
                     control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-                    bf16(h_in), nv_ptr, hq_s6, hsc_s6, tok_grid, H);
+                    tile.hidden, nv_ptr, hq_s6, hsc_s6, tok_grid, H);
                 quantize_bf16_rows_i8_kernel<<<tok_grid, 256, 0, stream>>>(
                     control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
                     feat_dma, nv_ptr, fdq, fdsc, tok_grid, D);
@@ -4584,24 +4867,54 @@ void tiered_moe_predict_shadow_recur_and_issue(
                     bias_nvme.has_value() ? bias_nvme->data_ptr<float>() : nullptr,
                     do_nvme ? i8(*q_nvme_w) : nullptr,
                     (do_nvme && q_nvme_b.has_value()) ? bf16(*q_nvme_b) : nullptr,
-                    lg_dma_ptr, do_nvme ? lg_nvme_ptr : nullptr,
+                    tile.near_scores, do_nvme ? tile.far_scores : nullptr,
                     tok_grid, H, E, D, is_sigmoid, do_nvme ? tl_nvme : 0,
                     static_cast<float>(gamma_dma), static_cast<float>(gamma_nvme));
             } else if (tok_grid <= 2) {
-                run_step6_scalar.template operator()<2>();
+                run_step6_scalar.template operator()<2>(tile);
             } else if (tok_grid <= 4) {
-                run_step6_scalar.template operator()<4>();
+                run_step6_scalar.template operator()<4>(tile);
             } else {
-                run_step6_scalar.template operator()<8>();
+                run_step6_scalar.template operator()<8>(tile);
             }
         }
-    } else if (tok_grid <= 2) {
-        run_all.template operator()<2>();
-    } else if (tok_grid <= 4) {
-        run_all.template operator()<4>();
-    } else {
-        run_all.template operator()<8>();
+    };
+
+    // Keep the eight-row scalar and tensor core kernels. Score each tile on this
+    // stream, then issue once per horizon so all valid rows share a single budget.
+    for (int first = 0; first < rows.count; first += 8) {
+        const int tok_grid = std::min(rows.count - first, 8);
+        const PredictionTile tile{
+            tok_grid, prediction_tile_valid(nv_ptr, first, logits_scratch, stream),
+            bf16(h_in) + first * H,
+            route_ids.data_ptr<int32_t>() + first * top_k, route_weights.data_ptr<float>() + first * top_k,
+            shadow_state.data_ptr<float>() + first * D, shadow_kv_cache.data_ptr<float>() + (first / 8) * kv_stride,
+            dma_scores + first * E, nvme_scores + first * E,
+        };
+
+        // A short final tile may need scalar scoring even when the first uses INT8 MMA.
+        const size_t hq_bytes_mma = static_cast<size_t>(tok_grid) * H;
+        const size_t step1_avail_mma = static_cast<size_t>(3 * 8 * D) * sizeof(float);
+        const size_t step6_avail_mma = static_cast<size_t>(4 * 8 * D + 2 * 8 * 512) * sizeof(float);
+        const size_t hq_al_mma = (hq_bytes_mma + 15) & ~size_t{15};
+        const size_t fq_al_mma = (static_cast<size_t>(tok_grid) * D + 15) & ~size_t{15};
+        const bool use_mma_trunk_i8 = pred_i8 && (tok_grid >= 2)
+            && (H % 32 == 0) && (D % 32 == 0) && (R_in % 32 == 0) && (E_dim % 32 == 0)
+            && (step1_avail_mma >= hq_al_mma + 64);
+        const bool use_mma_score_i8 = use_mma_trunk_i8 && router_i8 && (E % 16 == 0)
+            && (step6_avail_mma >= hq_al_mma + 32 + 2 * (fq_al_mma + 32));
+
+        if (use_mma_trunk_i8) {
+            run_mma(tile, hq_al_mma, fq_al_mma, use_mma_score_i8);
+        } else if (tok_grid <= 2) {
+            run_all.template operator()<2>(tile);
+        } else if (tok_grid <= 4) {
+            run_all.template operator()<4>(tile);
+        } else {
+            run_all.template operator()<8>(tile);
+        }
     }
+
     const int dma_pin = std::max(3, (tl_dma - layer) + 2);
     const int far_pin = std::max(5, (tl_nvme - layer) + 2);
     if (do_dma) {
@@ -4612,18 +4925,18 @@ void tiered_moe_predict_shadow_recur_and_issue(
             inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
             ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
             reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-            admit_score.data_ptr<int32_t>(),
+            admit_score.data_ptr<int32_t>(), history_stride(admit_score, vram_slot.numel()),
             vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
             reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
             v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
-            lg_dma_ptr, nv_ptr,
-            tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
+            dma_scores, nv_ptr,
+            tl_dma, E, rows.count, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha_dma), static_cast<float>(cal_beta_dma), use_calibrated,
             top_k_margin, dma_pin, atom_cfg,
-            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr);
+            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr, {-1, 0.0}, nullptr, slabs);
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
@@ -4633,15 +4946,15 @@ void tiered_moe_predict_shadow_recur_and_issue(
             inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
             ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
             reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-            admit_score.data_ptr<int32_t>(),
+            admit_score.data_ptr<int32_t>(), history_stride(admit_score, vram_slot.numel()),
             vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
             reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
             v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
-            lg_nvme_ptr, nv_ptr,
-            tl_nvme, E, tok_grid, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
+            nvme_scores, nv_ptr,
+            tl_nvme, E, rows.count, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha_nvme), static_cast<float>(cal_beta_nvme), use_calibrated,
             top_k_margin, far_pin, atom_cfg,
             vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr);
@@ -4695,15 +5008,18 @@ void tiered_moe_embed_prefetch(
     uint8_t* r_fmt_ptr = ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
     uint8_t* v_unpk_ptr = vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
     auto stream = c10::cuda::getCurrentCUDAStream();
-    int T_cap = std::min(static_cast<int>(emb_in.size(0)), 8);
+    const PredictionRows rows(static_cast<int>(emb_in.size(0)),
+                              feat_scratch.dim() == 3 && feat_scratch.size(1) == 16);
+    const int T_cap = rows.count;
+    TORCH_CHECK(!tok_surv.has_value() || tok_surv->numel() >= T_cap, "tok_surv too small");
     int H = static_cast<int>(emb_in.size(1));
     int R = static_cast<int>(fc1_w.size(0));
     int E = static_cast<int>(w_router_tgt.size(0));
     TORCH_CHECK(H > 0 && (H % 8) == 0, "embed_prefetch H must be a positive multiple of 8, got ", H);
     TORCH_CHECK(R > 0 && (R % 8) == 0, "embed_prefetch R must be a positive multiple of 8, got ", R);
     TORCH_CHECK(E > 0 && E <= SMEM_CAP, "embed_prefetch E must be in [1, ", SMEM_CAP, "], got ", E);
-    TORCH_CHECK(feat_scratch.numel() >= static_cast<int64_t>(8 * R), "feat_scratch too small");
-    TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(8 * E), "logits_scratch too small");
+    TORCH_CHECK(feat_scratch.numel() >= static_cast<int64_t>(rows.capacity * R), "feat_scratch too small");
+    TORCH_CHECK(logits_scratch.numel() >= static_cast<int64_t>(rows.capacity * E), "logits_scratch too small");
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
     const int64_t* vbo_ptr = vram_slot_byte_off.has_value() ? vram_slot_byte_off->data_ptr<int64_t>() : nullptr;
     const int64_t* rbo_ptr = ram_slot_byte_off.has_value() ? ram_slot_byte_off->data_ptr<int64_t>() : nullptr;
@@ -4736,42 +5052,34 @@ void tiered_moe_embed_prefetch(
         T_cap, H, R,
         ctx_ptr, fc1_ctx_ptr);
 
-    int score_blocks = (E + 7) / 8;
+    const dim3 score_grid((E + 7) / 8, 1, T_cap > 8 ? 2 : 1);
+    auto score = [&]<typename Router, bool Tiled>(const Router* router) {
+        score_horizons_dual_kernel<Router, __nv_bfloat16, 8, Tiled><<<score_grid, 256, 0, stream>>>(
+            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
+            reinterpret_cast<const __nv_bfloat16*>(emb_in.data_ptr<at::BFloat16>()),
+            nullptr, nullptr,
+            reinterpret_cast<const __nv_bfloat16*>(feat_scratch.data_ptr<at::BFloat16>()),
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            nv_ptr,
+            router,
+            bias_tgt.has_value() ? bias_tgt->data_ptr<float>() : nullptr,
+            reinterpret_cast<const __nv_bfloat16*>(fc2_w.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(fc2_b.data_ptr<at::BFloat16>()),
+            nullptr, nullptr, nullptr, nullptr,
+            logits_scratch.data_ptr<float>(), nullptr,
+            T_cap, H, E, R, is_sigmoid, 0,
+            static_cast<float>(gamma_e), 1.0f,
+            ctx_ptr, static_cast<float>(gamma_ctx));
+    };
     if (w_router_tgt.scalar_type() == at::kChar) {
         TORCH_CHECK((H % 16) == 0, "embed_prefetch INT8 router requires H % 16 == 0, got ", H);
-        score_horizons_dual_kernel<int8_t, __nv_bfloat16, 8><<<dim3(score_blocks, 1, 1), 256, 0, stream>>>(
-            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            reinterpret_cast<const __nv_bfloat16*>(emb_in.data_ptr<at::BFloat16>()),
-            nullptr, nullptr,
-            reinterpret_cast<const __nv_bfloat16*>(feat_scratch.data_ptr<at::BFloat16>()),
-            nullptr, nullptr, nullptr, nullptr, nullptr,
-            nv_ptr,
-            w_router_tgt.data_ptr<int8_t>(),
-            bias_tgt.has_value() ? bias_tgt->data_ptr<float>() : nullptr,
-            reinterpret_cast<const __nv_bfloat16*>(fc2_w.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(fc2_b.data_ptr<at::BFloat16>()),
-            nullptr, nullptr, nullptr, nullptr,
-            logits_scratch.data_ptr<float>(), nullptr,
-            T_cap, H, E, R, is_sigmoid, 0,
-            static_cast<float>(gamma_e), 1.0f,
-            ctx_ptr, static_cast<float>(gamma_ctx));
+        const auto* router = w_router_tgt.data_ptr<int8_t>();
+        if (T_cap > 8) score.template operator()<int8_t, true>(router);
+        else score.template operator()<int8_t, false>(router);
     } else {
-        score_horizons_dual_kernel<__nv_bfloat16, __nv_bfloat16, 8><<<dim3(score_blocks, 1, 1), 256, 0, stream>>>(
-            control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
-            reinterpret_cast<const __nv_bfloat16*>(emb_in.data_ptr<at::BFloat16>()),
-            nullptr, nullptr,
-            reinterpret_cast<const __nv_bfloat16*>(feat_scratch.data_ptr<at::BFloat16>()),
-            nullptr, nullptr, nullptr, nullptr, nullptr,
-            nv_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(w_router_tgt.data_ptr<at::BFloat16>()),
-            bias_tgt.has_value() ? bias_tgt->data_ptr<float>() : nullptr,
-            reinterpret_cast<const __nv_bfloat16*>(fc2_w.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(fc2_b.data_ptr<at::BFloat16>()),
-            nullptr, nullptr, nullptr, nullptr,
-            logits_scratch.data_ptr<float>(), nullptr,
-            T_cap, H, E, R, is_sigmoid, 0,
-            static_cast<float>(gamma_e), 1.0f,
-            ctx_ptr, static_cast<float>(gamma_ctx));
+        const auto* router = reinterpret_cast<const __nv_bfloat16*>(w_router_tgt.data_ptr<at::BFloat16>());
+        if (T_cap > 8) score.template operator()<__nv_bfloat16, true>(router);
+        else score.template operator()<__nv_bfloat16, false>(router);
     }
 
     if (m_dma > 0) {
@@ -4782,7 +5090,7 @@ void tiered_moe_embed_prefetch(
             inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
             ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
             reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-            admit_score.data_ptr<int32_t>(),
+            admit_score.data_ptr<int32_t>(), history_stride(admit_score, vram_slot.numel()),
             vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
             reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
@@ -4804,7 +5112,7 @@ void tiered_moe_embed_prefetch(
             inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
             ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
             reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-            admit_score.data_ptr<int32_t>(),
+            admit_score.data_ptr<int32_t>(), history_stride(admit_score, vram_slot.numel()),
             vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
             reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),

@@ -99,6 +99,9 @@ _PERSISTENT_DECODE_OWNERS: weakref.WeakValueDictionary[int, "PreparedPersistentD
 )
 _PERSISTENT_DECODE_HANDLES = itertools.count()
 
+# A 128-row TrellisMX layout alone would retain 74 MiB of offload pool space.
+_TIERED_TILE_ROWS = 32
+
 # Persistent pre-zeroed barrier/control scratch keyed by CoreStorage and layout.
 _CORE_PERSISTENT_SCRATCH: WeakKeyDictionary[object, dict[tuple, torch.Tensor]] = WeakKeyDictionary()
 
@@ -490,6 +493,39 @@ def _check_inline_csf_payloads(
     return (first.storage, second.storage)
 
 
+def _draft_experts_resident(w13: torch.Tensor, w2: torch.Tensor, host_ranges) -> bool:
+    # A mapped HostRegion exposes a CUDA view with the same address as its CPU view.
+    return not any(
+        start <= t.data_ptr() < end for start, end in host_ranges for t in (w13, w2)
+    )
+
+
+def _tiered_p8_experts(layer, device: torch.device):
+    """Resolve only the live attachment bound to this layer's unsplit TP1 pool."""
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
+
+    if not isinstance(layer, OffloadedTrellisLayer):
+        return None
+    rt = layer.runtime
+    p8 = layer.p8_runtime
+    i = layer.layer
+    if (
+        rt is None
+        or not rt.is_trellis_p8
+        or rt.config.world_size != 1
+        or rt.atoms_per_expert > 1
+        or not 0 <= i < len(rt.trellis_layer_experts)
+        or rt.layer_scales[i] is not layer
+        or p8 is None
+        or not p8.external_stream_pool
+        or rt.device_pool.device != device
+        or p8.w13_stream.data_ptr() != rt.device_pool.data_ptr()
+        or p8.w2_stream.data_ptr() != rt.device_pool.data_ptr()
+    ):
+        return None
+    return rt.trellis_layer_experts[i]
+
+
 def _inspect_trellismx_p8(
     experts,
     *,
@@ -497,6 +533,8 @@ def _inspect_trellismx_p8(
     hidden_size: int,
     top_k: int,
     device: torch.device,
+    external_runtime=None,
+    tiled: bool = False,
 ) -> tuple[str, int, bool, object, object] | None:
     """Inspect a live TrellisMX P8 attachment without compiling kernels eagerly."""
     try:
@@ -523,6 +561,11 @@ def _inspect_trellismx_p8(
     except Exception:
         return None
     p8_moe = attachment.runtime
+    if external_runtime is not None:
+        if p8_moe is not external_runtime:
+            return None
+    elif getattr(p8_moe, "external_stream_pool", False):
+        return None
     if not (bool(getattr(p8_moe, "full_coupled", False)) and bool(getattr(p8_moe, "deterministic_output", False))):
         return None
     if hidden_size % 512 != 0:
@@ -576,6 +619,11 @@ def _inspect_trellismx_p8(
     )
     if not (is_rp2 or is_m16_1plane or is_m64_prefill):
         return None
+    if tiled:
+        # Keep short final tiles on the same one-plane layout as the full tile.
+        if is_rp2:
+            return None
+        p8_config = replace(p8_config, arm="grouped", grouped_tile_m=tile_m)
     p8_input_mode = "rp2" if is_rp2 else "1plane"
     rp2_stride = int(l_spec.rp2_stride) if is_rp2 else 0
     fp16_route_output = bool(_use_fp16_route_output(l_spec, materialized, small_m, tile_m))
@@ -595,6 +643,7 @@ def inspect_persistent_decode_layer(
     wire_mode: str = "bf16",
     has_valid_tokens: bool = False,
     has_image_mask: bool = False,
+    tiered_offload: bool = False,
     steering=None,
     boundary=None,
     fuse_inv_rope: bool = True,
@@ -620,6 +669,8 @@ def inspect_persistent_decode_layer(
         return None
     compile_max_tokens = _compile_max_tokens_bucket(tokens, world_size)
     try:
+        if tiered_offload and (world_size != 1 or torch.cuda.get_device_capability(dev) != (12, 0)):
+            return None
         if int(get_active_sm_count(dev)) <= 0:
             return None
     except Exception:
@@ -640,13 +691,22 @@ def inspect_persistent_decode_layer(
     if swiglu_limit is not None:
         swiglu_limit = float(swiglu_limit)
 
-    # Reject offloaded / hot-mapped experts cleanly.
     experts_container = getattr(weights, "experts", None)
     if experts_container is None or getattr(experts_container, "hot_map", None) is not None:
         return None
     experts_obj = getattr(experts_container, "experts", None)
-    if experts_obj is None or bool(getattr(experts_obj, "_is_offloaded_layer_scales", False)):
+    if experts_obj is None:
         return None
+    offloaded = bool(getattr(experts_obj, "_is_offloaded_layer_scales", False))
+    graph_tokens = tokens
+    if offloaded:
+        if not tiered_offload or mode == "draft":
+            return None
+        experts_obj = _tiered_p8_experts(experts_obj, dev)
+        if experts_obj is None:
+            return None
+        tokens = min(tokens, _TIERED_TILE_ROWS)
+        compile_max_tokens = _compile_max_tokens_bucket(tokens, world_size)
 
     # Validate channel BEFORE touching weights (zero IPC mutation!).
     ch_info = _check_channel_eligibility(
@@ -854,7 +914,11 @@ def inspect_persistent_decode_layer(
         hidden_size=hidden_size,
         top_k=top_k,
         device=dev,
+        external_runtime=experts_container.experts.p8_runtime if offloaded else None,
+        tiled=graph_tokens > tokens,
     )
+    if offloaded and tmx is None:
+        return None
     if tmx is not None:
         p8_input_mode, rp2_stride, fp16_route_output, p8_config, p8_attachment = tmx
         inter_local = int(p8_attachment.contract.intermediate_size)
@@ -989,6 +1053,14 @@ def inspect_persistent_decode_layer(
         for t in (w13_rp, w2_rp, alpha13, alpha2)
     ):
         return None
+    if mode == "draft":
+        host_ranges = (
+            (r.address, r.address + r.extent)
+            for r in getattr(active_core_storage(), "host_regions", ())
+            if not r.closed
+        )
+        if not _draft_experts_resident(w13_rp, w2_rp, host_ranges):
+            return None
     if alpha13.dtype != torch.float32 or alpha2.dtype != torch.float32:
         return None
 
@@ -1336,11 +1408,28 @@ def _fake_persistent_w4a8_decode_layer_op(
     pass
 
 
+def _tiered_ffn_views(layout, scratch: torch.Tensor, rows: int, hidden: int, route_bytes: int):
+    # Stage 1 leaves the router input in BF16. WO split-K partials are dead
+    # here, so cold waves can accumulate raw routes there.
+    normalized = scratch.narrow(0, layout.y_ffn_norm_off, rows * hidden * 2)
+    if layout.wo_splitk_off + route_bytes > layout.wo_local_off:
+        raise ValueError("persistent P8 routes exceed the WO split-K workspace")
+    routes = scratch.narrow(0, layout.wo_splitk_off, route_bytes)
+    return normalized.view(torch.bfloat16).view(rows, hidden), routes
+
+
+def _store_mma_tile(dst: torch.Tensor, tile: torch.Tensor, start: int, rows: int) -> None:
+    # MMA scales interleave four 32-row groups in each 128-row block.
+    dst[..., :rows, start // _TIERED_TILE_ROWS, :].copy_(tile[..., :rows, 0, :])
+
+
 @torch.library.custom_op(
     "flare::persistent_trellismx_decode_layer",
     mutates_args=(
         "scratch",
         "p8_scratch",
+        "tiered_dir",
+        "pred_tok",
         "resid_out",
         "next_pre_mix",
         "next_y_norm",
@@ -1373,34 +1462,55 @@ def _persistent_trellismx_decode_layer_op(
     head_hidden: torch.Tensor | None,
     dependencies: list[torch.Tensor],
     handle: int,
+    tiered_dir: torch.Tensor | None = None,
+    pred_tok: torch.Tensor | None = None,
+    has_draft_ctx: bool = False,
 ) -> None:
-    del dependencies
+    del dependencies, pred_tok
     owner = _PERSISTENT_DECODE_OWNERS[int(handle)]
-    owner.run_eager(
-        attn_out=attn_out,
-        resid_in=resid_in,
-        positions=positions,
-        cos_sin=cos_sin,
-        image_mask=image_mask,
-        num_valid_tokens=num_valid_tokens,
-        token_scale=token_scale,
-        attn_post_in=None,
-        attn_comb_in=None,
-        attn_pre_in=None,
-        ffn_post_in=ffn_post_in,
-        ffn_comb_in=ffn_comb_in,
-        scratch=scratch,
-        work_scratch=None,
-        p8_scratch=p8_scratch,
-        resid_out=resid_out,
-        next_pre_mix=next_pre_mix,
-        next_y_norm=next_y_norm,
-        next_y_fp8=next_y_fp8,
-        next_y_sf_rows=next_y_sf_rows,
-        next_y_sf_mma=next_y_sf_mma,
-        stream_mean=stream_mean,
-        head_hidden=head_hidden,
-    )
+    m = resid_in.shape[0]
+    block = m if tiered_dir is None else _TIERED_TILE_ROWS
+    mma = next_y_sf_mma
+    if m > block and mma is not None:
+        mma = torch.empty_like(mma)
+    for start in range(0, m, block):
+        rows = min(block, m - start)
+        sl = slice(start, start + rows)
+        valid = num_valid_tokens
+        if m > block and valid is not None:
+            valid = (valid - start).clamp_(0, rows)
+
+        def tile(t):
+            return t if t is None or m <= block else t[sl]
+
+        owner.run_eager(
+            attn_out=tile(attn_out),
+            resid_in=tile(resid_in),
+            positions=tile(positions),
+            cos_sin=cos_sin,
+            image_mask=tile(image_mask),
+            num_valid_tokens=valid,
+            token_scale=tile(token_scale),
+            attn_post_in=None,
+            attn_comb_in=None,
+            attn_pre_in=None,
+            ffn_post_in=tile(ffn_post_in),
+            ffn_comb_in=tile(ffn_comb_in),
+            scratch=scratch,
+            work_scratch=None,
+            p8_scratch=p8_scratch,
+            resid_out=tile(resid_out),
+            next_pre_mix=tile(next_pre_mix),
+            next_y_norm=tile(next_y_norm),
+            next_y_fp8=tile(next_y_fp8),
+            next_y_sf_rows=None if next_y_sf_rows is None else next_y_sf_rows[:, sl],
+            next_y_sf_mma=mma,
+            stream_mean=tile(stream_mean),
+            head_hidden=tile(head_hidden),
+            has_draft_ctx=has_draft_ctx,
+        )
+        if mma is not next_y_sf_mma:
+            _store_mma_tile(next_y_sf_mma, mma, start, rows)
 
 
 @_persistent_trellismx_decode_layer_op.register_fake
@@ -1426,6 +1536,9 @@ def _fake_persistent_trellismx_decode_layer_op(
     head_hidden,
     dependencies,
     handle,
+    tiered_dir=None,
+    pred_tok=None,
+    has_draft_ctx=False,
 ):
     pass
 
@@ -1445,6 +1558,7 @@ class PreparedPersistentDecodeLayer:
         *,
         runtime,
         p8_attachment=None,
+        tiered_experts=None,
         epilogue_mode: int = EPILOGUE_POST_ONLY,
         has_attn_fn: bool = True,
         run_ffn_fn: bool = True,
@@ -1567,6 +1681,11 @@ class PreparedPersistentDecodeLayer:
         # Runtime & preparation state (stripped in __getstate__ for clean forward_metadata pickling).
         self.runtime = runtime
         self._p8_attachment = p8_attachment
+        self._tiered_experts = tiered_experts
+        # The predictor and directory ops use these two tensors to order updates.
+        tiered = None if tiered_experts is None else tiered_experts.runtime
+        self.tiered_dir = None if tiered is None else tiered.dir_meta
+        self.pred_tok = None if tiered is None else tiered.feat_scratch
         self.plan: Plan | None = None
         self._declared = False
         self._runners: dict[tuple[bool, int], object] = {}
@@ -1590,6 +1709,7 @@ class PreparedPersistentDecodeLayer:
         state = dict(self.__dict__)
         state["runtime"] = None
         state["_p8_attachment"] = None
+        state["_tiered_experts"] = None
         state["plan"] = None
         state["_runners"] = {}
         state["_l2_configured_key"] = None
@@ -1837,6 +1957,7 @@ class PreparedPersistentDecodeLayer:
         )
         race_p8_rp2 = (
             self.backend == "trellismx_p8"
+            and self._tiered_experts is None
             and self.p8_input_mode == "rp2"
             and p8_att is not None
             and self.p8_config is not None
@@ -2094,7 +2215,7 @@ class PreparedPersistentDecodeLayer:
                 specs = self.plan.scratch_specs()
                 if specs:
                     self.p8_scratch_nbytes = int(specs[0].nbytes)
-                    if isinstance(workspace, ScratchArena):
+                    if isinstance(workspace, ScratchArena) and self._tiered_experts is None:
                         self.p8_scratch = planned_scratch(specs, workspace)
                     else:
                         self.p8_scratch = None
@@ -2217,6 +2338,7 @@ class PreparedPersistentDecodeLayer:
         next_y_sf_mma: torch.Tensor | None,
         stream_mean: torch.Tensor | None,
         head_hidden: torch.Tensor | None,
+        has_draft_ctx: bool = False,
     ) -> None:
         if not self._runners:
             raise RuntimeError(
@@ -2288,13 +2410,29 @@ class PreparedPersistentDecodeLayer:
                 active_wo_groups=self.active_wo_groups,
                 **pre_ipc,
             )
-            route_output, _ = p8_moe.run_routed_fc1_fc2(
-                topk_weights,
-                topk_ids,
-                scratch=p8_scratch,
-                config=self.p8_config,
-                prepacked_input=True,
-            )
+            if self._tiered_experts is None:
+                route_output, _ = p8_moe.run_routed_fc1_fc2(
+                    topk_weights,
+                    topk_ids,
+                    scratch=p8_scratch,
+                    config=self.p8_config,
+                    prepacked_input=True,
+                )
+            else:
+                from hyperflare_recipes.components.tiered_moe.experts import PrepackedP8
+
+                normalized, routes = _tiered_ffn_views(
+                    self.layout, scratch, m, self.hidden_size, views["route_output"].nbytes
+                )
+                route_output = self._tiered_experts(
+                    normalized,
+                    topk_ids,
+                    topk_weights,
+                    num_valid_tokens=valid_i32,
+                    has_draft_ctx=has_draft_ctx,
+                    decode=True,
+                    prepacked_p8=PrepackedP8(p8_scratch, self.p8_config, routes),
+                )
             post_ipc, post_phase = self._resolve_ipc_params()
             _, post_runner = self._runners[post_phase]
             post_runner(
@@ -2394,6 +2532,7 @@ class PreparedPersistentDecodeLayer:
         ffn_post_in: torch.Tensor | None = None,
         ffn_comb_in: torch.Tensor | None = None,
         dependencies: tuple[torch.Tensor, ...] | list[torch.Tensor] = (),
+        has_draft_ctx: bool = False,
         mma_pads: tuple[torch.Tensor, ...] | None = None,
         out_resid: torch.Tensor | None = None,
         out_pre_mix: torch.Tensor | None = None,
@@ -2509,6 +2648,9 @@ class PreparedPersistentDecodeLayer:
                 head_hidden,
                 dep_list,
                 self.handle,
+                self.tiered_dir,
+                self.pred_tok,
+                has_draft_ctx,
             )
         else:
             # Transient W4A8 workspace allocated from PyTorch's shared CUDA graph pool

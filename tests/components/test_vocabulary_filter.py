@@ -333,7 +333,8 @@ def _rank(rank, world, pipe):
     assert bool(active_gate[0]) is False
     assert torch.equal(records.view(torch.int32), records_before.view(torch.int32))
     post_records = exchange(summary, output=records, gate=active_gate)
-    assert torch.equal(post_records, records_before)
+    # Packed integer fields can have NaN bit patterns when viewed as floats.
+    assert torch.equal(post_records.view(torch.int32), records_before.view(torch.int32))
 
 
 def _distributed(world):

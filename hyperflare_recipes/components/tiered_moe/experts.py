@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import torch
@@ -14,7 +16,10 @@ from b12x.preparation import PreparationSession, PreparedCall
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
+from hyperflare_recipes.components.tiered_moe.draft import DraftLayer, draft_inputs, draft_wave_rows
+from hyperflare_recipes.components.tiered_moe.macro import Stream, collect, reduce_fc2
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_add_bf16_if_active,
     _op_demand_and_remap,
@@ -25,9 +30,13 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_prefill_plan,
     _op_prefill_prefetch_tile,
     _op_prefill_wave_prepare,
+    _op_fork_router_mix,
+    _op_router_mix,
     _op_tile_prepare,
     _op_trellis_tiled_plan,
     _op_trellis_tiled_wave_prepare,
+    _op_join_wait,
+    _op_split_p8,
     _op_wait_and_bind_p8,
     _op_wait_and_gather,
     _op_wait_only,
@@ -39,6 +48,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
 from hyperflare_recipes.components.tiered_moe.packer import (
     OffloadedLayerScales,
     OffloadedTrellisLayer,
+    TieredMoeConfig,
 )
 from hyperflare_recipes.components.tiered_moe.runtime import (
     TieredMoeRuntime,
@@ -51,6 +61,31 @@ from hyperflare_recipes.components.tiered_moe.runtime import (
 # (device_pool, trellis_unpack_scratch, ram_slot_byte_off, atoms_per_expert, hidden_size, enable_ram_writeback).
 _P8_UNPACK_ARITY = 6
 _ENABLE_RAM_WRITEBACK_ARG_INDEX = 5
+
+
+@dataclass(frozen=True)
+class PrepackedP8:
+    """Input prepared by the persistent pre-FFN kernel and space for the post-FFN routes."""
+
+    scratch: torch.Tensor
+    config: Any
+    routes: torch.Tensor
+
+    def project(self, p8, ids, weights):
+        routes, _ = p8.run_routed_fc1_fc2(
+            weights, ids, scratch=self.scratch, config=self.config, prepacked_input=True,
+        )
+        return routes
+
+    def collect(self, part: torch.Tensor, ids: torch.Tensor, *, first: bool) -> torch.Tensor:
+        # Each wave owns disjoint (token, top-k) pairs. A skipped pair's scratch can
+        # contain any bits, including two packed FP16 values in one FP32 word.
+        words = part.view(torch.int32)
+        dst = self.routes.view(torch.int32).view_as(words)
+        if first:
+            dst.zero_()
+        torch.where(ids.reshape(-1, 1) >= 0, words, dst, out=dst)
+        return dst.view(part.dtype)
 
 
 def _sync_eager_cuda_stream(source: torch.Tensor) -> None:
@@ -76,10 +111,93 @@ def _direct_pool_scratch_nbytes(specs: Any) -> int:
     return int(specs[0].nbytes)
 
 
+class _WaitBranch:
+    def __init__(self, device: torch.device):
+        from hyperflare_recipes.components.side_streams import side_stream
+
+        self.stream_handle = int(side_stream(device, "tiered-moe-wait", high_priority=True).cuda_stream)
+
+
+def _requires_tiling(config: TieredMoeConfig, tokens: int, top_k: int, *, variable_rate: bool) -> bool:
+    max_rows = getattr(config, "max_decode_tokens", 8)
+    # Demand-only variable-rate loads do not use the predictor's row scratch.
+    if variable_rate and config.predictor_mode == "none":
+        max_rows = max(max_rows, config.s_active_decode // max(1, top_k))
+    return tokens * top_k > config.s_active_decode or tokens > max_rows
+
+
+class PreparedDraftExperts:
+    """Run one native W4A8 plan on compact, row-bounded waves of DSpark routes."""
+
+    mask_draft_padding: ClassVar[bool] = True
+
+    def __init__(
+        self, source, experts: DraftLayer, ids, weights, output, *, session: PreparationSession,
+        name: str, workspace=None, router_plan=None, reserve_sms: int = 0, prequant_mxfp8: bool = False, routing=None,
+    ):
+        if prequant_mxfp8 or ids.shape[1] != 3 or output.ndim != 2:
+            raise ValueError("tiered draft expects BF16 input, three routes, and token output")
+        rt = self.runtime = experts.runtime
+        self._layer_handle = experts.layer
+        self.experts_per_layer = experts.num_experts
+        self.sizes = experts.plane_bytes()
+        self.scales = [
+            experts.a1_gscale, experts.w1_alphas, experts.a2_gscale, experts.w2_alphas,
+            rt.vram_slot_byte_off, experts.w1_blockscale, experts.w2_blockscale,
+        ]
+        staged = experts.staged(rt.device_pool, rt.config.s_active_max)
+        self.capacity = staged.num_experts
+        self.rows = n = draft_wave_rows(source.shape[0], self.capacity, ids.shape[1])
+        self.staged = PreparedRoutedExperts(
+            source[:n], staged, ids[:n], weights[:n], output[:n],
+            session=session, name=name, workspace=workspace, reserve_sms=reserve_sms, router_plan=None, routing=routing,
+        )
+        self.plan = self.staged.plan
+
+    def functional(self, *, session: PreparationSession):
+        self.staged.functional(session=session)
+        return self
+
+    def __call__(
+        self, source, ids, weights, *, router_logits=None, selected_logits=None, image_mask=None, num_valid_tokens=None,
+    ):
+        rt = self.runtime
+        row, experts = rt.config.num_layers, rt.config.num_experts
+        source, ids, weights, pad = draft_inputs(
+            source, ids, weights, num_valid_tokens,
+            layer=self._layer_handle, experts=self.experts_per_layer, rows=self.rows,
+        )
+        outputs = []
+        for start in range(0, source.shape[0], self.rows):
+            wave = slice(start, start + self.rows)
+            local_ids = torch.empty_like(ids[wave])
+            local_weights = torch.empty_like(weights[wave])
+            _op_demand_and_remap(
+                rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                ids[wave], weights[wave], None, local_ids, local_weights,
+                row, experts, self.capacity, -1, -1, rt.cache_dir, 0, 0, 0,
+                rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates,
+                decayed_admission=rt.config.decayed_admission,
+                rate_slabs=rt.rate_slabs, latency_profile=rt.config.latency_profile,
+            )
+            # b12x captures the pool views in its plan. Keep the prior reader ahead of any overwrite.
+            _op_wait_and_gather(
+                rt.dir_meta, rt._state_reads, rt.device_pool, rt.active_count, rt._active_reads,
+                [], self.scales, local_ids, outputs[-1] if outputs else source,
+                row, experts, self.sizes[0] + self.sizes[1], *self.sizes, rt.cache_dir,
+                rate_slabs=rt.rate_slabs,
+            )
+            _sync_eager_cuda_stream(source)
+            outputs.append(self.staged(source[wave], local_ids, local_weights))
+        result = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+        return result[:-pad] if pad else result
+
+
 class PreparedTieredRoutedExperts:
     """Drop-in replacement for PreparedRoutedExperts backed by TieredMoeRuntime."""
 
     _is_tiered_routed_experts: ClassVar[bool] = True
+    dense_l2 = None
     _use_direct_pool_w4a8_decode: bool = False
     accepts_draft_ctx: ClassVar[bool] = True
     _is_functional: bool = True
@@ -168,6 +286,7 @@ class PreparedTieredRoutedExperts:
         exact_reserve_sms: bool = False,
         spec_width: int = 1,
         prequant_mxfp8: bool = False,
+        persistent_p8: bool = False,
         weight_pack: str | None = None,
         local_ids: torch.Tensor | None = None,
         local_weights: torch.Tensor | None = None,
@@ -195,7 +314,13 @@ class PreparedTieredRoutedExperts:
         self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
         self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
-        if self._is_trellis_p8:
+        self._derived_scales = self._is_trellis_p8 and getattr(runtime.config, "derived_scales", False)
+        self._has_size_classes = getattr(runtime, "has_size_classes", False)
+        self.tracks_decode_demand = self._has_size_classes and (
+            getattr(runtime, "demand_window", None) is not None
+            or getattr(runtime, "rate_slabs", None) is not None
+        )
+        if self._has_size_classes:
             self._slab_bytes = 0
             self._b_w1 = 0
             self._b_w2 = 0
@@ -233,14 +358,32 @@ class PreparedTieredRoutedExperts:
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
-        max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._is_trellis_p8:
-            # Demand-only TrellisMX P8 never runs the MAX_T=8 lookahead predictor scratch, so any
-            # batch whose worst-case active experts fit within s_active_decode runs in a single pass
-            # instead of falling into multi-wave tiled prefill.
-            max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
-        self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
+        self.is_tiled_prefill = _requires_tiling(runtime.config, self.tokens, self.top_k, variable_rate=self._has_size_classes)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
+        single_pass = getattr(runtime.config, "single_pass_trellis_experts", False)
+        self._wide_demand = (
+            self._has_size_classes and self.is_tiled_prefill and single_pass and 16 < self.tokens <= 64
+            and runtime.config.s_active_max >= 2
+        )
+        direct = self._has_size_classes and (not self.is_tiled_prefill or self._wide_demand)
+        self.request_before_shared = (
+            direct and getattr(runtime.config, "request_before_shared", False)
+        )
+        self.defer_shared_launch = self.request_before_shared and getattr(runtime.config, "defer_shared_launch", False)
+        self._trellis_projection = None
+        projection_rows = 64 if single_pass else 16
+        if self._is_trellis_p8 and direct and self.tokens <= projection_rows and getattr(runtime.config, "fuse_trellis_experts", False):
+            from hyperflare_recipes.components.tiered_moe.trellis import PreparedTrellisExperts
+
+            self._trellis_projection = PreparedTrellisExperts(
+                runtime.layer_scales[layer].p8_runtime, self.tokens, runtime.cache_dir,
+                pool_bytes=runtime.trellis_pool_bytes,
+            )
+        self.wait_branch = (
+            _WaitBranch(runtime.device)
+            if direct and getattr(runtime.config, "concurrent_wait", False)
+            else None
+        )
         self.reduces_into_shared = False
         self._supports_defer_join = True
 
@@ -249,14 +392,18 @@ class PreparedTieredRoutedExperts:
         if self._is_trellis_p8:
             assert isinstance(lay, OffloadedTrellisLayer)
             self._layer_scales_list: list[torch.Tensor] = []
+            self._layer_p8 = lay.p8_runtime
             self._layer_w13_base_upload: torch.Tensor | None = lay.p8_runtime.w13_expert_base_upload
             self._layer_w2_base: torch.Tensor | None = lay.p8_runtime.w2_expert_base
+            self._layer_scale_component_packed: torch.Tensor | None = lay.scale_component_packed
         else:
             self._layer_scales_list = [
                 lay.a1_gscale, lay.w1_alphas, lay.a2_gscale, lay.w2_alphas,
             ]
+            self._layer_p8 = None
             self._layer_w13_base_upload = None
             self._layer_w2_base = None
+            self._layer_scale_component_packed = None
         self._tl_dma, self._tl_nvme = runtime.horizons_for_layer(layer)
         # Dynamo unbacked SymInt guards assert 0 <= handle; map disabled (-1) horizons to 0 and
         # let ops.py restore -1 when w_router_nvme is None.
@@ -448,7 +595,15 @@ class PreparedTieredRoutedExperts:
             self._csf_w1s_view = None
             self._csf_w2s_view = None
 
-        if self._use_direct_pool_decode:
+        if persistent_p8:
+            if not self._is_trellis_p8 or self._atoms_per_expert > 1:
+                raise ValueError("persistent P8 requires unsplit TrellisMX experts")
+            if self._trellis_projection is not None or getattr(runtime.config, "resident_first", False):
+                raise ValueError("persistent P8 requires a single b12x route reduction")
+            # The persistent layer declares the FC1/FC2 plan and owns its workspace.
+            self.staged = self.plan = None
+            self.functional(session=session)
+        elif self._use_direct_pool_decode:
             self.staged = None
             self._example_local_ids = None
             self._example_local_weights = None
@@ -784,9 +939,25 @@ class PreparedTieredRoutedExperts:
                     csf_destination=self._csf_destination,
                 )
 
+        self.stream = None
+
     @property
     def binding(self):
         return getattr(self.staged, "binding", None)
+
+    def prepare_packed_suffix(self, *, session):
+        if not self._is_trellis_p8 or self.tokens != 128 or self.staged is None:
+            raise ValueError("packed suffixes require a 128-row P8 plan")
+        self.stream = Stream(self.staged, self.tokens, session=session, macro=False)
+
+    def prepare_macro(self, source, ids, weights, output, *, session, name):
+        """Group multiple attention tiles into one P8 FC1/FC2 token permutation."""
+        self.macro_staged = PreparedRoutedExperts(
+            source, self.runtime.trellis_layer_experts[self.layer], ids, weights, output,
+            session=session, name=name, workspace=self.preparation_arena,
+        )
+        self.macro_staged.functional(session=session)
+        self.stream = Stream(self.macro_staged, source.shape[0], session=session, macro=True)
 
     @property
     def accepts_prequant_mxfp8(self) -> bool:
@@ -845,8 +1016,129 @@ class PreparedTieredRoutedExperts:
             local_ids, local_weights,
             self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
             self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+            decayed_admission=getattr(rt.config, "decayed_admission", False),
+            latency_profile=getattr(rt.config, "latency_profile", False),
         )
         return local_ids, local_weights
+
+    def mix_router(self, residual, ffn_comb, attention_comb, attention_pre, live, *, coefficient_stream=None):
+        rt = self.runtime
+        # Attention publishes this layer's history. The feed-forward mix reads
+        # the destination's preceding nonempty visit. Both mixes of a forward
+        # use the same stream, so its order separates that read from the write.
+        estimate = residual.new_empty((self.tokens, rt.config.hidden_size))
+        inputs = (residual, ffn_comb, attention_comb, attention_pre, live, rt.shadow_state, estimate, self.layer)
+        if coefficient_stream is None:
+            _op_router_mix(*inputs, rt.cache_dir)
+        else:
+            _op_fork_router_mix(*inputs, coefficient_stream, self.stream_handle, rt.cache_dir)
+        return estimate
+
+    def forecast_residents(self, residual, comb, pre, live, norm, *, coefficient_stream=None, anchors=()):
+        """Score this layer's residents before attention. Readers of ``anchors`` are submitted after the forecast."""
+        estimate = self.mix_router(residual, None, comb, pre, live, coefficient_stream=coefficient_stream)
+        self.predict_router(estimate, live, estimate, kind=0, early_norm=norm)
+        for anchor in anchors:
+            order_barrier(anchor, [estimate, self.runtime.feat_scratch])
+        return estimate
+
+    def predict_router(self, source, live, ids, *, kind, early_norm=None):
+        rt = self.runtime
+        target = self.layer + kind
+        _op_fork_direct_prefetch(
+            rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
+            source, live, ids, rt.router_weights[target], rt.router_biases[target], None, None,
+            target, 0, 0, 0, 1, rt.config.router_score_code, rt.config.max_bg_inflight,
+            self.stream_handle, rt.cache_dir, self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+            rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates,
+            kind, rt.config.router_threshold, self.top_k, rate_slabs=rt.rate_slabs, early_norm=early_norm,
+            latency_profile=getattr(rt.config, "latency_profile", False),
+        )
+
+    def _run_p8(self, source, ids, weights, unpack_args, prequant_values, prequant_scales, prepacked=None,
+                *, groups=None, accumulator=None):
+        rt = self.runtime
+        gate_up = self._layer_w13_base_upload
+        down = self._layer_w2_base
+        assert gate_up is not None and down is not None
+
+        fused = getattr(self, "_trellis_projection", None)
+        if fused is not None and (prequant_values is not None or prequant_scales is not None):
+            raise ValueError("fused TrellisMX experts require BF16 activations")
+
+        def project(route_ids, route_weights, packed=None):
+            if fused is not None and packed is None:
+                return fused(source, route_ids, route_weights)
+            if getattr(self, "_derived_scales", False):
+                from . import derived
+                route_ids = derived.expand(rt, self._layer_p8, route_ids)
+            if packed is not None:
+                out = packed.project(self._layer_p8, route_ids, route_weights)
+            else:
+                out = self.staged(
+                    source, route_ids, route_weights, prequant_a_values=prequant_values,
+                    prequant_a_scales=prequant_scales,
+                )
+            if getattr(self, "_derived_scales", False):
+                derived.clear(self._layer_p8, out)
+            return out
+
+        def wait(target_gate_up, target_down, *stream, after=None):
+            _op_wait_and_bind_p8(
+                rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
+                target_gate_up, target_down, ids, rt.feat_scratch if after is None else after,
+                self._layer_handle, rt.config.num_experts, rt.cache_dir,
+                *unpack_args, *stream, rate_slabs=getattr(rt, "rate_slabs", None),
+            )
+
+        if not getattr(rt.config, "resident_first", False):
+            wait(gate_up, down)
+            _sync_eager_cuda_stream(source)
+            return project(ids, weights, prepacked)
+
+        if fused is not None and rt.config.single_pass_trellis_experts:
+            from hyperflare_recipes.components.tiered_moe.arrival import prepare_arrivals
+
+            # Capture the completion tickets before the directory can retire them.
+            snapshot = prepare_arrivals(
+                rt, self._layer_handle, ids, weights, resident=rt.vram_slot if groups is not None else None,
+            )
+            stream = self.wait_branch.stream_handle
+            wait(gate_up, down, stream, after=snapshot[2])
+            result = fused(source, ids, weights, arrivals=snapshot, groups=groups, accumulator=accumulator)
+            _op_join_wait(rt.dir_meta, gate_up, down, result, stream)
+            return result
+
+        hits, hit_weights = torch.empty_like(ids), torch.empty_like(weights)
+        misses, miss_weights = torch.empty_like(ids), torch.empty_like(weights)
+        _op_split_p8(
+            rt.dir_meta, rt.active_count, rt._active_reads, rt.vram_slot_needs_unpack,
+            rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, gate_up, down,
+            ids, weights, hits, hit_weights, misses, miss_weights, self._layer_handle, rt.cache_dir,
+        )
+
+        def project_ready():
+            if fused is not None:
+                return fused(source, hits, hit_weights, save=True)
+            return project(hits, hit_weights)
+
+        if self.wait_branch is None:
+            first = project_ready()
+            wait(gate_up, down)
+        else:
+            # Wait writes addresses for every active route, including resident hits.
+            # Keep those writes separate from the running projection.
+            next_gate_up, next_down = torch.zeros_like(gate_up), torch.zeros_like(down)
+            stream = self.wait_branch.stream_handle
+            wait(next_gate_up, next_down, stream)
+            first = project_ready()
+            _op_join_wait(rt.dir_meta, next_gate_up, next_down, first, stream)
+            gate_up.copy_(next_gate_up)
+            down.copy_(next_down)
+        if fused is not None:
+            return fused(source, misses, weights, resident_ids=hits, saved=first)
+        return first + project(misses, miss_weights)
 
     def _run_direct_pool_w4a8(
         self,
@@ -1007,9 +1299,14 @@ class PreparedTieredRoutedExperts:
         prequant_a_scales: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
         predictor_hidden: torch.Tensor | None = None,
+        early_forecast: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        on_demand: Callable[[torch.Tensor], None] | None = None,
         defer_join: bool = False,
         has_draft_ctx: bool = False,
+        decode: bool = False,
         prefill_acc: torch.Tensor | None = None,
+        prepacked_p8: PrepackedP8 | None = None,
+        borrowed: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[Any, ...] | None]:
         del router_logits, selected_logits, image_mask
         if a_scales is not None:
@@ -1023,7 +1320,9 @@ class PreparedTieredRoutedExperts:
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
-        if self._is_trellis_p8:
+        if prepacked_p8 is not None and (not self._is_trellis_p8 or self.staged is not None):
+            raise ValueError("prepacked P8 requires a persistent TrellisMX plan")
+        if self._has_size_classes:
             var_args: tuple[Any, ...] = (
                 rt.vram_slot_byte_off,
                 rt.ram_slot_byte_off,
@@ -1031,7 +1330,7 @@ class PreparedTieredRoutedExperts:
                 rt.rate_bytes,
                 rt.num_rates,
             )
-            demand_extra: tuple[Any, ...] = (*var_args, 1)
+            demand_extra: tuple[Any, ...] = (*var_args, 2 if getattr(rt.config, "grouped_demand", False) else 1)
             p8_unpack_args: tuple[Any, ...] = (
                 (
                     rt.device_pool,
@@ -1049,6 +1348,34 @@ class PreparedTieredRoutedExperts:
             demand_extra = ()
             p8_unpack_args = ()
 
+        if self.is_tiled_prefill and self._wide_demand and self.stream is None:
+            # Keep hits out of the transfer list. Join each pass before the
+            # next demand can recycle any of its bypass or admitted slots.
+            cap = min(rt.config.s_active_max, 2 * rt.prefill_wave_cap)
+            groups = torch.empty(E + 1, dtype=torch.int32, device=ids.device)
+            out = torch.zeros_like(source)
+            for wave in range((min(E, ids.numel()) + cap - 1) // cap):
+                local_ids = torch.empty_like(ids)
+                local_weights = torch.empty_like(weights)
+                _op_demand_and_remap(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    ids, weights, num_valid_tokens, local_ids, local_weights,
+                    self._layer_handle, E, cap, -1, -1, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes, *demand_extra,
+                    decayed_admission=rt.config.decayed_admission, rate_slabs=rt.rate_slabs,
+                    groups=groups, wave=wave, reuse_bypass_slots=rt.config.reuse_bypass_slots,
+                    latency_profile=rt.config.latency_profile,
+                )
+                if not wave and self.dense_l2 is not None:
+                    self.dense_l2.experts(local_ids, rt.active_count, rt.wait_comp_slots, rt.gather_src_slots)
+                if not wave and on_demand is not None:
+                    on_demand(local_ids)
+                out = self._run_p8(
+                    source, local_ids, local_weights, p8_unpack_args, prequant_a_values, prequant_a_scales,
+                    groups=groups, accumulator=out,
+                )
+            return (out, None) if defer_join else out
+
         if not self.is_tiled_prefill:
             if not self._is_functional and (self.staged is not None or self._use_direct_pool_w4a8_decode) and not self._is_trellis_p8:
                 assert self._example_local_ids is not None and self._example_local_weights is not None
@@ -1062,7 +1389,7 @@ class PreparedTieredRoutedExperts:
                 and prequant_a_values is None
                 and prequant_a_scales is None
             )
-            if not use_direct_pool and self.staged is None:
+            if not use_direct_pool and self.staged is None and prepacked_p8 is None:
                 raise RuntimeError("direct-pool decode does not accept prequantized MXFP8 activations")
 
             def _run_direct_pool() -> torch.Tensor:
@@ -1107,11 +1434,40 @@ class PreparedTieredRoutedExperts:
                 and self.tokens == 1
                 and self._slab_bytes < (8 << 20)
             )
-            do_pred = (
-                rt.config.predictor_mode != "none"
+            do_pred = early_forecast is not None or (
+                rt.config.predictor_mode in ("learned", "direct")
                 and not skip_single_tok_pred
+                and (not self._has_size_classes or self.tokens <= getattr(rt, "prediction_rows", 8))
                 and self._has_tl_dma
             )
+            slabs = getattr(rt, "rate_slabs", None)
+            refill = getattr(rt, "refill", None) if self.tokens <= 16 and (slabs is None or decode) else None
+            if self._has_size_classes or do_pred:
+                admission = {"decayed_admission": True} if getattr(rt.config, "decayed_admission", False) else {}
+                if decode and self.tracks_decode_demand and rt.demand_window is not None:
+                    admission["demand_window"] = rt.demand_window
+                if refill is not None:
+                    admission["refill"] = refill
+                if slabs is not None:
+                    admission["rate_slabs"] = slabs
+                    admission["reuse_bypass_slots"] = rt.config.reuse_bypass_slots
+                if getattr(rt.config, "latency_profile", False):
+                    admission["latency_profile"] = True
+                snapshot = self.dense_l2.misses if self.dense_l2 is not None else None
+                if snapshot is not None:
+                    admission["l2_misses"] = snapshot
+                _op_demand_and_remap(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    ids, weights, num_valid_tokens,
+                    local_ids, local_weights,
+                    self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    *demand_extra, **admission,
+                )
+                if self.dense_l2 is not None:
+                    self.dense_l2.experts(local_ids, rt.active_count, rt.wait_comp_slots, rt.gather_src_slots)
+                if on_demand is not None:
+                    on_demand(local_ids)
             if not do_pred:
                 if use_direct_pool:
                     _op_demand_and_wait(
@@ -1120,36 +1476,16 @@ class PreparedTieredRoutedExperts:
                         local_ids, local_weights,
                         self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                        decayed_admission=getattr(rt.config, "decayed_admission", False),
                     )
+                    if self.dense_l2 is not None:
+                        self.dense_l2.experts(local_ids, rt.active_count, rt.wait_comp_slots, rt.gather_src_slots)
                     if self._use_direct_pool_w4a8_decode:
                         _sync_eager_cuda_stream(source)
                     out = _run_direct_pool()
                 elif self._is_trellis_p8:
-                    assert self.staged is not None
-                    assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
-                    assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
-                    _op_demand_and_remap(
-                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
-                        ids, weights, num_valid_tokens,
-                        local_ids, local_weights,
-                        self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
-                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                        *demand_extra,
-                    )
-                    _op_wait_and_bind_p8(
-                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
-                        rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
-                        self._layer_w13_base_upload, self._layer_w2_base,
-                        local_ids, rt.feat_scratch,
-                        self._layer_handle, E, rt.cache_dir,
-                        *p8_unpack_args,
-                    )
-                    out = self.staged(
-                        source,
-                        local_ids,
-                        local_weights,
-                        prequant_a_values=prequant_a_values,
-                        prequant_a_scales=prequant_a_scales,
+                    out = self._run_p8(
+                        source, local_ids, local_weights, p8_unpack_args, prequant_a_values, prequant_a_scales, prepacked_p8,
                     )
                 else:
                     assert self.staged is not None
@@ -1164,6 +1500,8 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
                     )
+                    if self.dense_l2 is not None:
+                        self.dense_l2.experts(local_ids, rt.active_count, rt.wait_comp_slots, rt.gather_src_slots)
                     _sync_eager_cuda_stream(source)
                     self._expand_staged_csf_scales(rt)
                     if not self._is_functional:
@@ -1180,22 +1518,18 @@ class PreparedTieredRoutedExperts:
                             prequant_a_values=prequant_a_values,
                             prequant_a_scales=prequant_a_scales,
                         )
+                if refill is not None and slabs is None:
+                    rt.idle_refill(self._layer_handle, self.tokens, out)
                 return (out, None) if defer_join else out
-
-            # 1. Push DEMAND transfers for any Layer l misses immediately.
-            _op_demand_and_remap(
-                rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
-                ids, weights, num_valid_tokens,
-                local_ids, local_weights,
-                self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
-                self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                *demand_extra,
-            )
 
             # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
             #    overlaps with Layer l's wait + Routed Experts compute (and optional
             #    post-MoE projections/collectives when defer_join is enabled).
-            if rt.config.predictor_mode == "learned":
+            if early_forecast is not None:
+                # The forecast always masks padding, independent of the demand mask.
+                pred_source, norm, live = early_forecast()
+                self.predict_router(pred_source, live, local_ids, kind=1, early_norm=norm)
+            elif rt.config.predictor_mode == "learned":
                 step_fn = getattr(rt, "step_shadow_params", None)
                 if step_fn is not None:
                     kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx = step_fn(has_draft_ctx)
@@ -1217,7 +1551,7 @@ class PreparedTieredRoutedExperts:
                     start_slot,
                     run_l0_gru if self._is_layer_zero else 0,
                     l0_add_ctx if self._is_layer_zero else 0,
-                    *var_args,
+                    *var_args, rate_slabs=getattr(rt, "rate_slabs", None),
                 )
             else:
                 _op_fork_direct_prefetch(
@@ -1246,7 +1580,6 @@ class PreparedTieredRoutedExperts:
                 # 4. Run zero-copy direct-pool decode MoE directly over device_pool.
                 out = _run_direct_pool()
             elif self._is_trellis_p8:
-                assert self.staged is not None
                 assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
                 assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
                 # 3. Wait for any Layer l misses and bind zero-copy P8 pointers into device_pool.
@@ -1265,21 +1598,8 @@ class PreparedTieredRoutedExperts:
                     )
                 else:
                     overlapped_p8_unpack_args = p8_unpack_args
-                _op_wait_and_bind_p8(
-                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
-                    rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
-                    self._layer_w13_base_upload, self._layer_w2_base,
-                    local_ids, rt.feat_scratch,
-                    self._layer_handle, E, rt.cache_dir,
-                    *overlapped_p8_unpack_args,
-                )
-                # 4. Run unmodified b12x TrellisMX P8 Routed Experts directly over device_pool.
-                out = self.staged(
-                    source,
-                    local_ids,
-                    local_weights,
-                    prequant_a_values=prequant_a_values,
-                    prequant_a_scales=prequant_a_scales,
+                out = self._run_p8(
+                    source, local_ids, local_weights, overlapped_p8_unpack_args, prequant_a_values, prequant_a_scales, prepacked_p8,
                 )
             else:
                 assert self.staged is not None
@@ -1303,6 +1623,8 @@ class PreparedTieredRoutedExperts:
                 )
 
             pending = (pred_source, ids, weights, None)
+            if refill is not None and slabs is None:
+                pending += (self._layer_handle, self.tokens)
             if defer_join:
                 return out, pending
 
@@ -1352,6 +1674,8 @@ class PreparedTieredRoutedExperts:
                 self._atom_bytes,
                 self._sfb_bytes,
             )
+            if self.dense_l2 is not None:
+                self.dense_l2.experts(out, rt.prefill_cold_count)
             # Pass 0: compute all VRAM-resident experts directly from DEVICE_POOL while Cold Wave 0 transfers overlap.
             torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_wave(
                 rt.device_pool,
@@ -1420,10 +1744,8 @@ class PreparedTieredRoutedExperts:
             return (out, None) if defer_join else out
 
         if self._is_trellis_p8:
-            # Resident-first zero-stall Pass 0 + overlapped Cold Waves over DEVICE_POOL.
-            # Pass 0 computes all VRAM-resident experts while Cold Wave 0 transfers asynchronously
-            # over PCIe into bypass_ring; empty waves exit in ~0.5 us with zero GDDR7 accumulation.
-            assert self.staged is not None
+            # Pass 0 computes resident experts while the first cold bank is in flight.
+            assert self.staged is not None or prepacked_p8 is not None
             assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
             assert (
                 rt.vram_slot_byte_off is not None
@@ -1431,8 +1753,17 @@ class PreparedTieredRoutedExperts:
                 and rt.expert_rate_all is not None
                 and rt.rate_bytes is not None
             )
-            wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
-            max_active = min(E, self.tokens * self.top_k)
+            stream = self.stream
+            if prepacked_p8 is None and ids.shape[0] != self.tokens and (
+                stream is None or not (
+                    (self.tokens == 128 and borrowed is None)
+                    or (rt.config.prefill_tile == self.tokens and borrowed is not None)
+                )
+                or ids.shape[0] % self.tokens or ids.shape[0] % stream.rows or defer_join
+            ):
+                raise ValueError("stationary prefill requires complete P8 stripes and a valid workspace")
+            wave_cap = rt.config.prefill_ring_slots // 2 if stream is not None else max(1, min(E, int(rt.prefill_wave_cap)))
+            max_active = min(E, ids.numel())
             k_max = max(1, (max_active + wave_cap - 1) // wave_cap)
             pass0_ids = torch.empty_like(ids)
             pass0_weights = torch.empty_like(weights)
@@ -1466,13 +1797,35 @@ class PreparedTieredRoutedExperts:
                 wave_n_cmds,
                 self._atoms_per_expert,
             )
-            out = self.staged(
-                source,
-                pass0_ids,
-                pass0_weights,
-                prequant_a_values=prequant_a_values,
-                prequant_a_scales=prequant_a_scales,
-            )
+
+            if self.dense_l2 is not None:
+                self.dense_l2.experts(pass0_ids, rt.prefill_cold_count)
+
+            if getattr(self, "_derived_scales", False):
+                from . import derived
+                pass0_ids = derived.expand(rt, self._layer_p8, pass0_ids)
+
+            def run_p8(route_ids, route_weights):
+                if prepacked_p8 is not None:
+                    return prepacked_p8.project(self._layer_p8, route_ids, route_weights)
+                return self.staged(
+                    source, route_ids, route_weights, prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                )
+
+            if stream is not None:
+                if prequant_a_values is not None or prequant_a_scales is not None:
+                    raise ValueError("streaming P8 expects BF16 source rows")
+                out, lanes, scratch = stream.allocate(source, borrowed)
+                seen = torch.zeros_like(ids)
+                collect(
+                    source, ids, pass0_ids, pass0_weights, self._layer_w13_base_upload, self._layer_w2_base,
+                    scratch, lanes, seen, stream.rows, stream.handle, rt.cache_dir,
+                )
+            else:
+                out = run_p8(pass0_ids, pass0_weights)
+                if prepacked_p8 is not None:
+                    out = prepacked_p8.collect(out, pass0_ids, first=True)
             wave_dev_pool = rt.device_pool if self._atoms_per_expert > 1 else None
             wave_unpack_scratch = rt.trellis_unpack_scratch if self._atoms_per_expert > 1 else None
             wave_writeback = 1 if self._atoms_per_expert > 1 else 0
@@ -1480,7 +1833,7 @@ class PreparedTieredRoutedExperts:
                 _op_trellis_tiled_wave_prepare(
                     rt.dir_meta,
                     rt._state_reads,
-                    out,
+                    seen if stream is not None else out,
                     ids,
                     weights,
                     num_valid_tokens,
@@ -1513,14 +1866,30 @@ class PreparedTieredRoutedExperts:
                     self._hidden_size,
                     wave_writeback,
                 )
-                part = self.staged(
-                    source,
-                    wave_ids,
-                    wave_weights,
-                    prequant_a_values=prequant_a_values,
-                    prequant_a_scales=prequant_a_scales,
+                _sync_eager_cuda_stream(source)
+                ready_ids = wave_ids
+                if getattr(self, "_derived_scales", False):
+                    ready_ids = derived.expand(rt, self._layer_p8, wave_ids)
+                if stream is not None:
+                    collect(
+                        source, ids, ready_ids, wave_weights, self._layer_w13_base_upload, self._layer_w2_base,
+                        scratch, lanes, seen, stream.rows, stream.handle, rt.cache_dir,
+                    )
+                    continue
+                part = run_p8(ready_ids, wave_weights)
+                if prepacked_p8 is not None:
+                    prepacked_p8.collect(part, ready_ids, first=False)
+                else:
+                    _op_add_bf16_if_active(out, part, rt.prefill_active_flag, rt.cache_dir)
+            if stream is not None:
+                assert self._layer_scale_component_packed is not None
+                reduce_fc2(
+                    lanes, ids, pass0_ids, seen, weights, num_valid_tokens,
+                    self._layer_scale_component_packed, out, torch.empty_like(ids, dtype=torch.int8),
+                    128 if self.tokens == 128 else min(ids.shape[0], 8192), rt.prefill_wave_cap, False, rt.cache_dir,
                 )
-                _op_add_bf16_if_active(out, part, rt.prefill_active_flag, rt.cache_dir)
+            if getattr(self, "_derived_scales", False):
+                derived.clear(self._layer_p8, out)
             return (out, None) if defer_join else out
 
         # Staged prefill chunk-tiled path (non-direct-pool formats such as MXFP4 or a4_prefill).
@@ -1563,6 +1932,8 @@ class PreparedTieredRoutedExperts:
                 self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
             )
+            if tile_start == 0 and self.dense_l2 is not None:
+                self.dense_l2.experts(local_ids, rt.active_count, rt.wait_comp_slots, rt.gather_src_slots)
             _sync_eager_cuda_stream(source)
             if tile_end < E:
                 _op_prefill_prefetch_tile(

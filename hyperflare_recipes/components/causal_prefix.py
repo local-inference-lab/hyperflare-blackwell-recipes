@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Checked the CPU policy for measured single-rank replay.
+
 """Allocate a fixed token budget among causal speculative prefixes.
 
 Each submitted row starts with its pending token. Further tokens are admitted
@@ -9,16 +11,22 @@ original request slot. Confidence is FP32; sequential products and ordering use
 FP64, including the distinction between positive and negative zero.
 """
 
+import math
+
 import torch
 import triton
 import triton.language as tl
 
+from .adaptive_pricing import _threshold
+from .draft_row_pricing import _row_price
+
 
 @triton.jit
-def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
+def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid, State,
               ROW_STRIDE: tl.constexpr, COLUMN_STRIDE: tl.constexpr,
               B: tl.constexpr, D: tl.constexpr, P: tl.constexpr,
-              CAPACITY: tl.constexpr, BLOCK: tl.constexpr):
+              CAPACITY: tl.constexpr, BLOCK: tl.constexpr, FIXED_ROWS: tl.constexpr,
+              History=None, Costs=None, Expected=None, LATENCY: tl.constexpr = False):
     row = tl.arange(0, BLOCK)
     inside = row < B
     submitted = tl.load(Submitted + row, inside, other=False) != 0
@@ -33,27 +41,68 @@ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
         value = tl.load(Confidence + row * ROW_STRIDE + position * COLUMN_STRIDE,
                         submitted & inside, other=0.)
         bad |= submitted & (~(value >= 0.) | ~(value <= 1.))
+        if History is not None:
+            price = tl.load(Costs + row * D + position, submitted & inside, other=1.)
+            bad |= submitted & (~(price > 0.) | ~(price < float("inf")))
     count = tl.sum(submitted.to(tl.int32), 0)
     good = (tl.sum(bad.to(tl.int32), 0) == 0) & (count <= P)
     length = submitted.to(tl.int32)
     survival = tl.full((BLOCK,), 1., tl.float64)
+    if History is not None:
+        threshold, probe = _threshold(History, count, LATENCY)
+        output = length.to(tl.float64)
+    if State is not None:
+        expected = count.to(tl.float64)
+        pending_only, priced, cost = _row_price(State, count)
+    elif FIXED_ROWS is not None:
+        expected = count.to(tl.float64)
+        cost = expected + tl.full((), FIXED_ROWS, tl.float64)
     # Only the winner's immediate frontier advances. A global sort of all
     # cumulative products would not preserve the required causal tie order.
-    for _ in range(tl.minimum(tl.maximum(P - count, 0), B * D)):
+    remaining = tl.minimum(tl.maximum(P - count, 0), B * D)
+    if State is not None:
+        remaining = tl.where(pending_only, 0, remaining)
+    while remaining > 0:
+        remaining -= 1
         eligible = submitted & (length < limit) & good
         confidence = tl.load(Confidence + row * ROW_STRIDE + (length - 1) * COLUMN_STRIDE,
                              eligible, other=0.).to(tl.float64)
         probability = survival * confidence
-        bits = probability.to(tl.int64, bitcast=True)
+        score = probability
+        if History is not None:
+            price = tl.load(Costs + row * D + (length - 1), eligible, other=1.)
+            score = probability / price.to(tl.float64)
+        bits = score.to(tl.int64, bitcast=True)
         ordered = tl.where(bits < 0, bits ^ 0x7fffffffffffffff, bits)
         maximum = tl.max(tl.where(eligible, ordered, -9223372036854775808), 0)
         tied = eligible & (ordered == maximum)
+        if History is not None:
+            best = tl.maximum(maximum, 0).to(tl.float64, bitcast=True)
+            take = (maximum > 0) & ((best >= threshold) | probe)
+            probe = probe & False
+            tied &= take
+            remaining = tl.where(take, remaining, 0)
+        if State is not None or FIXED_ROWS is not None:
+            # Positive scores retain their FP64 bits in the ordering key.
+            # Negative zero and an empty frontier cannot pay for a row.
+            best = tl.maximum(maximum, 0).to(tl.float64, bitcast=True)
+            take = (maximum > 0) & (best * cost >= expected)
+            if State is not None:
+                take |= ~priced
+            tied &= take
+            remaining = tl.where(take, remaining, 0)
+            expected += best
+            cost += 1.
         shortest = tl.min(tl.where(tied, length, 2147483647), 0)
         tied &= length == shortest
         first_slot = tl.min(tl.where(tied, slot, 9223372036854775807), 0)
         winner = tied & (slot == first_slot)
         survival = tl.where(winner, probability, survival)
+        if History is not None:
+            output += tl.where(winner, probability, 0.)
         length += winner.to(tl.int32)
+    if History is not None:
+        tl.store(Expected + row, tl.where(good, output, 0.), inside)
     tl.store(Lengths + row, tl.where(good, length, 0), inside)
     tl.store(Valid + row, submitted & good, inside)
 
@@ -68,18 +117,37 @@ class PreparedCausalPrefixAllocation:
     row, or more pending tokens than ``token_capacity``, clears both outputs
     for the entire cohort. Successful lengths include the pending token.
 
+    With fixed_cost_rows set, one active row costs one unit on top of a
+    fixed step cost. Admit the best next guess only if its cumulative
+    survival pays for one more row at the expected output rate so far.
+    Alternatively, price_state holds four signed 64-bit counters per live
+    batch size: sample count, full time, pending time and extra rows. With
+    neither input the allocator spends the budget even at zero confidence.
+
     The outputs must have disjoint live storage from the inputs and each other. The component mutates
-    only the two outputs and allocates no GPU scratch. TP callers must supply
+    only the two outputs and optional per-request expected output. Adaptive pricing
+    accepts history, causal costs and expected output in place of fixed or sampled pricing. TP callers must supply
     identical confidence and cohort inputs on every participating rank.
     """
 
     def __init__(self, confidence, slots, submitted, source_valid, prefix_limits,
-                 output_lengths, valid_output, *, token_capacity, request_capacity):
+                 output_lengths, valid_output, *, token_capacity, request_capacity,
+                 fixed_cost_rows=None, price_state=None):
+        if fixed_cost_rows is not None:
+            if not math.isfinite(fixed_cost_rows) or fixed_cost_rows < 0:
+                raise ValueError("fixed step cost must be finite and nonnegative")
+            fixed_cost_rows = float(fixed_cost_rows)
         if confidence.device.type != "cuda":
             raise ValueError("prefix allocation requires CUDA tensors")
         if confidence.ndim != 2 or confidence.dtype != torch.float32:
             raise ValueError("prefix confidence requires a two-dimensional FP32 tensor")
         batch, depth = confidence.shape
+        if price_state is not None and (
+            fixed_cost_rows is not None or price_state.shape != (batch + 1, 4)
+            or price_state.dtype != torch.int64 or price_state.device != confidence.device
+            or not price_state.is_contiguous()
+        ):
+            raise ValueError("measured cost requires exclusive contiguous int64 state per cohort size")
         if not 1 <= batch <= request_capacity <= 64 or not 1 <= depth < (1 << 31) - 1:
             raise ValueError("prefix allocation requires 1 <= batch <= request_capacity <= 64 and positive depth within Int32 token lengths")
         if not isinstance(token_capacity, int) or not 0 <= token_capacity <= 2147483647:
@@ -92,17 +160,17 @@ class PreparedCausalPrefixAllocation:
             if (tensor.shape != (batch,) or tensor.dtype != dtype
                     or tensor.device != confidence.device or not tensor.is_contiguous()):
                 raise ValueError("prefix allocation vectors require matching contiguous shapes, dtypes, and devices")
-        self.args = (confidence, slots, submitted, source_valid, prefix_limits, output_lengths, valid_output,
+        self.args = (confidence, slots, submitted, source_valid, prefix_limits, output_lengths, valid_output, price_state,
                      confidence.stride(0), confidence.stride(1), batch, depth, token_capacity,
-                     request_capacity, triton.next_power_of_2(batch))
+                     request_capacity, triton.next_power_of_2(batch), fixed_cost_rows)
 
     def functional(self):
         self.geometry = self.args[7:]
         self.args = None
         return self
 
-    def __call__(self, confidence, slots, submitted, source_valid, prefix_limits, output_lengths):
+    def __call__(self, confidence, slots, submitted, source_valid, prefix_limits, output_lengths, *adaptive):
         valid = torch.empty_like(submitted)
         torch.library.wrap_triton(_allocate)[(1,)](confidence, slots, submitted, source_valid,
-            prefix_limits, output_lengths, valid, *self.geometry, num_warps=4, enable_fp_fusion=False)
+            prefix_limits, output_lengths, valid, *self.geometry, *adaptive, num_warps=4, enable_fp_fusion=False)
         return valid

@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
+# Checked the CPU policy for measured single-rank replay.
+
 """Causal confidence heads and prefix budget selection."""
 
 import math
-import heapq
 
 import torch
 
+from .draft_budget import allocate_draft_budget as allocate_draft_budget
 from .linear import UnquantizedProjection
 
 
@@ -49,29 +51,6 @@ def lagged_budget(confidences, costs):
         expected += survival
         utilities.append(expected / cost)
     return max(range(len(utilities)), key=utilities.__getitem__) + 1
-
-
-def allocate_draft_budget(confidences, budget):
-    """Allocate a fixed draft count across causal request prefixes.
-
-    The caller chooses the budget independently of these sampled proposals.
-    A request's next confidence enters the frontier only after its preceding
-    position has been admitted. Ties prefer the earlier position, then request.
-    """
-    if type(budget) is not int or budget < 0:
-        raise ValueError("draft budget must be a nonnegative integer")
-    rows = [tuple(row) for row in confidences]
-    if any(not math.isfinite(p) or not 0 <= p <= 1 for row in rows for p in row):
-        raise ValueError("confidence must be finite and in [0, 1]")
-    frontier = [(-row[0], 0, slot) for slot, row in enumerate(rows) if row]
-    heapq.heapify(frontier)
-    counts = [0] * len(rows)
-    for _ in range(min(budget, sum(map(len, rows)))):
-        probability, position, slot = heapq.heappop(frontier)
-        counts[slot] += 1
-        if position + 1 < len(rows[slot]):
-            heapq.heappush(frontier, (probability * rows[slot][position + 1], position + 1, slot))
-    return tuple(counts)
 
 
 class PreparedDraftConfidence:

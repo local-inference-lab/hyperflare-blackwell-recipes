@@ -16,13 +16,17 @@ Covers:
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import inspect
 import os
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from ignition import planning
+from ignition.preparation import core_snapshot, rebuild_manifest
+from ignition.registry import ResolvedModel
 
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.host_embedding import HostRowGather
@@ -36,7 +40,7 @@ from hyperflare_recipes.components.weight_gather import _precompact_wob_config
 from hyperflare_recipes.recipes.deepseek41 import bootstrap
 from hyperflare_recipes.recipes.deepseek41.decoder_prefill import encoder_capacities
 from hyperflare_recipes.recipes.deepseek41.engram import _select_engram_dual_proj_rows
-from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Checkpoint
 from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
     EMBED_TOKENS_BYTES,
     MARKOV_EMBED_BYTES,
@@ -267,19 +271,67 @@ def test_trellismx_host_staging_policies_and_tp1_admission_histogram(
     assert m.vision_stage_copy == "kernel"
     assert m.vision_arena_host is True
     assert m.shared_vision_slab is True
-    assert m.markov_embed_host is True
-    assert m.markov_stage_rows is vp
+    assert m.markov_embed_host is (world > 1)
+    assert m.markov_stage_rows is (world > 1 and vp)
     assert m.engram_staging_host is True
     assert m.admission_histogram_host is True
     assert m.host_offload_bytes == (
         EMBED_TOKENS_BYTES
-        + MARKOV_EMBED_BYTES
+        + (MARKOV_EMBED_BYTES if world > 1 else 0)
         + VISION_TOWER_BYTES
         + VISION_ARENA_BYTES
     )
     # Resident overlaps host embed on side stream; offload keeps main-stream order for prepare_step_context.
     assert pol.decode.overlap_host_embed is (not offload)
     assert pol.tiered_offload is offload
+
+
+@pytest.mark.parametrize("shards", [None, 1, 2, 6])
+def test_trellismx_markov_placement_matches_plan_and_manifest(shards):
+    base = RECIPE.checkpoints[1]
+    sidecar = 151_200_000_000
+    size = base.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes + sidecar
+    metadata = {f.name: getattr(base, f.name) for f in fields(base)}
+    metadata.update(device_bytes=size, scale_compressed_device_bytes={"csf": size})
+    checkpoint = DeepSeek41Checkpoint(**metadata, trellismx_sidecar_bytes=sidecar)
+    parameters = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True, offload_only=True),
+    )
+    gpu = planning.Gpu(0, "SM120", "GPU-0", 96 << 30, 96 << 30, (12, 0))
+    standalone = bootstrap.PreparationConfig(
+        parameters=parameters, devices=(0,), is_sm121=False, trellismx_sidecar_sha256="a" * 64,
+    )
+    assert not standalone.policy.memory.markov_embed_host
+    with core_snapshot.export_options(None, lcm_shards=shards):
+        plan = planning.fit(RECIPE, checkpoint, (gpu,), parameters=parameters)
+        assert plan.fits
+        policy = plan.parameters.resolve_policy(plan.parameter_context)
+        config = bootstrap.PreparationConfig(
+            parameters=plan.parameters, devices=(0,), is_sm121=False,
+            trellismx_sidecar_sha256="a" * 64, lcm_shards=shards,
+        )
+        manifest = rebuild_manifest.from_plan(ResolvedModel(RECIPE, checkpoint), plan)
+        rank_shards, rank_policy = standalone.rank_layout()
+        assert rank_shards == shards
+        assert rank_policy.draft_weight_layout_fingerprint() == policy.draft_weight_layout_fingerprint()
+        explicit = replace(standalone, policy=standalone.policy)
+        assert explicit.rank_layout()[1] is standalone.policy
+
+    parked = shards in (2, 6)
+    assert policy.memory.markov_embed_host is parked
+    assert config.policy.memory.markov_embed_host is parked
+    assert plan.weights_bytes == (
+        RECIPE.base_weights_bytes(checkpoint, 1, parameters.speculation)
+        - checkpoint.trellismx_sidecar_bytes - policy.memory.host_offload_bytes
+    )
+    values = {p["key"]: p["value"] for p in manifest["parameters"]}
+    fingerprint = values.get("deepseek41.draft_weight_layout_fingerprint")
+    if parked:
+        peer = RECIPE.parameters.resolve_policy(world_size=2, trellismx=True)
+        assert fingerprint == {"string_value": peer.draft_weight_layout_fingerprint()}
+    else:
+        assert fingerprint is None
 
 
 def test_bootstrap_admission_host_allocator_applies_at_world_size_1():

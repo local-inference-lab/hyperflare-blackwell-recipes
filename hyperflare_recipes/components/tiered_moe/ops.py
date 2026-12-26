@@ -54,8 +54,22 @@ def temporary_expert_loading():
         _ACTIVE_STORAGE.reset(token)
 
 
-def _kernel_mod(cache_dir: str):
-    return init_tiered_kernel(Path(cache_dir))
+def _kernel_mod(cache_dir: str, latency_profile: bool = False):
+    return init_tiered_kernel(Path(cache_dir), latency_profile=latency_profile)
+
+
+@torch.library.custom_op("flare::restrict_draft_routes", mutates_args=("selected", "ids", "weights"))
+def restrict_draft_routes(
+    logits: torch.Tensor, bias: torch.Tensor, offsets: torch.Tensor,
+    selected: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+    depth: int, scale: float, normalize: bool, cache_dir: str,
+) -> None:
+    _kernel_mod(cache_dir).restrict_draft_routes(logits, bias, offsets, selected, ids, weights, depth, scale, normalize)
+
+
+@restrict_draft_routes.register_fake
+def _fake_restrict_draft_routes(logits, bias, offsets, selected, ids, weights, depth, scale, normalize, cache_dir):
+    pass
 
 
 # State list layout (29 tensors, all persistent on CUDA):
@@ -78,6 +92,24 @@ def _kernel_mod(cache_dir: str):
 #
 # Staging list layout (8 tensors):
 #   [0] stg_w1, [1] stg_w2, [2] stg_w1s, [3] stg_w2s, [4] stg_a1g, [5] stg_w1a, [6] stg_a2g, [7] stg_w2a
+
+
+def init_varrate(
+    mod: Any, state: list[torch.Tensor], layer_weights: torch.Tensor, priority_order: torch.Tensor,
+    expert_rate_all: torch.Tensor, rate_bytes: torch.Tensor, vram_offsets: torch.Tensor, ram_offsets: torch.Tensor,
+    status: torch.Tensor, layers: int, experts: int, num_rates: int, max_vram_slots: int, max_ram_slots: int,
+    min_bypass: int | tuple[int, int, int], s_active_max: int, device_pool: torch.Tensor,
+    unpack_scratch: torch.Tensor | None, atoms_per_expert: int, hidden_size: int, *,
+    pool_bytes_out: torch.Tensor | None, residency_plan: torch.Tensor | None,
+    rate_slabs: torch.Tensor | None = None, pinned_draft_ids: torch.Tensor | None = None, workspace_end: int = 0,
+) -> None:
+    mod.tiered_moe_init_varrate(
+        *state[:3], layer_weights, priority_order, expert_rate_all, rate_bytes, vram_offsets, ram_offsets,
+        *state[3:22], status, layers, experts, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
+        *state[22:28], device_pool, unpack_scratch, atoms_per_expert, hidden_size, 1,
+        comp_slot_expected=state[28], pool_bytes_out=pool_bytes_out, residency_plan=residency_plan,
+        rate_slabs=rate_slabs, pinned_draft_ids=pinned_draft_ids, workspace_end=workspace_end,
+    )
 
 
 def _canonical_state_reads(
@@ -111,7 +143,8 @@ def _wait_n_cmds_read(active_reads: list[torch.Tensor]) -> torch.Tensor | None:
 
 @torch.library.custom_op(
     "flare::tiered_moe_demand_and_remap",
-    mutates_args=("dir_meta", "active_count", "out_local_ids", "out_weights"),
+    mutates_args=("dir_meta", "active_count", "out_local_ids", "out_weights", "demand_window", "refill", "rate_slabs",
+                  "groups", "l2_misses"),
 )
 def _op_demand_and_remap(
     dir_meta: torch.Tensor,
@@ -137,10 +170,19 @@ def _op_demand_and_remap(
     expert_rate_all: torch.Tensor | None = None,
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
-    direct_p8_mode: int = 0,
+    direct_p8_mode: int = 0,  # Preserve global expert IDs (1) or also group duplicates (2).
+    decayed_admission: bool = False,
+    demand_window: torch.Tensor | None = None,
+    refill: torch.Tensor | None = None,
+    rate_slabs: torch.Tensor | None = None,
+    groups: torch.Tensor | None = None,
+    wave: int = 0,
+    reuse_bypass_slots: bool = False,
+    l2_misses: torch.Tensor | None = None,
+    latency_profile: bool = False,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
+    _kernel_mod(cache_dir, latency_profile).tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
         state_reads[4], state_reads[5], state_reads[6], state_reads[7],
@@ -155,7 +197,8 @@ def _op_demand_and_remap(
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
         atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
-        num_rates, direct_p8_mode,
+        num_rates, direct_p8_mode, decayed_admission, demand_window, refill, rate_slabs, groups, wave,
+        reuse_bypass_slots, l2_misses,
     )
 
 
@@ -165,7 +208,52 @@ def _fake_demand_and_remap(
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1, direct_p8_mode=0,
+    num_rates=1, direct_p8_mode=0, decayed_admission=False, demand_window=None, refill=None, rate_slabs=None,
+    groups=None, wave=0, reuse_bypass_slots=False, l2_misses=None, latency_profile=False,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_idle_refill",
+    mutates_args=("dir_meta", "refill", "rate_slabs"),
+)
+def _op_idle_refill(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    active: list[torch.Tensor],
+    refill: torch.Tensor,
+    after_merge: torch.Tensor,
+    vram_offsets: torch.Tensor,
+    ram_offsets: torch.Tensor,
+    rates: torch.Tensor,
+    sizes: torch.Tensor,
+    layer: int,
+    experts: int,
+    rows: int,
+    window_us: int,
+    atoms_per_expert: int,
+    cache_dir: str,
+    rate_slabs: torch.Tensor | None = None,
+    auxiliary_stream: int = 0,
+    latency_profile: bool = False,
+) -> None:
+    stream = main = torch.cuda.current_stream(after_merge.device)
+    if auxiliary_stream:
+        stream = torch.cuda.ExternalStream(auxiliary_stream, device=after_merge.device)
+        stream.wait_stream(main)
+    state = [*state_reads[:2], dir_meta, *state_reads[2:]]
+    with torch.cuda.stream(stream):
+        _kernel_mod(cache_dir, latency_profile).tiered_moe_idle_refill(
+            state, active, refill, vram_offsets, ram_offsets, rates, sizes, layer, experts, rows,
+            window_us, atoms_per_expert, rate_slabs,
+        )
+
+
+@_op_idle_refill.register_fake
+def _fake_idle_refill(
+    dir_meta, state_reads, active, refill, after_merge, vram_offsets, ram_offsets, rates, sizes,
+    layer, experts, rows, window_us, atoms_per_expert, cache_dir, rate_slabs=None, auxiliary_stream=0, latency_profile=False,
 ) -> None:
     pass
 
@@ -223,6 +311,7 @@ def _op_demand_and_wait(
     atoms_per_expert: int = 0,
     atom_bytes: int = 0,
     sfb_bytes: int = 0,
+    decayed_admission: bool = False,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_demand_and_wait(
@@ -238,7 +327,7 @@ def _op_demand_and_wait(
         active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
         layer, num_experts, s_active, tile_start, tile_end,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
-        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected, decayed_admission,
     )
 
 
@@ -246,7 +335,7 @@ def _op_demand_and_wait(
 def _fake_demand_and_wait(
     dir_meta, state_reads, active_count, active_reads, route_ids, route_weights, num_valid_tokens,
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
-    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, decayed_admission=False,
 ) -> None:
     pass
 
@@ -332,9 +421,62 @@ def _fake_tile_prepare(
     pass
 
 
+@torch.library.custom_op("flare::tiered_moe_router_mix", mutates_args=("history", "estimate"))
+def _op_router_mix(
+    residual: torch.Tensor,
+    ffn_comb: torch.Tensor | None,
+    attention_comb: torch.Tensor,
+    attention_pre: torch.Tensor,
+    live: torch.Tensor,
+    history: torch.Tensor,
+    estimate: torch.Tensor,
+    layer: int,
+    cache_dir: str,
+) -> None:
+    _kernel_mod(cache_dir).tiered_moe_router_mix(
+        residual, ffn_comb, attention_comb, attention_pre, live, history, estimate, layer,
+    )
+
+
+@_op_router_mix.register_fake
+def _fake_router_mix(residual, ffn_comb, attention_comb, attention_pre, live, history, estimate, layer, cache_dir):
+    pass
+
+
+@torch.library.custom_op("flare::tiered_moe_fork_router_mix", mutates_args=("history", "estimate"))
+def _op_fork_router_mix(
+    residual: torch.Tensor,
+    ffn_comb: torch.Tensor | None,
+    attention_comb: torch.Tensor,
+    attention_pre: torch.Tensor,
+    live: torch.Tensor,
+    history: torch.Tensor,
+    estimate: torch.Tensor,
+    layer: int,
+    coefficient_stream: int,
+    auxiliary_stream: int,
+    cache_dir: str,
+) -> None:
+    """Mix on the prediction stream once the coefficient stream has written its outputs."""
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=residual.device)
+    auxiliary.wait_stream(torch.cuda.ExternalStream(coefficient_stream, device=residual.device))
+    with torch.cuda.stream(auxiliary):
+        _kernel_mod(cache_dir).tiered_moe_router_mix(
+            residual, ffn_comb, attention_comb, attention_pre, live, history, estimate, layer,
+        )
+
+
+@_op_fork_router_mix.register_fake
+def _fake_fork_router_mix(
+    residual, ffn_comb, attention_comb, attention_pre, live, history, estimate, layer,
+    coefficient_stream, auxiliary_stream, cache_dir,
+):
+    pass
+
+
 @torch.library.custom_op(
     "flare::tiered_moe_fork_direct_prefetch",
-    mutates_args=("dir_meta", "pred_tok"),
+    mutates_args=("dir_meta", "pred_tok", "rate_slabs"),
 )
 def _op_fork_direct_prefetch(
     dir_meta: torch.Tensor,
@@ -365,20 +507,30 @@ def _op_fork_direct_prefetch(
     expert_rate_all: torch.Tensor | None = None,
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
+    router_kind: int = -1,
+    router_threshold: float = 1.1,
+    router_top_k: int = 0,
+    rate_slabs: torch.Tensor | None = None,
+    early_norm: torch.Tensor | None = None,
+    latency_profile: bool = False,
 ) -> None:
     del pred_tok, order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
     pred_nv: torch.Tensor | None = None
-    if num_valid_tokens is not None:
+    if router_kind == 0:
+        pred_nv = num_valid_tokens
+    elif num_valid_tokens is not None:
         # Copy transient num_valid_tokens into a persistent 4-byte slot on the main stream before
         # forking so main-stream transient arena reuse cannot clobber it while auxiliary kernels run.
         pred_nv = pred_reads[3]
         pred_nv.copy_(num_valid_tokens.reshape(1), non_blocking=True)
-    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    auxiliary.wait_stream(main)
+    auxiliary = main
+    if router_kind != 0 or early_norm is not None:
+        auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
+        auxiliary.wait_stream(main)
     with torch.cuda.stream(auxiliary):
-        _kernel_mod(cache_dir).tiered_moe_direct_prefetch(
+        _kernel_mod(cache_dir, latency_profile).tiered_moe_direct_prefetch(
             state_reads[0], state_reads[1], dir_meta,
             state_reads[2], state_reads[3],
             state_reads[4], state_reads[5], state_reads[6], state_reads[7],
@@ -395,7 +547,8 @@ def _op_fork_direct_prefetch(
             v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk,
             atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
             vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
-            pred_reads[4] if len(pred_reads) >= 5 else None,
+            pred_reads[4] if router_kind < 0 and len(pred_reads) >= 5 else None,
+            router_kind, router_threshold, router_top_k, rate_slabs, early_norm,
         )
 
 
@@ -407,7 +560,8 @@ def _fake_fork_direct_prefetch(
     auxiliary_stream, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1,
+    num_rates=1, router_kind=-1, router_threshold=1.1, router_top_k=0, rate_slabs=None, early_norm=None,
+    latency_profile=False,
 ) -> None:
     pass
 
@@ -565,7 +719,7 @@ def _fake_fork_predict_shadow_recur(
 
 @torch.library.custom_op(
     "flare::tiered_moe_fork_predict_shadow_recur_handle",
-    mutates_args=("dir_meta", "pred_tok"),
+    mutates_args=("dir_meta", "pred_tok", "rate_slabs"),
 )
 def _op_fork_predict_shadow_recur_handle(
     dir_meta: torch.Tensor,
@@ -607,6 +761,7 @@ def _op_fork_predict_shadow_recur_handle(
     expert_rate_all: torch.Tensor | None = None,
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
+    rate_slabs: torch.Tensor | None = None,
 ) -> None:
     (
         inv_h_scale,
@@ -657,7 +812,7 @@ def _op_fork_predict_shadow_recur_handle(
             atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
             kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx,
             vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
-            pred_reads[4] if len(pred_reads) >= 5 else None,
+            pred_reads[4] if len(pred_reads) >= 5 else None, rate_slabs,
         )
 
 
@@ -670,7 +825,7 @@ def _fake_fork_predict_shadow_recur_handle(
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     kv_slot_offset=0, start_slot=0, run_l0_gru=0, l0_add_ctx=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1,
+    num_rates=1, rate_slabs=None,
 ) -> None:
     pass
 
@@ -688,8 +843,9 @@ def _op_join_predict(
     num_valid_tokens: torch.Tensor | None,
     routed_out: torch.Tensor,
     auxiliary_stream: int,
+    resident_estimate: torch.Tensor | None = None,
 ) -> None:
-    del dir_meta, pred_tok, source, route_ids, route_weights, num_valid_tokens
+    del dir_meta, pred_tok, source, route_ids, route_weights, num_valid_tokens, resident_estimate
     main = torch.cuda.current_stream(routed_out.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=routed_out.device)
     main.wait_stream(auxiliary)
@@ -698,14 +854,14 @@ def _op_join_predict(
 @_op_join_predict.register_fake
 def _fake_join_predict(
     dir_meta, pred_tok, source, route_ids, route_weights, num_valid_tokens,
-    routed_out, auxiliary_stream,
+    routed_out, auxiliary_stream, resident_estimate=None,
 ) -> None:
     pass
 
 
 @torch.library.custom_op(
     "flare::tiered_moe_wait_and_gather",
-    mutates_args=("dir_meta", "device_pool", "staging", "local_ids_dep"),
+    mutates_args=("dir_meta", "device_pool", "staging", "local_ids_dep", "rate_slabs"),
 )
 def _op_wait_and_gather(
     dir_meta: torch.Tensor,
@@ -732,9 +888,18 @@ def _op_wait_and_gather(
     i_atom: int = 0,
     n64_repack: int = 0,
     canonical_presplit: int = 0,
+    rate_slabs: torch.Tensor | None = None,
 ) -> None:
     del local_ids_dep, pred_order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, v_unpk, _comp_expected = _canonical_state_reads(state_reads)
+    draft = ()
+    if not staging:
+        from .draft import draft_staging
+
+        _, staging = draft_staging(device_pool, active_reads[0].numel(), (b_w1, b_w2, b_w1s, b_w2s))
+        draft = tuple(layer_scales[4:])
+        if len(draft) != 3:
+            raise ValueError("draft gather requires slot offsets and two resident scale planes")
     _kernel_mod(cache_dir).tiered_moe_wait_and_gather(
         state_reads[0], state_reads[1], dir_meta, device_pool,
         state_reads[2], state_reads[3], state_reads[4], state_reads[5],
@@ -746,7 +911,8 @@ def _op_wait_and_gather(
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, _wait_n_cmds_read(active_reads),
-        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, canonical_presplit,
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, canonical_presplit, *draft,
+        rate_slabs=rate_slabs,
     )
 
 
@@ -755,7 +921,7 @@ def _fake_wait_and_gather(
     dir_meta, state_reads, device_pool, active_count, active_reads, staging, layer_scales, local_ids_dep, pred_order_dep,
     layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
-    canonical_presplit=0,
+    canonical_presplit=0, rate_slabs=None,
 ) -> None:
     pass
 
@@ -1034,8 +1200,61 @@ def _fake_embed_prefetch(
 
 
 @torch.library.custom_op(
+    "flare::tiered_moe_split_p8",
+    mutates_args=("gate_up", "down", "hits", "hit_weights", "misses", "miss_weights"),
+)
+def _op_split_p8(
+    dir_meta: torch.Tensor,
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    unpack: torch.Tensor,
+    offsets: torch.Tensor,
+    rates: torch.Tensor,
+    sizes: torch.Tensor,
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    hits: torch.Tensor,
+    hit_weights: torch.Tensor,
+    misses: torch.Tensor,
+    miss_weights: torch.Tensor,
+    layer: int,
+    cache_dir: str,
+) -> None:
+    _kernel_mod(cache_dir).split_p8_routes(
+        dir_meta, active_count, *active_reads[:3], unpack, offsets, rates, sizes,
+        gate_up, down, ids, weights, hits, hit_weights, misses, miss_weights, layer,
+    )
+
+
+@_op_split_p8.register_fake
+def _fake_split_p8(
+    dir_meta, active_count, active_reads, unpack, offsets, rates, sizes, gate_up, down, ids, weights,
+    hits, hit_weights, misses, miss_weights, layer, cache_dir,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::tiered_moe_join_wait", mutates_args=("dir_meta", "gate_up", "down"))
+def _op_join_wait(
+    dir_meta: torch.Tensor,
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
+    output: torch.Tensor,
+    auxiliary_stream: int,
+) -> None:
+    torch.cuda.current_stream(output.device).wait_stream(torch.cuda.ExternalStream(auxiliary_stream, device=output.device))
+
+
+@_op_join_wait.register_fake
+def _fake_join_wait(dir_meta, gate_up, down, output, auxiliary_stream) -> None:
+    pass
+
+
+@torch.library.custom_op(
     "flare::tiered_moe_wait_and_bind_p8",
-    mutates_args=("dir_meta", "layer_w13_base_upload", "layer_w2_base", "local_ids_dep"),
+    mutates_args=("dir_meta", "layer_w13_base_upload", "layer_w2_base", "local_ids_dep", "rate_slabs"),
 )
 def _op_wait_and_bind_p8(
     dir_meta: torch.Tensor,
@@ -1058,24 +1277,31 @@ def _op_wait_and_bind_p8(
     atoms_per_expert: int = 0,
     hidden_size: int = 0,
     enable_ram_writeback: int = 1,
+    auxiliary_stream: int = 0,
+    rate_slabs: torch.Tensor | None = None,
 ) -> None:
     del local_ids_dep, pred_order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_p8(
-        state_reads[0], state_reads[1], dir_meta,
-        state_reads[2], state_reads[3], state_reads[4], state_reads[5],
-        state_reads[8], state_reads[9],
-        state_reads[12], state_reads[15], state_reads[17], state_reads[19],
-        active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
-        vram_slot_byte_off, expert_rate_all, rate_bytes,
-        layer_w13_base_upload, layer_w2_base,
-        layer, num_experts,
-        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
-        device_pool, unpack_scratch,
-        state_reads[16], ram_slot_byte_off, state_reads[20],
-        atoms_per_expert, hidden_size, enable_ram_writeback,
-        comp_expected,
-    )
+    stream = None
+    if auxiliary_stream:
+        stream = torch.cuda.ExternalStream(auxiliary_stream, device=dir_meta.device)
+        stream.wait_stream(torch.cuda.current_stream(dir_meta.device))
+    with torch.cuda.stream(stream):
+        _kernel_mod(cache_dir).tiered_moe_wait_and_bind_p8(
+            state_reads[0], state_reads[1], dir_meta,
+            state_reads[2], state_reads[3], state_reads[4], state_reads[5],
+            state_reads[8], state_reads[9],
+            state_reads[12], state_reads[15], state_reads[17], state_reads[19],
+            active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
+            vram_slot_byte_off, expert_rate_all, rate_bytes,
+            layer_w13_base_upload, layer_w2_base,
+            layer, num_experts,
+            v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
+            device_pool, unpack_scratch,
+            state_reads[16], ram_slot_byte_off, state_reads[20],
+            atoms_per_expert, hidden_size, enable_ram_writeback,
+            comp_expected, rate_slabs,
+        )
 
 
 @_op_wait_and_bind_p8.register_fake
@@ -1084,7 +1310,8 @@ def _fake_wait_and_bind_p8(
     layer_w13_base_upload, layer_w2_base, local_ids_dep, pred_order_dep,
     layer, num_experts, cache_dir,
     device_pool=None, unpack_scratch=None, ram_slot_byte_off=None,
-    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1,
+    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1, auxiliary_stream=0,
+    rate_slabs=None,
 ) -> None:
     pass
 

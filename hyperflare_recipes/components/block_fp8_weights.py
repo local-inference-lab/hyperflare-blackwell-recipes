@@ -289,11 +289,15 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         tiled: bool = True,
         retain_scale_rows: bool = True,
         contiguous_pair: bool = False,
+        pack_output=(),
     ):
         """Pack WO-A/WO-B MXFP8 projections with optional zero-copy contiguous ``(values, scale_mma)`` pairing."""
         from b12x.gemm import wo_projection
 
-        pack_transient = bool(contiguous_pair)
+        # The four-group TP2 WO-A tile duplicate cannot share the packed representation.
+        if 2 in pack_output:
+            tiled = False
+        pack_transient = bool(contiguous_pair or pack_output)
         a, sa, ra, ca = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=pack_transient)
         b, sb, rb, cb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=pack_transient)
         self._session.flush()
@@ -333,6 +337,10 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         if not retain_scale_rows:
             wo_a = replace(wo_a, scale_rows=None)
             wo_b = replace(wo_b, scale_rows=None)
+        if pack_output:
+            from .packed_output import persist_output
+
+            return persist_output(replace(packed, wo_a=wo_a, wo_b=wo_b), pack_output)
         if pack_transient:
             wo_a = _pack_mxfp8_pair_persistent(wo_a)
             wo_b = _pack_mxfp8_pair_persistent(wo_b)

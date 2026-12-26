@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
+
 """Parallel draft proposals, stochastic target verification and accepted-state commits."""
 
 from collections.abc import Mapping
@@ -252,6 +253,7 @@ def align_proposal_draft_surv(
     width: int,
     active: torch.Tensor | None = None,
     query_lengths: torch.Tensor | None = None,
+    max_rows: int = 8,
 ) -> torch.Tensor | None:
     """Build per-token confidence-prioritized survival weights for propose()-stage early prefetch.
 
@@ -260,11 +262,15 @@ def align_proposal_draft_surv(
     (exact ``1.0`` at position 0, priority-ordered by live draft confidence across draft depths)
     while inactive or unadmitted positions receive ``0.0``.
     """
-    if width <= 1 or batch * width > 8:
+    if width <= 1 or batch * width > max_rows:
         return None
     weights = _draft_survival_table(confidence, batch=batch, max_depth=width - 1)
     if weights is None:
-        return None
+        mask = active if active is not None else query_lengths
+        if batch * width <= 8 or mask is None:
+            return None
+        # The strict predictor needs the admission mask even without confidence.
+        weights = torch.ones((batch, width), device=mask.device, dtype=torch.float32)
     if weights.shape[1] < width:
         weights = torch.nn.functional.pad(weights, (0, width - weights.shape[1]), value=0.0)
     if active is not None:
@@ -281,10 +287,11 @@ def gather_packed_draft_surv(
     metadata: Metadata,
     *,
     batch: int,
+    max_rows: int = 8,
 ) -> torch.Tensor | None:
     """Gather packed per-token confidence-prioritized survival weights aligned with ``metadata``."""
     t_pack = int(metadata.positions.shape[0])
-    if t_pack <= 0 or t_pack > 8:
+    if t_pack <= 0 or t_pack > max_rows:
         return None
     surv_table = _draft_survival_table(confidence, batch=batch)
     if surv_table is None:
@@ -397,16 +404,23 @@ class PreparedParallelDraftRound:
     """
 
     sparse_verification = False
+    block_verification = False
     use_compact_target_logits: bool = False
     point_mass_proposal = False
     fuse_decode_prologue = False
     deferred_vocab_norm = False
     supports_early_engram_publish = False
+    _draft_block_size = None
+
+    @property
+    def draft_block_size(self):
+        return self.owner.block_size if self._draft_block_size is None else self._draft_block_size
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  reported_verification_width=None, point_mass_proposal=False,
-                 fuse_decode_prologue=None, deferred_vocab_norm=None):
+                 fuse_decode_prologue=None, deferred_vocab_norm=None, draft_block_size=None, block_verification=False,
+                 priced_limits=None, target_offset_in_blocks=False):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         policy = getattr(owner, "policy", None)
@@ -416,6 +430,8 @@ class PreparedParallelDraftRound:
             if fuse_decode_prologue is None else bool(fuse_decode_prologue)
         )
         self.vocab_fused_summary = bool(getattr(decode_policy, "vocab_fused_summary", False))
+        self.fuse_chain_checks = getattr(decode_policy, "fuse_chain_checks", False)
+        self.fuse_target_sampling = getattr(decode_policy, "fuse_target_sampling", False)
         self.overlap_logprobs = bool(
             getattr(decode_policy, "logprob_single_exchange", False)
             or getattr(decode_policy, "fuse_decode_prologue", False)
@@ -429,6 +445,21 @@ class PreparedParallelDraftRound:
                 raise ValueError("vocabulary_top_k must be an integer in [1, 64]")
         self.vocabulary_top_k = vocabulary_top_k
         self.sparse_verification = vocabulary_top_k is not None
+        if block_verification and (
+            generate_proposals or proposal_only or width <= 1 or point_mass_proposal
+            or self.vocabulary_parallel or self.sparse_verification or verification_dummy is not None
+            or owner.weights.shard.world_size != 1
+        ):
+            raise ValueError("dense block verification requires a single-rank target with draft rows")
+        if target_offset_in_blocks and (width != 1 or self.vocabulary_parallel or self.sparse_verification):
+            raise ValueError("block offsets require a dense width-one chain")
+        self.target_offset_in_blocks = target_offset_in_blocks
+        self.block_verification = block_verification
+        if priced_limits is not None and (not 1 <= batch <= 8 or generate_proposals or proposal_only
+                or point_mass_proposal or owner.weights.shard.world_size != 1
+                or not (self.vocabulary_parallel or block_verification)):
+            raise ValueError("draw pricing requires a TP1 block verifier")
+        self.priced_limits = priced_limits
         self.name = name
         self.verification_dummy = verification_dummy
         tokens = batch * width if target_token_capacity is None else target_token_capacity
@@ -505,7 +536,12 @@ class PreparedParallelDraftRound:
             name=name + ".context",
             workspace=o.workspace,
         )
-        block = o.block_size
+        self._draft_block_size = draft_block_size
+        block = self.draft_block_size
+        if draft_block_size is not None and (
+            not proposal_only or type(block) is not int or not o.logit_offset + w - 1 <= block <= o.block_size
+        ):
+            raise ValueError("proposal block must cover the requested logits within draft scratch capacity")
         self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
         if w == 1 or not generate_proposals:
             self.draft = None
@@ -662,6 +698,7 @@ class PreparedParallelDraftRound:
                 batch=b, width=w,
                 row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
+                fuse_target_sampling=self.fuse_target_sampling,
                 **grammar_kw,
             )
         else:
@@ -670,6 +707,7 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
+                fuse_target_sampling=self.fuse_target_sampling,
                 **grammar_kw,
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
@@ -841,6 +879,19 @@ class PreparedParallelDraftRound:
                 )
             commit_logits = None
             commit_logprobs = logprobs
+        elif self.block_verification:
+            from .vocabulary_sampling import PreparedVocabularyBlockVerification
+
+            # One rank owns the vocabulary. The target has already gathered
+            # any compact head into logical rows before verification.
+            verify = PreparedVocabularyBlockVerification(
+                self.probabilities, self.drafts, target.probabilities, *args,
+                rng=o.rng, draft_valid=self.valid, target_valid=target.valid,
+                token_limits=o.inputs.query_lengths[:b], workspace=None,
+                start=0, runtime=None, session=o.session, coordinator=o.collectives["coordinator"],
+                name=self.name + ".verification", priced_limits=self.priced_limits,
+            )
+            verify.prepare()
         else:
             verify = PreparedStochasticVerification(
                 self.probabilities,
@@ -853,10 +904,13 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
                 dummy=self.verification_dummy,
+                fuse_chain_checks=self.fuse_chain_checks,
+                target_offset_in_blocks=self.target_offset_in_blocks,
             )
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
                 name=self.name, result_runtime=getattr(o, "result_runtime", None))
+        if not sparse_verification:
             commit_logits = (
                 None
                 if private
@@ -945,7 +999,7 @@ class PreparedParallelDraftRound:
                                    device=o.requests.histogram.device).view(b, w - 1, -1)
             else:
                 local = torch.empty(self.draft.local_logit_shape, dtype=self.draft.local_logit_dtype,
-                                    device=o.requests.histogram.device).view(b, o.block_size, -1)
+                                    device=o.requests.histogram.device).view(b, self.draft_block_size, -1)
                 base = local[:, o.logit_offset:o.logit_offset + w - 1]
             transition = ({} if self.recurrent is not None else dict(
                 embedding=o.weights.draft.markov_embedding, head=o.weights.draft.markov_head,
@@ -1028,7 +1082,7 @@ class PreparedParallelDraftRound:
             target_valid=target.valid, token_limits=o.inputs.query_lengths[:b], workspace=None,
             draft_tile_masses=self.draft_tile_masses, target_tile_masses=retained.get("tile_masses"),
             draft_norm_stats=self.draft_norm_stats, target_norm_stats=retained.get("norm_stats"),
-            point_mass_proposal=self.point_mass_proposal, **index_kwargs)
+            point_mass_proposal=self.point_mass_proposal, priced_limits=self.priced_limits, **index_kwargs)
         verify.prepare()
         from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
 
@@ -1069,10 +1123,12 @@ class PreparedParallelDraftRound:
 
     @property
     def _early_embed_prefetcher(self):
-        if self.width <= 1 or self.batch * self.width > 8:
+        if self.width <= 1 or self.batch * self.width > 16:
             return None
         decoder = getattr(self, "decoder", None)
         if decoder is not None:
+            if self.batch * self.width > getattr(decoder, "prediction_rows", 8):
+                return None
             if getattr(decoder, "supports_early_embed_prefetch", False) and callable(
                 getattr(decoder, "prefetch_early_from_draft", None)
             ):
@@ -1101,6 +1157,8 @@ class PreparedParallelDraftRound:
 
         rt = TieredMoeRuntime.from_weights(weights)
         if rt is not None and getattr(rt, "supports_early_embed_prefetch", False):
+            if self.batch * self.width > getattr(rt, "prediction_rows", 8):
+                return None
             return lambda cands, ctx, surv: bool(
                 rt.prefetch_early_from_tokens(
                     cands,
@@ -1140,6 +1198,7 @@ class PreparedParallelDraftRound:
             width=self.width,
             active=active,
             query_lengths=query_lengths,
+            max_rows=16,  # The selected prefetcher has already checked the runtime capacity.
         )
         return prefetcher(candidates, ctx_aligned, surv_aligned)
 
@@ -1225,7 +1284,7 @@ class PreparedParallelDraftRound:
             seed = torch.empty((b,), dtype=torch.int64, device=device)
             sampled = torch.empty((b,), dtype=torch.int64, device=device)
             if self.draft is not None:
-                fused_draft_inputs = torch.empty((b, o.block_size), dtype=torch.int64, device=device)
+                fused_draft_inputs = torch.empty((b, self.draft_block_size), dtype=torch.int64, device=device)
                 fused_draft_lengths = torch.empty((b,), dtype=torch.int32, device=device)
                 fused_markov_token = torch.empty((b,), dtype=torch.int64, device=device)
             seams.launch_fused_decode_propose_setup_pdl(
@@ -1272,7 +1331,7 @@ class PreparedParallelDraftRound:
             row_slots = o.inputs.row_slot_ids[:b]
             q_lengths = o.inputs.query_lengths[:b]
             has_draft = self.draft is not None
-            block = o.block_size if has_draft else 1
+            block = self.draft_block_size if has_draft else 1
             can_fuse_prologue = bool(
                 getattr(self, "fuse_decode_prologue", False)
                 and device.type == "cuda"
@@ -1380,7 +1439,7 @@ class PreparedParallelDraftRound:
                             if getattr(self, "distribution_confidence", False) else None)
         candidates_filled = False
         if self.draft is not None:
-            block = o.block_size
+            block = self.draft_block_size
             if fused_draft_inputs is not None:
                 draft_inputs = fused_draft_inputs
                 draft_lengths = fused_draft_lengths
@@ -1816,7 +1875,9 @@ class PreparedParallelDraftRound:
         else:
             draft_ctx = None
         draft_surv = (
-            gather_packed_draft_surv(proposal.confidence, metadata, batch=b)
+            gather_packed_draft_surv(
+                proposal.confidence, metadata, batch=b, max_rows=getattr(self.decoder, "prediction_rows", 8),
+            )
             if getattr(self.decoder, "accepts_draft_surv", False)
             else None
         )
@@ -1923,21 +1984,28 @@ class PreparedParallelDraftRound:
         else:
             target_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                               for name, (shape, dtype) in target.layout.items()}
-            consume_inputs = isinstance(verify, PreparedStochasticVerification)
-            verify_scratch = {
-                name: torch.empty(shape, dtype=dtype, device=logits.device)
-                for name, (shape, dtype) in verify.layout.items()
-                if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
-            }
+            if not self.block_verification:
+                consume_inputs = isinstance(verify, PreparedStochasticVerification)
+                verify_scratch = {
+                    name: torch.empty(shape, dtype=dtype, device=logits.device)
+                    for name, (shape, dtype) in verify.layout.items()
+                    if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
+                }
             target_logits = logits if use_compact else logits.view(b, w, -1)
             compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
             offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target.run(target_scratch, target_logits, candidates=proposal.drafts,
                 **compact_kwargs, **limit_kwargs, **offset_kwargs)
-            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
-            acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
-                target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
-                **verify_kwargs, **limit_kwargs)
+            if self.block_verification:
+                acceptance = verify.run(
+                    probabilities, proposal.drafts, target_scratch["probabilities"],
+                    proposal.valid, target_scratch["valid"], token_limits=query_limits,
+                )
+            else:
+                verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
+                acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
+                    target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
+                    **verify_kwargs, **limit_kwargs)
         logprobs_obj = getattr(commit, "logprobs", None)
         can_overlap_logprobs = bool(
             logprobs_obj is not None

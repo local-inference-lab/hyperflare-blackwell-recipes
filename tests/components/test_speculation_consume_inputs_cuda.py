@@ -5,6 +5,7 @@
 """Bit-exact parity for fused Triton probability validation and in-place masking."""
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
@@ -23,11 +24,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("limited", [False, True])
-@pytest.mark.parametrize("init_consume_inputs", [False, True])
+# complete snapshot under the same compiler and FlashInfer draw reservation.
+@pytest.mark.parametrize("limited,init_consume_inputs,fused,width,vocab,strided", [
+    (limited, consume, False, 4, 256, False) for limited in (False, True) for consume in (False, True)
+] + [(True, True, True, 4, 256, False), (True, True, True, 4, 256, True),
+     (True, False, True, 8, 129280, False)])
 @torch.no_grad()
-def test_consume_inputs_matches_reference_compiled_and_captured(limited, init_consume_inputs):
-    batch, width, vocab = 4, 4, 256
+def test_consume_inputs_matches_reference_compiled_and_captured(
+    limited, init_consume_inputs, fused, width, vocab, strided
+):
+    batch = 4
     device = torch.device("cuda:0")
     state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
     for row in range(batch):
@@ -71,18 +77,29 @@ def test_consume_inputs_matches_reference_compiled_and_captured(limited, init_co
     torch.cuda.synchronize()
     expected = {name: tensor.cpu().clone() for name, tensor in vars(ref.output).items()}
 
+    def column(source):
+        if not strided:
+            return source
+        # Odd indices hold zeros, including the gap before the second seed.
+        data = torch.zeros(2 * source.numel(), device=device, dtype=source.dtype)
+        return data[::2].copy_(source)
+
+    requests = replace(state, generation=column(state.generation), status=column(state.status),
+                       seed=column(state.seed)) if strided else state
     op = PreparedStochasticVerification(
         q.clone(),
         ids,
         p.clone(),
-        state,
+        requests,
         slots,
         epochs,
         live,
         rng=rng,
         token_limits=limits,
         consume_inputs=init_consume_inputs,
+        fuse_chain_checks=fused,
     )
+    assert op.fuse_chain_checks == fused
     if init_consume_inputs:
         assert "safe_draft_probs" not in op.layout
         assert "safe_target_probs" not in op.layout
@@ -98,6 +115,9 @@ def test_consume_inputs_matches_reference_compiled_and_captured(limited, init_co
             else:
                 assert torch.equal(actual_tensor, expected_tensor), (limited, name)
     op.functional()
+    run_slots, run_epochs, run_limits = column(slots), column(epochs), column(limits)
+    if strided:
+        op.rng = SpeculativeRngState(column(rng.generation), column(rng.target_offset))
     scratch = {
         name: torch.empty(shape, device=device, dtype=dtype)
         for name, (shape, dtype) in PreparedStochasticVerification.scratch_layout(
@@ -121,6 +141,9 @@ def test_consume_inputs_matches_reference_compiled_and_captured(limited, init_co
             p_valid,
             drafts=ids,
             draft_valid=q_valid,
+            slots=run_slots,
+            generations=run_epochs,
+            token_limits=run_limits,
             disjoint=True,
             consume_inputs=True,
         )
@@ -150,4 +173,36 @@ def test_consume_inputs_matches_reference_compiled_and_captured(limited, init_co
             out_buf[name].cpu().contiguous().view(torch.uint8),
             expected_tensor.contiguous().view(torch.uint8),
         ), (limited, name)
+    if fused:
+        for name in ("seed_bits", "offset"):
+            assert torch.equal(scratch[name], getattr(ref, name)), name
+        # Share a slot across two live generations. The stale entry cannot
+        # invalidate the other. Equal generations must invalidate both.
+        slots[1] = 0
+        ids[0, -1] = vocab
+        ids[3, 0] = 0
+        rng.generation[0] = 6
+        for generation, length, valid in (
+            (6, width - 1, [True, False, False, True]),
+            (7, width - 1, [False, False, False, True]),
+            (6, width, [False, False, False, True]),
+        ):
+            epochs[1] = generation
+            limits[0] = length
+            if strided:
+                run_slots.copy_(slots)
+                run_epochs.copy_(epochs)
+                run_limits.copy_(limits)
+                op.rng.generation.copy_(rng.generation)
+            ref_call()
+            q_in.copy_(q)
+            p_in.copy_(p)
+            graph.replay()
+            assert out_buf["valid"].tolist() == valid
+            for name, tensor in vars(ref.output).items():
+                assert torch.equal(out_buf[name].view(torch.uint8), tensor.view(torch.uint8)), name
+            for actual, masked in ((q_in, ref.safe_draft_probs), (p_in, ref.safe_target_probs)):
+                assert torch.equal(actual.view(torch.uint8), masked.view(torch.uint8))
+            for name in ("safe_ids", "seed_bits", "offset", "independent_accepted", "emitted_drafts"):
+                assert torch.equal(scratch[name], getattr(ref, name)), name
     graph.reset()

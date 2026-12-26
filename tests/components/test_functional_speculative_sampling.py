@@ -229,15 +229,20 @@ def test_proposal_launches_use_runtime_prefix_rng_and_output_operands(monkeypatc
         assert all(value is not old for value in kernel.args for old in (prefix, seed, offset, sampled))
 
 
-@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize(("width", "block_offsets"), [(1, False), (1, True), (4, False)])
 @pytest.mark.parametrize("invalid_target", [False, True])
-def test_verification_routes_runtime_validity_rng_and_independent_results(monkeypatch, width, invalid_target):
+def test_verification_routes_runtime_validity_rng_and_independent_results(monkeypatch, width, invalid_target, block_offsets):
     import hyperflare_recipes.components.speculation as verification
 
     state = request_state()
     rng = SpeculativeRngState.allocate("cpu", capacity=2)
     rng.generation.copy_(torch.tensor([1, 0]))
-    rng.target_offset.copy_(torch.tensor([17, 29]))
+    # Two tested drafts use Philox blocks 0 and 1. A width-one
+    # continuation at scalar offset 4 would reuse the second test.
+    from hyperflare_recipes.components.vocabulary_sampling import _draw_reservation
+
+    start = _draw_reservation(3) if block_offsets else 17
+    rng.target_offset.copy_(torch.tensor([start, 29]))
     draft = torch.full((2, width - 1, 64), 1 / 64)
     target = torch.full((2, width, 64), 1 / 64)
     drafts = torch.arange(3, 3 + width - 1).expand(2, -1).contiguous()
@@ -247,7 +252,8 @@ def test_verification_routes_runtime_validity_rng_and_independent_results(monkey
     if invalid_target:
         target_valid[0, -1] = False
     operation = PreparedStochasticVerification(draft, torch.full_like(drafts, -1), target, state,
-        *metadata(), rng=rng, draft_valid=torch.zeros_like(draft_valid), token_limits=limits)
+        *metadata(), rng=rng, draft_valid=torch.zeros_like(draft_valid), token_limits=limits,
+        target_offset_in_blocks=block_offsets)
     operation._prepared = True
     for mask in operation.probability_masks:
         mask.prepared = True
@@ -273,8 +279,10 @@ def test_verification_routes_runtime_validity_rng_and_independent_results(monkey
     assert actual.valid.tolist() == [not invalid_target, True]
     assert actual.proposed_count.tolist() == [0 if invalid_target else width, min(width, 2)]
     assert calls[0][0].tolist() == (state.seed.view(torch.int64) ^ verification.TARGET_RNG_DOMAIN).tolist()
-    assert calls[0][1].tolist() == [17, 0]
-    assert rng.target_offset.tolist() == [17, 29]
+    assert calls[0][1].tolist() == [16 if block_offsets else 17, 0]
+    assert rng.target_offset.tolist() == [start, 29]
+    if block_offsets:
+        assert actual.rng_increment.tolist() == [0 if invalid_target else 4, 4]
     assert operation.output is operation.drafts is operation.draft_valid is operation.dummy is None
     assert all(mask.source is mask.destination is mask.valid is mask.dummy is mask.snapshot is None
                for mask in operation.probability_masks)

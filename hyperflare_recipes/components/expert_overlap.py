@@ -97,6 +97,14 @@ def _run_shared_expert(
     def project(value, index, output):
         bases = encoded[encoding_offsets[index] : encoding_offsets[index + 1]]
         step_flags = None if not flag_indices or flag_indices[index] < 0 else flags[flag_indices[index]]
+        if scale_kinds[index] in (6, 7, 8):
+            from . import packed_shared
+
+            if index or external_encoded or bases:
+                raise ValueError("packed shared gate/up requires BF16 input")
+            packed_shared.project(value, weights[index], output, workspace, scale_kinds[index],
+                                  plans[index], step_flags)
+            return
         if index == 0 and external_encoded and not quantizers[0]:
             from b12x import gemm
             from b12x.preparation.types import plan_from_handle
@@ -885,7 +893,11 @@ class ConcurrentSharedExpert:
         self.streamk_nbytes = 0
         sizes = []
         for index, projection in enumerate(self.projections):
-            if isinstance(projection, BlockFP8Projection):
+            if getattr(projection, "packed_shared", None) is not None:
+                self.weights[index], self.scales[index] = projection.packed_shared.stored, None
+                self.scale_kinds[index] = projection.shared_kind
+                sizes.append(projection.workspace_nbytes)
+            elif isinstance(projection, BlockFP8Projection):
                 shape = self.output_layouts[1 if index == 1 else 0][0]
                 rows = shape[0]
                 columns = projection.weight.in_features

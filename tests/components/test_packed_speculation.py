@@ -4,6 +4,7 @@
 """Prepared round metadata must outlive both sequential sampling workspaces."""
 
 from types import SimpleNamespace
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -22,6 +23,69 @@ def operands(*, distribution_confidence=False, confidence_head=None, device="cpu
         validator=SimpleNamespace(validation_input=torch.zeros((1, 8), dtype=torch.bfloat16, device=device)))
     target = SimpleNamespace(batch=b, width=6, owner=owner, target_token_capacity=8)
     return source, target
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_host_gets_raw_confidence_and_device_uses_calibration(monkeypatch, broadcast):
+    from hyperflare_recipes.components import packed_speculation as ps
+
+    @dataclass
+    class Proposal:
+        active: torch.Tensor
+        confidence: torch.Tensor
+        candidates: torch.Tensor
+
+    source, target = operands()
+    target.width = source.width
+    target.priced_limits = None
+    owner = source.owner
+    owner.inputs.row_slot_ids = torch.arange(4)
+    owner.inputs.row_generations = owner.requests.generation = torch.ones(4)
+    owner.requests.status = torch.tensor([0, 2, 0, 0])
+    owner.inputs.live_rows = 2
+    owner.frame = torch.tensor([1])
+    raw = torch.tensor([[.3, .6]] * 4)
+    adjusted = torch.zeros_like(raw)
+    adjusted[0] = torch.tensor([.8, .4])
+    proposal = Proposal(torch.ones(4, dtype=torch.bool), raw, torch.zeros(4, 3, dtype=torch.long))
+    source.probability_shape = (4, 2, 8)
+    source.propose = lambda **kw: proposal
+    source.commit_draft_rng = lambda **kw: None
+    target.verify = lambda admitted, *, proposal, probabilities: (
+        admitted, proposal.confidence, SimpleNamespace(emitted_count=torch.ones(4))
+    )
+    op = object.__new__(PreparedPackedSpeculativeRound)
+    op.source, op.target = source, target
+    op.adaptive = (torch.zeros(9, 9), torch.zeros(8), None)
+    op.prefix_limits = torch.full((4,), 3, dtype=torch.int32)
+    op.confidence_output = torch.full((2, 5, 3), -1.)
+    op.fused_gather = False
+    op.broadcast = (lambda tensors: None) if broadcast else None
+    op.on_tokens_ready = None
+
+    def head(p):
+        return p.confidence
+
+    def allocate(confidence, slots, submitted, valid, *args):
+        torch.testing.assert_close(confidence, adjusted)
+        return submitted & valid
+
+    head.offset = 0
+    op.confidence_head = head
+    op.allocator = allocate
+    def features(*args, realized=False, draw_limits=None):
+        assert not realized and draw_limits is None
+        return adjusted, torch.ones_like(raw)
+
+    monkeypatch.setattr(ps, "price_features", features)
+    monkeypatch.setattr(torch.library, "wrap_triton", lambda kernel: {(1,): lambda *a, **kw: None})
+    admitted, survival, _ = op()
+    assert admitted.tolist() == [True, False, False, False]
+    torch.testing.assert_close(survival, adjusted)
+    expected = torch.zeros(5, 3)
+    expected[0, :2] = torch.tensor([.3, .6])
+    torch.testing.assert_close(op.confidence_output[1], expected)
+    assert (op.confidence_output[0] == -1.).all()
 
 
 @pytest.mark.parametrize("independent_descriptor", [False, True])

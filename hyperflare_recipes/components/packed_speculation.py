@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
+# Checked the CPU policy for measured single-rank replay.
+
 """One captured proposal, bounded causal allocation, and target commit.
 
 The host supplies immutable per-request prefix ceilings and reserves their cache
@@ -24,7 +26,9 @@ from hyperflare_recipes.components.collectives import (
     _roce,
     packed_broadcast_layout,
 )
+from .adaptive_pricing import _finish, price_features, price_limits
 from .causal_prefix import PreparedCausalPrefixAllocation
+from .draft_row_pricing import _finish_price_sample, _start_price_sample
 from .paged_batch import pack_engram_metadata
 from .split_draft import PreparedDraftConfidence
 
@@ -253,6 +257,21 @@ def _mask_and_publish_confidence_kernel(
         tl.store(ValidOut + row, ok, mask=in_b)
 
 
+def cap_proposal_lengths(probabilities, drafts, valid, limits, cutoff):
+    """Limit later positions using q of already offered tokens, including the crossing token."""
+    depth = drafts.shape[1]
+    indices = drafts.clamp(0, probabilities.shape[2] - 1).unsqueeze(-1)
+    selected = probabilities.gather(2, indices).squeeze(-1)
+    survival = torch.ones_like(limits, dtype=torch.float64)
+    result = limits
+    for i in range(depth - 1):
+        survival = survival * selected[:, i].double()
+        stop = valid[:, i] & (survival < cutoff) & (result > i + 2)
+        result = torch.where(stop, i + 2, result)
+    # Invalid host limits must still reach cohort validation.
+    return torch.where(limits <= depth + 1, result, limits)
+
+
 class PreparedPackedSpeculativeRound:
     """Compose proposal and target tensors within one captured round."""
 
@@ -267,6 +286,9 @@ class PreparedPackedSpeculativeRound:
         on_tokens_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         fuse_decode_prologue: bool | None = None,
         early_engram_publish: bool | None = None,
+        price_state: torch.Tensor | None = None,
+        adaptive: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        latency_profile: bool = False,
     ):
         s, t = source, target
         if (
@@ -302,6 +324,9 @@ class PreparedPackedSpeculativeRound:
         ):
             raise ValueError("host prefix limits must not overlap device-owned query lengths")
         self.source, self.target, self.prefix_limits = s, t, prefix_limits
+        self.confidence_cutoff = getattr(getattr(s, "draft", None), "confidence_cutoff", 0.0)
+        if self.confidence_cutoff and (s.vocabulary_parallel or s.sparse_verification):
+            raise ValueError("draft confidence cutoff requires complete proposal probabilities")
         self.compilation_variant = getattr(t, "compilation_variant", "shared")
         self.confidence_output = confidence_output
         device = o.pool.backing.device
@@ -322,6 +347,34 @@ class PreparedPackedSpeculativeRound:
                 )
             self.confidence_head = None
         self.world = o.weights.shard.world_size
+        if price_state is not None and self.world != 1:
+            raise ValueError("independent replay clocks cannot choose lengths across ranks")
+        self.price_state = price_state
+        if adaptive is not None:
+            if (price_state is not None or self.world != 1
+                    or s.point_mass_proposal or s.sparse_verification or self.confidence_head is None
+                    or self.confidence_cutoff or depth > 7):
+                raise ValueError("adaptive pricing requires an exclusive TP1 DSpark confidence head and full law")
+            for tensor, shape, dtype in zip(adaptive, ((9, 9), (s.probability_shape[-1],), (5323,)),
+                                            (torch.float64, torch.float32, torch.float32), strict=True):
+                if (tensor.shape != shape or tensor.dtype != dtype or tensor.device != device
+                        or not tensor.is_contiguous()):
+                    raise ValueError("adaptive pricing state does not match the packed graph")
+        if getattr(t, "priced_limits", None) is not None:
+            begin = t.priced_limits.data_ptr()
+            end = begin + t.priced_limits.numel() * t.priced_limits.element_size()
+            alias = (begin < prefix_begin + prefix_limits.numel() * prefix_limits.element_size()
+                     and prefix_begin < end)
+            if (adaptive is None or not 1 <= b <= 8 or t.width != s.width
+                    or tuple(t.priced_limits.shape) != (b,) or alias != (b == 1)
+                    or (b == 1 and begin != prefix_begin)
+                    or (begin < query_begin + query_lengths.numel() * query_lengths.element_size()
+                        and query_begin < end)):
+                raise ValueError("draw pricing requires matching depth and separate multi-request scratch")
+        if latency_profile and adaptive is None:
+            raise ValueError("latency profile requires adaptive pricing")
+        self.latency_profile = latency_profile
+        self.adaptive = adaptive
         decode_pol = getattr(getattr(o, "policy", None), "decode", None)
         default_fuse_decode_prologue = bool(getattr(decode_pol, "fuse_decode_prologue", False))
         self.fuse_decode_prologue = (
@@ -353,6 +406,7 @@ class PreparedPackedSpeculativeRound:
             admitted,
             token_capacity=t.target_token_capacity,
             request_capacity=o.requests.capacity,
+            price_state=price_state,
         ).functional()
         runtime = getattr(o, "result_runtime", None)
         if runtime is None:
@@ -525,6 +579,10 @@ class PreparedPackedSpeculativeRound:
             )
             submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
             q_lengths.copy_(prefix_lim)
+        price_state = getattr(self, "price_state", None)
+        if price_state is not None:
+            started = torch.empty((1,), device=slots.device, dtype=torch.int64)
+            torch.library.wrap_triton(_start_price_sample)[(1,)](started, num_warps=1)
         probabilities = torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
         can_defer = bool(getattr(self, "_can_defer_early_prefetch", False))
         if can_defer:
@@ -532,11 +590,34 @@ class PreparedPackedSpeculativeRound:
         else:
             proposal = s.propose(advance_rng=False, probabilities=probabilities)
         s.commit_draft_rng(proposal=proposal)
+        if getattr(self, "confidence_cutoff", 0.0):
+            prefix_lim = cap_proposal_lengths(
+                probabilities, proposal.drafts, proposal.valid, prefix_lim, self.confidence_cutoff,
+            )
         tokens_hook = getattr(self, "on_tokens_ready", None) if on_tokens_ready is None else on_tokens_ready
         if tokens_hook is not None:
             tokens_hook(proposal.candidates, slots)
         confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
         depth = confidence.shape[1]
+        adaptive = getattr(self, "adaptive", None)
+        adaptive_args = ()
+        if adaptive is not None:
+            # The host schedules from the head's own confidence. Only the
+            # allocator and row survival estimates use the calibrated copy.
+            draw_limits = t.priced_limits if batch > 1 else None
+            if draw_limits is not None:
+                price_limits(slots, submitted, o.requests.seed, prefix_lim, draw_limits)
+            adjusted, costs = price_features(
+                adaptive, proposal, probabilities, confidence, submitted, self.confidence_head.offset,
+                realized=t.priced_limits is not None, draw_limits=draw_limits,
+            )
+            expected = torch.empty((batch,), device=slots.device, dtype=torch.float64)
+            started = torch.empty((1,), device=slots.device, dtype=torch.int64)
+            torch.library.wrap_triton(_start_price_sample)[(1,)](started, num_warps=1)
+            adaptive_args = (adaptive[0], costs, expected)
+            if getattr(self, "latency_profile", False):
+                adaptive_args += (True,)
+            paid_candidates = proposal.candidates.contiguous()
         cap, out_d = self.confidence_output.shape[1], self.confidence_output.shape[2]
         block_cap = triton.next_power_of_2(cap)
         prepublished_raw_history = None
@@ -619,9 +700,9 @@ class PreparedPackedSpeculativeRound:
                 BLOCK_CAP=block_cap,
                 num_warps=4,
             )
-            confidence = masked_conf
+            confidence = adjusted if adaptive is not None else masked_conf
             admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+                confidence, slots, submitted, source_valid, prefix_lim, o.inputs.query_lengths[:batch], *adaptive_args
             )
             prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
         elif self.broadcast is None:
@@ -654,8 +735,10 @@ class PreparedPackedSpeculativeRound:
                     & (confidence <= 1).all(1)
                 )
                 confidence = _publish_confidence_eager(confidence)
+            if adaptive is not None:
+                confidence = adjusted
             admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+                confidence, slots, submitted, source_valid, prefix_lim, o.inputs.query_lengths[:batch], *adaptive_args
             )
             if can_defer:
                 admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)
@@ -697,8 +780,10 @@ class PreparedPackedSpeculativeRound:
                 confidence = masked_conf
             else:
                 confidence = _publish_confidence_eager(confidence)
+            if adaptive is not None:
+                confidence = adjusted
             admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+                confidence, slots, submitted, source_valid, prefix_lim, o.inputs.query_lengths[:batch], *adaptive_args
             )
             if can_defer:
                 admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)
@@ -740,10 +825,23 @@ class PreparedPackedSpeculativeRound:
         else:
             proposal = replace(proposal, active=proposal.active & admitted, **extra_fields)
         if prepublished_raw_history is not None:
-            return t.verify(
+            result = t.verify(
                 admitted,
                 probabilities=probabilities,
                 proposal=proposal,
                 prepublished_raw_history=prepublished_raw_history,
             )
-        return t.verify(admitted, probabilities=probabilities, proposal=proposal)
+        else:
+            result = t.verify(admitted, probabilities=probabilities, proposal=proposal)
+        if adaptive is not None:
+            torch.library.wrap_triton(_finish)[(1,)](
+                started, adaptive[0], adaptive[1], submitted, prefix_lim, q_lengths, result[2].emitted_count,
+                paid_candidates, expected, batch, depth, adaptive[1].numel(), block_b,
+                triton.next_power_of_2(batch * (depth + 1)), num_warps=4,
+            )
+        if price_state is not None:
+            torch.library.wrap_triton(_finish_price_sample)[(1,)](
+                started, price_state, submitted, prefix_lim, q_lengths, result[2].emitted_count,
+                B=batch, P=t.target_token_capacity, BLOCK=block_b, num_warps=1,
+            )
+        return result

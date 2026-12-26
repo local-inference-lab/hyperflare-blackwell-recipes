@@ -78,6 +78,7 @@ from hyperflare_recipes.components.packed_speculation import (
     _pack_confidence_and_valid_kernel,
     _packed_round_prologue_kernel,
     _unpack_and_publish_confidence_kernel,
+    cap_proposal_lengths,
 )
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -2427,11 +2428,12 @@ class _ProposalCarryLayout:
     has_norm_stats: bool
     norm_stats_shape: tuple[int, ...]
     device: torch.device
+    confidence_cutoff: float = 0.0
 
     @property
     def stem_count(self) -> int:
-        # slots, submitted, confidence, source_valid, before, active, candidates[, rotary_offsets]
-        return 7 + (1 if self.has_rotary_offsets else 0)
+        # slots, submitted, confidence, source_valid, before, active, candidates[, rotary_offsets][, limits]
+        return 7 + int(self.has_rotary_offsets) + int(self.confidence_cutoff > 0)
 
     @property
     def verify_count(self) -> int:
@@ -2451,6 +2453,8 @@ class _ProposalCarryLayout:
         ]
         if self.has_rotary_offsets:
             out.append(StageTensorSpec((b,), torch.int64, d))
+        if self.confidence_cutoff:
+            out.append(StageTensorSpec((b,), torch.int32, d))
         return tuple(out)
 
     def verify_specs(self) -> tuple[StageTensorSpec, ...]:
@@ -2663,6 +2667,10 @@ class _PackedProposalStage:
         stem_out = [slots, submitted, confidence, source_valid, proposal.before, proposal.active, proposal.candidates]
         if self.layout.has_rotary_offsets:
             stem_out.append(proposal.rotary_offsets)
+        if self.layout.confidence_cutoff:
+            stem_out.append(cap_proposal_lengths(
+                probabilities, proposal.drafts, proposal.valid, prefix_lim, self.layout.confidence_cutoff,
+            ))
         verify_out = [probabilities, proposal.drafts, proposal.valid]
         if self.layout.has_tile_masses:
             verify_out.append(proposal.tile_masses)
@@ -2722,7 +2730,7 @@ class _PackedTargetStemStage:
 
         row_slots = o.inputs.row_slot_ids[:batch]
         row_gens = o.inputs.row_generations[:batch]
-        prefix_lim = p.prefix_limits[:batch]
+        prefix_lim = args[-1] if self.prop_layout.confidence_cutoff else p.prefix_limits[:batch]
         q_lengths = o.inputs.query_lengths[:batch]
         can_fuse_prologue = bool(
             p.fuse_decode_prologue
@@ -3493,6 +3501,7 @@ def _snapshot_proposal_layout(source: PreparedParallelDraftRound) -> _ProposalCa
         drafts=int(source.width - 1),
         width=int(source.width),
         prob_shape=tuple(source.probability_shape),
+        confidence_cutoff=getattr(getattr(source, "draft", None), "confidence_cutoff", 0.0),
         has_rotary_offsets=bool(has_rotary),
         has_tile_masses=has_tile_masses,
         tile_masses_shape=tuple(source.draft_mass_shape) if has_tile_masses else (),
@@ -3578,6 +3587,8 @@ def _build_verify_or_packed_stages(
             packed.broadcast is not None,
             bool(packed.fuse_decode_prologue),
         )
+        if prop_layout.confidence_cutoff:
+            prop_sig += (prop_layout.confidence_cutoff,)
         stages.append(
             CompiledStage(
                 key=f"ds41_proposal_b{prop_layout.batch}_d{prop_layout.drafts}_{_short_sig_tag(prop_sig)}",

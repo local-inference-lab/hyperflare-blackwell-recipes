@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Checked the CPU policy for measured single-rank replay.
+
 """Scalar oracle for the Rust immediate-frontier prefix allocation contract."""
 
 import math
@@ -16,7 +18,7 @@ def total_order(value):
     return (~bits & ((1 << 64) - 1)) if bits >> 63 else bits ^ (1 << 63)
 
 
-def allocate(confidence, slots, submitted, source_valid, limits, budget, capacity):
+def allocate(confidence, slots, submitted, source_valid, limits, budget, capacity, fixed_cost_rows=None):
     batch = len(slots)
     active = [row for row in range(batch) if submitted[row]]
     depth = len(confidence[0])
@@ -28,6 +30,11 @@ def allocate(confidence, slots, submitted, source_valid, limits, budget, capacit
         return [0] * batch, [False] * batch
     lengths = [int(value) for value in submitted]
     survival = [1.] * batch
+    # Score every prefix of the full allocation, keeping the longest tie.
+    best, rate = lengths.copy(), 0.
+    expected = float(len(active))
+    if fixed_cost_rows is not None and active:
+        rate = expected / (fixed_cost_rows + expected)
     for _ in range(budget - len(active)):
         choices = [(survival[row] * float32(confidence[row][lengths[row] - 1]), row)
                    for row in active if lengths[row] < limits[row]]
@@ -37,4 +44,9 @@ def allocate(confidence, slots, submitted, source_valid, limits, budget, capacit
                                        -lengths[item[1]], -slots[item[1]]))
         survival[winner] = probability
         lengths[winner] += 1
-    return lengths, list(submitted)
+        if fixed_cost_rows is not None:
+            expected += probability
+            value = expected / (fixed_cost_rows + sum(lengths))
+            if value >= rate:
+                best, rate = lengths.copy(), value
+    return lengths if fixed_cost_rows is None else best, list(submitted)

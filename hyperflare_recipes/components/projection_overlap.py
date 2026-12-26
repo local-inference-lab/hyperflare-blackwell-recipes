@@ -534,7 +534,14 @@ class ConcurrentProjectionChain:
 
 
 def _run_encoded_with_rope(values_base, mma_base, weight_values, weight_mma_base,
-                           output, workspace, dense_handle, angles, head_dim, rope_dim, *, stream=None):
+                           output, workspace, dense_handle, angles, head_dim, rope_dim, *, stream=None,
+                           short_rows=False):
+    # The scale plane is part of the packed tensor. Stay on the caller's auxiliary stream.
+    if weight_mma_base is None:
+        if head_dim != 512 or rope_dim != 64:
+            raise ValueError("packed query requires 512-wide heads and 64 rotary coordinates")
+        torch.ops.flare.packed_query_out(values_base, mma_base, weight_values, angles, output, short_rows)
+        return
     if angles is not None and run_encoded_dense_rope(
         values_base, mma_base, weight_values, weight_mma_base, output,
         dense_handle, angles, head_dim, rope_dim, rope_split=True, stream=stream,
@@ -599,21 +606,21 @@ def _fake_start_attn_q_rope_flags(
 
 
 @torch.library.custom_op("flare::start_attention_preencoded_rope", mutates_args=("q_out", "workspace"))
-def _start_attn_preencoded_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Tensor,
+def _start_attn_preencoded_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Tensor | None,
                                 q_out: torch.Tensor, values_base: torch.Tensor, row_base: torch.Tensor,
                                 mma_base: torch.Tensor, layer_angles: torch.Tensor | None,
                                 workspace: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
-                                stream: int) -> None:
+                                stream: int, short_rows: bool = False) -> None:
     auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
     auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
     with torch.cuda.stream(auxiliary):
         _run_encoded_with_rope(values_base, mma_base, q_w, q_s, q_out, workspace,
-                               q_plan, layer_angles, head_dim, rope_dim, stream=auxiliary)
+                               q_plan, layer_angles, head_dim, rope_dim, stream=auxiliary, short_rows=short_rows)
 
 
 @_start_attn_preencoded_rope.register_fake
 def _fake_start_attn_preencoded_rope(query_low, q_w, q_s, q_out, values_base, row_base, mma_base,
-                                     layer_angles, workspace, q_plan, head_dim, rope_dim, stream):
+                                     layer_angles, workspace, q_plan, head_dim, rope_dim, stream, short_rows=False):
     pass
 
 
@@ -674,7 +681,7 @@ def _run_attn_aux_indexed(
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends,
     workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
-    flags=(), flag_indices=None,
+    flags=(), flag_indices=None, short_rows=False,
 ) -> None:
     from b12x.attention import dsa_indexer as dsa
     from b12x.preparation.types import plan_from_handle
@@ -711,7 +718,8 @@ def _run_attn_aux_indexed(
         try:
             if q_values_base is not None:
                 _run_encoded_with_rope(q_values_base, q_mma_base, q_w, q_s, q_out, workspace,
-                                       q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary)
+                                       q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary,
+                                       short_rows=short_rows)
             else:
                 _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
                                      q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary,
@@ -728,7 +736,7 @@ def _run_attn_aux_indexed(
 def _start_attn_aux_indexed(
     query_low: torch.Tensor, source: torch.Tensor,
     layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
-    q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
+    q_w: torch.Tensor, q_s: torch.Tensor | None, q_gain: torch.Tensor | None,
     q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
     q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
     iq_w: torch.Tensor, iq_s: torch.Tensor, iq_gain: torch.Tensor | None,
@@ -738,7 +746,7 @@ def _start_attn_aux_indexed(
     packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
     selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
     workspace: torch.Tensor, q_head_dim: int, iq_head_dim: int, rope_dim: int,
-    iw_scale: float, stream: int, handle: int,
+    iw_scale: float, stream: int, handle: int, short_rows: bool = False,
 ) -> None:
     _run_attn_aux_indexed(
         query_low, source, layer_angles, index_angles,
@@ -747,6 +755,7 @@ def _start_attn_aux_indexed(
         q_out, iq_out, iw_out, packed_list, scales_list,
         selector_handles, selector_starts, selector_ends,
         workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+        short_rows=short_rows,
     )
 
 
@@ -757,7 +766,7 @@ def _fake_start_attn_aux_indexed(
     iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends, workspace,
-    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle, short_rows=False,
 ):
     pass
 
@@ -769,7 +778,7 @@ def _fake_start_attn_aux_indexed(
 def _start_attn_aux_indexed_flags(
     query_low: torch.Tensor, source: torch.Tensor,
     layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
-    q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
+    q_w: torch.Tensor, q_s: torch.Tensor | None, q_gain: torch.Tensor | None,
     q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
     q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
     iq_w: torch.Tensor, iq_s: torch.Tensor, iq_gain: torch.Tensor | None,
@@ -780,7 +789,7 @@ def _start_attn_aux_indexed_flags(
     selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
     workspace: torch.Tensor, flags: list[torch.Tensor], flag_indices: list[int],
     q_head_dim: int, iq_head_dim: int, rope_dim: int,
-    iw_scale: float, stream: int, handle: int,
+    iw_scale: float, stream: int, handle: int, short_rows: bool = False,
 ) -> None:
     _run_attn_aux_indexed(
         query_low, source, layer_angles, index_angles,
@@ -789,6 +798,7 @@ def _start_attn_aux_indexed_flags(
         q_out, iq_out, iw_out, packed_list, scales_list,
         selector_handles, selector_starts, selector_ends,
         workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+        short_rows=short_rows,
         flags=flags, flag_indices=flag_indices,
     )
 
@@ -800,7 +810,7 @@ def _fake_start_attn_aux_indexed_flags(
     iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends, workspace, flags, flag_indices,
-    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle, short_rows=False,
 ):
     pass
 
@@ -900,6 +910,7 @@ class ConcurrentAttentionAux:
         self.iq_head_dim = int(iq_head_dim)
         self.rope_dim = int(rope_dim)
         self.q_b = q_b
+        self.short_rows = getattr(q_b, "short_attention", False)
         self.q_preencoded = q_b.encoded is not None and q_b.quantizer_plan is None
         if q_b.encoded is not None and q_b.quantizer_plan is not None:
             raise ValueError("ConcurrentAttentionAux expects preencoded or a16 q_b")
@@ -1055,7 +1066,7 @@ class ConcurrentAttentionAux:
                     self.selector_handles, self.selector_starts, self.selector_ends,
                     workspace, flag_tensors, self.flag_indices,
                     self.q_head_dim, self.iq_head_dim, self.rope_dim,
-                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle, self.short_rows)
             else:
                 _start_attn_aux_indexed(
                     query_low, source, layer_angles, index_angles,
@@ -1067,7 +1078,7 @@ class ConcurrentAttentionAux:
                     q_out, iq_out, iw_out, packed_list, scales_list,
                     self.selector_handles, self.selector_starts, self.selector_ends,
                     workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
-                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle, self.short_rows)
             order_barrier(query_low, [q_out])
             if source is not None:
                 order_barrier(source, [q_out])
@@ -1080,7 +1091,7 @@ class ConcurrentAttentionAux:
                 raise ValueError("preencoded attention overlap requires runtime encoded bases")
             _start_attn_preencoded_rope(query_low, self.q_weights[0], self.q_weights[1], q_out,
                                         *encoded_bases, layer_angles, workspace, self.q_handle,
-                                        self.q_head_dim, self.rope_dim, self.stream_handle)
+                                        self.q_head_dim, self.rope_dim, self.stream_handle, self.short_rows)
         else:
             q_flags = getattr(self, "q_flags", None)
             if q_flags is not None:

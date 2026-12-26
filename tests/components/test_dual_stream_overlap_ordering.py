@@ -520,6 +520,7 @@ def test_concurrent_projection_chain_dependency_path_all_modes(mode):
 )
 def test_concurrent_attention_aux_dependency_path_all_modes(has_indexer, q_preencoded, with_source):
     aux = object.__new__(projection_overlap.ConcurrentAttentionAux)
+    aux.short_rows = False
     aux.has_indexer = has_indexer
     aux.q_preencoded = q_preencoded
     aux.q_layout = ((2, 8), (8, 1), torch.bfloat16)
@@ -1002,6 +1003,7 @@ def test_deepseek41_attention_dependency_paths_all_branches(monkeypatch, branch)
         attn._project_q_b_with_rope = _proj_qb
     else:
         aux = object.__new__(projection_overlap.ConcurrentAttentionAux)
+        aux.short_rows = False
         aux.has_indexer = False
         aux.q_preencoded = False
         aux.q_layout = ((2, 2 * 512), (2 * 512, 1), torch.bfloat16)

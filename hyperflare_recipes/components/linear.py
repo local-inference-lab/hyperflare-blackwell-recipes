@@ -878,6 +878,10 @@ class QuantizedProjection:
         self.workspace_nbytes = self.plan.memory_requirements().scratch_nbytes
         self.workspace = None
         self.preparation_arena = None
+        if getattr(self, "packed_shared", None) is not None:
+            from . import packed_shared
+
+            packed_shared.finalize(self)
         if getattr(self, "_release_weight", False):
             self.weight = None
             self.parts = None
@@ -921,6 +925,13 @@ class QuantizedProjection:
 
     def run_into(self, source: torch.Tensor, output: torch.Tensor, workspace: torch.Tensor,
                  *, encoded_bases=None, prequantized: bool = False, weight=None) -> torch.Tensor:
+        if getattr(self, "packed_shared", None) is not None:
+            from . import packed_shared
+
+            if encoded_bases is not None or prequantized or weight is not None:
+                raise ValueError("packed shared gate/up requires its own weight and BF16 input")
+            return packed_shared.project(source, self.packed_shared.stored, output, workspace,
+                                         self.shared_kind, self.plan.handle, self.persistent_flags)
         if self.encoded is not None or self.encoded_layout is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8
@@ -936,7 +947,11 @@ class QuantizedProjection:
                     raise ValueError("functional preencoded projection requires encoded_bases")
             if self.quantizer_plan is not None and not prequantized:
                 mxfp8.quantize_dense_rows(source, *encoded_bases, plan=self.quantizer_plan)
-            if weight is None:
+            if weight is None and getattr(self, "packed_qkv", None) is not None:
+                from .packed_qkv import expanded_parts
+
+                w_values, w_scales = expanded_parts(self.packed_qkv)
+            elif weight is None:
                 w_values, w_scales = self.parts[0], self.parts[1]
             else:
                 packed = weight.weight

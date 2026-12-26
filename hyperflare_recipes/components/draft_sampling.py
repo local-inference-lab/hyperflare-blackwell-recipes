@@ -158,7 +158,8 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     probabilities = probabilities / tl.where(mass > 0., mass, 1.)
 
     seed = tl.load(Seed + row)
-    offset = (tl.load(Offset + row) & 4294967295).to(tl.uint32)
+    # A speculative admission can own a range above 2**32.
+    offset = tl.load(Offset + row).to(tl.uint64)
     uniform = tl.rand(seed, offset)
     cumulative = tl.cumsum(probabilities, 0)
     chosen = tl.sum(((cumulative <= uniform) & kept).to(tl.int32), 0)

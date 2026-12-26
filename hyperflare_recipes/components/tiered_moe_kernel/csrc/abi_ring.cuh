@@ -5,6 +5,7 @@
 // parallel SMEM reductions, and persistent directory metadata layout.
 #pragma once
 
+#include "vram_eviction.cuh"
 #include <async_transfer_abi.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
@@ -116,10 +117,11 @@ __device__ __forceinline__ bool ring_ensure_space(
     commit_ring_tail(hdr, ring_cap, tail);
     uint32_t spins = 0;
     while ((tail - cached_head) + need > limit) {
-        cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
-        if ((tail - cached_head) + need <= limit) break;
-        if ((++spins & 0x3ffu) == 0u) {
-            if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return false;
+        // A saturated ring must leave PCIe read tags for the transfer worker.
+        if ((++spins & 0x1fu) == 0u) {
+            cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+            if ((tail - cached_head) + need <= limit) break;
+            if ((spins & 0x3ffu) == 0u && ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return false;
         }
 #if __CUDA_ARCH__ >= 700
         __nanosleep(128);
@@ -312,37 +314,27 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 }
 
 // ==================== Persistent Directory Metadata Layout ====================
-// dir_meta (int64[16 + 4*L]):
+// dir_meta starts with a header and L rows. Variable-rate pools append L * num_rates
+// rows and, for tiered draft only, up to SMEM_CAP packed target slot references.
 //   [0]=L, [1]=E, [2]=slab_bytes, [3]=total_vram_slots, [4]=total_ram_slots,
 //   [5]=bypass_base, [6]=bypass_cap, [7]=step_clock, [8]=bypass_cursor,
 //   [9]=next_cookie, [10]=current_epoch, [11]=comp_cursors (lo32=demand, hi32=bg), [12]=full_resident_flag,
 //   [13]=vram_hits_stat, [14]=ram_hits_stat, [15]=nvme_misses_stat
 //   Note: is_varrate_disjoint_pool() relies on tiered_moe_init_varrate_kernel() setting
-//   vram_slot_byte_off[bypass_base] == vram_used_bytes and dir_meta[12] == full_resident_flag.
+//   vram_slot_byte_off[bypass_base] == vram_used_bytes for ordinary pools. Shared slabs and
+//   tiered draft require inclusive RAM. Their bypass start is at most vram_used_bytes.
 // Per layer l (offset 16 + 4*l):
 //   [0]=vram_base, [1]=vram_cap, [2]=ram_base, [3]=ram_cap
+//   vram_base == -1 disables victims. A smaller base negates the draft reference offset.
 
-constexpr int META_HEADER = 16;
-constexpr int ADMIT_THRESHOLD = 2;
-constexpr int ADMIT_MAX_FREQ = 16;
 constexpr int MAX_RATES = 8;
 
-// Bounded frequency-shielded LRU score for resident VRAM victim selection:
-// - Empty slot (`own < 0`) -> 0 (always picked first, preserving Exclusive 2Q clean_ring).
-// - Cold unconsumed prefetch (`lu <= 1`) -> 1 (always evicted before any touched resident).
-// - Touched resident slot -> `lu + min(max(admit - ADMIT_THRESHOLD, 0), 14) * (2 * L_layers)`.
-//   Grants frequently-hit experts up to +28 decode steps of virtual recency shield against
-//   1-hit burst scans at C=4..16, while remaining strictly bounded so stale experts age out.
-__device__ __forceinline__ uint64_t vram_evict_score(
-    int32_t own, uint64_t lu, int32_t admit, int64_t L_layers
-) {
-    if (own < 0) return 0ULL;
-    if (lu <= 1ULL) return 1ULL;
-    int32_t extra = admit - ADMIT_THRESHOLD;
-    if (extra < 0) extra = 0;
-    if (extra > (ADMIT_MAX_FREQ - ADMIT_THRESHOLD)) extra = (ADMIT_MAX_FREQ - ADMIT_THRESHOLD);
-    uint64_t bonus = static_cast<uint64_t>(extra) * static_cast<uint64_t>(max(L_layers, int64_t{1})) * 2ULL;
-    return lu + bonus;
+inline int history_stride(const torch::Tensor& scores, int64_t experts) {
+    TORCH_CHECK(scores.is_contiguous(), "admission scores must be contiguous");
+    if (scores.dim() == 1 && scores.numel() == experts) return 0;
+    TORCH_CHECK(scores.dim() == 2 && scores.size(0) == VramEviction::Planes && scores.size(1) == experts,
+                "expected admission scores [experts] or [8, experts] across all layers");
+    return static_cast<int>(experts);
 }
 
 __device__ __forceinline__ int64_t& m_vram_base(int64_t* m, int l) { return m[META_HEADER + 4 * l + 0]; }
@@ -390,10 +382,8 @@ __device__ __forceinline__ int64_t varrate_clean_ring(int64_t vr_cap, bool minim
     return minimal ? ((vr_cap >= 4) ? int64_t{1} : int64_t{0}) : varrate_excl_clean_ring(vr_cap);
 }
 
-// Exact zero-ABI detector for variable-rate disjoint RAM mode (`!ram_inclusive`):
-// `tiered_moe_init_varrate_kernel` sets `ram_inclusive = true` iff `host_pool_bytes >= vram_used_bytes`
-// and `max_ram_slots >= bypass_base`, in which case `vram_slot_byte_off[bypass_base] == vram_used_bytes`
-// and `dir_meta[4] >= bypass_base`.
+// For mutable pools compare RAM with the persistent VRAM footprint and slot count.
+// The draft layout has a zero byte offset here and requires inclusive RAM at startup.
 __device__ __forceinline__ bool is_varrate_disjoint_pool(
     const ControlHeader* hdr,
     const int64_t* dir_meta,
@@ -427,6 +417,10 @@ __device__ __forceinline__ VarrateDisjointFlags query_varrate_disjoint_flags(
     int E
 ) {
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
+    if (is_varrate_pool && dir_meta[META_HEADER] == NO_VRAM_VICTIMS) {
+        // Immutable split: allow lookahead into bypass slots, never swap or warm from disk.
+        return VarrateDisjointFlags{true, true, false};
+    }
     const bool varrate_disjoint = is_varrate_disjoint_pool(hdr, dir_meta, vram_slot_byte_off);
     const bool varrate_full_fit = varrate_disjoint && (vcap + rcap > static_cast<int64_t>(E));
     const bool exclusive_ram = is_varrate_pool
@@ -1002,8 +996,33 @@ __device__ __forceinline__ bool submit_expert_disk_to_host(
     return true;
 }
 
-// Stage 1 HOST_TO_DEV command of `xfer_bytes` from `src_rslot` into `dst_vram`, propagating
-// whether the destination VRAM slot requires unpacking from `ram_slot_format[src_rslot]`.
+__device__ __forceinline__ void stage_host_copy(
+    ControlHeader* hdr, uint64_t ring_cap, uint64_t& tail, uint64_t& cached_head,
+    uint32_t comp_slots, uint32_t cslot, uint64_t cookie, uint8_t parts,
+    int32_t expert_idx, uint64_t host_offset, uint64_t device_offset, uint64_t xfer_bytes,
+    uint32_t priority, uint64_t epoch, bool blocking
+) {
+    TransferCommand cmd{};
+    cmd.opcode = OPCODE_HOST_TO_DEV;
+    cmd.priority = priority;
+    cmd.extent_id = static_cast<uint32_t>(expert_idx);
+    cmd.completion_slot = cslot;
+    cmd.host_offset = host_offset;
+    cmd.device_offset = device_offset;
+    cmd.nbytes = parts == 2 ? xfer_bytes / 3 * 2 : xfer_bytes;
+    cmd.epoch = epoch;
+    cmd.signal_value = cookie;
+    stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    if (parts == 2) {
+        cmd.completion_slot = comp_group_slot(comp_slots, cslot, 1);
+        cmd.host_offset += cmd.nbytes;
+        cmd.device_offset += cmd.nbytes;
+        cmd.nbytes = xfer_bytes - cmd.nbytes;
+        stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    }
+}
+
+// A canonical gate/up prefix can have its own completion in the same cookie group.
 __device__ __forceinline__ bool submit_expert_host_to_dev(
     ControlHeader* hdr,
     uint64_t ring_cap,
@@ -1030,34 +1049,30 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
     const int64_t* vram_slot_byte_off = nullptr,
     const int64_t* ram_slot_byte_off = nullptr,
     const int32_t* expert_rate_all = nullptr,
-    const int64_t* rate_bytes = nullptr
+    const int64_t* rate_bytes = nullptr,
+    bool split_gate = false
 ) {
     if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
         return false;
     }
-    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, 1, blocking)) {
+    const uint64_t xfer_bytes = expert_extent_bytes(expert_idx, slab_bytes, expert_rate_all, rate_bytes);
+    const uint8_t parts = split_gate && is_dev && comp_slot_expected && ring_cap >= 2 && comp_slots >= 4
+                          && xfer_bytes && xfer_bytes % (3 * 4096) == 0 ? 2 : 1;
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, parts, blocking)) {
         return false;
     }
     uint32_t cslot = 0;
     uint64_t cookie = 0;
     if (!acquire_cookie_group(
             hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
-            1, priority, blocking, cslot, cookie)) {
+            parts, priority, blocking, cslot, cookie)) {
         return false;
     }
 
-    const uint64_t xfer_bytes = expert_extent_bytes(expert_idx, slab_bytes, expert_rate_all, rate_bytes);
-    TransferCommand cmd{};
-    cmd.opcode = OPCODE_HOST_TO_DEV;
-    cmd.priority = priority;
-    cmd.extent_id = static_cast<uint32_t>(expert_idx);
-    cmd.completion_slot = cslot;
-    cmd.host_offset = slot_byte_off(src_rslot, slab_bytes, ram_slot_byte_off);
-    cmd.device_offset = slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off);
-    cmd.nbytes = xfer_bytes;
-    cmd.epoch = epoch;
-    cmd.signal_value = cookie;
-    stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    stage_host_copy(hdr, ring_cap, tail, cached_head, comp_slots, cslot, cookie, parts, expert_idx,
+                    slot_byte_off(src_rslot, slab_bytes, ram_slot_byte_off),
+                    slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off),
+                    xfer_bytes, priority, epoch, blocking);
 
     if (vram_slot_needs_unpack != nullptr) {
         if (canonical_needs_unpack(cfg)) {
@@ -1070,7 +1085,7 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
 
     out_cslot_base = cslot;
     out_cookie = cookie;
-    out_n_cmds = 1;
+    out_n_cmds = parts;
     return true;
 }
 

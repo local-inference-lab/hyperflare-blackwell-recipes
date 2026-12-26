@@ -1,10 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "stream_ring.cuh"
+
 #include "abi_ring.cuh"
 #include "kernels_decl.cuh"
+#include "prefill_workspace.cuh"
+#include "rate_slabs.cuh"
+#include "trellis_residency.cuh"
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
+#include "vram_candidate.cuh"
 
 namespace tiered_moe {
 
@@ -25,7 +31,7 @@ __global__ void tiered_moe_init_kernel(
     int32_t* ram_inflight_slot,
     int32_t* ram_inflight_comp,
     uint64_t* ram_inflight_cookie,
-    int32_t* admit_score,
+    int32_t* admit_score, int history_size,
     int32_t* vram_owner,
     uint64_t* vram_last_use,
     uint64_t* vram_pin_step,
@@ -157,7 +163,7 @@ __global__ void tiered_moe_init_kernel(
         ram_inflight_slot[i] = -1;
         ram_inflight_comp[i] = -1;
         ram_inflight_cookie[i] = 0;
-        admit_score[i] = 0;
+        VramEviction::reset(admit_score, history_size, i);
         if (inflight_n_cmds != nullptr) inflight_n_cmds[i] = 0;
         if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[i] = 0;
     }
@@ -194,13 +200,16 @@ __global__ void tiered_moe_init_kernel(
         v_assigned += cap;
     }
     // Distribute remainder round-robin to layers below E
-    for (int pass = 0; pass < 4 && v_assigned < persist_vram; ++pass) {
+    for (int pass = 0; pass < E && v_assigned < persist_vram; ++pass) {
+        bool added = false;
         for (int l = 0; l < L && v_assigned < persist_vram; ++l) {
             if (m_vram_cap(dir_meta, l) < E) {
                 m_vram_cap(dir_meta, l) += 1;
                 v_assigned += 1;
+                added = true;
             }
         }
+        if (!added) break;
     }
     int64_t v_cur = 0;
     for (int l = 0; l < L; ++l) {
@@ -553,7 +562,7 @@ void tiered_moe_init(
         inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
         ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
         reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-        admit_score.data_ptr<int32_t>(),
+        admit_score.data_ptr<int32_t>(), history_stride(admit_score, L * E),
         vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
         reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
         vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
@@ -583,7 +592,10 @@ void tiered_moe_init(
 // Supports both standalone single-extent TrellisMX (atoms_per_expert <= 1) and canonical multi-atom
 // TrellisMX (atoms_per_expert > 1, C extents per expert, followed by GDDR7 in-place de-interleave).
 
+constexpr int PINNED_DRAFT_COUNT = 200;
+
 __global__ void tiered_moe_init_varrate_kernel(
+    int first_idle, int64_t lease_end,
     uint8_t* control_raw,
     uint64_t* dev_comp,
     int64_t* dir_meta,
@@ -602,7 +614,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     int32_t* ram_inflight_slot,
     int32_t* ram_inflight_comp,
     uint64_t* ram_inflight_cookie,
-    int32_t* admit_score,
+    int32_t* admit_score, int history_size,
     int32_t* vram_owner,
     uint64_t* vram_last_use,
     uint64_t* vram_pin_step,
@@ -621,8 +633,10 @@ __global__ void tiered_moe_init_varrate_kernel(
     uint64_t* comp_slot_expected,
     int32_t* status_out,
     int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
+    int draft_refs, const int32_t* pinned_draft_ids,
     CanonicalAtomConfig atom_cfg,
-    int hidden_size
+    int hidden_size, int64_t* pool_bytes_out, const int32_t* residency_plan, int64_t plan_words,
+    RateSlabs slabs, int64_t workspace_end
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
@@ -639,6 +653,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
     const int disk_cmds = static_cast<int>(canonical_disk_cmds(atom_cfg));
     if (L <= 0 || E <= 0 || E > SMEM_CAP || num_rates < 1 || num_rates > MAX_RATES
+        || (slabs.begin && !is_dev_completions(hdr, dev_comp))
         || hdr->ring_capacity < static_cast<uint32_t>(2 * disk_cmds)
         || hdr->completion_slots < static_cast<uint32_t>(2 * disk_cmds)) {
         *status_out = 1;
@@ -667,16 +682,22 @@ __global__ void tiered_moe_init_varrate_kernel(
         if (rate_bytes[r] > max_slab) max_slab = rate_bytes[r];
     }
 
+    const int targets = L - (draft_refs != 0);
     const int64_t total_exp = static_cast<int64_t>(L) * static_cast<int64_t>(E);
     uint64_t total_model_bytes = 0;
     for (int64_t i = 0; i < total_exp; ++i) {
         int r = expert_rate_all[i];
         if (r < 0 || r >= num_rates) { *status_out = 1; return; }
+        if (i >= targets * E && (rate_bytes[r] != max_slab || r != expert_rate_all[targets * E])) {
+            *status_out = 1;
+            return;
+        }
         total_model_bytes += static_cast<uint64_t>(rate_bytes[r]);
     }
     const int64_t avg_slab = static_cast<int64_t>(total_model_bytes / static_cast<uint64_t>(total_exp));
 
     const uint64_t dev_pool_bytes = hdr->device_pool_bytes;
+    if (pool_bytes_out) *pool_bytes_out = static_cast<int64_t>(dev_pool_bytes);
     const uint64_t host_pool_bytes = hdr->host_pool_bytes;
     const int64_t min_step_slots = min(static_cast<int64_t>(E), static_cast<int64_t>(min(s_active_max, MAX_STAGING_SLOTS)));
     if (dev_pool_bytes < static_cast<uint64_t>(min_step_slots) * static_cast<uint64_t>(max_slab)) {
@@ -684,7 +705,11 @@ __global__ void tiered_moe_init_varrate_kernel(
         return;
     }
 
-    const bool full_resident = (dev_pool_bytes >= total_model_bytes) && (total_exp <= max_vram_slots);
+    const bool full_resident = !draft_refs && (dev_pool_bytes >= total_model_bytes) && (total_exp <= max_vram_slots);
+    if (slabs.begin && !full_resident && (host_pool_bytes < total_model_bytes || max_ram_slots < total_exp)) {
+        *status_out = 14;
+        return;
+    }
     int64_t bypass_cap = 0;
     if (!full_resident) {
         bypass_cap = max(static_cast<int64_t>(min_bypass), min_step_slots);
@@ -694,8 +719,30 @@ __global__ void tiered_moe_init_varrate_kernel(
         if (bypass_cap > max_possible) bypass_cap = max_possible;
         if (bypass_cap > max_vram_slots) bypass_cap = max_vram_slots;
     }
+    if (lease_end && !stream_ring::fits(
+            bypass_cap, min_bypass, first_idle, targets, lease_end, dev_pool_bytes, full_resident)) {
+        *status_out = 8;
+        return;
+    }
     const uint64_t bypass_bytes = static_cast<uint64_t>(bypass_cap) * static_cast<uint64_t>(max_slab);
-    const uint64_t persist_vram_bytes = (dev_pool_bytes > bypass_bytes) ? (dev_pool_bytes - bypass_bytes) : 0ULL;
+    // A changed KV loan replays this graph. Reserve bytes and directory entries
+    // before target selection, even when no target K4 slots would be admitted.
+    const int pin_count = pinned_draft_ids ? PINNED_DRAFT_COUNT : 0;
+    const uint64_t available = dev_pool_bytes - bypass_bytes;
+    if (pinned_draft_ids) {
+        if (pin_count > max_vram_slots - bypass_cap || pin_count > available / max_slab) {
+            *status_out = 15;
+            return;
+        }
+        int prev = -1;
+        for (int i = 0; i < pin_count; ++i) {
+            const int e = pinned_draft_ids[i];
+            const int layer = i < 100 ? 0 : (i < 164 ? 1 : 2);
+            if (e <= prev || e / 128 != layer) { *status_out = 15; return; }
+            prev = e;
+        }
+    }
+    const uint64_t persist_vram_bytes = available - pin_count * static_cast<uint64_t>(max_slab);
 
     // Reset tables (temporarily use admit_score[idx] as startup placement mask: bit0=RAM, bit1=VRAM)
     for (int64_t i = 0; i < total_exp; ++i) {
@@ -708,7 +755,7 @@ __global__ void tiered_moe_init_varrate_kernel(
         ram_inflight_slot[i] = -1;
         ram_inflight_comp[i] = -1;
         ram_inflight_cookie[i] = 0;
-        admit_score[i] = 0;
+        VramEviction::reset(admit_score, history_size, i);
         if (inflight_n_cmds != nullptr) inflight_n_cmds[i] = 0;
         if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[i] = 0;
     }
@@ -727,14 +774,17 @@ __global__ void tiered_moe_init_varrate_kernel(
 
     // 1. Select VRAM-resident experts per layer using knapsack priority_order & layer_weights byte budgets
     float w_sum = 0.0f;
-    for (int l = 0; l < L; ++l) w_sum += (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
+    for (int l = 0; l < targets; ++l) {
+        w_sum += layer_weights[l] > 0.0f ? layer_weights[l] : 1.0f / static_cast<float>(targets);
+    }
 
     int64_t total_persist_vram_slots = 0;
     uint64_t vram_used_bytes = 0;
-    const int64_t persist_slot_limit = max_vram_slots - bypass_cap;
+    const int64_t persist_slot_limit = max_vram_slots - bypass_cap - pin_count;
+    const bool fixed = residency_plan != nullptr && !full_resident;
 
     if (full_resident) {
-        for (int l = 0; l < L; ++l) {
+        for (int l = 0; l < targets; ++l) {
             for (int e = 0; e < E; ++e) {
                 int idx = l * E + e;
                 int r = expert_rate_all[idx];
@@ -744,9 +794,20 @@ __global__ void tiered_moe_init_varrate_kernel(
                 vram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
             }
         }
+    } else if (residency_plan != nullptr) {
+        if (!select_trellis_residency(
+                residency_plan, plan_words, expert_rate_all, rate_bytes, total_exp, num_rates,
+                persist_vram_bytes, host_pool_bytes, persist_slot_limit, max_ram_slots,
+                admit_score, total_persist_vram_slots, vram_used_bytes)) {
+            *status_out = 7;
+            return;
+        }
+        for (int64_t i = 0; i < total_exp; ++i) {
+            if (admit_score[i] & 2) m_r_vram_cap(dir_meta, L, num_rates, i / E, expert_rate_all[i]) += 1;
+        }
     } else {
-        for (int l = 0; l < L; ++l) {
-            float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
+        for (int l = 0; l < targets; ++l) {
+            float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(targets)));
             uint64_t budget_l = static_cast<uint64_t>(
                 floor(static_cast<double>(wl / w_sum) * static_cast<double>(persist_vram_bytes)));
             uint64_t used_l = 0;
@@ -766,9 +827,9 @@ __global__ void tiered_moe_init_varrate_kernel(
             }
         }
         // Greedy slack distribution pass across layers so utilization stays ~99.8%
-        for (int pass = 0; pass < 4; ++pass) {
+        for (int pass = 0; pass < E; ++pass) {
             bool added = false;
-            for (int l = 0; l < L; ++l) {
+            for (int l = 0; l < targets; ++l) {
                 if (total_persist_vram_slots >= persist_slot_limit) break;
                 for (int i = 0; i < E; ++i) {
                     int e = priority_order[l * E + i];
@@ -792,8 +853,13 @@ __global__ void tiered_moe_init_varrate_kernel(
 
     // Assign contiguous VRAM slot IDs and exact 4 KiB-aligned byte offsets
     int64_t v_slot_cur = 0;
-    uint64_t v_byte_cur = 0;
-    for (int l = 0; l < L; ++l) {
+    uint64_t v_byte_cur = draft_refs ? bypass_bytes : 0;
+    for (int i = 0; i < targets; ++i) {
+        const int l = (i + first_idle) % targets;
+        if (l == 0 && v_byte_cur < static_cast<uint64_t>(lease_end)) {
+            *status_out = 8;
+            return;
+        }
         m_vram_base(dir_meta, l) = v_slot_cur;
         int64_t l_tot = 0;
         for (int r = 0; r < num_rates; ++r) {
@@ -809,22 +875,106 @@ __global__ void tiered_moe_init_varrate_kernel(
         }
         m_vram_cap(dir_meta, l) = l_tot;
     }
+    if (workspace_end) {
+        const uint64_t placed = spread_prefix(
+            workspace_end, targets, E, num_rates, priority_order, expert_rate_all, admit_score, rate_bytes,
+            &m_r_vram_base(dir_meta, L, num_rates, 0, 0), vram_slot_byte_off);
+        if (placed != v_byte_cur) { *status_out = 16; return; }
+    }
+    // The draft slots belong to no target rate span or saved victim list.
+    const int64_t draft_base = v_slot_cur;
+    for (int i = 0; i < pin_count; ++i) {
+        vram_slot_byte_off[v_slot_cur++] = static_cast<int64_t>(v_byte_cur);
+        v_byte_cur += static_cast<uint64_t>(max_slab);
+    }
     const int64_t bypass_base = v_slot_cur;
+    if (draft_refs) v_byte_cur = 0;
+    // Shared slabs require an inclusive host copy. Disjoint pools, pinned
+    // draft rows and stationary prefill keep their existing address layout.
+    if (slabs.begin && !draft_refs && !pin_count && !lease_end && bypass_cap) {
+        v_byte_cur = insert_staging_ring(workspace_end, bypass_base, v_byte_cur, bypass_bytes,
+                                         vram_slot_byte_off);
+    }
     for (int64_t b = 0; b < bypass_cap; ++b) {
         vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
         v_byte_cur += static_cast<uint64_t>(max_slab);
     }
     const int64_t total_vram = bypass_base + bypass_cap;
 
+    if (fixed && (total_model_bytes - vram_used_bytes > host_pool_bytes ||
+                  total_exp - total_persist_vram_slots > max_ram_slots)) {
+        *status_out = 7;
+        return;
+    }
+
     // 2. Partition HOST_POOL (RAM) into exact per-(layer, rate) sub-pools
     int64_t total_ram_slots = 0;
     uint64_t ram_used_bytes = 0;
     const bool ram_inclusive = (
-        !full_resident
+        !full_resident && !fixed
         && host_pool_bytes >= vram_used_bytes
         && host_pool_bytes > 0
         && max_ram_slots >= bypass_base
     );
+    if (draft_refs) {
+        if (!ram_inclusive || host_pool_bytes < vram_used_bytes + E * static_cast<uint64_t>(max_slab)
+                || max_ram_slots < draft_base + E || bypass_cap != s_active_max) {
+            *status_out = 7;
+            return;
+        }
+        // Shared pools reserve the K4 tail exclusively for draft demand.
+        const int rate = expert_rate_all[targets * E];
+        // A negative base keeps the draft staging fence. Zero candidates
+        // prevent even an unselected demand from replacing a pinned expert.
+        const int limit = pinned_draft_ids ? 0 : (slabs.begin ? RateSlabs::draft_slots : SMEM_CAP);
+        int count = 0;
+        for (int depth = 1; depth <= E && count < limit; ++depth) {
+            const int before = count;
+            for (int l = 0; l < targets && count < limit; ++l) {
+                const int64_t cap = m_r_vram_cap(dir_meta, L, num_rates, l, rate);
+                if (cap < depth) continue;
+                const int64_t slot = m_r_vram_base(dir_meta, L, num_rates, l, rate) + cap - depth;
+                dir_meta[draft_refs + count++] = draft_candidate(static_cast<int>(slot), (slabs.begin ? targets : l) * E);
+            }
+            if (before == count) break;
+        }
+        if (!count && !pinned_draft_ids) { *status_out = 7; return; }
+        m_vram_base(dir_meta, targets) = m_r_vram_base(dir_meta, L, num_rates, targets, rate) = -draft_refs;
+        m_vram_cap(dir_meta, targets) = m_r_vram_cap(dir_meta, L, num_rates, targets, rate) = count;
+    }
+    if (slabs.begin) {
+        for (int i = 0; i < total_exp; ++i) {
+            slabs.owner_base[i] = -1;
+            slabs.generation[i] = 0;
+            slabs.copies[i] = {};
+        }
+        // Mark loans before walking the physical spans in slot order.
+        if (draft_refs) {
+            for (int i = 0; i < m_vram_cap(dir_meta, targets); ++i) {
+                slabs.generation[static_cast<int>(dir_meta[draft_refs + i])] = UINT64_MAX;
+            }
+        }
+        int next = 0;
+        for (int r = 0; r < num_rates; ++r) {
+            slabs.begin[r] = next;
+            for (int l = 0; l < targets; ++l) {
+                int base = m_r_vram_base(dir_meta, L, num_rates, l, r);
+                int cap = m_r_vram_cap(dir_meta, L, num_rates, l, r);
+                const int first = next;
+                for (int s = base; s < base + cap; ++s) {
+                    if (!slabs.generation[s]) slabs.slot_id[next++] = s;
+                }
+                if (slabs.saved) {
+                    auto& group = slabs.saved[l * RateSlabs::max_rates + r];
+                    group.first = first;
+                    group.end = next;
+                    for (auto& choice : group.choices) choice = {-1, -1, 0};
+                }
+            }
+        }
+        slabs.begin[num_rates] = next;
+        for (int l = 0; l < slabs.forecast_count; ++l) slabs.pending(l) = -1;
+    }
     if (!full_resident && host_pool_bytes > 0) {
         auto fill_all_ram = [&](int skip_mask) {
             for (int l = 0; l < L; ++l) {
@@ -864,7 +1014,9 @@ __global__ void tiered_moe_init_varrate_kernel(
             }
         };
 
-        if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
+        if (fixed) {
+            fill_all_ram(2);
+        } else if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
             // 100% RAM-resident backing tier: zero NVMe misses ever!
             fill_all_ram(0);
         } else if (ram_inclusive) {
@@ -873,7 +1025,7 @@ __global__ void tiered_moe_init_varrate_kernel(
             for (int l = 0; l < L; ++l) {
                 for (int e = 0; e < E; ++e) {
                     int idx = l * E + e;
-                    if ((admit_score[idx] & 2) != 0 && total_ram_slots < max_ram_slots) {
+                    if ((l == targets || (admit_score[idx] & 2) != 0) && total_ram_slots < max_ram_slots) {
                         int r = expert_rate_all[idx];
                         admit_score[idx] |= 1;
                         m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
@@ -883,8 +1035,8 @@ __global__ void tiered_moe_init_varrate_kernel(
                 }
             }
             uint64_t extra_ram = (host_pool_bytes > ram_used_bytes) ? (host_pool_bytes - ram_used_bytes) : 0ULL;
-            for (int l = 0; l < L; ++l) {
-                float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(L)));
+            for (int l = 0; l < targets; ++l) {
+                float wl = (layer_weights[l] > 0.0f ? layer_weights[l] : (1.0f / static_cast<float>(targets)));
                 uint64_t budget_l = static_cast<uint64_t>(
                     floor(static_cast<double>(wl / w_sum) * static_cast<double>(extra_ram)));
                 uint64_t used_l = 0;
@@ -919,7 +1071,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                     for (int e = 0; e < E; ++e) rate_tot[expert_rate_all[l * E + e]] += 1;
                 };
                 for (int l = 0; l < L; ++l) {
-                    int64_t rate_tot[MAX_RATES];
+                    __shared__ int64_t rate_tot[MAX_RATES];
                     count_layer_rates(l, rate_tot);
                     for (int r = 0; r < num_rates; ++r) {
                         int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
@@ -950,8 +1102,8 @@ __global__ void tiered_moe_init_varrate_kernel(
                     // 2) Pre-warm 100% of non-VRAM experts into Host RAM (zero NVMe misses ever).
                     const bool use_min_clean = !fit_full_clean;
                     for (int l = 0; l < L; ++l) {
-                        int64_t rate_tot[MAX_RATES];
-                        int64_t to_demote[MAX_RATES];
+                        __shared__ int64_t rate_tot[MAX_RATES];
+                        __shared__ int64_t to_demote[MAX_RATES];
                         count_layer_rates(l, rate_tot);
                         for (int r = 0; r < num_rates; ++r) {
                             int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
@@ -1011,8 +1163,8 @@ __global__ void tiered_moe_init_varrate_kernel(
                     // RAM too (re-selecting top `rc` non-VRAM experts into RAM so demoted VRAM experts
                     // stay in Host RAM rather than inverting priority to NVMe).
                     for (int l = 0; l < L; ++l) {
-                        int64_t v_dem[MAX_RATES];
-                        int64_t r_want[MAX_RATES];
+                        __shared__ int64_t v_dem[MAX_RATES];
+                        __shared__ int64_t r_want[MAX_RATES];
                         bool any_dem = false;
                         for (int r = 0; r < num_rates; ++r) {
                             int64_t vc = m_r_vram_cap(dir_meta, L, num_rates, l, r);
@@ -1184,14 +1336,22 @@ __global__ void tiered_moe_init_varrate_kernel(
             }
             if (!flush_init_batch()) { *status_out = 5; return; }
 
-            // Pass B: copy VRAM-selected experts from Host RAM -> VRAM over PCIe Gen5 (~54 GB/s)
-            for (int i = 0; i < E; ++i) {
-                int e = priority_order[l * E + i];
+            // Pass B: copy from the completed RAM row. Each pinned ID names
+            // one row-relative owner; its slot number can change on rebuild.
+            const bool pinned = pinned_draft_ids && l == targets;
+            for (int i = 0; i < (pinned ? pin_count : E); ++i) {
+                int e = pinned ? pinned_draft_ids[i] : priority_order[l * E + i];
                 int idx = l * E + e;
-                if ((admit_score[idx] & 2) == 0) continue;
+                if (!pinned && (admit_score[idx] & 2) == 0) continue;
                 int r = expert_rate_all[idx];
                 int32_t rs = ram_slot[idx];
-                int32_t vs = static_cast<int32_t>(m_r_vram_base(dir_meta, L, num_rates, l, r) + v_pos[r]++);
+                if (pinned && (rs < 0 || ram_owner[rs] != e)) { *status_out = 15; return; }
+                int32_t vs = static_cast<int32_t>(pinned ? draft_base + i
+                    : m_r_vram_base(dir_meta, L, num_rates, l, r) + v_pos[r]++);
+                if (slabs.begin && slabs.generation[vs]) {
+                    slabs.generation[vs] = 0;
+                    continue;
+                }
                 uint32_t cslot = 0;
                 uint64_t cookie = 0;
                 uint8_t n_cmds = 1;
@@ -1206,6 +1366,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                 }
                 vram_slot[idx] = vs;
                 vram_owner[vs] = e;
+                if (pinned) vram_pin_step[vs] = UINT64_MAX;
                 vram_last_use[vs] = 2ULL + static_cast<uint64_t>(E - i);
                 batch_cslots[batch_cnt] = cslot;
                 batch_cookies[batch_cnt] = cookie;
@@ -1271,8 +1432,21 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
 
     if (!flush_init_batch()) { *status_out = 6; return; }
+    if (fixed) {
+        // Fixed plans expose hits through vram_slot but have no eviction candidates.
+        for (int l = 0; l < L; ++l) {
+            m_vram_base(dir_meta, l) = NO_VRAM_VICTIMS;
+            m_vram_cap(dir_meta, l) = 0;
+            for (int r = 0; r < num_rates; ++r) {
+                m_r_vram_base(dir_meta, L, num_rates, l, r) = NO_VRAM_VICTIMS;
+                m_r_vram_cap(dir_meta, L, num_rates, l, r) = 0;
+            }
+        }
+    }
     for (int64_t i = 0; i < total_exp; ++i) {
+        if (fixed && vram_slot[i] < 0 && ram_slot[i] < 0) { *status_out = 9; return; }
         admit_score[i] = (vram_slot[i] >= 0) ? ADMIT_THRESHOLD : 0;
+        if (slabs.begin && vram_slot[i] >= 0) slabs.owner_base[vram_slot[i]] = i;
     }
     dir_meta[7] = static_cast<int64_t>(E) + 3;
     *status_out = 0;
@@ -1577,7 +1751,7 @@ void tiered_moe_init_varrate(
     torch::Tensor ram_owner, torch::Tensor ram_last_use,
     torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
     torch::Tensor status_out,
-    int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
+    int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, TrellisBypass bypass, int s_active_max,
     c10::optional<torch::Tensor> vram_slot_n_cmds,
     c10::optional<torch::Tensor> ram_slot_n_cmds,
     c10::optional<torch::Tensor> inflight_n_cmds,
@@ -1587,15 +1761,52 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> device_pool,
     c10::optional<torch::Tensor> unpack_scratch,
     int atoms_per_expert, int hidden_size, int canonicalize_ram,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected, c10::optional<torch::Tensor> pool_bytes_out,
+    c10::optional<torch::Tensor> residency_plan, c10::optional<torch::Tensor> rate_slabs,
+    c10::optional<torch::Tensor> pinned_draft_ids, int64_t workspace_end
 ) {
+    static_assert(MAX_RATES == RateSlabs::max_rates);
+    if (rate_slabs) {
+        TORCH_CHECK(E == 384 || !RateSlabs::bind(rate_slabs, vram_slot).saved,
+                    "saved victims require 384 experts per layer");
+        TORCH_CHECK(!residency_plan && atoms_per_expert <= 1
+                    && std::holds_alternative<int>(bypass) && max_vram_slots == int64_t(L) * E
+                    && vram_slot.numel() == max_vram_slots && history_stride(admit_score, max_vram_slots),
+                    "cross-layer slabs require mutable single-extent size classes and demand history without a lease");
+    }
+    TORCH_CHECK(!workspace_end || (workspace_end > 0 && rate_slabs && layer_weights.numel() == L && !residency_plan),
+                "a prefill workspace requires shared target slabs without tiered draft experts");
+    if (residency_plan.has_value()) {
+        TORCH_CHECK(atoms_per_expert <= 1 && residency_plan->is_cuda() && residency_plan->is_contiguous()
+                    && residency_plan->device() == control.device() && residency_plan->dim() == 1
+                    && residency_plan->scalar_type() == torch::kInt32,
+                    "expected a contiguous int32 placement plan on the single-extent pool device");
+    }
     TORCH_CHECK(num_rates >= 1 && num_rates <= MAX_RATES, "num_rates out of range: ", num_rates);
-    TORCH_CHECK(dir_meta.numel() >= static_cast<int64_t>(META_HEADER + 4 * L * (1 + num_rates)),
-                "dir_meta too small for varrate");
+    const int64_t meta_words = META_HEADER + 4LL * L * (1 + num_rates);
+    const bool draft = layer_weights.numel() == L - 1;
+    TORCH_CHECK(L > 0 && E > 0 && (layer_weights.numel() == L || (draft && L > 1 && !atoms_per_expert))
+                && priority_order.numel() == static_cast<int64_t>(L) * E, "invalid varrate placement tables");
+    TORCH_CHECK(!draft || !residency_plan, "tiered draft experts require mutable TrellisMX residency");
+    if (pinned_draft_ids) {
+        TORCH_CHECK(draft && rate_slabs && E == 384 && pinned_draft_ids->dim() == 1
+                    && pinned_draft_ids->numel() == PINNED_DRAFT_COUNT
+                    && pinned_draft_ids->is_contiguous() && pinned_draft_ids->is_cuda()
+                    && pinned_draft_ids->device() == control.device()
+                    && pinned_draft_ids->scalar_type() == torch::kInt32,
+                    "pinned DSpark requires 200 int32 IDs on the shared draft directory device");
+    }
+    TORCH_CHECK(dir_meta.numel() >= meta_words + (draft ? SMEM_CAP : 0), "dir_meta too small for varrate");
     TORCH_CHECK(expert_rate_all.numel() >= static_cast<int64_t>(L) * E, "expert_rate_all too small");
     TORCH_CHECK(rate_bytes.numel() >= num_rates, "rate_bytes too small");
     TORCH_CHECK(vram_slot_byte_off.numel() >= max_vram_slots, "vram_slot_byte_off too small");
     TORCH_CHECK(ram_slot_byte_off.numel() >= max_ram_slots, "ram_slot_byte_off too small");
+
+    if (pool_bytes_out) {
+        TORCH_CHECK(pool_bytes_out->is_cuda() && pool_bytes_out->device() == dir_meta.device() &&
+                    pool_bytes_out->scalar_type() == at::kLong && pool_bytes_out->numel() == 1,
+                    "pool_bytes_out must be one int64 on the directory device");
+    }
 
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, 0, 0, "tiered_moe_init_varrate", true);
@@ -1629,7 +1840,17 @@ void tiered_moe_init_varrate(
     }
 
     auto stream = c10::cuda::getCurrentCUDAStream();
+    int min_bypass, first_idle = 0;
+    int64_t lease_end = 0;
+    if (const auto* slots = std::get_if<int>(&bypass)) {
+        min_bypass = *slots;
+    } else {
+        std::tie(min_bypass, first_idle, lease_end) = std::get<1>(bypass);
+        TORCH_CHECK(lease_end > 0 && first_idle > 0 && first_idle < L - draft && atoms_per_expert <= 1,
+                    "invalid single-extent TrellisMX prefill lease");
+    }
     tiered_moe_init_varrate_kernel<<<1, 1, 0, stream>>>(
+        first_idle, lease_end,
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
@@ -1644,7 +1865,7 @@ void tiered_moe_init_varrate(
         inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
         ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
         reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-        admit_score.data_ptr<int32_t>(),
+        admit_score.data_ptr<int32_t>(), history_stride(admit_score, L * E),
         vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
         reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
         vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
@@ -1654,7 +1875,11 @@ void tiered_moe_init_varrate(
         comp_expected_ptr,
         status_out.data_ptr<int32_t>(),
         L, E, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
-        atom_cfg, hidden_size);
+        draft ? static_cast<int>(meta_words) : 0,
+        pinned_draft_ids ? pinned_draft_ids->data_ptr<int32_t>() : nullptr,
+        atom_cfg, hidden_size, pool_bytes_out ? pool_bytes_out->data_ptr<int64_t>() : nullptr,
+        residency_plan.has_value() ? residency_plan->data_ptr<int32_t>() : nullptr,
+        residency_plan.has_value() ? residency_plan->numel() : 0, RateSlabs::bind(rate_slabs, vram_slot), workspace_end);
 
     if (atoms_per_expert > 1) {
         tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 1024, 0, stream>>>(

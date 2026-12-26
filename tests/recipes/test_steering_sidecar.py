@@ -824,6 +824,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         pipelined_attn=None,
         pipelined_attn_hc=False,
         split_mhc=True,
+        overlap_mhc_sublayer=False,
         attn_fused_mhc=None,
         ffn_fused_mhc=lambda x, r, p, c, *, pre_mix, dependencies=(): (seen_l0_fused_x.append(x) or (r, norm_in, None, None)),
         fused_mhc_runtime=shared_runtime,
@@ -857,6 +858,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         pipelined_attn=None,
         pipelined_attn_hc=False,
         split_mhc=True,
+        overlap_mhc_sublayer=False,
         attn_fused_mhc=_MockAttnFusedMhc(),
         ffn_fused_mhc=lambda x, r, p, c, *, pre_mix, dependencies=(): (r, norm_in, None, None),
         fused_mhc_runtime=shared_runtime,
@@ -1286,6 +1288,7 @@ def test_deepseek41_decoder_fuses_steered_shared_addend_and_preserves_guards(
             pipelined_attn=None,
             pipelined_attn_hc=False,
             split_mhc=split_mhc,
+            overlap_mhc_sublayer=False,
             attn_fused_mhc=None,
             ffn_fused_mhc=None,
             defer_mlp_reduce=False,
@@ -1621,7 +1624,8 @@ def test_tiered_moe_offload_and_steering_sidecar_coexist_on_preparation_config(
     assert "qwen38/model.safetensors" in both_payload["tiered_moe_weights"]
 
     # 2. DeepSeek-V4.1 combined config (TP2 + --tiered-moe-offload + --steering-sidecar)
-    ds_offload = TieredMoeOffloadParameters(
+    ds_offload = replace(
+        DeepSeek41Parameters().tiered_moe_offload,
         enabled=True,
         offloaded_expert_bytes=288_777_830_400,
         default_predictor_model="deepseek41",

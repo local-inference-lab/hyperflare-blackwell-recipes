@@ -220,11 +220,14 @@ class PreparedPromptScoring:
         logits = zeros((rows, local), logits_dtype)
         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
         from b12x.gemm.blockscaled import NVFP4LinearWeight
+        from .residual_head import ResidualHead, ResidualProjection
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.parts = []
         if isinstance(weight, torch.Tensor):
             projection_type, options = UnquantizedProjection, {}
+        elif isinstance(weight, ResidualHead):
+            projection_type, options = ResidualProjection, {}
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:

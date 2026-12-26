@@ -678,6 +678,9 @@ class PreparedSpeculativeDistributions:
     Row j includes candidate IDs before j+prefix_offset in its penalty counts.
     The committed histogram already contains the incoming pending token.
     Optional physical-slot grammar masks describe each conditional prefix.
+    Fused target sampling requires 16-byte alignment for FP32 logits, scores,
+    probabilities and the byte workspace. A contiguous slice can be unaligned;
+    the CUDA binding rejects it before launching the vector loads and stores.
     """
 
     _needs_vocab_ids = True
@@ -696,7 +699,7 @@ class PreparedSpeculativeDistributions:
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                  *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
                  row_offsets=None, workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None,
-                 grammar_delivery=None):
+                 grammar_delivery=None, fuse_target_sampling=False):
         device = logits.device
         if sample_indices is not None:
             if logits.ndim != 2 or logits.shape[0] < 1:
@@ -771,6 +774,13 @@ class PreparedSpeculativeDistributions:
         from hyperflare_recipes.components.probability_normalization import PreparedProbabilityNormalization
         self.normalization = PreparedProbabilityNormalization(
             self.probabilities[:, :self.chunk_width], self.valid[:, :self.chunk_width])
+        if type(fuse_target_sampling) is not bool:
+            raise TypeError("fuse_target_sampling must be a boolean")
+        self.fuse_target_sampling = (
+            fuse_target_sampling and device.type == "cuda" and logits.dtype == torch.float32
+            and batch <= 16 and width <= 8 and vocab == 129280 and self.chunk_width == width
+            and token_limits is not None and prefix_offset == 0 and grammar_masks is None
+        )
         self._prepared = False
 
     def prepare_scores(self):
@@ -974,6 +984,10 @@ class PreparedSpeculativeDistributions:
             raise ValueError("FlashInfer probability filtering requires CUDA")
         from flashinfer import sampling
         self._flashinfer = sampling
+        if self.fuse_target_sampling:
+            from .target_sampling_kernel import initialize
+
+            initialize(self.logits.device.index)
         self.library_scratch = (
             torch.zeros(1024 * 1024, dtype=torch.uint8, device=self.logits.device),
             torch.empty(1024 * 1024, dtype=torch.uint8, device=self.logits.device),
@@ -1028,6 +1042,29 @@ class PreparedSpeculativeDistributions:
         probabilities = scratch["probabilities"]
         valid_full = scratch["valid"]
         max_full = scratch["maximum"]
+        # Only the functional verifier consumes this path. It reads probabilities
+        # and validity, never intermediate scores or maxima for discarded rows.
+        if (self.fuse_target_sampling and self.logits is None and logits.dtype == torch.float32
+                and cw == width):
+            from .target_sampling_kernel import distribution
+
+            state, gd = self.state, self.grammar_delivery
+            mask_index = gd.row_mask_index if gd is not None else None
+            masks = gd.masks if gd is not None else None
+            vectors = (state.histogram, eff_slots, state.parameters, state.grammar_mask,
+                       state.grammar_enabled, eff_limits, eff_generations, eff_live_rows,
+                       state.generation, state.status, state.top_k, eff_indices, eff_row_offsets, mask_index)
+            if (all(x is None or x.is_contiguous() for x in vectors)
+                    and (gd is None or (mask_index.numel() == gd.max_packed_rows
+                                        and masks.shape[0] == gd.max_packed_rows and masks.stride(1) == 1))):
+                distribution(
+                    logits, state.histogram, eff_candidates, eff_slots, state.parameters,
+                    state.grammar_mask, state.grammar_enabled, eff_limits, eff_generations,
+                    eff_live_rows, state.generation, state.status, state.top_k, eff_indices,
+                    eff_row_offsets, mask_index, masks, scratch["scores"], probabilities,
+                    max_full, valid_full, scratch["top_p_workspace"], RUNNING,
+                )
+                return probabilities
         library_scratch = self.library_scratch
         if library_scratch is None:
             library_scratch = (torch.zeros(1024 * 1024, dtype=torch.uint8, device=logits.device),
@@ -1121,8 +1158,15 @@ class PreparedStochasticVerification:
 
     def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
-                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False):
+                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False, fuse_chain_checks=False,
+                 target_offset_in_blocks=False):
         batch, width, vocab = target_probs.shape
+        if type(fuse_chain_checks) is not bool:
+            raise TypeError("fuse_chain_checks must be a boolean")
+        self.fuse_chain_checks = fuse_chain_checks and 2 <= width <= 8 and token_limits is not None
+        if target_offset_in_blocks and width != 1:
+            raise ValueError("block offsets require a width-one chain")
+        self.target_offset_in_blocks = target_offset_in_blocks
         _geometry(batch, width)
         device = target_probs.device
         for value, shape, dtype, name in ((draft_probs, (batch, width - 1, vocab), torch.float32, "draft_probs"),
@@ -1230,6 +1274,16 @@ class PreparedStochasticVerification:
         token_limits = self.token_limits if token_limits is None else token_limits
         if (token_limits is not None) != self._has_token_limits:
             raise ValueError("verification token limits must match the prepared mask contract")
+        if self.fuse_chain_checks and functional and disjoint and consume_inputs and target_probs.is_cuda:
+            from .chain_checks import check_chain
+
+            out = SpeculativeAcceptance.allocate_empty(target_probs.shape[0], target_probs.shape[1], target_probs.device)
+            check_chain(self.state, self.rng, slots, generations, live_rows, token_limits, drafts,
+                        draft_valid, target_valid, draft_probs, target_probs, scratch, out,
+                        self.draw_reservation, TARGET_RNG_DOMAIN, _SCORE_BLOCK)
+            if self.broadcast is not None:
+                self.broadcast(tuple(vars(out).values()))
+            return out
         out = (SpeculativeAcceptance.allocate(target_probs.shape[0], target_probs.shape[1], target_probs.device)
                if functional else self.output)
         drafts = self.drafts if drafts is None else drafts
@@ -1329,7 +1383,13 @@ class PreparedStochasticVerification:
             safe_draft_probs, safe_target_probs = scratch["safe_draft_probs"], scratch["safe_target_probs"]
         scratch["safe_ids"].copy_(torch.where(valid[:, None], ids, 0))
         scratch["seed_bits"].copy_(self.state.seed.view(torch.int64)[safe] ^ TARGET_RNG_DOMAIN)
-        scratch["offset"].copy_(torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0))
+        offset = torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0)
+        if self.target_offset_in_blocks:
+            # The packed verifier reserves Philox4x32 blocks. FlashInfer counts
+            # scalar draws. Convert only the call argument so the next packed
+            # round still sees a block offset in the shared request state.
+            offset = 4 * offset
+        scratch["offset"].copy_(offset)
         scratch["independent_accepted"].zero_()
         scratch["emitted_drafts"].zero_()
         tokens, _, _ = verify_chain(safe_draft_probs, scratch["safe_ids"], safe_target_probs,

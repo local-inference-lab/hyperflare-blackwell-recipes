@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+
 """V4.1 registers packed rounds while retaining target-only DSpark continuations."""
 
 from collections import defaultdict
@@ -154,6 +155,7 @@ def test_packed_catalog_skips_unused_full_depth_proposal_when_widest_below_draft
     # A tight packed shape subset with max packed_tokens=6 and draft_tokens=7 (logical width 8)
     # caps effective depth at 5 and must not prepare an unused (4, 7) full-depth proposal.
     config = SimpleNamespace(
+        parameters=SimpleNamespace(draft_block_verification=False),
         dspark=True,
         is_dfly2=False,
         max_active=4,

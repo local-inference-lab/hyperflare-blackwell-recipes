@@ -21,7 +21,7 @@ from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 from b12x.quantization import mla_norm_mxfp8, mxfp8
 
-from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components import packed_dense, packed_output, sm103_projection
 from hyperflare_recipes.components.attention_output import (
     PreparedGroupedOutputProjection,
     supports_wo_prequantized_out,
@@ -3381,6 +3381,9 @@ class PreparedAttention:
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
         mla_mode = "decode" if mode in ("decode", "verify", "draft") else "extend"
+        packed_wo = output_weight if packed_output.is_packed(output_weight) else None
+        if packed_wo is not None:
+            output_weight = packed_output.restore(packed_wo, tuning=True, examples=examples)
         has_valid_output_weight = not (
             self.external_tail
             or (hasattr(output_weight, "wo_a") and getattr(output_weight.wo_a, "scale_mma", None) is None)
@@ -3438,10 +3441,20 @@ class PreparedAttention:
             attended_buf = declaration_tensor(
                 examples, "row_shard.attn_attended", (mla_tokens, num_heads, head_dim), torch.bfloat16, device,
             )
+        # Keep declaration operands local to tuning, including on cached exports.
+        self.packed_query = q_b_weight if isinstance(q_b_weight, packed_dense.PackedMXFP8) else None
+        if self.packed_query is not None:
+            q_b_weight = packed_dense.query_example(self.packed_query, examples)
+        qkv_weight = weights["qkv_a"]
+        packed_qkv = isinstance(qkv_weight, packed_dense.PackedMXFP8)
+        if packed_qkv:
+            if qkv_weight.kind != 0:
+                raise ValueError("expected the packed Q/KV down projection")
+            qkv_weight = packed_dense.linear_weight(*packed_dense._example(qkv_weight, examples))
         use_b12x_mxfp8 = not sm103_projection.is_sm103(device)
         paired_mxfp8 = use_b12x_mxfp8 and all(
             isinstance(getattr(w, "weight", None), mxfp8.MXFP8Rows)
-            for w in (weights["qkv_a"], q_b_weight)
+            for w in (qkv_weight, q_b_weight)
         )
         use_a16_qkv = (
             paired_mxfp8 and bool(a16_qkv) and prefix_tokens <= 28
@@ -3513,7 +3526,7 @@ class PreparedAttention:
             self.pinned_qproj = self.pinned_mid_qkv = False
 
         for key, w, values, out in (
-            ("qkv_a", weights["qkv_a"], source[:prefix_tokens], scratch.projected[:prefix_tokens]),
+            ("qkv_a", qkv_weight, source[:prefix_tokens], scratch.projected[:prefix_tokens]),
             ("q_b", q_b_weight, scratch.query_low[:prefix_tokens], query_buf.view(prefix_tokens, -1)),
         ):
             if isinstance(w, torch.Tensor):
@@ -3540,6 +3553,26 @@ class PreparedAttention:
                 examples=examples, example_role="attention." + key,
                 plan_override=pins.get(key) if use_quantized_seam else None,
             )
+
+        short_attention = bool(
+            getattr(dec, "offload_short_attention", False)
+            and mode in ("decode", "verify") and 1 <= prefix_tokens <= 16
+        )
+        if packed_qkv:
+            qkv = self.projections["qkv_a"]
+            qkv.short_attention = short_attention
+            if qkv.encoded is None or use_a16_qkv:
+                raise ValueError("packed Q/KV weights require MXFP8 activations")
+            qkv.packed_qkv = weights["qkv_a"]
+            qkv.weight = None
+            qkv.parts = qkv.packed_qkv.stored, None, None
+        if self.packed_query is not None:
+            qb = self.projections["q_b"]
+            if qb.encoded is None or use_a16_qkv:
+                raise ValueError("packed query weights require MXFP8 activations")
+            qb.short_attention = short_attention
+            qb.weight = None
+            qb.parts = self.packed_query.stored, None, None
 
         self.fused_qkv_norm_rope = self.norm_quant is None and self.angles is not None and self.angles.split
         if self.fused_qkv_norm_rope:
@@ -4070,6 +4103,7 @@ class PreparedAttention:
         self.concurrent_query = None
         overlap_indexer = False
         if (mode in ("decode", "verify", "draft") and not (mode == "decode" and tokens == 1)
+                and (self.packed_query is None or prefix_tokens <= 64)
                 and isinstance(workspace, ScratchArena) and workspace.overlap
                 and self.angles is not None and self.angles.split
                 and _is_quantized_projection(self.projections["q_b"])
@@ -4133,6 +4167,11 @@ class PreparedAttention:
             self.query_norm = self.query_norm.functional()
             self.window_norm = self.window_norm.functional()
         if self.output_projection is not None:
+            if packed_wo is not None:
+                packed_output.bind(self.output_projection, packed_wo,
+                                   split_angles=self.angles is not None and self.angles.split,
+                                   short_rows=short_attention)
+                output_weight = packed_wo
             self.output_projection.functional(session=session, **rw_kw)
         self.cr_window_gather = None
         if self.window_gather is not None:
@@ -4267,6 +4306,15 @@ class PreparedAttention:
 
     def _project_q_b_with_rope(self, query_low, layer_angles, *, encoded_bases=None, weight=None):
         q_b = self.projections["q_b"]
+        packed = getattr(self, "packed_query", None)
+        if packed is not None and weight is None:
+            if 0 < query_low.shape[0] <= 64 and (self.mla_fused_q_rope or (
+                    self.angles is not None and self.angles.split)):
+                angles = None if self.mla_fused_q_rope else layer_angles
+                return packed_dense.project_query(
+                    q_b, query_low, encoded_bases, packed, angles,
+                ).view(self.query_shape)
+            weight = packed_dense.expanded_query(packed)
         w_kw = {} if weight is None else {"weight": weight}
         if self.q_b_fused_rope:
             return run_mxfp8_projection_rope(q_b, query_low, layer_angles, head_dim=512, **w_kw).view(self.query_shape)
@@ -6246,6 +6294,9 @@ class PreparedAttention:
                         candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
                     dependency = selected
                 obs_selected = selected
+                index_l2 = getattr(self, "index_l2", None)
+                if index_l2 is not None:
+                    index_l2.indexed(selected)
                 if getattr(self, "dedup_map_indexed", False) and selected is not None and selected.is_cuda:
                     use_req_pt_r = getattr(self, "mla_uses_request_page_table", False)
                     map_pt_r = m.page_table if use_req_pt_r else page_table

@@ -34,7 +34,13 @@ class PreparedMaintenance:
         page_tokens=PAGE_TOKENS,
         trailing_pages=(),
         trailing_tables=None,
+        admission_streams=None,
     ):
+        if admission_streams is not None and (
+            mode == "snapshot" or admission_streams.world != (1 if runtime is None else runtime.world_size)
+        ):
+            raise ValueError("speculative streams require matching admission ranks")
+        self.admission_streams = admission_streams
         self.pool, self.commands, self.inputs, self.requests = pool, commands, inputs, requests
         self.page_tokens = page_tokens
         self.trailing_pages, self.trailing_tables = trailing_pages, trailing_tables
@@ -94,4 +100,6 @@ class PreparedMaintenance:
     def __call__(self):
         validation, admission_errors = self.state.validate()
         totals = self.validation(validation)
+        if self.admission_streams is not None:
+            self.admission_streams(totals)
         self.state.apply(totals, admission_errors=admission_errors)

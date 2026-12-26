@@ -20,6 +20,8 @@ import triton.language as tl
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from .batched_embedding import gather_batched_rows
+
 DEFAULT_HOST_EMBED_MAX_CTAS = 128
 DEFAULT_HOST_EMBED_OVERLAP_MAX_CTAS = 48
 
@@ -238,9 +240,12 @@ class HostRowGather:
         *,
         rows: int,
         noise_token: int | None = None,
+        batch_loads: bool = False,
         max_ctas: int = DEFAULT_HOST_EMBED_MAX_CTAS,
         overlap_max_ctas: int = DEFAULT_HOST_EMBED_OVERLAP_MAX_CTAS,
     ):
+        if type(batch_loads) is not bool:
+            raise TypeError("batch_loads must be a boolean")
         if table.ndim != 2 or table.stride(1) != 1 or table.stride(0) < table.shape[1]:
             raise ValueError("host row gather needs a [table_rows, width] table with contiguous rows")
         if table.dtype not in (torch.bfloat16, torch.float32):
@@ -252,6 +257,7 @@ class HostRowGather:
         self.table = table
         self.rows = rows
         self.noise_token = noise_token
+        self.batch_loads = batch_loads and table.dtype == torch.bfloat16 and table.shape[1] == 5120
         self.max_ctas = int(max_ctas)
         self.overlap_max_ctas = int(overlap_max_ctas)
         self.noise_row = None if noise_token is None else device_noise_row(table, int(noise_token))
@@ -267,7 +273,8 @@ class HostRowGather:
         if out.is_cuda:
             noise = table if self.noise_row is None else self.noise_row
             count = ids if num_rows is None else num_rows
-            _gather_host_rows[(self.rows,)](
+            kernel = gather_batched_rows if self.batch_loads else _gather_host_rows
+            kernel[(self.rows,)](
                 table,
                 ids,
                 count,
@@ -278,7 +285,7 @@ class HostRowGather:
                 -1 if self.noise_token is None else self.noise_token,
                 WIDTH=width,
                 STRIDE=table.stride(0),
-                BLOCK=triton.next_power_of_2(width),
+                BLOCK=1024 if self.batch_loads else triton.next_power_of_2(width),
                 HAS_COUNT=num_rows is not None,
                 HAS_NOISE=self.noise_row is not None,
                 num_warps=self.NUM_WARPS,
@@ -302,7 +309,8 @@ class HostRowGather:
         if out.is_cuda:
             noise = table if self.noise_row is None else self.noise_row
             count = ids if num_rows is None else num_rows
-            torch.library.wrap_triton(_gather_host_rows)[(self.rows,)](
+            kernel = gather_batched_rows if self.batch_loads else _gather_host_rows
+            torch.library.wrap_triton(kernel)[(self.rows,)](
                 table,
                 ids,
                 count,
@@ -313,7 +321,7 @@ class HostRowGather:
                 -1 if self.noise_token is None else self.noise_token,
                 WIDTH=width,
                 STRIDE=table.stride(0),
-                BLOCK=triton.next_power_of_2(width),
+                BLOCK=1024 if self.batch_loads else triton.next_power_of_2(width),
                 HAS_COUNT=num_rows is not None,
                 HAS_NOISE=self.noise_row is not None,
                 num_warps=self.NUM_WARPS,

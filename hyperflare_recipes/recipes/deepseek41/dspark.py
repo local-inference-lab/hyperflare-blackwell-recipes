@@ -66,14 +66,18 @@ class PreparedDraft:
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
-                 policy: DeepSeek41TP3Policy | None = None):
+                 policy: DeepSeek41TP3Policy | None = None, offload_draft_rcut=0, draft_confidence_cutoff=0.0,
+                 pinned_draft_ids: tuple[int, ...] | None = None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         self.policy = policy
+        self.pinned_draft_ids = pinned_draft_ids
+        self.confidence_cutoff = draft_confidence_cutoff
         self.head_hidden_shape = tuple(scratch.hidden.shape)
         if backbone is not None:
             if (not isinstance(backbone, PreparedDraft)
+                    or backbone.pinned_draft_ids != pinned_draft_ids
                     or getattr(backbone, "head_hidden_shape", None) != self.head_hidden_shape
                     or getattr(backbone, "weights", None) is not weights):
                 raise ValueError("draft backbone geometry must match caller scratch and weights")
@@ -91,6 +95,7 @@ class PreparedDraft:
                     weights.embedding,
                     rows=metadata.token_ids.numel(),
                     noise_token=weights.config.draft.noise_token,
+                    batch_loads=policy.memory.batch_embedding_loads,
                 )
                 if policy is not None and policy.memory.embed_rows
                 else None
@@ -115,7 +120,14 @@ class PreparedDraft:
                 **({"compact_slots": True} if self.split_swa_h24 else {}))
             draft_layers: list[PreparedLayer] = []
             carry = False
+            if pinned_draft_ids is not None and len(weights.draft.layers) != 3:
+                raise ValueError("pinned DSpark routing requires three draft layers")
             for i, layer in enumerate(weights.draft.layers):
+                if pinned_draft_ids is not None:
+                    from hyperflare_recipes.components.draft_placement import pinned_draft_bias
+
+                    correction = pinned_draft_bias(layer.experts.correction, i, pinned_draft_ids)
+                    layer = dataclasses.replace(layer, experts=dataclasses.replace(layer.experts, correction=correction))
                 prev_pd = None if i == 0 else getattr(draft_layers[i - 1], "persistent_decode", None)
                 prev_persistent_fused = bool(
                     prev_pd is not None
@@ -154,6 +166,15 @@ class PreparedDraft:
                 )
                 draft_layers.append(prepared_draft_layer)
                 carry = defer_post and getattr(prepared_draft_layer, "persistent_decode", None) is None
+            if offload_draft_rcut:
+                from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+                cache_dir = TieredMoeRuntime.from_weights(weights).cache_dir
+                for layer in draft_layers:
+                    layer.draft_rcut = (
+                        offload_draft_rcut, weights.config.text["routed_scaling_factor"],
+                        weights.config.text["norm_topk_prob"], cache_dir,
+                    )
             self.layers = tuple(draft_layers)
             # D0..D1 fuse the next layer's pre-attention mHC + RMSNorm (+ optional MXFP8);
             # D2 finishes with EPILOGUE_POST_ONLY so `PreparedDraft.__call__` computes the exact
@@ -175,7 +196,9 @@ class PreparedDraft:
                 if policy is not None and policy.decode.mma_pad_once
                 else ()
             )
-            self._mma_pads = persistent_mma_pads(self.mma_pad_layouts, scratch.embedding.device)
+            self._mma_pads = persistent_mma_pads(
+                self.mma_pad_layouts, scratch.embedding.device, mode="draft", rows=metadata.positions.numel()
+            )
         if logit_slice is not None:
             rows = metadata.starts.numel()
             if rows <= 0 or metadata.positions.numel() % rows != 0:
