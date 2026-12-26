@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import itertools
 import weakref
 
 import torch
@@ -15,17 +14,16 @@ import torch.nn.functional as F
 
 from hyperflare_recipes.components.block_fp8 import BlockFP8Weight
 from hyperflare_recipes.components.linear import prepare_projection
-from .state import shared_decl
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tuning import register_finalizer
 
-_MOE_WORKSPACES: weakref.WeakValueDictionary[int, "_SharedMoEWorkspace"] = (
-    weakref.WeakValueDictionary()
+from .state import shared_decl
+
+_SESSION_MOE_WARMUP_KEYS: weakref.WeakKeyDictionary[object, set[tuple]] = (
+    weakref.WeakKeyDictionary()
 )
-_MOE_WS_HANDLES = itertools.count(1)
-_ARENA_WORKSPACES: weakref.WeakKeyDictionary[
-    ScratchArena, dict[tuple[int, int, int, int, int, str], "_SharedMoEWorkspace"]
-] = weakref.WeakKeyDictionary()
 
 
 def swiglu_with_optional_limit(
@@ -125,7 +123,7 @@ class BlockFP8ExpertsWeights:
 @weight_container(("w1_weight", "w2_weight"))
 @dataclass(frozen=True)
 class BF16ExpertsWeights:
-    """Stacked BF16 routed expert weights (used for DSpark 128-expert draft and BF16 tests).
+    """Stacked BF16 routed expert weights (used for BF16 tests and unquantized checkpoints).
 
     ``w1_weight`` stores ``[E_local, 2 * I, H]`` with ``[:I] = gate_proj``, ``[I:2*I] = up_proj``.
     """
@@ -141,7 +139,7 @@ class BF16ExpertsWeights:
 class MoELayerWeights:
     """Complete MoE layer weights (router + optional bias + routed experts + optional shared expert)."""
 
-    router_weight: torch.Tensor  # [E_total, H] BF16
+    router_weight: torch.Tensor  # [E_total, H] FP32 (native router_dtype="fp32")
     expert_bias: torch.Tensor | None  # [E_total] FP32
     experts: BlockFP8ExpertsWeights | BF16ExpertsWeights
     shared_expert: DenseMLPWeights | None = None
@@ -179,7 +177,9 @@ class PreparedLingDenseMLP:
             eff_valid if (eff_valid is not None and eff_valid < self.half) else None
         )
         self._valid_mask: torch.Tensor | None = (
-            (torch.arange(self.half, device=device) < self.valid_intermediate)
+            persistent_copy(
+                torch.arange(self.half, device=device) < self.valid_intermediate
+            )
             if self.valid_intermediate is not None
             else None
         )
@@ -264,97 +264,36 @@ def _run_bf16_experts(
     )
 
 
-class _SharedMoEWorkspace:
-    """Single reusable SM12x Block-FP8 MoE workspace shared across all MoE layers in a session."""
-
-    def __init__(
-        self,
-        max_tokens: int,
-        top_k: int,
-        hidden: int,
-        intermediate: int,
-        num_experts: int,
-        device: torch.device,
-        *,
-        arena: ScratchArena | None = None,
-    ) -> None:
-        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc1_act_q1 import (
-            out_sf_shape,
-        )
-        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_q0_route_triton import (
-            make_fp8_q0_route_workspace,
-        )
-
-        self.max_tokens = int(max_tokens)
-        self.top_k = int(top_k)
-        self.hidden = int(hidden)
-        self.intermediate = int(intermediate)
-        self.num_experts = int(num_experts)
-        self.device = device
-        self.total_pairs = self.max_tokens * self.top_k
-        self._arena = arena
-
-        dummy_x = torch.empty(
-            (self.max_tokens, self.hidden), dtype=torch.bfloat16, device=device
-        )
-        dummy_ids = torch.zeros(
-            (self.max_tokens, self.top_k), dtype=torch.int32, device=device
-        )
-        self.route_ws = make_fp8_q0_route_workspace(
-            dummy_x, dummy_ids, self.num_experts
-        )
-        self.q1 = torch.empty(
-            (self.total_pairs, self.intermediate),
-            dtype=torch.float8_e4m3fn,
-            device=device,
-        )
-        self.sf1 = torch.zeros(
-            out_sf_shape(self.total_pairs, self.intermediate, self.num_experts),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.handle = next(_MOE_WS_HANDLES)
-        _MOE_WORKSPACES[self.handle] = self
-
-
-def _shared_moe_workspace_for_arena(
-    arena: ScratchArena | None,
-    max_tokens: int,
+def _sm12x_moe_scratch_shapes(
+    tokens: int,
     top_k: int,
     hidden: int,
     intermediate: int,
     num_experts: int,
-    device: torch.device,
-) -> _SharedMoEWorkspace:
-    if arena is None:
-        return _SharedMoEWorkspace(
-            max_tokens, top_k, hidden, intermediate, num_experts, device, arena=None
-        )
-    cache = _ARENA_WORKSPACES.setdefault(arena, {})
-    key = (max_tokens, top_k, hidden, intermediate, num_experts, str(device))
-    ws = cache.get(key)
-    if ws is None:
-        ws = _SharedMoEWorkspace(
-            max_tokens, top_k, hidden, intermediate, num_experts, device, arena=arena
-        )
-        cache[key] = ws
-    return ws
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, int], tuple[int, int]]:
+    """Return explicit graph-local scratch tensor shapes for the SM12x Block-FP8 MoE op."""
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc1_act_q1 import (
+        out_sf_shape,
+    )
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_q0_route_triton import (
+        fp8_q0_route_workspace_shapes,
+    )
+
+    total_pairs = int(tokens) * int(top_k)
+    shape13, shape2 = fp8_q0_route_workspace_shapes(
+        int(tokens), int(hidden), int(top_k), int(num_experts)
+    )
+    q1_shape = (total_pairs, int(intermediate))
+    sf1_shape = tuple(
+        int(d) for d in out_sf_shape(total_pairs, int(intermediate), int(num_experts))
+    )
+    return tuple(shape13), tuple(shape2), q1_shape, sf1_shape
 
 
-def shared_moe_workspace_bytes(arena: ScratchArena | None) -> int:
-    """Return total device bytes retained by session-shared SM12x MoE workspaces for ``arena``."""
-    if arena is None or arena not in _ARENA_WORKSPACES:
-        return 0
-    total = 0
-    for ws in _ARENA_WORKSPACES[arena].values():
-        total += ws.q1.nbytes + ws.sf1.nbytes
-        for value in vars(ws.route_ws).values():
-            if isinstance(value, torch.Tensor):
-                total += value.nbytes
-    return total
-
-
-@torch.library.custom_op("flare::ling33_sm12x_block_fp8_moe", mutates_args=("output",))
+@torch.library.custom_op(
+    "flare::ling33_sm12x_block_fp8_moe",
+    mutates_args=("output", "workspace13", "workspace2", "q1", "sf1"),
+)
 def _sm12x_block_fp8_moe_op(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
@@ -363,71 +302,47 @@ def _sm12x_block_fp8_moe_op(
     w1_weight_sf: torch.Tensor,
     w2_weight: torch.Tensor,
     w2_weight_sf: torch.Tensor,
+    workspace13: torch.Tensor,
+    workspace2: torch.Tensor,
+    q1: torch.Tensor,
+    sf1: torch.Tensor,
     output: torch.Tensor,
     expert_offset: int,
     swiglu_limit: float,
-    ws_handle: int,
 ) -> None:
     from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc1_act_q1 import (
         cute_dsl_sm12x_fc1_act_q1_fp8,
-        out_sf_shape,
     )
     from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc2_finalize import (
         cute_dsl_sm12x_fc2_finalize_fp8,
     )
     from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_q0_route_triton import (
         fp8_q0_route_triton,
-        make_fp8_q0_route_workspace,
     )
     from flashinfer.tllm_enums import ActivationType
 
-    ws = _MOE_WORKSPACES[ws_handle]
     tokens = int(x.shape[0])
-    top_k = int(topk_idx.shape[1])
     num_experts = int(w1_weight.shape[0])
-    intermediate = int(w2_weight.shape[2])
-    total_pairs = tokens * top_k
     limit_arg = None if swiglu_limit <= 0.0 else float(swiglu_limit)
 
-    # Always mask out-of-range expert IDs unconditionally (including rank 0 where offset == 0
-    # and global IDs in [num_experts, total_experts) belong to peer EP ranks).
+    # Mark out-of-range peer EP expert IDs with sentinel -1 unconditionally (including rank 0
+    # where offset == 0). FlashInfer's route metadata kernels skip negative expert IDs cleanly,
+    # avoiding wasted expert-0 compute while finalizing all-remote tokens to exact zeros.
     local_idx = topk_idx.to(torch.int32) - int(expert_offset)
     in_range = (local_idx >= 0) & (local_idx < num_experts)
-    route_idx = torch.where(in_range, local_idx, 0).contiguous()
+    route_idx = torch.where(in_range, local_idx, -1).contiguous()
     route_w = torch.where(in_range, topk_weight.float(), 0.0).contiguous()
 
-    exact_shape = (
-        tokens == ws.max_tokens
-        and top_k == ws.top_k
-        and num_experts == ws.num_experts
-        and intermediate == ws.intermediate
-    )
-    route_ws = (
-        ws.route_ws
-        if exact_shape
-        else make_fp8_q0_route_workspace(x, route_idx, num_experts)
-    )
     offsets, token_map, route_weights, a_q, a_scale = fp8_q0_route_triton(
         x.contiguous(),
         route_idx,
         route_w,
         num_experts,
-        workspace=route_ws,
+        workspace13=workspace13,
+        workspace2=workspace2,
     )
-    if exact_shape:
-        q1 = ws.q1
-        sf1 = ws.sf1
-        sf1.zero_()
-    else:
-        q1 = torch.empty(
-            (total_pairs, intermediate), dtype=torch.float8_e4m3fn, device=x.device
-        )
-        sf1 = torch.zeros(
-            out_sf_shape(total_pairs, intermediate, num_experts),
-            dtype=torch.float32,
-            device=x.device,
-        )
-
+    q1.zero_()
+    sf1.zero_()
     cute_dsl_sm12x_fc1_act_q1_fp8(
         a_q,
         a_scale,
@@ -462,10 +377,13 @@ def _fake_sm12x_block_fp8_moe_op(
     w1_weight_sf: torch.Tensor,
     w2_weight: torch.Tensor,
     w2_weight_sf: torch.Tensor,
+    workspace13: torch.Tensor,
+    workspace2: torch.Tensor,
+    q1: torch.Tensor,
+    sf1: torch.Tensor,
     output: torch.Tensor,
     expert_offset: int,
     swiglu_limit: float,
-    ws_handle: int,
 ) -> None:
     pass
 
@@ -502,22 +420,29 @@ class PreparedLingMoE:
         self.expert_swiglu_limit = expert_swiglu_limit
         self.shared_swiglu_limit = shared_swiglu_limit
         self._is_block_fp8 = isinstance(weights.experts, BlockFP8ExpertsWeights)
-        self._fp8_ws: _SharedMoEWorkspace | None = None
+        self._fp8_scratch_shapes: (
+            tuple[tuple[int, ...], tuple[int, ...], tuple[int, int], tuple[int, int]]
+            | None
+        ) = None
         if self._is_block_fp8:
             exp = weights.experts
             assert isinstance(exp, BlockFP8ExpertsWeights)
-            self._fp8_ws = _shared_moe_workspace_for_arena(
-                workspace,
-                rows,
-                self.num_experts_per_tok,
-                hidden,
-                int(exp.w2_weight.shape[2]),
-                int(exp.w1_weight.shape[0]),
-                device,
+            intermediate = int(exp.w2_weight.shape[2])
+            num_experts = int(exp.w1_weight.shape[0])
+            self._fp8_scratch_shapes = _sm12x_moe_scratch_shapes(
+                rows, self.num_experts_per_tok, hidden, intermediate, num_experts
             )
+            if session is not None and device.type == "cuda":
+                self._register_sm12x_warmup(
+                    session,
+                    rows=rows,
+                    hidden=hidden,
+                    intermediate=intermediate,
+                    num_experts=num_experts,
+                    device=device,
+                )
 
         # Ling-3.3-flash specifies router_dtype="fp32"; run router GEMM directly in FP32.
-
         self.shared_expert = (
             PreparedLingDenseMLP(
                 weights.shared_expert,
@@ -531,6 +456,74 @@ class PreparedLingMoE:
             if weights.shared_expert is not None
             else None
         )
+
+    def _register_sm12x_warmup(
+        self,
+        session,
+        *,
+        rows: int,
+        hidden: int,
+        intermediate: int,
+        num_experts: int,
+        device: torch.device,
+    ) -> None:
+        """Warm Triton + CuTeDSL SM12x MoE kernels once per shape before CUDA graph capture."""
+        limit_val = (
+            0.0 if self.expert_swiglu_limit is None else float(self.expert_swiglu_limit)
+        )
+        key = (
+            int(rows),
+            self.num_experts_per_tok,
+            int(hidden),
+            int(intermediate),
+            int(num_experts),
+            limit_val,
+            str(device),
+        )
+        seen = _SESSION_MOE_WARMUP_KEYS.setdefault(session, set())
+        if key in seen:
+            return
+        seen.add(key)
+
+        exp = self.weights.experts
+        assert isinstance(exp, BlockFP8ExpertsWeights)
+        shape13, shape2, q1_shape, sf1_shape = self._fp8_scratch_shapes
+
+        def _warmup() -> None:
+            x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+            topk_idx = torch.arange(
+                self.num_experts_per_tok, dtype=torch.int32, device=device
+            ).remainder(num_experts)
+            topk_idx = topk_idx.unsqueeze(0).expand(rows, -1).contiguous()
+            topk_w = torch.full(
+                (rows, self.num_experts_per_tok),
+                1.0 / max(self.num_experts_per_tok, 1),
+                dtype=torch.float32,
+                device=device,
+            )
+            ws13 = torch.empty(shape13, dtype=torch.bfloat16, device=device)
+            ws2 = torch.empty(shape2, dtype=torch.bfloat16, device=device)
+            q1 = torch.empty(q1_shape, dtype=torch.float8_e4m3fn, device=device)
+            sf1 = torch.empty(sf1_shape, dtype=torch.float32, device=device)
+            out = torch.empty_like(x)
+            _sm12x_block_fp8_moe_op(
+                x,
+                topk_idx,
+                topk_w,
+                exp.w1_weight,
+                exp.w1_weight_sf,
+                exp.w2_weight,
+                exp.w2_weight_sf,
+                ws13,
+                ws2,
+                q1,
+                sf1,
+                out,
+                0,
+                limit_val,
+            )
+
+        register_finalizer(session, _warmup)
 
     def __call__(self, source: torch.Tensor) -> torch.Tensor:
         router_logits = F.linear(source.float(), self.weights.router_weight.float())
@@ -546,7 +539,22 @@ class PreparedLingMoE:
         if self._is_block_fp8:
             exp = self.weights.experts
             assert isinstance(exp, BlockFP8ExpertsWeights)
-            assert self._fp8_ws is not None
+            tokens, hidden = int(source.shape[0]), int(source.shape[1])
+            num_experts = int(exp.w1_weight.shape[0])
+            intermediate = int(exp.w2_weight.shape[2])
+            if (
+                self._fp8_scratch_shapes is not None
+                and self._fp8_scratch_shapes[2][0] == tokens * self.num_experts_per_tok
+            ):
+                shape13, shape2, q1_shape, sf1_shape = self._fp8_scratch_shapes
+            else:
+                shape13, shape2, q1_shape, sf1_shape = _sm12x_moe_scratch_shapes(
+                    tokens, self.num_experts_per_tok, hidden, intermediate, num_experts
+                )
+            ws13 = torch.empty(shape13, dtype=torch.bfloat16, device=source.device)
+            ws2 = torch.empty(shape2, dtype=torch.bfloat16, device=source.device)
+            q1 = torch.empty(q1_shape, dtype=torch.float8_e4m3fn, device=source.device)
+            sf1 = torch.empty(sf1_shape, dtype=torch.float32, device=source.device)
             routed = torch.empty_like(source)
             _sm12x_block_fp8_moe_op(
                 source,
@@ -556,12 +564,15 @@ class PreparedLingMoE:
                 exp.w1_weight_sf,
                 exp.w2_weight,
                 exp.w2_weight_sf,
+                ws13,
+                ws2,
+                q1,
+                sf1,
                 routed,
                 int(exp.expert_offset),
                 0.0
                 if self.expert_swiglu_limit is None
                 else float(self.expert_swiglu_limit),
-                self._fp8_ws.handle,
             )
         else:
             assert isinstance(self.weights.experts, BF16ExpertsWeights)

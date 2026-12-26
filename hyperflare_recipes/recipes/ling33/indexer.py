@@ -36,6 +36,8 @@ from .state import CSAIndexState, StepMetadata, shared_decl
 CSA_INDEX_HEADS = 32
 CSA_INDEX_HEAD_DIM = 128
 CSA_COMPRESS_RATIO = 4
+_SELECT_ROWS = 512
+_PREFILL_RECORDS_PER_CALL = 131072
 
 
 @weight_container(
@@ -91,10 +93,8 @@ def _pool_and_rotate_blocks(
         k_norm_bias,
         eps,
     )
-    if start_positions.ndim == 2:
-        cos, sin = rotary.cos_sin(start_positions.transpose(0, 1), dtype=dtype)
-    else:
-        cos, sin = rotary.cos_sin(start_positions, dtype=dtype)
+    pos_1d = start_positions[:, 0] if start_positions.ndim == 2 else start_positions
+    cos, sin = rotary.cos_sin(pos_1d, dtype=dtype)
     rotated = rotate_leading_interleaved(
         normed.unsqueeze(1), cos, sin, rotary.rotary_dim
     ).squeeze(1)
@@ -173,38 +173,67 @@ class PreparedLingCSAIndexer:
             name=f"{name}.weights_proj",
         ).functional(session=session)
 
-        pages_decl = shared_decl(
-            session, "indexer.4", (rows, max_pages), torch.int32, device
+        select_step = _SELECT_ROWS if mode == "prefill" else rows
+        self._slices = tuple(
+            (start, min(start + select_step, rows))
+            for start in range(0, rows, select_step)
         )
-        lengths_decl = shared_decl(session, "indexer.5", (rows,), torch.int32, device)
-        pools_decl = shared_decl(
-            session, "indexer.6", (rows, self.pool_topk), torch.int32, device
+        q_decl_3d = q_decl.view(rows, CSA_INDEX_HEADS, CSA_INDEX_HEAD_DIM)
+        flat_cache_decl = state.cache.view(state.cache.shape[0], -1)
+        self.selectors = tuple(
+            PreparedFP8Indexer(
+                q_decl_3d[start:end],
+                w_decl[start:end],
+                flat_cache_decl,
+                shared_decl(
+                    session,
+                    f"indexer.4.{end - start}",
+                    (end - start, max_pages),
+                    torch.int32,
+                    device,
+                ),
+                shared_decl(
+                    session,
+                    f"indexer.5.{end - start}",
+                    (end - start,),
+                    torch.int32,
+                    device,
+                ),
+                None,
+                shared_decl(
+                    session,
+                    f"indexer.6.{end - start}",
+                    (end - start, self.pool_topk),
+                    torch.int32,
+                    device,
+                ),
+                mode=mode,
+                session=session,
+                name=f"{name}.select"
+                if len(self._slices) == 1
+                else f"{name}.select{start}",
+                workspace=workspace,
+                prefill_records_per_call=_PREFILL_RECORDS_PER_CALL
+                if mode == "prefill"
+                else None,
+                topk=self.pool_topk,
+                scores=(
+                    shared_decl(
+                        session,
+                        f"indexer.7.{end - start}",
+                        (end - start, self.pool_topk),
+                        torch.float32,
+                        device,
+                    )
+                    if shards.world > 1
+                    else None
+                ),
+                head_weight_scale=1.0,
+                hadamard=False,
+                key_power_of_two=False,
+            ).functional(session=session)
+            for start, end in self._slices
         )
-        scores_decl = (
-            shared_decl(
-                session, "indexer.7", (rows, self.pool_topk), torch.float32, device
-            )
-            if shards.world > 1
-            else None
-        )
-        self.selector = PreparedFP8Indexer(
-            q_decl.view(rows, CSA_INDEX_HEADS, CSA_INDEX_HEAD_DIM),
-            w_decl,
-            state.cache.view(state.cache.shape[0], -1),
-            pages_decl,
-            lengths_decl,
-            None,
-            pools_decl,
-            mode=mode,
-            session=session,
-            name=f"{name}.select",
-            workspace=workspace,
-            topk=self.pool_topk,
-            scores=scores_decl,
-            head_weight_scale=1.0,
-            hadamard=False,
-            key_power_of_two=False,
-        ).functional(session=session)
 
         self.candidate_gather = None
         if dcp is not None and shards.world > 1 and dcp.candidates is not None:
@@ -248,10 +277,7 @@ class PreparedLingCSAIndexer:
         device = raw_k.device
         tokens = raw_k.shape[0]
 
-        if metadata.mrope_positions is not None:
-            pos3 = metadata.mrope_positions.transpose(0, 1)  # [tokens, 3]
-        else:
-            pos3 = positions[:, None].expand(tokens, 3)
+        pos3 = positions[:, None].expand(tokens, 3)
 
         req_idx = requests.long().clamp(0, state_slots.shape[0] - 1)
         row_slots = state_slots[req_idx]
@@ -391,7 +417,10 @@ class PreparedLingCSAIndexer:
         ).contiguous()
         weights = self.weights_proj(source)
 
-        token_tables = metadata.block_table[metadata.requests.long()].contiguous()
+        if self.mode == "prefill" and metadata.block_table.shape[0] == 1:
+            token_tables = metadata.block_table[:1].expand(rows, -1)
+        else:
+            token_tables = metadata.block_table[metadata.requests.long()].contiguous()
         total_complete_pools = (
             (metadata.positions + 1).clamp_min(0) // CSA_COMPRESS_RATIO
         ).to(torch.int64)
@@ -401,16 +430,45 @@ class PreparedLingCSAIndexer:
         local_pool_lengths = torch.where(metadata.positions >= 0, local_pool_lengths, 0)
 
         flat_cache = self.state.cache.view(self.state.cache.shape[0], -1)
-        result = self.selector(
-            queries,
-            weights,
-            token_tables,
-            local_pool_lengths,
-            None,
-            cache=flat_cache,
-        )
+        if len(self._slices) == 1:
+            result = self.selectors[0](
+                queries,
+                weights,
+                token_tables,
+                local_pool_lengths,
+                None,
+                cache=flat_cache,
+            )
+            if self.shards.world > 1:
+                local_pools, local_scores = result
+            else:
+                selected_pools = result
+        else:
+            pool_chunks: list[torch.Tensor] = []
+            score_chunks: list[torch.Tensor] = []
+            for (start, end), selector in zip(
+                self._slices, self.selectors, strict=True
+            ):
+                chunk_res = selector(
+                    queries[start:end],
+                    weights[start:end],
+                    token_tables[start:end],
+                    local_pool_lengths[start:end],
+                    None,
+                    cache=flat_cache,
+                )
+                if self.shards.world > 1:
+                    pool_chunks.append(chunk_res[0])
+                    score_chunks.append(chunk_res[1])
+                else:
+                    pool_chunks.append(chunk_res)
+            if self.shards.world > 1:
+                local_pools = torch.cat(pool_chunks, dim=0)
+                local_scores = torch.cat(score_chunks, dim=0)
+            else:
+                selected_pools = torch.cat(pool_chunks, dim=0)
+
         if self.shards.world > 1:
-            local_pools, local_scores = result
             global_pools, global_scores = pack_candidates(
                 local_pools, local_scores, self.shards
             )
@@ -426,8 +484,6 @@ class PreparedLingCSAIndexer:
             selected_pools = merge_dcp_candidates(
                 all_pools, all_scores, topk=self.pool_topk
             )
-        else:
-            selected_pools = result
         return selected_pools, token_tables
 
     def __call__(

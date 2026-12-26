@@ -26,13 +26,6 @@ VIDEO_PATCH_TOKEN_ID = 156909
 VIDEO_START_TOKEN_ID = 157160
 VIDEO_END_TOKEN_ID = 157161
 
-VISION = dict(
-    features_per_request=8192,
-    max_images=4,
-    patches_per_feature=4,
-    patch_capacities=[64, 256, 1024, 4096, 16384],
-)
-
 # Verified against inclusionAI/Ling-3.3-flash chat_template.jinja.
 FRONTEND = c.frontend(
     tools=p.GLM_ARGUMENT_TAGS,
@@ -61,7 +54,7 @@ def checkpoint_encoding(name: str, dtype, shape):
     if str(dtype) == "torch.uint8":
         dims = tuple(shape)
         if (
-            name.endswith(".latent")
+            name.endswith((".latent", ".latent_page"))
             and len(dims) >= 2
             and dims[-1] == LATENT_RECORD_BYTES
             and dims[-2] > 0
@@ -77,7 +70,7 @@ def checkpoint_encoding(name: str, dtype, shape):
                 return latent_656
             return c.CodecEncoding.BYTES
         if (
-            name.endswith(".index")
+            name.endswith((".index", ".index_page"))
             and len(dims) >= 2
             and dims[-2:] == (INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES)
         ):
@@ -98,7 +91,11 @@ def mla_history_regions(
     """
     if type(replicated) is not bool:
         raise ValueError("replicated must be a bool")
-    if page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
+    if (
+        type(page_tokens) is not int
+        or page_tokens <= 0
+        or page_tokens % PAGE_RECORDS != 0
+    ):
         raise ValueError(
             f"page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens}"
         )
@@ -135,18 +132,11 @@ def prepare(
     *,
     page_tokens: int,
     replicated: bool,
-    draft_lag: int | None = None,
     rows: int = 1,
     embedding_tables=(),
     regions=None,
-    image_slots: int = 4,
-    image_preparation=None,
-    image_layout=None,
 ):
     """Build the Helios ``PreparedContract`` for one Ling-3.3-flash rank."""
-    has_vision = any(s.kind == "vision" for s in signatures.values())
-    if has_vision and image_slots <= 0:
-        raise ValueError("vision graphs require positive image_slots")
     if regions is None:
         regions = mla_history_regions(
             buffers,
@@ -155,73 +145,24 @@ def prepare(
             replicated=replicated,
         )
     inputs = {
-        kind: c.text_inputs(kind)
-        for kind in {s.kind for s in signatures.values()}
-        if kind != "vision"
+        kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}
     }
-    vision_cfg = None
-    frontend_cfg = FRONTEND
-    if has_vision:
-        if image_preparation is None:
-            image_preparation = p.QWEN_IMAGE_PREPARATION
-        if image_layout is None:
-            image_layout = p.QWEN_IMAGE_LAYOUT
-        inputs["vision"] = c.vision_inputs(
-            {
-                field
-                for s in signatures.values()
-                if s.kind == "vision"
-                for field in s.inputs
-            }
-        )
-        vision_cfg = {**VISION, "feature_slots": image_slots}
-        frontend_cfg = {
-            **FRONTEND,
-            "position_dimensions": 3,
-            "rejected_tokens": [
-                VIDEO_PATCH_TOKEN_ID,
-                VIDEO_START_TOKEN_ID,
-                VIDEO_END_TOKEN_ID,
-            ],
-            "image_preparation": image_preparation,
-            "image_layout": image_layout,
-            "image_tokens": dict(
-                feature_token=IMAGE_PATCH_TOKEN_ID,
-                video_feature_token=VIDEO_PATCH_TOKEN_ID,
-                span=None,
-            ),
-        }
-    else:
-        for values in inputs.values():
-            for field in (
-                "prefill_positions",
-                "vision_token_indices",
-                "vision_feature_slot",
-            ):
-                values.pop(field, None)
+    for values in inputs.values():
+        for field in (
+            "prefill_positions",
+            "vision_token_indices",
+            "vision_feature_slot",
+        ):
+            values.pop(field, None)
 
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
-    consumed = pool.layout.region("consumed_tokens")
-    cursor = (
-        None
-        if draft_lag is None
-        else dict(
-            state=c.state_view(
-                "state_pool",
-                pool.layout.row_bytes,
-                offset=consumed.offset,
-                nbytes=consumed.nbytes,
-            ),
-            lag_tokens=draft_lag,
-        )
-    )
     pending = c.state_view("request_pending_token", 8)
     graphs = c.graph_contracts(
         signatures,
         inputs,
         continuation=continuation,
         pending=pending,
-        cursor=cursor,
+        cursor=None,
         rows=rows,
         embedding_tables=embedding_tables,
     )
@@ -243,6 +184,25 @@ def prepare(
             *regions,
         ],
         graphs=graphs,
-        vision=vision_cfg,
-        frontend=frontend_cfg,
+        vision=None,
+        frontend=FRONTEND,
     )
+
+
+__all__ = [
+    "FRONTEND",
+    "IMAGE_END_TOKEN_ID",
+    "IMAGE_PATCH_TOKEN_ID",
+    "IMAGE_START_TOKEN_ID",
+    "INDEX_POOLS_PER_PAGE",
+    "INDEX_RECORD_BYTES",
+    "INPUT_VOCABULARY",
+    "PAGE_RECORDS",
+    "VIDEO_END_TOKEN_ID",
+    "VIDEO_PATCH_TOKEN_ID",
+    "VIDEO_START_TOKEN_ID",
+    "VOCABULARY",
+    "checkpoint_encoding",
+    "mla_history_regions",
+    "prepare",
+]

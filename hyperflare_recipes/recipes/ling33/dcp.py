@@ -22,9 +22,11 @@ local head shard via ``PreparedLseReduceScatter``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
+from ignition.preparation.persistent import persistent_copy
 
 GROUP = 4
 PAGE_RECORDS = 256
@@ -63,7 +65,9 @@ class ContextShards:
         return cls(
             rank=rank,
             world=world,
-            index=torch.tensor([rank], dtype=torch.int64, device=device),
+            index=persistent_copy(
+                torch.tensor([rank], dtype=torch.int64, device=device)
+            ),
         )
 
     @property
@@ -332,7 +336,7 @@ def merge_two_attention_lse(
     lse_base2: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact log-sum-exp merge of two disjoint attention partitions ``(out_a, lse_a)`` and ``(out_b, lse_b)``."""
-    ln2 = 0.6931471805599453
+    ln2 = math.log(2.0)
     la = lse_a.float() * ln2 if lse_base2 else lse_a.float()
     lb = lse_b.float() * ln2 if lse_base2 else lse_b.float()
     max_l = torch.maximum(la, lb)
@@ -342,10 +346,11 @@ def merge_two_attention_lse(
     wb = torch.where(torch.isfinite(lb), torch.exp(lb - base), torch.zeros_like(lb))
     denom = wa + wb
     safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
-    merged_out = (
-        (wa.unsqueeze(-1) * out_a.float() + wb.unsqueeze(-1) * out_b.float())
-        / safe_denom.unsqueeze(-1)
-    ).to(out_a.dtype)
+    wa_u = wa.unsqueeze(-1)
+    wb_u = wb.unsqueeze(-1)
+    term_a = torch.where(wa_u > 0.0, wa_u * out_a.float(), 0.0)
+    term_b = torch.where(wb_u > 0.0, wb_u * out_b.float(), 0.0)
+    merged_out = ((term_a + term_b) / safe_denom.unsqueeze(-1)).to(out_a.dtype)
     merged_lse_nat = torch.where(
         denom > 0.0,
         base + torch.log(safe_denom),
@@ -362,7 +367,7 @@ def combine_dcp_attention(
     lse_base2: bool = False,
 ) -> torch.Tensor:
     """Exact log-sum-exp combine of ``[W, rows, heads, dim]`` partial outputs and ``[W, rows, heads]`` LSEs."""
-    ln2 = 0.6931471805599453
+    ln2 = math.log(2.0)
     lse_nat = lses.float() * ln2 if lse_base2 else lses.float()
     max_lse = lse_nat.max(dim=0, keepdim=True).values
     has_any = torch.isfinite(max_lse)
@@ -374,9 +379,9 @@ def combine_dcp_attention(
     )
     total = weights.sum(dim=0, keepdim=True)
     safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
-    combined = (partials.float() * weights.unsqueeze(-1)).sum(
-        dim=0
-    ) / safe_total.squeeze(0).unsqueeze(-1)
+    w_u = weights.unsqueeze(-1)
+    weighted = torch.where(w_u > 0.0, partials.float() * w_u, 0.0)
+    combined = weighted.sum(dim=0) / safe_total.squeeze(0).unsqueeze(-1)
     return torch.where(
         total.squeeze(0).unsqueeze(-1) > 0.0, combined, torch.zeros_like(combined)
     ).to(partials.dtype)

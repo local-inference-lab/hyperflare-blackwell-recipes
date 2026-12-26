@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn.functional as F
@@ -387,12 +388,7 @@ class PreparedLingMLA:
 
     def __call__(self, source: torch.Tensor, metadata: StepMetadata) -> torch.Tensor:
         rows = source.shape[0]
-        pos_in = (
-            metadata.positions
-            if metadata.mrope_positions is None
-            else metadata.mrope_positions
-        )
-        cos, sin = self.rotary.cos_sin(pos_in, dtype=source.dtype)
+        cos, sin = self.rotary.cos_sin(metadata.positions, dtype=source.dtype)
 
         q_lora = F.rms_norm(
             self.q_a_proj(source),
@@ -458,6 +454,7 @@ class PreparedLingMLA:
             flat_cache = self.state.cache.view(-1, LATENT_RECORD_BYTES)
             safe_tail = tail_slots.clamp_min(0).long()
             tail_kv = dequantize_glm_nsa_records(flat_cache[safe_tail])  # [T, 3, 576]
+            tail_kv = torch.where(tail_valid.unsqueeze(-1), tail_kv, 0.0)
             tail_logits = (
                 torch.einsum("thd,tkd->thk", query.float(), tail_kv)
                 * self.softmax_scale
@@ -481,7 +478,7 @@ class PreparedLingMLA:
                 tail_safe_max.squeeze(-1) + torch.log(tail_sum.squeeze(-1)),
                 float("-inf"),
             )
-            tail_lse = tail_lse_nat / 0.6931471805599453 if lse_base2 else tail_lse_nat
+            tail_lse = tail_lse_nat / math.log(2.0) if lse_base2 else tail_lse_nat
 
             merged_out, merged_lse = merge_two_attention_lse(
                 blk_out, blk_lse, tail_out, tail_lse, lse_base2=lse_base2

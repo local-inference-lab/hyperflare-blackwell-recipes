@@ -1115,8 +1115,10 @@
 
 [ ] Qualify Ling-3.3-flash (`hyperflare_recipes/recipes/ling33/`) end-to-end
     72-layer multi-GPU (`TP4`/`TP8`, `DCP1/2/4/8`) `ignition export` and live
-    `flare run` serving on `inclusionAI/Ling-3.3-flash` and
-    `inclusionAI/Ling-3.3-flash-dspark`, and wire native multimodal HTTP
-    serving once `NVIDIA/hyperflare-inference` adds `LING_IMAGE_PREPARATION` /
-    `LING_IMAGE_LAYOUT` (CLIP mean/std normalization and centered 3D MRoPE
-    coordinates; GPU vision tower and 3D MRoPE are implemented and parity-tested).
+    `flare run` serving on `inclusionAI/Ling-3.3-flash`, and add stacked
+    follow-ups for (1) `Qwen3VLMoeVision` multimodal serving once
+    `NVIDIA/hyperflare-inference` adds `LING_IMAGE_PREPARATION` /
+    `LING_IMAGE_LAYOUT` (CLIP normalization + centered signed 3D MRoPE) and
+    (2) `inclusionAI/Ling-3.3-flash-dspark` speculative decoding once KDA
+    verification-record replay (`components/kda_speculation.py`) and
+    `PreparedParallelDraftRound` are wired.

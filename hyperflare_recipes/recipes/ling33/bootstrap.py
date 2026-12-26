@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare a Ling-3.3-flash tensor-parallel (+ optional DCP / Vision / DSpark) rank for Helios serving."""
+"""Prepare a Ling-3.3-flash tensor-parallel (+ optional DCP) rank for Helios serving."""
 
 from __future__ import annotations
 
@@ -36,8 +36,6 @@ from hyperflare_recipes.components.paged_batch import (
     BatchInputs,
     Metadata as BatchMetadata,
     PreparedBatch,
-    RotaryBatchInputs,
-    prepare_batch,
 )
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -49,13 +47,15 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_variants,
     terminal_prefill_capacities,
 )
+from hyperflare_recipes.components.weights import transient_storage_context
+from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.components.capacity import (
     batch_capacities,
     prefill_capacities,
     request_capacity,
 )
 from ignition.components.completion import VECTOR_TOKENS_FIELD, CompletionOutputs
-from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+from ignition.components.grammar_delivery import publish_grammar_proposals
 from ignition.components.sampling import (
     AdmissionBuffers,
     DeviceRequestState,
@@ -63,19 +63,15 @@ from ignition.components.sampling import (
 )
 from ignition.components.state import save_hidden
 from ignition.components.state_transfer import StateCommands
-from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
-from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
-from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
-from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.tuning import (
     RecordedPreparationSession,
     with_autotune_effort,
@@ -84,26 +80,14 @@ from ignition.preparation.virtual_storage import VirtualStorage
 from ignition.progress import phase
 
 from .config import Ling33Config
-from .contract import (
-    IMAGE_PATCH_TOKEN_ID,
-    VIDEO_PATCH_TOKEN_ID,
-    VISION as VISION_CONTRACT,
-    prepare as prepare_contract,
-)
+from .contract import prepare as prepare_contract
 from .dcp import PAGE_RECORDS, ContextParallel, ContextShards
 from .decoder import PreparedLingDecoder
 from .frontend import chat_template_asset
 from .kda import KDAMetadata
-from .moe import shared_moe_workspace_bytes
 from .pool import Ling33Pool, continuation_layout, page_bytes
 from .recipe import RECIPE, Ling33Parameters
 from .state import StepMetadata, shared_decl
-from .vision import (
-    VISION_PATCH_CAPACITIES,
-    PreparedLingVision,
-    PreparedLingVisionGeneration,
-    VisionInputs,
-)
 from .weights import Ling33WeightLoader
 
 PreparedRank = PreparedModel
@@ -190,18 +174,10 @@ class PreparationConfig(BasePreparationConfig):
     pages: int | None = None
     minimum_pages: int | None = None
     chat_template: dict | None = None
-    dspark_snapshot: str | None = None
-    vision_patch_capacities: tuple[int, ...] = VISION_PATCH_CAPACITIES
 
     @property
     def dcp_size(self) -> int:
         return self.parameters.effective_dcp_size(len(self.devices))
-
-    @property
-    def dspark(self) -> bool:
-        return (
-            self.parameters.speculation is not None and self.dspark_snapshot is not None
-        )
 
     @property
     def page_tokens(self) -> int:
@@ -224,46 +200,29 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.prefill_chunk_size, self.request_capacity)
 
     @property
-    def page_capacity(self) -> int:
-        if self.pages is not None:
-            return self.pages
-        return self.minimum_pages or max(
-            1, (self.context // self.page_tokens) * self.max_active
-        )
-
-    @property
     def preparation_pages(self) -> int:
         if self.pages is not None:
             return self.pages
-        return min(
-            self.page_capacity,
-            max(
-                self.prefill_chunk_size // self.page_tokens + 2 * self.request_capacity,
-                4,
-            ),
+        return max(
+            self.prefill_chunk_size // self.page_tokens + 2 * self.request_capacity,
+            4,
         )
 
     @property
     def completion_token_capacity(self) -> int:
-        return 5 if self.dspark else 1
+        return 1
 
     @property
     def native_dense_activations(self) -> bool:
-        return False
+        return self.parameters.native_dense_activations.enabled
 
     @property
     def stream_overlap(self) -> bool:
         return False
 
     @property
-    def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
-        widths = self.speculative_widths or (5,)
-        return tuple(
-            (batch, width)
-            for batch in self.batch_capacities
-            for width in widths
-            if batch * width <= (self.speculative_token_capacity or 128)
-        )
+    def speculative_round_shapes(self) -> tuple[tuple[int, int], ...]:
+        return ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Ling33Parameters):
@@ -321,34 +280,27 @@ def _bind_step_metadata(
     """Copy ``BatchMetadata`` produced by ``PreparedBatch.begin`` into Ling-3.3 KDA and CSA/MLA views."""
     seqs = int(kda_meta.query_start_loc.numel()) - 1
     tokens = int(step_meta.positions.numel())
+    rows = meta.state_rows[:seqs]
+    starts = meta.starts[:seqs]
+    active = meta.lengths[:seqs] > 0
+
     kda_meta.query_start_loc.copy_(meta.query_start_loc[: seqs + 1])
-    kda_meta.convolution_slots.copy_(meta.state_rows[:seqs])
-    kda_meta.fresh.copy_(meta.starts[:seqs] == 0)
+    kda_meta.convolution_slots.copy_(torch.where(active, rows, -1))
+    kda_meta.fresh.copy_(active & (starts == 0))
     if mode == "prefill":
         kda_meta.initial_state_indices.copy_(
-            torch.where(meta.starts[:seqs] == 0, 0, meta.state_rows[:seqs])
+            torch.where(active & (starts > 0), rows, 0)
         )
-        kda_meta.final_state_indices.copy_(meta.state_rows[:seqs])
+        kda_meta.final_state_indices.copy_(torch.where(active, rows, 0))
     else:
-        kda_meta.state_indices[:, 0].copy_(meta.state_rows[:seqs])
-    kda_meta.accepted_tokens.copy_(meta.lengths[:seqs].to(torch.int32))
+        kda_meta.state_indices[:, 0].copy_(torch.where(active, rows, 0))
+    kda_meta.accepted_tokens.fill_(1)
     kda_meta.num_seqs.copy_(meta.live_counts[1:2])
     kda_meta.num_tokens.copy_(meta.live_counts[0:1])
 
     step_meta.positions.copy_(meta.positions[:tokens])
-    if step_meta.mrope_positions is not None:
-        if meta.rotary_positions is not None:
-            rotary = meta.rotary_positions[:tokens]
-            if rotary.ndim == 2 and rotary.shape[1] == 3:
-                step_meta.mrope_positions.copy_(rotary.transpose(0, 1).clamp_min(0))
-            else:
-                pos_1d = rotary.reshape(tokens).clamp_min(0)
-                step_meta.mrope_positions.copy_(pos_1d.unsqueeze(0).expand(3, tokens))
-        else:
-            pos_1d = meta.positions[:tokens].clamp_min(0)
-            step_meta.mrope_positions.copy_(pos_1d.unsqueeze(0).expand(3, tokens))
     step_meta.requests.copy_(meta.requests[:tokens].to(torch.int32))
-    step_meta.state_slots.copy_(meta.state_rows[:seqs])
+    step_meta.state_slots.copy_(torch.where(active, rows, 0))
     step_meta.query_start_loc.copy_(meta.query_start_loc[: seqs + 1])
     step_meta.block_table.copy_(meta.page_table[:seqs])
     step_meta.live_tokens.copy_(meta.live_counts[0:1])
@@ -379,7 +331,6 @@ class _PreparedTextStep:
         session,
         name: str,
         scoring: PromptScoring | None = None,
-        vision_state: VisionState | None = None,
         workspace: ScratchArena | None = None,
     ) -> None:
         self.mode = mode
@@ -392,7 +343,6 @@ class _PreparedTextStep:
         self.pool = pool
         self.sample = bool(sample)
         self.sequence = sequence
-        self.vision_state = vision_state
 
         self.validation = PreparedAllReduce(
             batch.validation_input,
@@ -434,6 +384,10 @@ class _PreparedTextStep:
                 name=f"{name}.sampling",
             )
         self.completion.functional(session=session)
+        self.batch.functional()
+        gd = getattr(batch.requests, "grammar_delivery", None) if self.sample else None
+        self._grammar_delivery = gd
+        self._grammar_mailbox = None if gd is None else gd.mailbox.device_view
 
         self.prompt_scorer = None
         if scoring is not None:
@@ -461,13 +415,27 @@ class _PreparedTextStep:
         validation, present = self.batch.validate()
         totals = self.validation(validation)
         meta = self.batch.begin(totals, present=present)
-        if self.sample:
+        if (
+            self.sample
+            and self._grammar_delivery is not None
+            and self._grammar_mailbox is not None
+        ):
             b = self.batch.inputs
-            publish_single_token_grammar_proposals(
-                self.batch.requests,
+            gd = self._grammar_delivery
+            publish_grammar_proposals(
                 b.row_slot_ids[: self.rows],
                 b.row_generations[: self.rows],
+                gd.single_row_offsets[: self.rows],
+                gd.single_row_counts[: self.rows],
                 b.live_rows,
+                b.live_rows,
+                gd.last_emitted_tokens[: self.rows, :0],
+                self.batch.requests.generation,
+                self.batch.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                self._grammar_mailbox,
                 self.sequence,
             )
         _bind_step_metadata(meta, self.kda_meta, self.step_meta, mode=self.mode)
@@ -475,9 +443,7 @@ class _PreparedTextStep:
         inputs_embeds = torch.nn.functional.embedding(
             token_ids.long(), self.decoder.weights.embedding
         )
-        if self.vision_state is not None and self.mode == "prefill":
-            self.vision_state.inject(meta, inputs_embeds)
-        normed, tapped = self.decoder.forward_hidden(
+        normed = self.decoder.forward_hidden(
             inputs_embeds, self.kda_meta, self.step_meta
         )
         if self.prompt_scorer is not None:
@@ -492,14 +458,6 @@ class _PreparedTextStep:
             state_rows,
             live_mask,
         )
-        if self.pool.dspark is not None and tapped:
-            for tap_idx, tap_hidden in enumerate(tapped):
-                save_hidden(
-                    tap_hidden.index_select(0, sample_idx),
-                    self.pool.dspark.target_hidden[:, tap_idx],
-                    state_rows,
-                    live_mask,
-                )
         if self.sample:
             logits = self.decoder.project_logits(sampled_hidden)
             self.batch.finish(meta)
@@ -535,7 +493,6 @@ def _init_collectives_and_dcp(
     group,
     device: torch.device,
     core_storage=None,
-    dspark_block_size: int = 1,
 ) -> _RankCollectives:
     """Initialize TP and optional DCP collectives (PCIe or RoCE, including hybrid TP/DCP subgroups)."""
     coordinator = None
@@ -548,7 +505,7 @@ def _init_collectives_and_dcp(
     dcp_groups: tuple = ()
     dcp_ctx: ContextParallel | None = None
 
-    sample_rows = max(config.request_capacity, dspark_block_size)
+    sample_rows = config.request_capacity
     peer_ipc = None if core_storage is None else core_storage.peer_storage
 
     if world_size > 1:
@@ -691,6 +648,28 @@ def _init_collectives_and_dcp(
     )
 
 
+def _virtual_extent_limits(
+    total_device_bytes: int,
+    *,
+    per_page_bytes: int,
+    row_bytes: int,
+    initial_pages: int,
+    state_rows: int,
+    explicit_pages: int | None,
+    group,
+) -> tuple[int, int]:
+    """Compute host-memory-sized virtual extent upper bounds for KV pages and continuation rows."""
+    max_pages = minimum_across_ranks(
+        total_device_bytes // max(per_page_bytes, 1), group
+    )
+    if explicit_pages is not None:
+        max_pages = max(max_pages, explicit_pages)
+    max_pages = max(max_pages, initial_pages)
+    max_rows = minimum_across_ranks(total_device_bytes // max(row_bytes, 1), group)
+    max_rows = max(max_rows, state_rows + 1)
+    return max_pages, max_rows
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(
@@ -711,19 +690,6 @@ def prepare_rank(
     torch.cuda.set_device(device)
     dcp_size = config.dcp_size
     page_tokens = config.page_tokens
-    load_vision = cfg.vision is not None and not (
-        config.parameters.vision is not None
-        and config.parameters.vision.language_model_only
-    )
-    if config.dspark:
-        raise NotImplementedError(
-            "Ling-3.3-flash DSpark speculative serving graphs require KDA verification-record "
-            "replay (components/kda_speculation.py) and PreparedParallelDraftRound integration, "
-            "which are tracked as a follow-up; omit dspark_snapshot for non-speculative serving. "
-            "Standalone DSpark checkpoint loading and PreparedDSparkModel forward parity are "
-            "available in hyperflare_recipes.recipes.ling33.dspark."
-        )
-    dspark_snapshot = None
 
     coordinator = None
     collective = None
@@ -758,63 +724,39 @@ def prepare_rank(
                 cfg,
                 shard,
                 device,
-                load_vision=load_vision,
-                dspark_snapshot=dspark_snapshot,
             )
             weights = loader.load(progress=progress)
 
-        has_vision = weights.vision is not None
-        has_dspark = weights.draft is not None
-        dspark_swa_window = (
-            weights.draft.config.swa_window_size
-            if weights.draft is not None
-            else (cfg.dspark.swa_window_size if cfg.dspark is not None else 2048)
-        )
-
-        # Allocate KV/continuation pool with virtual/core storage (no 64-page cap).
-        dspark_layers = len(weights.draft.layers) if weights.draft is not None else 3
-        dspark_kv_dim = (
-            weights.draft.config.kv_lora_rank + weights.draft.config.qk_rope_head_dim
-            if weights.draft is not None
-            else 576
-        )
-        dspark_taps = (
-            len(weights.draft.config.target_layer_ids)
-            if weights.draft is not None
-            else 3
-        )
+        # Native loading sizes a core's continuation rows and KV pages from the serving host's
+        # memory within their virtual extents. A core backs only preparation rows and pages.
         row_bytes = continuation_layout(
             cfg.layer_types,
             world_size,
-            dspark=has_dspark,
-            dspark_layers=dspark_layers,
-            dspark_swa_window=dspark_swa_window,
-            dspark_kv_dim=dspark_kv_dim,
-            dspark_taps=dspark_taps,
             num_heads=cfg.num_attention_heads,
             head_dim=cfg.head_dim,
             hidden_size=cfg.hidden_size,
         ).row_bytes
-        snapshots = max(
-            1,
-            int(getattr(config, "snapshot_budget_bytes", 0) or 0) // max(row_bytes, 1),
+        snapshots = (
+            1
+            if core_storage is not None
+            else max(
+                1,
+                int(getattr(config, "snapshot_budget_bytes", 0) or 0)
+                // max(row_bytes, 1),
+            )
         )
         state_rows = config.request_capacity + snapshots
         initial_pages = config.preparation_pages
         per_page_bytes = page_bytes(cfg.layer_types)
         total_device_bytes = torch.cuda.mem_get_info(device)[1]
-        max_pages = (
-            max(config.pages, initial_pages)
-            if config.pages is not None
-            else max(
-                initial_pages,
-                min(
-                    config.page_capacity,
-                    minimum_across_ranks(
-                        total_device_bytes // max(per_page_bytes, 1), group
-                    ),
-                ),
-            )
+        max_cache_pages, max_state_rows = _virtual_extent_limits(
+            total_device_bytes,
+            per_page_bytes=per_page_bytes,
+            row_bytes=row_bytes,
+            initial_pages=initial_pages,
+            state_rows=state_rows,
+            explicit_pages=config.pages,
+            group=group,
         )
         if core_storage is None:
             virtual_pages = VirtualStorage(device)
@@ -824,18 +766,12 @@ def prepare_rank(
             slots=state_rows + 1,
             pages=initial_pages,
             device=device,
-            dspark=has_dspark,
-            dspark_layers=dspark_layers,
-            dspark_swa_window=dspark_swa_window,
-            dspark_kv_dim=dspark_kv_dim,
-            dspark_taps=dspark_taps,
             num_heads=cfg.num_attention_heads,
             head_dim=cfg.head_dim,
             hidden_size=cfg.hidden_size,
-            multimodal=has_vision,
             storage=core_storage,
-            maximum_pages=max_pages,
-            maximum_rows=state_rows + 1 if core_storage is not None else None,
+            maximum_pages=max_cache_pages,
+            maximum_rows=max_state_rows if core_storage is not None else None,
             virtual=virtual_pages,
         )
 
@@ -861,24 +797,20 @@ def prepare_rank(
         dcp_groups = rank_coll.dcp_groups
         dcp_ctx = rank_coll.dcp_ctx
 
-        # Build preparation session with exact Ignition/glm54 kwargs.
-        manifest = inspect_indexed_checkpoint(snapshot)
+        # Build preparation session with exact Ignition/glm54 kwargs (reusing loader.manifest).
+        manifest = loader.manifest
         tuning_payload = {
             "recipe": "ling33",
             "world_size": world_size,
             "dcp_size": dcp_size,
             "prefill_chunk": config.prefill_chunk_size,
             "max_active": config.max_active,
-            "dspark": has_dspark,
-            "vision": has_vision,
             "shards": [s.header_sha256 for s in manifest.shards],
         }
         forward_namespace = {
             "recipe": "ling33",
             "world_size": world_size,
             "dcp_size": dcp_size,
-            "dspark": has_dspark,
-            "vision": has_vision,
         }
         tuning_identity = hashlib.sha256(
             json.dumps(tuning_payload, sort_keys=True).encode()
@@ -914,14 +846,13 @@ def prepare_rank(
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
 
-        # Allocate runtime request, batch, admission, command, completion, and optional scoring/vision buffers.
+        # Allocate runtime request, batch, admission, command, completion, and optional scoring buffers.
         slots = config.request_capacity
         blocks = max(1, (config.context + page_tokens - 1) // page_tokens)
         requests = DeviceRequestState.allocate(
             device, vocab_size=cfg.vocab_size, capacity=slots
         )
-        inputs_cls = RotaryBatchInputs if has_vision else BatchInputs
-        inputs = inputs_cls.allocate(
+        inputs = BatchInputs.allocate(
             config.token_capacity,
             blocks,
             device,
@@ -976,41 +907,9 @@ def prepare_rank(
             coordinator=coordinator,
         )
 
-        vision_inputs: VisionInputs | None = None
-        vision_prefill: PrefillVisionInputs | None = None
-        vision_state: VisionState | None = None
-        if has_vision:
-            assert cfg.vision is not None
-            patch_dim = (
-                cfg.vision.in_channels
-                * cfg.vision.temporal_patch_size
-                * cfg.vision.patch_size
-                * cfg.vision.patch_size
-            )
-            vision_inputs = VisionInputs.allocate(
-                device,
-                max_patches=max(config.vision_patch_capacities),
-                patch_dim=patch_dim,
-            )
-            vision_prefill = PrefillVisionInputs.allocate(
-                config.prefill_chunk_size, device
-            )
-            vision_state = VisionState(
-                inputs,
-                vision_prefill,
-                requests,
-                image_token=IMAGE_PATCH_TOKEN_ID,
-                video_token=VIDEO_PATCH_TOKEN_ID,
-                features=VISION_CONTRACT["features_per_request"],
-                hidden=cfg.hidden_size,
-                image_slots=config.image_concurrency,
-            )
-            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
-
         forwards: dict[str, object] = {}
         signatures: dict[str, GraphSignature] = {}
         decoders: dict[str, PreparedLingDecoder] = {}
-        vision_owners: list[object] = []
 
         def add_graph(
             name: str,
@@ -1033,41 +932,7 @@ def prepare_rank(
                 speculation_enabled=enabled,
             )
 
-        # 1. Vision graphs (when weights.vision is loaded).
-        if has_vision:
-            assert weights.vision is not None and cfg.vision is not None
-            assert vision_inputs is not None and vision_state is not None
-            for cap in reversed(config.vision_patch_capacities):
-                vname = f"vision{cap}"
-                encoder = PreparedLingVision(
-                    cfg.vision,
-                    weights.vision,
-                    cap,
-                    1,
-                    device,
-                    session=session,
-                    name=vname,
-                    workspace=arena,
-                )
-                vforward = PreparedLingVisionGeneration(
-                    encoder,
-                    vision_inputs,
-                    vision_state,
-                    completion,
-                    frame,
-                    sequence,
-                )
-                add_graph(
-                    vname,
-                    vforward,
-                    "vision",
-                    1,
-                    cap,
-                    (*vision_inputs.buffers(), "vision_feature_slot"),
-                )
-                vision_owners.extend((encoder, vforward))
-
-        # 2. Text prefill, terminal_prefill, scored_prefill, and decode graphs.
+        # 1. Text prefill, terminal_prefill, scored_prefill, and decode graphs.
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
         term_caps = terminal_prefill_capacities(
             config.prefill_capacities,
@@ -1089,7 +954,7 @@ def prepare_rank(
                         device,
                         steering=False,
                     )
-                    batch = prepare_batch(
+                    batch = PreparedBatch(
                         inputs,
                         requests,
                         batch_meta,
@@ -1097,16 +962,9 @@ def prepare_rank(
                         shard=shard,
                         pool=pool,
                         page_tokens=page_tokens,
-                        validate_prefill=(
-                            vision_state.validate_prefill
-                            if vision_state is not None and mode == "prefill"
-                            else None
-                        ),
                     )
                     kda_meta = KDAMetadata.allocate(rows, device)
-                    step_meta = StepMetadata.allocate(
-                        cap, rows, blocks, device, multimodal=has_vision
-                    )
+                    step_meta = StepMetadata.allocate(cap, rows, blocks, device)
                     layer_runtime = (
                         prefill_collective
                         if (
@@ -1139,11 +997,6 @@ def prepare_rank(
                         collective=layer_runtime,
                         vocabulary_collective=vocabulary_collective,
                         coordinator=coordinator,
-                        tap_layer_ids=(
-                            weights.draft.config.target_layer_ids
-                            if weights.draft is not None
-                            else ()
-                        ),
                         session=session,
                         name=gname,
                         workspace=arena,
@@ -1169,7 +1022,6 @@ def prepare_rank(
                         session=session,
                         name=gname,
                         scoring=scoring if graph_kind == "scored_prefill" else None,
-                        vision_state=vision_state if mode == "prefill" else None,
                         workspace=arena,
                     )
                     if graph_kind == "scored_prefill":
@@ -1177,21 +1029,12 @@ def prepare_rank(
                     else:
                         step_op = step
                     if mode == "prefill":
-                        fields = (
-                            (
-                                *forward_inputs,
-                                "vision_token_indices",
-                                "vision_feature_slot",
-                            )
-                            if vision_state is not None
-                            else forward_inputs
-                        )
+                        fields = forward_inputs
                     else:
                         fields = tuple(
                             field
                             for field in forward_inputs
-                            if field
-                            not in ("token_ids", "query_lengths", "prefill_positions")
+                            if field not in ("token_ids", "query_lengths")
                         )
                     add_graph(
                         gname,
@@ -1202,7 +1045,7 @@ def prepare_rank(
                         fields,
                     )
 
-        # 4. Resume and maintenance (init / restore / snapshot) graphs for EVERY batch capacity.
+        # 2. Resume and maintenance (init / restore / snapshot) graphs for EVERY batch capacity.
         row_inputs = (
             "request_state_rows",
             "row_slot_ids",
@@ -1252,7 +1095,7 @@ def prepare_rank(
                     name=mname,
                     capacity=cap,
                     admission_buffers=admission,
-                    draft_state=has_dspark,
+                    draft_state=False,
                     page_tokens=page_tokens,
                 )
                 mfields = (
@@ -1281,19 +1124,36 @@ def prepare_rank(
         torch.cuda.empty_cache()
         arena.release_preparation()
 
-        # Compute full KV page capacity across all ranks before capture.
+        # Compute realized KV page capacity across all ranks before capture.
         per_page = page_bytes(cfg.layer_types)
         if core_storage is not None:
             pages = initial_pages
-        elif config.pages is not None:
-            pages = config.pages
         else:
             free_now, _ = torch.cuda.mem_get_info(device)
+            if virtual_pages is not None:
+                free_now += (
+                    virtual_pages.nbytes
+                    - len(virtual_pages.dynamic_regions) * virtual_pages.granularity
+                )
             available = minimum_across_ranks(
-                max(0, free_now - config.headroom_bytes - _KV_ALLOCATION_MARGIN),
+                free_now - config.headroom_bytes - _KV_ALLOCATION_MARGIN,
                 group,
             )
-            pages = min(max_pages, max(initial_pages, available // max(per_page, 1)))
+            pages = (
+                available // max(per_page, 1) if config.pages is None else config.pages
+            )
+            pages = min(max_cache_pages, pages)
+            required_pages = (
+                config.minimum_pages
+                if config.minimum_pages is not None
+                else initial_pages
+            )
+            if pages < required_pages or (
+                config.pages is None and pages * per_page > available
+            ):
+                raise MemoryError(
+                    "prepared graph catalog leaves insufficient memory for requested KV pages and headroom"
+                )
 
         def materialize_cache() -> None:
             if core_storage is not None:
@@ -1344,7 +1204,6 @@ def prepare_rank(
         torch.cuda.empty_cache()
 
         free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-        moe_ws_bytes = shared_moe_workspace_bytes(arena)
         kv_bytes = pages * per_page
         memory_report = {
             "rank": rank,
@@ -1357,8 +1216,7 @@ def prepare_rank(
             "page_bytes": per_page,
             "kv_bytes": kv_bytes,
             "completion_output_bytes": completion.nbytes,
-            "operator_scratch_bytes": arena.nbytes + moe_ws_bytes,
-            "shared_moe_workspace_bytes": moe_ws_bytes,
+            "operator_scratch_bytes": arena.nbytes,
             "graphs": len(graphs),
             "prefill_capacities": config.prefill_capacities,
             "free_device_bytes": free_bytes,
@@ -1374,8 +1232,6 @@ def prepare_rank(
         }
         if scoring is not None:
             memory_report.update(scoring.memory_report())
-        if has_dspark:
-            memory_report.update(speculative_shapes=config.speculative_shapes)
 
         assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
         template = config.chat_template
@@ -1419,9 +1275,7 @@ def prepare_rank(
                 pool,
                 page_tokens=page_tokens,
                 replicated=(dcp_size == 1),
-                draft_lag=1 if has_dspark else None,
                 regions=cache_regions,
-                image_slots=config.image_concurrency,
             ),
         }
 
@@ -1429,8 +1283,6 @@ def prepare_rank(
             "embedding": "embedding",
             "norm": "norm",
             "head": "head",
-            "vision": "vision",
-            "draft": "draft",
         }
         export_zero = (*completion.zero_ranges(),)
         if scoring is not None:
@@ -1445,7 +1297,6 @@ def prepare_rank(
             arena,
             forwards,
             decoders,
-            vision_owners,
             virtual_pages,
             stream,
             graph_pool,

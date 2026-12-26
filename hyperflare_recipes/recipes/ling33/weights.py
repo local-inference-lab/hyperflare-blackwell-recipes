@@ -30,8 +30,7 @@ from ignition.preparation.persistent import (
 )
 from ignition.preparation.rebuild_manifest import weight_container
 
-from .config import DSparkConfig, Ling33Config
-from .dspark import DSparkWeights
+from .config import Ling33Config
 from .indexer import CSAIndexerWeights
 from .kda import KDALayerWeights
 from .mla import MLALayerWeights
@@ -41,7 +40,6 @@ from .moe import (
     DenseMLPWeights,
     MoELayerWeights,
 )
-from .vision import VisionBlockWeights, VisionWeights
 
 BLOCK_SIZE = 128
 
@@ -142,10 +140,10 @@ class Ling33LayerWeights:
     mlp: DenseMLPWeights | MoELayerWeights
 
 
-@weight_container(("embedding", "norm", "head", "layers", "vision", "draft"))
+@weight_container(("embedding", "norm", "head", "layers"))
 @dataclass(frozen=True)
 class Ling33Weights:
-    """Complete loaded rank weights for Ling-3.3-flash (optionally including Vision & DSpark)."""
+    """Complete loaded rank weights for Ling-3.3-flash."""
 
     config: Ling33Config
     rank: int
@@ -156,8 +154,6 @@ class Ling33Weights:
         torch.Tensor
     )  # [V_local, H] BF16 (vocabulary-sharded across TP ranks, 64-aligned)
     layers: tuple[Ling33LayerWeights, ...]
-    vision: VisionWeights | None = None
-    draft: DSparkWeights | None = None
     allocated_bytes: int = 0
     shard: TensorParallelShard = TensorParallelShard(0, 1)
 
@@ -299,19 +295,22 @@ def _load_linear(
                 )
                 tmp[:, : w.shape[1]].copy_(w)
                 w = tmp
-
-    if not is_fp8:
-        return persistent_copy(w.contiguous())
-
-    assert s is not None
-    if pad_rows_to is not None and w.shape[0] < pad_rows_to:
-        return _pad_block_fp8_rows_persistent(w, s, target_rows=pad_rows_to)
-    if pad_cols_to is not None and w.shape[1] < pad_cols_to:
-        return _pad_block_fp8_cols_persistent(w, s, target_cols=pad_cols_to)
-    return BlockFP8Weight(
-        persistent_copy(w.contiguous()),
-        persistent_copy(s.contiguous().to(torch.float32)),
-    )
+                del tmp
+            result: BlockFP8Weight | torch.Tensor = persistent_copy(w.contiguous())
+            del w, s
+        else:
+            assert s is not None
+            if pad_rows_to is not None and w.shape[0] < pad_rows_to:
+                result = _pad_block_fp8_rows_persistent(w, s, target_rows=pad_rows_to)
+            elif pad_cols_to is not None and w.shape[1] < pad_cols_to:
+                result = _pad_block_fp8_cols_persistent(w, s, target_cols=pad_cols_to)
+            else:
+                result = BlockFP8Weight(
+                    persistent_copy(w.contiguous()),
+                    persistent_copy(s.contiguous().to(torch.float32)),
+                )
+            del w, s
+    return result
 
 
 def _load_fused_linears(
@@ -376,14 +375,20 @@ def _load_fused_linears(
             ws.append(w if is_fp8 else w.to(torch.bfloat16))
             if is_fp8 and s is not None:
                 ss.append(s.to(torch.float32))
-
-    if not is_fp8:
-        return persistent_cat(ws, dim=0)
-    return BlockFP8Weight(persistent_cat(ws, dim=0), persistent_cat(ss, dim=0))
+            del w, s
+        if not is_fp8:
+            result: BlockFP8Weight | torch.Tensor = persistent_cat(ws, dim=0)
+        else:
+            result = BlockFP8Weight(
+                persistent_cat(ws, dim=0), persistent_cat(ss, dim=0)
+            )
+        ws.clear()
+        ss.clear()
+    return result
 
 
 class Ling33WeightLoader:
-    """Direct safetensors loader for ``inclusionAI/Ling-3.3-flash`` (and optional DSpark draft)."""
+    """Direct safetensors loader for ``inclusionAI/Ling-3.3-flash``."""
 
     def __init__(
         self,
@@ -391,21 +396,16 @@ class Ling33WeightLoader:
         config: Ling33Config,
         shard: TensorParallelShard,
         device: torch.device | str,
-        *,
-        load_vision: bool = True,
-        dspark_snapshot: str | Path | None = None,
     ) -> None:
         self.snapshot = Path(snapshot)
         self.config = config
         self.shard = shard
         self.device = torch.device(device)
-        self.load_vision = bool(load_vision)
-        self.dspark_snapshot = (
-            Path(dspark_snapshot) if dspark_snapshot is not None else None
-        )
+        self.manifest: IndexedCheckpoint | None = None
 
     def load(self, *, progress=None) -> Ling33Weights:
         manifest = inspect_indexed_checkpoint(self.snapshot)
+        self.manifest = manifest
         cfg = self.config
         shard = self.shard
         world = shard.world_size
@@ -455,13 +455,13 @@ class Ling33WeightLoader:
                 raw_head = loader.load_rows(
                     "lm_head.weight", vocab_r0, min(vocab_r1, cfg.vocab_size)
                 ).to(torch.bfloat16)
-            embedding = persistent_copy(emb_tmp.contiguous())
-            norm = persistent_copy(norm_tmp.contiguous())
-            head = persistent_zeros(
-                (vocab_local, cfg.hidden_size), torch.bfloat16, device
-            )
-            head[: raw_head.shape[0]].copy_(raw_head)
-            del raw_head
+                embedding = persistent_copy(emb_tmp.contiguous())
+                norm = persistent_copy(norm_tmp.contiguous())
+                head = persistent_zeros(
+                    (vocab_local, cfg.hidden_size), torch.bfloat16, device
+                )
+                head[: raw_head.shape[0]].copy_(raw_head)
+                del emb_tmp, norm_tmp, raw_head
 
             layers: list[Ling33LayerWeights] = []
             for idx, kind in enumerate(cfg.layer_types):
@@ -475,8 +475,9 @@ class Ling33WeightLoader:
                     post_ln_tmp = loader.load(
                         f"{prefix}.post_attention_layernorm.weight"
                     ).to(torch.bfloat16)
-                in_ln = persistent_copy(in_ln_tmp.contiguous())
-                post_ln = persistent_copy(post_ln_tmp.contiguous())
+                    in_ln = persistent_copy(in_ln_tmp.contiguous())
+                    post_ln = persistent_copy(post_ln_tmp.contiguous())
+                    del in_ln_tmp, post_ln_tmp
 
                 if kind == "kda":
                     ap = f"{prefix}.attention"
@@ -518,11 +519,20 @@ class Ling33WeightLoader:
                         o_norm_tmp = loader.load(f"{ap}.o_norm.weight").to(
                             torch.bfloat16
                         )
-                    b_proj = persistent_copy(b_tmp.contiguous())
-                    convolution = persistent_cat((q_conv, k_conv, v_conv), dim=0)
-                    a_log = persistent_copy(a_log_tmp.contiguous())
-                    dt_bias = persistent_copy(dt_bias_tmp.contiguous())
-                    o_norm = persistent_copy(o_norm_tmp.contiguous())
+                        b_proj = persistent_copy(b_tmp.contiguous())
+                        convolution = persistent_cat((q_conv, k_conv, v_conv), dim=0)
+                        a_log = persistent_copy(a_log_tmp.contiguous())
+                        dt_bias = persistent_copy(dt_bias_tmp.contiguous())
+                        o_norm = persistent_copy(o_norm_tmp.contiguous())
+                        del (
+                            b_tmp,
+                            q_conv,
+                            k_conv,
+                            v_conv,
+                            a_log_tmp,
+                            dt_bias_tmp,
+                            o_norm_tmp,
+                        )
                     o_proj = _load_linear(
                         loader, f"{ap}.o_proj", col_slice=(kda_r0, kda_r1)
                     )
@@ -582,33 +592,52 @@ class Ling33WeightLoader:
                         idx_wp = loader.load(f"{ip}.weights_proj.weight").to(
                             torch.bfloat16
                         )
+                        indexer_w = CSAIndexerWeights(
+                            wq_b=persistent_copy(idx_wq_b.contiguous()),
+                            wk=persistent_copy(idx_wk.contiguous()),
+                            wk_gate=persistent_copy(idx_wkg.contiguous()),
+                            wk_gate_ape=persistent_copy(idx_ape.contiguous()),
+                            k_norm_weight=persistent_copy(idx_knw.contiguous()),
+                            k_norm_bias=persistent_copy(idx_knb.contiguous()),
+                            weights_proj=persistent_copy(idx_wp.contiguous()),
+                        )
+                        q_a_ln_p = persistent_copy(q_a_ln_tmp.contiguous())
+                        kv_a_ln_p = persistent_copy(kv_a_ln_tmp.contiguous())
+                        w_kc_p = persistent_copy(w_kc_tmp.contiguous())
+                        w_vc_p = persistent_copy(w_vc_tmp.contiguous())
+                        g_p = (
+                            persistent_copy(g_tmp.contiguous())
+                            if g_tmp is not None
+                            else None
+                        )
+                        del (
+                            q_a_ln_tmp,
+                            kv_a_ln_tmp,
+                            w_kc_tmp,
+                            w_vc_tmp,
+                            g_tmp,
+                            idx_wq_b,
+                            idx_wk,
+                            idx_wkg,
+                            idx_ape,
+                            idx_knw,
+                            idx_knb,
+                            idx_wp,
+                        )
                     dense = _load_linear(
                         loader,
                         f"{ap}.dense",
                         col_slice=(h_start * cfg.v_head_dim, h_end * cfg.v_head_dim),
                     )
-                    indexer_w = CSAIndexerWeights(
-                        wq_b=persistent_copy(idx_wq_b.contiguous()),
-                        wk=persistent_copy(idx_wk.contiguous()),
-                        wk_gate=persistent_copy(idx_wkg.contiguous()),
-                        wk_gate_ape=persistent_copy(idx_ape.contiguous()),
-                        k_norm_weight=persistent_copy(idx_knw.contiguous()),
-                        k_norm_bias=persistent_copy(idx_knb.contiguous()),
-                        weights_proj=persistent_copy(idx_wp.contiguous()),
-                    )
                     attention = MLALayerWeights(
                         q_a_proj=q_a_proj,
-                        q_a_layernorm=persistent_copy(q_a_ln_tmp.contiguous()),
+                        q_a_layernorm=q_a_ln_p,
                         q_b_proj=q_b_proj,
                         kv_a_proj=kv_a_proj,
-                        kv_a_layernorm=persistent_copy(kv_a_ln_tmp.contiguous()),
-                        w_kc=persistent_copy(w_kc_tmp.contiguous()),
-                        w_vc=persistent_copy(w_vc_tmp.contiguous()),
-                        g_proj=(
-                            persistent_copy(g_tmp.contiguous())
-                            if g_tmp is not None
-                            else None
-                        ),
+                        kv_a_layernorm=kv_a_ln_p,
+                        w_kc=w_kc_p,
+                        w_vc=w_vc_p,
+                        g_proj=g_p,
                         dense=dense,
                         indexer=indexer_w,
                     )
@@ -632,18 +661,19 @@ class Ling33WeightLoader:
                     )
                 else:
                     with transient_storage_context(active_core_storage()):
-                        router_tmp = loader.load(f"{mp}.gate.weight").to(torch.bfloat16)
+                        router_tmp = loader.load(f"{mp}.gate.weight")
                         bias_tmp = (
                             loader.load(f"{mp}.gate.expert_bias").to(torch.float32)
                             if loader.has(f"{mp}.gate.expert_bias")
                             else None
                         )
-                    router_w = persistent_copy(router_tmp.contiguous())
-                    expert_bias = (
-                        persistent_copy(bias_tmp.contiguous())
-                        if bias_tmp is not None
-                        else None
-                    )
+                        router_w = persistent_copy(router_tmp.contiguous())
+                        expert_bias = (
+                            persistent_copy(bias_tmp.contiguous())
+                            if bias_tmp is not None
+                            else None
+                        )
+                        del router_tmp, bias_tmp
                     shared_expert = DenseMLPWeights(
                         gate_up_proj=_load_fused_linears(
                             loader,
@@ -682,23 +712,6 @@ class Ling33WeightLoader:
                     )
                 )
 
-            vision: VisionWeights | None = None
-            if (
-                self.load_vision
-                and cfg.vision is not None
-                and loader.has("model.visual.patch_embed.proj.weight")
-            ):
-                vision = self._load_vision(loader)
-
-        draft: DSparkWeights | None = None
-        if self.dspark_snapshot is not None:
-            dspark_cfg = (
-                cfg.dspark
-                if cfg.dspark is not None
-                else DSparkConfig.load(self.dspark_snapshot)
-            )
-            draft = DSparkWeights.load(self.dspark_snapshot, dspark_cfg, shard, device)
-
         after_bytes = (
             torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
         )
@@ -710,8 +723,6 @@ class Ling33WeightLoader:
             norm=norm,
             head=head,
             layers=tuple(layers),
-            vision=vision,
-            draft=draft,
             allocated_bytes=max(0, after_bytes - before_bytes),
             shard=shard,
         )
@@ -762,11 +773,12 @@ class Ling33WeightLoader:
                     ds = loader.load(f"{ep}.down_proj.weight_scale_inv").float()
                     w1_sf_e = torch.cat((us, gs), dim=0).transpose(0, 1).contiguous()
                     w2_sf_e = ds.transpose(0, 1).contiguous()
-                w1[le, :inter].copy_(uw)
-                w1[le, inter:].copy_(gw)
-                w1_sf[le].copy_(w1_sf_e)
-                w2[le].copy_(dw)
-                w2_sf[le].copy_(w2_sf_e)
+                    w1[le, :inter].copy_(uw)
+                    w1[le, inter:].copy_(gw)
+                    w1_sf[le].copy_(w1_sf_e)
+                    w2[le].copy_(dw)
+                    w2_sf[le].copy_(w2_sf_e)
+                    del uw, us, gw, gs, dw, ds, w1_sf_e, w2_sf_e
             return BlockFP8ExpertsWeights(
                 w1_weight=w1,
                 w1_weight_sf=w1_sf,
@@ -786,56 +798,13 @@ class Ling33WeightLoader:
                 g = loader.load(f"{ep}.gate_proj.weight").to(torch.bfloat16)
                 u = loader.load(f"{ep}.up_proj.weight").to(torch.bfloat16)
                 d = loader.load(f"{ep}.down_proj.weight").to(torch.bfloat16)
-            w1_bf[le, :inter].copy_(g)
-            w1_bf[le, inter:].copy_(u)
-            w2_bf[le].copy_(d)
+                w1_bf[le, :inter].copy_(g)
+                w1_bf[le, inter:].copy_(u)
+                w2_bf[le].copy_(d)
+                del g, u, d
         return BF16ExpertsWeights(
             w1_weight=w1_bf,
             w2_weight=w2_bf,
             expert_offset=e_start,
             total_experts=total_experts,
-        )
-
-    def _load_vision(self, loader: _CheckpointReader) -> VisionWeights:
-        assert self.config.vision is not None
-        vcfg = self.config.vision
-        vp = "model.visual"
-
-        def _lp(key: str) -> torch.Tensor:
-            with transient_storage_context(active_core_storage()):
-                t = loader.load(key).to(torch.bfloat16)
-            return persistent_copy(t.contiguous())
-
-        blocks: list[VisionBlockWeights] = []
-        for idx in range(vcfg.depth):
-            bp = f"{vp}.blocks.{idx}"
-            blocks.append(
-                VisionBlockWeights(
-                    norm1_weight=_lp(f"{bp}.norm1.weight"),
-                    norm1_bias=_lp(f"{bp}.norm1.bias"),
-                    qkv_weight=_lp(f"{bp}.attn.qkv.weight"),
-                    qkv_bias=_lp(f"{bp}.attn.qkv.bias"),
-                    proj_weight=_lp(f"{bp}.attn.proj.weight"),
-                    proj_bias=_lp(f"{bp}.attn.proj.bias"),
-                    norm2_weight=_lp(f"{bp}.norm2.weight"),
-                    norm2_bias=_lp(f"{bp}.norm2.bias"),
-                    fc1_weight=_lp(f"{bp}.mlp.linear_fc1.weight"),
-                    fc1_bias=_lp(f"{bp}.mlp.linear_fc1.bias"),
-                    fc2_weight=_lp(f"{bp}.mlp.linear_fc2.weight"),
-                    fc2_bias=_lp(f"{bp}.mlp.linear_fc2.bias"),
-                )
-            )
-        return VisionWeights(
-            patch_weight=_lp(f"{vp}.patch_embed.proj.weight").view(
-                vcfg.hidden_size, -1
-            ),
-            patch_bias=_lp(f"{vp}.patch_embed.proj.bias"),
-            pos_embed=_lp(f"{vp}.pos_embed.weight"),
-            blocks=tuple(blocks),
-            merger_norm_weight=_lp(f"{vp}.merger.norm.weight"),
-            merger_norm_bias=_lp(f"{vp}.merger.norm.bias"),
-            linear_proj_0_weight=_lp("linear_proj.0.weight"),
-            linear_proj_0_bias=_lp("linear_proj.0.bias"),
-            linear_proj_2_weight=_lp("linear_proj.2.weight"),
-            linear_proj_2_bias=_lp("linear_proj.2.bias"),
         )

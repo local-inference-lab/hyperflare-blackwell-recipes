@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Configuration parsing and structural validation for Ling-3.3-flash and DSpark."""
+"""Configuration parsing and structural validation for Ling-3.3-flash."""
 
 from __future__ import annotations
 
@@ -24,187 +24,17 @@ SUPPORTED_DCP_SIZES = (1, 2, 4, 8, 16)
 
 
 @dataclass(frozen=True)
-class VisionConfig:
-    """Qwen3VLMoeVision tower parameters from ``vision_config``."""
-
-    depth: int
-    hidden_size: int
-    intermediate_size: int
-    num_heads: int
-    in_channels: int
-    patch_size: int
-    spatial_merge_size: int
-    temporal_patch_size: int
-    num_position_embeddings: int
-    out_hidden_size: int
-    disable_merger_proj: bool
-    image_token_id: int
-    video_token_id: int
-    vision_start_token_id: int
-    vision_end_token_id: int
-
-    @property
-    def head_dim(self) -> int:
-        return self.hidden_size // self.num_heads
-
-    @property
-    def merged_hidden_size(self) -> int:
-        return self.hidden_size * (self.spatial_merge_size**2)
-
-    @property
-    def position_grid_side(self) -> int:
-        side = int(round(self.num_position_embeddings**0.5))
-        if side * side != self.num_position_embeddings:
-            raise ValueError(
-                f"num_position_embeddings must be a perfect square, got {self.num_position_embeddings}"
-            )
-        return side
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> VisionConfig:
-        v = raw.get("vision_config")
-        if not isinstance(v, dict):
-            raise ValueError("Ling-3.3-flash config requires vision_config")
-        cfg = cls(
-            depth=int(v["depth"]),
-            hidden_size=int(v["hidden_size"]),
-            intermediate_size=int(v["intermediate_size"]),
-            num_heads=int(v["num_heads"]),
-            in_channels=int(v.get("in_channels", 3)),
-            patch_size=int(v["patch_size"]),
-            spatial_merge_size=int(v["spatial_merge_size"]),
-            temporal_patch_size=int(v.get("temporal_patch_size", 2)),
-            num_position_embeddings=int(v["num_position_embeddings"]),
-            out_hidden_size=int(v["out_hidden_size"]),
-            disable_merger_proj=bool(v.get("disable_merger_proj", True)),
-            image_token_id=int(raw.get("image_token_id", 157157)),
-            video_token_id=int(raw.get("video_token_id", 156909)),
-            vision_start_token_id=int(raw.get("vision_start_token_id", 157158)),
-            vision_end_token_id=int(raw.get("vision_end_token_id", 157159)),
-        )
-        if cfg.hidden_size % cfg.num_heads != 0:
-            raise ValueError("vision hidden_size must be divisible by num_heads")
-        if cfg.spatial_merge_size != 2:
-            raise ValueError(f"unsupported spatial_merge_size {cfg.spatial_merge_size}")
-        return cfg
-
-
-@dataclass(frozen=True)
-class DSparkConfig:
-    """Ling-3.3-flash DSpark speculative drafter configuration."""
-
-    num_hidden_layers: int
-    num_attention_heads: int
-    num_target_layers: int
-    target_layer_ids: tuple[int, ...]
-    block_size: int
-    mask_token_id: int
-    markov_rank: int
-    markov_head_type: str
-    confidence_head_with_markov: bool
-    confidence_head_pre_norm: bool
-    swa_window_size: int
-    num_experts: int
-    num_experts_per_tok: int
-    q_lora_rank: int
-    kv_lora_rank: int
-    qk_nope_head_dim: int
-    qk_rope_head_dim: int
-    v_head_dim: int
-    hidden_size: int
-    moe_intermediate_size: int
-    moe_shared_expert_intermediate_size: int
-    num_shared_experts: int
-    routed_scaling_factor: float
-    rms_norm_eps: float
-    rope_theta: float
-    vocab_size: int
-    n_group: int = 8
-    topk_group: int = 4
-    norm_topk_prob: bool = True
-    gated_attention_proj_granularity_type: str | None = "head_wise"
-
-    @property
-    def qk_head_dim(self) -> int:
-        return self.qk_nope_head_dim + self.qk_rope_head_dim
-
-    @property
-    def confidence_in_features(self) -> int:
-        return self.hidden_size + (
-            self.markov_rank if self.confidence_head_with_markov else 0
-        )
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> DSparkConfig:
-        d = raw.get("dspark_config")
-        if not isinstance(d, dict):
-            raise ValueError("DSpark config requires a dspark_config mapping")
-        text = raw.get("text_config", raw)
-        cfg = cls(
-            num_hidden_layers=int(d["num_hidden_layers"]),
-            num_attention_heads=int(d["num_attention_heads"]),
-            num_target_layers=int(d["num_target_layers"]),
-            target_layer_ids=tuple(int(i) for i in d["target_layer_ids"]),
-            block_size=int(d["block_size"]),
-            mask_token_id=int(d["mask_token_id"]),
-            markov_rank=int(d["markov_rank"]),
-            markov_head_type=str(d.get("markov_head_type", "vanilla")),
-            confidence_head_with_markov=bool(
-                d.get("confidence_head_with_markov", True)
-            ),
-            confidence_head_pre_norm=bool(d.get("confidence_head_pre_norm", True)),
-            swa_window_size=int(d["swa_window_size"]),
-            num_experts=int(d["num_experts"]),
-            num_experts_per_tok=int(d["num_experts_per_tok"]),
-            q_lora_rank=int(d["q_lora_rank"]),
-            kv_lora_rank=int(d["kv_lora_rank"]),
-            qk_nope_head_dim=int(d["qk_nope_head_dim"]),
-            qk_rope_head_dim=int(d["qk_rope_head_dim"]),
-            v_head_dim=int(d["v_head_dim"]),
-            hidden_size=int(text["hidden_size"]),
-            moe_intermediate_size=int(text["moe_intermediate_size"]),
-            moe_shared_expert_intermediate_size=int(
-                text["moe_shared_expert_intermediate_size"]
-            ),
-            num_shared_experts=int(text.get("num_shared_experts", 1)),
-            n_group=int(text.get("n_group", 8)),
-            topk_group=int(text.get("topk_group", 4)),
-            norm_topk_prob=bool(text.get("norm_topk_prob", True)),
-            routed_scaling_factor=float(text.get("routed_scaling_factor", 2.5)),
-            rms_norm_eps=float(text.get("rms_norm_eps", 1e-6)),
-            rope_theta=float(text.get("rope_theta", 20_000_000.0)),
-            vocab_size=int(text["vocab_size"]),
-            gated_attention_proj_granularity_type=text.get(
-                "gated_attention_proj_granularity_type", "head_wise"
-            ),
-        )
-        if not cfg.target_layer_ids:
-            raise ValueError("dspark_config.target_layer_ids must be non-empty")
-        if cfg.block_size <= 0 or cfg.swa_window_size <= 0:
-            raise ValueError("DSpark block_size and swa_window_size must be positive")
-        return cfg
-
-    @classmethod
-    def load(cls, path: Path) -> DSparkConfig:
-        raw = json.loads((Path(path) / "config.json").read_text())
-        return cls.from_dict(raw)
-
-
-@dataclass(frozen=True)
 class Ling33Config:
-    """Validated text, quantization, vision, and optional DSpark config for Ling-3.3-flash."""
+    """Validated text and quantization config for Ling-3.3-flash."""
 
     raw: dict[str, Any]
     text: dict[str, Any]
     layer_types: tuple[str, ...]
     expert_swiglu_limits: tuple[float | None, ...]
     shared_swiglu_limits: tuple[float | None, ...]
-    mrope_section: tuple[int, int, int]
     quant_method: str | None
     weight_block_size: tuple[int, int] | None
     modules_to_not_convert: tuple[str, ...]
-    vision: VisionConfig | None = None
-    dspark: DSparkConfig | None = None
 
     @property
     def num_layers(self) -> int:
@@ -426,15 +256,6 @@ class Ling33Config:
                 "Ling-3.3-flash recipe does not enable latent MoE or PowLU"
             )
 
-        mrope_raw = text.get("mrope_section", [8, 12, 12])
-        if len(mrope_raw) != 3 or 2 * sum(int(x) for x in mrope_raw) != int(
-            text["qk_rope_head_dim"]
-        ):
-            raise ValueError(
-                f"invalid mrope_section {mrope_raw} for qk_rope_head_dim={text['qk_rope_head_dim']}"
-            )
-        mrope_section = (int(mrope_raw[0]), int(mrope_raw[1]), int(mrope_raw[2]))
-
         quant = raw.get("quantization_config") or {}
         quant_method = quant.get("quant_method")
         block = quant.get("weight_block_size")
@@ -443,20 +264,15 @@ class Ling33Config:
         )
         not_convert = tuple(str(x) for x in quant.get("modules_to_not_convert", ()))
 
-        vision = VisionConfig.from_dict(raw) if "vision_config" in raw else None
-        dspark = DSparkConfig.from_dict(raw) if "dspark_config" in raw else None
         return cls(
             raw=raw,
             text=text,
             layer_types=layer_types,
             expert_swiglu_limits=_limits("expert_swiglu_limit_list"),
             shared_swiglu_limits=_limits("share_expert_swiglu_limit_list"),
-            mrope_section=mrope_section,
             quant_method=quant_method,
             weight_block_size=weight_block_size,
             modules_to_not_convert=not_convert,
-            vision=vision,
-            dspark=dspark,
         )
 
     @classmethod

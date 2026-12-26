@@ -17,11 +17,7 @@ from ignition.preparation.tuning import RecordedPreparationSession
 
 from hyperflare_recipes.components.block_fp8 import BlockFP8Weight
 from hyperflare_recipes.components.recurrent import DeltaState
-from hyperflare_recipes.recipes.ling33.config import (
-    DSparkConfig,
-    Ling33Config,
-    VisionConfig,
-)
+from hyperflare_recipes.recipes.ling33.config import Ling33Config
 from hyperflare_recipes.recipes.ling33.dcp import (
     ContextShards,
     combine_dcp_attention,
@@ -29,13 +25,6 @@ from hyperflare_recipes.recipes.ling33.dcp import (
     pack_candidates,
 )
 from hyperflare_recipes.recipes.ling33.decoder import PreparedLingDecoder
-from hyperflare_recipes.recipes.ling33.dspark import (
-    DSparkAttentionWeights,
-    DSparkLayerWeights,
-    DSparkWeights,
-    PreparedDSparkModel,
-)
-from hyperflare_recipes.recipes.ling33.state import DSparkState
 from hyperflare_recipes.recipes.ling33.indexer import CSAIndexerWeights
 from hyperflare_recipes.recipes.ling33.kda import (
     KDALayerWeights,
@@ -59,13 +48,6 @@ from hyperflare_recipes.recipes.ling33.rotary import (
     rotate_leading_interleaved,
 )
 from hyperflare_recipes.recipes.ling33.state import MLAState, StepMetadata
-from hyperflare_recipes.recipes.ling33.vision import (
-    PreparedLingVision,
-    VisionBlockWeights,
-    VisionWeights,
-    apply_vision_rope,
-    build_vision_metadata,
-)
 from hyperflare_recipes.recipes.ling33.weights import Ling33LayerWeights, Ling33Weights
 
 pytestmark = pytest.mark.skipif(
@@ -468,7 +450,7 @@ def test_csa_sparse_mla_prefill_decode_and_sparse_selection_parity():
     total_len = prefill_len + decode_steps
     w = _make_mla_weights(heads, hidden, device, block_fp8=True)
     x_all = torch.randn(total_len, hidden, dtype=torch.bfloat16, device=device) * 0.25
-    rotary = BailingRotary(64, 20_000_000.0, device, mrope_section=(8, 12, 12))
+    rotary = BailingRotary(64, 20_000_000.0, device)
     ref = _hf_csa_mla_reference(x_all, w, rotary, pool_topk=pool_topk)
 
     state = MLAState.allocate(pages=10, slots=3, device=device)
@@ -550,7 +532,7 @@ def test_dcp4_csa_sparse_mla_matches_single_rank_exactly():
     pages_per_rank = 3  # 3 * 256 * 4 = 3072 global tokens
     w = _make_mla_weights(heads, hidden, device, block_fp8=False)
     x = torch.randn(total_len, hidden, dtype=torch.bfloat16, device=device) * 0.25
-    rotary = BailingRotary(64, 20_000_000.0, device, mrope_section=(8, 12, 12))
+    rotary = BailingRotary(64, 20_000_000.0, device)
     ref = _hf_csa_mla_reference(x, w, rotary, pool_topk=pool_topk)
 
     states = [
@@ -697,7 +679,7 @@ def test_dcp4_csa_sparse_mla_matches_single_rank_exactly():
                 )
                 .to(torch.int32)
             )
-            lp, ls = dec_mlas[r].indexer.selector(
+            lp, ls = dec_mlas[r].indexer.selectors[0](
                 iq,
                 iw,
                 tok_tbl,
@@ -845,313 +827,6 @@ def test_moe_block_fp8_sm12x_and_swiglu_limit_parity(swiglu_limit):
     assert cos > 0.995, f"Block-FP8 SM12x MoE (limit={swiglu_limit}) cosine={cos:.6f}"
 
 
-def test_vision_encoder_and_linear_proj_parity_against_hf_reference():
-    torch.manual_seed(505)
-    device = torch.device("cuda:0")
-    vcfg = VisionConfig(
-        depth=2,
-        hidden_size=256,
-        intermediate_size=512,
-        num_heads=4,
-        in_channels=3,
-        patch_size=16,
-        spatial_merge_size=2,
-        temporal_patch_size=2,
-        num_position_embeddings=64,  # 8x8
-        out_hidden_size=1024,
-        disable_merger_proj=True,
-        image_token_id=157157,
-        video_token_id=156909,
-        vision_start_token_id=157158,
-        vision_end_token_id=157159,
-    )
-    h, inter, out_h = vcfg.hidden_size, vcfg.intermediate_size, 512
-    blocks = tuple(
-        VisionBlockWeights(
-            norm1_weight=torch.ones(h, dtype=torch.bfloat16, device=device),
-            norm1_bias=torch.zeros(h, dtype=torch.bfloat16, device=device),
-            norm2_weight=torch.ones(h, dtype=torch.bfloat16, device=device),
-            norm2_bias=torch.zeros(h, dtype=torch.bfloat16, device=device),
-            qkv_weight=torch.randn(3 * h, h, dtype=torch.bfloat16, device=device)
-            * 0.04,
-            qkv_bias=torch.randn(3 * h, dtype=torch.bfloat16, device=device) * 0.01,
-            proj_weight=torch.randn(h, h, dtype=torch.bfloat16, device=device) * 0.04,
-            proj_bias=torch.randn(h, dtype=torch.bfloat16, device=device) * 0.01,
-            fc1_weight=torch.randn(inter, h, dtype=torch.bfloat16, device=device)
-            * 0.04,
-            fc1_bias=torch.randn(inter, dtype=torch.bfloat16, device=device) * 0.01,
-            fc2_weight=torch.randn(h, inter, dtype=torch.bfloat16, device=device)
-            * 0.04,
-            fc2_bias=torch.randn(h, dtype=torch.bfloat16, device=device) * 0.01,
-        )
-        for _ in range(vcfg.depth)
-    )
-    vw = VisionWeights(
-        patch_weight=torch.randn(
-            h, 3 * 2 * 16 * 16, dtype=torch.bfloat16, device=device
-        )
-        * 0.02,
-        patch_bias=torch.randn(h, dtype=torch.bfloat16, device=device) * 0.01,
-        pos_embed=torch.randn(64, h, dtype=torch.bfloat16, device=device) * 0.02,
-        blocks=blocks,
-        merger_norm_weight=torch.ones(h, dtype=torch.bfloat16, device=device),
-        merger_norm_bias=torch.zeros(h, dtype=torch.bfloat16, device=device),
-        linear_proj_0_weight=torch.randn(
-            out_h, 4 * h, dtype=torch.bfloat16, device=device
-        )
-        * 0.03,
-        linear_proj_0_bias=torch.randn(out_h, dtype=torch.bfloat16, device=device)
-        * 0.01,
-        linear_proj_2_weight=torch.randn(
-            out_h, out_h, dtype=torch.bfloat16, device=device
-        )
-        * 0.03,
-        linear_proj_2_bias=torch.randn(out_h, dtype=torch.bfloat16, device=device)
-        * 0.01,
-    )
-    grid = torch.tensor(
-        [[1, 4, 4], [1, 4, 6]], dtype=torch.long, device=device
-    )  # 16 + 24 = 40 patches
-    vm = build_vision_metadata(
-        grid, num_grid_per_side=8, spatial_merge_size=2, device=device
-    )
-    pixels = torch.randn(40, 3 * 2 * 16 * 16, dtype=torch.bfloat16, device=device)
-
-    session = _new_session(device, "ling33-test-5")
-    workspace = ScratchArena(device)
-    session.register_scratch(workspace)
-    vision = PreparedLingVision(
-        vcfg,
-        vw,
-        patches=40,
-        images=2,
-        device=device,
-        session=session,
-        workspace=workspace,
-    )
-    _finalize_session(session, workspace)
-    got = vision(pixels, vm)
-
-    # Exact reference with eager SDPA per image segment.
-    x = F.linear(pixels, vw.patch_weight, vw.patch_bias)
-    x = x + (
-        F.embedding(vm.interpolation_indices, vw.pos_embed)
-        * vm.interpolation_weights.unsqueeze(-1).to(x.dtype)
-    ).sum(dim=1)
-    cos, sin = vision._rot_pos_emb(vm.position_ids)
-    lengths = (vm.cu_seqlens[1:] - vm.cu_seqlens[:-1]).tolist()
-    for blk in vw.blocks:
-        n1 = F.layer_norm(x, (h,), blk.norm1_weight, blk.norm1_bias, 1e-6)
-        q, k, v = F.linear(n1, blk.qkv_weight, blk.qkv_bias).split(h, dim=-1)
-        q, k = apply_vision_rope(q.view(40, 4, 64), k.view(40, 4, 64), cos, sin)
-        v = v.view(40, 4, 64)
-        outs = []
-        for qs, ks, vs in zip(
-            q.split(lengths), k.split(lengths), v.split(lengths), strict=True
-        ):
-            o = F.scaled_dot_product_attention(
-                qs.transpose(0, 1).unsqueeze(0),
-                ks.transpose(0, 1).unsqueeze(0),
-                vs.transpose(0, 1).unsqueeze(0),
-                is_causal=False,
-            )
-            outs.append(o.squeeze(0).transpose(0, 1))
-        x = x + F.linear(
-            torch.cat(outs, 0).reshape(40, h), blk.proj_weight, blk.proj_bias
-        )
-        n2 = F.layer_norm(x, (h,), blk.norm2_weight, blk.norm2_bias, 1e-6)
-        x = x + F.linear(
-            F.gelu(F.linear(n2, blk.fc1_weight, blk.fc1_bias), approximate="tanh"),
-            blk.fc2_weight,
-            blk.fc2_bias,
-        )
-    merged = F.layer_norm(
-        x, (h,), vw.merger_norm_weight, vw.merger_norm_bias, 1e-6
-    ).reshape(-1, 4 * h)
-    ref = F.linear(
-        F.gelu(F.linear(merged, vw.linear_proj_0_weight, vw.linear_proj_0_bias)),
-        vw.linear_proj_2_weight,
-        vw.linear_proj_2_bias,
-    )
-
-    cos_sim = _cosine(got, ref)
-    assert got.shape == (10, out_h)
-    assert cos_sim > 0.9999, f"Vision tower parity cosine={cos_sim:.6f}"
-
-
-def test_dspark_three_layer_swa_mla_markov_and_confidence_head():
-    """Verify PreparedDSparkModel (3L SWA-MLA + MoE + shared expert + Markov + confidence head) & CUDA graph."""
-    torch.manual_seed(606)
-    device = torch.device("cuda:0")
-    hidden, heads, n_exp, inter, vocab = 512, 8, 16, 128, 512
-    q_rank, kv_rank, m_rank = 128, 128, 64
-    dcfg = DSparkConfig(
-        num_hidden_layers=3,
-        num_attention_heads=heads,
-        num_target_layers=3,
-        target_layer_ids=(55, 63, 71),
-        block_size=5,
-        mask_token_id=500,
-        markov_rank=m_rank,
-        markov_head_type="low_rank",
-        confidence_head_with_markov=True,
-        confidence_head_pre_norm=True,
-        swa_window_size=64,
-        num_experts=n_exp,
-        num_experts_per_tok=4,
-        q_lora_rank=q_rank,
-        kv_lora_rank=kv_rank,
-        qk_nope_head_dim=32,
-        qk_rope_head_dim=32,
-        v_head_dim=32,
-        hidden_size=hidden,
-        moe_intermediate_size=inter,
-        moe_shared_expert_intermediate_size=inter,
-        num_shared_experts=1,
-        routed_scaling_factor=2.5,
-        rms_norm_eps=1e-6,
-        rope_theta=20_000_000.0,
-        vocab_size=vocab,
-        n_group=4,
-        topk_group=2,
-    )
-    layers = []
-    for _ in range(3):
-        attn = DSparkAttentionWeights(
-            q_a_proj=torch.randn(q_rank, hidden, dtype=torch.bfloat16, device=device)
-            * 0.04,
-            q_a_layernorm=torch.ones(q_rank, dtype=torch.bfloat16, device=device),
-            q_b_proj=torch.randn(
-                heads * 64, q_rank, dtype=torch.bfloat16, device=device
-            )
-            * 0.04,
-            kv_a_proj=torch.randn(
-                kv_rank + 32, hidden, dtype=torch.bfloat16, device=device
-            )
-            * 0.04,
-            kv_a_layernorm=torch.ones(kv_rank, dtype=torch.bfloat16, device=device),
-            w_kc=torch.randn(heads, 32, kv_rank, dtype=torch.bfloat16, device=device)
-            * 0.04,
-            w_vc=torch.randn(heads, kv_rank, 32, dtype=torch.bfloat16, device=device)
-            * 0.04,
-            g_proj=torch.randn(heads, hidden, dtype=torch.bfloat16, device=device)
-            * 0.05,
-            dense=torch.randn(hidden, heads * 32, dtype=torch.bfloat16, device=device)
-            * 0.04,
-        )
-        moe = MoELayerWeights(
-            router_weight=torch.randn(
-                n_exp, hidden, dtype=torch.bfloat16, device=device
-            )
-            * 0.05,
-            expert_bias=torch.zeros(n_exp, dtype=torch.float32, device=device),
-            experts=BF16ExpertsWeights(
-                w1_weight=torch.randn(
-                    n_exp, 2 * inter, hidden, dtype=torch.bfloat16, device=device
-                )
-                * 0.04,
-                w2_weight=torch.randn(
-                    n_exp, hidden, inter, dtype=torch.bfloat16, device=device
-                )
-                * 0.04,
-                total_experts=n_exp,
-            ),
-            shared_expert=DenseMLPWeights(
-                gate_up_proj=torch.randn(
-                    2 * inter, hidden, dtype=torch.bfloat16, device=device
-                )
-                * 0.04,
-                down_proj=torch.randn(
-                    hidden, inter, dtype=torch.bfloat16, device=device
-                )
-                * 0.04,
-            ),
-        )
-        layers.append(
-            DSparkLayerWeights(
-                input_layernorm=torch.ones(hidden, dtype=torch.bfloat16, device=device),
-                post_attention_layernorm=torch.ones(
-                    hidden, dtype=torch.bfloat16, device=device
-                ),
-                attention=attn,
-                mlp=moe,
-            )
-        )
-    dw = DSparkWeights(
-        config=dcfg,
-        target_proj=torch.randn(hidden, 3 * hidden, dtype=torch.bfloat16, device=device)
-        * 0.04,
-        target_norm=torch.ones(hidden, dtype=torch.bfloat16, device=device),
-        final_layernorm=torch.ones(hidden, dtype=torch.bfloat16, device=device),
-        markov_w1=torch.randn(vocab, m_rank, dtype=torch.bfloat16, device=device)
-        * 0.05,
-        markov_w2=torch.randn(vocab, m_rank, dtype=torch.bfloat16, device=device)
-        * 0.05,
-        confidence_proj_weight=torch.randn(
-            1, hidden + m_rank, dtype=torch.bfloat16, device=device
-        )
-        * 0.05,
-        confidence_proj_bias=torch.zeros(1, dtype=torch.bfloat16, device=device),
-        layers=tuple(layers),
-    )
-    emb = torch.randn(vocab, hidden, dtype=torch.bfloat16, device=device) * 0.05
-    head = torch.randn(vocab, hidden, dtype=torch.bfloat16, device=device) * 0.05
-    rotary = BailingRotary(32, 20_000_000.0, device, mrope_section=(4, 6, 6))
-
-    sess = _new_session(device, "ling33-dspark-test")
-    ws = ScratchArena(device)
-    sess.register_scratch(ws)
-    dspark = PreparedDSparkModel(
-        dw, emb, head, rotary, block_size=5, session=sess, name="dspark", workspace=ws
-    )
-    _finalize_session(sess, ws)
-
-    tapped = tuple(
-        torch.randn(1, hidden, dtype=torch.bfloat16, device=device) for _ in range(3)
-    )
-    fused = dspark.fuse_target_hidden(tapped)
-    ref_fused = F.rms_norm(
-        F.linear(torch.cat(tapped, dim=-1), dw.target_proj),
-        (hidden,),
-        dw.target_norm,
-        1e-6,
-    )
-    assert _cosine(fused, ref_fused) > 0.99999
-
-    dstate = DSparkState(
-        swa_latent=torch.zeros(
-            (2, 3, 64, kv_rank + 32), dtype=torch.bfloat16, device=device
-        ),
-        target_hidden=torch.zeros((2, 3, hidden), dtype=torch.bfloat16, device=device),
-    )
-    toks = torch.tensor([10, 500, 500, 500, 500], dtype=torch.long, device=device)
-    pos = torch.arange(5, dtype=torch.int64, device=device)
-    logits, conf, h_out, kv_out = dspark.draft_step(
-        toks, pos, fused, dstate, slot=1, ring_len=0
-    )
-    assert logits.shape == (5, vocab)
-    assert conf.shape == (5,) and torch.all((conf >= 0.0) & (conf <= 1.0))
-    assert h_out.shape == (5, hidden) and len(kv_out) == 3
-    assert torch.isfinite(logits).all() and torch.isfinite(conf).all()
-
-    dspark.commit_accepted(dstate, 1, tuple(k[:3] for k in kv_out), start_pos=0)
-    pos2 = torch.arange(3, 8, dtype=torch.int64, device=device)
-    eager_l2, eager_c2, _, _ = dspark.draft_step(
-        toks, pos2, fused, dstate, slot=1, ring_len=3
-    )
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        cg_l2, cg_c2, _, _ = dspark.draft_step(
-            toks, pos2, fused, dstate, slot=1, ring_len=3
-        )
-    g.replay()
-    torch.cuda.synchronize()
-    assert _cosine(cg_l2, eager_l2) > 0.99999 and torch.allclose(
-        cg_c2, eager_c2, atol=1e-4
-    )
-
-
 def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
     """End-to-end 2-layer hybrid stack (KDA+Dense -> CSA MLA+MoE limit=10) with CUDA graph capture & scratch poison."""
     torch.manual_seed(707)
@@ -1200,7 +875,6 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
             "index_k_norm_eps": 1e-6,
             "indexer_rope_interleave": True,
             "rope_interleave": True,
-            "mrope_section": [8, 12, 12],
         }
     }
     cfg = Ling33Config.from_dict(raw)
@@ -1285,7 +959,6 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
         pre_step_m,
         mode="prefill",
         shards=shards,
-        tap_layer_ids=(1,),
         session=session,
         name="pre",
         workspace=workspace,
@@ -1298,7 +971,6 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
         dec_step_m,
         mode="decode",
         shards=shards,
-        tap_layer_ids=(1,),
         session=session,
         name="dec",
         workspace=workspace,
@@ -1335,12 +1007,8 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
     pre_step_m.live_sequences.fill_(1)
 
     pre_ids = torch.arange(1, pre_len + 1, dtype=torch.long, device=device)
-    logits_pre, tapped_pre = pre_dec(pre_ids, pre_kda_m, pre_step_m)
-    assert (
-        logits_pre.shape == (pre_len, vocab)
-        and len(tapped_pre) == 1
-        and torch.isfinite(logits_pre).all()
-    )
+    logits_pre = pre_dec(pre_ids, pre_kda_m, pre_step_m)
+    assert logits_pre.shape == (pre_len, vocab) and torch.isfinite(logits_pre).all()
 
     # Prepare decode batch with row 0 active (slot 1) and row 1 inactive (slot -1, pos -1).
     dec_kda_m.query_start_loc.copy_(
@@ -1376,7 +1044,7 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
     # Snapshot state before eager vs CUDA-graph replay + disposable scratch poisoning.
     saved_backing = pool.backing.clone()
     saved_pages = {k: v.clone() for k, v in pool.pages.items()}
-    eager_logits, _ = dec_dec(dec_ids, dec_kda_m, dec_step_m)
+    eager_logits = dec_dec(dec_ids, dec_kda_m, dec_step_m)
     eager_backing = pool.backing.clone()
 
     # Restore state, warm up, capture CUDA graph, poison scratch, and replay.
@@ -1387,7 +1055,7 @@ def test_hybrid_stack_prefill_decode_cuda_graph_and_scratch_poisoning():
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        graph_logits, _ = dec_dec(dec_ids, dec_kda_m, dec_step_m)
+        graph_logits = dec_dec(dec_ids, dec_kda_m, dec_step_m)
 
     # Restore exact pre-step state, poison workspace/scratch memory, then replay graph.
     pool.backing.copy_(saved_backing)
@@ -1561,7 +1229,7 @@ def test_prefill_cuda_graph_capture_and_chunked_csa_carryover():
     heads, hidden = 16, 4096
     w = _make_mla_weights(heads, hidden, device, block_fp8=False)
     x = torch.randn(12, hidden, dtype=torch.bfloat16, device=device) * 0.25
-    rotary = BailingRotary(64, 20_000_000.0, device, mrope_section=(8, 12, 12))
+    rotary = BailingRotary(64, 20_000_000.0, device)
 
     # Single-chunk 12-token reference prefill.
     st_ref = MLAState.allocate(pages=2, slots=3, device=device)
@@ -1668,7 +1336,7 @@ def test_make_fx_traces_ling33_moe_custom_op():
     tokens, hidden, inter, num_experts = 4, 512, 256, 16
     x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device)
     router_w = (
-        torch.randn(num_experts, hidden, dtype=torch.bfloat16, device=device) * 0.1
+        torch.randn(num_experts, hidden, dtype=torch.float32, device=device) * 0.1
     )
     bias = torch.randn(num_experts, dtype=torch.float32, device=device) * 0.1
 
@@ -1734,28 +1402,16 @@ def test_make_fx_traces_ling33_moe_custom_op():
     assert torch.allclose(traced_out, eager_out, atol=3e-2, rtol=3e-2)
 
 
-def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
-    """End-to-end single-GPU prepare_rank() + recipe.usage() on a tiny 2-layer indexed checkpoint (text + vision + DSpark)."""
+def _write_tiny_ling33_checkpoint(tmp_path):
+    """Write a minimal 2-layer (KDA+Dense, CSA-MLA+MoE) indexed Block-FP8 checkpoint."""
     import json
-    from dataclasses import replace
     from safetensors.torch import save_file
-
-    from hyperflare_recipes.recipes.ling33.bootstrap import (
-        PreparationConfig,
-        prepare_rank,
-    )
-    from hyperflare_recipes.recipes.ling33.recipe import (
-        RECIPE,
-        PromptLogprobsParameters,
-        usage,
-    )
 
     torch.manual_seed(2026)
     hidden, vocab = 256, 256
     heads, head_dim = 8, 128
     inter_dense, inter_moe, inter_shared = 256, 256, 256
     num_experts = 8
-    v_hidden, v_inter, v_heads, v_depth = 128, 256, 4, 1
 
     raw_cfg = {
         "text_config": {
@@ -1799,22 +1455,8 @@ def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
             "index_k_norm_eps": 1e-6,
             "indexer_rope_interleave": True,
             "rope_interleave": True,
-            "mrope_section": [8, 12, 12],
             "eos_token_id": 1,
-        },
-        "vision_config": {
-            "depth": v_depth,
-            "hidden_size": v_hidden,
-            "intermediate_size": v_inter,
-            "num_heads": v_heads,
-            "in_channels": 3,
-            "patch_size": 16,
-            "spatial_merge_size": 2,
-            "temporal_patch_size": 2,
-            "out_hidden_size": v_hidden * 4,
-            "num_position_embeddings": 16,
-            "disable_merger_proj": True,
-        },
+        }
     }
     (tmp_path / "config.json").write_text(json.dumps(raw_cfg))
     (tmp_path / "tokenizer.json").write_text(json.dumps({"version": "1.0"}))
@@ -1834,7 +1476,6 @@ def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
         "model.norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
         "lm_head.weight": torch.randn(vocab, hidden, dtype=torch.bfloat16) * 0.02,
     }
-    # Layer 0: KDA + Dense MLP
     tensors["model.layers.0.input_layernorm.weight"] = torch.ones(
         hidden, dtype=torch.bfloat16
     )
@@ -1862,7 +1503,6 @@ def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
     _put_fp8(tensors, "model.layers.0.mlp.up_proj", inter_dense, hidden)
     _put_fp8(tensors, "model.layers.0.mlp.down_proj", hidden, inter_dense)
 
-    # Layer 1: CSA MLA + MoE
     tensors["model.layers.1.input_layernorm.weight"] = torch.ones(
         hidden, dtype=torch.bfloat16
     )
@@ -1910,7 +1550,7 @@ def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
         torch.randn(32, hidden, dtype=torch.bfloat16) * 0.02
     )
     tensors["model.layers.1.mlp.gate.weight"] = (
-        torch.randn(num_experts, hidden, dtype=torch.bfloat16) * 0.02
+        torch.randn(num_experts, hidden, dtype=torch.float32) * 0.02
     )
     tensors["model.layers.1.mlp.gate.expert_bias"] = torch.zeros(
         num_experts, dtype=torch.float32
@@ -1931,67 +1571,6 @@ def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
             tensors, f"model.layers.1.mlp.experts.{e}.down_proj", hidden, inter_moe
         )
 
-    # Vision weights
-    tensors["model.visual.patch_embed.proj.weight"] = (
-        torch.randn(v_hidden, 3, 2, 16, 16, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["model.visual.patch_embed.proj.bias"] = torch.zeros(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.pos_embed.weight"] = (
-        torch.randn(16, v_hidden, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["model.visual.blocks.0.norm1.weight"] = torch.ones(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.norm1.bias"] = torch.zeros(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.attn.qkv.weight"] = (
-        torch.randn(3 * v_hidden, v_hidden, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["model.visual.blocks.0.attn.qkv.bias"] = torch.zeros(
-        3 * v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.attn.proj.weight"] = (
-        torch.randn(v_hidden, v_hidden, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["model.visual.blocks.0.attn.proj.bias"] = torch.zeros(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.norm2.weight"] = torch.ones(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.norm2.bias"] = torch.zeros(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.mlp.linear_fc1.weight"] = (
-        torch.randn(v_inter, v_hidden, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["model.visual.blocks.0.mlp.linear_fc1.bias"] = torch.zeros(
-        v_inter, dtype=torch.bfloat16
-    )
-    tensors["model.visual.blocks.0.mlp.linear_fc2.weight"] = (
-        torch.randn(v_hidden, v_inter, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["model.visual.blocks.0.mlp.linear_fc2.bias"] = torch.zeros(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.merger.norm.weight"] = torch.ones(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["model.visual.merger.norm.bias"] = torch.zeros(
-        v_hidden, dtype=torch.bfloat16
-    )
-    tensors["linear_proj.0.weight"] = (
-        torch.randn(hidden, v_hidden * 4, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["linear_proj.0.bias"] = torch.zeros(hidden, dtype=torch.bfloat16)
-    tensors["linear_proj.2.weight"] = (
-        torch.randn(hidden, hidden, dtype=torch.bfloat16) * 0.02
-    )
-    tensors["linear_proj.2.bias"] = torch.zeros(hidden, dtype=torch.bfloat16)
-
     shard_file = "model-00001-of-00001.safetensors"
     save_file(tensors, str(tmp_path / shard_file))
     (tmp_path / "model.safetensors.index.json").write_text(
@@ -2007,366 +1586,139 @@ def test_prepare_rank_end_to_end_text_vision_and_dspark(tmp_path):
         )
     )
 
-    # Tiny 1-layer DSpark indexed checkpoint
-    dspark_dir = tmp_path / "dspark"
-    dspark_dir.mkdir()
-    d_cfg = {
-        "hidden_size": hidden,
-        "vocab_size": vocab,
-        "moe_intermediate_size": 128,
-        "moe_shared_expert_intermediate_size": 128,
-        "num_shared_experts": 1,
-        "n_group": 1,
-        "topk_group": 1,
-        "routed_scaling_factor": 1.0,
-        "norm_topk_prob": True,
-        "dspark_config": {
-            "num_hidden_layers": 1,
-            "num_target_layers": 2,
-            "num_attention_heads": 4,
-            "q_lora_rank": 128,
-            "kv_lora_rank": 128,
-            "qk_nope_head_dim": 64,
-            "qk_rope_head_dim": 64,
-            "v_head_dim": 64,
-            "num_experts": 4,
-            "num_experts_per_tok": 2,
-            "target_layer_ids": [0, 1],
-            "block_size": 5,
-            "mask_token_id": 2,
-            "markov_rank": 32,
-            "confidence_head_with_markov": True,
-            "confidence_head_pre_norm": True,
-            "swa_window_size": 64,
-        },
-    }
-    (dspark_dir / "config.json").write_text(json.dumps(d_cfg))
-    d_tensors = {
-        "dspark.target_proj.weight": torch.randn(
-            hidden, hidden * 2, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.target_norm.weight": torch.ones(hidden, dtype=torch.bfloat16),
-        "dspark.final_layernorm.weight": torch.ones(hidden, dtype=torch.bfloat16),
-        "dspark.markov_head.markov_w1.weight": torch.randn(
-            vocab, 32, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.markov_head.markov_w2.weight": torch.randn(
-            vocab, 32, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.confidence_head.proj.weight": torch.randn(
-            1, hidden + 32, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.confidence_head.proj.bias": torch.zeros(1, dtype=torch.bfloat16),
-        "dspark.layers.0.input_layernorm.weight": torch.ones(
-            hidden, dtype=torch.bfloat16
-        ),
-        "dspark.layers.0.post_attention_layernorm.weight": torch.ones(
-            hidden, dtype=torch.bfloat16
-        ),
-        "dspark.layers.0.attention.q_a_proj.weight": torch.randn(
-            128, hidden, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.attention.q_a_layernorm.weight": torch.ones(
-            128, dtype=torch.bfloat16
-        ),
-        "dspark.layers.0.attention.q_b_proj.weight": torch.randn(
-            4 * 128, 128, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.attention.kv_a_proj_with_mqa.weight": torch.randn(
-            192, hidden, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.attention.kv_a_layernorm.weight": torch.ones(
-            128, dtype=torch.bfloat16
-        ),
-        "dspark.layers.0.attention.kv_b_proj.weight": torch.randn(
-            4 * 128, 128, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.attention.g_proj.weight": torch.randn(
-            4, hidden, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.attention.dense.weight": torch.randn(
-            hidden, 4 * 64, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.mlp.gate.weight": torch.randn(4, hidden, dtype=torch.bfloat16)
-        * 0.02,
-        "dspark.layers.0.mlp.gate.expert_bias": torch.zeros(4, dtype=torch.float32),
-        "dspark.layers.0.mlp.shared_experts.gate_proj.weight": torch.randn(
-            128, hidden, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.mlp.shared_experts.up_proj.weight": torch.randn(
-            128, hidden, dtype=torch.bfloat16
-        )
-        * 0.02,
-        "dspark.layers.0.mlp.shared_experts.down_proj.weight": torch.randn(
-            hidden, 128, dtype=torch.bfloat16
-        )
-        * 0.02,
-    }
-    for e in range(4):
-        d_tensors[f"dspark.layers.0.mlp.experts.{e}.gate_proj.weight"] = (
-            torch.randn(128, hidden, dtype=torch.bfloat16) * 0.02
-        )
-        d_tensors[f"dspark.layers.0.mlp.experts.{e}.up_proj.weight"] = (
-            torch.randn(128, hidden, dtype=torch.bfloat16) * 0.02
-        )
-        d_tensors[f"dspark.layers.0.mlp.experts.{e}.down_proj.weight"] = (
-            torch.randn(hidden, 128, dtype=torch.bfloat16) * 0.02
-        )
-    d_shard = "draft_model-00001-of-00001.safetensors"
-    save_file(d_tensors, str(dspark_dir / d_shard))
-    (dspark_dir / "draft_model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "metadata": {
-                    "total_size": sum(
-                        t.numel() * t.element_size() for t in d_tensors.values()
-                    )
-                },
-                "weight_map": {k: d_shard for k in d_tensors},
-            }
-        )
+
+def _run_prepare_rank_end_to_end(tmp_path_str: str, compile_decoder: bool) -> None:
+    """Execute end-to-end prepare_rank() + usage() + padded decode2 step (supports CoreStorage spawn)."""
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from pathlib import Path
+
+    from hyperflare_recipes.recipes.ling33.bootstrap import (
+        PreparationConfig,
+        prepare_rank,
+    )
+    from hyperflare_recipes.recipes.ling33.recipe import (
+        RECIPE,
+        PromptLogprobsParameters,
+        usage,
     )
 
+    tmp_path = Path(tmp_path_str)
     params = replace(
         RECIPE.parameters,
         max_concurrency=2,
         prefill_chunk=128,
-        compiled_forwards=False,
-        prompt_logprobs=PromptLogprobsParameters(enabled=True),
+        compiled_forwards=compile_decoder,
+        prompt_logprobs=PromptLogprobsParameters(enabled=not compile_decoder),
     )
-    # 1. Fail-closed check when dspark_snapshot is supplied to prepare_rank().
-    dspark_cfg = PreparationConfig(
-        parameters=params,
-        devices=(0,),
-        context=1024,
-        pages=8,
-        minimum_pages=4,
-        dspark_snapshot=str(dspark_dir),
-        vision_patch_capacities=(16,),
-    )
-    with pytest.raises(NotImplementedError, match="DSpark speculative serving"):
-        prepare_rank(tmp_path, dspark_cfg, rank=0, group=None)
-
-    # 2. Full end-to-end text + vision + scored_prefill with pages=None so
-    #    materialize_cache exercises VirtualStorage.grow("KV_PAGES", pages)
-    #    from preparation_pages (4) -> minimum_pages (12).
     prep_cfg = PreparationConfig(
         parameters=params,
         devices=(0,),
         context=1024,
-        pages=None,
-        minimum_pages=12,
-        vision_patch_capacities=(16,),
+        pages=12,
+        minimum_pages=8,
+        kernel_cache=tmp_path / "kcache",
     )
-    assert prep_cfg.preparation_pages < prep_cfg.page_capacity == 12
-    prepared = prepare_rank(tmp_path, prep_cfg, rank=0, group=None)
-    try:
-        rank_usage = usage(prepared)
-        assert len(rank_usage) == 1
-        assert rank_usage[0].pages == 12
-        assert rank_usage[0].free_bytes > 0
-        kinds = {sig.kind for sig in prepared.signatures.values()}
-        assert {
-            "prefill",
-            "scored_prefill",
-            "decode",
-            "vision",
-            "resume",
-            "init",
-            "restore",
-            "snapshot",
-        } <= kinds
-        assert "speculative" not in kinds
-        assert "model_contract" in prepared.server_config
-        assert prepared.rebuild_weights is not None
+    if compile_decoder:
+        from ignition.preparation.core_storage import CoreStorage
 
-        # Verify null-sink row 0 + live state rows allocation (B5).
-        state_rows = prepared.server_config["state_rows"]
-        assert prepared.buffers["state_pool"].shape[0] == state_rows + 1
-
-        # Verify multimodal 3D prefill_positions (B1) & vision interpolation buffers (B6).
-        assert "prefill_positions" in prepared.buffers
-        assert "prefill_positions" in prepared.signatures["prefill128"].inputs
-        assert "prefill_positions" not in prepared.signatures["decode2"].inputs
-        assert "vision_interpolation_indices" in prepared.buffers
-        assert "vision_interpolation_weights" in prepared.buffers
-        assert "vision_interpolation_indices" in prepared.signatures["vision16"].inputs
-        assert "vision_interpolation_weights" in prepared.signatures["vision16"].inputs
-    finally:
-        prepared.close()
-
-
-def test_vision_generation_non_square_bilinear_interpolation_parity():
-    """Verify PreparedLingVisionGeneration uses uploaded bilinear interpolation on non-square grids (B6)."""
-    from hyperflare_recipes.components.paged_batch import RotaryBatchInputs
-    from hyperflare_recipes.recipes.ling33.config import VisionConfig
-    from hyperflare_recipes.recipes.ling33.vision import (
-        PreparedLingVision,
-        PreparedLingVisionGeneration,
-        VisionBlockWeights,
-        VisionInputs,
-        VisionWeights,
-        build_vision_metadata,
-    )
-    from ignition.components.completion import VECTOR_TOKENS_FIELD, CompletionOutputs
-    from ignition.components.sampling import DeviceRequestState
-    from ignition.components.vision_state import PrefillVisionInputs, VisionState
-    from b12x.preparation import PreparationSession
-
-    torch.manual_seed(1337)
-    device = torch.device("cuda")
-    v_hidden, v_inter, v_heads, out_hidden = 128, 256, 4, 256
-    # Non-square grid (1, 6, 8) = 48 patches against a 4x4 (16-entry) pos_embed table!
-    grid_thw = torch.tensor([[1, 6, 8]], dtype=torch.int64, device=device)
-    num_patches = 48
-    capacity = 64
-
-    vcfg = VisionConfig(
-        depth=1,
-        hidden_size=v_hidden,
-        intermediate_size=v_inter,
-        num_heads=v_heads,
-        in_channels=3,
-        patch_size=16,
-        spatial_merge_size=2,
-        temporal_patch_size=2,
-        num_position_embeddings=16,
-        out_hidden_size=v_hidden * 4,
-        disable_merger_proj=True,
-        image_token_id=157157,
-        video_token_id=156909,
-        vision_start_token_id=157158,
-        vision_end_token_id=157159,
-    )
-    vw = VisionWeights(
-        patch_weight=torch.randn(v_hidden, 1536, device=device, dtype=torch.bfloat16)
-        * 0.02,
-        patch_bias=torch.zeros(v_hidden, device=device, dtype=torch.bfloat16),
-        pos_embed=torch.randn(16, v_hidden, device=device, dtype=torch.bfloat16) * 0.5,
-        blocks=(
-            VisionBlockWeights(
-                norm1_weight=torch.ones(v_hidden, device=device, dtype=torch.bfloat16),
-                norm1_bias=torch.zeros(v_hidden, device=device, dtype=torch.bfloat16),
-                qkv_weight=torch.randn(
-                    3 * v_hidden, v_hidden, device=device, dtype=torch.bfloat16
-                )
-                * 0.02,
-                qkv_bias=torch.zeros(3 * v_hidden, device=device, dtype=torch.bfloat16),
-                proj_weight=torch.randn(
-                    v_hidden, v_hidden, device=device, dtype=torch.bfloat16
-                )
-                * 0.02,
-                proj_bias=torch.zeros(v_hidden, device=device, dtype=torch.bfloat16),
-                norm2_weight=torch.ones(v_hidden, device=device, dtype=torch.bfloat16),
-                norm2_bias=torch.zeros(v_hidden, device=device, dtype=torch.bfloat16),
-                fc1_weight=torch.randn(
-                    v_inter, v_hidden, device=device, dtype=torch.bfloat16
-                )
-                * 0.02,
-                fc1_bias=torch.zeros(v_inter, device=device, dtype=torch.bfloat16),
-                fc2_weight=torch.randn(
-                    v_hidden, v_inter, device=device, dtype=torch.bfloat16
-                )
-                * 0.02,
-                fc2_bias=torch.zeros(v_hidden, device=device, dtype=torch.bfloat16),
-            ),
-        ),
-        merger_norm_weight=torch.ones(v_hidden, device=device, dtype=torch.bfloat16),
-        merger_norm_bias=torch.zeros(v_hidden, device=device, dtype=torch.bfloat16),
-        linear_proj_0_weight=torch.randn(
-            out_hidden, v_hidden * 4, device=device, dtype=torch.bfloat16
+        storage = CoreStorage(rank=0, world=1, device=0)
+    else:
+        storage = nullcontext(None)
+    with storage as core_storage:
+        prepared = prepare_rank(
+            tmp_path, prep_cfg, rank=0, group=None, core_storage=core_storage
         )
-        * 0.02,
-        linear_proj_0_bias=torch.zeros(out_hidden, device=device, dtype=torch.bfloat16),
-        linear_proj_2_weight=torch.randn(
-            out_hidden, out_hidden, device=device, dtype=torch.bfloat16
-        )
-        * 0.02,
-        linear_proj_2_bias=torch.zeros(out_hidden, device=device, dtype=torch.bfloat16),
+        try:
+            rank_usage = usage(prepared)
+            assert len(rank_usage) == 1
+            assert rank_usage[0].pages == 12
+            assert rank_usage[0].free_bytes > 0
+            kinds = {sig.kind for sig in prepared.signatures.values()}
+            expected_kinds = {
+                "prefill",
+                "decode",
+                "resume",
+                "init",
+                "restore",
+                "snapshot",
+            }
+            if not compile_decoder:
+                expected_kinds.add("scored_prefill")
+            assert expected_kinds <= kinds
+            assert "vision" not in kinds and "speculative" not in kinds
+            assert "model_contract" in prepared.server_config
+            assert prepared.rebuild_weights is not None
+
+            # Verify null-sink row 0 + live state rows allocation.
+            state_rows = prepared.server_config["state_rows"]
+            assert prepared.buffers["state_pool"].shape[0] == state_rows + 1
+
+            # Exercise padded decode2 graph (batch_capacity=2 with only 1 live row, row 1 inactive)
+            # and verify KDA inactive-row masking leaves unowned state rows untouched.
+            dec_step = prepared.forwards["decode2"]
+            bufs = prepared.buffers
+            state_pool = bufs["state_pool"]
+            state_pool.zero_()
+            state_pool[2].fill_(0x5A)
+            bufs["live_rows"].fill_(1)
+            bufs["row_slot_ids"].zero_()
+            bufs["row_generations"].zero_()
+            bufs["request_state_rows"][0] = 1
+            bufs["request_state_rows"][1] = 2
+            bufs["sample_enabled"].fill_(True)
+            bufs["page_tables"].zero_()
+            bufs["frame_index"].zero_()
+            bufs["submission_sequence"].fill_(1)
+            requests = prepared.resources[2]
+            requests.status.zero_()
+            requests.status[0] = 1
+            requests.generation.zero_()
+            requests.consumed_tokens.zero_()
+            requests.pending_token.zero_()
+            requests.pending_token[0] = 7
+
+            with torch.no_grad():
+                dec_step()
+            torch.cuda.synchronize()
+            assert (state_pool[2] == 0x5A).all(), (
+                "Inactive padded decode row corrupted unowned state row!"
+            )
+            owner = getattr(dec_step, "owner", dec_step)
+            if hasattr(owner, "kda_meta"):
+                assert owner.kda_meta.convolution_slots.tolist() == [1, -1]
+                assert owner.kda_meta.fresh.tolist() == [True, False]
+                assert owner.kda_meta.accepted_tokens.tolist() == [1, 1]
+        finally:
+            prepared.close()
+
+
+@pytest.mark.parametrize("compile_decoder", [False, True])
+def test_prepare_rank_end_to_end_text_and_padded_step(tmp_path, compile_decoder):
+    """End-to-end prepare_rank() + usage() + padded multi-row _PreparedTextStep execution (compile_decoder False/True)."""
+    import subprocess
+    import sys
+
+    _write_tiny_ling33_checkpoint(tmp_path)
+    if not compile_decoder:
+        _run_prepare_rank_end_to_end(str(tmp_path), False)
+        return
+    # CoreStorage reserves the low CUDA address window before any CUDA allocations exist,
+    # matching how ignition export launches each rank in a fresh process.
+    script = (
+        "import importlib.util, sys; "
+        "spec = importlib.util.spec_from_file_location('_ling33_cuda_worker', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "mod._run_prepare_rank_end_to_end(sys.argv[2], True)"
     )
-
-    with PreparationSession(autotune=False) as session:
-        encoder = PreparedLingVision(
-            vcfg, vw, capacity, 1, device, session=session, name="vis_interp_test"
-        )
-        requests = DeviceRequestState.allocate(device, vocab_size=256, capacity=4)
-        requests.generation[0] = 7
-        requests.status[0] = 1
-        batch_inputs = RotaryBatchInputs.allocate(
-            64, 4, device, capacity=4, steering=False
-        )
-        prefill_vis = PrefillVisionInputs.allocate(64, device)
-        vis_state = VisionState(
-            batch_inputs,
-            prefill_vis,
-            requests,
-            image_token=157157,
-            video_token=156909,
-            features=64,
-            hidden=out_hidden,
-            image_slots=2,
-        )
-        vis_state.feature_slot.fill_(0)
-        vis_inputs = VisionInputs.allocate(device, max_patches=capacity, patch_dim=1536)
-        completion = CompletionOutputs.allocate(
-            (2, 4, VECTOR_TOKENS_FIELD + 1), device=device
-        )
-        frame = torch.zeros(1, dtype=torch.int32, device=device)
-        sequence = torch.ones(1, dtype=torch.int64, device=device)
-        gen = PreparedLingVisionGeneration(
-            encoder, vis_inputs, vis_state, completion, frame, sequence
-        )
-
-    from hyperflare_recipes.recipes.ling33.vision import VisionMetadata
-
-    meta_raw = build_vision_metadata(
-        grid_thw, num_grid_per_side=4, spatial_merge_size=2, device=device
+    proc = subprocess.run(
+        [sys.executable, "-c", script, __file__, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
-    meta_ref = VisionMetadata.allocate(capacity, 1, device)
-    meta_ref.interpolation_indices[:num_patches].copy_(meta_raw.interpolation_indices)
-    meta_ref.interpolation_weights[:num_patches].copy_(meta_raw.interpolation_weights)
-    meta_ref.position_ids[:num_patches].copy_(meta_raw.position_ids)
-    meta_ref.cu_seqlens.copy_(meta_raw.cu_seqlens)
-
-    pixels = torch.randn(num_patches, 1536, device=device, dtype=torch.float32) * 0.1
-    padded_pixels = torch.zeros(capacity, 1536, device=device, dtype=torch.bfloat16)
-    padded_pixels[:num_patches] = pixels.to(torch.bfloat16)
-
-    # Reference direct encoder output with bilinear interpolation metadata
-    ref_out = encoder(padded_pixels, meta_ref)[: num_patches // 4]
-
-    # Populate VisionInputs exactly as Helios QWEN_IMAGE_PREPARATION uploads
-    vis_inputs.vision_pixel_values[:num_patches].copy_(pixels)
-    vis_inputs.vision_interpolation_indices[:capacity].copy_(
-        meta_ref.interpolation_indices
+    assert proc.returncode == 0, (
+        f"CoreStorage compile_decoder=True worker failed (exit={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
-    vis_inputs.vision_interpolation_weights[:capacity].copy_(
-        meta_ref.interpolation_weights
-    )
-    vis_inputs.vision_position_ids[:capacity].copy_(meta_ref.position_ids)
-    vis_inputs.vision_cu_seqlens[0] = 0
-    vis_inputs.vision_cu_seqlens[1] = num_patches
-    vis_inputs.vision_num_patches[0] = num_patches
-    vis_inputs.vision_slot[0] = 0
-    vis_inputs.vision_generation[0] = 7
-    vis_inputs.vision_feature_offset[0] = 0
-
-    gen()
-    torch.cuda.synchronize()
-    pub_out = vis_state.arena[0, : num_patches // 4]
-    max_diff = (pub_out.float() - ref_out.float()).abs().max().item()
-    assert max_diff == 0.0, (
-        f"expected exact bilinear interpolation match, got max_diff={max_diff}"
-    )
-    assert int(vis_state.count[0].item()) == num_patches // 4

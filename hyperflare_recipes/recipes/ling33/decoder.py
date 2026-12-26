@@ -180,7 +180,7 @@ class PreparedLingDecoderLayer:
 
 
 class PreparedLingDecoder:
-    """Prepared full Ling-3.3-flash decoder stack supporting DSpark hidden taps, TP, and DCP."""
+    """Prepared full Ling-3.3-flash decoder stack supporting TP and general DCP."""
 
     def __init__(
         self,
@@ -196,7 +196,6 @@ class PreparedLingDecoder:
         collective=None,
         vocabulary_collective=None,
         coordinator=None,
-        tap_layer_ids: tuple[int, ...] = (),
         session,
         name: str = "decoder",
         workspace: ScratchArena | None = None,
@@ -210,13 +209,11 @@ class PreparedLingDecoder:
         self.mode = mode
         self.shards = shards
         self.dcp = dcp
-        self.tap_layer_ids = tuple(tap_layer_ids)
         self.eps = float(cfg.rms_norm_eps)
         self.rotary = BailingRotary(
             cfg.qk_rope_head_dim,
             cfg.rope_theta,
             device,
-            mrope_section=cfg.mrope_section,
         )
 
         self.layers = tuple(
@@ -307,22 +304,17 @@ class PreparedLingDecoder:
         inputs_embeds: torch.Tensor,
         kda_metadata: KDAMetadata,
         step_metadata: StepMetadata,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-        """Run all decoder layers and return ``(final_normed_hidden, tapped_layer_outputs)``."""
+    ) -> torch.Tensor:
+        """Run all decoder layers and return final RMS-normed hidden states."""
         x = inputs_embeds
-        tapped: list[torch.Tensor] = []
-        tap_set = set(self.tap_layer_ids)
-        for idx, layer in enumerate(self.layers):
+        for layer in self.layers:
             x = layer(x, kda_metadata, step_metadata)
-            if idx in tap_set:
-                tapped.append(x)
-        normed = F.rms_norm(
+        return F.rms_norm(
             x,
             (self.weights.norm.numel(),),
             self.weights.norm,
             self.eps,
         )
-        return normed, tuple(tapped)
 
     def __call__(
         self,
@@ -331,15 +323,15 @@ class PreparedLingDecoder:
         step_metadata: StepMetadata,
         *,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    ) -> torch.Tensor:
         """Run embedding (unless ``inputs_embeds`` is supplied), decoder stack, and vocabulary-sharded ``lm_head``."""
         x = (
             F.embedding(input_ids.long(), self.weights.embedding)
             if inputs_embeds is None
             else inputs_embeds
         )
-        normed, tapped = self.forward_hidden(x, kda_metadata, step_metadata)
-        return self.project_logits(normed), tapped
+        normed = self.forward_hidden(x, kda_metadata, step_metadata)
+        return self.project_logits(normed)
 
     def project_logits(self, normed_rows: torch.Tensor) -> torch.Tensor:
         """Project sampled post-norm hidden rows ``[sample_rows, H]`` through vocabulary-sharded ``lm_head``."""

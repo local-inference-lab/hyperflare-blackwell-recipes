@@ -42,7 +42,7 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     )
     expected = dict(
         seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else 1., top_p=top_p,
-        top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b) else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
+        top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
         repetition_penalty=1.1 if nemotron_parse else 1.,
         presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,

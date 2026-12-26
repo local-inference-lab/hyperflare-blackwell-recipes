@@ -16,18 +16,18 @@ from ignition.declaration import (
     RankUsage,
     Recipe,
     SamplingDefaults,
-    SpeculativeMethod,
 )
 from ignition.errors import UsageError
 from ignition.parameters import (
-    RecipeParameters,
     ParameterContext,
     PromptLogprobsParameters,
-    SpeculationParameters,
-    VisionParameters,
+    RecipeParameters,
 )
 
-from hyperflare_recipes.parameters import HybridContextParallelParameters
+from hyperflare_recipes.parameters import (
+    HybridContextParallelParameters,
+    NativeDenseActivationsParameters,
+)
 
 # Exact architecture geometry verified against inclusionAI/Ling-3.3-flash config.json
 # (revision dc830a57e4d00d675978946b7a48f33115a6af6c).
@@ -45,7 +45,6 @@ _INDEX_POOLS_PER_PAGE = 64
 # (512 FP8 E4M3 latent + 16 B inline FP32 scales + 128 B BF16 RoPE)
 # and 64 C4-pooled FP8 index records (132 B each) per logical rank page.
 _LATENT_RECORD_BYTES = 656
-_DSPARK_SWA_RECORD_BYTES = 576 * 2
 _INDEX_RECORD_BYTES = 132
 _PAGE_LAYER_BYTES = (
     _PAGE_RECORDS * _LATENT_RECORD_BYTES + _INDEX_POOLS_PER_PAGE * _INDEX_RECORD_BYTES
@@ -56,35 +55,23 @@ _TARGET_PAGE_BYTES = _MLA_LAYERS * _PAGE_LAYER_BYTES  # 1,587,456 B (~1.51 MiB)
 _STORED_BYTES = 566_654_500_960
 
 # Per-rank replicated weights not sharded across TP ranks:
-#   - model.word_embeddings.weight (BF16, lm_head is vocabulary-sharded)
+#   - model.word_embeddings.weight (BF16; lm_head is vocabulary-sharded)
 #   - 9 CSA indexers (BF16)
 #   - 9 MLA q_a_proj (FP8) + kv_a_proj_with_mqa (FP8, padded 576->640)
-#   - model.visual + linear_proj (BF16, ~450 MiB when vision enabled)
 _EMBEDDING_BYTES = _VOCAB_SIZE * _HIDDEN_SIZE * 2
 _INDEXER_LAYER_BYTES = 2 * (
     4096 * 1536 + 128 * 4096 + 128 * 4096 + 32 * 4096 + 4 * 128 + 2 * 128
 )
 _MLA_QA_KVA_LAYER_BYTES = 1536 * 4096 + 640 * 4096
-_VISION_BYTES = 472_000_000
 _REPLICATED_TEXT_BYTES = _EMBEDDING_BYTES + _MLA_LAYERS * (
     _INDEXER_LAYER_BYTES + _MLA_QA_KVA_LAYER_BYTES
-)
-
-# Companion inclusionAI/Ling-3.3-flash-dspark draft model (3 BF16 SWA=2048 MLA + 128-expert MoE layers).
-DSPARK_REPOSITORY = "inclusionAI/Ling-3.3-flash-dspark"
-DSPARK_REVISION = "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"
-DSPARK_STORED_BYTES = 12_857_353_806
-_DSPARK_SWA_WINDOW = 2048
-_DSPARK_LAYERS = 3
-_DSPARK_STATE_BYTES = (
-    _DSPARK_LAYERS * _DSPARK_SWA_WINDOW * _DSPARK_SWA_RECORD_BYTES
-    + _DSPARK_LAYERS * _HIDDEN_SIZE * 2
 )
 
 # Planning allowance for graph storage, collectives, scratch, and CUDA context per rank.
 _GRAPH_BYTES = 4096 << 20
 
-_SUPPORTED_WORLD_SIZES = (1, 2, 4, 8, 16)
+# Feasible multi-GPU topologies for 540 GiB Block-FP8 text weights.
+_SUPPORTED_WORLD_SIZES = (4, 8, 16)
 _SUPPORTED_DCP_SIZES = (1, 2, 4, 8, 16)
 SUPPORTED_WORLD_SIZES = _SUPPORTED_WORLD_SIZES
 SUPPORTED_DCP_SIZES = _SUPPORTED_DCP_SIZES
@@ -94,35 +81,27 @@ def _align256(nbytes: int) -> int:
     return (nbytes + 255) & ~255
 
 
-def continuation_row_bytes(world_size: int, *, speculating: bool = False) -> int:
+def continuation_row_bytes(world_size: int) -> int:
     """Per-request continuation state bytes on one rank in ``state_pool`` (exact 256B-aligned ``StateLayout`` match)."""
     local_heads = _HEADS // world_size
     local_width = local_heads * _HEAD_DIM
     kda_conv = _align256(3 * local_width * _CONV_HISTORY * 2)
     kda_rec = _align256(local_heads * _HEAD_DIM * _HEAD_DIM * 4)
     mla_latent_page = _align256(_PAGE_RECORDS * _LATENT_RECORD_BYTES)
-    mla_index_page = _align256(64 * 132)
+    mla_index_page = _align256(_INDEX_POOLS_PER_PAGE * _INDEX_RECORD_BYTES)
     csa_tail_kv = _align256(2 * 4 * 128 * 2)
     csa_tail_pos = _align256(4 * 3 * 8)
-    total = (
+    return (
         _KDA_LAYERS * (kda_conv + kda_rec)
         + _MLA_LAYERS * (mla_latent_page + mla_index_page + csa_tail_kv + csa_tail_pos)
         + _align256(_HIDDEN_SIZE * 2)
         + _align256(8)
-        + _align256(8)
     )
-    if speculating:
-        total += (
-            _align256(3 * 2048 * 576 * 2)
-            + _align256(3 * _HIDDEN_SIZE * 2)
-            + _align256(4)
-        )
-    return total
 
 
-def _rank_costs(world_size: int, *, speculating: bool = False) -> RankCosts:
+def _rank_costs(world_size: int) -> RankCosts:
     return RankCosts(
-        state_row_bytes=continuation_row_bytes(world_size, speculating=speculating),
+        state_row_bytes=continuation_row_bytes(world_size),
         page_bytes=_TARGET_PAGE_BYTES,
         graph_bytes=_GRAPH_BYTES,
         page_tokens=_PAGE_RECORDS,
@@ -131,14 +110,13 @@ def _rank_costs(world_size: int, *, speculating: bool = False) -> RankCosts:
 
 @dataclass(frozen=True)
 class Ling33Parameters(RecipeParameters):
-    """Preparation parameters for Ling-3.3-flash (supports general DCP = 1/2/4/8/16 and DSpark)."""
+    """Preparation parameters for Ling-3.3-flash (supports general DCP = 1/2/4/8/16)."""
 
     context_parallel: HybridContextParallelParameters = HybridContextParallelParameters(
         enabled=False,
         allow_disable=True,
         supported_sizes=_SUPPORTED_DCP_SIZES,
         hybrid_topologies=(
-            (2, 1),
             (4, 1),
             (4, 2),
             (8, 1),
@@ -149,6 +127,9 @@ class Ling33Parameters(RecipeParameters):
             (16, 4),
             (16, 8),
         ),
+    )
+    native_dense_activations: NativeDenseActivationsParameters = (
+        NativeDenseActivationsParameters()
     )
 
     def effective_dcp_size(self, world_size: int) -> int:
@@ -180,14 +161,9 @@ class Ling33Parameters(RecipeParameters):
     ) -> int:
         if context.world_size is None or context.world_size <= 1:
             return weights_bytes
-        replicated = _REPLICATED_TEXT_BYTES + (
-            0
-            if (self.vision is not None and self.vision.language_model_only)
-            else _VISION_BYTES
-        )
         return (
             weights_bytes
-            + ((context.world_size - 1) * replicated) // context.world_size
+            + ((context.world_size - 1) * _REPLICATED_TEXT_BYTES) // context.world_size
         )
 
     def validate(self, context: ParameterContext) -> None:
@@ -200,10 +176,9 @@ class Ling33Parameters(RecipeParameters):
                 )
             self.effective_dcp_size(context.world_size)
         if self.speculation is not None:
-            if self.speculation.method not in (None, "dspark"):
-                raise UsageError(
-                    f"Ling-3.3-flash supports --speculative-method dspark, got {self.speculation.method!r}"
-                )
+            raise UsageError(
+                "Ling-3.3-flash speculative decoding is not supported yet; omit speculation flags"
+            )
 
 
 def _checkpoint() -> Checkpoint:
@@ -213,8 +188,8 @@ def _checkpoint() -> Checkpoint:
         revision="dc830a57e4d00d675978946b7a48f33115a6af6c",
         architecture="BailingMoeV3VLForConditionalGeneration",
         stored_bytes=_STORED_BYTES,
-        device_bytes=_STORED_BYTES + DSPARK_STORED_BYTES,
-        draft_bytes=DSPARK_STORED_BYTES,
+        device_bytes=_STORED_BYTES,
+        draft_bytes=0,
     )
 
 
@@ -229,7 +204,7 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    """Prepare Ling-3.3-flash text/multimodal serving graphs across 1..16 GPUs."""
+    """Prepare Ling-3.3-flash text serving graphs across 4, 8, or 16 GPUs."""
     from ignition.preparation.bootstrap import common_preparation_kwargs
     from ignition.preparation.rank_group import prepare_group
 
@@ -249,10 +224,12 @@ def prepare(
         ),
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
+    )
+    config = replace(
+        config,
         chat_template=chat_template_asset(
             Path(snapshot).resolve(), cache_dir=plan.hub_cache
         ),
-        dspark_snapshot=getattr(plan, "draft_snapshot", None),
     )
     if plan.world_size == 1:
         return prepare_rank(
@@ -266,10 +243,11 @@ def prepare(
     return prepare_group(
         snapshot,
         config,
-        prepare_rank=prepare_rank,
+        prepare_rank,
         progress=progress,
         core_storage=core_storage,
         ranks=ranks,
+        checkpoint=plan.checkpoint,
     )
 
 
@@ -282,12 +260,7 @@ def usage(prepared):
     )
 
 
-_PLAIN_RANKS = MappingProxyType(
-    {w: _rank_costs(w, speculating=False) for w in _SUPPORTED_WORLD_SIZES}
-)
-_SPEC_RANKS = MappingProxyType(
-    {w: _rank_costs(w, speculating=True) for w in _SUPPORTED_WORLD_SIZES}
-)
+_PLAIN_RANKS = MappingProxyType({w: _rank_costs(w) for w in _SUPPORTED_WORLD_SIZES})
 
 RECIPE = Recipe(
     name="ling33",
@@ -303,30 +276,12 @@ RECIPE = Recipe(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        # block_size = 5 consists of 1 anchor token + 4 draft tokens.
-        speculation=SpeculationParameters(
-            draft_tokens=4,
-            max_draft_tokens=4,
-            token_capacity=128,
-            packed_verification=True,
-            supported_methods=("dspark",),
-        ),
-        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     verification_rows=0,
-    max_images=4,
-    image_bytes=32 << 20,
-    speculative_methods=MappingProxyType(
-        {
-            "dspark": SpeculativeMethod(
-                _SPEC_RANKS,
-                draft_bytes=DSPARK_STORED_BYTES,
-                label="DSpark",
-                mixed_prefill=False,
-            ),
-        }
-    ),
-    ranks=_SPEC_RANKS,
+    max_images=0,
+    image_bytes=0,
+    speculative_methods=MappingProxyType({}),
+    ranks=_PLAIN_RANKS,
     plain_ranks=_PLAIN_RANKS,
 )

@@ -66,7 +66,7 @@ class KDAMetadata:
     initial_state_indices: torch.Tensor  # [sequences] int64 (prefill)
     final_state_indices: torch.Tensor  # [sequences] int64 (prefill)
     checkpoint_state_indices: torch.Tensor  # [0] int64
-    checkpoint_offsets: torch.Tensor  # [0] int32
+    checkpoint_offsets: torch.Tensor  # [S] int32
     num_seqs: torch.Tensor  # [1] int32
     num_tokens: torch.Tensor  # [1] int32
 
@@ -326,10 +326,16 @@ class PreparedLingKDA:
         self.conv_bytes = 0
         self.recurrence_bytes = 0
         register_finalizer(session, self._finalize_scratch)
+        if workspace is not None:
+            workspace.register_preparation_release(self._release_bindings)
 
     def _finalize_scratch(self) -> None:
         self.conv_bytes = sum(spec.nbytes for spec in self.conv_plan.scratch_specs())
         self.recurrence_bytes = sum(spec.nbytes for spec in self.plan.scratch_specs())
+
+    def _release_bindings(self) -> None:
+        self.convolution_binding = None
+        self.recurrence_binding = None
 
     def __call__(self, source: torch.Tensor, metadata: KDAMetadata) -> torch.Tensor:
         tokens = source.shape[0]
@@ -339,9 +345,12 @@ class PreparedLingKDA:
         qkv = self.qkv_proj(source)
         fg = self.fg_proj(source)
         beta = self.b_proj(source)
-        raw_g, gate = (
-            t.contiguous().view(tokens, heads, 128) for t in fg.split(width, dim=-1)
-        )
+        raw_g_buf = torch.empty((tokens, width), dtype=fg.dtype, device=device)
+        gate_buf = torch.empty((tokens, width), dtype=fg.dtype, device=device)
+        raw_g_buf.copy_(fg[:, :width])
+        gate_buf.copy_(fg[:, width:])
+        raw_g = raw_g_buf.view(tokens, heads, 128)
+        gate = gate_buf.view(tokens, heads, 128)
 
         mixed = torch.empty_like(qkv)
         conv_scratch = torch.empty(self.conv_bytes, dtype=torch.uint8, device=device)
