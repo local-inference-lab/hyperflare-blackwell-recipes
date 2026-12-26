@@ -21,7 +21,11 @@ from hyperflare_recipes.components.weights import (
     prepare_experts_weights,
 )
 from hyperflare_recipes.parameters import mxfp8_packed_bytes
-from ignition.preparation.persistent import persistent_empty, persistent_zeros
+from ignition.preparation.persistent import (
+    persistent_copy,
+    persistent_empty,
+    persistent_zeros,
+)
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
@@ -40,6 +44,7 @@ __all__ = [
     "hadamard_128_matrix",
     "is_exl3_quantization",
     "load_exl3_attention_output",
+    "load_exl3_attention_wo_b",
     "load_exl3_mul1_experts",
     "mul1_codebook_lut",
     "quantize_float_source_to_mxfp8_blocks",
@@ -1146,6 +1151,119 @@ def quantize_float_source_to_mxfp8_blocks(
     return values, scales, 1, 32
 
 
+def _validate_exl3_attention_groups(
+    prefix: str, groups: tuple[int, int], *, o_groups: int, o_rank: int, pad: bool
+) -> tuple[int, int]:
+    g0, g1 = groups
+    if g0 < 0 or g1 <= g0 or g0 % o_rank != 0 or g1 % o_rank != 0:
+        raise ValueError(
+            f"{prefix}: attention output group range {groups} must align to o_lora_rank={o_rank}"
+        )
+    if not pad and g1 > o_groups * o_rank:
+        raise ValueError(
+            f"{prefix}: group range {groups} exceeds o_groups * o_lora_rank ({o_groups * o_rank})"
+        )
+    return g0, g1
+
+
+@torch.no_grad()
+def _load_exl3_wo_b_blocks(
+    loader,
+    prefix: str,
+    groups: tuple[int, int],
+    *,
+    pad: bool = False,
+    k_alignment: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Load ONLY ``{prefix}.wo_b`` MXFP8 values and expanded ``(1, 32)`` UE8M0 scales.
+
+    Values are allocated persistently when ``(groups[1] - groups[0]) % k_alignment == 0``
+    and transiently otherwise; scales are always allocated transiently.
+    """
+    loader._require_open()
+    text = loader.config.text
+    o_groups = int(text["o_groups"])
+    o_rank = int(text["o_lora_rank"])
+    hidden = int(text["hidden_size"])
+    g0, g1 = _validate_exl3_attention_groups(
+        prefix, groups, o_groups=o_groups, o_rank=o_rank, pad=pad
+    )
+    k = g1 - g0
+    wo_b_prefix = f"{prefix}.wo_b"
+    _validate_exl3_representation_exclusivity(loader, wo_b_prefix)
+    names = _loader_manifest_names(loader)
+    if hasattr(loader, "_dense_blocks"):
+        b, sb, rb, cb = loader._dense_blocks(
+            wo_b_prefix,
+            columns=(g0, g1),
+            pad=pad,
+            temporary=False,
+            k_alignment=k_alignment,
+        )
+        loader._session.flush()
+        if (rb, cb) != (1, 32):
+            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+    elif (
+        f"{wo_b_prefix}.weight" in loader._sources
+        and f"{wo_b_prefix}.scale" not in names
+        and loader._sources[f"{wo_b_prefix}.weight"].dtype
+        in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        b, sb, _, _ = quantize_float_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=(g0, g1),
+            pad=pad,
+            temporary=False,
+            k_alignment=k_alignment,
+            expected_shape=(hidden, o_groups * o_rank),
+        )
+    else:
+        b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=(g0, g1),
+            pad=pad,
+            temporary=False,
+            k_alignment=k_alignment,
+            expected_shape=(hidden, o_groups * o_rank),
+        )
+    if tuple(b.shape) != (hidden, k):
+        raise ValueError(
+            f"{wo_b_prefix}: expected shape {(hidden, k)}, got {tuple(b.shape)}"
+        )
+    return b, sb
+
+
+@torch.no_grad()
+def load_exl3_attention_wo_b(
+    loader,
+    prefix: str,
+    groups: tuple[int, int],
+    *,
+    pad: bool = False,
+    retain_scale_rows: bool = False,
+):
+    """Pack ONLY full/sliced EXL3 ``wo_b`` MXFP8 rows without loading ``wo_a.slice.*``."""
+    from b12x.gemm.blockscaled import pack_mxfp8_linear_weight
+
+    k = groups[1] - groups[0]
+    k_alignment = 64 if k % 128 != 0 else 128
+    b, sb = _load_exl3_wo_b_blocks(
+        loader, prefix, groups, pad=pad, k_alignment=k_alignment
+    )
+    if retain_scale_rows and k % k_alignment == 0:
+        sb = persistent_copy(sb)
+    packed = pack_mxfp8_linear_weight(
+        b,
+        sb.view(torch.float8_e8m0fnu),
+        allocate=persistent_empty,
+        k_alignment=k_alignment,
+        retain_scale_rows=bool(retain_scale_rows),
+    )
+    return packed.weight
+
+
 @torch.no_grad()
 def load_exl3_attention_output(
     loader, prefix: str, groups: tuple[int, int], *, pad: bool = False
@@ -1181,15 +1299,9 @@ def load_exl3_attention_output(
                 f"{slice_prefix}: conflicting dense {slice_prefix}.weight and EXL3 tensor(s) "
                 f"({", ".join(slice_exl3)}) on the same projection"
             )
-    g0, g1 = groups
-    if g0 < 0 or g1 <= g0 or g0 % o_rank != 0 or g1 % o_rank != 0:
-        raise ValueError(
-            f"{prefix}: attention output group range {groups} must align to o_lora_rank={o_rank}"
-        )
-    if not pad and g1 > o_groups * o_rank:
-        raise ValueError(
-            f"{prefix}: group range {groups} exceeds o_groups * o_lora_rank ({o_groups * o_rank})"
-        )
+    g0, g1 = _validate_exl3_attention_groups(
+        prefix, groups, o_groups=o_groups, o_rank=o_rank, pad=pad
+    )
     first_group = g0 // o_rank
     num_groups = (g1 - g0) // o_rank
 
@@ -1245,40 +1357,9 @@ def load_exl3_attention_output(
             a[r_start:r_stop].zero_()
             sa[r_start:r_stop].fill_(127)
 
-    wo_b_prefix = f"{prefix}.wo_b"
-    if hasattr(loader, "_dense_blocks"):
-        b, sb, rb, cb = loader._dense_blocks(
-            wo_b_prefix,
-            columns=groups,
-            pad=pad,
-            temporary=False,
-        )
-        loader._session.flush()
-        if (rb, cb) != (1, 32):
-            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
-    elif (
-        f"{wo_b_prefix}.weight" in loader._sources
-        and f"{wo_b_prefix}.scale" not in names
-        and loader._sources[f"{wo_b_prefix}.weight"].dtype
-        in (torch.float16, torch.bfloat16, torch.float32)
-    ):
-        b, sb, _, _ = quantize_float_source_to_mxfp8_blocks(
-            loader,
-            wo_b_prefix,
-            columns=groups,
-            pad=pad,
-            temporary=False,
-            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
-        )
-    else:
-        b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-            loader,
-            wo_b_prefix,
-            columns=groups,
-            pad=pad,
-            temporary=False,
-            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
-        )
+    b, sb = _load_exl3_wo_b_blocks(
+        loader, prefix, (g0, g1), pad=pad, k_alignment=128
+    )
     return wo_projection.pack_weights(
         a,
         sa.view(torch.float8_e8m0fnu),

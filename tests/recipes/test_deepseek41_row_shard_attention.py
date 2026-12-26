@@ -112,9 +112,44 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
     assert EXPECTED_TOTAL_BYTES == 2_495_616_000
     assert EXPECTED_TOTAL_BYTES - 17 * EXPECTED_LAYER_BYTES == 374_342_400
 
-    assert ds_config.replicated_attention_bytes(4) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, mtp_only=True) == EXPECTED_TOTAL_BYTES
+    # TP3 falls back to separate decode + replicated buffers (full layer charge).
+    assert ds_config.direct_view_attention_shared_layer_bytes(3) == 0
+    assert ds_config.direct_view_attention_shared_layer_bytes(3, is_exl3=True) == 0
+    assert ds_config.replicated_attention_bytes(3) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(3, is_exl3=True) == EXPECTED_TOTAL_BYTES
+
+    # Unpadded MXFP8 partitions (TP2/TP4/TP8) alias decode wq_b and wo_a directly onto replicated storage.
+    # Non-EXL3 uses the conservative 33/32 deduction (values + scale_mma, without scale_rows:
+    # 38,928,384 B/L at TP2; 19,464,192 B/L at TP4); EXL3 retains scale_rows (34/32: 40,108,032 B/L
+    # at TP2; 20,054,016 B/L at TP4).
+    qb_wo_a_33_32 = (q_b_vals + wo_a_vals) + (q_b_vals + wo_a_vals) // 32
+    qb_wo_a_34_32 = (q_b_vals + wo_a_vals) + 2 * ((q_b_vals + wo_a_vals) // 32)
+    assert qb_wo_a_33_32 == 77_856_768
+    assert qb_wo_a_34_32 == 80_216_064
+    shared_tp4_layer = qb_wo_a_33_32 // 4
+    shared_tp4_exl3_layer = qb_wo_a_34_32 // 4
+    assert shared_tp4_layer == 19_464_192
+    assert shared_tp4_exl3_layer == 20_054_016
+    expected_tp4_layer = EXPECTED_LAYER_BYTES - shared_tp4_layer
+    expected_tp4_total = 20 * expected_tp4_layer
+    expected_tp4_exl3_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp4_exl3_layer)
+    assert ds_config.direct_view_attention_shared_layer_bytes(4) == shared_tp4_layer
+    assert ds_config.direct_view_attention_shared_layer_bytes(4, is_exl3=True) == shared_tp4_exl3_layer
+    assert ds_config.replicated_attention_bytes(4) == expected_tp4_total
+    assert ds_config.replicated_attention_bytes(4, is_exl3=True) == expected_tp4_exl3_total
+    assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True) == expected_tp4_total
+    assert ds_config.replicated_attention_bytes(4, mtp_only=True) == expected_tp4_total
+
+    shared_tp2_layer = qb_wo_a_33_32 // 2
+    shared_tp2_exl3_layer = qb_wo_a_34_32 // 2
+    assert shared_tp2_layer == 38_928_384
+    assert shared_tp2_exl3_layer == 40_108_032
+    assert ds_config.direct_view_attention_shared_layer_bytes(2) == shared_tp2_layer
+    assert ds_config.direct_view_attention_shared_layer_bytes(2, is_exl3=True) == shared_tp2_exl3_layer
+    assert ds_config.replicated_attention_bytes(2) == 20 * (EXPECTED_LAYER_BYTES - shared_tp2_layer)
+    assert ds_config.replicated_attention_bytes(2, is_exl3=True) == 20 * (
+        EXPECTED_LAYER_BYTES - shared_tp2_exl3_layer
+    )
 
     # Zero charge on single-rank, when no encoder boundary exists, or when candidate selection precedes boundary.
     assert ds_config.replicated_attention_bytes(1) == 0
@@ -151,7 +186,7 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
         "index_source_layer_ids": [2, 8, 14, 18, 24, 28, 32, 36],
         "candidate_source_layer_id": 18,
     })
-    assert ds_config.replicated_attention_bytes(4, config=shifted_boundary_cfg) == 18 * EXPECTED_LAYER_BYTES
+    assert ds_config.replicated_attention_bytes(4, config=shifted_boundary_cfg) == 18 * expected_tp4_layer
     with pytest.raises(ValueError, match="qualified encoder layer schedule"):
         shifted_boundary_cfg.require_planned_attention_schedule()
 
@@ -227,7 +262,77 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
         )
     base_wb = ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, base_params)
     rsa_wb = ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, rsa_params)
-    assert rsa_wb - base_wb == EXPECTED_TOTAL_BYTES
+    assert rsa_wb - base_wb == expected_tp4_total
+
+    # CLI-to-planner contract across TP=2, 3, 4 for native MXFP8 vs EXL3 checkpoints:
+    # reverting `is_exl3=_is_exl3_checkpoint(context.checkpoint)` in recipe.py must fail here.
+    import argparse
+
+    from ignition.parameters import ParameterContext
+
+    def _parse_cli(argv: list[str]) -> ds_recipe.DeepSeek41Parameters:
+        parser = argparse.ArgumentParser()
+        base = ds_recipe.DeepSeek41Parameters()
+        parse_ctx = ParameterContext(world_size=4, gpus=_sm120_gpus(4))
+        base.add_arguments(parser, parse_ctx)
+        ns = parser.parse_args(argv)
+        return base.resolve(ns, None, "deepseek41", parse_ctx)
+
+    parsed_base = _parse_cli(["--row-shard-prefill"])
+    parsed_rsa = _parse_cli(["--row-shard-prefill", "--row-shard-attention"])
+    assert parsed_rsa.row_shard_prefill is True and parsed_rsa.row_shard_attention is True
+
+    from dataclasses import fields as dataclass_fields
+    from ignition.declaration import Checkpoint
+
+    native_ckpt = ds_recipe.RECIPE.checkpoints[0]
+    exl3_ckpt = ds_recipe.DeepSeek41Checkpoint(
+        **{item.name: getattr(native_ckpt, item.name) for item in dataclass_fields(Checkpoint)},
+        exl3_codebook="mul1",
+    )
+    roce_base = replace(parsed_base, multi_host=True)
+    roce_rsa = replace(parsed_rsa, multi_host=True)
+    expected_tp2_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp2_layer)
+    expected_tp2_exl3_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp2_exl3_layer)
+    for world, expected_native, expected_exl3, b_p, r_p in (
+        (2, expected_tp2_total, expected_tp2_exl3_total, parsed_base, parsed_rsa),
+        (3, EXPECTED_TOTAL_BYTES, EXPECTED_TOTAL_BYTES, roce_base, roce_rsa),
+        (4, expected_tp4_total, expected_tp4_exl3_total, parsed_base, parsed_rsa),
+    ):
+        for ckpt, expected_delta in ((native_ckpt, expected_native), (exl3_ckpt, expected_exl3)):
+            ctx = ParameterContext(recipe=ds_recipe.RECIPE, checkpoint=ckpt, world_size=world)
+            adj_base = b_p.adjust_weights_bytes(10 << 30, ctx)
+            adj_rsa = r_p.adjust_weights_bytes(10 << 30, ctx)
+            assert adj_rsa - adj_base == expected_delta
+        assert (
+            ds_recipe.RECIPE.weights_bytes(native_ckpt, world, r_p)
+            - ds_recipe.RECIPE.weights_bytes(native_ckpt, world, b_p)
+            == expected_native
+        )
+        if world in (2, 3):
+            assert (
+                ds_recipe.RECIPE.weights_bytes(exl3_ckpt, world, r_p)
+                - ds_recipe.RECIPE.weights_bytes(exl3_ckpt, world, b_p)
+                == expected_exl3
+            )
+
+    # TARGET_WEIGHT manifest keys must stay invariant across TP=2/3/4 --row-shard-attention
+    # so unified multi-TP compatible_for_combine checks remain unaffected.
+    from ignition.parameters import ParameterScope
+
+    def _target_weight_entries(params, ckpt, world):
+        ctx = ParameterContext(recipe=ds_recipe.RECIPE, checkpoint=ckpt, world_size=world)
+        return tuple(
+            (key, val)
+            for key, scope, val in params.manifest_parameters(ctx)
+            if scope == ParameterScope.TARGET_WEIGHT
+        )
+
+    tw_tp2 = _target_weight_entries(parsed_rsa, native_ckpt, 2)
+    tw_tp3_roce = _target_weight_entries(roce_rsa, native_ckpt, 3)
+    tw_tp4 = _target_weight_entries(parsed_rsa, native_ckpt, 4)
+    assert tw_tp2 == tw_tp3_roce == tw_tp4
+    assert tw_tp4 == _target_weight_entries(parsed_base, native_ckpt, 4)
 
 
 def test_model_weights_replicated_attention_loading_and_misc_component_routing(monkeypatch):
