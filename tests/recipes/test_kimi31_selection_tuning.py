@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import torch
 
 from hyperflare_recipes.recipes.kimi31 import selection_tuning
+from ignition.preparation.capture import _register_captured_graph
 
 
 def test_candidate_selection_tuning_shares_one_race_session_and_clock_lock(monkeypatch):
@@ -59,6 +60,7 @@ def test_candidate_selection_tuning_shares_one_race_session_and_clock_lock(monke
         graphs, compiled = {}, {}
         for name in forwards:
             g = FakeGraph()
+            _register_captured_graph(g, name=name, device=kwargs["device"], stream=kwargs["stream"])
             c = FakeCompiled(lambda: None)
             graphs[name] = g
             compiled[name] = c
@@ -101,7 +103,7 @@ def test_candidate_selection_tuning_shares_one_race_session_and_clock_lock(monke
     monkeypatch.setattr(selection_tuning, "composition_race_session", fake_race_session)
     monkeypatch.setattr(selection_tuning, "race_compositions", fake_race)
     monkeypatch.setattr(selection_tuning, "trial_session", lambda *args, **kwargs: fake_trials)
-    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)

@@ -69,6 +69,7 @@ def test_tune_local_slots_batches_capture_forwards_with_unique_names(monkeypatch
     from types import SimpleNamespace
     import torch
     from hyperflare_recipes.recipes.kimi31 import local_slots, slot_tuning
+    from ignition.preparation.capture import _register_captured_graph
 
     class FakeGraph:
         def __init__(self):
@@ -174,6 +175,7 @@ def test_tune_local_slots_batches_capture_forwards_with_unique_names(monkeypatch
         graphs, compiled = {}, {}
         for name, fwd in forwards.items():
             g = FakeGraph()
+            _register_captured_graph(g, name=name, device=kwargs["device"], stream=kwargs["stream"])
             c = FakeCompiled(lambda out=fwd.output: tuple(t.zero_() for t in out))
             graphs[name] = g
             compiled[name] = c
@@ -199,7 +201,7 @@ def test_tune_local_slots_batches_capture_forwards_with_unique_names(monkeypatch
     monkeypatch.setattr(slot_tuning, "plan_identity", lambda plan: plan)
     monkeypatch.setattr(slot_tuning, "composition_race_session", fake_race_session)
     monkeypatch.setattr(slot_tuning, "race_compositions", fake_race)
-    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
