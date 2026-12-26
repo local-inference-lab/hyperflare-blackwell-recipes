@@ -70,6 +70,11 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
     attention, GDN, shared-expert, and target vocabulary head projections across
     all row counts, disabling fused MXFP8 activation-encoding shortcuts;
     requires SM120/SM121 and rejects `--native-dense-activations`.
+  - `--deterministic-moe`: requests deterministic routed-expert output reduction
+    (`RoutingSpec(deterministic_output=True)`) instead of BF16 atomic
+    scatter-add across target decoder and MTP MoE layers, trading higher MoE
+    latency for bit-exact run-to-run routed outputs; requires SM120/SM121 and
+    rejects `--enable-offload`.
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
     scales on SM120/SM121 with shared per-rank scratch. Works alongside
     `--enable-offload` (including with `--force-moe-decode-a16`) by keeping

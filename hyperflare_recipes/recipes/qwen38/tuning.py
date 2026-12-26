@@ -10,7 +10,7 @@ from ignition.preparation.tuning import RecordedPreparationSession
 def preparation_session(*, device, checkpoint, namespace=None, forward_namespace=None, coordinator=None,
                         headroom_bytes=0, benchmark_storage=None, compile_workers=None, tuning_replica=None,
                         autotune_effort="default", native_dense_activations=False, force_dense_a16=False,
-                        moe_prefill_activation=None, lock_gpu_clocks=False):
+                        moe_prefill_activation=None, deterministic_moe=False, lock_gpu_clocks=False):
     dense_policy = "dense-mxfp8-a16" if force_dense_a16 else "dense-mxfp8-auto"
     if moe_prefill_activation == "a4-2term":
         moe_policy = "moe-a16-prefill-a4-2term"
@@ -18,6 +18,8 @@ def preparation_session(*, device, checkpoint, namespace=None, forward_namespace
         moe_policy = "moe-a16"
     else:
         moe_policy = "moe-a4"
+    if deterministic_moe:
+        moe_policy = f"{moe_policy}-det"
     return RecordedPreparationSession(
         device=device, checkpoint=checkpoint, compile_workers=compile_workers, tuning_replica=tuning_replica,
         autotune_effort=autotune_effort, lock_gpu_clocks=lock_gpu_clocks, native_dense_activations=native_dense_activations,

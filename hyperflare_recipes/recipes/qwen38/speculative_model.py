@@ -88,7 +88,9 @@ class SpeculativePreparation:
             metadata.token_ids, metadata.hidden, self.cache[self.mtp_layer_idx], metadata.qsa, self.rotary,
             self.workspaces, output_indices=metadata.output_indices, session=self.session,
             name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only,
-            allow_triton_gate=allow_triton_gate, **self.collectives)
+            allow_triton_gate=allow_triton_gate,
+            deterministic_moe=bool(getattr(self.weights, "deterministic_moe", False)),
+            **self.collectives)
         self.mtp_modules.append(module)
         return module
 

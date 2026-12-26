@@ -198,6 +198,16 @@ class Qwen38Parameters(RecipeParameters):
              " projections across all row counts; requires SM120/121",
         status_label=lambda v: "dense MXFP8 A16" if v else None,
     )
+    deterministic_moe: bool = param(
+        False,
+        flag="--deterministic-moe",
+        group="advanced options",
+        boolean_optional=True,
+        scope=ParameterScope.DEPLOYMENT,
+        help="use deterministic routed-expert output reduction instead of BF16 atomic scatter-add;"
+             " requires SM120/121 and is incompatible with --enable-offload",
+        status_label=lambda v: "deterministic MoE" if v else None,
+    )
     shard_hyperconnections: bool = param(
         False,
         flag="--shard-hyperconnections",
@@ -311,6 +321,11 @@ class Qwen38Parameters(RecipeParameters):
                 raise UsageError("--force-dense-a16 cannot accompany --native-dense-activations")
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-dense-a16 requires SM120/121 GPUs")
+        if self.deterministic_moe:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--deterministic-moe requires SM120/121 GPUs")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--deterministic-moe cannot accompany --enable-offload")
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
         if self.steering_sidecar is not None:

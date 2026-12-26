@@ -150,6 +150,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.force_dense_a16
 
     @property
+    def deterministic_moe(self) -> bool:
+        return self.parameters.deterministic_moe
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -261,6 +265,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--moe-prefill-activation requires --force-moe-decode-a16")
         if self.force_dense_a16 and self.native_dense_activations:
             raise ValueError("--force-dense-a16 cannot accompany --native-dense-activations")
+        if self.deterministic_moe and self.tiered_moe_offload.enabled:
+            raise ValueError("--deterministic-moe cannot accompany --enable-offload")
         if self.shard_hyperconnections and len(self.devices or (self.device,)) < 2:
             raise ValueError("--shard-hyperconnections requires tensor parallelism")
         if self.steering_sidecar is not None and self.shard_hyperconnections:
@@ -409,6 +415,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
             **({"moe_prefill_activation": config.moe_prefill_activation}
                if config.moe_prefill_activation is not None else {}),
             **({"force_dense_a16": True} if config.force_dense_a16 else {}),
+            **({"deterministic_moe": True} if config.deterministic_moe else {}),
             expert_scale_compression=config.expert_scale_compression,
             shard_hyperconnections=config.shard_hyperconnections,
             **({"language_model_only": True} if config.image_concurrency == 0 else {}),
@@ -845,6 +852,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             force_moe_decode_a16=config.force_moe_decode_a16,
             moe_prefill_activation=config.moe_prefill_activation,
             force_dense_a16=config.force_dense_a16,
+            deterministic_moe=config.deterministic_moe,
             expert_scale_compression=config.expert_scale_compression,
             tiered_packer=tiered.packer,
             include_replicated_row_shard=include_replicated_row_shard,
@@ -1024,6 +1032,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
         native_dense_activations=config.native_dense_activations, force_dense_a16=config.force_dense_a16,
         moe_prefill_activation=config.moe_prefill_activation,
+        deterministic_moe=config.deterministic_moe,
         lock_gpu_clocks=config.lock_gpu_clocks,
         device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
         namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
@@ -1032,6 +1041,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                    **({"moe_prefill_activation": config.moe_prefill_activation}
                       if config.moe_prefill_activation is not None else {}),
                    **({"force_dense_a16": True} if config.force_dense_a16 else {}),
+            **({"deterministic_moe": True} if config.deterministic_moe else {}),
                    "speculative_method": config.speculative_method,
                    **({"tether": tether_identity} if has_tether else {}),
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
@@ -1457,6 +1467,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             "force_moe_decode_a16": config.force_moe_decode_a16,
             "moe_prefill_activation": config.moe_prefill_activation,
             "force_dense_a16": config.force_dense_a16,
+            "deterministic_moe": config.deterministic_moe,
             "expert_scale_compression": config.expert_scale_compression,
             "target_head_quantization": config.target_head_quantization}
         if scoring is not None:

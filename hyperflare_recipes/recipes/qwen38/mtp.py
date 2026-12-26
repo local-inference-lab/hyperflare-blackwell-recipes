@@ -170,7 +170,8 @@ class PreparedMTP:
     def __init__(self, weights: MTPWeights, scratch: MTPScratch, token_ids, target_hidden,
                  qsa_state, metadata, rotary, workspace: ScratchArena, *, output_indices,
                  session, name: str, draft_tokens: int = 7, max_cache_pages=None, cache_only: bool = False,
-                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None):
+                 allow_triton_gate: bool = False, runtime=None, vocabulary_runtime=None, coordinator=None,
+                 deterministic_moe: bool = False):
         tokens, device = scratch.residual.shape[0], scratch.residual.device
         residual_width = scratch.residual.shape[1]
         if (target_hidden.shape != (tokens, residual_width) or target_hidden.dtype != torch.bfloat16
@@ -211,7 +212,8 @@ class PreparedMTP:
             priming_state=scratch.residual, session=session, name=f"{name}.mlp_hc",
             runtime=runtime, coordinator=coordinator)
         self.moe = PreparedQwenMoe(source, weights.moe, session=session, name=f"{name}.moe",
-            scratch=scratch.moe, workspace=workspace, projection_workspace=workspace)
+            scratch=scratch.moe, workspace=workspace, projection_workspace=workspace,
+            deterministic_output=deterministic_moe)
         self.final_mixer = PreparedHyperconnection(weights.module.hyper_connection_mixer,
             replace(scratch.hyperconnection, block_input=scratch.hidden),
             priming_state=scratch.residual, session=session, name=f"{name}.final_mixer",
