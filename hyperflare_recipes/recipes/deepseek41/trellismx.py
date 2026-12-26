@@ -152,15 +152,22 @@ def resolve_trellismx_source(
     if world_size is None:
         candidates: tuple[tuple[str, int], ...] = (
             ("trellismx_bvt33_pair8k_tp2", 2),
+            ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
             ("trellismx_bvt32_tp2", 2),
             ("trellismx_tp2", 2),
             ("trellismx_tp1", 1),
         )
     elif world_size == 2:
-        candidates = (("trellismx_bvt33_pair8k_tp2", 2), ("trellismx_bvt32_tp2", 2), ("trellismx_tp2", 2))
+        candidates = (
+            ("trellismx_bvt33_pair8k_tp2", 2),
+            ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
+            ("trellismx_bvt32_tp2", 2),
+            ("trellismx_tp2", 2),
+        )
     else:
         candidates = (
             (f"trellismx_bvt33_pair8k_tp{world_size}", world_size),
+            (f"trellismx_bvt33_pair8k_260bpw_tp{world_size}", world_size),
             (f"trellismx_bvt32_tp{world_size}", world_size),
             (f"trellismx_tp{world_size}", world_size),
             ("trellismx_tp2", 2),
