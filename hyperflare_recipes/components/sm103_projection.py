@@ -22,7 +22,8 @@ the 128 output rows FlashInfer's MXFP8 GEMMs require, instead expand into
 caller workspace on each call: E2M1 times its E4M3 block
 scale and E4M3 times its UE8M0 scale are exact in BF16, and folding in an NVFP4
 global scale rounds once. A BF16 GEMM then runs over the logical K, so padded K
-needs no activation copy.
+needs no activation copy. MXFP8 projections also take this expansion path when
+callers explicitly request A16 activation arithmetic, regardless of output width.
 """
 
 from __future__ import annotations
@@ -135,6 +136,7 @@ class PackedProjectionQuery:
     out_features: int
     global_scale_kind: str
     workspace_form: str
+    activation_mode: str = "auto"
     source_activation: str = "identity"
     compute_sms: int | None = None
 
@@ -143,6 +145,8 @@ class PackedProjectionQuery:
         """quantized MXFP8 GEMM, BF16-by-FP4 GEMM, or BF16 GEMM over an expanded weight."""
         if self.recipe == "nvfp4":
             return "fp4" if self.in_features == self.padded_in_features else "expanded"
+        if self.activation_mode == "a16":
+            return "expanded"
         return "quantized" if self.out_features >= _MIN_QUANTIZED_N else "expanded"
 
     @property
@@ -251,6 +255,8 @@ def _validate_query(query, device):
         raise ValueError("NVFP4 projections require stored K16 and a weight global scale")
     if query.workspace_form not in ("owned", "provided"):
         raise ValueError("workspace form must be owned or provided")
+    if query.activation_mode not in ("auto", "a16", "quantized"):
+        raise ValueError(f"unsupported activation mode {query.activation_mode!r}")
     if query.source_activation not in _VALID_SOURCE_ACTIVATIONS:
         raise ValueError(f"unsupported source activation {query.source_activation!r}")
     if query.source_activation != "identity" and (query.recipe != "mxfp8" or query.mode != "quantized"):
@@ -572,6 +578,7 @@ def query_for(
     output,
     *,
     workspace_form,
+    activation_mode: str = "auto",
     source_activation: str = "identity",
     compute_sms: int | None = None,
 ) -> PackedProjectionQuery:
@@ -588,7 +595,8 @@ def query_for(
     return PackedProjectionQuery(
         recipe=recipe, rows=source.numel() // source.shape[-1], in_features=source.shape[-1] // divisor,
         padded_in_features=padded, out_features=output.shape[-1], global_scale_kind=scale_kind,
-        workspace_form=workspace_form, source_activation=source_activation, compute_sms=compute_sms)
+        workspace_form=workspace_form, activation_mode=activation_mode,
+        source_activation=source_activation, compute_sms=compute_sms)
 
 
 def _triton_programs(query) -> bool:

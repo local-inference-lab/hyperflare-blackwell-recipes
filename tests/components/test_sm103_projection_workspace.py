@@ -1,6 +1,7 @@
 """Expanded projection matrices and GEMM workspaces occupy separate byte ranges."""
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -55,3 +56,30 @@ def test_expanded_nvfp4_separates_matrix_and_aligned_gemm_workspace(monkeypatch)
     offset = options["workspace_buffer"].data_ptr() - workspace.data_ptr()
     assert offset >= matrix.nbytes and offset % 256 == 0
     assert options["workspace_buffer"].nbytes == 512
+
+
+def test_explicit_a16_mxfp8_query_selects_expanded_bf16_plan(monkeypatch):
+    from b12x.gemm import blockscaled
+
+    values = torch.empty((256, 128), dtype=torch.float8_e4m3fn)
+    monkeypatch.setattr(blockscaled, "weight_parts", lambda _: (values, None, None, False))
+    weight = SimpleNamespace(padded_in_features=128)
+    source = torch.empty((8, 128), dtype=torch.bfloat16)
+    output = torch.empty((8, 256), dtype=torch.bfloat16)
+    queries = {
+        mode: projection.query_for(
+            source, weight, output, workspace_form="provided", activation_mode=mode
+        )
+        for mode in ("auto", "a16", "quantized")
+    }
+    assert queries["auto"].mode == "quantized"
+    assert queries["quantized"].mode == "quantized"
+    a16 = queries["a16"]
+    assert a16.mode == "expanded" and a16.expanded and a16.resident
+    projection.TUNING.validate_query(a16, None)
+    assert projection.TUNING.parameters(a16, None)["backend"] == projection._BF16_BACKENDS
+    assert projection.TUNING.encode_query(a16) != projection.TUNING.encode_query(queries["auto"])
+    restored = projection.PackedProjectionQuery(**dict(projection.TUNING.encode_query(a16)))
+    assert restored == a16
+    plan = projection.plan(a16, weight=(values, torch.empty(1, dtype=torch.uint8)))
+    assert plan.query == a16

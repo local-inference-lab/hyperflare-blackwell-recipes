@@ -79,10 +79,11 @@
     Verify DirectWeightLoader.load_nvfp4_experts keeps only final scale layouts
     in persistent storage when loading expanded CSF scales.
 
-[ ] Preserve explicit A16 activation arithmetic in SM103 MXFP8 projections.
-    QuantizedProjection does not pass activation_mode to sm103_projection.query_for;
-    PackedProjectionQuery.mode chooses quantized activations from output width.
-    Trace affected recipes and validate on SM103 before changing the shared path.
+[ ] Qualify explicit A16 activation arithmetic in SM103 MXFP8 projections.
+    QuantizedProjection passes activation_mode to sm103_projection.query_for,
+    and CPU query/plan tests cover expansion selection and tuning-key identity.
+    Exercise the expanded BF16 path against quantized and eager references on
+    SM103 across affected recipes and narrow/wide output geometries.
 
 [ ] Resolve CUBLAS_STATUS_ALLOC_FAILED during Kimi K3.1 Pro TP16 DFlash2
     prefill4096 warmup after forward compilation, with concurrency 8,

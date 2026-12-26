@@ -762,6 +762,7 @@ class QuantizedProjection:
 
             query = sm103_projection.query_for(
                 source, weight, output, workspace_form="provided",
+                activation_mode=activation_mode,
                 source_activation=source_activation, compute_sms=compute_sms)
             if native and query.mode != "quantized":
                 raise ValueError(f"{name}: native dense activations are unsupported for this SM103 projection")
