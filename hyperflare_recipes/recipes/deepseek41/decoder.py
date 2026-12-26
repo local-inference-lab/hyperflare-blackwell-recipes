@@ -355,6 +355,42 @@ def _fake_join_a2a_on_stream(source, output, dependencies, dependency, stream_ha
     pass
 
 
+def _run_decoder_a2a_chunk_on_stream(
+    source: torch.Tensor,
+    stream_handle: int,
+    wait_rs_handle: int,
+    signal_stream_handle: int,
+    signal_event_handle: int,
+    lookup_fn,
+) -> None:
+    if not source.is_cuda or stream_handle == 0:
+        lookup_fn()
+        return
+    main = torch.cuda.current_stream(source.device)
+    target = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    target.wait_stream(main)
+    if wait_rs_handle >= 0:
+        owner = collectives._OWNERS.get(int(wait_rs_handle))
+        rt = getattr(owner, "runtime", None)
+        p2p_ev = getattr(rt, "p2p_done_event", None)
+        if p2p_ev is not None:
+            target.wait_event(p2p_ev)
+    with torch.cuda.stream(target):
+        lookup_fn()
+        if signal_stream_handle != 0 and signal_event_handle >= 0:
+            slot = _MLP1_EVENTS.get(int(signal_event_handle))
+            if slot is not None:
+                ev = slot.get()
+            else:
+                key = (int(source.device.index or 0), int(signal_event_handle))
+                ev = _DECODER_AUX_EVENTS.get(key)
+                if ev is None:
+                    ev = torch.cuda.Event()
+                    _DECODER_AUX_EVENTS[key] = ev
+            ev.record(target)
+            torch.cuda.ExternalStream(signal_stream_handle, device=source.device).wait_event(ev)
+
+
 @torch.library.custom_op("flare::engram_lookup_a2a_chunk_on_stream", mutates_args=("out",))
 def _engram_lookup_a2a_chunk_on_stream(
     source: torch.Tensor,
@@ -384,40 +420,18 @@ def _engram_lookup_a2a_chunk_on_stream(
     """Run Engram A2A chunk lookup on ``stream_handle`` optionally anchored on ReduceScatter ``p2p_done_event``."""
     from .engram import _run_lookup_a2a_chunk
 
-    if not source.is_cuda or stream_handle == 0:
-        _run_lookup_a2a_chunk(
+    _run_decoder_a2a_chunk_on_stream(
+        source,
+        stream_handle,
+        wait_rs_handle,
+        signal_stream_handle,
+        signal_event_handle,
+        lambda: _run_lookup_a2a_chunk(
             weight, scales, hashes, count, rank_tensor, out,
             begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
             r0, r1, r2,
-        )
-        return
-    main = torch.cuda.current_stream(source.device)
-    target = torch.cuda.ExternalStream(stream_handle, device=source.device)
-    target.wait_stream(main)
-    if wait_rs_handle >= 0:
-        owner = collectives._OWNERS.get(int(wait_rs_handle))
-        rt = getattr(owner, "runtime", None)
-        p2p_ev = getattr(rt, "p2p_done_event", None)
-        if p2p_ev is not None:
-            target.wait_event(p2p_ev)
-    with torch.cuda.stream(target):
-        _run_lookup_a2a_chunk(
-            weight, scales, hashes, count, rank_tensor, out,
-            begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
-            r0, r1, r2,
-        )
-        if signal_stream_handle != 0 and signal_event_handle >= 0:
-            slot = _MLP1_EVENTS.get(int(signal_event_handle))
-            if slot is not None:
-                ev = slot.get()
-            else:
-                key = (int(source.device.index or 0), int(signal_event_handle))
-                ev = _DECODER_AUX_EVENTS.get(key)
-                if ev is None:
-                    ev = torch.cuda.Event()
-                    _DECODER_AUX_EVENTS[key] = ev
-            ev.record(target)
-            torch.cuda.ExternalStream(signal_stream_handle, device=source.device).wait_event(ev)
+        ),
+    )
 
 
 @_engram_lookup_a2a_chunk_on_stream.register_fake
@@ -425,6 +439,59 @@ def _fake_engram_lookup_a2a_chunk_on_stream(
     source, weight, scales, hashes, count, rank_tensor, out,
     begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
     stream_handle, r0=0, r1=0, r2=0, wait_rs_handle=-1, signal_stream_handle=0, signal_event_handle=-1,
+):
+    pass
+
+
+@torch.library.custom_op("flare::engram_lookup_a2a_chunk_nvfp4_on_stream", mutates_args=("out",))
+def _engram_lookup_a2a_chunk_nvfp4_on_stream(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    hashes: torch.Tensor,
+    count: torch.Tensor,
+    rank_tensor: torch.Tensor,
+    out: torch.Tensor,
+    begin: int,
+    chunk_rows: int,
+    shard_rows: int,
+    half_tokens: int,
+    world: int,
+    local_heads: int,
+    staged_heads: int,
+    table_rows: int,
+    strided_rank: bool,
+    stream_handle: int,
+    global_scale: float,
+    r0: int = 0,
+    r1: int = 0,
+    r2: int = 0,
+    wait_rs_handle: int = -1,
+    signal_stream_handle: int = 0,
+    signal_event_handle: int = -1,
+) -> None:
+    """Run NVFP4 Engram A2A chunk lookup on ``stream_handle`` with ReduceScatter synchronization."""
+    from .engram_nvfp4 import run_lookup_a2a_chunk_nvfp4
+
+    _run_decoder_a2a_chunk_on_stream(
+        source,
+        stream_handle,
+        wait_rs_handle,
+        signal_stream_handle,
+        signal_event_handle,
+        lambda: run_lookup_a2a_chunk_nvfp4(
+            weight, scales, hashes, count, rank_tensor, out,
+            begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows,
+            strided_rank, global_scale, r0, r1, r2,
+        ),
+    )
+
+
+@_engram_lookup_a2a_chunk_nvfp4_on_stream.register_fake
+def _fake_engram_lookup_a2a_chunk_nvfp4_on_stream(
+    source, weight, scales, hashes, count, rank_tensor, out,
+    begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
+    stream_handle, global_scale, r0=0, r1=0, r2=0, wait_rs_handle=-1, signal_stream_handle=0, signal_event_handle=-1,
 ):
     pass
 
@@ -9128,15 +9195,29 @@ class PreparedLayer:
                             if (getattr(eng_obj, "is_asym_row_shard", False) and eng_obj.world_size == 3)
                             else (0, 0, 0)
                         )
-                        _engram_lookup_a2a_chunk_on_stream(
-                            cur_dep, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
-                            eng_src, int(be), chunk_rows, a2a_st, int(eng_obj.half_tokens),
-                            int(eng_obj.world_size), local_heads, staged_heads, int(lookup.table_rows),
-                            strided_rank, stream_handle, asym_r[0], asym_r[1], asym_r[2],
-                            wait_rs_handle if item_idx == 0 else -1,
-                            signal_stream_handle if item_idx == len(items) - 1 else 0,
-                            signal_event_handle if item_idx == len(items) - 1 else -1,
-                        )
+                        from .engram_nvfp4 import PreparedNvfp4EngramLookup
+
+                        if isinstance(lookup, PreparedNvfp4EngramLookup):
+                            _engram_lookup_a2a_chunk_nvfp4_on_stream(
+                                cur_dep, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
+                                eng_src, int(be), chunk_rows, a2a_st, int(eng_obj.half_tokens),
+                                int(eng_obj.world_size), local_heads, staged_heads, int(lookup.table_rows),
+                                strided_rank, stream_handle, float(lookup.global_scale),
+                                asym_r[0], asym_r[1], asym_r[2],
+                                wait_rs_handle if item_idx == 0 else -1,
+                                signal_stream_handle if item_idx == len(items) - 1 else 0,
+                                signal_event_handle if item_idx == len(items) - 1 else -1,
+                            )
+                        else:
+                            _engram_lookup_a2a_chunk_on_stream(
+                                cur_dep, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
+                                eng_src, int(be), chunk_rows, a2a_st, int(eng_obj.half_tokens),
+                                int(eng_obj.world_size), local_heads, staged_heads, int(lookup.table_rows),
+                                strided_rank, stream_handle, asym_r[0], asym_r[1], asym_r[2],
+                                wait_rs_handle if item_idx == 0 else -1,
+                                signal_stream_handle if item_idx == len(items) - 1 else 0,
+                                signal_event_handle if item_idx == len(items) - 1 else -1,
+                            )
                     else:
                         ev_kw = {}
                         if getattr(eng_obj, "_lookup_ready_ev", None) is not None:

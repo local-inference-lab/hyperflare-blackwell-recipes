@@ -2592,6 +2592,17 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     assert len(plan_rs.gpus) == 2
     assert all(gpu.capability == (12, 1) for gpu in plan_rs.gpus)
 
+    # --engram-quantization nvfp4 on mixed SM121 + SM103 must also disqualify SM103 probes and select SM121 GPUs.
+    params_nvfp4 = replace(
+        recipe.RECIPE.parameters,
+        row_shard_prefill=True,
+        max_concurrency=4,
+        engram_quantization="nvfp4",
+    )
+    plan_nvfp4 = planning.plan(recipe.RECIPE, ckpt, mixed_rs, parameters=params_nvfp4, reserve_bytes=4 << 30)
+    assert len(plan_nvfp4.gpus) == 2
+    assert all(gpu.capability == (12, 1) for gpu in plan_nvfp4.gpus)
+
 
     # 3x SM120 at 108 GiB free (0 reserve) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
     # TP2 cannot fit with live state, min KV pages, and configured reserve, so planning.fit must select TP3.

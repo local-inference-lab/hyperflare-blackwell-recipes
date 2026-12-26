@@ -153,12 +153,34 @@ ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
 FORWARD_NAMESPACE_KEYS = ("steering",)
 
 
-def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
+def _dedupe_close_resources(resources) -> tuple[object, ...]:
+    """Deduplicate closeable resources by object identity so unhashable containers remain valid."""
+    deduped = []
+    seen: set[int] = set()
+    for resource in resources:
+        if resource is None:
+            continue
+        ident = id(resource)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        deduped.append(resource)
+    return tuple(deduped)
+
+
+def build_forward_namespace(
+    weights,
+    policy: DeepSeek41TP3Policy | None,
+    *,
+    engram_quantization: str = "fp8",
+) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
+    if engram_quantization != "fp8":
+        ns["engram_quantization"] = engram_quantization
     return ns
 
 
@@ -518,6 +540,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
+
+    @property
+    def engram_quantization(self) -> str:
+        return self.parameters.engram_quantization
 
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
@@ -1613,6 +1639,10 @@ def _bind_reference_draft_heads(model, config):
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     if getattr(config, "dcp_degree", 1) != 1:
         raise ValueError("reference SM103 model does not support DCP")
+    if getattr(config, "engram_quantization", "fp8") != "fp8":
+        raise ValueError(
+            f"SM103 reference DeepSeek V4.1 path does not support engram_quantization={config.engram_quantization!r}"
+        )
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -2764,6 +2794,7 @@ def _allocate_dcp_recon_runtime(
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     dcp_cleanup: list[object] = []
+    tables_cleanup: list[object] = []
     try:
         return _prepare_rank_impl(
             snapshot,
@@ -2773,8 +2804,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             progress=progress,
             core_storage=core_storage,
             _dcp_cleanup=dcp_cleanup,
+            _tables_cleanup=tables_cleanup,
         )
     except BaseException:
+        for table_owner in tables_cleanup:
+            close_fn = getattr(table_owner, "close", None)
+            if callable(close_fn):
+                close_fn()
         if dcp_cleanup:
             devices = getattr(config, "devices", None)
             drain_device = (
@@ -2788,7 +2824,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 
 
 def _prepare_rank_impl(
-    snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
+    snapshot,
+    config,
+    *,
+    rank,
+    group,
+    progress=None,
+    core_storage=None,
+    _dcp_cleanup: list[object],
+    _tables_cleanup: list[object] | None = None,
 ):
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
@@ -2830,6 +2874,11 @@ def _prepare_rank_impl(
         cfg_file = metadata_path / "config.json"
         if cfg_file.is_file():
             is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if config.engram_quantization == "nvfp4" and is_sm103(device):
+        raise ValueError(
+            "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+            "(not the SM103 reference path)"
+        )
     if is_exl3:
         if is_sm103(device):
             raise ValueError(
@@ -2991,6 +3040,23 @@ def _prepare_rank_impl(
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
+    same_host_rank_ids: tuple[int, ...]
+    coord_hosts = getattr(coordinator, "hosts", None) if coordinator is not None else None
+    coord_ranks = getattr(coordinator, "ranks", None) if coordinator is not None else None
+    if coord_hosts and coord_ranks and len(coord_hosts) == len(coord_ranks) and shard.rank in coord_ranks:
+        my_host = coord_hosts[coord_ranks.index(shard.rank)]
+        same_host_rank_ids = tuple(
+            int(r) for r, h in zip(coord_ranks, coord_hosts, strict=True) if h == my_host
+        )
+    elif coordinator is not None and coordinator.spans_hosts:
+        same_host_rank_ids = (shard.rank,)
+    else:
+        same_host_rank_ids = tuple(range(shard.world_size))
+    staging_barrier = (
+        (lambda: coordinator.barrier("engram_nvfp4_staging", coordinator.ranks))
+        if (coordinator is not None and hasattr(coordinator, "barrier"))
+        else None
+    )
     tables = Tables.prepare(
         manifest,
         weights.config,
@@ -3004,7 +3070,12 @@ def _prepare_rank_impl(
         lcm_shards=lcm_shards,
         extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        engram_quantization=config.engram_quantization,
+        same_host_rank_ids=same_host_rank_ids,
+        staging_barrier=staging_barrier,
     )
+    if _tables_cleanup is not None:
+        _tables_cleanup.append(tables)
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
@@ -3297,6 +3368,8 @@ def _prepare_rank_impl(
             readiness_runtime=engram_readiness,
             share_token_map=bool(policy is not None and policy.memory.share_engram_token_map),
         )
+        if _tables_cleanup:
+            _tables_cleanup[-1] = tables
         effective_scale_compression = effective_backbone_scale_compression(
             config.expert_scale_compression,
             offload_enabled=tiered.enabled,
@@ -3319,8 +3392,13 @@ def _prepare_rank_impl(
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
+        if config.engram_quantization != "fp8":
+            identity_payload["engram_quantization"] = config.engram_quantization
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
-        forward_ns = {**tiered.identity_fields(), **build_forward_namespace(weights, policy)}
+        forward_ns = {
+            **tiered.identity_fields(),
+            **build_forward_namespace(weights, policy, engram_quantization=config.engram_quantization),
+        }
         if config.dcp_degree > 1:
             forward_ns["dcp_degree"] = config.dcp_degree
         session = RecordedPreparationSession(
@@ -3954,7 +4032,7 @@ def _prepare_rank_impl(
     except BaseException as exc:
         primary_exc = exc
         _close_failed_preparation(
-            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered,
+            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered, tables=tables,
             repack_tuning_graphs=repack_tuning_graphs, dcp_cleanup=_dcp_cleanup, session=session, stream=stream,
         )
         raise
@@ -4009,7 +4087,8 @@ def _prepare_rank_impl(
         "vocabulary_parallel_sampling": use_vp_sampling,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
-        "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * 264
+        "engram_quantization": config.engram_quantization,
+        "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * tables.row_bytes
                                for ordinal in range(len(tables.sources))),
         "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
@@ -4072,11 +4151,14 @@ def _prepare_rank_impl(
             dcp_subgroup_closer,
             coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
-        close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
-             *(dcp_context.close_resources() if dcp_context is not None else ()),
-             small_peer_slab, dcp_subgroup_closer,
-             getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+        close_resources=_dedupe_close_resources((
+            scoring, sampling_collective, logprob_collective, result_collective, prefill_collective,
+            kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
+            *(dcp_context.close_resources() if dcp_context is not None else ()),
+            small_peer_slab, dcp_subgroup_closer,
+            tables, getattr(weights, "embedding_host_region", None),
+            getattr(weights, "vision_host_region", None), *tiered.close_resources(),
+        )))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
@@ -4085,14 +4167,16 @@ def _prepare_rank_impl(
 
 
 def _close_failed_preparation(
-    graphs, *, device, grammar_delivery, tiered, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
+    graphs, *, device, grammar_delivery, tiered, tables=None, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
 ):
     if repack_tuning_graphs:
         graphs = (*graphs.values(), *(tuner.graph for tuner in repack_tuning_graphs.values()))
     # The outer rank handler may close only the DCP owners left in its list.
     reset_failed_preparation_graphs(
-        graphs, device=device, owners=(grammar_delivery, tiered, session, stream), outer_cleanup=dcp_cleanup,
+        graphs, device=device, owners=(grammar_delivery, tiered, tables, session, stream), outer_cleanup=dcp_cleanup,
     )
     if grammar_delivery is not None:
         grammar_delivery.close()
+    if tables is not None:
+        tables.close()
     tiered.close()

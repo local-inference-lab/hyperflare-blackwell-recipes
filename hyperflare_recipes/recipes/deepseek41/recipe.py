@@ -172,6 +172,18 @@ class DeepSeek41Parameters(RecipeParameters):
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
     )
+    engram_quantization: str = param(
+        "fp8",
+        flag="--engram-quantization",
+        choices=("fp8", "nvfp4"),
+        manifest_key="engram_quantization",
+        dict_key="engram_quantization",
+        scope=ParameterScope.TARGET_WEIGHT,
+        group="advanced options",
+        help="Engram embedding table storage format: fp8 (stock FP8_E4M3_E8M0, 188.8 GiB) or"
+             " nvfp4 (7-point MSE-optimal block-16 NVFP4_E4M3_GLOBAL, 103.0 GiB, -45.4%)",
+        status_label=lambda v: None if v == "fp8" else f"engram {v}",
+    )
     mla_compute_mode: str = param(
         "bf16",
         flag="--mla-compute-mode",
@@ -322,6 +334,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
+        if self.engram_quantization not in ("fp8", "nvfp4"):
+            raise ValueError(
+                f"engram_quantization must be 'fp8' or 'nvfp4', got {self.engram_quantization!r}"
+            )
         validate_dcp_degree(self.dcp_degree, allow_none=True)
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
@@ -508,6 +524,15 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
+        if self.engram_quantization == "nvfp4" and context.gpus:
+            eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+            if not eligible_gpus:
+                raise UsageError(
+                    "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+                    "(not the SM103 reference path)"
+                )
+            if len(eligible_gpus) < len(context.gpus):
+                sizes = tuple(size for size in sizes if size <= len(eligible_gpus))
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
@@ -524,6 +549,28 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.engram_quantization == "nvfp4":
+            # Mirror EXL3 mixed-host handling: allow single-GPU automatic selection probes on
+            # SM103 to be disqualified in adjust_headroom_bytes so mixed hosts pick eligible
+            # SM120/SM121 GPUs, while rejecting explicit/multi-GPU SM103 deployments here and
+            # homogeneous SM103 hosts in filter_world_sizes.
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
+                raise UsageError(
+                    "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+                    "(not the SM103 reference path)"
+                )
+            import inspect
+            from ignition.components.engram import EngramInputs
+
+            params = inspect.signature(EngramInputs.allocate).parameters
+            if not {"heads", "packed_fp4", "scale_bytes"}.issubset(params):
+                raise UsageError(
+                    "--engram-quantization nvfp4 requires ignition EngramInputs.allocate("
+                    "..., heads=, packed_fp4=, scale_bytes=)"
+                )
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
@@ -717,7 +764,7 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
-            _is_exl3_checkpoint(context.checkpoint)
+            (_is_exl3_checkpoint(context.checkpoint) or self.engram_quantization == "nvfp4")
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             # Mark SM103 probes non-fitting during automatic selection on mixed hosts.
@@ -885,6 +932,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        # Omit default fp8 so pre-PR FP8 cores remain compatible with --reuse-weights and combine;
+        # non-default nvfp4 is emitted under TARGET_WEIGHT so --reuse-weights never mixes encodings.
+        entries = [item for item in entries if item[0] != "engram_quantization"]
+        if self.engram_quantization != "fp8":
+            entries.append(("engram_quantization", ParameterScope.TARGET_WEIGHT, self.engram_quantization))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
@@ -945,6 +997,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if is_exl3 and any(gpu.capability == (10, 3) for gpu in plan.gpus):
         raise UsageError(
             "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+        )
+    if plan.parameters.engram_quantization == "nvfp4" and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+        raise UsageError(
+            "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
+            "(not the SM103 reference path)"
         )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
     prep_kwargs = common_preparation_kwargs(

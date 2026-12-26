@@ -1025,6 +1025,7 @@ def _engram_obj_sig(eng) -> tuple:
         bool(getattr(eng, "use_engram_quad_quant", False)),
         bool(getattr(eng, "supports_fused_post_mix_half", False)),
         int(getattr(eng, "proj_stream_k", 1)),
+        type(getattr(eng, "lookup", None)).__name__,
     )
 
 

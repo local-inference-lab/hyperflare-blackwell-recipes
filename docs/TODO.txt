@@ -1112,3 +1112,11 @@
     and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
     sibling multi-rank exported cores pass constrained and unconstrained serving
     parity checks.
+
+- [ ] DeepSeek V4.1 opt-in `--engram-quantization nvfp4` (SM120/SM121): run
+    full-checkpoint live `ignition export --engram-quantization nvfp4` and
+    `flare run` qualification on SM121 (2x GB10 TP=2) and discrete SM120
+    (TP=2/TP=4/DCP) to verify end-to-end core export, reload, and multi-rank TP
+    serving parity on stock Flare. Unit, Triton kernel, `CUDAGraph`, and stock
+    `flare_heliopause.EmbeddingTables` / `GraphExecutor` round-trip checks are
+    verified on SM121.

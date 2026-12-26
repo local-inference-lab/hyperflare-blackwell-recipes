@@ -296,6 +296,7 @@ jobs:
             tests/recipes/test_deepseek41_main_export_fixes.py \
             tests/recipes/test_deepseek41_vram_diet_policy.py \
             tests/recipes/test_deepseek41_prefill_scratch_diet.py \
+            tests/recipes/test_deepseek41_engram_nvfp4.py \
             tests/recipes/test_ergo_sm103.py \
             tests/recipes/test_replicated_kv_contracts.py \
             tests/mistral5/ \
