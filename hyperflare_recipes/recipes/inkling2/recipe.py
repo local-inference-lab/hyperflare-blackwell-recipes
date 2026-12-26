@@ -31,6 +31,14 @@ from .frontend import SAMPLING_DEFAULTS
 # kept inline so recipe declaration import stays free of torch/dflash2_preparation).
 _DFLASH_WEIGHT_BYTES = 989_966_848
 
+# Online MXFP8 weight savings measured on RTX 5090 (Inkling-2-Mini, TP=1):
+# - all: 24 layers x fused QKVGR + o_proj BF16 -> MXFP8 (609,429,504 B / 581.2 MiB)
+# - with-vocabulary-head: all + 201,024 x 2,304 lm_head BF16 -> MXFP8 (1,043,948,032 B / 995.6 MiB)
+MINI_ONLINE_MXFP8_SAVINGS = MappingProxyType({
+    "all": 609_429_504,
+    "with-vocabulary-head": 1_043_948_032,
+})
+
 
 def resolve_speculative_method(speculation) -> str:
     return "dspark" if speculation is None or not speculation.method else speculation.method
@@ -171,6 +179,19 @@ class Inkling2Parameters(RecipeParameters):
                 raise UsageError(f"--row-shard-prefill is not supported for {context.alias}")
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.online_mxfp8.enabled
+            and context.checkpoint is not None
+            and context.checkpoint.alias in ("inkling-2-mini", "tml-d24-varloop-research")
+            and context.world_size is not None
+        ):
+            saving = MINI_ONLINE_MXFP8_SAVINGS.get(self.online_mxfp8.effective_scope, 0)
+            if saving > 0:
+                weights_bytes = max(0, weights_bytes - saving // context.world_size)
+        return weights_bytes
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
