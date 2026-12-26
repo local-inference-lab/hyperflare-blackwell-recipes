@@ -101,7 +101,7 @@ def test_actual_kda_native_prefill_and_decode(world, tokens, decode_capacity, ov
                 mode=mode, session=session, name=f"kda.{mode}", workspace=arena, checkpoint_export=mode == "prefill")
             assert (
                 operators[mode].gate_overlap is not None
-                or operators[mode].side_overlap is not None
+                or (operators[mode].decode_side is not None and operators[mode].decode_side.stream_handle is not None)
             ) is overlap
         for operator in operators.values():
             operator.functional(session=session)

@@ -157,7 +157,7 @@ def test_glm_kda_gate_chain_overlaps_input_projections_or_follows_them(monkeypat
     layer._split_input_proj = False
     layer._split_decode_input_proj = False
     layer.recording = False
-    layer.side_overlap = None
+    layer.decode_side = None
     layer.verification = layer.records = None
     layer.weights = {
         "conv1d.weight": torch.zeros((3 * layer.width, 4), dtype=torch.bfloat16),

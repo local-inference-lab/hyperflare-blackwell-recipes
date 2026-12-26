@@ -254,6 +254,18 @@ def _fake_join_flags(source, dependency, outputs, workspace, flags, stream):
     pass
 
 
+@torch.library.custom_op("flare::join_auxiliary_stream", mutates_args=("outputs",))
+def join_auxiliary_stream(source: torch.Tensor, dependency: torch.Tensor,
+                          outputs: list[torch.Tensor], stream: int) -> None:
+    torch.cuda.current_stream(source.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=source.device))
+
+
+@join_auxiliary_stream.register_fake
+def _fake_join_auxiliary_stream(source, dependency, outputs, stream):
+    pass
+
+
 @torch.library.custom_op("flare::start_encoded_projection", mutates_args=(
     "output", "workspace", "values_base", "row_base", "mma_base"))
 def _start_encoded(source: torch.Tensor, weight_values: torch.Tensor, weight_mma_base: torch.Tensor,

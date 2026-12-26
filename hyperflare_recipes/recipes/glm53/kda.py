@@ -27,6 +27,7 @@ from hyperflare_recipes.components.recurrent import (
     prepare_sequence_binding,
     run_short_conv,
 )
+from .kda_projections import DecodeGates, decode_projection_weights, should_fuse_decode_projections
 from .steering import project_attention_output, steer_attention
 
 # Row-owned contiguous single-segment SP-KDA exchange shapes (BF16 contiguous, 16-byte row aligned).
@@ -219,22 +220,27 @@ class PreparedGlmKDA:
             encoded_o_proj = out_scratch.shared_encoded_o_proj(o_rows)
         write_gated = steering is not None and steering.is_pre_o_proj
         split_input = _has_split_input_proj(weights["input_proj"], self.width, self.heads)
+        fused = None
+        if should_fuse_decode_projections(mode, self.tokens, self.heads, self.device):
+            fused = decode_projection_weights(source, weights, self.heads)
         self._split_input_proj = self.row_shard and split_input
-        self._split_decode_input_proj = not self.row_shard and mode == "decode" and split_input
+        self._split_decode_input_proj = mode == "decode" and (split_input or fused is not None)
         self._split_prefill_input_proj = not self.row_shard and mode == "prefill" and split_input
         self.projections = {}
+        self.decode_side = self.gate_overlap = None
         direct_qkv_out = None
         direct_beta_forget_out = None
-        if self._split_input_proj or self._split_decode_input_proj or self._split_prefill_input_proj:
-            part0, part1 = weights["input_proj"].parts
+        if split_input or fused is not None:
             if self._split_decode_input_proj:
                 qkv_out = direct_qkv_out = torch.empty(
                     (self.tokens, 3 * self.width), dtype=torch.bfloat16, device=self.device
                 )
+                gate_columns = self.heads + (256 if fused is not None else 128)
                 beta_forget_out = direct_beta_forget_out = torch.empty(
-                    (self.tokens, self.heads + 128), dtype=torch.bfloat16, device=self.device
+                    (self.tokens, gate_columns), dtype=torch.bfloat16, device=self.device
                 )
-                forget_proj_source = direct_beta_forget_out[:, self.heads:]
+                if fused is None:
+                    forget_proj_source = direct_beta_forget_out[:, self.heads:]
             elif self._split_prefill_input_proj:
                 flat_proj = proj_scratch.projected_input.view(-1)
                 qkv_numel = self.tokens * 3 * self.width
@@ -251,12 +257,19 @@ class PreparedGlmKDA:
                 qkv_out = proj_scratch.convolved_qkv
                 beta_forget_out = torch.empty((self.tokens, 192), dtype=torch.bfloat16, device=self.device)
                 forget_proj_source = proj_scratch.forget_input
+            part0, side = weights["input_proj"].parts if fused is None else fused
             self.projections["qkv_proj"] = prepare_projection(
                 source, part0, qkv_out,
                 session=session, name=f"{name}.input_proj.part0", workspace=workspace, activation_mode="auto")
-            self.projections["beta_forget_proj"] = prepare_projection(
-                source, part1, beta_forget_out,
-                session=session, name=f"{name}.input_proj.part1", workspace=workspace, activation_mode="auto")
+            if fused is not None:
+                self.decode_side = DecodeGates(
+                    side, (beta_forget_out, proj_scratch.raw_g, proj_scratch.z),
+                    workspace.auxiliary_stream.cuda_stream if workspace.overlap and overlap_gate else None,
+                )
+            else:
+                self.projections["beta_forget_proj"] = prepare_projection(
+                    source, side, beta_forget_out,
+                    session=session, name=f"{name}.input_proj.part1", workspace=workspace, activation_mode="auto")
         else:
             self.projections["input_proj"] = prepare_projection(
                 source, weights["input_proj"], proj_scratch.projected_input,
@@ -264,23 +277,22 @@ class PreparedGlmKDA:
                 # Convolution consumes the projected rows after this staging has been copied out.
                 staging=proj_scratch.convolved_qkv)
             forget_proj_source = proj_scratch.forget_input
-        for key, input, output in (
-            ("f_b_proj", forget_proj_source, proj_scratch.raw_g),
-            ("g_a_proj", source, proj_scratch.gate_input),
-            ("g_b_proj", proj_scratch.gate_input, proj_scratch.z),
-            ("o_proj", out_scratch.gated, out_scratch.output),
-        ):
-            self.projections[key] = prepare_projection(input, weights[key], output,
-                session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto",
-                encoded=encoded_o_proj if key == "o_proj" else None)
-        # The output-gate chain runs beside the input projections; in split decode mode, all four
-        # small BF16 side projections (beta/forget + f_b + g_a + g_b) overlap behind qkv_proj on
-        # the single auxiliary stream so beta/forget and f_b do not sit exposed after qkv_proj.
-        self.gate_overlap = None
-        self.side_overlap = None
-        if workspace.overlap and overlap_gate:
+        if fused is None:
+            for key, input, output in (
+                ("f_b_proj", forget_proj_source, proj_scratch.raw_g),
+                ("g_a_proj", source, proj_scratch.gate_input),
+                ("g_b_proj", proj_scratch.gate_input, proj_scratch.z),
+            ):
+                self.projections[key] = prepare_projection(input, weights[key], output,
+                    session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto")
+        self.projections["o_proj"] = prepare_projection(
+            out_scratch.gated, weights["o_proj"], out_scratch.output,
+            session=session, name=f"{name}.o_proj", workspace=workspace, activation_mode="auto",
+            encoded=encoded_o_proj)
+        # Split decode runs both gate branches beside QKV. Other layouts can overlap only the output gate.
+        if fused is None and workspace.overlap and overlap_gate:
             if self._split_decode_input_proj:
-                self.side_overlap = ConcurrentProjectionChain(
+                self.decode_side = ConcurrentProjectionChain(
                     (
                         self.projections["beta_forget_proj"],
                         self.projections["f_b_proj"],
@@ -492,8 +504,8 @@ class PreparedGlmKDA:
                 warnings.warn(f"KDA fused verify disabled for this layer: {error}", stacklevel=2)
 
     def functional(self, *, session):
-        if self.side_overlap is not None:
-            self.side_overlap.functional(session=session)
+        if self.decode_side is not None:
+            self.decode_side.functional(session=session)
         if self.gate_overlap is not None:
             self.gate_overlap.functional(session=session)
         for key, projection in self.projections.items():
@@ -537,10 +549,10 @@ class PreparedGlmKDA:
             raise ValueError("recording KDA execution requires invocation-local records")
         tokens = source.shape[0]
         device = source.device
-        if self.side_overlap is not None:
-            pending = self.side_overlap.start(source)
+        if self.decode_side is not None:
+            pending = self.decode_side.start(source)
             projected_qkv = self.projections["qkv_proj"](source)
-            beta_forget, raw_g, _, z = self.side_overlap.finish(pending, projected_qkv)
+            beta_forget, raw_g, _, z = self.decode_side.finish(pending, projected_qkv)
             raw_beta = beta_forget[:, :self.heads]
         else:
             pending = None if self.gate_overlap is None else self.gate_overlap.start(source)

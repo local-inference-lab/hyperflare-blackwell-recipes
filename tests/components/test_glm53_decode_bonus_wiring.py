@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for GLM-5.3 KDA four-branch decode overlap."""
+"""Tests for GLM-5.3 KDA decode gate overlap."""
 
 import os
 from types import SimpleNamespace
@@ -118,9 +118,9 @@ def test_glm53_kda_side_overlap_bit_exact_and_trace(tokens):
             workspace=arena_ref,
             overlap_gate=False,
         )
-        assert kda_ov.side_overlap is not None
+        assert kda_ov.decode_side.stream_handle is not None
         assert kda_ov.gate_overlap is None
-        assert kda_ref.side_overlap is None
+        assert kda_ref.decode_side is None or kda_ref.decode_side.stream_handle is None
         kda_ov.functional(session=session)
         kda_ref.functional(session=session)
         arena_ov.finalize()
@@ -136,8 +136,13 @@ def test_glm53_kda_side_overlap_bit_exact_and_trace(tokens):
 
         traced = make_fx(lambda x: kda_ov(x, meta_ov))(source)
         op_names = [str(n.target) for n in traced.graph.nodes if n.op == "call_function"]
-        assert any("start_projection_chain" in name for name in op_names)
-        assert any("join_projection_chain" in name for name in op_names)
+        from hyperflare_recipes.recipes.glm53.kda_projections import should_fuse_decode_projections
+
+        fused_active = should_fuse_decode_projections("decode", tokens, heads, device)
+        start = "start_glm_kda_gates" if fused_active else "start_projection_chain"
+        join = "join_auxiliary_stream" if fused_active else "join_projection_chain"
+        assert any(start in name for name in op_names)
+        assert any(join in name for name in op_names)
 
         # Reset states after trace execution and verify bit-exact parity.
         state_ov.convolution.zero_()
@@ -196,7 +201,7 @@ def test_glm53_kda_side_overlap_partial_live_rows():
             workspace=arena_ref,
             overlap_gate=False,
         )
-        assert kda_ov.side_overlap is not None
+        assert kda_ov.decode_side.stream_handle is not None
         kda_ov.functional(session=session)
         kda_ref.functional(session=session)
         arena_ov.finalize()
@@ -396,3 +401,59 @@ def test_concurrent_projection_chain_sliced_edges_multitoken_cuda():
             (got_gb, ref_gb),
         ):
             assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+
+
+@pytest.mark.parametrize("heads,tokens", [(16, 4), (32, 2)])
+@pytest.mark.parametrize("dense_input", [False, True])
+def test_glm53_kda_fused_vs_unfused_prepared_parity(heads, tokens, dense_input, monkeypatch):
+    _require_cuda()
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("GLM fused KDA gate projections require SM120")
+    import hyperflare_recipes.recipes.glm53.kda as kda_mod
+
+    torch.manual_seed(400 + heads * 13 + tokens + int(dense_input))
+    weights = _make_kda_weights(device, heads=heads)
+    if dense_input:
+        qkv, beta_forget = weights["input_proj"].parts
+        weights = {**weights, "input_proj": torch.cat((qkv, beta_forget), dim=0).contiguous()}
+    source = torch.randn((tokens, 4096), dtype=torch.bfloat16, device=device) * 0.1
+
+    state_f, meta_f = _make_delta_state_and_meta(device, tokens, heads=heads, drafts=max(tokens - 1, 1))
+    state_u, meta_u = _make_delta_state_and_meta(device, tokens, heads=heads, drafts=max(tokens - 1, 1))
+    scratch_f = KDAScratch.allocate(tokens, heads, device)
+    scratch_u = KDAScratch.allocate(tokens, heads, device)
+    arena_f = ScratchArena(device=device, overlap=True)
+    arena_u = ScratchArena(device=device, overlap=True)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        kda_f = PreparedGlmKDA(
+            _dummy_kda_module(), weights, source, scratch_f, state_f, meta_f,
+            mode="decode", session=session, name="kda_fused", workspace=arena_f, overlap_gate=True,
+        )
+        assert isinstance(kda_f.decode_side, kda_mod.DecodeGates)
+        with monkeypatch.context() as mp:
+            mp.setattr(kda_mod, "decode_projection_weights", lambda *args, **kwargs: None)
+            kda_u = PreparedGlmKDA(
+                _dummy_kda_module(), weights, source, scratch_u, state_u, meta_u,
+                mode="decode", session=session, name="kda_unfused", workspace=arena_u, overlap_gate=True,
+            )
+        assert not isinstance(kda_u.decode_side, kda_mod.DecodeGates)
+        kda_f.functional(session=session)
+        kda_u.functional(session=session)
+        arena_f.finalize()
+        arena_f.freeze()
+        arena_u.finalize()
+        arena_u.freeze()
+        session.freeze()
+
+        meta_f.num_seqs.fill_(1)
+        meta_f.num_tokens.fill_(tokens)
+        meta_u.num_seqs.fill_(1)
+        meta_u.num_tokens.fill_(tokens)
+        out_f = kda_f(source, meta_f)
+        out_u = kda_u(source, meta_u)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_f, out_u, atol=2e-2, rtol=2e-2)
+        assert (out_f.float() - out_u.float()).norm() <= 0.015 * max(out_u.float().norm().item(), 1e-6)
+        torch.testing.assert_close(state_f.recurrent, state_u.recurrent, atol=2e-2, rtol=2e-2)
