@@ -69,7 +69,7 @@ def test_recipe_dispatches_the_complete_plan_to_the_rank_group(monkeypatch, remo
 def test_remote_channels_cover_gathers_and_broadcasts_without_pcie(monkeypatch, dspark, world):
     from dataclasses import replace
     from hyperflare_recipes.components.collectives import packed_broadcast_layout
-    from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast, PreparedDraftDistribution
+    from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast
     from hyperflare_recipes.components.speculation import SpeculativeAcceptance
 
     hosts = ("a", "b", "c", "d")[:world]
@@ -85,26 +85,26 @@ def test_remote_channels_cover_gathers_and_broadcasts_without_pcie(monkeypatch, 
         monkeypatch.setattr(bootstrap, name, lambda *args, **kwargs: pytest.fail("host ranks cannot use CUDA IPC"))
     channels = bootstrap._collective_runtimes(config, None, None,
         coordinator=SimpleNamespace(spans_hosts=True), core_storage=storage)
-    assert channels == (runtime, runtime, runtime, runtime if dspark else None)
+    assert channels == (runtime, runtime, runtime)
     (call,) = calls
     assert call["core_storage"] is storage and call["hidden_size"] == 4096
     slots = config.request_capacity
     assert call["pipe_tokens"] == max(config.prefill_chunk_size, config.decode_tokens, slots * config.draft_tokens)
     assert call["max_tokens"] >= config.decode_tokens
-    # BF16 vocabulary partitions for every sampled row.
+    # BF16 vocabulary partitions for every sampled row; Markov logits are local (replicated head).
     vocabulary_rows = max(config.decode_samples, slots * config.draft_tokens)
-    assert call["gather_bytes"] >= vocabulary_rows * (129280 // world) * 2
+    expected_bytes = vocabulary_rows * (129280 // world) * 2
+    assert call["gather_bytes"] >= expected_bytes
     assert call["gather_bytes"] % 16 == 0
     if dspark:
-        # FP32 Markov logits travel as two BF16 columns each; sampling broadcasts share the channel.
-        assert call["gather_bytes"] >= slots * (129280 // world) * 4
         batch = max(config.batch_capacities)
-        for layout in (PreparedDraftDistribution.broadcast_layout(batch),
-                       SpeculativeAcceptance.broadcast_layout(batch, 6),
+        for layout in (SpeculativeAcceptance.broadcast_layout(batch, 6),
                        PreparedDraftBlockBroadcast.broadcast_layout(batch, 5)):
             assert call["gather_bytes"] >= packed_broadcast_layout(layout.values())[1]
+            expected_bytes = max(expected_bytes, (packed_broadcast_layout(layout.values())[1] + 15) // 16 * 16)
+        assert call["gather_bytes"] == expected_bytes
     else:
-        assert call["gather_bytes"] == vocabulary_rows * (129280 // world) * 2
+        assert call["gather_bytes"] == expected_bytes
 
 
 def test_local_channels_are_unchanged(monkeypatch):
@@ -124,12 +124,42 @@ def test_local_channels_are_unchanged(monkeypatch):
     monkeypatch.setattr(bootstrap, "create_roce_runtime",
                         lambda *args, **kwargs: pytest.fail("local ranks share CUDA IPC"))
     ipc = object()
-    collective, prefill, vocabulary, markov = bootstrap._collective_runtimes(config, None, None,
+    collective, prefill, vocabulary = bootstrap._collective_runtimes(config, None, None,
         coordinator=SimpleNamespace(spans_hosts=False), core_storage=SimpleNamespace(peer_storage=ipc))
-    assert len({id(collective), id(prefill), id(vocabulary), id(markov)}) == 4
+    assert len({id(collective), id(prefill), id(vocabulary)}) == 3
     assert reductions[0] == {"max_tokens": config.all_reduce_tokens, "hidden_size": 4096, "ipc": ipc}
     assert config.all_reduce_tokens < 1024
     assert dma_reductions[0] == {"max_tokens": config.prefill_chunk_size, "hidden_size": 4096, "ipc": ipc}
+    assert len(gathers) == 1
     assert gathers[0]["columns"] == 129280
     assert gathers[0]["max_rows"] == max(config.decode_samples, config.request_capacity * config.draft_tokens)
-    assert gathers[1] == {"max_rows": config.request_capacity, "columns": 2 * 129280, "ipc": ipc}
+
+
+def test_remote_channels_skip_block_broadcast_when_draft_tokens_zero(monkeypatch):
+    from dataclasses import replace
+    from hyperflare_recipes.components.collectives import packed_broadcast_layout
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+    spec = replace(recipe.RECIPE.speculation, draft_tokens=0, mtp_only=False, graph_budget=None)
+    config = bootstrap.PreparationConfig(
+        devices=(0, 0),
+        hosts=("a", "b"),
+        parameters=replace(recipe.RECIPE.parameters, max_concurrency=16, speculation=spec),
+    )
+    calls = []
+    monkeypatch.setattr(
+        bootstrap,
+        "create_roce_runtime",
+        lambda group, device, **kwargs: calls.append(kwargs) or object(),
+    )
+    bootstrap._collective_runtimes(
+        config, None, None, coordinator=SimpleNamespace(spans_hosts=True), core_storage=object()
+    )
+    (call,) = calls
+    accept_bytes = (
+        packed_broadcast_layout(
+            SpeculativeAcceptance.broadcast_layout(max(config.batch_capacities), 1).values()
+        )[1]
+        + 15
+    ) // 16 * 16
+    assert call["gather_bytes"] == max(config.decode_samples * (129280 // 2) * 2, accept_bytes)

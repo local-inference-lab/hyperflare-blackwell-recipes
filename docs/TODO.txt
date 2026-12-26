@@ -259,8 +259,17 @@
 
 [ ] Add Nemotron Bolt video preprocessing, timestamps, and frame-feature pruning.
 
-[ ] Measure DeepSeek V4's sharded Markov projection against replicated weights;
-    DeepSeek V4.1 uses replication to remove per-draft vocabulary gathers.
+[ ] Qualify DeepSeek V4's replicated Markov head and block proposal broadcast
+    on live TP2/TP4 hardware with the checkpoint. Replicated markov_head weight
+    loading, removal of the markov_collective IPC channel and per-draft FP32
+    vocabulary AllGathers, and block_proposal_broadcast wiring are implemented
+    with CPU unit checks for weight loading, channel sizing, prepare_rank and
+    and PreparedParallelDraftRound routing. Live TP2/TP4 hardware export and
+    sharded-vs-replicated A/B measurements (target-token correctness, fused
+    full-softmax proposal acceptance rate at default top_p=0.95, NVFP4
+    whole-head scaling behavior, fixed VRAM, and decode latency) have not yet
+    been run on hardware. Close once TP2/TP4 hardware export and speculative
+    decode serving pass correctness, acceptance, and latency qualification.
 
 [ ] Validate embedding readiness timestamps in full Qwen3.8 PLE serving and
     cross-node RoCEnante TP cores for Qwen3.8 and DeepSeek V4.1.

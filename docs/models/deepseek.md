@@ -188,5 +188,17 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   over RoCEnante. At TP2 concurrency 16 with 8,192-token chunks on GB10, fixed
   allocations take 85.3 GiB/rank with 14.4 GiB KV cache at the 4 GiB reserve
   (image requests and four-Spark TP4 are unqualified on GB10).
+- **Speculation (`dspark`):** Replicates the `[129,280, 256]` Markov head on
+  every rank (+31.6 MiB/rank at TP2 / +47.3 MiB/rank at TP4 against GB10
+  fixed-VRAM budgets, eliminating the dedicated Markov vocabulary AllGather IPC
+  channel and per-draft FP32 vocabulary AllGathers) and enables block proposal
+  broadcast with fused full-softmax Markov proposals on supported BF16 batch
+  sizes (`b in {1, 2, 4}` or `b % 8 == 0`) and block-broadcast proposals for
+  `b = 6`, `b = 12`, and `--markov-head-quantization nvfp4`. Existing
+  self-contained cores continue to serve their captured sharded path; a fresh
+  export is required to adopt replicated Markov weights and block proposal
+  broadcast. Live TP2/TP4 hardware qualification (target-token correctness,
+  `top_p=0.95` acceptance rate, NVFP4 whole-head scaling, fixed VRAM, and
+  decode latency) remains open in [docs/TODO.txt](../TODO.txt).
 - **Flags:** `--draft-head-quantization`, `--markov-head-quantization`, and
   `--no-stream-overlap`.

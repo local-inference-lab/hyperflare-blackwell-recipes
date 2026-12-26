@@ -50,7 +50,9 @@ class DSparkWeights:
 
     @classmethod
     def load(cls, loader, *, markov_head_quantization=None):
-        c, shard = loader.config.draft, loader.shard
+        if markov_head_quantization not in (None, "nvfp4"):
+            raise ValueError("DeepSeek V4 Markov head quantization must be omitted or nvfp4")
+        c = loader.config.draft
         last = f"mtp.{c.layers - 1}"
         return cls(
             tuple(loader.load_layer(i, draft=True) for i in range(c.layers)),
@@ -60,9 +62,11 @@ class DSparkWeights:
             loader.load_tensor(last + ".norm.weight"),
             loader.load_head_mix(last + "."),
             loader.load_tensor(last + ".markov_head.markov_w1.weight"),
+            # Replicate the full [129280, 256] Markov head on every rank to eliminate per-draft
+            # FP32 vocabulary AllGathers and unlock fused Markov proposals / block proposal broadcast.
             loader.load_tensor(
-                last + ".markov_head.markov_w2.weight", extent=slice(*shard.partition(129280, alignment=64)),
-                temporary=markov_head_quantization == "nvfp4"
+                last + ".markov_head.markov_w2.weight",
+                temporary=markov_head_quantization == "nvfp4",
             ),
         )
 
@@ -83,6 +87,8 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=True,
              draft_head_quantization=None, markov_head_quantization=None):
+        if markov_head_quantization not in (None, "nvfp4"):
+            raise ValueError("DeepSeek V4 Markov head quantization must be omitted or nvfp4")
         from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
         config = ModelConfig.load(manifest.metadata_path)
         before = allocated_tensor_bytes(device)
