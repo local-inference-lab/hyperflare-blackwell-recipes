@@ -55,6 +55,7 @@ from ignition.preparation.collectives import CollectivePreparation, create_roce_
 from hyperflare_recipes.components.collectives import (
     CaptureCollectives,
     capture_collective_target,
+    release_preparation_session_owners,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
@@ -1331,18 +1332,7 @@ def _admission_host_allocator(policy, host_allocator):
 
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
-    if tight_tp3_resident:
-        clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
-        if callable(clear_tuning_owners):
-            clear_tuning_owners()
-        else:
-            clear_private_tuning_owners = getattr(session, "_clear_tuning_owners", None)
-            if callable(clear_private_tuning_owners):
-                clear_private_tuning_owners()
-    if hasattr(session, "release_example_owners"):
-        session.release_example_owners()
-    if hasattr(session, "reclaim_programs"):
-        session.reclaim_programs()
+    release_preparation_session_owners(session, clear_tuning_owners=tight_tp3_resident)
 
 
 class _ProcessGroupCloser:

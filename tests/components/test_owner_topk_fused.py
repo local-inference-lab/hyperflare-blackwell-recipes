@@ -2262,3 +2262,117 @@ def test_prepared_owner_topk_fused_pickles_and_aot_forward_guards_cuda(tmp_path)
 
 
 
+
+
+def test_owner_topk_fused_cutoff_last_semantics():
+    """Verify cutoff_last=True across underfull, exact, overfull, cutoff ties, and non-finite scores."""
+    rows, owner_rows, world, local_topk, topk = 4, 1, 4, 8, 8
+    width = world * local_topk
+
+    # 1. Overfull with ties at the cutoff threshold (3 keys tied at score 5.0; 2 needed -> cols 6..7)
+    ids = torch.arange(width, dtype=torch.int32).reshape(1, width)
+    scores_list = [1.0] * width
+    # 6 strictly greater keys (scores 10..15)
+    for k_i, col in enumerate((2, 9, 14, 19, 25, 30)):
+        scores_list[col] = 10.0 + float(k_i)
+    # 3 keys tied at cutoff = 5.0 (first 2 by input order: 4, 17; third 28 dropped)
+    for col in (4, 17, 28):
+        scores_list[col] = 5.0
+    scores = torch.tensor([scores_list], dtype=torch.float32)
+    active = torch.tensor([True, False, False, False], dtype=torch.bool)
+    rank = torch.tensor([0], dtype=torch.int64)
+
+    out_def = torch.full((owner_rows, topk), -1, dtype=torch.int32)
+    out_cut = torch.full((owner_rows, topk), -1, dtype=torch.int32)
+    owner_topk_fused(
+        ids, scores, None, active, rank, out_def,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=False,
+    )
+    owner_topk_fused(
+        ids, scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert set(out_cut[0].tolist()) == set(out_def[0].tolist()) == {2, 9, 14, 19, 25, 30, 4, 17}
+    assert out_cut[0, :6].tolist() == [2, 9, 14, 19, 25, 30]
+    assert out_cut[0, 6:].tolist() == [4, 17]
+
+    # 2. Underfull (5 valid entries < topk=8): compacted with -1 tail, identical to default
+    u_ids = torch.full((1, width), -1, dtype=torch.int32)
+    u_scores = torch.full((1, width), float("-inf"), dtype=torch.float32)
+    for col, val in ((1, 100), (8, 101), (16, 102), (24, 103), (25, 104)):
+        u_ids[0, col] = val
+        u_scores[0, col] = float(val)
+    owner_topk_fused(
+        u_ids, u_scores, None, active, rank, out_def,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=False,
+    )
+    owner_topk_fused(
+        u_ids, u_scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert torch.equal(out_cut, out_def)
+    assert out_cut[0].tolist() == [100, 101, 102, 103, 104, -1, -1, -1]
+
+    # 3. Exact (8 valid entries == topk=8) with finite scores
+    e_ids = torch.full((1, width), -1, dtype=torch.int32)
+    e_scores = torch.full((1, width), float("-inf"), dtype=torch.float32)
+    for i, col in enumerate((0, 3, 8, 11, 16, 19, 24, 27)):
+        e_ids[0, col] = 200 + i
+        e_scores[0, col] = 50.0 - float(i)
+    owner_topk_fused(
+        e_ids, e_scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert set(out_cut[0].tolist()) == set(range(200, 208))
+
+    # 4. Non-finite scores (+inf, -inf, NaN): enters radix path and keeps exact same set as default
+    nf_ids = torch.arange(width, dtype=torch.int32).reshape(1, width)
+    nf_scores = torch.linspace(-2.0, 2.0, width, dtype=torch.float32).reshape(1, width)
+    nf_scores[0, 3] = float("inf")
+    nf_scores[0, 7] = float("-inf")
+    nf_scores[0, 12] = float("nan")
+    owner_topk_fused(
+        nf_ids, nf_scores, None, active, rank, out_def,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=False,
+    )
+    owner_topk_fused(
+        nf_ids, nf_scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert set(out_cut[0].tolist()) == set(out_def[0].tolist())
+
+
+def test_prepared_owner_topk_cutoff_last_requires_fused():
+    """PreparedOwnerTopK(cutoff_last=True, fused=False) must fail closed with ValueError."""
+    from types import SimpleNamespace
+
+    local_ids = torch.zeros((4, 8), dtype=torch.int32)
+    local_scores = torch.zeros((4, 8), dtype=torch.float32)
+    active = torch.ones((4,), dtype=torch.bool)
+    rank = torch.zeros((1,), dtype=torch.int64)
+    out = torch.zeros((4, 8), dtype=torch.int32)
+    owner_rt = SimpleNamespace(world_size=4, rank=0)
+    red_rt = SimpleNamespace(world_size=4, rank=0)
+    with pytest.raises(ValueError, match="cutoff_last=True requires fused=True"):
+        PreparedOwnerTopK(
+            local_ids,
+            local_scores,
+            active,
+            rank,
+            out,
+            owner_runtime=owner_rt,
+            reduction_runtime=red_rt,
+            session=None,
+            coordinator=None,
+            name="test.cutoff_last_nonfused",
+            buffers=SharedBuffers({}, torch.device("cpu")),
+            fused=False,
+            cutoff_last=True,
+        )

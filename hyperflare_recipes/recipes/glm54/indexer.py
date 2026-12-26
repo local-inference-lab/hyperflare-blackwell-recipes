@@ -686,7 +686,8 @@ class PreparedGlm54Indexer:
         """Pure-local DCP decode index key write + local top-2048 scoring (0 PCIe)."""
         from .dcp import compute_dcp_local_visible
 
-        assert self._functional and self.dcp is not None and self.mode == "decode"
+        if not self._functional or self.dcp is None or self.mode != "decode":
+            raise RuntimeError("score_local_dcp() requires functional() DCP decode PreparedGlm54Indexer")
         rows = int(source.shape[0])
         device = source.device
         pos_ids = self._position_ids(metadata)
@@ -758,7 +759,8 @@ class PreparedGlm54Indexer:
         """Merge rank-local top-2048 candidates across DCP ranks and filter to local physical slots."""
         from .dcp import dcp_filter_global_topk_op
 
-        assert self.dcp is not None and self.dcp_owner_topk is not None
+        if self.dcp is None or self.dcp_owner_topk is None:
+            raise RuntimeError("merge_dcp() requires DCP decode PreparedGlm54Indexer with dcp_owner_topk")
         rows = int(local_ids.shape[0])
         device = local_ids.device
         active = metadata.positions >= 0

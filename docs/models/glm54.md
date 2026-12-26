@@ -154,8 +154,9 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
 - `--host-embedding`: place BF16 `embed_tokens` in device-visible mapped host
   memory (`-1.77 GiB`/rank VRAM).
 - `--dcp`: enable opt-in `TP=4` interleaved Decode Context Parallelism (`DCP=4`)
-  on single-host PCIe SM120 topologies (rejects non-TP4, multi-host, SM103,
-  SM121, and `--paged-swa`). Scales logical page size from `64` to `256` tokens
+  on single-host PCIe SM120 (`(12, 0)`) topologies (rejects non-TP4, multi-host,
+  any known GPU capability `!= (12, 0)` including SM103, SM110, SM121, or mixed
+  topologies, and `--paged-swa`). Scales logical page size from `64` to `256` tokens
   (`64` local KV/index records per rank, `1,048,576 = 4,096 × 256`), sharding
   full-context KV and index history `4×` across the 4 ranks while preserving
   ring cycle-1 `SWA=128` (`32` owned SWA records per rank) and MTP-5 drafting.
@@ -192,4 +193,4 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
   with and without `--dcp` on 4× SM120, resident TP8 on 8× SM120, resident TP4
   on `>= 128 GiB` GPUs, SM121, and SM103), vision capacities `4096`–`32768` live
   serving, `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving,
-  and `--dcp` on SM103, SM121, multi-host, or non-TP4 topologies.
+  and `--dcp` on any known capability `!= (12, 0)` (SM103, SM110, SM121, mixed), multi-host, or non-TP4 topologies.

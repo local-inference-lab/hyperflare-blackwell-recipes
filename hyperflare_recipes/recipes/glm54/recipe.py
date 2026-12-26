@@ -388,6 +388,14 @@ class Glm54Parameters(RecipeParameters):
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
 
+    def filter_world_sizes(
+        self, sizes: tuple[int, ...], context: ParameterContext
+    ) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(sizes, context)
+        if self.dcp:
+            sizes = tuple(size for size in sizes if size == _DCP_DEGREE)
+        return sizes
+
     def without_speculation(self) -> Glm54Parameters:
         return replace(
             super().without_speculation(),

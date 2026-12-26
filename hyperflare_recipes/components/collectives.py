@@ -3295,3 +3295,23 @@ def capture_collective_target(*collectives):
     if len(unique) == 1:
         return unique[0]
     return CaptureCollectives(*unique)
+
+
+def release_preparation_session_owners(
+    session, *, clear_tuning_owners: bool = True
+) -> None:
+    """Release tuning, example, and compiled-program owners before retiring scratch pools."""
+    if clear_tuning_owners:
+        clear_fn = getattr(session, "clear_tuning_owners", None)
+        if callable(clear_fn):
+            clear_fn()
+        else:
+            clear_private = getattr(session, "_clear_tuning_owners", None)
+            if callable(clear_private):
+                clear_private()
+    release_examples = getattr(session, "release_example_owners", None)
+    if callable(release_examples):
+        release_examples()
+    reclaim_programs = getattr(session, "reclaim_programs", None)
+    if callable(reclaim_programs):
+        reclaim_programs()

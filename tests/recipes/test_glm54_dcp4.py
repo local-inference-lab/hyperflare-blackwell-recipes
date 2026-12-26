@@ -982,7 +982,7 @@ def test_glm54_dcp4_release_declaration_examples(monkeypatch):
     from ignition.preparation.tuning import RecordedPreparationSession
     from torch.multiprocessing.reductions import StorageWeakRef
 
-    from hyperflare_recipes.recipes.glm54.bootstrap import _release_preparation_session_owners
+    from hyperflare_recipes.components.collectives import release_preparation_session_owners as _release_preparation_session_owners
     from hyperflare_recipes.recipes.glm54.dcp import Glm54DcpContext, PreparedGlm54DcpReconstruct
 
     session = object.__new__(RecordedPreparationSession)
@@ -1553,6 +1553,70 @@ def test_glm54_dcp4_owner_topk_cutoff_last_cpu():
     # Exact 16th-highest-scoring (minimum surviving) entry MUST sit at column K-1
     expected_min_id = int(perm[width - topk].item())
     assert int(out_cutoff[0, topk - 1].item()) == expected_min_id
+
+
+
+
+def test_glm54_dcp4_planning_4gpu_and_8gpu_hosts():
+    """R5 Should Fix 2: filter_world_sizes keeps only TP=4 under --dcp across 4x and 8x SM120 hosts."""
+    from dataclasses import replace
+
+    from ignition import planning
+    from ignition.errors import CapacityError
+    from ignition.parameters import ParameterContext
+
+    from hyperflare_recipes.recipes import resolve
+
+    gib = 1024**3
+    sm120_96g = int(95.59 * gib)
+    model = resolve("glm-5.4-nvfp4")
+    dcp_resident = replace(model.recipe.parameters, dcp=True)
+    dcp_offload = replace(
+        model.recipe.parameters,
+        dcp=True,
+        tiered_moe_offload=replace(
+            model.recipe.parameters.tiered_moe_offload, enabled=True
+        ),
+    )
+
+    def _sm120(i: int, free_b: int, total_b: int):
+        return planning.Gpu(i, "RTX PRO 6000 Blackwell", f"GPU-{i:04d}", total_b, free_b, (12, 0))
+
+    ctx_any = ParameterContext(world_size=None, gpus=(), explicit_flags=frozenset({"--dcp"}))
+    assert dcp_resident.filter_world_sizes((4, 8), ctx_any) == (4,)
+    assert model.recipe.parameters.filter_world_sizes((4, 8), ctx_any) == (4, 8)
+
+    # 1. 4x 96 GiB SM120: resident fails with CapacityError (--enable-offload relief); offload fits TP=4!
+    gpus_4x96 = tuple(_sm120(i, sm120_96g, 96 * gib) for i in range(4))
+    fit_4_res = planning.fit(model.recipe, model.checkpoint, gpus_4x96, parameters=dcp_resident, reserve_bytes=0)
+    assert not fit_4_res.fits
+    with pytest.raises(CapacityError) as exc_4:
+        planning.plan(model.recipe, model.checkpoint, gpus_4x96, parameters=dcp_resident, reserve_bytes=0)
+    assert "--enable-offload --offload-only" in str(exc_4.value)
+
+    plan_4_off = planning.plan(model.recipe, model.checkpoint, gpus_4x96, parameters=dcp_offload, reserve_bytes=0)
+    assert plan_4_off.fits
+    assert plan_4_off.world_size == 4
+    assert plan_4_off.page_tokens == 256
+
+    # 2. 4x 180 GiB SM120: resident DCP fits cleanly at TP=4 with 256-token pages!
+    gpus_4x180 = tuple(_sm120(i, 176 * gib, 180 * gib) for i in range(4))
+    plan_4_180 = planning.plan(model.recipe, model.checkpoint, gpus_4x180, parameters=dcp_resident, reserve_bytes=0)
+    assert plan_4_180.fits
+    assert plan_4_180.world_size == 4
+    assert plan_4_180.page_tokens == 256
+
+    # 3. 8x 96 GiB SM120: auto-plan stays on TP=4 (never probes TP=8 into UsageError!),
+    #    surfacing CapacityError with offload guidance when resident, and fitting TP=4 with offload!
+    gpus_8x96 = tuple(_sm120(i, sm120_96g, 96 * gib) for i in range(8))
+    with pytest.raises(CapacityError) as exc_8:
+        planning.plan(model.recipe, model.checkpoint, gpus_8x96, parameters=dcp_resident, reserve_bytes=0)
+    assert "--enable-offload --offload-only" in str(exc_8.value)
+
+    plan_8_off = planning.plan(model.recipe, model.checkpoint, gpus_8x96, parameters=dcp_offload, reserve_bytes=0)
+    assert plan_8_off.fits
+    assert plan_8_off.world_size == 4
+    assert plan_8_off.page_tokens == 256
 
 
 def _dcp4_4gpu_worker() -> None:

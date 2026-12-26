@@ -777,6 +777,8 @@ class PreparedOwnerTopK:
                 if _is_concrete_tensor(output) and (int(output.data_ptr()) % 16) != 0:
                     raise ValueError("CUDA fused PreparedOwnerTopK requires 16-byte-aligned output pointer")
         self._cutoff_last = bool(cutoff_last)
+        if self._cutoff_last and not self.use_fused:
+            raise ValueError("cutoff_last=True requires fused=True")
         self._has_counts = local_counts is not None
         self._encode_bf16 = not use_allgather
         self._compiled_fused = None

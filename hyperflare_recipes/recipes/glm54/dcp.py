@@ -62,7 +62,6 @@ from .indexer import INDEX_TOPK
 DCP_PAGE_TOKENS = PAGE_RECORDS * DCP_DEGREE  # 256
 DCP_SWA_EXTRA_WIDTH = LOOP_SWA_WINDOW // DCP_DEGREE  # 32
 _INDEX_DATA_BYTES = 128
-_INDEX_SCALE_BYTES = 4
 _INDEX_PAGE_DATA_BYTES = PAGE_RECORDS * _INDEX_DATA_BYTES  # 8,192
 _INDEX_PAGE_BYTES = PAGE_RECORDS * INDEX_RECORD_BYTES  # 8,448
 
@@ -580,45 +579,58 @@ def _dcp_filter_global_topk_fake(
     return None
 
 
-_REPACK_MAX_CTAS = 256
+_REPACK_MAX_CTAS = 4096
+_INDEX_DATA_WORDS = _INDEX_DATA_BYTES // 4  # 32 int32 words per 128B key
+_INDEX_PAGE_DATA_WORDS = _INDEX_PAGE_DATA_BYTES // 4  # 2,048 int32 words
+_INDEX_PAGE_WORDS = _INDEX_PAGE_BYTES // 4  # 2,112 int32 words
 
 
 @triton.jit(
-    do_not_specialize_on_alignment=["raw_ptr", "dst_ptr", "end_sp_ptr"]
+    do_not_specialize_on_alignment=["raw_i32_ptr", "dst_i32_ptr", "end_sp_ptr"]
 )
 def _repack_dcp_index_pages_kernel(
-    raw_ptr,
-    dst_ptr,
+    raw_i32_ptr,
+    dst_i32_ptr,
     end_sp_ptr,
     dcp_size: tl.constexpr,
     page_records: tl.constexpr,
-    data_bytes: tl.constexpr,
-    scale_bytes: tl.constexpr,
-    page_data_bytes: tl.constexpr,
-    page_bytes: tl.constexpr,
+    data_words: tl.constexpr,
+    page_data_words: tl.constexpr,
+    page_words: tl.constexpr,
+    recs_per_rank: tl.constexpr,
 ):
-    """Interleave rank-major planar FP8 index pages ``[sp*D+r, 8448]`` into global planar pages."""
+    """Vectorized int32 repack of rank-major planar FP8 index pages into global planar pages.
+
+    Each output global page ``(sp, gp)`` receives ``recs_per_rank = page_records // dcp_size``
+    (16) contiguous 128-byte keys (512 int32 words = 2 KiB) and 16 contiguous FP32 scales from
+    each rank ``r`` in ``0..dcp_size-1``, writing them interleaved at ``j * dcp_size + r``.
+    """
     end_sp = tl.load(end_sp_ptr).to(tl.int64)
+    total_pages = end_sp * dcp_size
     pid = tl.program_id(0).to(tl.int64)
-    if pid >= end_sp:
+    if pid >= total_pages:
         return
     stride = tl.num_programs(0).to(tl.int64)
-    byte_offs = tl.arange(0, data_bytes).to(tl.int64)
-    scale_offs = tl.arange(0, scale_bytes).to(tl.int64)
-    sp = pid
-    while sp < end_sp:
+    j_offs = tl.arange(0, recs_per_rank).to(tl.int64)
+    w_offs = tl.arange(0, data_words).to(tl.int64)
+    out_idx = pid
+    while out_idx < total_pages:
+        sp = out_idx // dcp_size
+        gp = out_idx - sp * dcp_size
+        dst_base = dst_i32_ptr + out_idx * page_words
+        src_rec_base = gp * recs_per_rank
         for r in tl.static_range(dcp_size):
-            raw_page = raw_ptr + (sp * dcp_size + r) * page_bytes
-            for k in range(page_records):
-                g_tok = k * dcp_size + r
-                g_page = sp * dcp_size + (g_tok // page_records)
-                g_off = g_tok % page_records
-                dst_page = dst_ptr + g_page * page_bytes
-                data_vals = tl.load(raw_page + k * data_bytes + byte_offs)
-                tl.store(dst_page + g_off * data_bytes + byte_offs, data_vals)
-                sc = tl.load(raw_page + page_data_bytes + k * scale_bytes + scale_offs)
-                tl.store(dst_page + page_data_bytes + g_off * scale_bytes + scale_offs, sc)
-        sp += stride
+            raw_base = raw_i32_ptr + (sp * dcp_size + r) * page_words
+            k_vals = tl.load(
+                raw_base + (src_rec_base + j_offs[:, None]) * data_words + w_offs[None, :]
+            )
+            tl.store(
+                dst_base + (j_offs[:, None] * dcp_size + r) * data_words + w_offs[None, :],
+                k_vals,
+            )
+            s_vals = tl.load(raw_base + page_data_words + src_rec_base + j_offs)
+            tl.store(dst_base + page_data_words + j_offs * dcp_size + r, s_vals)
+        out_idx += stride
 
 
 @torch.library.custom_op(
@@ -634,18 +646,24 @@ def _repack_dcp_index_pages_op(
 ) -> None:
     if max_superpages <= 0:
         return
-    grid_ctas = min(int(max_superpages), _REPACK_MAX_CTAS)
+    dcp_i = int(dcp_size)
+    if PAGE_RECORDS % dcp_i != 0:
+        raise ValueError(f"PAGE_RECORDS={PAGE_RECORDS} must be divisible by dcp_size={dcp_i}")
+    grid_ctas = min(int(max_superpages) * dcp_i, _REPACK_MAX_CTAS)
+    raw_i32 = raw.view(torch.int32)
+    dst_i32 = dst.view(torch.int32)
     with torch.cuda.device(raw.device):
         _repack_dcp_index_pages_kernel[(grid_ctas,)](
-            raw,
-            dst,
+            raw_i32,
+            dst_i32,
             end_sp,
-            dcp_size=int(dcp_size),
+            dcp_size=dcp_i,
             page_records=PAGE_RECORDS,
-            data_bytes=_INDEX_DATA_BYTES,
-            scale_bytes=_INDEX_SCALE_BYTES,
-            page_data_bytes=_INDEX_PAGE_DATA_BYTES,
-            page_bytes=_INDEX_PAGE_BYTES,
+            data_words=_INDEX_DATA_WORDS,
+            page_data_words=_INDEX_PAGE_DATA_WORDS,
+            page_words=_INDEX_PAGE_WORDS,
+            recs_per_rank=PAGE_RECORDS // dcp_i,
+            num_warps=4,
         )
 
 
@@ -1211,14 +1229,15 @@ def warmup_dcp_kernels(
         _init_triton_handles(
             warmup_triton(
                 _repack_dcp_index_pages_kernel,
-                (raw_idx, dst_idx, end_sp),
+                (raw_idx.view(torch.int32), dst_idx.view(torch.int32), end_sp),
                 (1,),
                 dcp_size=int(dcp_size),
                 page_records=PAGE_RECORDS,
-                data_bytes=_INDEX_DATA_BYTES,
-                scale_bytes=_INDEX_SCALE_BYTES,
-                page_data_bytes=_INDEX_PAGE_DATA_BYTES,
-                page_bytes=_INDEX_PAGE_BYTES,
+                data_words=_INDEX_DATA_WORDS,
+                page_data_words=_INDEX_PAGE_DATA_WORDS,
+                page_words=_INDEX_PAGE_WORDS,
+                recs_per_rank=PAGE_RECORDS // int(dcp_size),
+                num_warps=4,
             )
         )
 
