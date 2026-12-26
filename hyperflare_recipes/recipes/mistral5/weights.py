@@ -464,9 +464,9 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
-        if lm_head_quantization not in (None, "bf12"):
+        if lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
             raise ValueError(
-                f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
+                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {lm_head_quantization!r}"
             )
         if expert_scale_compression not in (None, "csf"):
             raise ValueError(
@@ -498,9 +498,7 @@ class Mistral5Weights:
             with transient_storage_context(core_storage):
                 embedding = loader.load_embeddings()
                 readout_logit, norm = loader.load_readout()
-                if lm_head_quantization == "bf12":
-                    from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
-
+                if lm_head_quantization in ("bf12", "mxfp8", "nvfp4"):
                     raw_lm_head = loader.load_lm_head(temporary=True)
                     if load_mtp and draft_head_quantization is not None:
                         mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
@@ -510,13 +508,22 @@ class Mistral5Weights:
                             norm_weight=mtp_norm,
                         )
                         del mtp_norm
-                    lm_head: torch.Tensor | object = pack_bf12_csr_head(
-                        raw_lm_head, group=group if shard.world_size > 1 else None
-                    )
+                    if lm_head_quantization == "bf12":
+                        from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                        lm_head: torch.Tensor | object = pack_bf12_csr_head(
+                            raw_lm_head, group=group if shard.world_size > 1 else None
+                        )
+                    else:
+                        lm_head = _quantize_draft_head(
+                            raw_lm_head,
+                            lm_head_quantization,
+                            norm_weight=norm,
+                        )
                     del raw_lm_head
                 else:
                     lm_head = loader.load_lm_head()
-            if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
+            if lm_head_quantization in ("bf12", "mxfp8", "nvfp4") and torch.device(device).type == "cuda":
                 gc.collect()
                 torch.cuda.empty_cache()
             # Group 4 MoE blocks per transient scope to bound repacking scratch without per-block MemPool churn.

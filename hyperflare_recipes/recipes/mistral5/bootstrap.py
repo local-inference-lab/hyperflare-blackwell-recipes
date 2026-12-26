@@ -556,6 +556,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.lm_head_quantization.lm_head_quantization
 
     @property
+    def dual_nvfp4_decode(self) -> bool:
+        return bool(self.parameters.dual_nvfp4_decode)
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -667,9 +671,9 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
             )
-        if self.lm_head_quantization not in (None, "bf12"):
+        if self.lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
             raise ValueError(
-                f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
+                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {self.lm_head_quantization!r}"
             )
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError(
@@ -2824,6 +2828,9 @@ def _preparation_identities(
     if config.lm_head_quantization is not None:
         tuning_payload["lm_head_quantization"] = config.lm_head_quantization
         forward_namespace["lm_head_quantization"] = config.lm_head_quantization
+    if config.dual_nvfp4_decode:
+        tuning_payload["dual_nvfp4_decode"] = True
+        forward_namespace["dual_nvfp4_decode"] = True
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -3056,6 +3063,7 @@ def prepare_rank(
         release_unused()
         torch.cuda.empty_cache()
 
+        decode_weights = _nvfp4_decode_weights(weights) if config.dual_nvfp4_decode else weights
         return _prepare_rank_body(
             snapshot,
             config,
@@ -3072,6 +3080,7 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            decode_weights=decode_weights,
         )
     except BaseException:
         cleanup.close()
@@ -3115,6 +3124,53 @@ class _RankCleanup:
             self.tiered.close()
 
 
+def _nvfp4_decode_weights(weights: Mistral5Weights) -> Mistral5Weights:
+    """Copy block-level MXFP8 projections to NVFP4 for decode and speculative verify only.
+
+    Prefill decoders retain the original MXFP8 weights and scratch sizing.
+    """
+    import dataclasses
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+    from .mlp import UngatedMLPWeights
+    from .weights import GDPWeights, LatentMoEWeights, SparseMQAWeights
+
+    converted: dict[int, object] = {}
+
+    def conv(weight):
+        if not isinstance(weight, MXFP8LinearWeight):
+            return weight
+        key = id(weight)
+        if key not in converted:
+            converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
+        return converted[key]
+
+    def conv_mlp(mlp):
+        if not isinstance(mlp, UngatedMLPWeights):
+            return mlp
+        return dataclasses.replace(mlp, w1=conv(mlp.w1), w2=conv(mlp.w2))
+
+    blocks = []
+    for block in weights.blocks:
+        mixer = block.mixer
+        if isinstance(mixer, GDPWeights):
+            mixer = dataclasses.replace(mixer, wqkv_gate=conv(mixer.wqkv_gate), wo=conv(mixer.wo))
+        elif isinstance(mixer, SparseMQAWeights):
+            indexer = mixer.indexer
+            if indexer is not None:
+                indexer = dataclasses.replace(indexer, wq_b=conv(indexer.wq_b))
+            mixer = dataclasses.replace(
+                mixer, qkv_proj=conv(mixer.qkv_proj), wo=conv(mixer.wo), indexer=indexer
+            )
+        ffn = block.ffn
+        if isinstance(ffn, UngatedMLPWeights):
+            ffn = conv_mlp(ffn)
+        elif isinstance(ffn, LatentMoEWeights):
+            ffn = dataclasses.replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
+        blocks.append(dataclasses.replace(block, mixer=mixer, ffn=ffn))
+    return dataclasses.replace(weights, blocks=tuple(blocks))
+
+
 def _prepare_rank_body(
     snapshot: Path,
     config: PreparationConfig,
@@ -3132,7 +3188,10 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    decode_weights: Mistral5Weights | None = None,
 ) -> PreparedModel:
+    if decode_weights is None:
+        decode_weights = weights
     with phase(progress, "Allocate model state and collectives"):
         has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
         if has_global_kv_tap:
@@ -3370,7 +3429,7 @@ def _prepare_rank_body(
                 max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
             )
             spec_ctx = _SpeculativeContext(
-                weights,
+                decode_weights,
                 pool,
                 requests,
                 inputs,
@@ -3781,7 +3840,7 @@ def _prepare_rank_body(
                         steering=has_steering,
                     )
                     decoder = PreparedMistral5Decoder(
-                        weights,
+                        decode_weights,
                         pool,
                         meta,
                         mode="decode",

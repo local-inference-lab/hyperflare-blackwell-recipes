@@ -597,11 +597,11 @@ class LMHeadQuantizationParameters(ParameterGroup):
     lm_head_quantization: str | None = param(
         None,
         flag="--lm-head-quantization",
-        choices=("bf12",),
+        choices=("bf12", "mxfp8", "nvfp4"),
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
-        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
+        help="pack target lm_head as bit-exact BF12 + CSR (SM120/SM121), MXFP8 (~50% bandwidth),"
+        " or NVFP4 (~25% bandwidth, higher KLD); reduces bandwidth-bound vocabulary projection",
         status_label=lambda v: f"lm_head {v}" if v else None,
     )
 
@@ -630,6 +630,17 @@ class Mistral5Parameters(RecipeParameters):
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
+    dual_nvfp4_decode: bool = param(
+        False,
+        flag="--dual-nvfp4-decode",
+        group="advanced options",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help=(
+            "keep MXFP8 dense projections for prefill while also storing NVFP4 copies for"
+            " decode and speculative verification; halves dense decode bandwidth (~+0.74 GiB/rank on Nano)"
+        ),
+        status_label=lambda v: "dual NVFP4 decode" if v else None,
+    )
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     steering_sidecar: str | None = param(
         None,
@@ -779,8 +790,13 @@ class Mistral5Parameters(RecipeParameters):
                 qkv_gate_rows=qkv_gate_rows,
                 out_cols=out_cols,
             )
-        if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
+        lm_fmt = self.lm_head_quantization.lm_head_quantization
+        if lm_fmt == "bf12" and context.world_size is not None:
             weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
+        elif lm_fmt in ("mxfp8", "nvfp4") and context.world_size is not None:
+            bf16_head = (262144 * hidden_size * 2) // max(1, context.world_size)
+            quant_head = _draft_head_bytes(lm_fmt, context.world_size, hidden_size=hidden_size)
+            weights_bytes = max(0, weights_bytes - max(0, bf16_head - quant_head))
         if self.uses_low_vram_host_mapped_weights(context):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)

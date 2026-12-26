@@ -1323,7 +1323,8 @@ class PreparedGDP:
                 )
 
         self.o_norm_weight = weights.o_norm.view(self.local_heads, self.v_head_dim)
-        wo_is_quantized = not isinstance(weights.wo, torch.Tensor)
+        from b12x.gemm.blockscaled import MXFP8LinearWeight
+        wo_is_quantized = isinstance(weights.wo, MXFP8LinearWeight)
         use_gated_mx = (
             wo_is_quantized
             and scratch.gated_mx is not None

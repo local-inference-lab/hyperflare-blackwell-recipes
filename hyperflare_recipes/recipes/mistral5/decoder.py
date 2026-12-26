@@ -633,7 +633,9 @@ def decoder_needs_tiered_prefill_acc(
 
 
 def _is_mxfp8_weight(weight) -> bool:
-    return not isinstance(weight, torch.Tensor)
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(weight, MXFP8LinearWeight)
 
 
 def _steer_residual_update(
