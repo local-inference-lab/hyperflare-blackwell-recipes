@@ -1030,6 +1030,8 @@ def test_mtp_lane_tiled_prefill_allocates_and_passes_tiered_prefill_acc_cpu(monk
             attention=SimpleNamespace(
                 local_q_heads=local_q_heads,
                 q_size=q_size,
+                kv_size=head_dim,
+                qkv_proj=None,
                 wo=torch.zeros((dim, q_size), dtype=torch.bfloat16),
                 indexer=SimpleNamespace(
                     wq_b=torch.zeros((dsa_cfg.n_heads * dsa_cfg.head_dim, dim), dtype=torch.bfloat16),
