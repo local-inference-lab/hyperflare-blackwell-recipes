@@ -189,6 +189,7 @@ class ModelConfig:
     quantization: dict
     draft: object = None
     vision: dict | None = None
+    kv_cache_dtype: str = "fp8"
 
     @classmethod
     def from_dict(cls, raw, *, vision=False):

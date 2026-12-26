@@ -3,7 +3,10 @@
 
 """Dense Qwen text and image inputs, recurrent continuations, and paged attention storage."""
 
+from functools import partial
+
 from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from hyperflare_recipes.recipes.qwen38.contract import PATCH_CAPACITIES, VISION, frontend
@@ -11,11 +14,16 @@ from hyperflare_recipes.recipes.qwen38.contract import PATCH_CAPACITIES, VISION,
 from .config import PAGE_TOKENS
 
 
-def checkpoint_encoding(name, dtype, shape):
+def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype="fp8"):
     """Lossless KV codec encoding for one contiguous Qwen3.8 Dense checkpoint field."""
+    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
     base = name.removeprefix("cache.")
-    if str(dtype) == "torch.uint8" and base.endswith((".key", ".value")) and tuple(shape) == (PAGE_TOKENS * 512,):
-        return c.CodecEncoding.FP8_PAGE_512
+    if str(dtype) == "torch.uint8":
+        # Four packed 256-channel heads have the same byte width as FP8_PAGE_512.
+        if kv_cache_dtype == "nvfp4" and base.startswith("layer"):
+            return c.CodecEncoding.BYTES
+        if base.endswith((".key", ".value")) and tuple(shape) == (PAGE_TOKENS * 512,):
+            return c.CodecEncoding.FP8_PAGE_512
     return c.default_field_encoding(name, dtype, shape)
 
 
@@ -48,9 +56,10 @@ def prepare(signatures, buffers, pool, *, vocabulary, image_slots=0):
                    and not any(value["source"] == p.PROMPT_POSITION for value in graph["inputs"])]
         if missing:
             raise ValueError("three-axis prefill graphs must bind prompt positions: " + ", ".join(missing))
+    encoding = partial(checkpoint_encoding, kv_cache_dtype=getattr(pool, "kv_cache_dtype", "fp8"))
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
-        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0),
                  *regions],
         graphs=graphs,

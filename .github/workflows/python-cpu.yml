@@ -329,6 +329,7 @@ jobs:
             tests/recipes/nemotron_h/test_litetree_contracts.py \
             tests/recipes/nemotron_h/test_overlap_tuning.py \
             tests/recipes/test_kimi3_preparation.py \
+            tests/recipes/test_qwen38_dense_nvfp4.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py \

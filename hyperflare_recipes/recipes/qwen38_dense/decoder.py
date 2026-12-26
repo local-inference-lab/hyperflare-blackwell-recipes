@@ -20,11 +20,11 @@ from hyperflare_recipes.components.gated_delta import GDNScratch, PreparedGDN
 from hyperflare_recipes.components.head_gate import PreparedHeadGate
 from hyperflare_recipes.components.linear import QuantizedProjection, prepare_projection
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_batch import rotary_offset_region, rotary_positions
 from hyperflare_recipes.components.recurrent import DeltaMetadata, _commit_convolution
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
-from hyperflare_recipes.components.head_norm_rope import qk_head_norm_rope_kv_write
+from hyperflare_recipes.components.head_norm_rope import head_norm_rope, qk_head_norm_rope_kv_write
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.quantization import linear_format
@@ -211,8 +211,8 @@ class RecurrentAttention(torch.nn.Module):
         return self.operation(hidden_states, records=records, metadata=metadata, partitions=partitions)
 
 
-def _attention_query_dtype(source, metadata, mode, head_dim):
-    if (mode == "prefill" and source.shape[0] >= 128 and head_dim == 256
+def _attention_query_dtype(source, metadata, mode, head_dim, kv_cache_dtype="fp8"):
+    if (kv_cache_dtype != "nvfp4" and mode == "prefill" and source.shape[0] >= 128 and head_dim == 256
             and metadata.page_table.shape[0] == 1
             and torch.cuda.get_device_capability(source.device) in ((12, 0), (12, 1))):
         return torch.float8_e4m3fn
@@ -251,6 +251,8 @@ class FullAttention(torch.nn.Module):
         def empty(field, width, dtype=torch.bfloat16):
             if field not in buffers:
                 buffers[field] = torch.zeros((tokens, width), dtype=dtype, device=device)
+            elif buffers[field].dtype != dtype:
+                raise ValueError(f"shared attention buffer {field!r} has dtype {buffers[field].dtype}, expected {dtype}")
             return buffers[field][:tokens]
 
         prefix = f"layers.{layer}.self_attn."
@@ -275,7 +277,8 @@ class FullAttention(torch.nn.Module):
                 inputs = (("k_proj", source, key), ("v_proj", source, value))
             if not self.cache_only:
                 inputs = (("q_proj", source, qg), *inputs)
-        query_dtype = _attention_query_dtype(source, metadata, mode, self.dim)
+        nvfp4 = config.kv_cache_dtype == "nvfp4"
+        query_dtype = _attention_query_dtype(source, metadata, mode, self.dim, config.kv_cache_dtype)
         self.query_dtype = query_dtype
         def projection(field, inputs, output):
             weight = weights.projections[prefix + field]
@@ -285,16 +288,30 @@ class FullAttention(torch.nn.Module):
             return prepare_projection(inputs, weight, output, session=session, name=name + "." + field,
                                       workspace=workspace).functional(session=session)
 
-        key_cache, value_cache = pool.attention(layer, config)
-        if (key_cache.ndim != 4 or value_cache.shape != key_cache.shape
-                or value_cache.stride() != key_cache.stride()
-                or value_cache.dtype != key_cache.dtype
-                or key_cache.shape[1] != PAGE_TOKENS
-                or key_cache.shape[2:] != (self.kv_heads, self.dim)
-                or key_cache.stride(3) != 1
-                or key_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)):
-            raise ValueError("FullAttention requires matching 4D [pages, PAGE_TOKENS, kv_heads, head_dim] FP8/BF16 KV caches")
-        self.key_cache, self.value_cache = key_cache, value_cache
+        self.writer = None
+        k_scales = v_scales = None
+        if nvfp4:
+            if not self._qk_norm_zero_centered:
+                raise ValueError("Qwen dense NVFP4 writes require zero-centered Qwen3_5RMSNorm")
+            key_cache, k_scales, value_cache, v_scales = pool.attention(layer, config)
+            if "kv_slots" not in buffers:
+                buffers["kv_slots"] = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+            self.writer = PreparedPagedKVWriter(
+                key.view(tokens, self.kv_heads, self.dim), value.view(tokens, self.kv_heads, self.dim),
+                key_cache, value_cache, buffers["kv_slots"], k_scales=k_scales, v_scales=v_scales,
+                session=session, name=name + ".cache_write", caller_owned_placeholders=True,
+            ).functional()
+        else:
+            key_cache, value_cache = pool.attention(layer, config)
+            if (key_cache.ndim != 4 or value_cache.shape != key_cache.shape
+                    or value_cache.stride() != key_cache.stride()
+                    or value_cache.dtype != key_cache.dtype
+                    or key_cache.shape[1] != PAGE_TOKENS
+                    or key_cache.shape[2:] != (self.kv_heads, self.dim)
+                    or key_cache.stride(3) != 1
+                    or key_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)):
+                raise ValueError("FullAttention requires matching 4D [pages, PAGE_TOKENS, kv_heads, head_dim] FP8/BF16 KV caches")
+            self.key_cache, self.value_cache = key_cache, value_cache
 
         if self.cache_only:
             self.input_projections = tuple(field for field, _, _ in inputs)
@@ -318,7 +335,8 @@ class FullAttention(torch.nn.Module):
         self.lengths = torch.zeros_like(metadata.lengths)
         self.attention = PreparedPagedAttention(q, key_cache, value_cache, metadata.page_table,
             self.lengths, metadata.query_start_loc, attended.view(tokens, self.heads, self.dim),
-            output_gate=gate if mode == "prefill" else None,
+            k_scales=k_scales, v_scales=v_scales,
+            output_gate=gate if mode == "prefill" and not nvfp4 else None,
             tuning_page_count=int(pool.memory_capacity[1].item()),
             mode=mode, width=metadata.max_query_tokens if mode == "verify" else 1,
             session=session, workspace=workspace, name=name + ".attention", caller_owned_placeholders=True)
@@ -328,7 +346,7 @@ class FullAttention(torch.nn.Module):
                                                     page_table=None, cu_seqlens_q=None)
         self.lengths = None
         self.output_gate = None
-        if mode != "prefill":
+        if nvfp4 or mode != "prefill":
             values = (attended.view(tokens, self.heads * self.dim, 1) if packed
                       else attended.view(tokens * self.heads, self.dim, 1))
             gates = (gate.view(tokens, self.heads * self.dim) if packed
@@ -355,39 +373,24 @@ class FullAttention(torch.nn.Module):
             page = m.token_page_table.gather(1, (m.positions.clamp(min=0) // PAGE_TOKENS)[:, None]).squeeze(1)
             slots = torch.where(m.positions >= 0, page.long() * PAGE_TOKENS + m.positions % PAGE_TOKENS, -1)
         cosine, sine = position_embeddings
-        if self.cache_only:
+        key, value = key.view(tokens, kv_heads, dim), value.view(tokens, kv_heads, dim)
+        q = None if self.cache_only else torch.empty((tokens, heads, dim), dtype=self.query_dtype, device=hidden_states.device)
+        if self.writer is not None:
+            # The fused FP8 append cannot write block scales. Rotate before quantizing K, never V.
+            rotated = torch.empty((tokens, kv_heads, dim), dtype=key.dtype, device=key.device)
+            head_norm_rope(key, self.canonical.k_norm.weight, cosine, sine, rotated, eps=self.canonical.k_norm.eps)
+            self.writer(rotated, value, slots)
+            if not self.cache_only:
+                head_norm_rope(query, self.canonical.q_norm.weight, cosine, sine, q, eps=self.canonical.q_norm.eps)
+        else:
             qk_head_norm_rope_kv_write(
-                None,
-                key.view(tokens, kv_heads, dim),
-                value.view(tokens, kv_heads, dim),
-                None,
-                self.canonical.k_norm.weight,
-                cosine,
-                sine,
-                slots,
-                None,
-                self.key_cache,
-                self.value_cache,
-                eps=self.canonical.k_norm.eps,
-                zero_centered=self._qk_norm_zero_centered,
+                None if self.cache_only else query, key, value,
+                None if self.cache_only else self.canonical.q_norm.weight,
+                self.canonical.k_norm.weight, cosine, sine, slots, q, self.key_cache, self.value_cache,
+                eps=self.canonical.k_norm.eps, zero_centered=self._qk_norm_zero_centered,
             )
+        if self.cache_only:
             return None, None, None
-        q = torch.empty((tokens, heads, dim), dtype=self.query_dtype, device=hidden_states.device)
-        qk_head_norm_rope_kv_write(
-            query,
-            key.view(tokens, kv_heads, dim),
-            value.view(tokens, kv_heads, dim),
-            self.canonical.q_norm.weight,
-            self.canonical.k_norm.weight,
-            cosine,
-            sine,
-            slots,
-            q,
-            self.key_cache,
-            self.value_cache,
-            eps=self.canonical.q_norm.eps,
-            zero_centered=self._qk_norm_zero_centered,
-        )
         if lengths is None:
             lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).to(m.lengths.dtype)
         return q, gate, lengths
@@ -433,7 +436,7 @@ class PreparedDecoder:
         def zeros(shape, dtype=None):
             dtype = source.dtype if dtype is None else dtype
             return torch.zeros(shape, dtype=dtype, device=source.device)
-        query_dtype = _attention_query_dtype(source, metadata, mode, config.text["head_dim"])
+        query_dtype = _attention_query_dtype(source, metadata, mode, config.text["head_dim"], config.kv_cache_dtype)
         attention_buffers = {field: zeros((source.shape[0], width), query_dtype if field == "q" else None)
                              for field, width in (
             ("q", config.text["num_attention_heads"] * config.text["head_dim"]),

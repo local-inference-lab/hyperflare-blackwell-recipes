@@ -58,10 +58,11 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, progress=None, mtp=False, draft_snapshot=None,
-             online_mxfp8=False, draft_head_quantization=None, vision=False):
+             online_mxfp8=False, draft_head_quantization=None, vision=False, config=None):
         from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
 
-        config = ModelConfig.load(manifest.snapshot, vision=vision)
+        if config is None:
+            config = ModelConfig.load(manifest.snapshot, vision=vision)
         if draft_head_quantization is not None and "lm_head" in config.quantization:
             raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
         if mtp:

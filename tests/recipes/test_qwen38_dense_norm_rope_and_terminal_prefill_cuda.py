@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 import os
 from pathlib import Path
@@ -216,9 +217,10 @@ def test_qk_head_norm_rope_kv_write_compiled_cuda_graph():
     assert torch.equal(v_cache.view(torch.uint8), v_eager.view(torch.uint8))
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("checkpoint,online_mxfp8", [("qwen3.8-27b-qad", True), ("qwen3.8-27b", False)])
 @torch.no_grad()
-def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, online_mxfp8):
+def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, online_mxfp8, kv_cache_dtype):
     """Non-terminal prefill (sample=False, Layer 63 cache-only) + terminal prefill match full prefill."""
     from b12x.preparation import PreparationSession
     from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
@@ -229,11 +231,15 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
     from hyperflare_recipes.components.dflash2 import PreparedContext
     from hyperflare_recipes.components.paged_batch import Metadata, RotaryBatchInputs, prepare_batch
     from hyperflare_recipes.components.paged_generation import PreparedGeneration
+    from hyperflare_recipes.recipes.qwen38_dense.config import ModelConfig
     from hyperflare_recipes.recipes.qwen38_dense.decoder import PreparedDecoder, Scratch
     from hyperflare_recipes.recipes.qwen38_dense.pool import ContinuationPool
     from hyperflare_recipes.recipes.qwen38_dense.weights import ModelWeights
 
     device = torch.device("cuda:0")
+    nvfp4 = kv_cache_dtype == "nvfp4"
+    if nvfp4 and torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("Qwen dense NVFP4 target KV requires SM120")
     hub = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache/huggingface/hub"))
     target = (Path(os.environ["FLARE_QWEN38_DENSE_SNAPSHOT"])
         if checkpoint == "qwen3.8-27b" and os.environ.get("FLARE_QWEN38_DENSE_SNAPSHOT")
@@ -244,9 +250,13 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         pytest.skip(f"requires {checkpoint} target and Qwen3.8-27B DFlash2 checkpoints")
     weights = ModelWeights.load(
         inspect_indexed_checkpoint(target), device, mtp=True, draft_snapshot=draft, online_mxfp8=online_mxfp8,
+        config=replace(ModelConfig.load(target), kv_cache_dtype=kv_cache_dtype) if nvfp4 else None,
     )
+    if nvfp4 and online_mxfp8:
+        assert "layers.63.self_attn.qgkv_proj" in weights.projections
 
-    tokens, slots, blocks, pages = 512, 2, 16, 12
+    # The NVFP4 prefix fills two complete DFlash2 rings before the terminal tail.
+    tokens, slots, blocks, pages = (4096, 2, 64, 36) if nvfp4 else (512, 2, 16, 12)
 
     def build_env():
         pool = ContinuationPool.for_model(
@@ -270,13 +280,13 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         ref_s = Scratch.allocate(tokens, 1, weights.config, device)
         ref_dec = PreparedDecoder(
             weights, ref_s, ref_m, ref_pool, mode="prefill",
-            vocabulary_runtime=None, coordinator=None, session=session, name="ref512", workspace=arena,
+            vocabulary_runtime=None, coordinator=None, session=session, name=f"ref{tokens}", workspace=arena,
             sample=True,
         )
         ref_batch = prepare_batch(ref_in, ref_req, ref_m, mode="prefill", shard=weights.shard, pool=ref_pool)
         ref_gen = PreparedGeneration(
             ref_dec, ref_batch, ref_comp, frame, sequence, runtime=None,
-            coordinator=None, session=session, name="ref512.gen", workspace=arena,
+            coordinator=None, session=session, name=f"ref{tokens}.gen", workspace=arena,
             context_factory=ctx_factory, sample=True, absorb_context=True,
         )
 
@@ -284,7 +294,7 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         nonterm_s = Scratch.allocate(tokens, 1, weights.config, device)
         nonterm_dec = PreparedDecoder(
             weights, nonterm_s, nonterm_m, split_pool, mode="prefill",
-            vocabulary_runtime=None, coordinator=None, session=session, name="nonterm512", workspace=arena,
+            vocabulary_runtime=None, coordinator=None, session=session, name=f"nonterm{tokens}", workspace=arena,
             sample=False,
         )
         assert nonterm_dec.head is None
@@ -296,7 +306,7 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         nonterm_batch = prepare_batch(split_in, split_req, nonterm_m, mode="prefill", shard=weights.shard, pool=split_pool)
         nonterm_gen = PreparedGeneration(
             nonterm_dec, nonterm_batch, split_comp, frame, sequence, runtime=None,
-            coordinator=None, session=session, name="nonterm512.gen", workspace=arena,
+            coordinator=None, session=session, name=f"nonterm{tokens}.gen", workspace=arena,
             context_factory=ctx_factory, sample=False, absorb_context=True,
         )
         assert nonterm_gen.context is not None
@@ -306,7 +316,7 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         term_s = Scratch.allocate(tokens, 1, weights.config, device)
         term_dec = PreparedDecoder(
             weights, term_s, term_m, split_pool, mode="prefill",
-            vocabulary_runtime=None, coordinator=None, session=session, name="term512", workspace=arena,
+            vocabulary_runtime=None, coordinator=None, session=session, name=f"term{tokens}", workspace=arena,
             sample=True,
         )
         assert term_dec.head is not None
@@ -314,7 +324,7 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         term_batch = prepare_batch(split_in, split_req, term_m, mode="prefill", shard=weights.shard, pool=split_pool)
         term_gen = PreparedGeneration(
             term_dec, term_batch, split_comp, frame, sequence, runtime=None,
-            coordinator=None, session=session, name="term512.gen", workspace=arena,
+            coordinator=None, session=session, name=f"term{tokens}.gen", workspace=arena,
             context_factory=ctx_factory, sample=True, absorb_context=True,
         )
         arena.finalize()
@@ -365,15 +375,30 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
         init_env(ref_req, ref_pool, ref_comp, full_prompt)
         init_env(split_req, split_pool, split_comp, full_prompt)
         graphs = {}
+        graph_pool = torch.cuda.graph_pool_handle()
         for key in ("ref", "nonterm", "term"):
+            stream.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(stream):
                 compiled[key]()
             stream.synchronize()
             g = torch.cuda.CUDAGraph()
-            with session.capture(), torch.cuda.graph(g, stream=stream):
+            with session.capture(), torch.cuda.graph(g, stream=stream, pool=graph_pool):
                 compiled[key]()
             stream.synchronize()
             graphs[key] = g
+
+        def replay(*keys):
+            arena.tensor.fill_(0xA5)
+            for scratch in (ref_s, nonterm_s, term_s):
+                scratch.activations.fill_(float("nan"))
+                scratch.quantized.fill_(0x5A)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            allocations = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            with torch.cuda.stream(stream):
+                for key in keys:
+                    graphs[key].replay()
+            stream.synchronize()
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocations
 
         try:
             init_env(ref_req, ref_pool, ref_comp, full_prompt)
@@ -382,16 +407,11 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
             split_pool.last_hidden[1].fill_(3.25)
             poisoned_hidden = split_pool.last_hidden[1].clone()
 
-            # Chunk 0: non-terminal (512 tokens, sample_enabled=0, 3-axis MRoPE offset=13).
+            # Non-terminal prefix: store KV and draft context without sampling.
             sequence.fill_(11)
             stage_chunk(ref_in, consumed=0, live_len=tokens, sample_enabled=False, token_values=tok0, rope_offset=13)
             stage_chunk(split_in, consumed=0, live_len=tokens, sample_enabled=False, token_values=tok0, rope_offset=13)
-            allocated = torch.cuda.memory_allocated(device)
-            with torch.cuda.stream(stream):
-                graphs["ref"].replay()
-                graphs["nonterm"].replay()
-            stream.synchronize()
-            assert torch.cuda.memory_allocated(device) == allocated
+            replay("ref", "nonterm")
 
             assert torch.equal(split_comp.records, ref_comp.records)
             assert torch.equal(split_req.consumed_tokens, ref_req.consumed_tokens)
@@ -406,9 +426,13 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
             )
             assert int(split_pool.reserved_region("rotary_offset")[1, 0].item()) == 22
 
-            # Verify ALL 16 full-attention KV caches (including Layer 63 cache-only!) and DFlash2 draft rings match ref.
+            # Packed nibbles and scale bytes must match, not decode as FP8 data.
             for name, page in split_pool.pages.items():
                 ref_page = ref_pool.pages[name]
+                if nvfp4:
+                    assert torch.equal(page, ref_page), name
+                    assert page[:tokens // 128].count_nonzero(), name
+                    continue
                 diff = (page.view(torch.float8_e4m3fn).float() - ref_page.view(torch.float8_e4m3fn).float()).norm()
                 denom = ref_page.view(torch.float8_e4m3fn).float().norm().clamp_min(1e-6)
                 rel = (diff / denom).item()
@@ -426,9 +450,7 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
             snap_backing = split_pool.backing.clone()
             snap_pages = {name: value.clone() for name, value in split_pool.pages.items()}
             stage_chunk(split_in, consumed=tokens, live_len=0, sample_enabled=False, token_values=tok1, rope_offset=0)
-            with torch.cuda.stream(stream):
-                graphs["nonterm"].replay()
-            stream.synchronize()
+            replay("nonterm")
             assert torch.equal(split_pool.backing, snap_backing), "inactive non-terminal mutated pool"
             for name, snap in snap_pages.items():
                 assert torch.equal(split_pool.pages[name], snap), f"inactive non-terminal mutated page {name}"
@@ -437,10 +459,21 @@ def test_qwen38_dense_nonterminal_and_terminal_prefill_checkpoint(checkpoint, on
             sequence.fill_(12)
             stage_chunk(ref_in, consumed=tokens, live_len=chunk1_len, sample_enabled=True, token_values=tok1, rope_offset=20)
             stage_chunk(split_in, consumed=tokens, live_len=chunk1_len, sample_enabled=True, token_values=tok1, rope_offset=20)
-            with torch.cuda.stream(stream):
-                graphs["ref"].replay()
-                graphs["term"].replay()
-            stream.synchronize()
+            replay("ref", "term")
+            if nvfp4:
+                for name, page in split_pool.pages.items():
+                    assert torch.equal(page, ref_pool.pages[name]), name
+                    rows = page.view(pages * 128, -1)
+                    saved = snap_pages[name].view_as(rows)
+                    end = tokens + chunk1_len
+                    assert torch.equal(rows[:tokens], saved[:tokens]), name
+                    assert not torch.equal(rows[tokens:end], saved[tokens:end]), name
+                    assert torch.equal(rows[end:], saved[end:]), name
+                for layer_idx in range(5):
+                    for kind in ("key", "value"):
+                        name = f"draft{layer_idx}.{kind}"
+                        assert torch.equal(split_pool.region(name).view(torch.uint8),
+                                           ref_pool.region(name).view(torch.uint8)), name
 
             assert torch.equal(split_req.consumed_tokens, ref_req.consumed_tokens)
             assert int(split_req.consumed_tokens[0].item()) == tokens + chunk1_len

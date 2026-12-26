@@ -518,6 +518,12 @@
     CPU lowered-storage DAG tests cover all fork/join paths; remove this entry
     once live compiled GPU/TP CUDA-graph replay is confirmed on hardware.
 
+[ ] Qualify `--kv-cache-dtype nvfp4` on SM120 for `qwen3.8-27b` and
+    `qwen3.8-27b-qad`, including `--online-mxfp8` on QAD. Remove when
+    256-channel numerical parity, compiled replay across prefill and decode
+    variants, and exported-core serving pass for both checkpoints. Keep other
+    architectures excluded until the same checks pass on each one.
+
 [ ] Qualify Qwen3.8 27B QAD (`qwen3.8-27b-qad`) image input. The checkpoint
     shares the `qwen38_dense` recipe and defaults to four image slots, but only
     `qwen3.8-27b` (`nvidia/Qwen3.8-27B-NVFP4`) has been exported and served with

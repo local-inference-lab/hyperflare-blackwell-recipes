@@ -3,22 +3,43 @@
 
 """Device-resident Gated DeltaNet histories and paged full-attention KV."""
 
+from dataclasses import dataclass
+
 import torch
 
 from hyperflare_recipes.components.gated_delta import GDNState
 from hyperflare_recipes.components.paged_batch import ROTARY_OFFSET
-from hyperflare_recipes.components.paged_state import PagedStateStorage
+from hyperflare_recipes.components.paged_state import (
+    NVFP4_HEAD_DIM,
+    PagedStateStorage,
+    nvfp4_kv_page_specs,
+    validate_kv_cache_dtype,
+)
 from ignition.components.state import StateLayout
 
 from .config import PAGE_TOKENS
 
 
+def _nvfp4_storage(heads, dim):
+    if dim != 256:
+        raise ValueError("Qwen dense NVFP4 pages require head_dim=256")
+    # Each head occupies two adjacent 128-channel storage tiles. Block-16
+    # scales never straddle tiles; the writer and readers see whole heads.
+    return dict(page_tokens=PAGE_TOKENS, kv_heads=heads * (dim // NVFP4_HEAD_DIM), head_dim=NVFP4_HEAD_DIM)
+
+
 def page_specs(config, *, mtp=False):
-    size = PAGE_TOKENS * config.text["num_key_value_heads"] * config.text["head_dim"]
+    dtype = validate_kv_cache_dtype(config.kv_cache_dtype)
+    heads, dim = config.text["num_key_value_heads"], config.text["head_dim"]
+    storage = _nvfp4_storage(heads, dim) if dtype == "nvfp4" else None
     for index, kind in enumerate(config.layers):
-        if kind == "full_attention":
+        if kind != "full_attention":
+            continue
+        if storage is not None:
+            yield from nvfp4_kv_page_specs(f"layer{index}", **storage)
+        else:
             for field in ("key", "value"):
-                yield f"layer{index}.{field}", (size,)
+                yield f"layer{index}.{field}", (PAGE_TOKENS * heads * dim,)
 
 
 def page_bytes(config, *, mtp=False):
@@ -57,12 +78,19 @@ def continuation_layout(config, *, mtp=False, verification_width=8, rotary_offse
         rotary_region=ROTARY_OFFSET if rotary_offset else None)
 
 
+@dataclass(frozen=True)
 class ContinuationPool(PagedStateStorage):
+    kv_cache_dtype: str
+    kv_heads: int
+
     @classmethod
     def for_model(cls, config, slots, pages, device, *, mtp=False, verification_width=8,
                   rotary_offset=False, **kwargs):
-        return cls.allocate(continuation_layout(config, mtp=mtp, verification_width=verification_width,
-            rotary_offset=rotary_offset), page_specs(config, mtp=mtp), slots, pages, device, **kwargs)
+        layout = continuation_layout(config, mtp=mtp, verification_width=verification_width,
+                                     rotary_offset=rotary_offset)
+        pool = PagedStateStorage.allocate(layout, page_specs(config, mtp=mtp), slots, pages, device, **kwargs)
+        return cls(pool.backing, pool.layout, pool.memory_capacity, pool.pages, pool.reserved_backing,
+                   config.kv_cache_dtype, config.text["num_key_value_heads"])
 
     def partial_pages(self):
         return tuple(self.pages.items())
@@ -72,7 +100,14 @@ class ContinuationPool(PagedStateStorage):
                         self.reserved_region(f"layer{layer}.recurrent"))
 
     def attention(self, layer, config):
-        shape = (-1, PAGE_TOKENS, config.text["num_key_value_heads"], config.text["head_dim"])
+        if validate_kv_cache_dtype(config.kv_cache_dtype) != self.kv_cache_dtype:
+            raise ValueError("Qwen dense attention precision differs from the allocated KV pool")
+        heads, dim = config.text["num_key_value_heads"], config.text["head_dim"]
+        if heads != self.kv_heads:
+            raise ValueError("Qwen dense attention head count differs from the allocated KV pool")
         prefix = f"layer{layer}"
-        return tuple(self.pages[f"{prefix}.{field}"].view(torch.float8_e4m3fn).view(shape)
+        if self.kv_cache_dtype == "nvfp4":
+            tiles = self.nvfp4_kv_views(prefix, **_nvfp4_storage(heads, dim))
+            return tuple(view.view(view.shape[0], PAGE_TOKENS, heads, -1) for view in tiles)
+        return tuple(self.pages[f"{prefix}.{field}"].view(torch.float8_e4m3fn).view(-1, PAGE_TOKENS, heads, dim)
                      for field in ("key", "value"))
