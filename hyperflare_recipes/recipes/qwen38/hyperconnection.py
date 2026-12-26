@@ -11,7 +11,7 @@ from functools import partial
 
 import torch
 from b12x.norm.hyperconnection import api as hc
-from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
+from b12x.preparation import FrozenMapping, Plan, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
     CombineNormBenchmarkInputs,
@@ -42,7 +42,12 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     warmup_tiled_combine_down_no_norm,
 )
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+    DecodeCombineMixPdlBenchmarkInputs,
     launch_decode_combine_mix_pdl,
+    launch_decode_combine_mix_pdl_plan,
+    make_decode_combine_mix_pdl_query,
+    plan_decode_combine_mix_pdl,
+    prepare_decode_combine_mix_pdl_call,
     supports_decode_combine_mix_pdl,
     warmup_decode_combine_mix_pdl,
 )
@@ -293,13 +298,13 @@ class PreparedHyperconnection:
                 emit_mxfp8_scale_rows=emit_mxfp8_scale_rows)
 
     @staticmethod
-    def _session_autotunes(session) -> bool:
+    def _session_autotune_effort(session) -> str:
         if session is None:
-            return False
+            return "off"
         effort = getattr(session, "autotune_effort", None)
         if effort is not None:
-            return effort != "off"
-        return bool(getattr(session, "autotune", False))
+            return str(getattr(effort, "value", effort))
+        return "default" if getattr(session, "autotune", False) else "off"
 
     @staticmethod
     def _declare_combine_contract(
@@ -339,7 +344,7 @@ class PreparedHyperconnection:
         register_finalizer(session, finalize)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
-                             priming_state: torch.Tensor, session: PreparationSession,
+                             priming_state: torch.Tensor, session: PreparationSession | None,
                              name: str, fuse_mlp: bool = False,
                              allow_triton_combine_norm: bool = False,
                              allow_combine_mix: bool = False,
@@ -377,24 +382,55 @@ class PreparedHyperconnection:
                 has_next_injection=following.injection is not None,
             )
         ):
-            spec = warmup_decode_combine_mix_pdl(
-                tokens=combine_tokens,
-                hidden_size=self.hidden_size,
-                lowrank=following.lowrank,
-                has_next_injection=following.injection is not None,
-                fuse_mlp=fuse_mlp,
-                eps=following.eps,
-                device=device,
-                steer_rank=eff_steer_rank,
-                steer_oblique=eff_steer_oblique,
-            )
-            if fuse_mlp:
-                self._pdl_decode_combine_mix_mlp = spec
+            pdl_args = {
+                "tokens": combine_tokens,
+                "hidden_size": self.hidden_size,
+                "lowrank": following.lowrank,
+                "has_next_injection": following.injection is not None,
+                "fuse_mlp": fuse_mlp,
+                "device": device,
+                "steer_rank": eff_steer_rank,
+                "steer_oblique": eff_steer_oblique,
+            }
+            if session is None:
+                target = warmup_decode_combine_mix_pdl(**pdl_args, eps=following.eps)
             else:
-                self._pdl_decode_combine_mix = spec
+                query = make_decode_combine_mix_pdl_query(
+                    **pdl_args, autotune_effort=self._session_autotune_effort(session),
+                )
+                target = plan_decode_combine_mix_pdl(query, device=device, eps=following.eps)
+                weights = {
+                    "norm_gain": following.norm_gain,
+                    "w_down": following.down.weight,
+                    "w_up": following.gate.weight,
+                }
+
+                def benchmark_pdl(state):
+                    inputs = benchmark_resource(
+                        session, ("hc_decode_combine_mix_pdl", str(device), query),
+                        lambda: DecodeCombineMixPdlBenchmarkInputs(query, device, **weights),
+                    )
+                    # Layers share the fixture's activations, not its projection weights.
+                    return inputs.call(state, **weights)
+
+                declare(session, (target.request(
+                    name=name,
+                    prepare_call=partial(
+                        prepare_decode_combine_mix_pdl_call,
+                        residual=priming_state[:combine_tokens],
+                        block_out=self.scratch.block_input[:combine_tokens],
+                        injection=self.scratch.injection_logits[:combine_tokens],
+                        **weights,
+                    ),
+                    benchmark_call=benchmark_pdl,
+                ),))
+            if fuse_mlp:
+                self._pdl_decode_combine_mix_mlp = target
+            else:
+                self._pdl_decode_combine_mix = target
                 self._fused_steering_rank = eff_steer_rank
             return
-        autotune_active = self._session_autotunes(session)
+        autotune_active = self._session_autotune_effort(session) != "off"
         state_arg = priming_state[:combine_tokens]
         block_arg = self.scratch.block_input[:combine_tokens]
         inj_arg = self.scratch.injection_logits[:combine_tokens]
@@ -949,20 +985,21 @@ class PreparedHyperconnection:
     def has_fused_steering(self) -> bool:
         return bool(getattr(self, "_fused_steering_rank", 0))
 
+    def _launch_pdl_combine_mix(self, target, residual, block_output, injection, **kwargs):
+        args = (residual, block_output, injection, self.following.norm_gain,
+                self.following.down.weight, self.following.gate.weight)
+        if isinstance(target, Plan):
+            return launch_decode_combine_mix_pdl_plan(*args, plan=target, **kwargs)
+        return launch_decode_combine_mix_pdl(*args, spec=target, **kwargs)
+
     def combine_mix_runtime(self, residual, block_output, injection, *, steering_tensors=None):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
-        if pdl_spec is not None:
+        pdl_target = getattr(self, "_pdl_decode_combine_mix", None)
+        if pdl_target is not None:
             sb, srb, svec, ts = (
                 steering_tensors if steering_tensors is not None else (None, None, None, None)
             )
-            return launch_decode_combine_mix_pdl(
-                residual,
-                block_output,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+            return self._launch_pdl_combine_mix(
+                pdl_target, residual, block_output, injection,
                 steer_basis=sb,
                 steer_read_basis=srb,
                 steer_strength=svec,
@@ -995,16 +1032,10 @@ class PreparedHyperconnection:
         )
 
     def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix_mlp", None)
-        if pdl_spec is not None:
-            return launch_decode_combine_mix_pdl(
-                residual,
-                routed,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+        pdl_target = getattr(self, "_pdl_decode_combine_mix_mlp", None)
+        if pdl_target is not None:
+            return self._launch_pdl_combine_mix(
+                pdl_target, residual, routed, injection,
                 shared_projected=shared_projected,
                 shared_gate=shared_gate,
             )

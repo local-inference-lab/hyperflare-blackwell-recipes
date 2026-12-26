@@ -657,18 +657,21 @@
     hardware non-regression checks pass.
 
 [ ] Qualify `DECODE_COMBINE_MIX_PDL_CONTRACT` (`flare.hyperconnection_decode_pdl`
-    in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`) on physical
-    discrete SM120 GPUs (including `M=33..64` reachability and `split_k in
-    (1, 2, 4)`), verify SM103 rejection, wire the contract into
+    in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`, wired into
     `PreparedHyperconnection.prepare_combine_norm` in
-    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` (preserving `steer_rank`/`steer_oblique` inline Schema-v2 steering) once the sibling
-    prefill hyperconnection contract wiring merges, and run Layer-2
-    `qualify/gpu_replay.py --check-compiled` on `qwen38` plus Layer-3
-    exported-core `ignition export` and live `flare run` qualification under
-    both `--autotune-effort off` and `--autotune-effort default` (isolated GB10
-    SM121 parity, `CUDAGraph` replay, active-SM 40/44/48-SM budgets, and
-    cold-DRAM A/B/B/A timings are verified). Close once SM120/SM103 hardware
-    runs, Layer-2 compiled replay, and Layer-3 exported-core serving checks pass.
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` with inline Schema-v2
+    `steer_rank`/`steer_oblique` steering while retaining `supports_decode_combine_mix_pdl`'s
+    SM120 `M <= 32` / SM121 `M <= 64` heuristic cap) on physical SM103 GPUs
+    (verifying rejection) and physical SM121 GPUs (re-verifying recipe wiring and
+    steered plan execution), run Layer-2 `qualify/gpu_replay.py --check-compiled`
+    on `qwen38`, and complete Layer-3 exported-core `ignition export` and live
+    `flare run` qualification under both `--autotune-effort off` and
+    `--autotune-effort default` (isolated GB10 SM121 baseline contract parity and
+    discrete SM120 parity covering direct contract `M=1..64` with `split_k in
+    (1, 2, 4)` for `M >= 2`, recipe-wired steered plan `CUDAGraph` replay,
+    active-SM clamping, and cold-L2 A/B/B/A timings are verified). Close once
+    SM103 hardware rejection, SM121 steered-wiring re-verification, Layer-2
+    compiled replay, and Layer-3 exported-core serving checks pass.
 
 [ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
     `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which

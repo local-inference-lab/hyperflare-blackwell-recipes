@@ -28,7 +28,7 @@ with early HBM weight prefetching before ``griddepcontrol.wait``:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1107,6 +1107,8 @@ class DecodeCombineMixPdlQuery:
     fuse_mlp: bool = False
     use_pdl: bool = True
     autotune_effort: str = "default"
+    steer_rank: int = 0
+    steer_oblique: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1153,6 +1155,13 @@ class DecodeCombineMixPdlConfig:
         )
 
 
+def _validate_steer_rank(steer_rank: int, fuse_mlp: bool) -> None:
+    if type(steer_rank) is not int or steer_rank not in (0, 1, 2, 3):
+        raise ValueError(f"decode PDL combine_mix supports steer_rank in (0, 1, 2, 3), got {steer_rank!r}")
+    if steer_rank > 0 and fuse_mlp:
+        raise ValueError("decode PDL combine_mix cannot combine inline steering with fuse_mlp")
+
+
 def make_decode_combine_mix_pdl_query(
     *,
     tokens: int,
@@ -1163,8 +1172,11 @@ def make_decode_combine_mix_pdl_query(
     device: torch.device | None = None,
     use_pdl: bool | None = None,
     autotune_effort: AutotuneEffort | str = "default",
+    steer_rank: int = 0,
+    steer_oblique: bool = False,
 ) -> DecodeCombineMixPdlQuery:
     """Build a ``DecodeCombineMixPdlQuery`` resolving PDL override and effort."""
+    _validate_steer_rank(steer_rank, fuse_mlp)
     resolved_pdl = (
         sm120_consumer_pdl_enabled(device, default=True)
         if use_pdl is None and device is not None
@@ -1179,6 +1191,8 @@ def make_decode_combine_mix_pdl_query(
         fuse_mlp=bool(fuse_mlp),
         use_pdl=resolved_pdl,
         autotune_effort=resolved_effort,
+        steer_rank=steer_rank,
+        steer_oblique=bool(steer_oblique) if steer_rank > 0 else False,
     )
 
 
@@ -1202,9 +1216,12 @@ def _validate_decode_pdl_query(query: object, device: DeviceIdentity | None) -> 
         )
     if type(query.lowrank) is not int or query.lowrank < 128 or query.lowrank % 64 != 0:
         raise ValueError(f"decode PDL lowrank must be a multiple of 64 >= 128, got {query.lowrank!r}")
-    for flag_name in ("has_next_injection", "fuse_mlp", "use_pdl"):
+    for flag_name in ("has_next_injection", "fuse_mlp", "use_pdl", "steer_oblique"):
         if type(getattr(query, flag_name)) is not bool:
             raise TypeError(f"decode PDL {flag_name} must be a bool")
+    _validate_steer_rank(query.steer_rank, query.fuse_mlp)
+    if query.steer_rank == 0 and query.steer_oblique:
+        raise ValueError("decode PDL steer_oblique requires a positive steer_rank")
     if type(query.autotune_effort) is not str or query.autotune_effort not in ("off", "default", "audit"):
         raise ValueError(
             f"decode PDL autotune_effort must be one of 'off', 'default', 'audit', got {query.autotune_effort!r}"
@@ -1344,15 +1361,7 @@ def _validate_decode_pdl_config(
         raise TypeError(f"decode PDL config down_variant must be a str, got {config.down_variant!r}")
     # Validate against the full legal space (ignoring efficiency predicates) so
     # explicit pins and audit selections always pass.
-    audit_query = DecodeCombineMixPdlQuery(
-        tokens=query.tokens,
-        hidden_size=query.hidden_size,
-        lowrank=query.lowrank,
-        has_next_injection=query.has_next_injection,
-        fuse_mlp=query.fuse_mlp,
-        use_pdl=query.use_pdl,
-        autotune_effort=AutotuneEffort.AUDIT.value,
-    )
+    audit_query = replace(query, autotune_effort=AutotuneEffort.AUDIT.value)
     space = _decode_pdl_parameter_space(audit_query, device)
     space.validate(config.to_dict())
 
@@ -1371,7 +1380,7 @@ _DECODE_PDL_CONFIG_FIELDS = frozenset(
 
 DECODE_COMBINE_MIX_PDL_CONTRACT = TuningContract(
     component_id="flare.hyperconnection_decode_pdl",
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=1,
     query_fields=_DECODE_PDL_QUERY_FIELDS,
     config_fields=_DECODE_PDL_CONFIG_FIELDS,
@@ -1621,28 +1630,27 @@ def compile_decode_gate_pdl(
         )
 
 
-def _supports_decode_combine_mix_pdl_weights_and_device(
+def _decode_pdl_weight_layout_error(
     hidden_size: int,
     lowrank: int,
     w_down: torch.Tensor,
     w_up: torch.Tensor,
-    device: torch.device,
     *,
     has_next_injection: bool,
-) -> bool:
-    required_down_rows = lowrank + (4 if has_next_injection else 0)
-    if w_down.dtype != torch.bfloat16 or w_up.dtype != torch.bfloat16:
-        return False
+) -> str | None:
+    width = 4 * hidden_size
+    rows = lowrank + (4 if has_next_injection else 0)
+    # Packed mixers pad the projection and injection rows together to a multiple of 16.
+    padded_rows = (rows + 15) // 16 * 16
     if (
-        w_down.ndim != 2
-        or w_down.shape[0] < required_down_rows
-        or w_down.shape[1] != 4 * hidden_size
+        w_down.shape not in ((rows, width), (padded_rows, width))
+        or w_down.dtype != torch.bfloat16
         or not w_down.is_contiguous()
     ):
-        return False
-    if w_up.ndim != 2 or tuple(w_up.shape) != (4 * hidden_size, lowrank) or not w_up.is_contiguous():
-        return False
-    return get_active_sm_count(device) >= 1
+        return f"w_down must be contiguous BF16 [{rows}, {width}] with optional 16-row padding"
+    if w_up.shape != (width, lowrank) or w_up.dtype != torch.bfloat16 or not w_up.is_contiguous():
+        return f"w_up must be contiguous BF16 [{width}, {lowrank}]"
+    return None
 
 
 def supports_decode_combine_mix_pdl(
@@ -1666,9 +1674,9 @@ def supports_decode_combine_mix_pdl(
         return False
     if hidden_size not in (2048, 2560) or lowrank not in (256, 320):
         return False
-    return _supports_decode_combine_mix_pdl_weights_and_device(
-        hidden_size, lowrank, w_down, w_up, device, has_next_injection=has_next_injection
-    )
+    return _decode_pdl_weight_layout_error(
+        hidden_size, lowrank, w_down, w_up, has_next_injection=has_next_injection
+    ) is None and get_active_sm_count(device) >= 1
 
 
 def supports_tunable_decode_combine_mix_pdl(
@@ -1697,9 +1705,9 @@ def supports_tunable_decode_combine_mix_pdl(
         or lowrank % 64 != 0
     ):
         return False
-    return _supports_decode_combine_mix_pdl_weights_and_device(
-        hidden_size, lowrank, w_down, w_up, device, has_next_injection=has_next_injection
-    )
+    return _decode_pdl_weight_layout_error(
+        hidden_size, lowrank, w_down, w_up, has_next_injection=has_next_injection
+    ) is None and get_active_sm_count(device) >= 1
 
 
 def _get_compiled(
@@ -1912,6 +1920,8 @@ def plan_decode_combine_mix_pdl(
                 query.use_pdl,
                 config.cn_warps,
                 CompileJob.DEVICE_ORDINAL,
+                query.steer_rank,
+                query.steer_oblique,
             ),
             CompileJob.create(
                 "hyperflare_recipes.components.hyperconnection_decode_pdl:compile_decode_down_pdl",
@@ -1940,7 +1950,8 @@ def plan_decode_combine_mix_pdl(
         cfg: DecodeCombineMixPdlConfig = selection.config
         ordinal = 0 if detected.ordinal is None else int(detected.ordinal)
         k_cn = compile_decode_combine_norm_pdl(
-            query.hidden_size, query.fuse_mlp, query.use_pdl, cfg.cn_warps, ordinal
+            query.hidden_size, query.fuse_mlp, query.use_pdl, cfg.cn_warps, ordinal,
+            query.steer_rank, query.steer_oblique,
         )
         k_dn = compile_decode_down_pdl(
             k, query.lowrank, query.has_next_injection, cfg.down_variant,
@@ -1964,6 +1975,8 @@ def plan_decode_combine_mix_pdl(
             down_split_k=cfg.down_split_k,
             down_warps=cfg.down_warps,
             gate_warps=cfg.gate_warps,
+            steer_rank=query.steer_rank,
+            steer_oblique=query.steer_oblique,
         )
         state = DecodeCombineMixPdlState(
             query=query,
@@ -2004,17 +2017,21 @@ def prepare_decode_combine_mix_pdl_call(
     spec = state.spec
 
     def run() -> None:
-        device = residual.device
-        rows = int(residual.shape[0])
-        combined = torch.empty_like(residual)
-        normalized = torch.empty_like(residual)
-        bottleneck = torch.empty((rows, spec.lowrank), dtype=torch.bfloat16, device=device)
-        next_inj = (
-            torch.empty((rows, 4), dtype=torch.bfloat16, device=device)
-            if spec.has_next_injection
-            else torch.empty((1,), dtype=torch.bfloat16, device=device)
+        combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
+            residual, hidden_size=spec.hidden_size, lowrank=spec.lowrank, has_next_injection=spec.has_next_injection,
         )
-        block_input = torch.empty((rows, spec.hidden_size), dtype=torch.bfloat16, device=device)
+        if spec.steer_rank > 0:
+            device = residual.device
+            basis = torch.zeros((spec.steer_rank, spec.hidden_size), dtype=torch.float32, device=device)
+            strength = torch.ones(spec.steer_rank, dtype=torch.float32, device=device)
+            scale = torch.ones(spec.tokens, dtype=torch.float32, device=device)
+            steering = _validate_steering_tensors(spec, residual, basis, basis, strength, scale)
+            _launch_compiled_steered_trio(
+                state.k_cn, state.k_dn, state.k_gt, residual, block_out, injection, norm_gain, w_down, w_up,
+                *steering, combined, normalized, bottleneck, next_inj, block_input,
+                eps=spec.eps, use_m1=spec.use_m1,
+            )
+            return
         _launch_compiled_trio(
             state.k_cn,
             state.k_dn,
@@ -2068,6 +2085,19 @@ class DecodeCombineMixPdlBenchmarkInputs:
         else:
             self.shared_projected = self.block_out
             self.shared_gate = self.injection
+        self.steer_basis = self.steer_read_basis = self.steer_strength = self.steer_token_scale = None
+        if query.steer_rank > 0:
+            rank = query.steer_rank
+            directions = torch.randn((query.hidden_size, rank), dtype=torch.float32, device=dev, generator=g)
+            self.steer_basis = torch.linalg.qr(directions).Q.T.contiguous()
+            self.steer_read_basis = self.steer_basis
+            if query.steer_oblique:
+                read = torch.randn((rank, query.hidden_size), dtype=torch.float32, device=dev, generator=g)
+                self.steer_read_basis = torch.nn.functional.normalize(read, dim=1)
+            self.steer_strength = torch.linspace(0.6, 1.4, rank, dtype=torch.float32, device=dev)
+            self.steer_token_scale = torch.ones(rows, dtype=torch.float32, device=dev)
+            self.steer_token_scale[1::3] = 0.0
+            self.steer_token_scale[2::3] = 0.5
         self.norm_gain = (
             (1.0 + torch.randn((k,), dtype=torch.float32, device=dev, generator=g) * 0.1).contiguous()
             if norm_gain is None
@@ -2105,8 +2135,18 @@ class DecodeCombineMixPdlBenchmarkInputs:
         wd = self.w_down if w_down is None else w_down
         wu = self.w_up if w_up is None else w_up
         spec = state.spec
+        steering = _validate_steering_tensors(
+            spec, self.residual, self.steer_basis, self.steer_read_basis, self.steer_strength, self.steer_token_scale,
+        )
 
         def run() -> None:
+            if steering is not None:
+                _launch_compiled_steered_trio(
+                    state.k_cn, state.k_dn, state.k_gt, self.residual, self.block_out, self.injection, ng, wd, wu,
+                    *steering, self.combined, self.normalized, self.bottleneck, self.next_injection, self.block_input,
+                    eps=spec.eps, use_m1=spec.use_m1,
+                )
+                return
             _launch_compiled_trio(
                 state.k_cn,
                 state.k_dn,
@@ -2245,6 +2285,35 @@ def _fake_mhc_decode_combine_mix_pdl(
     pass
 
 
+def _require_decode_pdl_state(
+    plan_handle: int,
+    residual: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    block_input: torch.Tensor,
+    *,
+    fuse_mlp: bool = False,
+    steer_oblique: bool = False,
+) -> DecodeCombineMixPdlState:
+    """Check the traced buffers and modes independently of the rebound schedule."""
+    state = require_prepared(
+        plan_from_handle(plan_handle), DECODE_COMBINE_MIX_PDL_CONTRACT.component_id, residual.device,
+    )
+    spec = state.spec
+    if spec.fuse_mlp != fuse_mlp:
+        raise ValueError("decode PDL plan fuse_mlp does not match the traced operation")
+    if spec.steer_oblique != steer_oblique:
+        raise ValueError("decode PDL plan steer_oblique does not match the traced operation")
+    if bottleneck.shape != (spec.tokens, spec.lowrank):
+        raise ValueError(f"decode PDL plan bottleneck must have shape ({spec.tokens}, {spec.lowrank})")
+    if block_input.shape != (spec.tokens, spec.hidden_size):
+        raise ValueError(f"decode PDL plan block_input must have shape ({spec.tokens}, {spec.hidden_size})")
+    injection_shape = (spec.tokens, 4) if spec.has_next_injection else (1,)
+    if next_injection.shape != injection_shape:
+        raise ValueError(f"decode PDL plan next_injection must have shape {injection_shape}")
+    return state
+
+
 @torch.library.custom_op(
     "flare::mhc_decode_combine_mix_pdl_plan",
     mutates_args=("combined", "normalized", "bottleneck", "next_injection", "block_input"),
@@ -2263,15 +2332,17 @@ def _mhc_decode_combine_mix_pdl_plan(
     bottleneck: torch.Tensor,
     next_injection: torch.Tensor,
     block_input: torch.Tensor,
+    fuse_mlp: bool,
     plan_handle: int,
 ) -> None:
-    state: DecodeCombineMixPdlState = require_prepared(
-        plan_from_handle(plan_handle),
-        DECODE_COMBINE_MIX_PDL_CONTRACT.component_id,
-        residual.device,
+    state = _require_decode_pdl_state(
+        plan_handle, residual, bottleneck, next_injection, block_input, fuse_mlp=fuse_mlp,
     )
-    _check_cuda_operands_aligned(
-        (residual, block_out, norm_gain, w_down, w_up, *((shared_projected,) if state.spec.fuse_mlp else ()))
+    if state.spec.steer_rank != 0:
+        raise ValueError("steered decode PDL plan requires steering tensors")
+    _validate_launch_tensors(
+        residual, block_out, injection, norm_gain, w_down, w_up, spec=state.spec,
+        shared_projected=shared_projected, shared_gate=shared_gate,
     )
     _launch_compiled_trio(
         state.k_cn,
@@ -2310,6 +2381,7 @@ def _fake_mhc_decode_combine_mix_pdl_plan(
     bottleneck,
     next_injection,
     block_input,
+    fuse_mlp,
     plan_handle,
 ) -> None:
     pass
@@ -2352,10 +2424,9 @@ def _mhc_decode_combine_mix_steer_pdl(
     _check_cuda_operands_aligned(
         (residual, block_out, norm_gain, w_down, w_up, steer_basis, steer_read_basis)
     )
-    rows = int(residual.shape[0])
     k_cn, k_dn, k_gt = _get_compiled(
         device=residual.device,
-        tokens=rows,
+        tokens=int(residual.shape[0]),
         hidden_size=hidden_size,
         lowrank=lowrank,
         has_next_injection=has_next_injection,
@@ -2371,6 +2442,37 @@ def _mhc_decode_combine_mix_steer_pdl(
         steer_rank=steer_rank,
         steer_oblique=steer_oblique,
     )
+    _launch_compiled_steered_trio(
+        k_cn, k_dn, k_gt, residual, block_out, injection, norm_gain, w_down, w_up,
+        steer_basis, steer_read_basis, steer_strength, steer_token_scale,
+        combined, normalized, bottleneck, next_injection, block_input, eps=eps, use_m1=use_m1,
+    )
+
+
+def _launch_compiled_steered_trio(
+    k_cn,
+    k_dn,
+    k_gt,
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    steer_basis: torch.Tensor,
+    steer_read_basis: torch.Tensor,
+    steer_strength: torch.Tensor,
+    steer_token_scale: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    block_input: torch.Tensor,
+    *,
+    eps: float,
+    use_m1: bool,
+) -> None:
+    rows = int(residual.shape[0])
     G = cute.AddressSpace.gmem
     st = current_cuda_stream()
     run_compiled(
@@ -2444,6 +2546,60 @@ def _fake_mhc_decode_combine_mix_steer_pdl(
     pass
 
 
+@torch.library.custom_op(
+    "flare::mhc_decode_combine_mix_steer_pdl_plan",
+    mutates_args=("combined", "normalized", "bottleneck", "next_injection", "block_input"),
+)
+def _mhc_decode_combine_mix_steer_pdl_plan(
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    injection: torch.Tensor,
+    norm_gain: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    steer_basis: torch.Tensor,
+    steer_read_basis: torch.Tensor,
+    steer_strength: torch.Tensor,
+    steer_token_scale: torch.Tensor,
+    combined: torch.Tensor,
+    normalized: torch.Tensor,
+    bottleneck: torch.Tensor,
+    next_injection: torch.Tensor,
+    block_input: torch.Tensor,
+    steer_oblique: bool,
+    plan_handle: int,
+) -> None:
+    state = _require_decode_pdl_state(
+        plan_handle, residual, bottleneck, next_injection, block_input, steer_oblique=steer_oblique,
+    )
+    if state.spec.steer_rank <= 0:
+        raise ValueError("unsteered decode PDL plan does not accept steering tensors")
+    _validate_launch_tensors(residual, block_out, injection, norm_gain, w_down, w_up, spec=state.spec)
+    _validate_steering_tensors(
+        state.spec,
+        residual,
+        steer_basis,
+        steer_read_basis,
+        steer_strength,
+        steer_token_scale,
+    )
+    _launch_compiled_steered_trio(
+        state.k_cn, state.k_dn, state.k_gt, residual, block_out, injection, norm_gain, w_down, w_up,
+        steer_basis, steer_read_basis, steer_strength, steer_token_scale,
+        combined, normalized, bottleneck, next_injection, block_input,
+        eps=state.spec.eps, use_m1=state.spec.use_m1,
+    )
+
+
+@_mhc_decode_combine_mix_steer_pdl_plan.register_fake
+def _fake_mhc_decode_combine_mix_steer_pdl_plan(
+    residual, block_out, injection, norm_gain, w_down, w_up,
+    steer_basis, steer_read_basis, steer_strength, steer_token_scale,
+    combined, normalized, bottleneck, next_injection, block_input, steer_oblique, plan_handle,
+) -> None:
+    pass
+
+
 def warmup_decode_combine_mix_pdl(
     *,
     tokens: int,
@@ -2462,19 +2618,16 @@ def warmup_decode_combine_mix_pdl(
         raise ValueError(
             f"decode PDL combine_mix supports 1..{max_tokens} tokens on {device}, got {tokens}"
         )
-    if type(steer_rank) is not int or steer_rank not in (0, 1, 2, 3):
-        raise ValueError(f"decode PDL combine_mix supports steer_rank in (0, 1, 2, 3), got {steer_rank}")
-    if steer_rank > 0 and fuse_mlp:
-        raise ValueError("decode PDL combine_mix cannot combine inline steering with fuse_mlp")
-    use_pdl = sm120_consumer_pdl_enabled(device, default=True)
-    query = DecodeCombineMixPdlQuery(
-        tokens=int(tokens),
-        hidden_size=int(hidden_size),
-        lowrank=int(lowrank),
-        has_next_injection=bool(has_next_injection),
-        fuse_mlp=bool(fuse_mlp),
-        use_pdl=use_pdl,
-        autotune_effort=AutotuneEffort.OFF.value,
+    query = make_decode_combine_mix_pdl_query(
+        tokens=tokens,
+        hidden_size=hidden_size,
+        lowrank=lowrank,
+        has_next_injection=has_next_injection,
+        fuse_mlp=fuse_mlp,
+        device=device,
+        autotune_effort=AutotuneEffort.OFF,
+        steer_rank=steer_rank,
+        steer_oblique=steer_oblique,
     )
     identity = _device_identity_for_decode_pdl(device)
     DECODE_COMBINE_MIX_PDL_CONTRACT.validate_query(query, identity)
@@ -2491,14 +2644,14 @@ def warmup_decode_combine_mix_pdl(
         fuse_mlp=bool(fuse_mlp),
         eps=float(eps),
         use_m1=(int(tokens) == 1),
-        use_pdl=use_pdl,
+        use_pdl=query.use_pdl,
         cn_warps=cfg.cn_warps,
         down_variant=cfg.down_variant,
         down_split_k=cfg.down_split_k,
         down_warps=cfg.down_warps,
         gate_warps=cfg.gate_warps,
-        steer_rank=int(steer_rank),
-        steer_oblique=bool(steer_oblique) if steer_rank > 0 else False,
+        steer_rank=query.steer_rank,
+        steer_oblique=query.steer_oblique,
     )
     _get_compiled(
         device=device,
@@ -2545,13 +2698,11 @@ def _validate_launch_tensors(
     w_down: torch.Tensor,
     w_up: torch.Tensor,
     *,
-    tokens: int,
-    hidden_size: int,
-    fuse_mlp: bool,
+    spec: DecodeCombineMixPdlSpec | DecodeCombineMixPdlQuery,
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
 ) -> None:
-    rows = int(residual.shape[0])
+    tokens, hidden_size, fuse_mlp = spec.tokens, spec.hidden_size, spec.fuse_mlp
     residual_width = 4 * hidden_size
     if residual.shape != (tokens, residual_width) or residual.dtype != torch.bfloat16 or not residual.is_contiguous():
         raise ValueError(
@@ -2573,12 +2724,19 @@ def _validate_launch_tensors(
             f"decode PDL combine_mix requires contiguous FP32 [{residual_width}] norm_gain, "
             f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
         )
+    if w_down.device != residual.device or w_up.device != residual.device:
+        raise ValueError(f"decode PDL combine_mix requires w_down and w_up on {residual.device}")
+    error = _decode_pdl_weight_layout_error(
+        hidden_size, spec.lowrank, w_down, w_up, has_next_injection=spec.has_next_injection,
+    )
+    if error is not None:
+        raise ValueError(f"decode PDL combine_mix: {error}")
     if fuse_mlp:
         if shared_projected is None or shared_gate is None:
             raise ValueError("fused MLP decode PDL combine_mix requires shared_projected and shared_gate")
         if shared_projected.shape != block_out.shape or shared_projected.dtype != torch.bfloat16 or not shared_projected.is_contiguous():
             raise ValueError("fused MLP decode PDL combine_mix requires contiguous BF16 shared_projected")
-        if shared_gate.ndim != 2 or shared_gate.shape != (rows, 1) or shared_gate.dtype != torch.bfloat16:
+        if shared_gate.ndim != 2 or shared_gate.shape != (tokens, 1) or shared_gate.dtype != torch.bfloat16:
             raise ValueError("fused MLP decode PDL combine_mix requires BF16 [tokens, 1] shared_gate")
     aligned = (
         residual,
@@ -2612,6 +2770,49 @@ def _allocate_launch_outputs(
     return combined, normalized, bottleneck, next_inj, block_input
 
 
+def _validate_steering_tensors(
+    spec: DecodeCombineMixPdlSpec | DecodeCombineMixPdlQuery,
+    residual: torch.Tensor,
+    steer_basis: torch.Tensor | None,
+    steer_read_basis: torch.Tensor | None,
+    steer_strength: torch.Tensor | None,
+    steer_token_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    _validate_steer_rank(spec.steer_rank, spec.fuse_mlp)
+    if spec.steer_rank == 0:
+        if any(t is not None for t in (steer_basis, steer_read_basis, steer_strength, steer_token_scale)):
+            raise ValueError("unsteered decode PDL combine_mix does not accept steering tensors")
+        return None
+    if steer_basis is None or steer_strength is None or steer_token_scale is None:
+        raise ValueError("steered decode PDL combine_mix requires steer_basis, steer_strength, and steer_token_scale")
+    if not spec.steer_oblique and steer_read_basis is not None and steer_read_basis is not steer_basis:
+        raise ValueError("orthogonal steered decode PDL combine_mix does not accept a distinct steer_read_basis")
+    if spec.steer_oblique and steer_read_basis is None:
+        raise ValueError("oblique steered decode PDL combine_mix requires steer_read_basis")
+    rb = steer_basis if steer_read_basis is None else steer_read_basis
+    for label, tensor in (
+        ("steer_basis", steer_basis),
+        ("steer_read_basis", rb),
+        ("steer_strength", steer_strength),
+        ("steer_token_scale", steer_token_scale),
+    ):
+        if tensor.device != residual.device:
+            raise ValueError(f"{label} must reside on {residual.device}, got {tensor.device}")
+    for label, basis in (("steer_basis", steer_basis), ("steer_read_basis", rb)):
+        if basis.shape != (spec.steer_rank, spec.hidden_size) or basis.dtype != torch.float32 or not basis.is_contiguous():
+            raise ValueError(f"{label} must be contiguous FP32 [{spec.steer_rank}, {spec.hidden_size}]")
+    if steer_strength.shape != (spec.steer_rank,) or steer_strength.dtype != torch.float32 or not steer_strength.is_contiguous():
+        raise ValueError(f"steer_strength must be contiguous FP32 [{spec.steer_rank}]")
+    if (
+        steer_token_scale.shape not in ((spec.tokens,), (spec.tokens, 1))
+        or steer_token_scale.dtype != torch.float32
+        or not steer_token_scale.is_contiguous()
+    ):
+        raise ValueError(f"steer_token_scale must be contiguous FP32 [{spec.tokens}] or [{spec.tokens}, 1]")
+    _check_cuda_operands_aligned((steer_basis, rb))
+    return steer_basis, rb, steer_strength, steer_token_scale.view(-1)
+
+
 def launch_decode_combine_mix_pdl(
     residual: torch.Tensor,
     block_out: torch.Tensor,
@@ -2629,54 +2830,22 @@ def launch_decode_combine_mix_pdl(
     steer_token_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     _validate_launch_tensors(
-        residual, block_out, injection, norm_gain, w_down, w_up,
-        tokens=spec.tokens, hidden_size=spec.hidden_size, fuse_mlp=spec.fuse_mlp,
+        residual, block_out, injection, norm_gain, w_down, w_up, spec=spec,
         shared_projected=shared_projected, shared_gate=shared_gate,
     )
-    if type(spec.steer_rank) is not int or spec.steer_rank not in (0, 1, 2, 3):
-        raise ValueError(f"decode PDL combine_mix supports steer_rank in (0, 1, 2, 3), got {spec.steer_rank}")
-    if spec.steer_rank > 0 and spec.fuse_mlp:
-        raise ValueError("decode PDL combine_mix cannot combine inline steering with fuse_mlp")
+    steering = _validate_steering_tensors(
+        spec, residual, steer_basis, steer_read_basis, steer_strength, steer_token_scale,
+    )
     cfg = spec.resolved_config()
-    if spec.steer_rank > 0:
-        if steer_basis is None or steer_strength is None or steer_token_scale is None:
-            raise ValueError("steered decode PDL combine_mix requires steer_basis, steer_strength, and steer_token_scale")
-        if not spec.steer_oblique and steer_read_basis is not None and steer_read_basis is not steer_basis:
-            raise ValueError("orthogonal steered decode PDL combine_mix does not accept a distinct steer_read_basis")
-        rb = steer_basis if steer_read_basis is None else steer_read_basis
-        if spec.steer_oblique and steer_read_basis is None:
-            raise ValueError("oblique steered decode PDL combine_mix requires steer_read_basis")
-        for label, tensor in (
-            ("steer_basis", steer_basis),
-            ("steer_read_basis", rb),
-            ("steer_strength", steer_strength),
-            ("steer_token_scale", steer_token_scale),
-        ):
-            if tensor.device != residual.device:
-                raise ValueError(f"{label} must reside on {residual.device}, got {tensor.device}")
-        if steer_basis.shape != (spec.steer_rank, spec.hidden_size) or steer_basis.dtype != torch.float32 or not steer_basis.is_contiguous():
-            raise ValueError(f"steer_basis must be contiguous FP32 [{spec.steer_rank}, {spec.hidden_size}]")
-        if rb.shape != (spec.steer_rank, spec.hidden_size) or rb.dtype != torch.float32 or not rb.is_contiguous():
-            raise ValueError(f"steer_read_basis must be contiguous FP32 [{spec.steer_rank}, {spec.hidden_size}]")
-        if steer_strength.shape != (spec.steer_rank,) or steer_strength.dtype != torch.float32 or not steer_strength.is_contiguous():
-            raise ValueError(f"steer_strength must be contiguous FP32 [{spec.steer_rank}]")
-        if (
-            steer_token_scale.shape not in ((spec.tokens,), (spec.tokens, 1))
-            or steer_token_scale.dtype != torch.float32
-            or not steer_token_scale.is_contiguous()
-        ):
-            raise ValueError(f"steer_token_scale must be contiguous FP32 [{spec.tokens}] or [{spec.tokens}, 1]")
-        ts = steer_token_scale.view(-1)
-        _check_cuda_operands_aligned((steer_basis, rb))
-        combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
-            residual,
-            hidden_size=spec.hidden_size,
-            lowrank=spec.lowrank,
-            has_next_injection=spec.has_next_injection,
-        )
+    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
+        residual,
+        hidden_size=spec.hidden_size,
+        lowrank=spec.lowrank,
+        has_next_injection=spec.has_next_injection,
+    )
+    if steering is not None:
         _mhc_decode_combine_mix_steer_pdl(
-            residual, block_out, injection, norm_gain, w_down, w_up,
-            steer_basis, rb, steer_strength, ts,
+            residual, block_out, injection, norm_gain, w_down, w_up, *steering,
             combined, normalized, bottleneck, next_inj, block_input,
             spec.hidden_size, spec.lowrank, spec.has_next_injection,
             spec.eps, spec.use_m1, spec.use_pdl,
@@ -2684,14 +2853,6 @@ def launch_decode_combine_mix_pdl(
             spec.steer_rank, spec.steer_oblique,
         )
         return combined, block_input, (next_inj if spec.has_next_injection else None)
-    if any(t is not None for t in (steer_basis, steer_read_basis, steer_strength, steer_token_scale)):
-        raise ValueError("unsteered decode PDL combine_mix does not accept steering tensors")
-    combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
-        residual,
-        hidden_size=spec.hidden_size,
-        lowrank=spec.lowrank,
-        has_next_injection=spec.has_next_injection,
-    )
     sp = block_out if shared_projected is None else shared_projected
     sg = injection if shared_gate is None else shared_gate
     _mhc_decode_combine_mix_pdl(
@@ -2715,6 +2876,10 @@ def launch_decode_combine_mix_pdl_plan(
     plan: Plan,
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
+    steer_basis: torch.Tensor | None = None,
+    steer_read_basis: torch.Tensor | None = None,
+    steer_strength: torch.Tensor | None = None,
+    steer_token_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Launch a session-prepared ``plan_decode_combine_mix_pdl`` plan (CUDA-graph & Inductor safe)."""
     if not isinstance(plan, Plan):
@@ -2731,9 +2896,11 @@ def launch_decode_combine_mix_pdl_plan(
             f"{DECODE_COMBINE_MIX_PDL_CONTRACT.component_id} plan query must be DecodeCombineMixPdlQuery"
         )
     _validate_launch_tensors(
-        residual, block_out, injection, norm_gain, w_down, w_up,
-        tokens=query.tokens, hidden_size=query.hidden_size, fuse_mlp=query.fuse_mlp,
+        residual, block_out, injection, norm_gain, w_down, w_up, spec=query,
         shared_projected=shared_projected, shared_gate=shared_gate,
+    )
+    steering = _validate_steering_tensors(
+        query, residual, steer_basis, steer_read_basis, steer_strength, steer_token_scale,
     )
     combined, normalized, bottleneck, next_inj, block_input = _allocate_launch_outputs(
         residual,
@@ -2741,11 +2908,17 @@ def launch_decode_combine_mix_pdl_plan(
         lowrank=query.lowrank,
         has_next_injection=query.has_next_injection,
     )
+    if steering is not None:
+        _mhc_decode_combine_mix_steer_pdl_plan(
+            residual, block_out, injection, norm_gain, w_down, w_up, *steering,
+            combined, normalized, bottleneck, next_inj, block_input, query.steer_oblique, plan.handle,
+        )
+        return combined, block_input, (next_inj if query.has_next_injection else None)
     sp = block_out if shared_projected is None else shared_projected
     sg = injection if shared_gate is None else shared_gate
     _mhc_decode_combine_mix_pdl_plan(
         residual, block_out, sp, sg, injection, norm_gain, w_down, w_up,
         combined, normalized, bottleneck, next_inj, block_input,
-        plan.handle,
+        query.fuse_mlp, plan.handle,
     )
     return combined, block_input, (next_inj if query.has_next_injection else None)

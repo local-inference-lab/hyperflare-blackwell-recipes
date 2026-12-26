@@ -273,6 +273,120 @@ def test_prepared_hyperconnection_decode_pdl_matches_unfused_and_captures_graph(
         graph.reset()
 
 
+@pytest.mark.parametrize("fuse_mlp", [True, False], ids=["mlp", "oblique"])
+@torch.inference_mode()
+def test_prepared_hyperconnection_tuned_decode_pdl_replay(fuse_mlp, tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as pdl
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc
+    from hyperflare_recipes.recipes.qwen38.steering import (
+        LayerSteering,
+        steer_attention,
+    )
+
+    _requires_sm120()
+    device = torch.device("cuda:0")
+    tokens, hidden, lowrank = 8, 2560, 320
+    fixtures = []
+
+    def benchmark_inputs(query, dev, **weights):
+        inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, dev, **weights)
+        fixtures.append(weakref.ref(inputs))
+        return inputs
+
+    monkeypatch.setattr(hc, "DecodeCombineMixPdlBenchmarkInputs", benchmark_inputs)
+    with RecordedPreparationSession(
+        device=device, checkpoint="qwen-hc-decode", workload_schema="decode-pdl",
+        numerical_policy="bf16", autotune_effort="default",
+    ) as session:
+        session.cache_dir = tmp_path
+        scratch = HyperconnectionScratch.allocate(tokens, device)
+        priming = torch.zeros_like(scratch.normalized)
+        first, following = (
+            PreparedHyperconnection(
+                _make_hc_module(hidden, lowrank, has_inject=True, device=device, seed=seed),
+                scratch, priming_state=priming, session=session, name=name,
+            ) for name, seed in (("first", 101), ("following", 202))
+        )
+        first.prepare_combine_norm(
+            following, priming_state=priming, session=session, name="combine_mix", allow_combine_mix=True,
+            fuse_mlp=fuse_mlp, steer_rank=0 if fuse_mlp else 2, steer_oblique=not fuse_mlp,
+        )
+        plan = first._pdl_decode_combine_mix_mlp if fuse_mlp else first._pdl_decode_combine_mix
+        assert plan.contract is pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
+        first.functional(session=session)
+        following.functional(session=session)
+        session.tune(show_progress=False)
+        gc.collect()
+        assert fixtures and all(ref() is None for ref in fixtures)
+        assert plan.prepared.owners == ()
+        assert plan.prepared.selection.source == "tuned"
+
+        weights = (following.norm_gain, following.down.weight, following.gate.weight)
+        inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(
+            plan.query, device, norm_gain=weights[0], w_down=weights[1], w_up=weights[2],
+        )
+        residual, block, inj = inputs.residual, inputs.block_out, inputs.injection
+        shared, gate = inputs.shared_projected, inputs.shared_gate
+        outputs = (inputs.combined, inputs.block_input, inputs.next_injection)
+        if fuse_mlp:
+            references = {None: _pytorch_reference(
+                residual, block, inj, *weights, hidden_size=hidden, lowrank=lowrank, has_next_injection=True,
+                fuse_mlp=True, eps=following.eps, shared_projected=shared, shared_gate=gate,
+            )}
+        else:
+            # Match the tuned reduction order so zero scale compares identical BF16 bits.
+            plain = warmup_decode_combine_mix_pdl(
+                tokens=tokens, hidden_size=hidden, lowrank=lowrank, has_next_injection=True,
+                fuse_mlp=False, eps=following.eps, device=device, config=plan.prepared.selection.config,
+            )
+            scale = inputs.steer_token_scale.view(tokens, 1)
+            layer = LayerSteering(inputs.steer_strength, inputs.steer_basis, inputs.steer_read_basis)
+            steering = (layer.basis, layer.read_basis, layer.strength, scale)
+            references = {}
+            for value in (0.0, 1.0, 0.5):
+                ref_block = block if value == 0.0 else steer_attention(block, layer, scale.fill_(value))
+                references[value] = launch_decode_combine_mix_pdl(residual, ref_block, inj, *weights, spec=plain)
+
+        def forward():
+            if fuse_mlp:
+                result = first.combine_mix_mlp_runtime(residual, block, shared, gate, inj)
+            else:
+                result = first.combine_mix_runtime(residual, block, inj, steering_tensors=steering)
+            for out, tensor in zip(outputs, result):
+                out.copy_(tensor)
+
+        compiled = compile_forward(forward)
+        compiled()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with session.capture(), torch.cuda.graph(graph):
+                compiled()
+            session.freeze()
+            for value in ((None,) if fuse_mlp else (0.0, 1.0, 0.5, 0.0)):
+                if value is not None:
+                    scale.fill_(value)
+                for out in outputs:
+                    out.fill_(float("nan"))
+                before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before
+                for actual, expected in zip(outputs, references[value], strict=True):
+                    if value == 0.0:
+                        assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
+                    else:
+                        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+                if value in (1.0, 0.5):
+                    assert not torch.equal(outputs[0], references[0.0][0])
+            assert plan.prepared.owners == ()
+        finally:
+            graph.reset()
+
+
 @torch.inference_mode()
 def test_combine_norm_mlp_pdl_waits_before_global_access_and_dependent_launch():
     """CombineNormMlpPdl must emit griddepcontrol.wait before launch_dependents and global memory ops."""
@@ -386,6 +500,7 @@ def test_combine_norm_mlp_pdl_waits_before_global_access_and_dependent_launch():
         (2560, 320, 40, 10, "dsmem16", 1, 8, 8),
         (2560, 320, 40, 10, "dsmem16", 2, 4, 8),
         (2560, 320, 64, 10, "dsmem16", 2, 4, 8),
+        (2560, 320, 64, 10, "dsmem16", 4, 8, 8),
         # Generalized shape beyond (2048, 2560)
         (3072, 384, 16, 12, "dsmem16", 2, 8, 8),
     ],

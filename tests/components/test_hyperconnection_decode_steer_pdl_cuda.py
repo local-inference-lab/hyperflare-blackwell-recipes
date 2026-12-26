@@ -11,11 +11,17 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+    DecodeCombineMixPdlBenchmarkInputs,
     decode_combine_mix_pdl_max_tokens,
     launch_decode_combine_mix_pdl,
+    launch_decode_combine_mix_pdl_plan,
+    make_decode_combine_mix_pdl_query,
+    plan_decode_combine_mix_pdl,
+    prepare_decode_combine_mix_pdl_call,
     warmup_decode_combine_mix_pdl,
 )
 from hyperflare_recipes.recipes.qwen38.steering import LayerSteering, steer_attention
+from ignition.preparation.tuning import RecordedPreparationSession
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and os.environ.get("FLARE_RUN_CUDA_TESTS") == "1"),
@@ -95,6 +101,52 @@ def test_decode_combine_mix_steer_pdl_parity_and_zero_bit_exact(
     assert (i_f.float() - i_ref.float()).abs().max().item() < 1e-2
     if tokens > 1:
         assert torch.equal(c_f[0::2], c_un[0::2])
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3])
+@pytest.mark.parametrize("oblique", [False, True])
+def test_decode_combine_mix_steered_plan_above_sm120_heuristic(rank, oblique):
+    from dataclasses import replace
+
+    _requires_sm120()
+    device = torch.device("cuda:0")
+    query = make_decode_combine_mix_pdl_query(
+        tokens=40, hidden_size=2048, lowrank=256, device=device, autotune_effort="off",
+        steer_rank=rank, steer_oblique=oblique,
+    )
+    inputs = DecodeCombineMixPdlBenchmarkInputs(query, device)
+    residual, block, inj = inputs.residual, inputs.block_out, inputs.injection
+    weights = (inputs.norm_gain, inputs.w_down, inputs.w_up)
+    basis, strength, scale = inputs.steer_basis, inputs.steer_strength, inputs.steer_token_scale
+    read = inputs.steer_read_basis if oblique else None
+
+    def prepare(state):
+        return prepare_decode_combine_mix_pdl_call(
+            state, residual=residual, block_out=block, injection=inj,
+            norm_gain=inputs.norm_gain, w_down=inputs.w_down, w_up=inputs.w_up,
+        )
+
+    with RecordedPreparationSession(
+        device=device, checkpoint="qwen-hc-40", workload_schema="decode-steering",
+        numerical_policy="bf16", autotune_effort="off",
+    ) as session:
+        plain = plan_decode_combine_mix_pdl(replace(query, steer_rank=0, steer_oblique=False), device=device)
+        steered = plan_decode_combine_mix_pdl(query, device=device)
+        session.declare((plain.request(name="plain", prepare_call=prepare),
+                         steered.request(name="steered", prepare_call=prepare)))
+        session.tune(show_progress=False)
+        assert steered.prepared.selection.config.down_variant == "dsmem16"
+        assert steered.prepared.owners == ()
+        ref_block = steer_attention(block, LayerSteering(strength, basis, read), scale[:, None])
+        reference = launch_decode_combine_mix_pdl_plan(residual, ref_block, inj, *weights, plan=plain)
+        result = launch_decode_combine_mix_pdl_plan(
+            residual, block, inj, *weights, plan=steered, steer_basis=basis, steer_read_basis=read,
+            steer_strength=strength, steer_token_scale=scale,
+        )
+        inactive = scale == 0
+        for actual, expected in zip(result, reference, strict=True):
+            assert torch.equal(actual[inactive].view(torch.uint16), expected[inactive].view(torch.uint16))
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("hidden_size,lowrank", [(2048, 256), (2560, 320)])

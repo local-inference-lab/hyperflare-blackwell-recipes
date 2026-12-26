@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -770,15 +770,53 @@ def test_make_decode_combine_mix_pdl_query_effort_defaults_and_validation(monkey
             )
 
 
-def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkeypatch):
-    """Both launch_decode_combine_mix_pdl_plan and _mhc_decode_combine_mix_pdl_plan enforce operand device."""
+def test_decode_pdl_steering_query_and_compile_jobs():
+    from b12x.preparation import CompileJob, plan_compile_jobs
+
+    contract = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
+    assert contract.query_schema_version == 2
+    geometry = {"tokens": 8, "hidden_size": 2048, "lowrank": 256}
+    plain = pdl.DecodeCombineMixPdlQuery(**geometry)
+    assert plain.steer_rank == 0 and plain.steer_oblique is False
+    assert pdl.make_decode_combine_mix_pdl_query(**geometry, steer_oblique=True) == plain
+    for rank in (-1, 4, True, False, 1.0):
+        with pytest.raises(ValueError, match="steer_rank"):
+            contract.validate_query(replace(plain, steer_rank=rank), None)
+        with pytest.raises(ValueError, match="steer_rank"):
+            pdl.make_decode_combine_mix_pdl_query(**geometry, steer_rank=rank)
+    with pytest.raises(TypeError, match="steer_oblique"):
+        contract.validate_query(replace(plain, steer_rank=1, steer_oblique=1), None)
+    with pytest.raises(ValueError, match="steer_oblique"):
+        contract.validate_query(replace(plain, steer_oblique=True), None)
+    with pytest.raises(ValueError, match="fuse_mlp"):
+        contract.validate_query(replace(plain, fuse_mlp=True, steer_rank=2), None)
+
+    jobs = set()
+    for rank, oblique in ((0, False), (1, False), (2, False), (2, True), (3, True)):
+        query = pdl.make_decode_combine_mix_pdl_query(**geometry, steer_rank=rank, steer_oblique=int(oblique))
+        encoded = contract.encode_query(query)
+        assert encoded["steer_rank"] == rank and encoded["steer_oblique"] is oblique
+        contract.validate_query(query, None)
+        config = contract.default_config(query, None)
+        contract.validate_config(query, config, None)
+        plan = pdl.plan_decode_combine_mix_pdl(query, device="cuda:0")
+        batch = plan_compile_jobs(plan, config, SimpleNamespace(ordinal=0))
+        assert batch[0].args == (2048, False, True, config.cn_warps, CompileJob.DEVICE_ORDINAL, rank, oblique)
+        jobs.update(batch)
+    # Only the combine kernel specializes on the steering mode.
+    assert len(jobs) == 5 + 2
+
+
+@pytest.mark.parametrize("steer_rank", [0, 2])
+def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkeypatch, steer_rank):
+    """Both plan operators require the prepared device to match the residual."""
     from b12x.preparation import plan_from_handle
 
-    query = pdl.DecodeCombineMixPdlQuery(tokens=4, hidden_size=2560, lowrank=320)
+    query = pdl.DecodeCombineMixPdlQuery(tokens=4, hidden_size=2560, lowrank=320, steer_rank=steer_rank)
     plan = pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0"))
     spec = pdl.DecodeCombineMixPdlSpec(
         tokens=4, hidden_size=2560, lowrank=320,
-        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=True,
+        has_next_injection=True, fuse_mlp=False, eps=1e-6, use_m1=False, use_pdl=True, steer_rank=steer_rank,
     )
     fake_state = pdl.DecodeCombineMixPdlState(
         query=query,
@@ -795,8 +833,6 @@ def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkey
     )
     object.__setattr__(plan, "_prepared", fake_prepared)
 
-    # Concrete launch_decode_combine_mix_pdl_plan dispatches into _mhc_decode_combine_mix_pdl_plan,
-    # where require_prepared enforces operand device (while leaving the traced wrapper free of _prepared).
     seen_devices: list[torch.device] = []
     orig_require = pdl.require_prepared
 
@@ -814,7 +850,10 @@ def test_decode_pdl_plan_launch_passes_operand_device_to_require_prepared(monkey
     assert plan_from_handle(int(plan.handle)) is plan
     with pytest.raises(ValueError, match="plan and tensor device differ"):
         pdl.launch_decode_combine_mix_pdl_plan(
-            z_res, z_blk, z_inj, z_gain, z_wd, z_wu, plan=plan
+            z_res, z_blk, z_inj, z_gain, z_wd, z_wu, plan=plan,
+            steer_basis=torch.zeros(steer_rank, 2560) if steer_rank else None,
+            steer_strength=torch.ones(steer_rank) if steer_rank else None,
+            steer_token_scale=torch.ones(4) if steer_rank else None,
         )
     assert seen_devices == [torch.device("cpu")]
 
@@ -922,9 +961,9 @@ def test_decode_pdl_fake_tensor_and_make_fx_tracing_avoids_data_ptr(fuse_mlp):
         )
 
 
-def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds():
+@pytest.mark.parametrize("steered", [False, True])
+def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds(steered):
     """torch.compile preserves plan.handle as a SymInt placeholder and rebinds to a fresh Plan without recompiling."""
-    from dataclasses import replace
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     graphs = []
@@ -944,7 +983,8 @@ def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds():
     k = 4 * hidden_size
     query = pdl.DecodeCombineMixPdlQuery(
         tokens=tokens, hidden_size=hidden_size, lowrank=lowrank,
-        has_next_injection=True, fuse_mlp=True, use_pdl=True,
+        has_next_injection=True, fuse_mlp=not steered, use_pdl=True,
+        steer_rank=2 if steered else 0, steer_oblique=steered,
     )
     holder = SimpleNamespace(plan=pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0")))
     expected_handles = [holder.plan.handle]
@@ -953,8 +993,20 @@ def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds():
         fake_dev = torch.device("cuda:0")
         res = torch.empty((tokens, k), dtype=torch.bfloat16, device=fake_dev)
         blk = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev)
-        sp = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev)
-        sg = torch.empty((tokens, 1), dtype=torch.bfloat16, device=fake_dev)
+        if steered:
+            options = {
+                "steer_basis": torch.empty((2, hidden_size), dtype=torch.float32, device=fake_dev),
+                "steer_read_basis": torch.empty((2, hidden_size), dtype=torch.float32, device=fake_dev),
+                "steer_strength": torch.empty(2, dtype=torch.float32, device=fake_dev),
+                "steer_token_scale": torch.empty((tokens, 1), dtype=torch.float32, device=fake_dev),
+            }
+            op = torch.ops.flare.mhc_decode_combine_mix_steer_pdl_plan.default
+        else:
+            options = {
+                "shared_projected": torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=fake_dev),
+                "shared_gate": torch.empty((tokens, 1), dtype=torch.bfloat16, device=fake_dev),
+            }
+            op = torch.ops.flare.mhc_decode_combine_mix_pdl_plan.default
         inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=fake_dev)
         gain = torch.empty((k,), dtype=torch.float32, device=fake_dev)
         wd = torch.empty((336, k), dtype=torch.bfloat16, device=fake_dev)
@@ -962,14 +1014,15 @@ def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds():
 
         compiled = torch.compile(
             lambda r, b: pdl.launch_decode_combine_mix_pdl_plan(
-                r, b, inj, gain, wd, wu, plan=holder.plan, shared_projected=sp, shared_gate=sg
+                r, b, inj, gain, wd, wu, plan=holder.plan, **options
             ),
             backend=backend,
             fullgraph=True,
             dynamic=False,
         )
         c1, b1, ni1 = compiled(res, blk)
-        holder.plan = replace(holder.plan)
+        config = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT.default_config(query, None)
+        holder.plan = replace(holder.plan, override=replace(config, cn_warps=4, gate_warps=8))
         expected_handles.append(holder.plan.handle)
         c2, b2, ni2 = compiled(res, blk)
 
@@ -978,10 +1031,7 @@ def test_decode_pdl_plan_traces_with_unbacked_symint_handle_and_rebinds():
     assert ni1 is not None and ni2 is not None and ni1.shape == ni2.shape == (tokens, 4)
     assert len(graphs) == 1
     assert handles == expected_handles
-    calls = [
-        node for node in graphs[0].graph.nodes
-        if node.target is torch.ops.flare.mhc_decode_combine_mix_pdl_plan.default
-    ]
+    calls = [node for node in graphs[0].graph.nodes if node.target is op]
     assert len(calls) == 1
     handle_node = calls[0].args[-1]
     assert handle_node.op == "placeholder"
@@ -1153,6 +1203,35 @@ def test_decode_combine_mix_pdl_steering_validation(monkeypatch):
         )
 
 
+def test_decode_pdl_plan_rejects_incompatible_steering_tensors():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    query = pdl.DecodeCombineMixPdlQuery(tokens=4, hidden_size=2048, lowrank=256, steer_rank=2, steer_oblique=True)
+    plan = pdl.plan_decode_combine_mix_pdl(query, device="cuda:0")
+    with FakeTensorMode():
+        inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, torch.device("cpu"))
+        args = (inputs.residual, inputs.block_out, inputs.injection, inputs.norm_gain, inputs.w_down, inputs.w_up)
+        steering = {
+            "steer_basis": inputs.steer_basis, "steer_read_basis": inputs.steer_read_basis,
+            "steer_strength": inputs.steer_strength, "steer_token_scale": inputs.steer_token_scale,
+        }
+        for name, value in (
+            ("steer_basis", None), ("steer_read_basis", None), ("steer_strength", None), ("steer_token_scale", None),
+            ("steer_basis", torch.empty((1, 2048))), ("steer_read_basis", torch.empty((2, 2048), dtype=torch.bfloat16)),
+            ("steer_strength", torch.empty(3)), ("steer_token_scale", torch.empty(8)[::2]),
+            ("steer_token_scale", torch.empty(4, device="cuda:0")),
+        ):
+            with pytest.raises(ValueError, match=name):
+                pdl.launch_decode_combine_mix_pdl_plan(*args, plan=plan, **{**steering, name: value})
+        ortho = pdl.plan_decode_combine_mix_pdl(replace(query, steer_oblique=False), device="cuda:0")
+        with pytest.raises(ValueError, match="distinct steer_read_basis"):
+            pdl.launch_decode_combine_mix_pdl_plan(*args, plan=ortho, **steering)
+        plain = pdl.plan_decode_combine_mix_pdl(replace(query, steer_rank=0, steer_oblique=False), device="cuda:0")
+        for name, value in steering.items():
+            with pytest.raises(ValueError, match="does not accept steering tensors"):
+                pdl.launch_decode_combine_mix_pdl_plan(*args, plan=plain, **{name: value})
+
+
 def test_decode_steer_pdl_fake_tensor_and_make_fx_tracing_avoids_data_ptr():
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.proxy_tensor import make_fx
@@ -1164,10 +1243,17 @@ def test_decode_steer_pdl_fake_tensor_and_make_fx_tracing_avoids_data_ptr():
         steer_rank=2, steer_oblique=True,
     )
 
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=tokens, hidden_size=hidden_size, lowrank=lowrank, steer_rank=2, steer_oblique=True,
+    )
+    plan = pdl.plan_decode_combine_mix_pdl(query, device="cuda:0")
+
     def fn(res, blk, inj, gain, w_down, w_up, sb, srb, svec, ts):
-        return pdl.launch_decode_combine_mix_pdl(
-            res, blk, inj, gain, w_down, w_up, spec=spec,
-            steer_basis=sb, steer_read_basis=srb, steer_strength=svec, steer_token_scale=ts,
+        args = (res, blk, inj, gain, w_down, w_up)
+        steering = {"steer_basis": sb, "steer_read_basis": srb, "steer_strength": svec, "steer_token_scale": ts}
+        return (
+            pdl.launch_decode_combine_mix_pdl(*args, spec=spec, **steering),
+            pdl.launch_decode_combine_mix_pdl_plan(*args, plan=plan, **steering),
         )
 
     with FakeTensorMode():
@@ -1184,6 +1270,211 @@ def test_decode_steer_pdl_fake_tensor_and_make_fx_tracing_avoids_data_ptr():
         gm = make_fx(fn)(res, blk, inj, gain, w_down, w_up, sb, srb, svec, ts)
     targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
     assert torch.ops.flare.mhc_decode_combine_mix_steer_pdl.default in targets
+    assert torch.ops.flare.mhc_decode_combine_mix_steer_pdl_plan.default in targets
+
+
+@pytest.mark.parametrize("rank,oblique", [(1, False), (2, True), (3, False)])
+def test_decode_pdl_benchmark_steering_inputs(rank, oblique):
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=4, hidden_size=1024, lowrank=128, steer_rank=rank, steer_oblique=oblique,
+    )
+    inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, torch.device("cpu"))
+    basis, read = inputs.steer_basis, inputs.steer_read_basis
+    torch.testing.assert_close(basis @ basis.T, torch.eye(rank))
+    torch.testing.assert_close(read.norm(dim=1), torch.ones(rank))
+    if oblique:
+        assert not torch.equal(basis, read)
+    else:
+        assert read is basis
+    assert inputs.steer_strength.shape == (rank,) and (inputs.steer_strength > 0).all()
+    assert inputs.steer_token_scale.shape == (query.tokens,)
+    assert set(inputs.steer_token_scale.tolist()) == {0.0, 0.5, 1.0}
+
+
+def test_decode_pdl_session_effort():
+    from b12x.preparation import AutotuneEffort
+
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc
+
+    effort = hc.PreparedHyperconnection._session_autotune_effort
+    assert effort(None) == "off"
+    assert effort(SimpleNamespace(autotune=False)) == "off"
+    assert effort(SimpleNamespace(autotune=True)) == "default"
+    assert effort(SimpleNamespace(autotune_effort=AutotuneEffort.AUDIT)) == "audit"
+    assert effort(SimpleNamespace(autotune_effort="off", autotune=True)) == "off"
+
+
+@pytest.mark.parametrize("effort", [None, "off", "default"])
+def test_decode_pdl_recipe_session_and_runtime(monkeypatch, effort):
+    """Exercise declaration, candidate binding, publication and tracing without CUDA execution."""
+    import gc
+    import weakref
+    from contextlib import nullcontext
+
+    from b12x._lib.compile_pool import CompilationPlan
+    from b12x.preparation import DetectedDevice, Plan, PreparationJob
+    from b12x.preparation._measurement import RaceMeasurements
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc
+
+    # The CPU session has no device ordinal. Keep CUDA placement in the declaration only.
+    device = torch.device("cuda")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (24 << 30, 32 << 30))
+    monkeypatch.setattr(pdl, "get_active_sm_count", lambda dev: 48)
+    monkeypatch.setattr(pdl, "sm120_consumer_pdl_enabled", lambda dev, default: True)
+    warmups, launches, fixtures = [], [], []
+    monkeypatch.setattr(pdl, "_get_compiled", lambda **kwargs: warmups.append(kwargs))
+    monkeypatch.setattr(pdl, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(pdl, "run_compiled", lambda program, args: launches.append(program))
+    for factory in ("compile_decode_combine_norm_pdl", "compile_decode_down_pdl", "compile_decode_gate_pdl"):
+        monkeypatch.setattr(pdl, factory, lambda *args: args)
+    monkeypatch.setattr("b12x.preparation.session.describe_compilation", lambda job: CompilationPlan(job, ()))
+    monkeypatch.setattr(PreparationJob, "_choice_key", lambda *args: None)
+
+    bound_weights = []
+
+    def record_weights(*kernels, norm_gain, w_down, w_up, **kwargs):
+        bound_weights.append((norm_gain, w_down, w_up))
+
+    def measure(self, trials, **kwargs):
+        # Use deterministic timings for the real candidate calls primed by b12x.
+        yield "gpu"
+        state = trials[0].state
+        if not bound_weights and state.query == requests["attention"].plan.query:
+            # Equal queries can race once. Bind both requests while the fixture is live.
+            a, b = (requests[name].benchmark_call(state) for name in ("attention", "attention_b"))
+            assert a.owners[0] is b.owners[0]
+            with monkeypatch.context() as probe:
+                probe.setattr(pdl, "_launch_compiled_trio", record_weights)
+                b.invoke()
+                a.invoke()
+        return RaceMeasurements(tuple(1.0 + t.index for t in trials), 0)
+
+    def benchmark_inputs(query, dev, **weights):
+        assert dev == device
+        randn = torch.randn
+
+        def draw(shape, **kwargs):
+            assert shape not in ((lowrank + 4, 4 * hidden), (lowrank + 16, 4 * hidden), (4 * hidden, lowrank))
+            return randn(shape, **kwargs)
+
+        with monkeypatch.context() as probe:
+            probe.setattr(torch, "randn", draw)
+            inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, torch.device("cpu"), **weights)
+        assert any(
+            inputs.w_down is layer.down.weight and inputs.w_up is layer.gate.weight and inputs.norm_gain is layer.norm_gain
+            for layer in (following, following_b)
+        )
+        scratch = {residual.data_ptr(), block.data_ptr(), inj.data_ptr()}
+        for tensor in (inputs.residual, inputs.block_out, inputs.injection, inputs.combined,
+                       inputs.normalized, inputs.bottleneck, inputs.next_injection, inputs.block_input):
+            assert tensor.data_ptr() not in scratch
+        fixtures.append(weakref.ref(inputs))
+        return inputs
+
+    monkeypatch.setattr(PreparationJob, "_measure", measure)
+    monkeypatch.setattr(hc, "DecodeCombineMixPdlBenchmarkInputs", benchmark_inputs)
+    tokens, hidden, lowrank = 4, 2048, 256
+    residual = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16)
+    block = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    inj = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+
+    def make_layer():
+        gate = object.__new__(hc.PreparedHyperconnectionGate)
+        gate.weight = torch.empty((4 * hidden, lowrank), dtype=torch.bfloat16)
+        return SimpleNamespace(
+            tokens=tokens, lowrank=lowrank, eps=1e-5, injection=inj, gate=gate, norm_gain=torch.ones(4 * hidden),
+            down=SimpleNamespace(weight=torch.empty((lowrank + 4, 4 * hidden), dtype=torch.bfloat16)),
+        )
+
+    following = make_layer()
+    following_b = make_layer() if effort == "default" else None
+
+    def trace_runtime(mixer, mlp, rank):
+        steering = None
+        if rank:
+            steering = (torch.empty(rank, hidden), torch.empty(rank, hidden), torch.ones(rank), torch.ones(tokens))
+
+        def forward():
+            if mlp:
+                return mixer.combine_mix_mlp_runtime(residual, block, block, inj[:, :1], inj)
+            return mixer.combine_mix_runtime(residual, block, inj, steering_tensors=steering)
+
+        return make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)()
+
+    cases = (("attention", False, 0), ("mlp", True, 0), ("steered", False, 2))
+    if following_b is not None:
+        cases += (("attention_b", False, 0),)
+    context = nullcontext() if effort is None else RecordedPreparationSession(
+        device=DetectedDevice(None, None), checkpoint="decode-pdl", workload_schema="qwen-hc",
+        numerical_policy="bf16", autotune_effort=effort,
+    )
+    with context as session:
+        mixers = {}
+        for name, mlp, rank in cases:
+            first = object.__new__(hc.PreparedHyperconnection)
+            first.tokens, first.hidden_size, first.injection, first.plans = tokens, hidden, inj, {}
+            first.scratch = SimpleNamespace(normalized=_FakeCudaTensor(residual.shape, device=device),
+                                            block_input=block, injection_logits=inj)
+            first.prepare_combine_norm(
+                following_b if name == "attention_b" else following, priming_state=residual, session=session,
+                name=name, allow_combine_mix=True, fuse_mlp=mlp, steer_rank=rank, steer_oblique=bool(rank),
+            )
+            assert "combine_norm" not in first.plans
+            assert first.has_combine_mix_mlp is mlp and first.has_combine_mix is not mlp
+            assert first.has_fused_steering is bool(rank)
+            mixers[name] = first
+        assert not fixtures and not launches
+        if session is not None:
+            assert not warmups
+            requests = dict(session._recorded_requests)
+            with monkeypatch.context() as cuda:
+                cuda.setattr(torch.cuda, "device", lambda ordinal: nullcontext())
+                session.tune()
+            gc.collect()
+            if effort == "default":
+                assert len(fixtures) == len({request.plan.query for request in requests.values()})
+                for (gain, down, up), layer in zip(bound_weights, (following_b, following), strict=True):
+                    assert gain is layer.norm_gain and down is layer.down.weight and up is layer.gate.weight
+            else:
+                assert not fixtures
+            assert all(ref() is None for ref in fixtures)
+            assert bool(launches) is (effort == "default")
+        else:
+            assert [(w["fuse_mlp"], w["steer_rank"]) for w in warmups] == [(mlp, rank) for _, mlp, rank in cases]
+
+        for name, mlp, rank in cases:
+            first = mixers[name]
+            target = first._pdl_decode_combine_mix_mlp if mlp else first._pdl_decode_combine_mix
+            if session is None:
+                assert isinstance(target, pdl.DecodeCombineMixPdlSpec)
+                spec = target
+                op = (torch.ops.flare.mhc_decode_combine_mix_steer_pdl if rank
+                      else torch.ops.flare.mhc_decode_combine_mix_pdl)
+            else:
+                assert isinstance(target, Plan) and requests[name].plan is target
+                assert target.query.autotune_effort == effort
+                assert target.prepared.owners == ()
+                state = target.prepared.state
+                spec = state.spec
+                assert state.k_cn[-2:] == (rank, bool(rank))
+                prime = requests[name].prepare_call(state)
+                assert prime.owners == ()
+                launches.clear()
+                prime.invoke()
+                assert launches == [state.k_cn, state.k_dn, state.k_gt]
+                op = (torch.ops.flare.mhc_decode_combine_mix_steer_pdl_plan if rank
+                      else torch.ops.flare.mhc_decode_combine_mix_pdl_plan)
+            assert (spec.fuse_mlp, spec.steer_rank, spec.steer_oblique, spec.eps) == (mlp, rank, bool(rank), following.eps)
+            graph = trace_runtime(first, mlp, rank)
+            calls = [node for node in graph.graph.nodes if node.target is op.default]
+            assert len(calls) == 1
+            if session is not None:
+                assert calls[0].args[-1] == target.handle
 
 
 def test_prepared_hyperconnection_combine_mix_runtime_rejects_steering_without_pdl():
@@ -1280,3 +1571,172 @@ def test_qwen38_decoder_skips_fused_steering_for_zero_scalar_strength():
     assert _fused_steering_spec(zero_scalar, hidden_size) == (0, False)
     assert _fused_steering_spec(nonzero_scalar, hidden_size) == (2, True)
     assert _fused_steering_spec(zero_tensor, hidden_size) == (2, False)
+
+
+@pytest.fixture
+def cpu_decode_plans(monkeypatch):
+    """Exercise handle resolution and launch validation with CPU operands and recorded kernel submissions."""
+    launches = []
+    for factory in ("compile_decode_combine_norm_pdl", "compile_decode_down_pdl", "compile_decode_gate_pdl"):
+        monkeypatch.setattr(pdl, factory, lambda *args: args)
+    monkeypatch.setattr(pdl, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(pdl, "run_compiled", lambda program, args: launches.append(program))
+    require = pdl.require_prepared
+    monkeypatch.setattr(pdl, "require_prepared", lambda plan, component, device: require(plan, component))
+
+    def prepare(query, *, config=None, eps=1e-6):
+        plan = pdl.plan_decode_combine_mix_pdl(query, device="cuda:0", override=config, eps=eps)
+        config = config or plan.contract.default_config(query, None)
+        plan.contract.validate_config(query, config, None)
+        state = plan._materialize(SimpleNamespace(config=config), SimpleNamespace(ordinal=0))
+        object.__setattr__(plan, "_prepared", SimpleNamespace(state=state, closed=False))
+        return plan
+
+    return prepare, launches
+
+
+@pytest.mark.parametrize("has_injection,mlp,rank,oblique", [
+    (True, False, 1, False), (False, False, 2, True),
+    (True, False, 0, False), (False, True, 0, False),
+])
+def test_decode_pdl_plan_rebind_checks_traced_contract(cpu_decode_plans, has_injection, mlp, rank, oblique):
+    prepare, launches = cpu_decode_plans
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=4, hidden_size=2048, lowrank=256, has_next_injection=has_injection,
+        fuse_mlp=mlp, steer_rank=rank, steer_oblique=oblique,
+    )
+    plan = prepare(query)
+    inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, torch.device("cpu"))
+    recorded = []
+
+    def backend(graph, examples):
+        def run(*args):
+            recorded.append((graph, args))
+            return graph.forward(*args)
+        return run
+
+    def forward():
+        return pdl.launch_decode_combine_mix_pdl_plan(
+            inputs.residual, inputs.block_out, inputs.injection, inputs.norm_gain, inputs.w_down, inputs.w_up,
+            plan=plan, shared_projected=inputs.shared_projected if mlp else None,
+            shared_gate=inputs.shared_gate if mlp else None, steer_basis=inputs.steer_basis,
+            steer_read_basis=inputs.steer_read_basis, steer_strength=inputs.steer_strength,
+            steer_token_scale=inputs.steer_token_scale,
+        )
+
+    with torch.compiler.config.patch(unbacked_sources=r".*\._?handle$"):
+        result = torch.compile(forward, backend=backend, fullgraph=True, dynamic=False)()
+    assert (result[2] is not None) is has_injection
+    (graph, args), = recorded
+    # Replace only the symbolic handle. Running the Python wrapper again could retrace a different contract.
+    index, = (i for i, arg in enumerate(args) if type(arg) is int and arg == plan.handle)
+
+    def rebind(target):
+        return graph(*args[:index], target.handle, *args[index + 1:])
+
+    config = replace(plan.prepared.state.config, cn_warps=4, down_split_k=2, down_warps=4, gate_warps=8)
+    compatible = prepare(query, config=config, eps=1e-5)
+    launches.clear()
+    rebind(compatible)
+    state = compatible.prepared.state
+    assert launches == [state.k_cn, state.k_dn, state.k_gt]
+    launches.clear()
+
+    mismatches = [
+        ({"has_next_injection": not has_injection}, "next_injection"),
+        ({"tokens": 8}, "bottleneck"),
+        ({"hidden_size": 2560}, "block_input"),
+        ({"lowrank": 128}, "bottleneck"),
+    ]
+    if rank:
+        mismatches.extend([
+            ({"steer_rank": 3}, "steer_basis"),
+            ({"steer_oblique": not oblique}, "steer_oblique"),
+        ])
+        if not oblique:
+            mismatches.append(({"steer_rank": 0}, "does not accept steering"))
+    else:
+        mismatches.append(({"fuse_mlp": not mlp}, "fuse_mlp"))
+        if not mlp:
+            mismatches.append(({"steer_rank": 2}, "requires steering"))
+    for changes, error in mismatches:
+        target = prepare(replace(query, **changes))
+        with pytest.raises(ValueError, match=error):
+            rebind(target)
+        assert not launches
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+@pytest.mark.parametrize("has_injection", [False, True])
+def test_decode_pdl_plan_rejects_invalid_projections(cpu_decode_plans, rank, has_injection):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    prepare, launches = cpu_decode_plans
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=4, hidden_size=1024, lowrank=128, has_next_injection=has_injection, steer_rank=rank,
+    )
+    plan = prepare(query)
+    inputs = pdl.DecodeCombineMixPdlBenchmarkInputs(query, torch.device("cpu"))
+
+    def launch(w_down, w_up):
+        return pdl.launch_decode_combine_mix_pdl_plan(
+            inputs.residual, inputs.block_out, inputs.injection, inputs.norm_gain, w_down, w_up, plan=plan,
+            steer_basis=inputs.steer_basis, steer_strength=inputs.steer_strength, steer_token_scale=inputs.steer_token_scale,
+        )
+
+    width = 4 * query.hidden_size
+    rows = query.lowrank + (4 if has_injection else 0)
+    down, up = inputs.w_down[:rows], inputs.w_up
+    # Meta operands select the fake operator, so check mixed devices at the public boundary.
+    with pytest.raises(ValueError, match="w_down"):
+        launch(torch.empty_like(down, device="meta"), up)
+    with pytest.raises(ValueError, match="w_up"):
+        launch(down, torch.empty_like(up, device="meta"))
+    assert not launches
+
+    traced = make_fx(launch, tracing_mode="fake", _allow_non_fake_inputs=True)(down, up)
+    for run in (launch, traced):
+        run(down, up)
+        assert len(launches) == 3
+        launches.clear()
+        for name, weight in (("w_down", down), ("w_up", up)):
+            m, n = weight.shape
+            for invalid in (
+                weight.new_empty((n, m)).T,
+                weight.new_empty((m, n + 8))[:, :n],
+                weight.new_empty((m, n), dtype=torch.float16),
+                weight[:-1], weight.new_empty((m + 1, n)), weight.new_empty((m, n - 1)),
+            ):
+                args = (invalid, up) if name == "w_down" else (down, invalid)
+                with pytest.raises(ValueError, match=name):
+                    run(*args)
+                assert not launches
+        wrong_rows = query.lowrank if has_injection else query.lowrank + 4
+        with pytest.raises(ValueError, match="w_down"):
+            run(down.new_empty((wrong_rows, width)), up)
+        assert not launches
+
+
+def test_decode_pdl_equal_queries_preserve_distinct_eps_per_plan(monkeypatch):
+    """Two plans sharing an identical DecodeCombineMixPdlQuery materialize independent spec.eps values."""
+    monkeypatch.setattr(pdl, "compile_decode_combine_norm_pdl", lambda *a, **kw: SimpleNamespace(kind="cn"))
+    monkeypatch.setattr(pdl, "compile_decode_down_pdl", lambda *a, **kw: SimpleNamespace(kind="dn"))
+    monkeypatch.setattr(pdl, "compile_decode_gate_pdl", lambda *a, **kw: SimpleNamespace(kind="gt"))
+    monkeypatch.setattr(pdl, "load_programs", lambda _progs: None)
+    monkeypatch.setattr(pdl, "attach_programs", lambda state, *_progs: state)
+
+    query = pdl.DecodeCombineMixPdlQuery(
+        tokens=8, hidden_size=2560, lowrank=320, has_next_injection=True,
+        fuse_mlp=False, use_pdl=True, steer_rank=2, steer_oblique=True,
+    )
+    cfg = pdl.DecodeCombineMixPdlConfig(
+        cn_warps=8, down_variant="dsmem8", down_split_k=4, down_warps=8, gate_warps=4,
+    )
+    plan_a = pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0"), eps=1e-6)
+    plan_b = pdl.plan_decode_combine_mix_pdl(query, device=torch.device("cuda:0"), eps=1e-5)
+    selection = SimpleNamespace(config=cfg)
+    detected = SimpleNamespace(ordinal=0)
+    state_a = plan_a._materialize(selection, detected)
+    state_b = plan_b._materialize(selection, detected)
+    assert state_a.spec.eps == pytest.approx(1e-6)
+    assert state_b.spec.eps == pytest.approx(1e-5)
