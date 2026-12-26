@@ -5,6 +5,7 @@
 
 import torch
 from hyperflare_recipes.components.speculation import _geometry, _metadata, _tensor, _live, _sliced
+from hyperflare_recipes.components.speculative_grammar import grammar_mask_words
 from flashinfer import sampling
 from flashinfer.utils import device_support_pdl
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -54,10 +55,18 @@ class UnfusedSpeculativeDistributions:
         if (grammar_masks is None) != (grammar_mask_count is None):
             raise ValueError("conditional grammar masks and counts must be provided together")
         if grammar_masks is not None:
-            _tensor(grammar_masks, (requests.capacity, 8, (vocab + 31) // 32), torch.int32, device, "grammar_masks")
+            if grammar_masks.ndim != 3 or not 1 <= grammar_masks.shape[1] < 1 << 31:
+                raise ValueError("conditional grammar requires a positive Int32 mask-row capacity")
+            _tensor(
+                grammar_masks,
+                (requests.capacity, grammar_masks.shape[1], grammar_mask_words(vocab)),
+                torch.int32,
+                device,
+                "grammar_masks",
+            )
             _tensor(grammar_mask_count, (requests.capacity,), torch.int32, device, "grammar_mask_count")
-            if width + prefix_offset > 8:
-                raise ValueError("conditional grammar prefix exceeds eight mask rows")
+            if width + prefix_offset > grammar_masks.shape[1]:
+                raise ValueError("conditional grammar prefix exceeds prepared mask rows")
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
@@ -93,20 +102,27 @@ class UnfusedSpeculativeDistributions:
         scores = scores - (self.counts > 0) * params[:, None, 4:5] - self.counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
         scores = scores / torch.where(temperature > 0, temperature, 1)
+        grammar_enabled = state.grammar_enabled[safe].bool()
         if self.grammar_masks is None:
             words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
+            allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~grammar_enabled[:, None, None]
+            self.scores.copy_(torch.where(allowed, scores, -torch.inf))
         else:
-            words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
-        allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
-        self.scores.copy_(torch.where(allowed, scores, -torch.inf))
+            count = self.grammar_mask_count[safe, None]
+            covered = (prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])
+            mask_active = grammar_enabled[:, None] & covered
+            safe_prefix = torch.where(mask_active, prefix[None, :], 0)
+            safe_slots = safe[:, None].expand_as(safe_prefix)
+            words = self.grammar_masks[safe_slots, safe_prefix][:, :, self.vocab_ids // 32]
+            allowed = (
+                (((words >> (self.vocab_ids % 32)) & 1).bool() & covered[:, :, None])
+                | ~grammar_enabled[:, None, None]
+            )
+            self.scores.copy_(torch.where(allowed, scores, -torch.inf))
         self.maximum.copy_(_sliced(self.scores).amax(-1).amax(-1))
         self.valid.copy_(live[:, None] & prefix_valid & torch.isfinite(self.maximum))
-        if self.grammar_masks is not None:
-            count = self.grammar_mask_count[safe, None]
-            self.valid.logical_and_(~state.grammar_enabled[safe, None].bool()
-                                    | ((prefix[None, :] < count) & (count <= 8)))
-        elif columns.numel() > 1:
-            self.valid.logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+        if self.grammar_masks is None and columns.numel() > 1:
+            self.valid.logical_and_(~grammar_enabled[:, None] | (prefix[None, :] == 0))
         self.packed_top_k.copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(self.valid).reshape(-1))
         self.packed_top_p.copy_(params[:, 1:2].expand_as(self.valid).reshape(-1))
         return safe, params

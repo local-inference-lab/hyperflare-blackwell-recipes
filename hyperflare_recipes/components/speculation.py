@@ -34,6 +34,7 @@ from ignition.components.sampling import (
 
 from ignition.components.sampling import DeviceRequestState
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from .speculative_grammar import grammar_mask_words
 from ignition.preparation.scratch import bind_scratch
 
 INVALID_SPECULATION = 6
@@ -47,8 +48,26 @@ _LOGPROB_GATHER_BLOCK = 1024
 
 
 @triton.jit
+def _apply_target_grammar_mask(score, token, inside, safe, prefix, GrammarMask, GrammarEnabled,
+                               GrammarMaskCount, mask_row_stride, mask_col_stride,
+                               HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr):
+    if tl.load(GrammarEnabled + safe) != 0:
+        if HAS_3D_GRAMMAR:
+            cnt = tl.load(GrammarMaskCount + safe)
+            mask_active = (prefix < cnt) & (cnt <= GRAMMAR_ROWS)
+            word = tl.load(
+                GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
+                mask=inside & mask_active, other=0,
+            )
+        else:
+            word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
+        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    return score
+
+
+@triton.jit
 def _target_scores_kernel(
-    Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
+    Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled, GrammarMaskCount,
     TokenLimits, SampleIndices,
     RowOffsets, RowMaskIndex, CompactMasks,
     Scores, BlockMax,
@@ -61,6 +80,7 @@ def _target_scores_kernel(
     MAX_PACKED_ROWS: tl.constexpr, ASYNC_MASK_WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
     COL_OFFSET: tl.constexpr, TOTAL_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+    GRAMMAR_ROWS: tl.constexpr = 0,
 ):
     pid0 = tl.program_id(0)
     block = tl.program_id(1)
@@ -120,24 +140,16 @@ def _target_scores_kernel(
                 other=0,
             ).to(tl.uint32)
             score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
-        elif tl.load(GrammarEnabled + safe) != 0:
-            if HAS_3D_GRAMMAR:
-                word = tl.load(
-                    GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
-                    mask=inside, other=0,
-                )
-            else:
-                word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
-            score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
-    elif tl.load(GrammarEnabled + safe) != 0:
-        if HAS_3D_GRAMMAR:
-            word = tl.load(
-                GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
-                mask=inside, other=0,
-            )
         else:
-            word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
-        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+            score = _apply_target_grammar_mask(
+                score, token, inside, safe, prefix, GrammarMask, GrammarEnabled, GrammarMaskCount,
+                mask_row_stride, mask_col_stride, HAS_3D_GRAMMAR, GRAMMAR_ROWS,
+            )
+    else:
+        score = _apply_target_grammar_mask(
+            score, token, inside, safe, prefix, GrammarMask, GrammarEnabled, GrammarMaskCount,
+            mask_row_stride, mask_col_stride, HAS_3D_GRAMMAR, GRAMMAR_ROWS,
+        )
     tl.store(Scores + pid0.to(tl.int64) * V + token, score, mask=inside)
     has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
     maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))
@@ -733,7 +745,7 @@ class PreparedSpeculativeDistributions:
         if grammar_masks is not None:
             if grammar_masks.ndim != 3 or not 1 <= grammar_masks.shape[1] < 1 << 31:
                 raise ValueError("conditional grammar requires a positive Int32 mask-row capacity")
-            _tensor(grammar_masks, (requests.capacity, grammar_masks.shape[1], (vocab + 31) // 32), torch.int32, device, "grammar_masks")
+            _tensor(grammar_masks, (requests.capacity, grammar_masks.shape[1], grammar_mask_words(vocab)), torch.int32, device, "grammar_masks")
             _tensor(grammar_mask_count, (requests.capacity,), torch.int32, device, "grammar_mask_count")
             if width + prefix_offset > grammar_masks.shape[1]:
                 raise ValueError("conditional grammar prefix exceeds prepared mask rows")
@@ -888,7 +900,7 @@ class PreparedSpeculativeDistributions:
             block_max = torch.empty((batch * width, blocks), dtype=torch.float32, device=logits.device)
             torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
                 logits, state.histogram, candidates, slots, state.parameters,
-                gmask, state.grammar_enabled,
+                gmask, state.grammar_enabled, gcount,
                 slots if token_limits is None else token_limits,
                 slots if sample_indices is None else sample_indices,
                 row_offsets_arg, rmi_arg, compact_arg,
@@ -902,7 +914,7 @@ class PreparedSpeculativeDistributions:
                 MAX_PACKED_ROWS=max_packed_rows, ASYNC_MASK_WORDS=async_words, MAX_MASK_ROWS=max_packed_rows,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
                 BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
-                enable_fp_fusion=False,
+                GRAMMAR_ROWS=g_rows, enable_fp_fusion=False,
             )
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
                 block_max, candidates, slots, generations, live_rows,
@@ -949,22 +961,29 @@ class PreparedSpeculativeDistributions:
         scores = scores - (counts > 0) * params[:, None, 4:5] - counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
         scores = scores / torch.where(temperature > 0, temperature, 1)
+        grammar_enabled = state.grammar_enabled[safe].bool()
         if self.grammar_masks is None:
             words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
+            allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~grammar_enabled[:, None, None]
+            scratch["scores"].copy_(torch.where(allowed, scores, -torch.inf))
         else:
-            words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
-        allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
-        scratch["scores"].copy_(torch.where(allowed, scores, -torch.inf))
+            count = self.grammar_mask_count[safe, None]
+            covered = (prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])
+            mask_active = grammar_enabled[:, None] & covered
+            safe_prefix = torch.where(mask_active, prefix[None, :], 0)
+            safe_slots = safe[:, None].expand_as(safe_prefix)
+            words = self.grammar_masks[safe_slots, safe_prefix][:, :, self.vocab_ids // 32]
+            allowed = (
+                (((words >> (self.vocab_ids % 32)) & 1).bool() & covered[:, :, None])
+                | ~grammar_enabled[:, None, None]
+            )
+            scratch["scores"].copy_(torch.where(allowed, scores, -torch.inf))
         scratch["maximum"].copy_(_sliced(scratch["scores"]).amax(-1).amax(-1))
         scratch["valid"].copy_(live[:, None] & prefix_valid & torch.isfinite(scratch["maximum"]))
         if token_limits is not None:
             scratch["valid"].logical_and_(columns[None, :] < token_limits[:, None])
-        if self.grammar_masks is not None:
-            count = self.grammar_mask_count[safe, None]
-            scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool()
-                                    | ((prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])))
-        elif eff_total_width > 1:
-            scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+        if self.grammar_masks is None and eff_total_width > 1:
+            scratch["valid"].logical_and_(~grammar_enabled[:, None] | (prefix[None, :] == 0))
         scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(scratch["valid"]).reshape(-1))
         scratch["packed_top_p"].copy_(params[:, 1:2].expand_as(scratch["valid"]).reshape(-1))
         return safe, params
@@ -1121,7 +1140,8 @@ class PreparedStochasticVerification:
 
     def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
-                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False):
+                 grammar_mask_count=None, workspace=None, dummy=None,
+                 consume_inputs=False, inplace_mask=False):
         batch, width, vocab = target_probs.shape
         _geometry(batch, width)
         device = target_probs.device
@@ -1136,6 +1156,8 @@ class PreparedStochasticVerification:
             _tensor(getattr(rng, name), (requests.capacity,), torch.int64, device, f"rng.{name}")
         self.draft_probs, self.drafts, self.target_probs = draft_probs, draft_token_ids, target_probs
         self.state, self.slots, self.generations, self.live_rows, self.rng = requests, slots, generations, live_rows, rng
+        if grammar_mask_count is not None and target_valid is None:
+            raise ValueError("grammar_mask_count requires target_valid from target scoring")
         self.draft_valid = torch.ones((batch, width - 1), dtype=torch.bool, device=device) if draft_valid is None else draft_valid
         self.target_valid = torch.ones((batch, width), dtype=torch.bool, device=device) if target_valid is None else target_valid
         _tensor(self.draft_valid, (batch, width - 1), torch.bool, device, "draft_valid")
@@ -1158,6 +1180,23 @@ class PreparedStochasticVerification:
             _tensor(token_limits, (batch,), torch.int32, device, "token_limits")
         self.token_limits = token_limits
         self._has_token_limits = token_limits is not None
+        if grammar_mask_count is not None:
+            _tensor(grammar_mask_count, (requests.capacity,), torch.int32, device, "grammar_mask_count")
+        self.grammar_mask_count = grammar_mask_count
+        self.eos_columns = (
+            torch.arange(requests.eos_token_ids.shape[1], device=device)
+            if grammar_mask_count is not None else None
+        )
+        self._draft_mask_limits = (
+            torch.full((batch,), width, dtype=torch.int32, device=device)
+            if not self.inplace_mask and grammar_mask_count is not None
+            else None
+        )
+        self._target_mask_limits = (
+            torch.full((batch,), width, dtype=torch.int32, device=device)
+            if not self.inplace_mask and grammar_mask_count is not None
+            else None
+        )
         self._prepared = False
         self.broadcast = None
         if self.inplace_mask:
@@ -1168,9 +1207,11 @@ class PreparedStochasticVerification:
             outputs = (self.safe_draft_probs, self.safe_target_probs)
             self.probability_masks = (
                 PreparedProbabilityMask(self.draft_probs, self.safe_draft_probs, self.output.valid,
-                    token_limits, self.dummy, limit_offset=1, outputs=outputs),
+                    token_limits if self._draft_mask_limits is None else self._draft_mask_limits,
+                    self.dummy, limit_offset=1, outputs=outputs),
                 PreparedProbabilityMask(self.target_probs, self.safe_target_probs, self.output.valid,
-                    token_limits, self.dummy, limit_offset=0, outputs=outputs),
+                    token_limits if self._target_mask_limits is None else self._target_mask_limits,
+                    self.dummy, limit_offset=0, outputs=outputs),
             )
 
     def prepare_broadcast(self, **kwargs):
@@ -1202,15 +1243,21 @@ class PreparedStochasticVerification:
             mask.source = None
             mask.destination = None
             mask.snapshot = None
+            if self._draft_mask_limits is not None and mask.limits is self._draft_mask_limits:
+                mask.limits = None
+            if self._target_mask_limits is not None and mask.limits is self._target_mask_limits:
+                mask.limits = None
             if mask.kernel is not None:
                 mask.kernel.args = ()
+        self._draft_mask_limits = None
+        self._target_mask_limits = None
 
     def functional(self, *, session=None, dynamic_inputs=False):
         self.release_scratch()
         if dynamic_inputs:
             self.slots = self.generations = self.live_rows = self.token_limits = None
         self.output = self.drafts = self.draft_valid = None
-        self.rows = self.columns = self.dummy = None
+        self.rows = self.columns = self.eos_columns = self.dummy = None
         for mask in self.probability_masks:
             mask.valid = mask.dummy = None
             if dynamic_inputs:
@@ -1239,34 +1286,101 @@ class PreparedStochasticVerification:
         dummy = (torch.arange(target_probs.shape[-1], device=target_probs.device) == 0).float() if functional else self.dummy
         draft_source, target_source = draft_probs, target_probs
         safe, live = _live(self.state, slots, generations, live_rows, rows)
-        if token_limits is None:
+        gram_en = None
+        g_count = None
+        use_bound_limits = (
+            not (disjoint or functional)
+            and self._draft_mask_limits is not None
+            and self._target_mask_limits is not None
+        )
+        if self.grammar_mask_count is not None:
+            if target_valid is None:
+                raise ValueError("grammar_mask_count requires target_valid from target scoring")
+            gram_en = self.state.grammar_enabled[safe] != 0
+            g_count = self.grammar_mask_count[safe]
+            max_width = target_probs.shape[1]
+            g_draft_limit = g_count.clamp(0, max_width - 1) + 1
+            if use_bound_limits:
+                if token_limits is None:
+                    self._target_mask_limits.fill_(max_width)
+                    torch.where(
+                        gram_en,
+                        g_count.clamp(1, max_width),
+                        self._target_mask_limits,
+                        out=self._target_mask_limits,
+                    )
+                    self._draft_mask_limits.fill_(max_width)
+                    torch.where(
+                        gram_en,
+                        g_draft_limit,
+                        self._draft_mask_limits,
+                        out=self._draft_mask_limits,
+                    )
+                else:
+                    torch.where(
+                        gram_en,
+                        torch.minimum(token_limits, g_count.clamp_min(1)),
+                        token_limits,
+                        out=self._target_mask_limits,
+                    )
+                    torch.where(
+                        gram_en,
+                        torch.minimum(token_limits, g_draft_limit),
+                        token_limits,
+                        out=self._draft_mask_limits,
+                    )
+                target_mask_limits = self._target_mask_limits
+                draft_mask_limits = self._draft_mask_limits
+            elif token_limits is None:
+                target_mask_limits = torch.where(gram_en, g_count.clamp(1, max_width), max_width)
+                draft_mask_limits = torch.where(gram_en, g_draft_limit, max_width)
+            else:
+                target_mask_limits = torch.where(gram_en, torch.minimum(token_limits, g_count.clamp_min(1)), token_limits)
+                draft_mask_limits = torch.where(gram_en, torch.minimum(token_limits, g_draft_limit), token_limits)
+            draft_used = columns[None, :-1] < draft_mask_limits[:, None] - 1
+            target_required = columns[None, :] < target_mask_limits[:, None]
+        else:
+            draft_mask_limits = token_limits
+            target_mask_limits = token_limits
+            draft_used = None if token_limits is None else (columns[None, :-1] < token_limits[:, None] - 1)
+            target_required = None if token_limits is None else (columns[None, :] < token_limits[:, None])
+        if draft_used is None:
             valid = live & draft_valid.all(-1) & target_valid.all(-1)
             valid &= ((drafts >= 0) & (drafts < self.state.vocab_size)).all(-1)
             ids = drafts
         else:
-            target_used = columns[None, :] < token_limits[:, None]
-            draft_used = columns[None, :-1] < token_limits[:, None] - 1
-            valid = live & (draft_valid | ~draft_used).all(-1) & (target_valid | ~target_used).all(-1)
+            valid = live & (draft_valid | ~draft_used).all(-1) & (target_valid | ~target_required).all(-1)
             valid &= (((drafts >= 0) & (drafts < self.state.vocab_size)) | ~draft_used).all(-1)
-            valid &= (token_limits >= 1) & (token_limits <= target_probs.shape[1])
+            if token_limits is not None:
+                valid &= (token_limits >= 1) & (token_limits <= target_probs.shape[1])
             ids = torch.where(draft_used, drafts, 0)
+        if gram_en is not None:
+            valid = valid & (~gram_en | (g_count >= 1))
+        draft_limited = draft_mask_limits is not None
+        target_limited = target_mask_limits is not None
+
+        def _limit_args(fallback):
+            return (
+                fallback if draft_mask_limits is None else draft_mask_limits,
+                fallback if target_mask_limits is None else target_mask_limits,
+            )
+
         if draft_source.device.type == "cuda":
             batch, width, vocab = target_source.shape
             blocks = triton.cdiv(vocab, _SCORE_BLOCK)
             block_count = max(16, triton.next_power_of_2(blocks))
             valid = valid.clone()
-            limits_arg = valid if token_limits is None else token_limits
-            limited = token_limits is not None
-            for probabilities, cols, limit_offset in (
-                (draft_source, width - 1, 1),
-                (target_source, width, 0),
+            draft_limits_arg, target_limits_arg = _limit_args(valid)
+            for probabilities, cols, limit_offset, cur_limits, cur_limited in (
+                (draft_source, width - 1, 1, draft_limits_arg, draft_limited),
+                (target_source, width, 0, target_limits_arg, target_limited),
             ):
                 if cols > 0:
                     block_valid = torch.empty((batch * cols, blocks), dtype=torch.int32, device=probabilities.device)
                     block_mass = torch.empty((batch * cols, blocks), dtype=torch.float32, device=probabilities.device)
                     torch.library.wrap_triton(_validate_probabilities_blocks)[(batch * cols, blocks)](
-                        probabilities, limits_arg, block_valid, block_mass,
-                        COLUMNS=cols, V=vocab, LIMITED=limited, LIMIT_OFFSET=limit_offset,
+                        probabilities, cur_limits, block_valid, block_mass,
+                        COLUMNS=cols, V=vocab, LIMITED=cur_limited, LIMIT_OFFSET=limit_offset,
                         BLOCK=_SCORE_BLOCK, BLOCKS=blocks, enable_fp_fusion=False,
                     )
                     torch.library.wrap_triton(_validate_probabilities_finish)[(batch,)](
@@ -1275,9 +1389,14 @@ class PreparedStochasticVerification:
                         enable_fp_fusion=False,
                     )
         else:
-            if token_limits is not None:
+            if draft_used is not None:
                 draft_probs = torch.where(draft_used[:, :, None], draft_probs, dummy)
-                target_probs = torch.where(target_used[:, :, None], target_probs, dummy)
+                if self.grammar_mask_count is not None:
+                    draft_source = draft_probs
+            if target_required is not None:
+                target_probs = torch.where(target_required[:, :, None], target_probs, dummy)
+                if self.grammar_mask_count is not None:
+                    target_source = target_probs
             for probabilities in (draft_probs, target_probs):
                 slices = _sliced(probabilities)
                 entries = (torch.isfinite(slices) & (slices >= 0)).all(-1).all(-1)
@@ -1289,41 +1408,41 @@ class PreparedStochasticVerification:
             from .probability_mask import _MASK_BLOCK, _mask_invalid_probabilities, _mask_probabilities_inplace
             batch, width, vocab = target_source.shape
             mask_blocks = triton.cdiv(vocab, _MASK_BLOCK)
-            limits_arg = out.valid if token_limits is None else token_limits
-            limited = token_limits is not None
+            draft_limits_arg, target_limits_arg = _limit_args(out.valid)
             if dummy is None:
                 if width > 1:
                     torch.library.wrap_triton(_mask_probabilities_inplace)[(batch * (width - 1), mask_blocks)](
-                        draft_source, out.valid, limits_arg,
-                        COLUMNS=width - 1, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
+                        draft_source, out.valid, draft_limits_arg,
+                        COLUMNS=width - 1, VOCAB=vocab, LIMITED=draft_limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
                     )
                 torch.library.wrap_triton(_mask_probabilities_inplace)[(batch * width, mask_blocks)](
-                    target_source, out.valid, limits_arg,
-                    COLUMNS=width, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
+                    target_source, out.valid, target_limits_arg,
+                    COLUMNS=width, VOCAB=vocab, LIMITED=target_limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
                 )
             else:
                 if width > 1:
                     torch.library.wrap_triton(_mask_invalid_probabilities)[(batch * (width - 1), mask_blocks)](
-                        draft_source, out.valid, limits_arg, dummy,
-                        COLUMNS=width - 1, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
+                        draft_source, out.valid, draft_limits_arg, dummy,
+                        COLUMNS=width - 1, VOCAB=vocab, LIMITED=draft_limited, LIMIT_OFFSET=1, BLOCK=_MASK_BLOCK,
                     )
                 torch.library.wrap_triton(_mask_invalid_probabilities)[(batch * width, mask_blocks)](
-                    target_source, out.valid, limits_arg, dummy,
-                    COLUMNS=width, VOCAB=vocab, LIMITED=limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
+                    target_source, out.valid, target_limits_arg, dummy,
+                    COLUMNS=width, VOCAB=vocab, LIMITED=target_limited, LIMIT_OFFSET=0, BLOCK=_MASK_BLOCK,
                 )
             safe_draft_probs, safe_target_probs = draft_source, target_source
         elif disjoint or functional:
             self.probability_masks[0].run_disjoint(draft_source, scratch["safe_draft_probs"],
-                out.valid, token_limits, dummy)
+                out.valid, draft_mask_limits, dummy)
             self.probability_masks[1].run_disjoint(target_source, scratch["safe_target_probs"],
-                out.valid, token_limits, dummy)
+                out.valid, target_mask_limits, dummy)
             safe_draft_probs, safe_target_probs = scratch["safe_draft_probs"], scratch["safe_target_probs"]
         else:
-            if token_limits is not None:
+            stage_all = token_limits is not None or self.grammar_mask_count is not None
+            if stage_all:
                 for mask in self.probability_masks:
                     mask.stage()
             for mask in self.probability_masks:
-                if token_limits is None:
+                if not stage_all:
                     mask.stage()
                 mask()
             safe_draft_probs, safe_target_probs = scratch["safe_draft_probs"], scratch["safe_target_probs"]
@@ -1335,13 +1454,26 @@ class PreparedStochasticVerification:
         tokens, _, _ = verify_chain(safe_draft_probs, scratch["safe_ids"], safe_target_probs,
             scratch["independent_accepted"], scratch["emitted_drafts"], seed=scratch["seed_bits"], offset=scratch["offset"])
         accepted = scratch["emitted_drafts"]
-        if token_limits is None:
+        if draft_mask_limits is None:
             out.offered_drafts.fill_(drafts.shape[1])
         else:
             # The fixed-width library may accept dummy columns beyond a short
-            # tail. Only the real prefix belongs to the commit contract.
-            out.offered_drafts.copy_((token_limits - 1).clamp(0, drafts.shape[1]))
+            # tail or uncovered grammar tail. Only the real prefix belongs to
+            # the commit contract.
+            out.offered_drafts.copy_((draft_mask_limits - 1).clamp(0, drafts.shape[1]))
             accepted = torch.minimum(accepted, out.offered_drafts)
+        if gram_en is not None:
+            eos_cols = (
+                torch.arange(self.state.eos_token_ids.shape[1], device=tokens.device)
+                if self.eos_columns is None else self.eos_columns
+            )
+            is_eos = (
+                (tokens[:, :, None] == self.state.eos_token_ids[safe][:, None, :])
+                & (eos_cols[None, None, :] < self.state.eos_count[safe][:, None, None])
+            ).any(-1)
+            eos_within_count = (is_eos & (columns[None, :] < g_count[:, None])).any(-1)
+            valid = valid & (~gram_en | (accepted < g_count) | eos_within_count)
+            out.valid.copy_(valid)
         out.token_ids.copy_(tokens)
         out.accepted_drafts.copy_(torch.where(valid, accepted, 0))
         out.proposed_count.copy_(torch.where(valid, accepted + 1, 0))
@@ -1357,7 +1489,10 @@ class PreparedStochasticVerification:
             for depth in range(1, drafts.shape[1]):
                 prefixes.append(prefixes[-1] * ratio[:, depth])
             out.survival.fill_(-1.)
-            out.survival[:, :drafts.shape[1]].copy_(torch.where(valid[:, None], torch.stack(prefixes, -1), -1.))
+            survival_valid = valid[:, None]
+            if gram_en is not None:
+                survival_valid = survival_valid & (~gram_en[:, None] | (columns[None, :-1] < g_count[:, None]))
+            out.survival[:, :drafts.shape[1]].copy_(torch.where(survival_valid, torch.stack(prefixes, -1), -1.))
         if self.broadcast is not None:
             if functional:
                 self.broadcast(tuple(vars(out).values()))
