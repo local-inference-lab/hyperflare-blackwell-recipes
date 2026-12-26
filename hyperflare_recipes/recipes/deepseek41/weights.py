@@ -401,11 +401,19 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         if self.shared_columns is None:
             group, peer_storage = self.peers
             c = self.config.text
-            expert_cap = -(-c["n_routed_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
-                c["hidden_size"], c["moe_intermediate_size"], 32
+            tight_tmx = (
+                self.trellismx_source is not None
+                and self.policy is not None
+                and self.policy.memory.tight_vram_export
             )
-            min_dense = -(-max(c["o_groups"] * c["o_lora_rank"], 6144) // 4096) * 4096
-            capacity = max(expert_cap, min_dense)
+            if tight_tmx:
+                capacity = 32 << 20
+            else:
+                expert_cap = -(-c["n_routed_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
+                    c["hidden_size"], c["moe_intermediate_size"], 32
+                )
+                min_dense = -(-max(c["o_groups"] * c["o_lora_rank"], 6144) // 4096) * 4096
+                capacity = max(expert_cap, min_dense)
             self.shared_columns = SharedColumnReads(group, peer_storage, self.device, capacity)
         return self.shared_columns
 
@@ -693,11 +701,20 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 device=self.device,
             )
         compression = self.expert_scale_compression if scale_compression is ... else scale_compression
+        # Tight-VRAM TrellisMX exports cap SharedColumnReads at 32 MiB for dense projections;
+        # bypass peer staging for the single DSpark draft layer (~382.5 MiB for 64 local MXFP4
+        # experts at TP=2) so load_fp4_experts does not exceed the 32 MiB staging cap.
+        bypass_shared = bool(
+            draft
+            and self.trellismx_source is not None
+            and self.policy is not None
+            and self.policy.memory.tight_vram_export
+        )
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
-            shared_columns=self._shared_reads())
+            shared_columns=None if bypass_shared else self._shared_reads())
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""

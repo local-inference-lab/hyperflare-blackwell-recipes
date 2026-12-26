@@ -90,6 +90,7 @@ from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from hyperflare_recipes.components.weight_gather import BOUND_NEXT_LAYER
 from .attention import AttentionGeometry, AttentionIndices, CompressionGeometry, ShardAttentionInputs
+from .bootstrap import FORWARD_NAMESPACE_KEYS
 from .decoder import (
     _PacedPendingMlpB,
     _collapse_and_normalize,
@@ -103,7 +104,7 @@ from .tp3_policy import DeepSeek41TP3Policy
 
 
 DEFAULT_ROW_SHARD_MAX_TOKENS = 6144
-_ALL_NS_EXCLUDE = ("steering", "tiered_moe_offload", "tiered_moe_weights")
+_ALL_NS_EXCLUDE = (*FORWARD_NAMESPACE_KEYS, "tiered_moe_offload", "tiered_moe_weights")
 
 
 def _short_sig_tag(signature_tuple) -> str:
@@ -1025,6 +1026,7 @@ def _engram_obj_sig(eng) -> tuple:
         bool(getattr(eng, "use_engram_quad_quant", False)),
         bool(getattr(eng, "supports_fused_post_mix_half", False)),
         int(getattr(eng, "proj_stream_k", 1)),
+        int(getattr(eng, "chunk_rows", 0)),
     )
 
 

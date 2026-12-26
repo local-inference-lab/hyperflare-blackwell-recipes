@@ -116,6 +116,8 @@ _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
 # Default encoder-only skip-suffix capacities for TP=3 chunks.
 SKIP_SUFFIX_DEFAULT: tuple[int, ...] = (3072, 3584, 4096)
 
+TRELLISMX_DUO_LAYOUTS: tuple[str, ...] = ("local512",)
+
 
 def default_tp3_prefill_ladder(chunk_size: int) -> tuple[int, ...] | None:
     """Return the compact prefill ladder for a TP=3 chunk size, or None for default ladder."""
@@ -332,8 +334,8 @@ class MemoryPlacementPolicy:
             raise ValueError(f"indexer_bench_mib must be positive, got {self.indexer_bench_mib!r}")
 
     @property
-    def host_offload_bytes(self) -> int:
-        """Per-rank weight/arena bytes offloaded to mapped host RAM for planner accounting."""
+    def checkpoint_host_offload_bytes(self) -> int:
+        """Full checkpoint-weight bytes offloaded to mapped host RAM (excluding runtime arenas)."""
         total = 0
         if self.embed_host:
             total += EMBED_TOKENS_BYTES
@@ -341,6 +343,12 @@ class MemoryPlacementPolicy:
             total += MARKOV_EMBED_BYTES
         if self.vision_host or self.vision_stage:
             total += VISION_TOWER_BYTES
+        return total
+
+    @property
+    def host_offload_bytes(self) -> int:
+        """Per-rank weight/arena bytes offloaded to mapped host RAM for planner accounting."""
+        total = self.checkpoint_host_offload_bytes
         if self.vision_arena_host:
             total += VISION_ARENA_BYTES
         return total
@@ -821,6 +829,7 @@ class DeepSeek41TP3Policy:
     resident_budget_bytes: int | None = None
     tiered_offload: bool = False
     dcp_degree: int = 1
+    trellismx_duo_layout: str | None = None
 
     def __post_init__(self) -> None:
         validate_dcp_degree(self.dcp_degree, allow_none=False)
@@ -858,12 +867,28 @@ class DeepSeek41TP3Policy:
         trellismx: bool = False,
         dcp: bool = False,
         dcp_degree: int | None = None,
+        trellismx_duo_layout: str | None = None,
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
     ) -> "DeepSeek41TP3Policy":
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
+        if trellismx_duo_layout is not None and trellismx_duo_layout not in TRELLISMX_DUO_LAYOUTS:
+            raise ValueError(
+                f"trellismx_duo_layout must be one of {TRELLISMX_DUO_LAYOUTS} or None, got {trellismx_duo_layout!r}"
+            )
         world = int(world_size)
+        use_duo = trellismx_duo_layout is not None
+        if use_duo:
+            if not trellismx or is_sm103 or is_sm121 or is_roce:
+                raise ValueError("trellismx_duo_layout requires single-host PCIe TrellisMX on SM120")
+            if is_dfly2:
+                raise ValueError("trellismx_duo_layout does not support DFly2 speculation")
+            if world > 2 or (world == 1 and not tiered_offload):
+                raise ValueError(
+                    f"trellismx_duo_layout supports TP=1 offload or TP=2 "
+                    f"(got world_size={world}, tiered_offload={tiered_offload})"
+                )
         chunk = int(prefill_chunk_size)
         resolved_dcp_degree = validate_dcp_topology(
             dcp=dcp,
@@ -1264,17 +1289,15 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
+        engram_chunk_rows = 512 if use_duo else 0
         if is_trellismx_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             use_rsa = bool(sharded and row_shard_prefill and row_shard_attention)
             use_rs = bool(sharded and row_shard_prefill and stream_overlap)
-            # Standalone non-unified TP=2 resident (2.35 bpw on 2x96 GiB) can use zero-rep
-            # attention when --row-shard-attention is explicitly enabled; unified multi-TP /
-            # shared-extent exports keep zero_rep_attention=False & weight_prepack=False so
-            # LCM weight layouts and fingerprints remain 100% identical across TP=1/2/3.
-            use_tp2_zra = bool(world == 2 and use_rsa and not shared_extents and not multi_tp)
+            # Zero-replication attention changes the weight layout and requires standalone TP2.
+            use_tp2_zra = world == 2 and use_rsa and not shared_extents and not multi_tp and not use_duo
             rs_stage_max = 2 * world * 1024 if sharded else 0
             tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
             tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
@@ -1288,7 +1311,7 @@ class DeepSeek41TP3Policy:
                 **_trellismx_host_staging_kwargs(
                     use_dspark_markov=use_dspark_markov,
                     use_vp=use_vp,
-                    shard_host_embed=use_rs,
+                    shard_host_embed=use_rs and not use_duo,
                 ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
@@ -1297,13 +1320,14 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=use_tp2_zra,
                 rep_wob=False,
-                engram_projection_gather=False,
-                engram_full_projection=True,
+                engram_full_projection=not use_duo,
                 peer_slab=sharded,
                 compact_oneshot=sharded,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=use_duo,
+                indexer_bench_mib=32 if use_duo else 96,
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=sharded,
@@ -1343,7 +1367,7 @@ class DeepSeek41TP3Policy:
                 decollide_engram1_mlp0=use_rs,
                 fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=rs_stage_max if rs_stage_max > 0 else 6144,
-                engram_chunk_rows=0,
+                engram_chunk_rows=engram_chunk_rows,
                 engram_split_mb_pool=use_rs,
                 overlap_l1_engram_w4a8=use_rs,
                 hoist_kv_engram_dma=use_rsa,
@@ -1401,6 +1425,7 @@ class DeepSeek41TP3Policy:
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
                 dcp_degree=dcp_degree,
+                trellismx_duo_layout=trellismx_duo_layout,
             )
 
         if is_trellismx_offload:
@@ -1422,11 +1447,11 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=False,
                 rep_wob=False,
-                engram_projection_gather=False,
-                engram_full_projection=True,
+                engram_full_projection=not use_duo,
                 peer_slab=sharded,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                indexer_bench_mib=32 if use_duo else 96,
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=False,
@@ -1436,6 +1461,7 @@ class DeepSeek41TP3Policy:
                 prefill_skip_suffix=tmx_skip_suffix,
                 index_side_prefill=True,
                 wo_micro_chunk=True,
+                engram_chunk_rows=engram_chunk_rows,
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
@@ -1487,6 +1513,7 @@ class DeepSeek41TP3Policy:
                 resident_budget_bytes=resident_budget_bytes,
                 tiered_offload=True,
                 dcp_degree=dcp_degree,
+                trellismx_duo_layout=trellismx_duo_layout,
             )
 
         # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.

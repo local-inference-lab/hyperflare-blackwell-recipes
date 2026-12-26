@@ -99,6 +99,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
+    deployments by projecting Engram locally in chunks of up to 512 rows.
+    Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1
+    requires offload; TP2 permits resident or offloaded experts. Unified exports
+    require LCM=2. Omit `--row-shard-prefill`, `--row-shard-attention`, and
+    `--speculative-method dfly2`. Choose a prefill chunk size of at most 512
+    tokens or a multiple of 512. Export and native serving qualification covers
+    TP2 resident with and without DCP=2 and TP1 and TP2 offload on 96 GiB
+    RTX PRO 6000 Blackwell GPUs.
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports by
     preserving parent `--max-concurrency` and explicit speculative budgets on
@@ -147,7 +156,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
     resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
     and disabled on SM103, SM121, RoCE, and tiered offload profiles.
-  - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
+  - *Unified TrellisMX (qualification beyond `local512` remains open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
     placement (`embed_host`, `vision_host`, `vision_arena_host`,

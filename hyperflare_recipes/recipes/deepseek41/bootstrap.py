@@ -150,7 +150,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
-FORWARD_NAMESPACE_KEYS = ("steering",)
+FORWARD_NAMESPACE_KEYS = ("engram_chunk_rows", "steering", "trellismx_duo_layout")
 
 
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
@@ -159,7 +159,36 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
+    if policy is not None and policy.trellismx_duo_layout is not None:
+        ns["trellismx_duo_layout"] = policy.trellismx_duo_layout
+    if (
+        policy is not None
+        and not policy.memory.engram_full_projection
+        and int(policy.prefill.engram_chunk_rows) > 0
+    ):
+        ns["engram_chunk_rows"] = int(policy.prefill.engram_chunk_rows)
     return ns
+
+
+def _continuation_backed_slots(
+    state_rows: int,
+    *,
+    slots: int,
+    execution_rows: int,
+    snapshots: int,
+    tight_vram_export: bool,
+) -> int:
+    """Return initial export-time backed ``STATE_ROWS`` prefix for ``ContinuationPool``.
+
+    At ``flare run`` time, ``helios`` sizes ``STATE_ROWS`` from the serving contract
+    (``1 + slots`` for single-row-per-request DeepSeek V4.1) and ignores export-time
+    ``backed_slots``. Tight-VRAM exports keep ``1 + slots + min(slots, snapshots)``
+    rows backed during export (full active slots plus spare snapshot rows) while
+    preserving ``state_rows`` and ``maximum_rows``.
+    """
+    if tight_vram_export:
+        return min(state_rows + 1, 1 + slots + min(slots, snapshots))
+    return min(state_rows + 1, 1 + execution_rows + slots)
 
 
 def forward_namespace_exclude_for(
@@ -308,6 +337,58 @@ def vocabulary_channels(config, sample_rows):
             rows = min(sample_rows, max(1, *config.batch_capacities))
     skip_draft = bool(policy is not None and policy.memory.skip_draft_vocab_gather and parallel)
     return rows, bool(config.dspark and not config.is_dfly2) and not (parallel or skip_draft)
+
+
+def _collect_dormant_trellismx_streams(layers, *, active_prefix: int, pending_requests) -> list[torch.Tensor]:
+    """Keep the active prefix and every first-seen MoE benchmark representative's storage mapped."""
+    from hyperflare_recipes.components.tiered_moe.packer import _trellismx_p8_runtime
+
+    def planes(experts):
+        runtime = _trellismx_p8_runtime(experts)
+        return tuple(
+            tensor for name in ("w13_stream", "w2_stream", "w13_sfb", "w2_sfb")
+            if (tensor := getattr(runtime, name, None)) is not None
+        )
+
+    # Seed active-prefix storage pointers so a suffix plane aliasing an active-prefix
+    # storage can never be unmapped.
+    protected: set[int] = set()
+    for layer in layers[:active_prefix]:
+        owner = layer.experts
+        protected.update(t.untyped_storage().data_ptr() for t in planes(getattr(owner, "experts", owner)))
+
+    # PreparedRoutedExperts records one request per layer; tuning deduplicates in
+    # declaration order by (component_id, query), benchmarking only the first owner of
+    # each distinct workload query. Protect only the first-seen owner per query so
+    # homogeneous suffix layers hibernate during tuning while mixed-rate late layers stay mapped.
+    seen_queries: set[tuple[str, object]] = set()
+    for request in pending_requests:
+        plan = request.plan
+        if plan.component_id != "moe.decode":
+            continue
+        if hasattr(plan, "query"):
+            raw_query = plan.query
+            try:
+                hash(raw_query)
+                query_key: tuple[str, object] | None = (plan.component_id, raw_query)
+            except TypeError:
+                query_key = None
+            if query_key is not None:
+                if query_key in seen_queries:
+                    continue
+                seen_queries.add(query_key)
+        factory = request.benchmark_call
+        if not isinstance(factory, partial) or "experts" not in factory.keywords:
+            return []  # An opaque benchmark may read any layer.
+        protected.update(t.untyped_storage().data_ptr() for t in planes(factory.keywords["experts"]))
+
+    streams: list[torch.Tensor] = []
+    for layer in layers[active_prefix:]:
+        owner = layer.experts
+        tensors = planes(getattr(owner, "experts", owner))
+        if not any(t.untyped_storage().data_ptr() in protected for t in tensors):
+            streams.extend(tensors)
+    return streams
 
 
 def _materialize_unbacked_pools(pools, *, primary_exc: BaseException | None = None) -> None:
@@ -732,9 +813,14 @@ class PreparationConfig(BasePreparationConfig):
                     roce_chain=self.roce_chain,
                 ),
                 tiered_offload=self.tiered_moe_offload.enabled,
+                shared_extents=bool(
+                    not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents
+                ),
+                multi_tp=bool(self.lcm_shards is not None and int(self.lcm_shards) != len(self.devices)),
                 trellismx=self.trellismx_sidecar_sha256 is not None,
                 dcp=self.dcp,
                 dcp_degree=self.dcp_degree if self.dcp else None,
+                trellismx_duo_layout=self.parameters.trellismx_duo_layout,
                 speculative_graph_budget=int(
                     self.parameters.speculation.graph_budget
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
@@ -1557,6 +1643,11 @@ def _release_core_storage_preparation_caches(
 
     gc.collect()
     torch.cuda.synchronize(device)
+    if getattr(core_storage, "_enter_stacks", None):
+        # An entered CoreStorage tracks its original _scope on its ExitStack; skip manual
+        # _scope mutation so __exit__ stays balanced.
+        torch.cuda.empty_cache()
+        return
     old_scope = core_storage._scope
     old_pool = core_storage.pool
     old_scope.__exit__(None, None, None)
@@ -2973,7 +3064,7 @@ def _prepare_rank_impl(
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
     prefill_scratch_pools = scored_scratch_pools = ()
     examples_pools: list = []
-    feature_pool = vision_scratch_pool = None
+    feature_pool = vision_scratch_pool = draft_scratch_pool = None
     unbacked_dynamic: list = []
     extra_host_regions: list = []
     small_peer_slab = None
@@ -3023,7 +3114,13 @@ def _prepare_rank_impl(
         pool = ContinuationPool.allocate(weights.config, state_rows + 1, pages, device,
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
-            backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
+            backed_slots=_continuation_backed_slots(
+                state_rows,
+                slots=slots,
+                execution_rows=execution_rows,
+                snapshots=snapshots,
+                tight_vram_export=tight_tp3_resident,
+            ),
             dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
@@ -3490,6 +3587,8 @@ def _prepare_rank_impl(
         if config.dspark:
             from hyperflare_recipes.components.dspark import DSparkForwards, SpeculativePreparation
 
+            if split_count > 1:
+                draft_scratch_pool = core_storage.scratch_pool()
             speculation = SpeculativePreparation(weights, tables, pool, requests, inputs, decoder_storage,
                 draft_tokens=config.draft_tokens,
                 completion=completion, frame=frame, sequence=sequence,
@@ -3514,7 +3613,8 @@ def _prepare_rank_impl(
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
                 logit_offset=1 if config.is_dfly2 else 0,
-                page_tokens=page_tokens)
+                page_tokens=page_tokens,
+                scratch_pool=draft_scratch_pool)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -3781,6 +3881,33 @@ def _prepare_rank_impl(
         h24_split_arrive = _h24_split_arrive(device)
     release_unused()
     torch.cuda.empty_cache()
+    hibernated_persistent_bytes = 0
+    hibernation_attempted = False
+    hibernation_restored = False
+    decoder_start = getattr(weights.config, "decoder_start", None)
+    active_prefix = None if decoder_start is None else int(decoder_start) + 1
+    can_hibernate = (
+        tight_tp3_resident
+        and tmx_source is not None
+        and active_prefix is not None
+        and len(weights.layers) > active_prefix
+        and hasattr(core_storage, "hibernate_persistent_tensors")
+    )
+
+    def hibernate_dormant_streams():
+        nonlocal hibernated_persistent_bytes, hibernation_attempted
+        streams = _collect_dormant_trellismx_streams(
+            weights.layers, active_prefix=active_prefix, pending_requests=session._recorded_requests.values()
+        )
+        if streams:
+            hibernation_attempted = True
+            hibernated_persistent_bytes = core_storage.hibernate_persistent_tensors(streams)
+            if progress is not None and rank == 0 and hibernated_persistent_bytes > 0:
+                progress(
+                    f"hibernated {len(streams)} dormant TrellisMX tensors: "
+                    f"{hibernated_persistent_bytes >> 20} MiB freed"
+                )
+
     if progress is not None:
         progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
@@ -3795,13 +3922,27 @@ def _prepare_rank_impl(
         _release_dynamic_regions(core_storage, unbacked_dynamic)
 
     def materialize():
+        nonlocal hibernation_restored
+        if (
+            hibernated_persistent_bytes > 0
+            and not hibernation_restored
+            and hasattr(core_storage, "restore_hibernated_persistent")
+        ):
+            restored_bytes = core_storage.restore_hibernated_persistent()
+            hibernation_restored = True
+            if progress is not None and rank == 0 and restored_bytes > 0:
+                progress(f"restored hibernated TrellisMX layers: {restored_bytes >> 20} MiB")
         if unbacked_dynamic:
             _restore_dynamic_regions(unbacked_dynamic)
         if feature_pool is not None:
             feature_pool.materialize()
-        if vision_scratch_pool is not None and vision_scratch_pool.pool is not None:
-            vision_scratch_pool.materialize()
-        for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools):
+        for _sp in (
+            vision_scratch_pool,
+            draft_scratch_pool,
+            *prefill_scratch_pools,
+            *scored_scratch_pools,
+            *examples_pools,
+        ):
             if _sp is not None and _sp.pool is not None:
                 _sp.materialize()
         pool.clear_for_preparation()
@@ -3810,6 +3951,8 @@ def _prepare_rank_impl(
     repack_tuning_graphs = None
     stream = None
     try:
+        if can_hibernate:
+            hibernate_dormant_streams()
         if feature_pool is not None:
             torch.cuda.synchronize(device)
             feature_pool.release_backing()
@@ -3844,6 +3987,10 @@ def _prepare_rank_impl(
                     show_progress=progress is not None and rank == 0,
                     console=stage.console,
                 )
+            # When every suffix layer had a unique request, tuning releases those owners
+            # before compilation. CoreStorage supports one outstanding hibernation.
+            if can_hibernate and not hibernation_attempted:
+                hibernate_dormant_streams()
             # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
             # aliases persistent auxiliary/DMA side streams and serializes captured graphs.
             try:
@@ -3863,7 +4010,6 @@ def _prepare_rank_impl(
                 speculation.release_examples()
             metadata.clear()
             scratch.clear()
-            examples.clear()
             vision_max = vision_storage = None
             prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
             _release_preparation_session_owners(session, tight_tp3_resident=tight_tp3_resident)
@@ -3881,7 +4027,14 @@ def _prepare_rank_impl(
             torch.cuda.empty_cache()
         if retire_declaration_pools is not None:
             retire_declaration_pools(examples)
-        for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools, vision_scratch_pool):
+        examples.clear()
+        for _sp in (
+            *prefill_scratch_pools,
+            *scored_scratch_pools,
+            *examples_pools,
+            vision_scratch_pool,
+            draft_scratch_pool,
+        ):
             if _sp is not None and _sp.pool is not None:
                 _sp.retire(discard_unbacked=True)
         release_dynamic_regions()
@@ -3907,13 +4060,17 @@ def _prepare_rank_impl(
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
+        capture_extra = {}
+        if tight_tp3_resident and "cycle_compiled_warmup" in inspect.signature(capture_forwards).parameters:
+            capture_extra["cycle_compiled_warmup"] = True
         with compile_scope:
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
                 progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
                 materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
                 compile_options=pdl_compile_options(device),
-                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+                **capture_extra)
         if core_storage is not None and config.stream_overlap and config.retain_graphs:
             for g_name, graph in graphs.items():
                 if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
@@ -3959,10 +4116,23 @@ def _prepare_rank_impl(
         )
         raise
     finally:
+        if hibernated_persistent_bytes > 0 and not hibernation_restored:
+            if primary_exc is None and hasattr(core_storage, "restore_hibernated_persistent"):
+                core_storage.restore_hibernated_persistent()
+                hibernation_restored = True
+            elif primary_exc is not None and hasattr(core_storage, "discard_hibernated_persistent"):
+                core_storage.discard_hibernated_persistent()
         if unbacked_dynamic:
             _restore_dynamic_regions(unbacked_dynamic)
         _materialize_unbacked_pools(
-            (feature_pool, vision_scratch_pool, *prefill_scratch_pools, *scored_scratch_pools, *examples_pools),
+            (
+                feature_pool,
+                vision_scratch_pool,
+                draft_scratch_pool,
+                *prefill_scratch_pools,
+                *scored_scratch_pools,
+                *examples_pools,
+            ),
             primary_exc=primary_exc,
         )
     session.freeze()

@@ -66,10 +66,10 @@ class Inputs:
         num_requests = int(a["page_table"].shape[0])
         distinct_request_pages = a.get("request_ids") is not None and num_requests > 1
         if distinct_request_pages:
-            max_pool_pages = max(pages, num_requests, max_cache_bytes // page_bytes)
+            max_pool_pages = max(num_requests, max_cache_bytes // page_bytes)
             pool_pages = min(num_requests * pages, max_pool_pages)
         else:
-            pool_pages = pages
+            pool_pages = min(pages, max(1, max_cache_bytes // page_bytes))
         a["index_k_cache"] = torch.empty((pool_pages, page_bytes), dtype=torch.uint8, device=device)
         chunk_pages = max(1, min(pool_pages, _KEYS_CHUNK_BYTES // (page_size * 128 * 2)))
         for start_page in range(0, pool_pages, chunk_pages):
@@ -92,7 +92,7 @@ class Inputs:
             if num_requests != rows:
                 self.expanded_page_table = a["page_table"][a["request_ids"].long()].contiguous()
         else:
-            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None])
+            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None] % pool_pages)
             if a.get("request_ids") is not None:
                 a["request_ids"].zero_()
         a["active_width"].fill_(pages * page_size)

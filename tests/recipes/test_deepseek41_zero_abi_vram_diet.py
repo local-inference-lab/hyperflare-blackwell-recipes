@@ -269,3 +269,271 @@ def test_graph_instantiation_flags_and_import_isolation() -> None:
     assert set_decl_try == ["set_declaration_pool"], (
         f"set_declaration_pool must be imported independently of flush/retire helpers, got {set_decl_try}"
     )
+
+
+def test_retire_declaration_pools_must_precede_examples_clear() -> None:
+    """Calling retire_declaration_pools(examples) before examples.clear() retires tracked pools."""
+    from ignition.preparation.examples import (
+        retire_declaration_pools,
+        set_declaration_pool,
+    )
+
+    retired_calls: list[bool] = []
+
+    class FakePool:
+        def retire(self, *, discard_unbacked: bool = False) -> None:
+            retired_calls.append(discard_unbacked)
+
+    examples: dict[str, object] = {}
+    set_declaration_pool(examples, FakePool())
+    retire_declaration_pools(examples)
+    examples.clear()
+    assert retired_calls == [True]
+
+    # Contrast: clearing examples first drops metadata and retires nothing.
+    retired_calls.clear()
+    set_declaration_pool(examples, FakePool())
+    examples.clear()
+    retire_declaration_pools(examples)
+    assert retired_calls == []
+
+
+def test_continuation_backed_slots_tight_vs_default_contract() -> None:
+    """Tight VRAM export backs 1 + slots + min(slots, snapshots) instead of 1 + 9*slots."""
+    # C=16, D=7 (width=8 => execution_rows=128), snapshots=400 => state_rows=528
+    assert bootstrap._continuation_backed_slots(
+        528, slots=16, execution_rows=128, snapshots=400, tight_vram_export=False
+    ) == 145
+    assert bootstrap._continuation_backed_slots(
+        528, slots=16, execution_rows=128, snapshots=400, tight_vram_export=True
+    ) == 33
+    # C=32, D=7 (width=8 => execution_rows=256), snapshots=400 => state_rows=656
+    assert bootstrap._continuation_backed_slots(
+        656, slots=32, execution_rows=256, snapshots=400, tight_vram_export=False
+    ) == 289
+    assert bootstrap._continuation_backed_slots(
+        656, slots=32, execution_rows=256, snapshots=400, tight_vram_export=True
+    ) == 65
+    # Low snapshot budget clamps spare rows cleanly to available snapshots.
+    assert bootstrap._continuation_backed_slots(
+        130, slots=16, execution_rows=128, snapshots=2, tight_vram_export=True
+    ) == 19
+
+
+def test_speculative_preparation_scratch_pool_isolates_only_draft_scratch() -> None:
+    """Optional scratch_pool isolates DraftScratch without capturing persistent RNG/generation/offset."""
+    from hyperflare_recipes.components.dspark import (
+        DSparkForwards,
+        SpeculativePreparation,
+    )
+
+    events = []
+    inside_pool = [False]
+
+    class FakeScratchPool:
+        def __enter__(self):
+            inside_pool[0] = True
+            events.append("enter_pool")
+            return self
+
+        def __exit__(self, *exc):
+            inside_pool[0] = False
+            events.append("exit_pool")
+            return False
+
+    class FakeDraftScratch:
+        @staticmethod
+        def allocate(*args, **kwargs):
+            events.append(("draft_scratch_alloc", inside_pool[0]))
+            return "draft_scratch_obj"
+
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=SimpleNamespace(experts=128, top_k=6)),
+        shard=SimpleNamespace(world_size=2),
+    )
+    pool = SimpleNamespace(backing=torch.zeros((2, 4), dtype=torch.int8))
+    requests = SimpleNamespace(capacity=4, generation=torch.zeros(4, dtype=torch.int64))
+    sp = SpeculativePreparation(
+        weights,
+        tables=None,
+        pool=pool,
+        requests=requests,
+        inputs=None,
+        scratch="decoder_scratch",
+        draft_tokens=7,
+        completion=None,
+        frame=None,
+        sequence=None,
+        session=None,
+        workspace=None,
+        runtime=None,
+        vocabulary_runtime=None,
+        markov_runtime=None,
+        coordinator=None,
+        forwards=DSparkForwards(object, FakeDraftScratch, object, object, object),
+        scratch_pool=FakeScratchPool(),
+    )
+    assert events == ["enter_pool", ("draft_scratch_alloc", True), "exit_pool"]
+    assert sp.draft_scratch == "draft_scratch_obj"
+    assert sp.rng is not None and sp.generation.shape == (4,) and sp.offset.shape == (4,)
+    sp.release_examples()
+    assert sp.scratch is None and sp.draft_scratch is None
+
+
+def test_engram_chunk_rows_cache_and_staged_signature_isolation() -> None:
+    """local512 engram_chunk_rows=512 is reflected in both staged _engram_obj_sig and forward_namespace."""
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _ALL_NS_EXCLUDE,
+        _engram_obj_sig,
+    )
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    eng0 = SimpleNamespace(chunk_rows=0)
+    eng512 = SimpleNamespace(chunk_rows=512)
+    assert _engram_obj_sig(eng0) != _engram_obj_sig(eng512)
+
+    stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
+    pol_legacy = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True)
+    pol_local = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True, trellismx_duo_layout="local512")
+    ns_legacy = bootstrap.build_forward_namespace(stub_weights, pol_legacy)
+    ns_local = bootstrap.build_forward_namespace(stub_weights, pol_local)
+    assert "trellismx_duo_layout" not in ns_legacy
+    assert "engram_chunk_rows" not in ns_legacy
+    assert ns_local["trellismx_duo_layout"] == "local512"
+    assert ns_local["engram_chunk_rows"] == 512
+    assert not ns_local.keys() - set(_ALL_NS_EXCLUDE)
+    # Vision/maintenance forwards exclude DUO layout keys so their compile cache stays shared.
+    vision_excl = bootstrap.forward_namespace_exclude_for("vision")
+    assert "trellismx_duo_layout" in vision_excl
+    assert "engram_chunk_rows" in vision_excl
+
+
+def test_shared_column_reads_caps_tight_trellismx_to_32mib(monkeypatch) -> None:
+    """Tight-VRAM TrellisMX exports cap SharedColumnReads staging to 32 MiB."""
+    from hyperflare_recipes.recipes.deepseek41 import weights as ds_weights
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    captured_caps: list[int] = []
+
+    def fake_shared_reads(group, peer_storage, device, capacity):
+        captured_caps.append(capacity)
+        return SimpleNamespace(capacity=capacity)
+
+    monkeypatch.setattr(ds_weights, "SharedColumnReads", fake_shared_reads)
+    text_cfg = {"n_routed_experts": 128, "hidden_size": 5120, "moe_intermediate_size": 2304, "o_groups": 64, "o_lora_rank": 512}
+
+    # Tight TrellisMX loader (e.g. trellismx_duo_layout='local512') caps staging at 32 MiB
+    # for dense projections and bypasses shared_columns for DSpark draft MXFP4 experts (~382.5 MiB).
+    tight_loader = ds_weights.DeepSeekWeightLoader.__new__(ds_weights.DeepSeekWeightLoader)
+    tight_loader.peers = ("grp", "peer")
+    tight_loader.shard = SimpleNamespace(world_size=2, rank=0)
+    tight_loader.shared_columns = None
+    tight_loader.config = SimpleNamespace(text={**text_cfg, "swiglu_limit": 7.0}, is_exl3=False)
+    tight_loader.trellismx_source = object()
+    tight_loader.expert_scale_compression = None
+    tight_loader._expert_scale_scratch = None
+    tight_loader.policy = DeepSeek41TP3Policy.resolve(
+        world_size=2, trellismx=True, trellismx_duo_layout="local512"
+    )
+    tight_loader.device = torch.device("cpu")
+    tight_loader._shared_reads()
+    assert captured_caps[-1] == 32 << 20
+
+    recorded_shared: list[object] = []
+
+    def fake_load_mxfp4_experts(*args, **kwargs):
+        recorded_shared.append(kwargs.get("shared_columns"))
+        return "loaded_draft_experts"
+
+    monkeypatch.setattr(tight_loader, "load_mxfp4_experts", fake_load_mxfp4_experts)
+    assert tight_loader.load_experts(["mtp.0.experts"], (0, 1152), draft=True) == "loaded_draft_experts"
+    assert recorded_shared[-1] is None
+
+    # Standard (non-tight) TrellisMX loader retains full expert staging capacity (> 32 MiB).
+    tmx_std_loader = ds_weights.DeepSeekWeightLoader.__new__(ds_weights.DeepSeekWeightLoader)
+    tmx_std_loader.peers = ("grp", "peer")
+    tmx_std_loader.shard = SimpleNamespace(world_size=2)
+    tmx_std_loader.shared_columns = None
+    tmx_std_loader.config = SimpleNamespace(text=text_cfg)
+    tmx_std_loader.trellismx_source = object()
+    tmx_std_loader.policy = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True)
+    tmx_std_loader.device = torch.device("cpu")
+    tmx_std_loader._shared_reads()
+    assert captured_caps[-1] > (32 << 20)
+
+    # Non-TrellisMX loader keeps full expert staging capacity (> 32 MiB).
+    std_loader = ds_weights.DeepSeekWeightLoader.__new__(ds_weights.DeepSeekWeightLoader)
+    std_loader.peers = ("grp", "peer")
+    std_loader.shard = SimpleNamespace(world_size=2)
+    std_loader.shared_columns = None
+    std_loader.config = SimpleNamespace(text=text_cfg)
+    std_loader.trellismx_source = None
+    std_loader.policy = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=False)
+    std_loader.device = torch.device("cpu")
+    std_loader._shared_reads()
+    assert captured_caps[-1] > (32 << 20)
+
+
+def _trellismx_layer(tag):
+    runtime = SimpleNamespace(
+        w13_stream=torch.tensor([tag, 1]),
+        w2_stream=torch.tensor([tag, 2]),
+        w13_sfb=torch.tensor([tag, 3]),
+        w2_sfb=None,
+    )
+    prepared = SimpleNamespace(_trellismx_p8_runtime=runtime)
+    return SimpleNamespace(experts=SimpleNamespace(experts=prepared))
+
+
+def test_collect_dormant_trellismx_streams_selects_layers_past_active_prefix() -> None:
+    layers = [_trellismx_layer(i) for i in range(24)]
+    layers[22] = SimpleNamespace(experts=None)
+    streams = bootstrap._collect_dormant_trellismx_streams(layers, active_prefix=21, pending_requests=())
+    assert len(streams) == 6
+    assert {int(t[0]) for t in streams} == {21, 23}
+    assert bootstrap._collect_dormant_trellismx_streams(layers[:21], active_prefix=21, pending_requests=()) == []
+
+
+def test_pending_trellismx_benchmark_keeps_late_layer_and_shared_planes_mapped() -> None:
+    from functools import partial
+
+    from hyperflare_recipes.fixtures.fused_moe import benchmark_call
+
+    # 1. Homogeneous checkpoint: every layer 0..4 records the same workload query.
+    #    Only the first representative (layer 0, in active_prefix) is protected, so
+    #    suffix layers 2..4 hibernate during session.tune().
+    homo_layers = [_trellismx_layer(i) for i in range(5)]
+    homo_pending = {
+        f"decode.layer{i}.experts": SimpleNamespace(
+            plan=SimpleNamespace(component_id="moe.decode", query=("k3", 16)),
+            benchmark_call=partial(benchmark_call, experts=homo_layers[i].experts.experts),
+        )
+        for i in range(5)
+    }
+    homo_streams = bootstrap._collect_dormant_trellismx_streams(
+        homo_layers, active_prefix=2, pending_requests=homo_pending.values()
+    )
+    assert {int(t[0]) for t in homo_streams} == {2, 3, 4}
+
+    # 2. Mixed-rate checkpoint: layer 4 introduces a distinct workload query and layer 2
+    #    aliases layer 4's scale storage, while layer 3 aliases active-prefix layer 1.
+    #    Only unaliased homogeneous suffix layer 5 hibernates pre-tune.
+    layers = [_trellismx_layer(i) for i in range(6)]
+    late = layers[4].experts.experts
+    layers[2].experts.experts._trellismx_p8_runtime.w2_sfb = late._trellismx_p8_runtime.w13_sfb[1:]
+    layers[3].experts.experts._trellismx_p8_runtime.w2_sfb = layers[1].experts.experts._trellismx_p8_runtime.w13_sfb[1:]
+    pending = {
+        f"decode.layer{i}.experts": SimpleNamespace(
+            plan=SimpleNamespace(component_id="moe.decode", query=("k4" if i == 4 else "k3", 16)),
+            benchmark_call=partial(benchmark_call, experts=layers[i].experts.experts),
+        )
+        for i in range(6)
+    }
+    streams = bootstrap._collect_dormant_trellismx_streams(layers, active_prefix=2, pending_requests=pending.values())
+    assert [t.tolist() for t in streams] == [[5, 1], [5, 2], [5, 3]]
+
+    # 3. Post-tune (pending cleared): active-prefix alias (layer 3) still stays protected,
+    #    while non-aliased suffix layers (2, 4, 5) are eligible.
+    pending.clear()
+    streams = bootstrap._collect_dormant_trellismx_streams(layers, active_prefix=2, pending_requests=pending.values())
+    assert {int(t[0]) for t in streams if t.numel() == 2} == {2, 4, 5}

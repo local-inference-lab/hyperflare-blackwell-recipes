@@ -1778,7 +1778,13 @@ def test_family4_vision_collapse_guards_vram_and_parity():
         assert len(block_tkeys) == 1
         unique_block_keys.update(block_tkeys)
         for s in stages:
-            assert s.namespace_exclude == ("steering", "tiered_moe_offload", "tiered_moe_weights")
+            assert s.namespace_exclude == (
+                "engram_chunk_rows",
+                "steering",
+                "tiered_moe_offload",
+                "tiered_moe_weights",
+                "trellismx_duo_layout",
+            )
         for s in block_stages:
             assert s.writes == ()
             assert s.isolate_outputs is False
