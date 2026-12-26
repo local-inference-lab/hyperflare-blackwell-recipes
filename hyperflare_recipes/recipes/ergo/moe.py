@@ -11,7 +11,21 @@ import math
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
-from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.expert_overlap import (
+    SHARED_EXPERT_SCHEDULE_SERIAL,
+    ConcurrentSharedExpert,
+    SharedExpertScheduleTrial,
+    bind_shared_expert_schedule,
+    build_moe_schedule_trial,
+    child_plans_digest,
+    collect_shared_expert_schedule_plans,
+    default_shared_expert_schedule,
+    make_shared_expert_schedule_key,
+    register_shared_expert_schedule_target,
+    schedule_launch_order,
+    session_autotune_enabled,
+    weight_format_signature,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import PreparedUngatedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
@@ -98,6 +112,8 @@ class PreparedMoE(torch.nn.Module):
         workspace,
         examples,
         overlap: bool = True,
+        prefill: bool = False,
+        tune_overlap: bool = True,
     ):
         super().__init__()
         tokens, device = source.shape[0], source.device
@@ -108,6 +124,13 @@ class PreparedMoE(torch.nn.Module):
         num_experts = config.num_experts
         shared_first, shared_last = shard.partition(config.shared_intermediate_size, alignment=64)
         local_shared = shared_last - shared_first
+        self._tokens = int(tokens)
+        self._hidden = int(hidden)
+        self._device = device
+        self._prefill = bool(prefill)
+        self._overlap_owner = None
+        self.concurrent_shared = None
+        self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
 
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "ergo.moe." + role, shape, dtype, device)
@@ -184,19 +207,55 @@ class PreparedMoE(torch.nn.Module):
             name=name + ".shared",
             workspace=workspace,
         )
-        # Overlap shared and routed experts only at <= 256 rows; larger chunks already fill the GPU
-        # and skipping parallel branch registration avoids reserving extra scratch beside MoE.
+        # Larger batches keep the GPU busy without reserving parallel scratch.
         if overlap and tokens <= 256:
-            self.shared_overlap = ConcurrentSharedExpert(
+            self._overlap_owner = ConcurrentSharedExpert(
                 shared_mlp,
                 parallel_plans=(self.router_proj.plan, self.experts.plan),
                 session=session,
                 workspace=workspace,
             ).functional(session=session)
-            self.shared_mlp = None
-        else:
-            self.shared_overlap = None
-            self.shared_mlp = shared_mlp.functional(session=session)
+        self.shared_mlp = shared_mlp.functional(session=session)
+        if self._overlap_owner is not None:
+            is_offloaded = (
+                getattr(weights.experts, "_is_offloaded_layer_scales", False)
+                or getattr(self.experts, "_is_offloaded_layer_scales", False)
+                or getattr(self.experts, "_is_tiered_routed_experts", False)
+            )
+            default_schedule = default_shared_expert_schedule(overlap=True, defer_launch=False)
+            register_schedule = bool(tune_overlap and session_autotune_enabled(session) and not is_offloaded)
+            bind_shared_expert_schedule(self, default_schedule, release_unused_owner=not register_schedule)
+            if register_schedule:
+                schedule_key = make_shared_expert_schedule_key(
+                    hidden=self._hidden,
+                    sh_intermediate=int(local_shared),
+                    rows=self._tokens,
+                    device=self._device,
+                    routed_signature={
+                        "recipe": "ergo",
+                        "cls": "PreparedMoE",
+                        "prefill": self._prefill,
+                        "num_experts": int(num_experts),
+                        "top_k": int(top_k),
+                        "routed_intermediate": int(weights.experts.intermediate_size),
+                        "world_size": int(shard.world_size),
+                        "routed_scaling_factor": float(config.routed_scaling_factor),
+                        "eps": float(config.eps),
+                        "experts_format": weight_format_signature(weights.experts),
+                        "shared_up_format": weight_format_signature(weights.shared_up),
+                        "shared_down_format": weight_format_signature(weights.shared_down),
+                        "router_dtype": str(weights.router.dtype),
+                        "router_bias_dtype": None if weights.router_bias is None else str(weights.router_bias.dtype),
+                    },
+                )
+                register_shared_expert_schedule_target(
+                    session,
+                    key=schedule_key,
+                    default_schedule=default_schedule,
+                    make_trial=self._build_schedule_trial,
+                    apply_schedule=self.apply_shared_expert_schedule,
+                    plan_signature=self._schedule_plan_digest,
+                )
 
         self.shared_reduce = PreparedChunkedAllReduce(
             shared_partial_ex,
@@ -212,6 +271,64 @@ class PreparedMoE(torch.nn.Module):
         self.top_k = top_k
         self.hidden = hidden
 
+    @property
+    def shared_overlap(self):
+        return self.concurrent_shared
+
+    def apply_shared_expert_schedule(self, schedule: str) -> None:
+        bind_shared_expert_schedule(self, schedule)
+
+    def _schedule_plans(self):
+        return collect_shared_expert_schedule_plans(
+            router_projection=self.router_proj,
+            router_role="router",
+            router=self.router,
+            experts=self.experts,
+            shared=self.shared_mlp,
+        )
+
+    def _schedule_plan_digest(self) -> str:
+        return child_plans_digest(self._schedule_plans())
+
+    def _build_schedule_trial(self) -> SharedExpertScheduleTrial:
+        return build_moe_schedule_trial(
+            self,
+            tokens=self._tokens,
+            hidden=self._hidden,
+            device=self._device,
+            plans=self._schedule_plans(),
+            has_num_valid_tokens=True,
+            live_arg_name="num_valid_tokens",
+            signature_kind="prefill" if self._prefill else "decode",
+        )
+
+    def _run_local(self, hidden: torch.Tensor, *, overlap, launch_order, live: torch.Tensor):
+        pending_shared = None if overlap is None else overlap.start(hidden, launch_order=launch_order)
+        router_logits = self.router_proj(hidden)
+        routes = self.router(router_logits, num_valid_tokens=live)
+        partial_routes = self.experts(hidden, routes.ids, routes.weights)
+        if pending_shared is not None:
+            shared_partial = overlap.finish(pending_shared, partial_routes, launch_order=launch_order)
+        else:
+            shared_partial = self.shared_mlp(hidden)
+        return routes, partial_routes, shared_partial
+
+    def _run_schedule(self, source: torch.Tensor, *, schedule: str, num_valid_tokens: torch.Tensor):
+        """Compare rank-local branches without invoking tensor-parallel collectives."""
+        if num_valid_tokens is None:
+            raise ValueError("PreparedMoE._run_schedule requires num_valid_tokens")
+        if self.chunk != self.tokens:
+            raise ValueError("PreparedMoE._run_schedule requires an unchunked MoE site")
+        launch_order = schedule_launch_order(schedule)
+        overlap = None if launch_order is None else self._overlap_owner
+        if launch_order is not None and overlap is None:
+            raise ValueError(f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner")
+        routes, partial_routes, shared_partial = self._run_local(
+            source, overlap=overlap, launch_order=launch_order, live=num_valid_tokens
+        )
+        routed = self.finalize.run(partial_routes, routes.weights, routes.ids, num_valid_tokens)
+        return routed, shared_partial
+
     def _forward_routed_chunk(self, hidden: torch.Tensor, live_count: torch.Tensor) -> torch.Tensor:
         router_logits = self.router_proj(hidden)
         routes = self.router(router_logits, num_valid_tokens=live_count)
@@ -224,14 +341,9 @@ class PreparedMoE(torch.nn.Module):
     def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, torch.Tensor]:
         live = metadata.live_counts[:1]
         if self.chunk == self.tokens:
-            pending_shared = self.shared_overlap.start(hidden) if self.shared_overlap is not None else None
-            router_logits = self.router_proj(hidden)
-            routes = self.router(router_logits, num_valid_tokens=live)
-            partial_routes = self.experts(hidden, routes.ids, routes.weights)
-            if pending_shared is not None:
-                shared_partial = self.shared_overlap.finish(pending_shared, partial_routes)
-            else:
-                shared_partial = self.shared_mlp(hidden)
+            routes, partial_routes, shared_partial = self._run_local(
+                hidden, overlap=self.concurrent_shared, launch_order=None, live=live
+            )
             reduced_routes = self.route_reduce(partial_routes.view(self.chunk, self.top_k * self.hidden)).view(
                 self.chunk, self.top_k, self.hidden
             )
