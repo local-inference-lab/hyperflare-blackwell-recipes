@@ -32,7 +32,9 @@ def isocast_cache_plane_specs(
     return isocast.plane_specs(num_pages, num_kv_heads, head_dim)
 
 
-def pool_from_planes(planes: tuple[torch.Tensor, ...] | list[torch.Tensor]) -> isocast.PagedIsoCastPool:
+def pool_from_planes(
+    planes: tuple[torch.Tensor, ...] | list[torch.Tensor],
+) -> isocast.PagedIsoCastPool:
     """Wrap 6 contiguous Helios opaque plane slabs as a zero-copy ``PagedIsoCastPool``."""
     if len(planes) != 6:
         raise ValueError(f"IsoCast requires exactly 6 plane tensors, got {len(planes)}")
@@ -49,7 +51,7 @@ def pool_from_planes(planes: tuple[torch.Tensor, ...] | list[torch.Tensor]) -> i
 
 @torch.library.custom_op(
     "flare::isocast_decode",
-    mutates_args=("output", "output_lse", "scratch"),
+    mutates_args=("k_exact", "v_exact", "output", "output_lse", "scratch"),
 )
 def _isocast_decode(
     q: torch.Tensor,
@@ -178,9 +180,16 @@ class PreparedIsoCastAttention:
         self.scratch_layout: tuple[tuple[tuple[int, ...], torch.dtype], ...] | None = None
         self._functional = False
 
+        benchmark = self.plan._benchmark_call
         declare(
             session,
-            (self.plan.request(name=name, prepare_call=self.plan._benchmark_call),),
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=benchmark,
+                    benchmark_call=benchmark,
+                ),
+            ),
         )
 
         def finalize() -> None:
@@ -196,22 +205,23 @@ class PreparedIsoCastAttention:
                 **self._bound_operands,
             )
 
-        self._finalize = finalize
         register_finalizer(session, finalize, workspace=workspace)
 
     def functional(self, *, session) -> PreparedIsoCastAttention:
         """Switch to functional tracing mode for ``aot_forward`` graph capture."""
-        self._functional = True
-        self._bound_operands = None
-        self.binding = None
-        register_finalizer(session, self._finalize_functional)
+        if not self._functional:
+            self._functional = True
+            self._bound_operands = None
+            self.binding = None
+            self.workspace = None
+            register_finalizer(session, self._finalize_functional)
         return self
 
     def _finalize_functional(self) -> None:
         self.scratch_layout = tuple(
             (tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs()
         )
-        self._finalize = None
+        self.workspace = None
 
     def __call__(
         self,
@@ -238,6 +248,10 @@ class PreparedIsoCastAttention:
                 raise RuntimeError("PreparedIsoCastAttention must be finalized before bound call")
             return isocast.run(self.binding)
 
+        if q is None or k_exact is None or v_exact is None or page_table is None:
+            raise ValueError("functional IsoCast call requires q, k_exact, v_exact, and page_table")
+        if num_cells_per_req is None or t_ex_per_req is None or signs is None:
+            raise ValueError("functional IsoCast call requires num_cells_per_req, t_ex_per_req, and signs")
         if planes is None or len(planes) != 6:
             raise ValueError(
                 f"functional IsoCast call requires 6 plane tensors, got {0 if planes is None else len(planes)}"

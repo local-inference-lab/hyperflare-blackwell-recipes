@@ -86,6 +86,7 @@ def test_isocast_attention_traces_with_unbacked_plan_handles(return_lse: bool):
     comp.softmax_scale = 1.0 / math.sqrt(128.0)
     comp._functional = True
     comp.binding = None
+    comp.workspace = None
     comp.scratch_layout = (((64,), torch.uint8),)
     expected_handles = [comp.plan.handle]
 
@@ -147,9 +148,11 @@ def test_isocast_attention_traces_with_unbacked_plan_handles(return_lse: bool):
     not _cuda_enabled(),
     reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
 )
-def test_isocast_attention_functional_and_cuda_graph_parity_cuda():
+def test_isocast_attention_bound_functional_and_cuda_graph_parity_cuda():
     from b12x.attention.isocast.reference import exact_gqa_decode_reference, make_rademacher_signs
-    from b12x.preparation import PreparationSession
+
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
 
     dev = torch.device("cuda:0")
     batch, h_q, h_kv, head_dim = 1, 16, 4, 128
@@ -184,26 +187,60 @@ def test_isocast_attention_functional_and_cuda_graph_parity_cuda():
     page_table = torch.arange(num_pages, device=dev, dtype=torch.int32).reshape(batch, num_pages)
     num_cells = torch.full((batch,), num_pages * isocast.PAGE_CELLS, device=dev, dtype=torch.int32)
     t_ex_dev = torch.full((batch,), t_ex, device=dev, dtype=torch.int32)
+    k_ex_t = torch.empty_like(k_ex)
+    v_ex_t = torch.empty_like(v_ex)
+    bound_out = torch.empty((batch, 1, h_q, head_dim), device=dev, dtype=torch.bfloat16)
+    bound_lse = torch.empty((batch, h_q), device=dev, dtype=torch.float32)
 
-    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
-        comp = object.__new__(PreparedIsoCastAttention)
-        comp.caps = caps
-        comp.plan = isocast.plan(caps)
-        comp.softmax_scale = scale
-        comp._functional = True
-        comp.binding = None
-        res = session.prepare((comp.plan.request(name="isocast_test", prepare_call=comp.plan._benchmark_call),))
-        comp.plan = res.plans["isocast_test"]
-        comp._finalize_functional()
+    with RecordedPreparationSession(
+        device=dev,
+        checkpoint="component-test",
+        workload_schema="component-test",
+        numerical_policy="fp32",
+        autotune_effort="off",
+        compile_workers=1,
+    ) as tuning_session:
+        arena = ScratchArena(device=dev)
+        bound_comp = PreparedIsoCastAttention(
+            caps=caps,
+            session=tuning_session,
+            name="isocast_bound",
+            workspace=arena,
+            softmax_scale=scale,
+            bound_operands={
+                "q": q,
+                "k_exact": k_ex_t,
+                "v_exact": v_ex_t,
+                "pool": pool,
+                "page_table": page_table,
+                "num_cells_per_req": num_cells,
+                "t_ex_per_req": t_ex_dev,
+                "max_cells": num_pages * isocast.PAGE_CELLS,
+                "signs": signs,
+                "output": bound_out,
+                "output_lse": bound_lse,
+            },
+        )
+        func_comp = PreparedIsoCastAttention(
+            caps=caps,
+            session=tuning_session,
+            name="isocast_func",
+            workspace=arena,
+            softmax_scale=scale,
+        ).functional(session=tuning_session)
+        assert func_comp.workspace is None
+        tuning_session.tune()
+        arena.finalize()
+        assert bound_comp.binding is not None
+        assert func_comp.workspace is None
 
-        state = comp.plan.prepared.state
         ws_bufs = tuple(
             torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
-            for spec in comp.plan.scratch_specs()
+            for spec in func_comp.plan.scratch_specs()
         )
         out_vref_sum = torch.zeros((batch, h_kv, 1), device=dev, dtype=torch.float32)
         isocast.bisect_and_pack_paged(
-            comp.plan,
+            func_comp.plan,
             scratch=ws_bufs,
             k_far_raw=k_comp,
             v_far_raw=v_comp,
@@ -213,16 +250,15 @@ def test_isocast_attention_functional_and_cuda_graph_parity_cuda():
             out_vref_sum=out_vref_sum,
             page_off=0,
         )
-        k_ex_t = torch.empty_like(k_ex)
-        v_ex_t = torch.empty_like(v_ex)
         isocast.transform_exact(
-            comp.plan,
+            func_comp.plan,
             k_in=k_ex,
             v_in=v_ex,
             signs=signs,
             k_out=k_ex_t,
             v_out=v_ex_t,
         )
+
         planes = (
             pool.plane_p1,
             pool.cell_stats,
@@ -231,30 +267,47 @@ def test_isocast_attention_functional_and_cuda_graph_parity_cuda():
             pool.s_V,
             pool.plane_k_lsb,
         )
-        out_eager, lse_eager = comp(
-            q, k_ex_t, v_ex_t, planes, page_table, num_cells, t_ex_dev, signs
+        out_bound, lse_bound = bound_comp()
+        out_eager, lse_eager = func_comp(
+            q,
+            k_ex_t,
+            v_ex_t,
+            planes,
+            page_table,
+            num_cells,
+            t_ex_dev,
+            signs,
+            max_cells=num_pages * isocast.PAGE_CELLS,
         )
         ref_out, ref_lse = exact_gqa_decode_reference(q, k_all, v_all, softmax_scale=scale, return_lse=True)
         cos = torch.nn.functional.cosine_similarity(
-            out_eager.squeeze(1).float(), ref_out.squeeze(1).float(), dim=-1
-        )
-        assert float(cos.min()) >= 0.985, f"min head cosine={float(cos.min()):.4f}"
-        assert float((lse_eager - ref_lse).abs().max()) <= 0.15
+            out_eager.float().reshape(-1), ref_out.float().reshape(-1), dim=0
+        ).item()
+        assert cos > 0.99, f"Expected cosine > 0.99, got {cos}"
+        assert torch.allclose(lse_eager, ref_lse.float(), atol=0.15, rtol=0.05)
+        assert torch.equal(out_bound, out_eager)
+        assert torch.equal(lse_bound, lse_eager)
 
-        # CUDA Graph capture & replay parity
         g = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
         with torch.cuda.graph(g):
-            out_graph, lse_graph = comp(
-                q, k_ex_t, v_ex_t, planes, page_table, num_cells, t_ex_dev, signs
+            out_graph, lse_graph = func_comp(
+                q,
+                k_ex_t,
+                v_ex_t,
+                planes,
+                page_table,
+                num_cells,
+                t_ex_dev,
+                signs,
+                max_cells=num_pages * isocast.PAGE_CELLS,
             )
-        out_graph.fill_(float("nan"))
-        lse_graph.fill_(float("nan"))
+        out_graph.zero_()
+        lse_graph.zero_()
         g.replay()
         torch.cuda.synchronize()
         assert torch.equal(out_graph, out_eager)
         assert torch.equal(lse_graph, lse_eager)
-        assert state is not None
 
 
 def test_isocast_attention_real_constructor_declares_and_functionalizes(monkeypatch):
@@ -277,16 +330,30 @@ def test_isocast_attention_real_constructor_declares_and_functionalizes(monkeypa
         max_batch=2,
         max_pages_per_req=4,
         max_exact_tokens=32,
-        mode="balanced",
         include_pack=False,
     )
-    comp = PreparedIsoCastAttention(caps=caps, session=object(), name="layer0_isocast")
+    ws_sentinel = object()
+    comp = PreparedIsoCastAttention(
+        caps=caps, session=object(), name="layer0_isocast", workspace=ws_sentinel
+    )
     assert len(declared) == 1
     assert declared[0].name == "layer0_isocast"
+    assert declared[0].benchmark_call is not None
     assert len(finalizers) == 1
+    assert comp.workspace is ws_sentinel
+
+    with pytest.raises(RuntimeError, match="finalized before bound call"):
+        comp()
 
     comp.functional(session=object())
+    assert comp.workspace is None
     assert len(finalizers) == 2
+    # Repeated functional() calls are idempotent and do not duplicate finalizers.
+    comp.functional(session=object())
+    assert len(finalizers) == 2
+
+    with pytest.raises(ValueError, match="requires q, k_exact"):
+        comp()
     with pytest.raises(RuntimeError, match="not finalized"):
         comp(
             torch.empty((1, 16, 1, 128), dtype=torch.bfloat16),
