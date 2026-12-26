@@ -27,7 +27,12 @@ from ignition.preparation.checkpoint import IndexedCheckpoint
 from ignition.preparation.persistent import active_core_storage, persistent_empty, persistent_zeros, persistent_copy
 from ignition.preparation.rebuild_manifest import declare_container_fields, weight_container
 from ignition.progress import phase
-from ignition.preparation.quantization import linear_format, projection_group_format, quantized_layers
+from ignition.preparation.quantization import (
+    linear_format,
+    projection_group_format,
+    quantized_layers,
+    weight_scale_name,
+)
 
 
 def retained_storage_context():
@@ -1080,11 +1085,28 @@ class DirectWeightLoader:
         raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
         return quantized_layers(raw) if raw.get("quantization_config") is not None else {}
 
-    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+    def _resolve_scale_name(self, scale_name: str) -> str:
+        """Resolve the default ``"weight_scale"`` sentinel from checkpoint metadata when present.
+
+        Explicit non-default ``scale_name`` values pass through unchanged; ``"weight_scale"``
+        remains the auto-resolve sentinel so ``load_mxfp8_experts`` keeps its pinned default
+        signature while still resolving ``weight_scale_inv`` on ``quant_method="mxfp8"`` checkpoints.
+        """
+        if scale_name != "weight_scale":
+            return scale_name
+        if "quantization" in self.__dict__ or getattr(self.manifest, "metadata_path", None) is not None:
+            return weight_scale_name(self.quantization)
+        return scale_name
+
+    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False, retain_scale_rows=True):
         """Load one projection using its checkpoint quantization declaration."""
         self._require_open()
-        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns,
-                                      **({"temporary": True} if temporary else {}))
+        options = {}
+        if temporary:
+            options["temporary"] = True
+        if not retain_scale_rows:
+            options["retain_scale_rows"] = False
+        return self.load_linear_group((prefix,), row_ranges=(rows,), column_range=columns, **options)
 
     def linear_format(self, prefix):
         """Require quantization metadata for packed weights and plain storage otherwise."""
@@ -1603,7 +1625,7 @@ class DirectWeightLoader:
 
     def load_linear_group(
         self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
-        row_alignment: int = 1, temporary=False,
+        row_alignment: int = 1, temporary=False, retain_scale_rows: bool = True,
     ):
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
@@ -1716,10 +1738,11 @@ class DirectWeightLoader:
         fp4 = fmt == "mxfp4"
         pack = 2 if fp4 else 1
         dtype = torch.uint8 if fp4 else torch.float8_e4m3fn
+        resolved_scale = self._resolve_scale_name(scale_name)
         weights, block_scales = [], []
         for prefix, row_range in zip(prefixes, row_ranges, strict=True):
             weight = self._sources[f"{prefix}.weight"]
-            scale = self._sources[f"{prefix}.{scale_name}"]
+            scale = self._sources[f"{prefix}.{resolved_scale}"]
             if weight.ndim != 2 or weight.dtype != dtype:
                 raise ValueError(f"{prefix}: {fmt.upper()} weight must be a {dtype} matrix")
             rows, stored_columns = weight.shape
@@ -1739,7 +1762,7 @@ class DirectWeightLoader:
         stored_columns = (columns + 255) // 256 * 256 if fp4 else columns
         values = (torch.zeros if not fp4 and stored_columns % 128 else zeros)(
             (padded_rows, stored_columns // pack), dtype=dtype, device=self.device)
-        scales = (torch.empty if fp4 or stored_columns % 128 else empty)(
+        scales = (torch.empty if fp4 or stored_columns % 128 or not retain_scale_rows else empty)(
             (padded_rows, stored_columns // 32), dtype=torch.uint8, device=self.device).fill_(127)
         offset = 0
         for weight, scale in zip(weights, block_scales, strict=True):
@@ -1753,7 +1776,10 @@ class DirectWeightLoader:
 
             return replace(pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="mxfp4", allocate=allocate),
                            in_features=columns)
-        return pack_weight(values, scales, recipe="mxfp8", allocate=allocate)
+        options = {"allocate": allocate}
+        if not retain_scale_rows:
+            options["retain_scale_rows"] = False
+        return pack_weight(values, scales, recipe="mxfp8", **options)
 
     def load_block_quant_experts(self, prefixes, *, hidden_size, intermediate_size,
                                  intermediate_range=None, projection_names=("up_proj", "down_proj"),
@@ -1945,6 +1971,7 @@ class DirectWeightLoader:
         w2 = persistent_empty((count, hidden_size, local), dtype=torch.float8_e4m3fn, device=self.device)
         s13 = torch.empty((count, w1_rows, hidden_size // 32), dtype=torch.uint8, device=self.device)
         s2 = torch.empty((count, hidden_size, local // 32), dtype=torch.uint8, device=self.device)
+        resolved_scale = self._resolve_scale_name(scale_name)
         for index, prefix in enumerate(prefixes):
             part_targets = (
                 ((up_name, w13[index], s13[index]),
@@ -1956,7 +1983,7 @@ class DirectWeightLoader:
             )
             for projection, values, scales in part_targets:
                 source = self._sources[f"{prefix}.{projection}.{weight_name}"]
-                scale = self._sources[f"{prefix}.{projection}.{scale_name}"]
+                scale = self._sources[f"{prefix}.{projection}.{resolved_scale}"]
                 is_down = projection == down_name
                 rows, columns = ((hidden_size, intermediate_size) if is_down
                                  else (intermediate_size, hidden_size))

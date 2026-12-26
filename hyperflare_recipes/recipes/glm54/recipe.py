@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -30,6 +31,7 @@ from hyperflare_recipes.parameters import (
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
+    mxfp8_linear_bytes,
 )
 
 # GLM-5.4 text and vision geometry constants kept free of PyTorch imports.
@@ -142,6 +144,82 @@ _DRAFT_BYTES = (
     + _MTP_REPLICATED_FIXED_BYTES
 )  # 19,905,841,664
 
+# Exact stored byte groups for official zai-org/GLM-5.4 (780,221,386,756 B total).
+# All decoder linear projections, absorbed kv_b_proj, full-indexer wk/wq_b, shared experts,
+# and routed experts (layers 3..78) are native MXFP8 (E4M3 + UE8M0 [1, 32] weight_scale_inv);
+# embed_tokens, lm_head, MTP eh_proj, indexer weights_proj/k_norm, routers, norms, loop gates,
+# and the 24-layer vision tower remain BF16 (e_score_correction_bias is FP32).
+_MXFP8_STORED_BYTES = 780_221_386_756
+_MXFP8_TARGET_EXPERT_WEIGHT_BYTES = (
+    _NUM_MOE_LAYERS * _NUM_EXPERTS * 3 * _HIDDEN_SIZE * _MOE_INTERMEDIATE_SIZE
+)  # 724,775,731,200
+_MXFP8_TARGET_EXPERT_SCALE_BYTES = _MXFP8_TARGET_EXPERT_WEIGHT_BYTES // 32  # 22,649,241,600
+_MXFP8_TARGET_EXPERT_BYTES = _MXFP8_TARGET_EXPERT_WEIGHT_BYTES + _MXFP8_TARGET_EXPERT_SCALE_BYTES  # 747,424,972,800
+_QKV_A_ROWS = _Q_LORA_RANK + _KV_LORA_RANK + _QK_ROPE_HEAD_DIM  # 2624
+_MXFP8_TARGET_REPLICATED_PROJ_BYTES = (
+    _NUM_LAYERS * _QKV_A_ROWS * _HIDDEN_SIZE * 33 // 32
+)  # 1,296,801,792
+_MXFP8_TARGET_INDEXER_BYTES = _NUM_FULL_INDEXERS * (
+    (_INDEX_HEAD_DIM * _HIDDEN_SIZE + _INDEX_N_HEADS * _INDEX_HEAD_DIM * _Q_LORA_RANK) * 33 // 32
+    + _INDEX_N_HEADS * _HIDDEN_SIZE * 2
+    + 2 * _INDEX_HEAD_DIM * 2
+)  # 206,965,248
+_MXFP8_TARGET_REPLICATED_BYTES = (
+    _MXFP8_TARGET_REPLICATED_PROJ_BYTES
+    + _MXFP8_TARGET_INDEXER_BYTES
+    + _TARGET_ROUTER_NORM_BYTES
+    + _LOOP_GATE_BYTES
+)  # 1,742,126,596
+_MXFP8_TARGET_REPLICATED_LOADED_BYTES = (
+    _NUM_LAYERS * mxfp8_linear_bytes(_QKV_A_ROWS, _HIDDEN_SIZE, retain_scale_rows=False)
+    + _NUM_FULL_INDEXERS * (
+        mxfp8_linear_bytes(_INDEX_HEAD_DIM, _HIDDEN_SIZE, retain_scale_rows=False)
+        + mxfp8_linear_bytes(_INDEX_N_HEADS * _INDEX_HEAD_DIM, _Q_LORA_RANK, retain_scale_rows=False)
+        + _INDEX_N_HEADS * _HIDDEN_SIZE * 2
+        + 2 * _INDEX_HEAD_DIM * 2
+    )
+    + _TARGET_ROUTER_NORM_BYTES
+    + _LOOP_GATE_BYTES
+)  # 1,743,085,060 (+958,464 B for 128-row scale_mma padding on qkv_a_proj)
+_TARGET_KV_B_BF16_BYTES = _NUM_LAYERS * _MTP_KV_B_BYTES  # 2,290,089,984
+_MXFP8_MTP_KV_B_BYTES = (
+    _NUM_ATTENTION_HEADS * (_QK_NOPE_HEAD_DIM + _V_HEAD_DIM) * _KV_LORA_RANK * 33 // 32
+)  # 15,138,816
+_MXFP8_TARGET_KV_B_BYTES = _NUM_LAYERS * _MXFP8_MTP_KV_B_BYTES  # 1,180,827,648
+_MXFP8_MTP_EXPERT_BYTES = _NUM_EXPERTS * 3 * _HIDDEN_SIZE * _MOE_INTERMEDIATE_SIZE * 33 // 32  # 9,965,666,304
+_MXFP8_MTP_EH_PROJ_BF16_BYTES = _HIDDEN_SIZE * (2 * _HIDDEN_SIZE) * 2  # 150,994,944
+_MXFP8_MTP_REPLICATED_FIXED_BYTES = (
+    _QKV_A_ROWS * _HIDDEN_SIZE * 33 // 32
+    + (_INDEX_HEAD_DIM * _HIDDEN_SIZE + _INDEX_N_HEADS * _INDEX_HEAD_DIM * _Q_LORA_RANK) * 33 // 32
+    + _INDEX_N_HEADS * _HIDDEN_SIZE * 2
+    + 2 * _INDEX_HEAD_DIM * 2
+    + _NUM_EXPERTS * _HIDDEN_SIZE * 2
+    + _NUM_EXPERTS * 4
+    + (5 * _HIDDEN_SIZE + _Q_LORA_RANK + _KV_LORA_RANK) * 2
+)  # 29,694,464
+_MXFP8_MTP_REPLICATED_LOADED_BYTES = (
+    mxfp8_linear_bytes(_QKV_A_ROWS, _HIDDEN_SIZE, retain_scale_rows=False)
+    + mxfp8_linear_bytes(_INDEX_HEAD_DIM, _HIDDEN_SIZE, retain_scale_rows=False)
+    + mxfp8_linear_bytes(_INDEX_N_HEADS * _INDEX_HEAD_DIM, _Q_LORA_RANK, retain_scale_rows=False)
+    + _INDEX_N_HEADS * _HIDDEN_SIZE * 2
+    + 2 * _INDEX_HEAD_DIM * 2
+    + _NUM_EXPERTS * _HIDDEN_SIZE * 2
+    + _NUM_EXPERTS * 4
+    + (5 * _HIDDEN_SIZE + _Q_LORA_RANK + _KV_LORA_RANK) * 2
+)  # 29,706,752 (+12,288 B for 128-row scale_mma padding on MTP qkv_a_proj)
+_MXFP8_MTP_SHARDED_PROJ_BYTES = (
+    _NUM_ATTENTION_HEADS * _QK_HEAD_DIM * _Q_LORA_RANK
+    + _HIDDEN_SIZE * _NUM_ATTENTION_HEADS * _V_HEAD_DIM
+    + 3 * _HIDDEN_SIZE * _MOE_INTERMEDIATE_SIZE
+) * 33 // 32  # 177,340,416
+_MXFP8_DRAFT_BYTES = (
+    _MXFP8_MTP_EXPERT_BYTES
+    + _MXFP8_MTP_EH_PROJ_BF16_BYTES
+    + _MXFP8_MTP_REPLICATED_FIXED_BYTES
+    + _MXFP8_MTP_SHARDED_PROJ_BYTES
+    + _MXFP8_MTP_KV_B_BYTES
+)  # 10,338,834,944
+
 # Estimated lossless CSF savings on NVFP4 E4M3 routed-expert block scales (loading measures exact CSF size).
 _CSF_SCALE_SAVING_NUM = 42
 _CSF_SCALE_SAVING_DEN = 100
@@ -149,6 +227,63 @@ _CSF_SCALE_SAVING_DEN = 100
 _DEFAULT_DRAFT_EXPERT_QUANTIZATION = "nvfp4_w4a16"
 _DEFAULT_DRAFT_PROJECTION_QUANTIZATION = "nvfp4"
 _DEFAULT_DRAFT_HEAD_QUANTIZATION = "nvfp4"
+
+
+@dataclass(frozen=True)
+class Glm54Checkpoint(Checkpoint):
+    """GLM-5.4 checkpoint metadata distinguishing native MXFP8 from NVFP4 checkpoints."""
+
+    native_mxfp8: bool = False
+
+
+def _is_native_mxfp8_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    return bool(getattr(checkpoint, "native_mxfp8", False))
+
+
+def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Detect and validate native MXFP8 GLM-5.4 checkpoints resolved from local directories or unpinned repos."""
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    quant = raw.get("quantization_config")
+    if not isinstance(quant, dict) or quant.get("quant_method") != "mxfp8":
+        return None
+    from ignition.preparation.quantization import quantized_layers
+
+    try:
+        quantized_layers(raw)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
+    original = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    if (
+        not (metadata / "model.safetensors.index.json").is_file()
+        and not (metadata / "model.safetensors").is_file()
+    ):
+        original["stored_bytes"] = _MXFP8_STORED_BYTES
+        original["device_bytes"] = _MXFP8_STORED_BYTES
+    original["draft_bytes"] = _MXFP8_DRAFT_BYTES
+    return Glm54Checkpoint(**original, native_mxfp8=True)
+
+
+def _mxfp8_sharded_linear_delta(world_size: int, *, speculating: bool) -> int:
+    """Difference between resident packed MXFP8 bytes (retain_scale_rows=False) and stored 33/32 bytes for sharded linears."""
+    local_heads = _NUM_ATTENTION_HEADS // world_size
+    local_dense = _DENSE_INTERMEDIATE_SIZE // world_size
+    local_moe = _MOE_INTERMEDIATE_SIZE // world_size
+    groups = (
+        (_NUM_LAYERS + (1 if speculating else 0), local_heads * _QK_HEAD_DIM, _Q_LORA_RANK),
+        (_NUM_LAYERS + (1 if speculating else 0), _HIDDEN_SIZE, local_heads * _V_HEAD_DIM),
+        (_NUM_DENSE_LAYERS, 2 * local_dense, _HIDDEN_SIZE),
+        (_NUM_DENSE_LAYERS, _HIDDEN_SIZE, local_dense),
+        (_NUM_MOE_LAYERS + (1 if speculating else 0), 2 * local_moe, _HIDDEN_SIZE),
+        (_NUM_MOE_LAYERS + (1 if speculating else 0), _HIDDEN_SIZE, local_moe),
+    )
+    delta = 0
+    for count, rows, cols in groups:
+        stored = rows * cols * 33 // 32
+        delta += count * (mxfp8_linear_bytes(rows, cols, retain_scale_rows=False) - stored)
+    return delta
 
 
 def _padded_local_vocab_rows(world_size: int) -> int:
@@ -387,6 +522,17 @@ class Glm54Parameters(RecipeParameters):
                 raise UsageError("draft expert quantization requires positive learned draft depth")
             if "--draft-projection-quantization" in context.explicit_flags:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
+        if _is_native_mxfp8_checkpoint(context.checkpoint):
+            if "--draft-expert-quantization" in context.explicit_flags:
+                raise UsageError(
+                    f"{context.alias}: --draft-expert-quantization is not supported for native MXFP8 checkpoints"
+                )
+            if self.tiered_moe_offload.enabled:
+                raise UsageError(
+                    f"{context.alias}: tiered MoE offloading is not yet supported for MXFP8 routed experts"
+                )
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(f"{context.alias}: MXFP8 routed experts require SM120/SM121 GPUs")
         if (
             "--compress-expert-scales" in context.explicit_flags
             and self.compress_expert_scales
@@ -414,17 +560,6 @@ class Glm54Parameters(RecipeParameters):
 
         speculating = self.speculation is not None
         draft_active = speculating and self.speculation.draft_tokens > 0
-        is_sm103 = bool(context.gpus) and any(gpu.capability == (10, 3) for gpu in context.gpus)
-        offload_active = self.tiered_moe_offload.enabled and (
-            self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export"
-        )
-        target_csf = (
-            self.compress_expert_scales
-            and not offload_active
-            and not self.tiered_moe_offload.uses_shared_extents
-            and not is_sm103
-        )
-        mtp_csf = self.compress_expert_scales and not is_sm103
         online_mxfp8 = self.online_mxfp8.enabled
         language_model_only = bool(
             self.vision is not None and self.vision.effective_image_concurrency(self.max_concurrency) == 0
@@ -436,6 +571,55 @@ class Glm54Parameters(RecipeParameters):
             weights_bytes -= _EMBED_BYTES // world_size
         else:
             weights_bytes += _EMBED_BYTES - _EMBED_BYTES // world_size
+
+        lm_bf16 = _padded_local_vocab_rows(world_size) * _HIDDEN_SIZE * 2
+        lm_loaded = _mxfp8_bytes(lm_bf16) if online_mxfp8 else lm_bf16
+        weights_bytes += lm_loaded - _LM_HEAD_BYTES // world_size
+
+        if language_model_only:
+            weights_bytes -= _VISION_TOTAL_BYTES // world_size
+        else:
+            weights_bytes += _VISION_TOTAL_BYTES - _VISION_TOTAL_BYTES // world_size
+
+        if _is_native_mxfp8_checkpoint(context.checkpoint):
+            if online_mxfp8:
+                lm_exact = mxfp8_linear_bytes(
+                    _padded_local_vocab_rows(world_size), _HIDDEN_SIZE, retain_scale_rows=False
+                )
+                weights_bytes += lm_exact - lm_loaded
+            weights_bytes += _MXFP8_TARGET_REPLICATED_LOADED_BYTES - _MXFP8_TARGET_REPLICATED_BYTES // world_size
+            weights_bytes += _mxfp8_sharded_linear_delta(world_size, speculating=speculating)
+            # Absorbed MLA kv_b_proj expands bit-exactly from MXFP8 to BF16 at load time.
+            weights_bytes += (_TARGET_KV_B_BF16_BYTES - _MXFP8_TARGET_KV_B_BYTES) // world_size
+            if speculating:
+                draft_proj = self.draft_projection_quantization
+                draft_head = self.draft_quantization.draft_head_quantization
+                weights_bytes += _MXFP8_MTP_REPLICATED_LOADED_BYTES - _MXFP8_MTP_REPLICATED_FIXED_BYTES // world_size
+                weights_bytes += (
+                    _converted_bf16_bytes(_MXFP8_MTP_EH_PROJ_BF16_BYTES, draft_proj)
+                    - _MXFP8_MTP_EH_PROJ_BF16_BYTES // world_size
+                )
+                weights_bytes += (_MTP_KV_B_BYTES - _MXFP8_MTP_KV_B_BYTES) // world_size
+                if draft_active:
+                    if draft_head == "nvfp4":
+                        weights_bytes += _nvfp4_draft_head_bytes(world_size)
+                    elif draft_head == "mxfp8" and not online_mxfp8:
+                        weights_bytes += mxfp8_linear_bytes(
+                            _padded_local_vocab_rows(world_size), _HIDDEN_SIZE, retain_scale_rows=True
+                        )
+            return max(1, weights_bytes)
+
+        is_sm103 = bool(context.gpus) and any(gpu.capability == (10, 3) for gpu in context.gpus)
+        offload_active = self.tiered_moe_offload.enabled and (
+            self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export"
+        )
+        target_csf = (
+            self.compress_expert_scales
+            and not offload_active
+            and not self.tiered_moe_offload.uses_shared_extents
+            and not is_sm103
+        )
+        mtp_csf = self.compress_expert_scales and not is_sm103
 
         weights_bytes += _TARGET_REPLICATED_FIXED_BYTES - _TARGET_REPLICATED_FIXED_BYTES // world_size
 
@@ -449,15 +633,6 @@ class Glm54Parameters(RecipeParameters):
         if online_mxfp8:
             sharded_bf16 = _TARGET_SHARDED_MXFP8_BF16_BYTES // world_size
             weights_bytes += _mxfp8_bytes(sharded_bf16) - sharded_bf16
-
-        lm_bf16 = _padded_local_vocab_rows(world_size) * _HIDDEN_SIZE * 2
-        lm_loaded = _mxfp8_bytes(lm_bf16) if online_mxfp8 else lm_bf16
-        weights_bytes += lm_loaded - _LM_HEAD_BYTES // world_size
-
-        if language_model_only:
-            weights_bytes -= _VISION_TOTAL_BYTES // world_size
-        else:
-            weights_bytes += _VISION_TOTAL_BYTES - _VISION_TOTAL_BYTES // world_size
 
         scratch_added = False
         if target_csf:
@@ -501,7 +676,8 @@ class Glm54Parameters(RecipeParameters):
         if not self.host_embedding and attempt(replace(self, host_embedding=True)) is not None:
             options.append("--host-embedding")
         if (
-            not self.tiered_moe_offload.enabled
+            not _is_native_mxfp8_checkpoint(context.checkpoint)
+            and not self.tiered_moe_offload.enabled
             and TieredMoeOffloadParameters.supports_gpus(context.gpus)
         ):
             offload_candidate = replace(
@@ -524,18 +700,25 @@ class Glm54Parameters(RecipeParameters):
                     "speculation.draft_projection_quantization",
                 )
             ]
+        elif _is_native_mxfp8_checkpoint(context.checkpoint):
+            entries = [item for item in entries if item[0] != "speculation.draft_expert_quantization"]
         return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         args = super().reproduction_args(context)
+        omitted: set[str] = set()
         if self.speculation is None or self.speculation.draft_tokens < 1:
+            omitted.update(("--draft-expert-quantization", "--draft-projection-quantization"))
+        elif _is_native_mxfp8_checkpoint(context.checkpoint):
+            omitted.add("--draft-expert-quantization")
+        if omitted:
             filtered: list[str] = []
             skip_next = False
             for arg in args:
                 if skip_next:
                     skip_next = False
                     continue
-                if arg in ("--draft-expert-quantization", "--draft-projection-quantization"):
+                if arg in omitted:
                     skip_next = True
                     continue
                 filtered.append(arg)
@@ -549,8 +732,9 @@ class Glm54Parameters(RecipeParameters):
             and self.speculation.draft_tokens > 0
             and isinstance(result.get("speculation"), dict)
         ):
+            native_mxfp8 = context is not None and _is_native_mxfp8_checkpoint(context.checkpoint)
             spec_updates: dict[str, Any] = {}
-            if self.draft_expert_quantization is not None:
+            if self.draft_expert_quantization is not None and not native_mxfp8:
                 spec_updates["draft_expert_quantization"] = self.draft_expert_quantization
             if self.draft_projection_quantization is not None:
                 spec_updates["draft_projection_quantization"] = self.draft_projection_quantization
@@ -561,10 +745,12 @@ class Glm54Parameters(RecipeParameters):
     def status_parts(self, context: ParameterContext) -> list[str]:
         parts = super().status_parts(context)
         if self.speculation is not None and self.speculation.draft_tokens > 0:
-            if self.draft_expert_quantization is not None:
+            native_mxfp8 = _is_native_mxfp8_checkpoint(context.checkpoint)
+            if self.draft_expert_quantization is not None and not native_mxfp8:
                 parts.append(f"draft experts {self.draft_expert_quantization}")
             if self.draft_projection_quantization is not None:
-                parts.append(f"draft projections {self.draft_projection_quantization.upper()}")
+                label = "draft eh_proj" if native_mxfp8 else "draft projections"
+                parts.append(f"{label} {self.draft_projection_quantization.upper()}")
         return parts
 
 
@@ -594,6 +780,13 @@ def prepare(
         kernel_cache=kernel_cache,
         retain_graphs=retain_graphs,
     )
+    if (
+        _is_native_mxfp8_checkpoint(plan.checkpoint)
+        and prep_kwargs["parameters"].draft_expert_quantization is not None
+    ):
+        prep_kwargs["parameters"] = replace(
+            prep_kwargs["parameters"], draft_expert_quantization=None
+        )
     if plan.parameters.tiered_moe_offload.enabled:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -651,7 +844,7 @@ RECIPE = Recipe(
     # Model-card defaults from RadixArk/GLM-5.4-NVFP4 (zai-org/GLM-5.4).
     sampling_defaults=SamplingDefaults(temperature=1.0, top_p=0.95, top_k=-1),
     checkpoints=(
-        Checkpoint(
+        Glm54Checkpoint(
             alias="glm-5.4-nvfp4",
             repository="RadixArk/GLM-5.4-NVFP4",
             revision="846b0582a7c70ddbfc435c6f4a974833139c2c97",
@@ -659,8 +852,20 @@ RECIPE = Recipe(
             stored_bytes=_STORED_BYTES,
             device_bytes=_STORED_BYTES,
             draft_bytes=_DRAFT_BYTES,
+            native_mxfp8=False,
+        ),
+        Glm54Checkpoint(
+            alias="glm-5.4",
+            repository="zai-org/GLM-5.4",
+            revision="e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
+            architecture="GlmLoopForConditionalGeneration",
+            stored_bytes=_MXFP8_STORED_BYTES,
+            device_bytes=_MXFP8_STORED_BYTES,
+            draft_bytes=_MXFP8_DRAFT_BYTES,
+            native_mxfp8=True,
         ),
     ),
+    inspect_replacement=inspect_replacement,
     context=1_048_576,
     page_tokens=_PAGE_RECORDS,
     parameters=Glm54Parameters(

@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import annotated_template_asset
 
 ASSETS = Path(__file__).with_name("assets")
+# SHA-256 of the official zai-org/GLM-5.4 chat_template.jinja.
+ZAI_TEMPLATE_SHA256 = "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4"
 
 
 def chat_template_asset(snapshot: str | Path, *, cache_dir=None) -> dict[str, str]:
@@ -20,7 +23,13 @@ def chat_template_asset(snapshot: str | Path, *, cache_dir=None) -> dict[str, st
     template_path = Path(snapshot) / "chat_template.jinja"
     if not template_path.is_file():
         raise FileNotFoundError(f"GLM-5.4 snapshot is missing chat_template.jinja: {template_path}")
-    return annotated_template_asset(template_path.read_bytes(), ASSETS / "chat_template.patch.json")
+    source = template_path.read_bytes()
+    patch_name = (
+        "chat_template.zai.patch.json"
+        if hashlib.sha256(source).hexdigest() == ZAI_TEMPLATE_SHA256
+        else "chat_template.patch.json"
+    )
+    return annotated_template_asset(source, ASSETS / patch_name)
 
 
 def runtime_assets(snapshot: str | Path, *, cache_dir=None) -> dict[str, dict[str, str]]:

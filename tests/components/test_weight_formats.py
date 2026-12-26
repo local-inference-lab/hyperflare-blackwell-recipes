@@ -300,6 +300,69 @@ def test_mxfp8_projection_fusion_preserves_unsigned_exponent_payload(monkeypatch
                                          loader._sources["k.weight_scale_inv"][2:6, 1:])))
 
 
+def test_native_mxfp8_config_auto_resolves_weight_scale_inv_for_linears_and_experts(tmp_path, monkeypatch):
+    import torch
+    from b12x.gemm import blockscaled
+    from b12x.moe import fused_moe as moe
+    from hyperflare_recipes.components import sm103
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "quant_method": "mxfp8",
+            "scale_fmt": "ue8m0",
+            "weight_block_size": [1, 32],
+            "modules_to_not_convert": ["lm_head"],
+        }
+    }))
+    loader = DirectWeightLoader(SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path), "cpu")
+    loader._session = SimpleNamespace(flush=lambda: None)
+    monkeypatch.setattr(loader, "_copy", lambda destination, source: destination.copy_(source))
+    monkeypatch.setattr(blockscaled, "pack_weight", lambda weight, scales, **kwargs: (weight, scales, kwargs))
+    monkeypatch.setattr(sm103, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(moe, "plan_weights", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(moe, "prepare_weights", lambda **kwargs: SimpleNamespace(**kwargs))
+
+    loader._sources["lm_head.weight"] = torch.zeros((4, 32), dtype=torch.bfloat16)
+    assert loader.linear_format("lm_head") == "bfloat16"
+
+    loader._sources["q.weight"] = torch.full((4, 128), 1.5, dtype=torch.float8_e4m3fn)
+    loader._sources["q.weight_scale_inv"] = torch.full((4, 4), 120, dtype=torch.uint8)
+    assert loader.linear_format("q") == "mxfp8"
+    values, scales, kwargs = loader.load_linear_group(("q",))
+    assert kwargs["recipe"] == "mxfp8"
+    assert "retain_scale_rows" not in kwargs
+    assert torch.equal(values, loader._sources["q.weight"])
+    assert torch.equal(scales, loader._sources["q.weight_scale_inv"])
+
+    # retain_scale_rows=False forwards the flag and allocates transient (non-persistent) scales.
+    from hyperflare_recipes.components import weights as comp_weights
+
+    persistent_calls: list[tuple[tuple[int, ...], object]] = []
+    monkeypatch.setattr(
+        comp_weights,
+        "persistent_empty",
+        lambda shape, **kw: persistent_calls.append((tuple(shape), kw.get("dtype"))) or torch.empty(shape, **kw),
+    )
+    monkeypatch.setattr(comp_weights, "persistent_zeros", lambda shape, **kw: torch.zeros(shape, **kw))
+    values_drop, scales_drop, kwargs_drop = loader.load_linear("q", retain_scale_rows=False)
+    assert kwargs_drop["recipe"] == "mxfp8"
+    assert kwargs_drop["retain_scale_rows"] is False
+    assert (4, 4) not in [shape for shape, _ in persistent_calls]
+    assert torch.equal(values_drop, loader._sources["q.weight"])
+    assert torch.equal(scales_drop, loader._sources["q.weight_scale_inv"])
+
+    for proj, shape in (("up_proj", (64, 64)), ("gate_proj", (64, 64)), ("down_proj", (64, 64))):
+        loader._sources[f"e0.{proj}.weight"] = torch.full(shape, 1.0, dtype=torch.float8_e4m3fn)
+        loader._sources[f"e0.{proj}.weight_scale_inv"] = torch.full((shape[0], shape[1] // 32), 118, dtype=torch.uint8)
+    prepared = loader.load_mxfp8_experts(("e0",), hidden_size=64, intermediate_size=64, intermediate_range=(0, 32))
+    assert prepared.plan.source.format.value == "mxfp8_e8m0_k32"
+    assert prepared.weights.w13.shape == (1, 64, 64)
+    assert prepared.weights.w13_block_scales.shape == (1, 64, 2)
+    assert torch.equal(prepared.weights.w13_block_scales, torch.full((1, 64, 2), 118, dtype=torch.uint8))
+
+
 @pytest.mark.parametrize("difference", ["weight_scale_2", "input_scale", "algorithm"])
 def test_nvfp4_group_rejects_calibration_mismatch_before_payload(tmp_path, difference):
     import torch

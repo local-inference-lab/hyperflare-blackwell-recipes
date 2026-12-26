@@ -75,6 +75,7 @@ preprocessing (`NVIDIA/hyperflare-inference#1406`).
 | Alias | Repository | Revision | Stored / Draft | Checkpoint precision |
 | --- | --- | --- | ---: | --- |
 | `glm-5.4-nvfp4` | `RadixArk/GLM-5.4-NVFP4` | `846b0582a7c70ddbfc435c6f4a974833139c2c97` | `434.10 GiB` / `18.54 GiB` | Experts-only NVFP4 W4A4 (`group_size=16`) on target MoE layers `3..77` (`379.69 GiB` raw: `337.50 GiB` weights + `42.19 GiB` E4M3 scales); all non-expert target projections, embeddings, `lm_head`, `model.visual.*` (`1.22 GiB`, 347 tensors), and MTP layer `78` (`18.00 GiB` routed experts + `551.69 MiB` dense/attention weights) are stored in BF16. |
+| `glm-5.4` | `zai-org/GLM-5.4` | `e123c583d8cea643b7fec941d9b4b925a4ca4c2b` | `726.64 GiB` / `9.63 GiB` | Native MXFP8 (`quant_method="mxfp8"`, E4M3 weights with `[1, 32]` UE8M0 `weight_scale_inv` scales) on all target and MTP layer-78 attention (`q_a_proj`, `kv_a_proj_with_mqa`, `q_b_proj`, `kv_b_proj`, `o_proj`), full-indexer `wk`/`wq_b`, dense MLPs (`0..2`), shared experts, and routed experts (`3..77`: `696.09 GiB`, MTP `78`: `9.28 GiB`). `embed_tokens`, `lm_head`, MTP `eh_proj`, `indexer.weights_proj`/`k_norm`, routers, norms, loop damping gates, and `model.visual.*` (`1.22 GiB`) are stored in BF16 (`e_score_correction_bias` in FP32). Absorbed `kv_b_proj` expands bit-exactly from MXFP8 to BF16 at load time (`+264.47 MiB`/rank target + `+3.39 MiB`/rank MTP at TP4; `+132.23 MiB`/rank target + `+1.70 MiB`/rank MTP at TP8); routed experts execute natively through `b12x` W8A8 MXFP8 (`mxfp8_e8m0_k32`) on SM120/SM121. |
 
 By default on SM120/SM121, load-time conversion applies four memory reductions
 before graph capture:
@@ -131,12 +132,14 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
 
 | Configuration | TP4 per rank | TP8 per rank | Target GPU fit |
 | --- | ---: | ---: | --- |
-| Default multimodal diet (BF16 vision, device `embed_tokens`) | `100.97 GiB` | `52.92 GiB` | TP4 requires `--enable-offload` on `95.59 GiB` SM120 GPUs and runs resident on `>= 128 GiB` GPUs; TP8 runs resident on 8× `95.59 GiB` SM120 GPUs. |
-| Default diet + `--language-model-only` | `99.75 GiB` | `51.69 GiB` | Drops `1.22 GiB`/rank vision weights plus `147.50 MiB` upload buffers and `96.00 MiB`/slot vision arenas. |
-| Default multimodal diet (`--host-embedding`) | `99.20 GiB` | `51.14 GiB` | Saves `1.77 GiB`/rank of VRAM on both TP4 and TP8. |
-| Default multimodal diet (`--no-mtp`) | `99.54 GiB` | `52.17 GiB` | Omits MTP layer `78` and the NVFP4 proposal head. |
-| Default multimodal diet + `--enable-offload --offload-only` | `10.48 GiB` | `7.67 GiB` | Non-expert + vision + MTP resident weights after offloading `379.69 GiB` (`407,686,348,800` B) of target routed experts (`9.26 GiB` TP4 / `6.45 GiB` TP8 with `--language-model-only`); fits 4× `95.59 GiB` SM120 GPUs. |
-| Raw precision (`--no-online-mxfp8 --no-compress-expert-scales --draft-expert-quantization bf16 --draft-projection-quantization bf16 --draft-head-quantization bf16`) | `113.11 GiB` | `59.61 GiB` | Retains checkpoint BF16 projections, BF16 vision, BF16 MTP layer `78`, and uncompressed E4M3 scales. |
+| Default multimodal diet (`RadixArk/GLM-5.4-NVFP4`, BF16 vision, device `embed_tokens`) | `100.97 GiB` | `52.92 GiB` | TP4 requires `--enable-offload` on `95.59 GiB` SM120 GPUs and runs resident on `>= 128 GiB` GPUs; TP8 runs resident on 8× `95.59 GiB` SM120 GPUs. |
+| Default diet + `--language-model-only` (`glm-5.4-nvfp4`) | `99.75 GiB` | `51.69 GiB` | Drops `1.22 GiB`/rank vision weights plus `147.50 MiB` upload buffers and `96.00 MiB`/slot vision arenas. |
+| Default multimodal diet (`glm-5.4-nvfp4`, `--host-embedding`) | `99.20 GiB` | `51.14 GiB` | Saves `1.77 GiB`/rank of VRAM on both TP4 and TP8. |
+| Default multimodal diet (`glm-5.4-nvfp4`, `--no-mtp`) | `99.54 GiB` | `52.17 GiB` | Omits MTP layer `78` and the NVFP4 proposal head. |
+| Default multimodal diet + `--enable-offload --offload-only` (`glm-5.4-nvfp4`) | `10.48 GiB` | `7.67 GiB` | Non-expert + vision + MTP resident weights after offloading `379.69 GiB` (`407,686,348,800` B) of target routed experts (`9.26 GiB` TP4 / `6.45 GiB` TP8 with `--language-model-only`); fits 4× `95.59 GiB` SM120 GPUs. |
+| Raw precision (`glm-5.4-nvfp4`, `--no-online-mxfp8 --no-compress-expert-scales --draft-expert-quantization bf16 --draft-projection-quantization bf16 --draft-head-quantization bf16`) | `113.11 GiB` | `59.61 GiB` | Retains checkpoint BF16 projections, BF16 vision, BF16 MTP layer `78`, and uncompressed E4M3 scales. |
+| Native MXFP8 multimodal default (`zai-org/GLM-5.4`, `glm-5.4`) | `185.32 GiB` | `95.00 GiB` | Native MXFP8 weights with bit-exact BF16 `kv_b_proj`, online MXFP8 `lm_head`, NVFP4 `eh_proj` and draft head, and BF16 vision; requires SM120/SM121 resident memory (e.g., 8× `>= 128 GiB` at TP8 or 4× `>= 256 GiB` at TP4). |
+| Native MXFP8 + `--no-mtp --host-embedding --language-model-only` (`glm-5.4`) | `179.77 GiB` | `90.69 GiB` | Minimum resident text-only footprint for `zai-org/GLM-5.4` without offloading. |
 
 ## Recipe-specific flags (`Glm54Parameters`)
 
@@ -182,6 +185,10 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
 - **Unqualified / unsupported:** Full 78-layer exported-core `flare run`
   serving (text, image, and MP4/NVDEC video; TP4 `--enable-offload --offload-only`
   on 4× SM120, resident TP8 on 8× SM120, resident TP4 on `>= 128 GiB` GPUs,
-  SM121, and SM103), vision capacities `4096`–`32768` live serving,
-  `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving, and
-  decode context parallelism (DCP).
+  SM121, and SM103), live CUDA weight loading and export parity on
+  `zai-org/GLM-5.4` (`glm-5.4`), tiered MoE offloading for MXFP8 routed
+  experts (`--enable-offload` is rejected on `glm-5.4`), MXFP8 routed
+  experts on SM103 (rejected; `b12x` W8A8 MXFP8 experts require SM120/SM121),
+  vision capacities `4096`–`32768` live serving, `--paged-swa`,
+  `--host-embedding`, `--prompt-logprobs` live serving, and decode context
+  parallelism (DCP).

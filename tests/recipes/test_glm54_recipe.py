@@ -40,18 +40,23 @@ from hyperflare_recipes.recipes.glm54.model import (
 from hyperflare_recipes.recipes.glm54.pool import ContinuationPool, page_bytes, swa_slot_bytes
 from hyperflare_recipes.recipes.glm54.recipe import (
     RECIPE,
+    Glm54Checkpoint,
     Glm54Parameters,
     _EMBED_BYTES,
+    _MXFP8_DRAFT_BYTES,
+    _MXFP8_STORED_BYTES,
     _OFFLOADED_EXPERT_BYTES,
     _VISION_INPUT_BYTES,
     _VISION_SLOT_BYTES,
     _VISION_TOTAL_BYTES,
     _nvfp4_draft_head_bytes,
+    inspect_replacement,
 )
 from hyperflare_recipes.recipes.glm54.state import LAST_MROPE_POSITION_REGION, continuation_layout
 from hyperflare_recipes.recipes.glm54.vision import (
     VisionMetadata,
     VisionScratch,
+    VisionWeights,
     compute_mrope_axes,
     compute_mrope_positions,
 )
@@ -940,3 +945,574 @@ def test_glm54_multimodal_contract_and_frontend():
         assert frontend_cfg["video"]["min_pixels"] == 16 * 2 * 28 * 28
         assert frontend_cfg["video"]["max_pixels"] == 240_000 * 2 * 28 * 28
         assert frontend_cfg["video"]["framing"] == proto.TIMESTAMPED_BRACKETED_VIDEO_FRAMING
+
+
+# ---------------------------------------------------------------------------
+# Official zai-org/GLM-5.4 native MXFP8 checkpoint, planner, and loader
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_mxfp8_config() -> dict:
+    cfg = Glm54Config(text_config=Glm54TextConfig()).to_dict()
+    cfg["quantization_config"] = {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "mxfp8",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.layers.78.eh_proj",
+            "model.language_model.layers.0.self_attn.indexer.weights_proj",
+            "model.language_model.layers.78.self_attn.indexer.weights_proj",
+            "model.language_model.layers.3.mlp.gate",
+            "model.language_model.layers.3.mlp.gate.e_score_correction_bias",
+            "model.language_model.layers.78.mlp.gate",
+            "model.language_model.layers.78.mlp.gate.e_score_correction_bias",
+            "model.language_model.norm",
+            "model.visual",
+            "*layernorm*",
+            "model.language_model.loop_damp_gates.0",
+            "model.language_model.loop_damp_gates.1",
+        ],
+    }
+    return cfg
+
+
+def test_glm54_mxfp8_registration_inspect_replacement_and_planner(tmp_path):
+    from ignition.parameters import ParameterContext
+
+    assert "glm-5.4" in aliases()
+    model = resolve("glm-5.4")
+    assert model.recipe is RECIPE
+    ckpt = model.checkpoint
+    assert isinstance(ckpt, Glm54Checkpoint)
+    assert ckpt.native_mxfp8 is True
+    assert ckpt.repository == "zai-org/GLM-5.4"
+    assert ckpt.revision == "e123c583d8cea643b7fec941d9b4b925a4ca4c2b"
+    assert ckpt.architecture == "GlmLoopForConditionalGeneration"
+    assert ckpt.stored_bytes == _MXFP8_STORED_BYTES
+    assert ckpt.device_bytes == _MXFP8_STORED_BYTES
+    assert ckpt.draft_bytes == _MXFP8_DRAFT_BYTES
+    assert resolve(ckpt.repository).checkpoint is ckpt
+    assert resolve(f"{ckpt.repository}@{ckpt.revision}").checkpoint is ckpt
+
+    # status_parts, to_dict, and manifest_parameters omit draft_expert_quantization on native MXFP8
+    # checkpoints (MTP experts stay native MXFP8) while keeping them on NVFP4 checkpoints.
+    nvfp4_ctx = ParameterContext(checkpoint=RECIPE.checkpoints[0], world_size=8)
+    mxfp8_ctx = ParameterContext(checkpoint=ckpt, world_size=8)
+    nvfp4_status = RECIPE.parameters.status_parts(nvfp4_ctx)
+    mxfp8_status = RECIPE.parameters.status_parts(mxfp8_ctx)
+    assert "draft experts nvfp4_w4a16" in nvfp4_status
+    assert "draft projections NVFP4" in nvfp4_status
+    assert not any(part.startswith("draft experts ") for part in mxfp8_status)
+    assert "draft eh_proj NVFP4" in mxfp8_status
+
+    nvfp4_dict = RECIPE.parameters.to_dict(nvfp4_ctx)
+    mxfp8_dict = RECIPE.parameters.to_dict(mxfp8_ctx)
+    assert nvfp4_dict["speculation"]["draft_expert_quantization"] == "nvfp4_w4a16"
+    assert "draft_expert_quantization" not in mxfp8_dict["speculation"]
+    assert mxfp8_dict["speculation"]["draft_projection_quantization"] == "nvfp4"
+
+    nvfp4_manifest_keys = {entry[0] for entry in RECIPE.parameters.manifest_parameters(nvfp4_ctx)}
+    mxfp8_manifest_keys = {entry[0] for entry in RECIPE.parameters.manifest_parameters(mxfp8_ctx)}
+    assert "speculation.draft_expert_quantization" in nvfp4_manifest_keys
+    assert "speculation.draft_expert_quantization" not in mxfp8_manifest_keys
+    assert "speculation.draft_projection_quantization" in mxfp8_manifest_keys
+
+    # reproduction_args omits --draft-expert-quantization on native MXFP8 checkpoints while retaining it on NVFP4,
+    # and validate() rejects an explicitly passed --draft-expert-quantization flag on native MXFP8.
+    bf16_draft_params = replace(RECIPE.parameters, draft_expert_quantization="bf16")
+    assert "--draft-expert-quantization" in bf16_draft_params.reproduction_args(nvfp4_ctx)
+    assert "--draft-expert-quantization" not in bf16_draft_params.reproduction_args(mxfp8_ctx)
+    for explicit_params in (RECIPE.parameters, bf16_draft_params):
+        explicit_mxfp8_ctx = ParameterContext(
+            checkpoint=ckpt,
+            world_size=8,
+            explicit_flags=frozenset({"--draft-expert-quantization"}),
+        )
+        with pytest.raises(UsageError, match="--draft-expert-quantization is not supported for native MXFP8"):
+            explicit_params.validate(explicit_mxfp8_ctx)
+
+    # Local config-only directory inspection classifies quant_method="mxfp8" as native MXFP8 and
+    # sets stored/device/draft bytes to the native MXFP8 reference sizes instead of NVFP4's 466 GB.
+    (tmp_path / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
+    inspected = inspect_replacement(tmp_path, RECIPE.checkpoints[0])
+    assert isinstance(inspected, Glm54Checkpoint)
+    assert inspected.native_mxfp8 is True
+    assert inspected.stored_bytes == _MXFP8_STORED_BYTES
+    assert inspected.device_bytes == _MXFP8_STORED_BYTES
+    assert inspected.draft_bytes == _MXFP8_DRAFT_BYTES
+
+    # When an index file is present on disk, inspect_replacement preserves the measured stored/device sizes.
+    indexed_dir = tmp_path / "indexed_mxfp8"
+    indexed_dir.mkdir()
+    (indexed_dir / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
+    (indexed_dir / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 777_000_000_000}}))
+    measured = replace(RECIPE.checkpoints[0], stored_bytes=777_000_000_000, device_bytes=777_000_000_000)
+    inspected_indexed = inspect_replacement(indexed_dir, measured)
+    assert isinstance(inspected_indexed, Glm54Checkpoint)
+    assert inspected_indexed.stored_bytes == 777_000_000_000
+    assert inspected_indexed.device_bytes == 777_000_000_000
+    assert inspected_indexed.draft_bytes == _MXFP8_DRAFT_BYTES
+
+    # Invalid local MXFP8 quantization metadata fails fast with UsageError at resolution time.
+    for bad_name, mutation in (
+        ("bad_fmt", {"fmt": "e5m2"}),
+        ("bad_kv", {"kv_cache_scheme": "fp8"}),
+    ):
+        bad_dir = tmp_path / bad_name
+        bad_dir.mkdir()
+        bad_cfg = _synthetic_mxfp8_config()
+        bad_cfg["quantization_config"] = {**bad_cfg["quantization_config"], **mutation}
+        (bad_dir / "config.json").write_text(json.dumps(bad_cfg))
+        with pytest.raises(UsageError):
+            inspect_replacement(bad_dir, RECIPE.checkpoints[0])
+
+    # Non-MXFP8 config leaves the default checkpoint unchanged.
+    nvfp4_dir = tmp_path / "nvfp4"
+    nvfp4_dir.mkdir()
+    nvfp4_cfg = Glm54Config(text_config=Glm54TextConfig()).to_dict()
+    nvfp4_cfg["quantization_config"] = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {},
+    }
+    (nvfp4_dir / "config.json").write_text(json.dumps(nvfp4_cfg))
+    assert inspect_replacement(nvfp4_dir, RECIPE.checkpoints[0]) is None
+
+    # Planner sizing: 8x 180 GiB SM120 fits TP8 resident (~95.0 GiB/rank); 4x 95.59 GiB rejects without
+    # suggesting --enable-offload (offload is unsupported for MXFP8 experts).
+    gpus_8x180 = tuple(_gpu(i, 180 * GIB, (12, 0)) for i in range(8))
+    tp8_plan = planning.plan(model.recipe, ckpt, gpus_8x180, parameters=model.recipe.parameters, reserve_bytes=0)
+    assert tp8_plan.fits
+    assert tp8_plan.world_size == 8
+    assert 94.5 * GIB < tp8_plan.weights_bytes < 95.5 * GIB
+
+    gpus_4x96 = tuple(_gpu(i, SM120_96G_BYTES, (12, 0), total_bytes=96 * GIB) for i in range(4))
+    with pytest.raises(CapacityError) as exc_info:
+        planning.plan(model.recipe, ckpt, gpus_4x96, selected=(0, 1, 2, 3), parameters=model.recipe.parameters, reserve_bytes=0)
+    assert "--enable-offload" not in str(exc_info.value)
+
+    # --enable-offload and SM103 both fail closed for native MXFP8 checkpoints.
+    offload_params = replace(
+        model.recipe.parameters,
+        tiered_moe_offload=replace(model.recipe.parameters.tiered_moe_offload, enabled=True, offload_only=True),
+    )
+    with pytest.raises(UsageError, match="tiered MoE offloading is not yet supported for MXFP8"):
+        planning.plan(model.recipe, ckpt, gpus_8x180, selected=tuple(range(8)), parameters=offload_params, reserve_bytes=0)
+
+    gpus_8x180_sm103 = tuple(_gpu(i, 180 * GIB, (10, 3)) for i in range(8))
+    with pytest.raises(UsageError, match="MXFP8 routed experts require SM120/SM121"):
+        planning.plan(model.recipe, ckpt, gpus_8x180_sm103, selected=tuple(range(8)), parameters=model.recipe.parameters, reserve_bytes=0)
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_glm54_mxfp8_adjust_weights_bytes_tracks_native_mxfp8_layout(world_size):
+    ckpt = RECIPE.checkpoints[1]
+    base = RECIPE.parameters
+
+    default_bytes = RECIPE.weights_bytes(ckpt, world_size, base)
+    # NVFP4 CSF toggle does not alter native MXFP8 weight footprint.
+    no_csf = RECIPE.weights_bytes(ckpt, world_size, replace(base, compress_expert_scales=False))
+    assert no_csf == default_bytes
+    # Draft expert quantization does not alter already-MXFP8 MTP experts.
+    bf16_draft_exp = RECIPE.weights_bytes(ckpt, world_size, replace(base, draft_expert_quantization="bf16"))
+    assert bf16_draft_exp == default_bytes
+
+    host_embed = RECIPE.weights_bytes(ckpt, world_size, replace(base, host_embedding=True))
+    assert default_bytes - host_embed == _EMBED_BYTES
+
+    lm_only = RECIPE.weights_bytes(
+        ckpt, world_size, replace(base, vision=replace(base.vision, language_model_only=True))
+    )
+    assert default_bytes - lm_only == _VISION_TOTAL_BYTES
+
+    # --no-online-mxfp8 only keeps BF16 lm_head (target decoder projections are already MXFP8).
+    no_mxfp8 = RECIPE.weights_bytes(ckpt, world_size, replace(base, online_mxfp8=replace(base.online_mxfp8, enabled=False)))
+    assert no_mxfp8 > default_bytes
+    assert no_mxfp8 - default_bytes < 300 * MIB
+
+    bf16_draft_head = RECIPE.weights_bytes(
+        ckpt,
+        world_size,
+        replace(base, draft_quantization=replace(base.draft_quantization, draft_head_quantization="bf16")),
+    )
+    assert default_bytes - bf16_draft_head == _nvfp4_draft_head_bytes(world_size)
+
+    bf16_eh = RECIPE.weights_bytes(ckpt, world_size, replace(base, draft_projection_quantization="bf16"))
+    assert bf16_eh > default_bytes
+
+    no_mtp = RECIPE.weights_bytes(ckpt, world_size, base.without_speculation())
+    assert no_mtp < default_bytes
+
+    # Resident budget includes 128-row scale_mma padding on qkv_a_proj (78*12288 target + 12288 MTP)
+    # and lm_head (12288 B at TP4/TP8) rather than raw 33/32 stored bytes.
+    from hyperflare_recipes.recipes.glm54.recipe import (
+        _MXFP8_MTP_REPLICATED_FIXED_BYTES,
+        _MXFP8_MTP_REPLICATED_LOADED_BYTES,
+        _MXFP8_TARGET_REPLICATED_BYTES,
+        _MXFP8_TARGET_REPLICATED_LOADED_BYTES,
+    )
+
+    assert _MXFP8_TARGET_REPLICATED_LOADED_BYTES - _MXFP8_TARGET_REPLICATED_BYTES == 78 * 12_288
+    assert _MXFP8_MTP_REPLICATED_LOADED_BYTES - _MXFP8_MTP_REPLICATED_FIXED_BYTES == 12_288
+
+
+def test_glm54_zai_chat_template_patch_metadata():
+    from hyperflare_recipes.recipes.glm54.frontend import ASSETS, ZAI_TEMPLATE_SHA256
+
+    zai_patch = json.loads((ASSETS / "chat_template.zai.patch.json").read_text())
+    assert zai_patch["source"]["repository"] == "zai-org/GLM-5.4"
+    assert zai_patch["source"]["revision"] == "e123c583d8cea643b7fec941d9b4b925a4ca4c2b"
+    assert zai_patch["source_sha256"] == ZAI_TEMPLATE_SHA256
+    assert len(zai_patch["insertions"]) == 6
+    assert zai_patch["insertions"] == sorted(zai_patch["insertions"])
+
+
+def test_glm54_mxfp8_loader_classification_kv_b_dequant_and_guards(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm54 import weights as glm54_weights
+    from hyperflare_recipes.recipes.glm54.weights import Glm54WeightLoader, TEXT_PREFIX, _dequantize_mxfp8_to_bf16
+
+    (tmp_path / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
+    manifest = SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path, tensors={})
+    # Use a non-zero rank (rank=3 of TP4) to verify head-sliced kv_b_proj indexing.
+    loader = Glm54WeightLoader(manifest, "cpu", shard=TensorParallelShard(3, 4), mtp=True)
+    loader._session = SimpleNamespace(flush=lambda: None)
+    monkeypatch.setattr(loader, "_copy", lambda dst, src: dst.copy_(src))
+    monkeypatch.setattr(glm54_weights, "persistent_empty", lambda shape, **kwargs: torch.empty(shape, **kwargs))
+
+    # Native MXFP8 checkpoint requires no NVFP4 CSF expert scale scratch and detects MXFP8 experts.
+    assert loader.has_mxfp8_experts(mtp=True) is True
+    assert loader.needs_expert_scale_scratch(mtp=True) is False
+    assert loader._expert_format(f"{TEXT_PREFIX}.layers.3.mlp.experts", (0, 1)) == ("mxfp8", "a8")
+    assert loader._expert_format(f"{TEXT_PREFIX}.layers.78.mlp.experts", (0,)) == ("mxfp8", "a8")
+
+    # Excluded modules classify as BF16 when plain BF16 tensors are present; non-excluded classify as MXFP8.
+    loader._sources["lm_head.weight"] = torch.zeros((4, 64), dtype=torch.bfloat16)
+    loader._sources[f"{TEXT_PREFIX}.layers.78.eh_proj.weight"] = torch.zeros((4, 64), dtype=torch.bfloat16)
+    loader._sources[f"{TEXT_PREFIX}.layers.0.self_attn.indexer.weights_proj.weight"] = torch.zeros(
+        (32, 6144), dtype=torch.bfloat16
+    )
+    assert loader.linear_format("lm_head") == "bfloat16"
+    assert loader.linear_format(f"{TEXT_PREFIX}.layers.78.eh_proj") == "bfloat16"
+    assert loader.linear_format(f"{TEXT_PREFIX}.layers.0.self_attn.indexer.weights_proj") == "bfloat16"
+    assert loader.linear_format(f"{TEXT_PREFIX}.layers.0.self_attn.q_a_proj") == "mxfp8"
+    assert loader.linear_format(f"{TEXT_PREFIX}.layers.0.self_attn.kv_b_proj") == "mxfp8"
+    assert loader.linear_format(f"{TEXT_PREFIX}.layers.0.self_attn.indexer.wk") == "mxfp8"
+    assert loader.linear_format(f"{TEXT_PREFIX}.layers.0.self_attn.indexer.wq_b") == "mxfp8"
+
+    # Bit-exact UE8M0 MXFP8 -> BF16 dequantization, including scale_byte == 0 (2^-127),
+    # float8_e8m0fnu input dtype, nonfinite guards, and output buffer validation.
+    vals = torch.tensor([[1.5, -2.0] * 16, [0.5, 4.0] * 16], dtype=torch.float8_e4m3fn)
+    scales = torch.tensor([[125], [129]], dtype=torch.uint8)  # 2^-2 = 0.25, 2^2 = 4.0
+    deq = _dequantize_mxfp8_to_bf16(vals, scales, name="test_kv_b")
+    expected = torch.tensor([[0.375, -0.5] * 16, [2.0, 16.0] * 16], dtype=torch.bfloat16)
+    assert torch.equal(deq, expected)
+    assert torch.equal(
+        _dequantize_mxfp8_to_bf16(vals, scales.view(torch.float8_e8m0fnu), name="test_kv_b"),
+        expected,
+    )
+
+    tiny_vals = torch.tensor([[2.0, -4.0] * 16], dtype=torch.float8_e4m3fn)
+    tiny_scales = torch.tensor([[0]], dtype=torch.uint8)  # 2^-127 -> 2^-126, -2^-125 without FTZ
+    tiny_deq = _dequantize_mxfp8_to_bf16(tiny_vals, tiny_scales, name="test_tiny")
+    tiny_expected = torch.tensor([[2.0**-126, -(2.0**-125)] * 16], dtype=torch.bfloat16)
+    assert torch.equal(tiny_deq, tiny_expected)
+    assert bool((tiny_deq != 0).all())
+
+    with pytest.raises(ValueError, match="NaN \\(0xFF\\)"):
+        _dequantize_mxfp8_to_bf16(vals, torch.tensor([[255], [127]], dtype=torch.uint8), name="test_kv_b")
+    nan_vals = torch.full((1, 32), float("nan"), dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="nonfinite"):
+        _dequantize_mxfp8_to_bf16(nan_vals, torch.tensor([[127]], dtype=torch.uint8), name="test_nan")
+    overflow_vals = torch.full((1, 32), 448.0, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="nonfinite"):
+        _dequantize_mxfp8_to_bf16(overflow_vals, torch.tensor([[254]], dtype=torch.uint8), name="test_overflow")
+    with pytest.raises(ValueError, match="expected BF16 output buffer"):
+        _dequantize_mxfp8_to_bf16(vals, scales, name="test_out_shape", out=torch.empty((2, 64), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="expected BF16 output buffer"):
+        _dequantize_mxfp8_to_bf16(vals, scales, name="test_out_dtype", out=torch.empty((2, 32), dtype=torch.float32))
+
+    # load_attention on rank=3 of TP4 (heads 48..63) with head- and block-varying E4M3 weights and UE8M0 scales.
+    prefix = f"{TEXT_PREFIX}.layers.0.self_attn"
+    head_vals = torch.tensor([0.5, 1.0, 1.5, 2.0, -0.5, -1.0, -1.5, -2.0] * 8, dtype=torch.float8_e4m3fn)
+    kv_w = head_vals[:, None, None].expand(64, 448, 512).reshape(64 * 448, 512).contiguous()
+    block_scales = torch.arange(120, 136, dtype=torch.uint8)  # 16 blocks along dim 1 (512 // 32)
+    head_offsets = (torch.arange(64, dtype=torch.uint8) % 5)[:, None, None]
+    kv_s = (block_scales[None, None, :] + head_offsets).expand(64, 448, 16).reshape(64 * 448, 16).contiguous()
+    loader._sources[f"{prefix}.kv_b_proj.weight"] = kv_w
+    loader._sources[f"{prefix}.kv_b_proj.weight_scale_inv"] = kv_s
+    loader._sources[f"{prefix}.q_a_layernorm.weight"] = torch.ones((2048,), dtype=torch.bfloat16)
+    loader._sources[f"{prefix}.kv_a_layernorm.weight"] = torch.ones((512,), dtype=torch.bfloat16)
+    loader._sources[f"{prefix}.indexer.k_norm.weight"] = torch.ones((128,), dtype=torch.bfloat16)
+    loader._sources[f"{prefix}.indexer.k_norm.bias"] = torch.zeros((128,), dtype=torch.bfloat16)
+    seen_projs = []
+    monkeypatch.setattr(
+        loader,
+        "_load_projection_group",
+        lambda prefixes, **kw: seen_projs.append(("group", prefixes, kw.get("convert"))) or SimpleNamespace(out_features=2624, in_features=6144),
+    )
+
+    def fake_load_proj(proj_prefix, *, rows=None, columns=None, convert=None):
+        seen_projs.append(("proj", proj_prefix, convert))
+        if proj_prefix.endswith(".indexer.wk"):
+            return SimpleNamespace(out_features=128, in_features=6144)
+        if proj_prefix.endswith(".indexer.wq_b"):
+            return SimpleNamespace(out_features=4096, in_features=2048)
+        return SimpleNamespace(out_features=4096, in_features=2048)
+
+    monkeypatch.setattr(loader, "_load_projection", fake_load_proj)
+    attn = loader.load_attention(0)
+    assert attn["kv_b_proj"].shape == (16, 448, 512)
+    assert attn["kv_b_proj"].dtype == torch.bfloat16
+    expected_rank3_kv = _dequantize_mxfp8_to_bf16(
+        kv_w[48 * 448 : 64 * 448],
+        kv_s[48 * 448 : 64 * 448],
+        name="expected_rank3_kv",
+    ).view(16, 448, 512)
+    assert torch.equal(attn["kv_b_proj"], expected_rank3_kv)
+    assert attn["indexer.wk"].out_features == 128
+    assert attn["indexer.wq_b"].out_features == 4096
+    assert attn["indexer.weights_proj"].dtype == torch.bfloat16
+    assert ("proj", f"{prefix}.indexer.wk", None) in seen_projs
+    assert ("proj", f"{prefix}.indexer.wq_b", None) in seen_projs
+
+    # Partial expert exclusion in modules_to_not_convert fails closed.
+    bad_cfg = _synthetic_mxfp8_config()
+    bad_cfg["quantization_config"]["modules_to_not_convert"].append(
+        f"{TEXT_PREFIX}.layers.3.mlp.experts.0.down_proj"
+    )
+    bad_dir = tmp_path / "partial_excl"
+    bad_dir.mkdir()
+    (bad_dir / "config.json").write_text(json.dumps(bad_cfg))
+    bad_loader = Glm54WeightLoader(
+        SimpleNamespace(snapshot=bad_dir, metadata_path=bad_dir, tensors={}),
+        "cpu",
+        shard=TensorParallelShard(0, 4),
+    )
+    with pytest.raises(ValueError, match="incomplete expert quantization metadata"):
+        bad_loader._expert_format(f"{TEXT_PREFIX}.layers.3.mlp.experts", (0,))
+
+    # load_mlp rejects tiered_packer for MXFP8 routed experts.
+    loader._sources[f"{TEXT_PREFIX}.layers.3.mlp.gate.weight"] = torch.zeros((256, 6144), dtype=torch.bfloat16)
+    loader._sources[f"{TEXT_PREFIX}.layers.3.mlp.gate.e_score_correction_bias"] = torch.zeros((256,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="tiered MoE offloading is not yet supported for MXFP8"):
+        loader.load_mlp(3, tiered_packer=object())
+
+    # load_experts routes MXFP8 experts to load_mxfp8_experts for both target and MTP layers.
+    expert_calls = []
+    monkeypatch.setattr(
+        loader,
+        "load_mxfp8_experts",
+        lambda prefixes, **kw: expert_calls.append((prefixes, kw)) or "prepared_mxfp8",
+    )
+    assert loader.load_experts(3, expert_ids=(0, 1)) == "prepared_mxfp8"
+    assert loader.load_experts(78, expert_ids=(0,), draft=True) == "prepared_mxfp8"
+    assert expert_calls[0][0] == (
+        f"{TEXT_PREFIX}.layers.3.mlp.experts.0",
+        f"{TEXT_PREFIX}.layers.3.mlp.experts.1",
+    )
+    assert expert_calls[0][1]["intermediate_range"] == (1536, 2048)
+    assert expert_calls[1][0] == (f"{TEXT_PREFIX}.layers.78.mlp.experts.0",)
+
+
+def test_glm54_mxfp8_experts_refused_on_sm103_before_loading(monkeypatch):
+    from hyperflare_recipes.components import sm103 as sm103_mod
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm54 import weights as glm54_weights
+
+    class StubLoader:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def has_mxfp8_experts(self, *, mtp=False):
+            return True
+
+        def load_tensor(self, *args, **kwargs):
+            raise AssertionError("must reject SM103 before loading tensors")
+
+    monkeypatch.setattr(sm103_mod, "is_sm103", lambda _dev: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    monkeypatch.setattr(glm54_weights, "allocated_tensor_bytes", lambda _dev: 0)
+    monkeypatch.setattr(glm54_weights, "create_model_tree", lambda _s: SimpleNamespace(config=Glm54Config()))
+    monkeypatch.setattr(glm54_weights, "Glm54WeightLoader", StubLoader)
+
+    with pytest.raises(ValueError, match="MXFP8 routed experts require SM120/SM121"):
+        glm54_weights.ModelWeights.load(
+            SimpleNamespace(snapshot=Path("unused")),
+            "cuda:0",
+            shard=TensorParallelShard(0, 4),
+        )
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_glm54_mxfp8_full_geometry_fake_tensor_tp_slicing(tmp_path, monkeypatch, world_size):
+    """Exercise full-scale GLM-5.4 MXFP8 attention, dense/MoE MLP, MTP, and vision loading under FakeTensorMode."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from b12x.gemm import blockscaled
+    from b12x.moe import fused_moe as moe
+    from hyperflare_recipes.components import sm103 as sm103_mod
+    from hyperflare_recipes.components import weights as comp_weights
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm54 import vision as glm54_vision
+    from hyperflare_recipes.recipes.glm54 import weights as glm54_weights
+    from hyperflare_recipes.recipes.glm54.weights import Glm54WeightLoader, TEXT_PREFIX
+
+    (tmp_path / "config.json").write_text(json.dumps(_synthetic_mxfp8_config()))
+    tree = create_model_tree(tmp_path)
+    manifest = SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path, tensors={})
+    loader = Glm54WeightLoader(
+        manifest,
+        "cpu",
+        shard=TensorParallelShard(world_size - 1, world_size),
+        mtp=True,
+        draft_projection_quantization="nvfp4",
+    )
+    loader._session = SimpleNamespace(flush=lambda: None)
+    monkeypatch.setattr(loader, "_copy", lambda dst, src: dst.copy_(src))
+    monkeypatch.setattr(comp_weights, "persistent_empty", lambda shape, **kw: torch.empty(shape, **kw))
+    monkeypatch.setattr(comp_weights, "persistent_zeros", lambda shape, **kw: torch.zeros(shape, **kw))
+    monkeypatch.setattr(comp_weights, "persistent_copy", lambda tensor, **kw: tensor)
+    monkeypatch.setattr(glm54_weights, "persistent_empty", lambda shape, **kw: torch.empty(shape, **kw))
+    monkeypatch.setattr(glm54_vision, "persistent_copy", lambda tensor, **kw: tensor)
+    monkeypatch.setattr(sm103_mod, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(blockscaled, "pack_weight", lambda values, scales, **kw: SimpleNamespace(
+        values=values, scales=scales, out_features=values.shape[0], in_features=values.shape[1], kwargs=kw
+    ))
+    monkeypatch.setattr(moe, "plan_weights", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(moe, "prepare_weights", lambda **kw: SimpleNamespace(**kw))
+
+    # FakeTensors cannot run data-dependent NaN/isfinite checks; validate shapes/dtypes directly here.
+    def fake_dequant(values, scales, *, name, out=None):
+        assert values.ndim == 2 and values.dtype == torch.float8_e4m3fn
+        assert scales.ndim == 2 and scales.dtype == torch.uint8
+        assert tuple(scales.shape) == (values.shape[0], values.shape[1] // 32)
+        assert out is not None and tuple(out.shape) == tuple(values.shape) and out.dtype == torch.bfloat16
+        return out
+
+    monkeypatch.setattr(glm54_weights, "_dequantize_mxfp8_to_bf16", fake_dequant)
+
+    converted_bf16: list[tuple[tuple[int, ...], str]] = []
+    monkeypatch.setattr(
+        loader,
+        "_convert_bf16_linear",
+        lambda tensor, *, mode: converted_bf16.append((tuple(tensor.shape), mode))
+        or SimpleNamespace(converted_from=tuple(tensor.shape), mode=mode),
+    )
+
+    with FakeTensorMode():
+        def add_mxfp8(prefix: str, rows: int, cols: int):
+            loader._sources[f"{prefix}.weight"] = torch.empty((rows, cols), dtype=torch.float8_e4m3fn)
+            loader._sources[f"{prefix}.weight_scale_inv"] = torch.empty((rows, cols // 32), dtype=torch.uint8)
+
+        def populate_attention(layer_idx: int):
+            lp = f"{TEXT_PREFIX}.layers.{layer_idx}.self_attn"
+            add_mxfp8(f"{lp}.q_a_proj", 2048, 6144)
+            add_mxfp8(f"{lp}.kv_a_proj_with_mqa", 576, 6144)
+            add_mxfp8(f"{lp}.q_b_proj", 16384, 2048)
+            add_mxfp8(f"{lp}.o_proj", 6144, 16384)
+            add_mxfp8(f"{lp}.kv_b_proj", 64 * 448, 512)
+            add_mxfp8(f"{lp}.indexer.wk", 128, 6144)
+            add_mxfp8(f"{lp}.indexer.wq_b", 4096, 2048)
+            loader._sources[f"{lp}.indexer.weights_proj.weight"] = torch.empty((32, 6144), dtype=torch.bfloat16)
+            loader._sources[f"{lp}.indexer.k_norm.weight"] = torch.empty((128,), dtype=torch.bfloat16)
+            loader._sources[f"{lp}.indexer.k_norm.bias"] = torch.empty((128,), dtype=torch.bfloat16)
+            loader._sources[f"{lp}.q_a_layernorm.weight"] = torch.empty((2048,), dtype=torch.bfloat16)
+            loader._sources[f"{lp}.kv_a_layernorm.weight"] = torch.empty((512,), dtype=torch.bfloat16)
+
+        def populate_moe_mlp(layer_idx: int):
+            mlp = f"{TEXT_PREFIX}.layers.{layer_idx}.mlp"
+            add_mxfp8(f"{mlp}.shared_experts.gate_proj", 2048, 6144)
+            add_mxfp8(f"{mlp}.shared_experts.up_proj", 2048, 6144)
+            add_mxfp8(f"{mlp}.shared_experts.down_proj", 6144, 2048)
+            loader._sources[f"{mlp}.gate.weight"] = torch.empty((256, 6144), dtype=torch.bfloat16)
+            loader._sources[f"{mlp}.gate.e_score_correction_bias"] = torch.empty((256,), dtype=torch.float32)
+            for idx in range(256):
+                add_mxfp8(f"{mlp}.experts.{idx}.up_proj", 2048, 6144)
+                add_mxfp8(f"{mlp}.experts.{idx}.gate_proj", 2048, 6144)
+                add_mxfp8(f"{mlp}.experts.{idx}.down_proj", 6144, 2048)
+
+        # Layer 0 attention + dense MLP.
+        populate_attention(0)
+        l0 = f"{TEXT_PREFIX}.layers.0"
+        add_mxfp8(f"{l0}.mlp.gate_proj", 12288, 6144)
+        add_mxfp8(f"{l0}.mlp.up_proj", 12288, 6144)
+        add_mxfp8(f"{l0}.mlp.down_proj", 6144, 12288)
+
+        local_heads = 64 // world_size
+        attn0 = loader.load_attention(0)
+        assert tuple(attn0["qkv_a_proj"].values.shape) == (2624, 6144)
+        assert tuple(attn0["qkv_a_proj"].scales.shape) == (2624, 192)
+        assert attn0["qkv_a_proj"].kwargs["recipe"] == "mxfp8"
+        assert attn0["qkv_a_proj"].kwargs["retain_scale_rows"] is False
+        assert tuple(attn0["q_b_proj"].values.shape) == (local_heads * 256, 2048)
+        assert attn0["q_b_proj"].kwargs["retain_scale_rows"] is False
+        assert tuple(attn0["o_proj"].values.shape) == (6144, local_heads * 256)
+        assert tuple(attn0["o_proj"].scales.shape) == (6144, (local_heads * 256) // 32)
+        assert attn0["o_proj"].kwargs["retain_scale_rows"] is False
+        assert tuple(attn0["kv_b_proj"].shape) == (local_heads, 448, 512)
+        assert attn0["kv_b_proj"].dtype == torch.bfloat16
+        assert tuple(attn0["indexer.wk"].values.shape) == (128, 6144)
+        assert attn0["indexer.wk"].kwargs["retain_scale_rows"] is False
+        assert tuple(attn0["indexer.wq_b"].values.shape) == (4096, 2048)
+        assert attn0["indexer.wq_b"].kwargs["retain_scale_rows"] is False
+        assert tuple(attn0["indexer.weights_proj"].shape) == (32, 6144)
+        assert attn0["indexer.k_norm.weight"].dtype == torch.float32
+
+        dense_mlp = loader.load_mlp(0)
+        local_dense = 12288 // world_size
+        assert tuple(dense_mlp.gate_up.values.shape) == (2 * local_dense, 6144)
+        assert tuple(dense_mlp.gate_up.scales.shape) == (2 * local_dense, 192)
+        assert dense_mlp.gate_up.kwargs["retain_scale_rows"] is False
+        assert tuple(dense_mlp.down.values.shape) == (6144, local_dense)
+        assert tuple(dense_mlp.down.scales.shape) == (6144, local_dense // 32)
+        assert dense_mlp.down.kwargs["retain_scale_rows"] is False
+
+        # Layer 3 MoE MLP (shared experts + router + all 256 routed MXFP8 experts).
+        populate_moe_mlp(3)
+        moe3 = loader.load_mlp(3)
+        local_moe = 2048 // world_size
+        assert tuple(moe3.shared.gate_up.values.shape) == (2 * local_moe, 6144)
+        assert tuple(moe3.shared.down.values.shape) == (6144, local_moe)
+        assert tuple(moe3.router.shape) == (256, 6144)
+        assert moe3.correction.dtype == torch.float32
+        assert moe3.experts.plan.source.format.value == "mxfp8_e8m0_k32"
+        assert tuple(moe3.experts.weights.w13.shape) == (256, 2 * local_moe, 6144)
+        assert tuple(moe3.experts.weights.w13_block_scales.shape) == (256, 2 * local_moe, 192)
+        assert tuple(moe3.experts.weights.w2.shape) == (256, 6144, local_moe)
+        assert tuple(moe3.experts.weights.w2_block_scales.shape) == (256, 6144, local_moe // 32)
+
+        # MTP layer 78: MXFP8 attention + MXFP8 experts + BF16 eh_proj converted via draft_projection_quantization.
+        populate_attention(78)
+        populate_moe_mlp(78)
+        l78 = f"{TEXT_PREFIX}.layers.78"
+        loader._sources[f"{l78}.eh_proj.weight"] = torch.empty((6144, 12288), dtype=torch.bfloat16)
+        for norm_name in ("enorm", "hnorm", "input_layernorm", "post_attention_layernorm", "shared_head.norm"):
+            loader._sources[f"{l78}.{norm_name}.weight"] = torch.empty((6144,), dtype=torch.bfloat16)
+        mtp = loader.load_mtp(None, draft_head="fake_head")
+        assert mtp.draft_head == "fake_head"
+        assert tuple(mtp.attention["kv_b_proj"].shape) == (local_heads, 448, 512)
+        assert mtp.mlp.experts.plan.source.format.value == "mxfp8_e8m0_k32"
+        assert tuple(mtp.mlp.experts.weights.w13.shape) == (256, 2 * local_moe, 6144)
+        assert mtp.tensors["eh_proj"].converted_from == (6144, 12288)
+        assert mtp.tensors["eh_proj"].mode == "nvfp4"
+        assert converted_bf16 == [((6144, 12288), "nvfp4")]
+        assert all(tuple(mtp.tensors[n].shape) == (6144,) for n in ("enorm", "hnorm", "input_layernorm", "post_attention_layernorm", "shared_head.norm"))
+
+        # Vision encoder: excluded by "model.visual", loaded in BF16 with [6144, 4096] reshaped downsample.
+        for path, param in tree.model.visual.named_parameters():
+            loader._sources[f"model.visual.{path}"] = torch.empty(tuple(param.shape), dtype=torch.bfloat16)
+        vis = VisionWeights.load(tree.model.visual, loader)
+        assert tuple(vis.downsample.shape) == (6144, 4096)
+        assert vis.downsample.dtype == torch.bfloat16
+        assert len(vis.projections) > 0
+        assert all(isinstance(proj, torch.Tensor) and proj.dtype == torch.bfloat16 for proj in vis.projections.values())
