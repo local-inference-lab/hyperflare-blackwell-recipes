@@ -18,6 +18,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .contract import PAGE_RECORDS, VOCABULARY
+from .dcp import compute_dcp_token_slots
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA, _output_width, _projection_activation_mode
 from .model import Glm54Attention, Glm54Config, Glm54MoE, Glm54TextConfig
@@ -71,6 +72,7 @@ class MTPScratch:
         *,
         page_tokens: int = PAGE_RECORDS,
         moe: bool = True,
+        dcp_size: int = 1,
         empty: bool = False,
     ) -> MTPScratch:
         if world_size not in SUPPORTED_WORLD_SIZES:
@@ -100,6 +102,7 @@ class MTPScratch:
                 page_tokens=page_tokens,
                 has_indexer=True,
                 has_swa=False,
+                dcp_size=dcp_size,
                 empty=empty,
             ),
             moe=MoeScratch.allocate(tokens, world_size, device) if moe else None,
@@ -207,6 +210,8 @@ class DraftMetadata:
         page_tokens: int = PAGE_RECORDS,
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
+        dcp_rank: int | torch.Tensor | None = None,
+        dcp_size: int = 1,
     ) -> DraftMetadata:
         metadata = cls(
             int(lengths.numel()) * capacity,
@@ -226,6 +231,8 @@ class DraftMetadata:
             state_rows=state_rows,
             mrope_delta=mrope_delta,
             mrope_positions=mrope_positions,
+            dcp_rank=dcp_rank,
+            dcp_size=dcp_size,
         )
         return metadata
 
@@ -242,6 +249,8 @@ class DraftMetadata:
         state_rows: torch.Tensor,
         mrope_delta: torch.Tensor | None = None,
         mrope_positions: torch.Tensor | None = None,
+        dcp_rank: int | torch.Tensor | None = None,
+        dcp_size: int = 1,
     ) -> None:
         """Populate packed draft tokens, hidden states, positions, MRoPE coordinates, and cache slots."""
         m = self.indexed
@@ -299,10 +308,24 @@ class DraftMetadata:
             m.mrope_positions.copy_(mrope_1d.unsqueeze(0).expand(3, -1))
 
         m.block_table.copy_(tables[safe_slots])
-        col = (position // self.page_tokens).clamp(0, blocks - 1)
-        page = m.block_table[row, col].to(torch.int64)
-        live = active & (position >= 0) & (page >= 0)
-        m.token_slots.copy_(torch.where(live, page * self.page_tokens + (position % self.page_tokens), -1))
+        if dcp_size > 1:
+            if dcp_rank is None:
+                raise ValueError("GLM-5.4 DCP draft metadata requires dcp_rank")
+            m.token_slots.copy_(
+                compute_dcp_token_slots(
+                    resolved_pos,
+                    m.block_table,
+                    row,
+                    dcp_rank=dcp_rank,
+                    dcp_size=dcp_size,
+                    page_tokens=self.page_tokens,
+                )
+            )
+        else:
+            col = (position // self.page_tokens).clamp(0, blocks - 1)
+            page = m.block_table[row, col].to(torch.int64)
+            live = active & (position >= 0) & (page >= 0)
+            m.token_slots.copy_(torch.where(live, page * self.page_tokens + (position % self.page_tokens), -1))
 
 
 def _draft_inputs(
@@ -375,6 +398,7 @@ class PreparedGlm54MTP:
         position_axes: int = 3,
         inv_freq: torch.Tensor | None = None,
         mask_position_zero: bool = True,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MTP mode must be 'decode' or 'prefill', got {mode!r}")
@@ -486,6 +510,7 @@ class PreparedGlm54MTP:
             cache_only=cache_only,
             position_axes=position_axes,
             inv_freq=inv_freq,
+            dcp=dcp,
         )
 
         self.fused_attention_reduce = False

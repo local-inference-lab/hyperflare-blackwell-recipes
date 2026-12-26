@@ -41,13 +41,19 @@ def resolve_page_geometry(
     page_tokens: int,
     *,
     loop_swa_window: int = LOOP_SWA_WINDOW,
+    dcp_size: int = 1,
 ) -> tuple[int, int, int]:
     """Validate logical page size and return ``(blocks_per_page, swa_pages_per_slot, swa_blocks_per_slot)``."""
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
+    if type(dcp_size) is not int or dcp_size not in (1, 4):
+        raise ValueError(f"GLM-5.4 dcp_size must be 1 or 4, got {dcp_size!r}")
+    unit_tokens = PAGE_RECORDS * dcp_size
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % unit_tokens != 0:
+        raise ValueError(
+            f"GLM-5.4 page_tokens must be a positive multiple of {unit_tokens}, got {page_tokens!r}"
+        )
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
-    blocks_per_page = page_tokens // PAGE_RECORDS
+    blocks_per_page = page_tokens // unit_tokens
     swa_pages_per_slot = max(1, math.ceil(loop_swa_window / page_tokens))
     swa_blocks_per_slot = swa_pages_per_slot * blocks_per_page
     return blocks_per_page, swa_pages_per_slot, swa_blocks_per_slot
@@ -59,6 +65,7 @@ def continuation_layout(
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     mtp: bool = False,
     paged_swa: bool = False,
+    dcp_size: int = 1,
 ) -> StateLayout:
     """Build the per-request continuation byte layout for GLM-5.4.
 
@@ -78,6 +85,7 @@ def continuation_layout(
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=text.loop_swa_window,
+        dcp_size=dcp_size,
     )
     latent_page_shape = (
         (PAGE_RECORDS, LATENT_RECORD_BYTES)

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -65,7 +65,10 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from .batch import BatchInputs, PreparedBatch
+from hyperflare_recipes.components.collectives import enter_runtime_capture
+
 from .contract import PAGE_RECORDS, prepare as prepare_contract
+from .dcp import DCP_DEGREE, DCP_PAGE_TOKENS, Glm54DcpContext, validate_dcp_topology
 from .frontend import chat_template_asset
 from .generation import PreparedGeneration
 from .maintenance import PreparedMaintenance
@@ -111,6 +114,48 @@ def _default_parameters() -> Glm54Parameters:
         max_concurrency=4,
     )
 
+
+
+class _CaptureCollectives:
+    """Enter multiple collective capture contexts for one ``capture_forwards()`` pass."""
+
+    def __init__(self, *items) -> None:
+        self._items = tuple(items)
+
+    @property
+    def spin_limit(self):
+        for item in self._items:
+            if hasattr(item, "spin_limit"):
+                return item.spin_limit
+        return None
+
+    @spin_limit.setter
+    def spin_limit(self, value) -> None:
+        for item in self._items:
+            if hasattr(item, "spin_limit"):
+                item.spin_limit = value
+
+    @contextmanager
+    def capture(self, stream=None):
+        with ExitStack() as stack:
+            for item in self._items:
+                stack.enter_context(enter_runtime_capture(item, stream=stream))
+            yield
+
+
+def _capture_collective_target(*collectives):
+    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
+    seen: set[int] = set()
+    unique = []
+    for item in collectives:
+        if item is not None and id(item) not in seen:
+            seen.add(id(item))
+            unique.append(item)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+    return _CaptureCollectives(*unique)
 
 def _capture_trial_graphs(
     forwards,
@@ -197,6 +242,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.paged_swa
 
     @property
+    def dcp(self) -> bool:
+        return self.parameters.dcp
+
+    @property
+    def dcp_size(self) -> int:
+        return DCP_DEGREE if self.dcp else 1
+
+    @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
@@ -275,6 +328,23 @@ class PreparationConfig(BasePreparationConfig):
         for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
+        if self.dcp:
+            from types import SimpleNamespace
+
+            gpus = ()
+            if torch.cuda.is_available():
+                count = torch.cuda.device_count()
+                if all(d < count for d in self.devices):
+                    gpus = tuple(
+                        SimpleNamespace(capability=torch.cuda.get_device_capability(d), index=d)
+                        for d in self.devices
+                    )
+            validate_dcp_topology(
+                world_size=len(self.devices),
+                multi_host=bool(self.hosts) or self.roce_ring or self.roce_chain,
+                gpus=gpus,
+                paged_swa=self.paged_swa,
+            )
         if not self.page_tokens <= self.context <= 1_048_576 or self.context % self.page_tokens:
             raise ValueError(f"GLM-5.4 context must be {self.page_tokens}-aligned in [{self.page_tokens},1048576]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
@@ -330,8 +400,8 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def page_tokens(self) -> int:
-        """Logical tokens per replicated rank-local KV page."""
-        return PAGE_RECORDS
+        """Logical tokens per KV page (64 replicated, 256 interleaved DCP=4)."""
+        return DCP_PAGE_TOKENS if self.dcp else PAGE_RECORDS
 
     @property
     def page_capacity(self) -> int:
@@ -581,16 +651,19 @@ def prepare_rank(
     vocab_first, vocab_last = shard.padded_partition(vocab_size, alignment=64)
     local_vocab = vocab_last - vocab_first
 
-    # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
+    # GLM-5.4 uses replicated 64-record KV planes by default or interleaved 256-token superpages under DCP=4.
+    dcp_size = config.dcp_size
     page_tokens = config.page_tokens
     virtual_pages = None
     collective = prefill_collective = vocabulary_collective = None
+    dcp_ctx = None
     scoring = None
 
     def rank_resources():
         host_embedding = weights.host_embedding_owner
         return (
             scoring,
+            *(dcp_ctx.close_resources() if dcp_ctx is not None else ()),
             *tiered.close_resources(),
             host_embedding if hasattr(host_embedding, "close") else None,
             virtual_pages,
@@ -606,6 +679,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
+                dcp_size=dcp_size,
             )
             # Native loading sizes a core's continuation rows and KV pages from the serving host's
             # memory within their virtual extents. A core backs only preparation rows and pages.
@@ -623,6 +697,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
+                dcp_size=dcp_size,
             )
             total_device_bytes = torch.cuda.mem_get_info(device)[1]
             max_cache_pages = minimum_across_ranks(total_device_bytes // per_page_bytes, group)
@@ -639,6 +714,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
+                dcp_size=dcp_size,
                 storage=core_storage,
                 maximum_pages=max_cache_pages,
                 maximum_rows=max_state_rows if core_storage is not None else None,
@@ -728,6 +804,15 @@ def prepare_rank(
                     columns=local_vocab * shard.world_size,
                     ipc=ipc,
                 )
+                if dcp_size > 1:
+                    dcp_ctx = Glm54DcpContext.create(
+                        group=group,
+                        device=device,
+                        max_decode_rows=decode_rows,
+                        max_superpages=blocks,
+                        coordinator=coordinator,
+                        ipc=ipc,
+                    )
 
             tuning_payload = {
                 "config": json.loads((snapshot / "config.json").read_text()),
@@ -741,6 +826,7 @@ def prepare_rank(
                 "expert_activation": expert_activation,
                 "paged_swa": config.paged_swa,
                 "host_embedding": config.host_embedding,
+                "dcp": config.dcp,
             }
             forward_namespace = dict(tiered.identity_fields())
             if config.mtp:
@@ -754,6 +840,8 @@ def prepare_rank(
                 forward_namespace["host_embedding"] = True
             if config.paged_swa:
                 forward_namespace["paged_swa"] = True
+            if config.dcp:
+                forward_namespace["dcp"] = True
             tuning_identity = hashlib.sha256(
                 json.dumps(tuning_payload, sort_keys=True).encode()
             ).hexdigest()
@@ -786,6 +874,12 @@ def prepare_rank(
             )
             arena = ScratchArena(device, overlap=config.stream_overlap)
             session.register_scratch(arena)
+            if dcp_ctx is not None:
+                dcp_ctx.kv_reconstruct.declare(
+                    session=session,
+                    coordinator=coordinator,
+                    examples=dcp_ctx.examples,
+                )
 
             forwards, signatures, decoders, scratch, metadata = {}, {}, {}, {}, {}
             buffers = dict(
@@ -831,6 +925,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
+                dcp_size=dcp_size,
             )
             decoder_storage = DecoderScratch.allocate(
                 decode_rows,
@@ -843,6 +938,7 @@ def prepare_rank(
                 vocab_size=vocab_size,
                 dense_intermediate_size=text_config.intermediate_size,
                 loop_swa_window=text_config.loop_swa_window,
+                dcp_size=dcp_size,
             )
 
             speculation = None
@@ -866,6 +962,7 @@ def prepare_rank(
                     prefill_tokens=config.prefill_chunk_size,
                     decode_tokens=decode_rows,
                     sampling_defaults=RECIPE.sampling_defaults,
+                    dcp=dcp_ctx,
                 )
                 buffers["draft_page_tables"] = speculation.draft_tables
                 forward_inputs += ("draft_page_tables",)
@@ -1012,6 +1109,7 @@ def prepare_rank(
                                 vision=vision_state if mode == "prefill" else None,
                                 sample=sample,
                                 memory_capacity=pool.memory_capacity,
+                                dcp=dcp_ctx,
                             )
                             batch = PreparedBatch(
                                 inputs,
@@ -1020,6 +1118,8 @@ def prepare_rank(
                                 mode=mode,
                                 shard=shard,
                                 pool=pool,
+                                dcp_rank=None if dcp_ctx is None else dcp_ctx.rank_tensor,
+                                dcp_size=dcp_size,
                                 validate_prefill=(
                                     vision_state.validate_prefill
                                     if vision_state is not None and mode == "prefill"
@@ -1186,6 +1286,15 @@ def prepare_rank(
 
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+        capture_collective = (
+            _capture_collective_target(
+                collective,
+                prefill_collective,
+                *dcp_ctx.capture_collectives(),
+            )
+            if dcp_ctx is not None
+            else collective
+        )
         preparation.trials = _capture_trial_graphs(
             forwards,
             signatures,
@@ -1193,7 +1302,7 @@ def prepare_rank(
             device=device,
             stream=stream,
             graph_pool=graph_pool,
-            collective=collective,
+            collective=capture_collective,
             coordinator=coordinator,
             progress=progress,
             core_storage=core_storage,
@@ -1280,7 +1389,7 @@ def prepare_rank(
             device=device,
             stream=stream,
             pool=graph_pool,
-            collective=collective,
+            collective=capture_collective,
             coordinator=coordinator,
             compile_decoder=config.compile_decoder,
             progress=progress,
@@ -1363,6 +1472,7 @@ def prepare_rank(
             "breakdown": breakdown,
             "state_row_bytes": pool.layout.row_bytes,
             "paged_swa": config.paged_swa,
+            "dcp_size": dcp_size,
             "host_embedding": config.host_embedding,
             "online_mxfp8": config.online_mxfp8,
             "compress_expert_scales": config.compress_expert_scales,
@@ -1383,7 +1493,7 @@ def prepare_rank(
         else:
             eos_token_ids = list(weights.config.eos_token_id)
 
-        cache_regions = pool.history_regions(buffers, replicated=True)
+        cache_regions = pool.history_regions(buffers, replicated=(dcp_ctx is None))
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,

@@ -188,6 +188,7 @@ class PreparedGlm54DecoderLayer:
         num_valid_tokens: torch.Tensor | None = None,
         reserve_sms: int = 0,
         steering: LayerSteeringV2 | None = None,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 decoder layer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -238,6 +239,7 @@ class PreparedGlm54DecoderLayer:
             swa_slot_builder=swa_slot_builder,
             position_axes=position_axes,
             inv_freq=inv_freq,
+            dcp=dcp,
         )
 
         self.fused_attention_reduce = (
@@ -433,6 +435,8 @@ class PreparedGlm54DecoderLayer:
         extra_slots: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             hidden,
@@ -446,6 +450,8 @@ class PreparedGlm54DecoderLayer:
             extra_slots=extra_slots,
             num_valid_tokens=num_valid_tokens,
             token_scale=token_scale,
+            linear_latent_cache=linear_latent_cache,
+            linear_index_cache=linear_index_cache,
         )
 
     def forward(
@@ -462,6 +468,8 @@ class PreparedGlm54DecoderLayer:
         extra_slots: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
+        linear_latent_cache: torch.Tensor | None = None,
+        linear_index_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one pre-norm attention + MLP residual step and return ``(hidden, topk, selected_lengths)``."""
         if self._functional:
@@ -477,6 +485,8 @@ class PreparedGlm54DecoderLayer:
                 reuse_topk=reuse_topk,
                 extra_cache=extra_cache,
                 extra_slots=extra_slots,
+                linear_latent_cache=linear_latent_cache,
+                linear_index_cache=linear_index_cache,
             )
 
             if self.fused_attention_reduce:

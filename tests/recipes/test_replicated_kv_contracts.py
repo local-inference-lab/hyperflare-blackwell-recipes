@@ -310,3 +310,43 @@ def test_gemma4_step5_and_minimax_m3_replicated_planes():
     )
     assert m3_regions["cache.layer0.key"].replicated is False
     assert m3_regions["cache.layer0.index"].replicated is True
+
+
+def test_glm54_dcp4_replicated_planes():
+    from hyperflare_recipes.recipes.glm54 import contract as glm54_contract
+    from hyperflare_recipes.recipes.glm54.state import IndexState, LoopMLAState, MLAState
+
+    layer0 = MLAState(
+        cache=torch.zeros((2, 64, glm54_contract.LATENT_RECORD_BYTES), dtype=torch.uint8),
+        index=IndexState(
+            cache=torch.zeros((2, 64, glm54_contract.INDEX_RECORD_BYTES), dtype=torch.uint8)
+        ),
+        loop=LoopMLAState(
+            cache=torch.zeros((2, 128, glm54_contract.LATENT_RECORD_BYTES), dtype=torch.uint8),
+            window_tokens=128,
+            pages_per_slot=1,
+            ring_capacity=128,
+        ),
+    )
+    buffers: dict[str, torch.Tensor] = {}
+    regions = glm54_contract.mla_history_regions(
+        buffers,
+        (layer0,),
+        page_tokens=256,
+        replicated=False,
+        dcp_size=4,
+    )
+    by_buf = {region["storage"]["buffer"]: region for region in regions}
+    assert by_buf["cache.0.latent"]["replicated"] is False
+    assert by_buf["cache.0.latent"]["tokens_per_record"] == 4
+    assert by_buf["cache.0.index"]["replicated"] is False
+    assert by_buf["cache.0.index"]["tokens_per_record"] == 4
+
+    with pytest.raises(ValueError, match="replicated=False"):
+        glm54_contract.mla_history_regions(
+            {},
+            (layer0,),
+            page_tokens=256,
+            replicated=True,
+            dcp_size=4,
+        )
