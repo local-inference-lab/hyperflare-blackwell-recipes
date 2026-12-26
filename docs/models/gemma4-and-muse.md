@@ -91,6 +91,23 @@
   supports recipient headers (`self` reasoning, `commentary`/`user` content),
   ATEM tool calls, and `low`, `medium`, `high`, or `xhigh` reasoning effort
   (default `xhigh`).
+- **Runtime steering (`--steering-sidecar PATH`):** Loads a Flare Schema-v2
+  safetensors sidecar (`format = "flare-runtime-steering-v2"`, rank 1..3
+  orthonormal `basis` `[R, 6656]`, scalar or `[R]` `strength` in `[0, 2]`,
+  optional `post_o_proj` `read_basis` `[R, 6656]`; `pre_o_proj` is not
+  implemented) indexed by decoder layer `0..51` and applies
+  `project_subspace_steering` to each active layer's post-MLP block residual
+  output before DFlash2 context capture. Per-request
+  `core_parameters.steering_scale` in `[0.0, 1.0]` defaults to `0.0` (bit-exact
+  passthrough), isolates prefix caches across scales, and hashes the sidecar
+  under `muse_glimmer.steering_sidecar_sha256` (`ParameterScope.TARGET_WEIGHT`)
+  so `--reuse-weights` never mixes unsteered and steered cores. SM120 TP1
+  qualification covers CPU contract/decoder/manifest tests, SM120 CUDA parity,
+  CUDA Graph replay, `torch.compile(fullgraph=True)`, compiled
+  `ignition export`, `--reuse-weights` mismatch/match verification, and live
+  `flare run` serving (`0.0` bit-exact parity, active `0.5`/`1.0` and mixed-scale
+  concurrent batch isolation, prefix-cache isolation, and multimodal vision);
+  two-host TP2 and SM103/SM121 remain tracked in `docs/TODO.txt`.
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

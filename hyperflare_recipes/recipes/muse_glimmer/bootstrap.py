@@ -94,6 +94,14 @@ class PreparationConfig(BasePreparationConfig):
     def dflash(self) -> bool:
         return self.parameters.speculation is not None
 
+    @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
+    def expected_steering_sha256(self) -> str | None:
+        return self.parameters.pinned_steering_sidecar_sha256()
+
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, MuseGlimmerParameters):
             raise TypeError("Muse-Glimmer PreparationConfig requires MuseGlimmerParameters")
@@ -203,6 +211,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             if config.dflash
             else []
         )
+    has_steering = config.steering_sidecar is not None
     weights = ModelWeights.load(
         manifest,
         device,
@@ -211,7 +220,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
         vision=config.vision,
+        steering_sidecar=config.steering_sidecar,
+        expected_steering_sha256=config.expected_steering_sha256,
     )
+    steering_sha256 = None if weights.steering is None else weights.steering.sha256.hex()
     del manifest
     release_unused()
     layout = continuation_layout(weights.config, shard, kv_dtype=kv_dtype, dflash=config.dflash)
@@ -245,7 +257,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, steering=has_steering)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -290,6 +302,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
+                    **({"steering_sidecar_sha256": steering_sha256} if steering_sha256 is not None else {}),
                 ),
                 sort_keys=True,
             ).encode()
@@ -434,7 +447,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
                     private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
+                    m = metadata[name] = Metadata.allocate(
+                        capacity, rows, blocks, device, buffers=private, steering=has_steering
+                    )
                     scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                     decoder = PreparedDecoder(
                         mode_weights,
@@ -562,7 +577,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     workspace=arena,
                     name=name,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_fields = (*row_inputs, "sampling_grammar_mask", *(("steering_scales",) if has_steering else ()))
+                add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(
@@ -661,6 +677,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             draft_lag=0 if config.dflash else None,
             kv_dtype=kv_dtype,
             image_slots=image_capacity(slots, config.image_concurrency) if config.vision else 0,
+            steering=has_steering,
         ),
     )
     free, total = torch.cuda.mem_get_info(device)
@@ -738,7 +755,14 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
-            components=("embedding", "norm", "head", "draft", "vision"),
+            components=(
+                "embedding",
+                "norm",
+                "head",
+                "draft",
+                "vision",
+                *(("steering",) if weights.steering is not None else ()),
+            ),
         ),
         device=config.devices[rank],
         graphs=graphs,
