@@ -159,19 +159,64 @@ def validate_checkpoint_inventory(
             continue
         actual[name] = (meta.dtype, meta.shape)
 
-    extra = sorted(actual.keys() - expected.keys())
+    quant = manifest.config.quantization
+    block_in = quant.block_size_in if quant is not None else 32
+    optional_fp8_scale_suffixes = (
+        ".attention.wq.qscale_weight",
+        ".attention.wk.qscale_weight",
+        ".attention.wv.qscale_weight",
+        ".attention.wo_gate.qscale_weight",
+        ".attention.wo.qscale_weight",
+        ".routed_expert_down_proj.qscale_weight",
+        ".routed_expert_up_proj.qscale_weight",
+    )
+    marker_only_scale_suffixes = (
+        ".attention.w_decay.qscale_weight",
+        ".attention.w_beta.qscale_weight",
+    )
+    extra_candidates = actual.keys() - expected.keys()
+    unexpected_extra: list[str] = []
+    accepted_extra_scales: set[str] = set()
+    accepted_marker_scales: set[str] = set()
+    for name in sorted(extra_candidates):
+        if quant is not None and name.startswith(("layers.", "mtp_layers.")):
+            is_fp8_scale = name.endswith(optional_fp8_scale_suffixes)
+            is_marker_scale = name.endswith(marker_only_scale_suffixes)
+            if is_fp8_scale or is_marker_scale:
+                base_name = name[: -len(".qscale_weight")] + ".weight"
+                base_spec = expected.get(base_name)
+                if base_spec is not None and len(base_spec[1]) == 2 and base_spec[1][1] % block_in == 0:
+                    exp_scale = ("F32", (base_spec[1][0], base_spec[1][1] // block_in))
+                    if actual[name] == exp_scale:
+                        if is_fp8_scale:
+                            accepted_extra_scales.add(name)
+                        else:
+                            accepted_marker_scales.add(name)
+                        continue
+        unexpected_extra.append(name)
+
     missing = sorted(expected.keys() - actual.keys())
-    if extra or missing:
+    if unexpected_extra or missing:
         raise CheckpointError(
-            f"Mistral 5 checkpoint tensor mismatch: extra={len(extra)} ({extra[:5]}), "
+            f"Mistral 5 checkpoint tensor mismatch: extra={len(unexpected_extra)} ({unexpected_extra[:5]}), "
             f"missing={len(missing)} ({missing[:5]})"
         )
     mismatched: list[str] = []
     for name, exp_spec in expected.items():
-        if actual[name] != exp_spec:
-            mismatched.append(f"{name}: expected {exp_spec}, got {actual[name]}")
-            if len(mismatched) >= 5:
-                break
+        got_spec = actual[name]
+        if got_spec == exp_spec:
+            continue
+        if (
+            exp_spec[0] == "BF16"
+            and got_spec == ("F8_E4M3", exp_spec[1])
+            and name.endswith(".weight")
+        ):
+            scale_name = name[: -len(".weight")] + ".qscale_weight"
+            if scale_name in expected or scale_name in accepted_extra_scales:
+                continue
+        mismatched.append(f"{name}: expected {exp_spec}, got {got_spec}")
+        if len(mismatched) >= 5:
+            break
     if mismatched:
         raise CheckpointError("Mistral 5 tensor dtype/shape mismatch: " + "; ".join(mismatched))
 
@@ -198,6 +243,40 @@ def mxfp8_scale_exponents(scale: torch.Tensor, *, validate: bool = True) -> torc
     return exp.to(torch.uint8)
 
 
+def _pack_mxfp8_weight(
+    qweight_src: torch.Tensor,
+    e8m0_src: torch.Tensor,
+    *,
+    allocate=None,
+    retain_scale_rows: bool = True,
+) -> MXFP8LinearWeight:
+    from b12x.gemm.blockscaled import pack_weight
+
+    rows, cols = (int(d) for d in qweight_src.shape)
+    if allocate is not None and cols % 128 == 0:
+        qweight = allocate((rows, cols), dtype=torch.float8_e4m3fn, device=qweight_src.device)
+        qweight.copy_(qweight_src)
+    else:
+        qweight = qweight_src.contiguous()
+    if allocate is not None and retain_scale_rows and cols % 128 == 0:
+        e8m0 = allocate((rows, cols // 32), dtype=torch.uint8, device=e8m0_src.device)
+        e8m0.copy_(e8m0_src)
+    else:
+        e8m0 = e8m0_src.contiguous()
+
+    packed = pack_weight(
+        qweight,
+        e8m0,
+        recipe="mxfp8",
+        allocate=allocate,
+        retain_scale_rows=retain_scale_rows,
+    )
+    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
+        if plane is not None:
+            record_numeric_tensor(plane)
+    return packed
+
+
 def quantize_bf16_with_qscale_to_mxfp8(
     weight: torch.Tensor,
     qscale: torch.Tensor,
@@ -207,8 +286,6 @@ def quantize_bf16_with_qscale_to_mxfp8(
     validate_scales: bool = True,
 ) -> MXFP8LinearWeight:
     """Quantize a BF16 weight matrix with its FP32 UE8M0 ``qscale_weight`` into ``MXFP8LinearWeight``."""
-    from b12x.gemm.blockscaled import pack_weight
-
     if weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda:
         raise ValueError(f"Expected 2D CUDA BF16 weight, got {weight.dtype} {tuple(weight.shape)} on {weight.device}")
     if qscale.ndim != 2 or qscale.dtype != torch.float32 or qscale.device != weight.device:
@@ -223,28 +300,44 @@ def quantize_bf16_with_qscale_to_mxfp8(
     scaled = (weight.view(rows, cols // 32, 32).float() / qscale.unsqueeze(-1)).reshape(rows, cols)
     finfo = torch.finfo(torch.float8_e4m3fn)
     quantized = scaled.clamp(finfo.min, finfo.max).to(torch.float8_e4m3fn)
-
-    alloc = torch.empty if allocate is None else allocate
-    if allocate is not None:
-        qweight = alloc((rows, cols), dtype=torch.float8_e4m3fn, device=weight.device)
-        qweight.copy_(quantized)
-        e8m0 = alloc((rows, cols // 32), dtype=torch.uint8, device=weight.device)
-        e8m0.copy_(e8m0_src)
-    else:
-        qweight = quantized.contiguous()
-        e8m0 = e8m0_src.contiguous()
-
-    packed = pack_weight(
-        qweight,
-        e8m0,
-        recipe="mxfp8",
+    return _pack_mxfp8_weight(
+        quantized,
+        e8m0_src,
         allocate=allocate,
         retain_scale_rows=retain_scale_rows,
     )
-    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
-        if plane is not None:
-            record_numeric_tensor(plane)
-    return packed
+
+
+def pack_prequantized_mxfp8_with_qscale(
+    weight: torch.Tensor,
+    qscale: torch.Tensor,
+    *,
+    allocate=None,
+    retain_scale_rows: bool = True,
+    validate_scales: bool = True,
+) -> MXFP8LinearWeight:
+    """Pack a pre-quantized ``float8_e4m3fn`` weight + FP32 UE8M0 ``qscale_weight`` into ``MXFP8LinearWeight``."""
+    if weight.ndim != 2 or weight.dtype != torch.float8_e4m3fn or not weight.is_cuda:
+        raise ValueError(
+            f"Expected 2D CUDA float8_e4m3fn weight, got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
+        )
+    if qscale.ndim != 2 or qscale.dtype != torch.float32 or qscale.device != weight.device:
+        raise ValueError("Expected 2D CUDA float32 qscale_weight on the weight device")
+    rows, cols = (int(d) for d in weight.shape)
+    if cols % 32 != 0 or tuple(qscale.shape) != (rows, cols // 32):
+        raise ValueError(
+            f"Incompatible weight shape {tuple(weight.shape)} and qscale_weight shape {tuple(qscale.shape)}"
+        )
+
+    if validate_scales and bool(((weight.view(torch.uint8) & 0x7F) == 0x7F).any()):
+        raise ValueError("pre-quantized float8_e4m3fn weight contains non-finite values")
+    e8m0_src = mxfp8_scale_exponents(qscale, validate=validate_scales)
+    return _pack_mxfp8_weight(
+        weight,
+        e8m0_src,
+        allocate=allocate,
+        retain_scale_rows=retain_scale_rows,
+    )
 
 
 @weight_container(("read_logit", "write_logit", "retention_logit"))
@@ -604,6 +697,8 @@ class Mistral5Weights:
 def planned_shard_shapes(
     config: Mistral5Config,
     shard: TensorParallelShard,
+    *,
+    block_idx: int | None = None,
 ) -> dict[str, tuple[int, ...]]:
     """Return expected rank-local tensor shapes for dry-checking TP1/TP2/TP4 sharding."""
     config.validate_shard(shard)
@@ -622,7 +717,7 @@ def planned_shard_shapes(
     kv_rep = config.n_kv_heads * config.head_dim
     dense_inter = config.hidden_dim // world
     shared_inter = moe.shared_intermediate_dim // world
-    expert_inter = moe.expert_hidden_dim // world
+    expert_inter = config.local_expert_intermediate_for_block(block_idx, shard)
 
     return {
         "embedding": (config.vocab_size, config.dim),
@@ -925,7 +1020,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         column_range: tuple[int, int] | None = None,
         temporary: bool = False,
     ) -> MXFP8LinearWeight | torch.Tensor:
-        """Load BF16 + FP32 ``qscale_weight`` slices and pack into one ``MXFP8LinearWeight``."""
+        """Load BF16 or FP8_E4M3 + FP32 ``qscale_weight`` slices and pack into one ``MXFP8LinearWeight``."""
         self._require_open()
         prefixes = tuple(prefixes)
         ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
@@ -939,11 +1034,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
         w_slices = []
         s_slices = []
+        src_dtype: torch.dtype | None = None
         for prefix, row_range in zip(prefixes, ranges, strict=True):
             w_src = self._sources[f"{prefix}.weight"]
             s_src = self._sources[f"{prefix}.qscale_weight"]
-            if w_src.ndim != 2 or w_src.dtype != torch.bfloat16:
-                raise ValueError(f"{prefix}.weight: expected 2D BF16 matrix, got {w_src.dtype} {tuple(w_src.shape)}")
+            if w_src.ndim != 2 or w_src.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+                raise ValueError(
+                    f"{prefix}.weight: expected 2D BF16 or FP8_E4M3 matrix, got {w_src.dtype} {tuple(w_src.shape)}"
+                )
+            if src_dtype is None:
+                src_dtype = w_src.dtype
+            elif w_src.dtype != src_dtype:
+                raise ValueError(
+                    f"Mixed source dtypes in MXFP8 linear group {prefixes}: {src_dtype} vs {w_src.dtype}"
+                )
             n, k = (int(d) for d in w_src.shape)
             if k % 32 != 0 or s_src.ndim != 2 or s_src.dtype != torch.float32 or tuple(s_src.shape) != (n, k // 32):
                 raise ValueError(f"{prefix}.qscale_weight: expected FP32 {(n, k // 32)}, got {s_src.dtype} {tuple(s_src.shape)}")
@@ -956,20 +1060,29 @@ class Mistral5WeightLoader(DirectWeightLoader):
         if any(w.shape[1] != cols for w in w_slices):
             raise ValueError("Fused MXFP8 linear group projections must share input width")
         total_rows = sum(w.shape[0] for w in w_slices)
+        assert src_dtype is not None
 
-        # Stage BF16 + FP32 inputs temporarily on GPU, then pack into persistent MXFP8 storage.
-        bf16_stage = torch.empty((total_rows, cols), dtype=torch.bfloat16, device=self.device)
+        # Stage source + FP32 scale inputs temporarily on GPU, then pack into persistent MXFP8 storage.
+        w_stage = torch.empty((total_rows, cols), dtype=src_dtype, device=self.device)
         scale_stage = torch.empty((total_rows, cols // 32), dtype=torch.float32, device=self.device)
         offset = 0
         for w_part, s_part in zip(w_slices, s_slices, strict=True):
             stop = offset + w_part.shape[0]
-            self._copy(bf16_stage[offset:stop], w_part, numeric=False)
+            self._copy(w_stage[offset:stop], w_part, numeric=False)
             self._copy(scale_stage[offset:stop], s_part, numeric=False)
             offset = stop
         self._session.flush()
         allocate = None if temporary else persistent_empty
+        if src_dtype == torch.float8_e4m3fn:
+            return pack_prequantized_mxfp8_with_qscale(
+                w_stage,
+                scale_stage,
+                allocate=allocate,
+                retain_scale_rows=True,
+                validate_scales=self.validate_scales,
+            )
         return quantize_bf16_with_qscale_to_mxfp8(
-            bf16_stage,
+            w_stage,
             scale_stage,
             allocate=allocate,
             retain_scale_rows=True,
@@ -1075,21 +1188,35 @@ class Mistral5WeightLoader(DirectWeightLoader):
             + (o_range[1] - o_range[0])
         )
         local_o_cols = o_range[1] - o_range[0]
-        if quantize_mxfp8 and (self.config.dim % 128 != 0 or local_qkv_rows % 128 != 0 or local_o_cols % 128 != 0):
+        gdp_qscale_flags = [self._has_qscale(f"{attn}.{k}") for k in ("wq", "wk", "wv", "wo_gate", "wo")]
+        has_gdp_qscale = any(gdp_qscale_flags)
+        if has_gdp_qscale and not all(gdp_qscale_flags):
+            raise ValueError(
+                f"{attn}: mixed qscale_weight presence across GDP wq/wk/wv/wo_gate/wo projections"
+            )
+        if (quantize_mxfp8 or has_gdp_qscale) and (
+            self.config.dim % 128 != 0 or local_qkv_rows % 128 != 0 or local_o_cols % 128 != 0
+        ):
             raise ValueError(
                 "GDP MXFP8 quantization requires 128-aligned per-rank dimensions "
                 f"(dim={self.config.dim}, wqkv_gate_rows={local_qkv_rows}, wo_cols={local_o_cols} "
                 f"at TP{self.shard.world_size})"
             )
 
-        if quantize_mxfp8:
+        if has_gdp_qscale:
+            wqkv_gate: MXFP8LinearWeight | torch.Tensor = self.load_mxfp8_linear_group(
+                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
+                row_ranges=(q_range, k_range, v_range, o_range),
+                temporary=temporary,
+            )
+        elif quantize_mxfp8:
             alloc = None if temporary else persistent_empty
             wqkv_bf16 = self.load_bf16_linear_group(
                 (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
                 row_ranges=(q_range, k_range, v_range, o_range),
                 temporary=True,
             )
-            wqkv_gate: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(
+            wqkv_gate = quantize_bf16_linear_as_mxfp8(
                 wqkv_bf16, allocate=alloc, rows_per_chunk=1024
             )
             del wqkv_bf16
@@ -1104,10 +1231,14 @@ class Mistral5WeightLoader(DirectWeightLoader):
             row_ranges=(head_range, beta_range),
             temporary=temporary,
         )
-        if quantize_mxfp8:
+        if has_gdp_qscale:
+            wo: MXFP8LinearWeight | torch.Tensor = self.load_mxfp8_linear(
+                f"{attn}.wo", columns=o_range, temporary=temporary
+            )
+        elif quantize_mxfp8:
             alloc = None if temporary else persistent_empty
             wo_bf16 = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
-            wo: MXFP8LinearWeight | torch.Tensor = quantize_bf16_linear_as_mxfp8(wo_bf16, allocate=alloc, rows_per_chunk=1024)
+            wo = quantize_bf16_linear_as_mxfp8(wo_bf16, allocate=alloc, rows_per_chunk=1024)
             del wo_bf16
         else:
             wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
@@ -1279,23 +1410,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
         prefix: str,
         *,
         expert_ids: Sequence[int] | None = None,
+        expert_hidden_dim: int | None = None,
         prepare_b12x: bool = True,
         temporary: bool = False,
     ) -> PreparedExperts | RoutedMXFP4Weights:
         """Load packed MXFP4 routed experts sharded along ``expert_hidden_dim / tp``."""
         self._require_open()
-        moe_cfg = self.config.moe
-        ids = tuple(range(moe_cfg.num_experts)) if expert_ids is None else tuple(expert_ids)
-        if not ids:
-            raise ValueError("expert_ids must be nonempty")
-        count = len(ids)
-        latent = moe_cfg.expert_latent_dim
-        inter = moe_cfg.expert_hidden_dim
-        first, last = self.shard.partition(inter, alignment=128)
-        local = last - first
-
-        # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place,
-        # so the buffers must reside in persistent storage unless the caller marks them temporary.
         if self.expert_scale_compression is not None and not prepare_b12x:
             raise ValueError("expert_scale_compression requires prepare_b12x=True")
         use_csf = bool(prepare_b12x and self.expert_scale_compression == "csf")
@@ -1304,15 +1424,20 @@ class Mistral5WeightLoader(DirectWeightLoader):
 
             if is_sm103(self.device):
                 raise ValueError("SM103 FP4 experts do not support load-time scale compression")
-        alloc = torch.empty if temporary else persistent_empty
-        scale_alloc = torch.empty if (temporary or use_csf) else persistent_empty
-        w1 = alloc((count, local, latent // 2), dtype=torch.uint8, device=self.device)
-        s1 = scale_alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
-        w2 = alloc((count, latent, local // 2), dtype=torch.uint8, device=self.device)
-        s2 = scale_alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
+        moe_cfg = self.config.moe
+        ids = tuple(range(moe_cfg.num_experts)) if expert_ids is None else tuple(expert_ids)
+        if not ids:
+            raise ValueError("expert_ids must be nonempty")
+        count = len(ids)
+        latent = moe_cfg.expert_latent_dim
+        inter = moe_cfg.expert_hidden_dim if expert_hidden_dim is None else expert_hidden_dim
+        first, last, valid = self.config.partition_routed_experts(
+            None, self.shard, expert_hidden_dim=inter
+        )
+        local = last - first
 
-        flush_stride = 64
-        for idx, expert in enumerate(ids):
+        # Validate per-expert source shape and dtype for all experts even when valid == 0 on this rank.
+        for expert in ids:
             ep = f"{prefix}.experts.{expert}"
             w1_src = self._sources[f"{ep}.w1.weight"]
             s1_src = self._sources[f"{ep}.w1.weight_scale"]
@@ -1325,13 +1450,44 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 or s2_src.dtype != torch.uint8 or tuple(s2_src.shape) != (latent, inter // 32)
             ):
                 raise ValueError(f"{ep}: unexpected MXFP4 expert geometry or dtype")
-            self._copy(w1[idx], w1_src[first:last], numeric=not prepare_b12x)
-            self._copy(s1[idx], s1_src[first:last], numeric=not prepare_b12x)
-            self._copy(w2[idx], w2_src[:, first // 2 : last // 2], numeric=not prepare_b12x)
-            self._copy(s2[idx], s2_src[:, first // 32 : last // 32], numeric=not prepare_b12x)
-            if (idx + 1) % flush_stride == 0:
-                self._session.flush()
-        self._session.flush()
+
+        # b12x W4A8 preparation repacks logical FP4 weights and UE8M0 scales in place,
+        # so the buffers must reside in persistent storage unless the caller marks them temporary.
+        alloc = torch.empty if temporary else persistent_empty
+        scale_alloc = torch.empty if (temporary or use_csf) else persistent_empty
+        w1 = alloc((count, local, latent // 2), dtype=torch.uint8, device=self.device)
+        s1 = scale_alloc((count, local, latent // 32), dtype=torch.uint8, device=self.device)
+        w2 = alloc((count, latent, local // 2), dtype=torch.uint8, device=self.device)
+        s2 = scale_alloc((count, latent, local // 32), dtype=torch.uint8, device=self.device)
+        if valid < local:
+            w1[:, valid:, :].zero_()
+            s1[:, valid:, :].fill_(127)
+            w2[:, :, valid // 2 :].zero_()
+            s2[:, :, valid // 32 :].fill_(127)
+
+        flush_stride = 64
+        if valid > 0:
+            for idx, expert in enumerate(ids):
+                ep = f"{prefix}.experts.{expert}"
+                w1_src = self._sources[f"{ep}.w1.weight"]
+                s1_src = self._sources[f"{ep}.w1.weight_scale"]
+                w2_src = self._sources[f"{ep}.w2.weight"]
+                s2_src = self._sources[f"{ep}.w2.weight_scale"]
+                self._copy(w1[idx, :valid], w1_src[first : first + valid], numeric=not prepare_b12x)
+                self._copy(s1[idx, :valid], s1_src[first : first + valid], numeric=not prepare_b12x)
+                self._copy(
+                    w2[idx, :, : valid // 2],
+                    w2_src[:, first // 2 : (first + valid) // 2],
+                    numeric=not prepare_b12x,
+                )
+                self._copy(
+                    s2[idx, :, : valid // 32],
+                    s2_src[:, first // 32 : (first + valid) // 32],
+                    numeric=not prepare_b12x,
+                )
+                if (idx + 1) % flush_stride == 0:
+                    self._session.flush()
+            self._session.flush()
 
         if not prepare_b12x:
             return RoutedMXFP4Weights(w1_weight=w1, w1_scale=s1, w2_weight=w2, w2_scale=s2)
@@ -1387,6 +1543,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         with_wide_residual: bool,
         with_shortcut: bool,
         expert_ids: Sequence[int] | None = None,
+        expert_hidden_dim: int | None = None,
         prepare_b12x: bool = True,
         tiered_packer: TieredExpertExtentPacker | None = None,
         moe_layer_idx: int | None = None,
@@ -1411,9 +1568,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if self.config.moe.use_load_balancing_bias
             else None
         )
-        down_proj = self.load_bf16_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
+        down_proj = self.load_mxfp8_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
         latent_norm = self.load_tensor(f"{prefix}.routed_expert_norm.weight", temporary=temporary)
-        up_proj = self.load_bf16_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
+        up_proj = self.load_mxfp8_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
         shared = self.load_dense_ffn(
             prefix,
             subpath="shared_experts",
@@ -1430,6 +1587,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 lambda: self.load_routed_experts(
                     prefix,
                     expert_ids=expert_ids,
+                    expert_hidden_dim=expert_hidden_dim,
                     prepare_b12x=True,
                     temporary=True,
                 ),
@@ -1439,6 +1597,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
             experts = self.load_routed_experts(
                 prefix,
                 expert_ids=expert_ids,
+                expert_hidden_dim=expert_hidden_dim,
                 prepare_b12x=prepare_b12x,
                 temporary=temporary,
             )
@@ -1499,6 +1658,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                     with_wide_residual=True,
                     with_shortcut=spec.has_shortcut_moe,
                     expert_ids=expert_ids,
+                    expert_hidden_dim=self.config.expert_hidden_dim_for_block(block_idx),
                     prepare_b12x=prepare_b12x,
                     tiered_packer=tiered_packer,
                     moe_layer_idx=moe_layer_idx,

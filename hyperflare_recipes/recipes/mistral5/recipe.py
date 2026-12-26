@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import math
 from pathlib import Path
 import stat
 import struct
@@ -110,9 +111,40 @@ _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES = 215_620_780_032
 _FLASH_MTP_OFFLOADED_EXPERT_BYTES = 5_989_466_112
 _FLASH_OFFLOADED_EXPERT_BYTES = _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES + _FLASH_MTP_OFFLOADED_EXPERT_BYTES
 
+_FLASH_PRUNED_REPO = "TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300"
+_FLASH_PRUNED_REVISION = "ad015955e04c32b54ed38f74f515667fb73bdd0e"
+_FLASH_PRUNED_SERVED_NAME = "NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300"
+# Exact sum of all 49 consolidated safetensors shards from index metadata.
+_FLASH_PRUNED_STORED_BYTES = 209_923_079_766
+# Exact unpadded text backbone + MTP packed byte estimate (baseline Flash minus pruned expert bytes
+# and pre-quantized FP8+scale linear savings; vision tracked separately via RankCosts.vision_bytes).
+# Per-rank 256-row padding overhead for heterogeneous pruned widths is added in adjust_weights_bytes().
+_FLASH_PRUNED_DEVICE_BYTES = 205_684_575_830
+# Per-layer pruned expert intermediate widths (512 experts, latent=1536, 835,584 B/row/layer).
+_FLASH_PRUNED_EXPERT_WIDTHS = (
+    2560, 5248, 6144, 1920, 5760, 1792, 4224, 2304,
+    3712, 3328, 3072, 4224, 6656, 6656, 6272, 7040,
+)
+_FLASH_PRUNED_BYTES_PER_ROW = 835_584
+
+
+def _flash_pruned_padding_bytes(world_size: int) -> int:
+    """Return per-rank 256-row padded_partition overhead across the 16 pruned MoE layers."""
+    if world_size <= 0:
+        return 0
+    extra_rows = sum(math.ceil(w / (world_size * 256)) * 256 - w // world_size for w in _FLASH_PRUNED_EXPERT_WIDTHS)
+    return extra_rows * _FLASH_PRUNED_BYTES_PER_ROW
+
 
 def _is_flash_checkpoint(checkpoint: Checkpoint | None) -> bool:
-    return checkpoint is not None and checkpoint.repository == _FLASH_REPO
+    return checkpoint is not None and checkpoint.repository in (
+        _FLASH_REPO,
+        _FLASH_PRUNED_REPO,
+    )
+
+
+def _is_prequantized_mxfp8_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    return checkpoint is not None and checkpoint.repository == _FLASH_PRUNED_REPO
 
 
 def _is_low_vram_discrete_gpus(gpus: Sequence[Any]) -> bool:
@@ -246,6 +278,22 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
         ranks=_FLASH_RANKS,
         plain_ranks=_FLASH_PLAIN_RANKS,
         served_model_name=_FLASH_SERVED_NAME,
+    )
+
+
+def _flash_pruned_checkpoint(alias: str) -> Checkpoint:
+    return Checkpoint(
+        alias=alias,
+        repository=_FLASH_PRUNED_REPO,
+        revision=_FLASH_PRUNED_REVISION,
+        architecture="Mistral5ForConditionalGeneration",
+        stored_bytes=_FLASH_PRUNED_STORED_BYTES,
+        device_bytes=_FLASH_PRUNED_DEVICE_BYTES,
+        # Conservative upper bound (MTP non-routed linears are MXFP8 on the pruned checkpoint).
+        draft_bytes=_FLASH_DRAFT_BYTES,
+        ranks=_FLASH_RANKS,
+        plain_ranks=_FLASH_PLAIN_RANKS,
+        served_model_name=_FLASH_PRUNED_SERVED_NAME,
     )
 
 
@@ -669,6 +717,8 @@ class Mistral5Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
+            sizes = tuple(size for size in sizes if _gdp_mxfp8_supported(size, context.checkpoint))
         if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
             is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
             if not is_sm103:
@@ -681,13 +731,21 @@ class Mistral5Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-        if self.gdp_quantization.gdp_quantization == "mxfp8" and context.world_size is not None:
+        if (
+            (self.gdp_quantization.gdp_quantization == "mxfp8" or _is_prequantized_mxfp8_checkpoint(context.checkpoint))
+            and context.world_size is not None
+        ):
             if not _gdp_mxfp8_supported(context.world_size, context.checkpoint):
                 hidden_size, _, qkv_gate_rows, out_cols = _gdp_mxfp8_dimensions(context.checkpoint)
                 qkv_rows = qkv_gate_rows // context.world_size
                 o_cols = out_cols // context.world_size
+                reason = (
+                    "--gdp-quantization mxfp8"
+                    if self.gdp_quantization.gdp_quantization == "mxfp8"
+                    else "pre-quantized MXFP8 GDP checkpoint"
+                )
                 raise UsageError(
-                    "--gdp-quantization mxfp8 requires 128-aligned per-rank GDP dimensions "
+                    f"{reason} requires 128-aligned per-rank GDP dimensions "
                     f"(hidden={hidden_size}, wqkv_gate_rows={qkv_rows}, wo_cols={o_cols} at TP{context.world_size})"
                 )
         if self.expert_scale_compression.encoding is not None:
@@ -696,6 +754,12 @@ class Mistral5Parameters(RecipeParameters):
             if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
                 raise UsageError(
                     "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
+                )
+        if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
+            if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
+                raise UsageError(
+                    "--enable-offload / --offload-extents-dir is not supported for pruned heterogeneous-width "
+                    "Mistral 5 Flash checkpoints until tiered MoE supports per-layer expert widths"
                 )
         if self.tiered_moe_offload.enabled:
             if self.tiered_moe_offload.predictor_weights is not None:
@@ -766,8 +830,12 @@ class Mistral5Parameters(RecipeParameters):
         fmt = self.draft_quantization.draft_head_quantization
         if fmt is not None and spec_active and context.world_size is not None:
             weights_bytes += _draft_head_bytes(fmt, context.world_size, hidden_size=hidden_size)
+        prequantized_mxfp8 = _is_prequantized_mxfp8_checkpoint(context.checkpoint)
+        if prequantized_mxfp8 and context.world_size is not None:
+            weights_bytes += _flash_pruned_padding_bytes(context.world_size)
         if (
             self.gdp_quantization.gdp_quantization == "mxfp8"
+            and not prequantized_mxfp8
             and context.world_size is not None
             and _gdp_mxfp8_supported(context.world_size, context.checkpoint)
         ):
@@ -908,6 +976,8 @@ RECIPE = Recipe(
         _nano_checkpoint("mistral5"),
         _flash_checkpoint("nemochonk-flash"),
         _flash_checkpoint("mistral5-flash"),
+        _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
     ),
     context=1_048_576,
     page_tokens=64,
