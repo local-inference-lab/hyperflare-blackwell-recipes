@@ -11,6 +11,7 @@ from hyperflare_recipes.components.paged_state import PagedStateStorage
 from ignition.components.state import StateLayout
 
 from .config import PAGE_TOKENS
+from .solospec_config import SoloSpecConfig
 
 
 def page_specs(config, *, mtp=False):
@@ -42,7 +43,7 @@ def continuation_layout(config, *, mtp=False, verification_width=8, rotary_offse
             regions.extend(((f"layer{index}.convolution", (config.gdn_conv_dim, 2 + verification_width if mtp else 3), torch.bfloat16),
                             (f"layer{index}.recurrent", (config.gdn_value_heads, 128, 128), torch.float32)))
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(config, mtp=mtp))
-    if mtp:
+    if mtp and not isinstance(config.draft, SoloSpecConfig):
         from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
         from hyperflare_recipes.components.parallel import TensorParallelShard
 

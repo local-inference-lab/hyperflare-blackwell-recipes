@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
+from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod
 from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
@@ -34,6 +34,8 @@ from hyperflare_recipes.parameters import (
     mxfp8_linear_bytes,
     mxfp8_packed_bytes,
 )
+
+from . import solospec_config
 
 _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
     item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
@@ -277,6 +279,22 @@ class Qwen38DenseParameters(RecipeParameters):
     )
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
 
+    @property
+    def solospec(self) -> bool:
+        return self.speculation is not None and self.speculation.method == "solospec"
+
+    def validate_solospec(self, checkpoint=None) -> None:
+        if checkpoint is not None:
+            target = RECIPE.checkpoints[0]
+            if (checkpoint.repository, checkpoint.revision) != (target.repository, target.revision):
+                raise UsageError("SoloSpec requires the pinned qwen3.8-27b NVFP4 target revision")
+        if self.max_concurrency != 1 or (self.vision is not None and not self.vision.language_model_only):
+            raise UsageError("SoloSpec requires --max-concurrency 1 --language-model-only")
+        if self.online_mxfp8.enabled or self.draft_quantization.draft_head_quantization is not None:
+            raise UsageError("SoloSpec shares the checkpoint-native target projections and vocabulary head")
+        if not self.speculation.draft_tokens or self.speculation.draft_prefix_selection != "cpu":
+            raise UsageError("SoloSpec requires positive draft depth and host-selected verification widths")
+
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
         current = self
         if current.speculation is not None and not _speculation_supported(context):
@@ -319,6 +337,8 @@ class Qwen38DenseParameters(RecipeParameters):
         return resolved
 
     def validate(self, context: ParameterContext) -> None:
+        if self.solospec:
+            self.validate_solospec(context.checkpoint)
         if self.speculation is not None and not _speculation_supported(context):
             raise UsageError(
                 f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint;"
@@ -359,7 +379,10 @@ class Qwen38DenseParameters(RecipeParameters):
         return weights_bytes + rows * (cols // 2 + cols // 16) + 4
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
-        return super(Qwen38DenseParameters, self._for_context(context)).manifest_parameters(context)
+        entries = super(Qwen38DenseParameters, self._for_context(context)).manifest_parameters(context)
+        if self.solospec:
+            entries.append(("solospec.manifest_sha256", ParameterScope.DRAFT_WEIGHT, solospec_config.MANIFEST_SHA256))
+        return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         return super(Qwen38DenseParameters, self._for_context(context)).reproduction_args(context)
@@ -388,12 +411,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if plan.checkpoint.draft_bytes == 0:
             raise ValueError("DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint")
         from huggingface_hub import snapshot_download
-        from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
-        from .draft_config import REPOSITORY, REVISION
+        if plan.parameters.solospec:
+            plan.parameters.validate_solospec(plan.checkpoint)
+            source = solospec_config
+            patterns = ["manifest.json", *source.FILES]
+        else:
+            from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+            from . import draft_config as source
 
+            patterns = SINGLE_FILE_DRAFT_ALLOW_PATTERNS
         draft_snapshot = Path(snapshot_download(
-            REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
-            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            source.REPOSITORY, revision=source.REVISION, cache_dir=plan.hub_cache, allow_patterns=patterns,
         ))
     selection = plan.benchmark_selection
     kwargs = common_preparation_kwargs(
@@ -557,12 +585,19 @@ RECIPE = Recipe(
             packed_verification=True,
             graph_budget=64,
             method="dflash2",
-            supported_methods=("dflash2",),
+            supported_methods=("dflash2", "solospec"),
         ),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),
+    speculative_methods=MappingProxyType({
+        "solospec": SpeculativeMethod(
+            # One target continuation with fifteen extra BF16 convolution columns, no draft KV rings.
+            ranks=MappingProxyType({1: RankCosts(158_148_864 + 48 * 10240 * 15 * 2, 4_194_304, 4 << 30)}),
+            draft_bytes=solospec_config.WEIGHT_BYTES, label="SoloSpec", mixed_prefill=False,
+        ),
+    }),
     verification_rows=0,
     benchmark_world_sizes=(1,),
     speculation_study=True,

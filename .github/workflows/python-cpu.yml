@@ -334,7 +334,9 @@ jobs:
             tests/recipes/test_qwen38_dense_dflash.py \
             tests/recipes/test_qwen38_dense_variants.py \
             tests/recipes/test_qwen38_dense_vision.py \
-            tests/recipes/test_qwen38_dense_weights.py
+            tests/recipes/test_qwen38_dense_weights.py \
+            tests/recipes/test_qwen38_dense_solospec.py \
+            tests/recipes/test_qwen38_dense_solospec_replay.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"
 

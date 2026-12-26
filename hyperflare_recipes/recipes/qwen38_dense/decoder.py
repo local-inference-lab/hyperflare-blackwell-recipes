@@ -5,7 +5,7 @@
 """Canonical Qwen dense layers with prepared projections and persistent GPU caches."""
 
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -203,11 +203,14 @@ def module_copy(module):
 
 
 class RecurrentAttention(torch.nn.Module):
-    def __init__(self, operation):
+    def __init__(self, operation, *, draft=None, history=None):
         super().__init__()
         self.operation = operation
+        self.draft, self.history = draft, history
 
     def forward(self, hidden_states, records=None, *, metadata, partitions=None, **kwargs):
+        if self.draft is not None:
+            metadata = self.draft.stage_convolution(self.history, metadata)
         return self.operation(hidden_states, records=records, metadata=metadata, partitions=partitions)
 
 
@@ -221,11 +224,12 @@ def _attention_query_dtype(source, metadata, mode, head_dim):
 
 class FullAttention(torch.nn.Module):
     def __init__(self, module, weights, source, metadata, pool, layer, *, mode, session, workspace, name, buffers,
-                 projection_staging=None, cache_only=False):
+                 projection_staging=None, cache_only=False, draft=None):
         super().__init__()
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
 
         self.canonical = module
+        self.draft = draft
         self.cache_only = bool(cache_only)
         config = weights.config
         self.heads, self.kv_heads = config.text["num_attention_heads"], config.text["num_key_value_heads"]
@@ -315,17 +319,21 @@ class FullAttention(torch.nn.Module):
             field: projection(field, proj_in, proj_out)
             for field, proj_in, proj_out in operands
         }
+        tail = {}
+        if draft is not None:
+            self.projections["o_proj"] = draft.projection(layer, self.projections["o_proj"])
+            tail = {field: key_cache.new_empty((2, *key_cache.shape[1:])) for field in ("tail_key", "tail_value")}
         self.lengths = torch.zeros_like(metadata.lengths)
         self.attention = PreparedPagedAttention(q, key_cache, value_cache, metadata.page_table,
             self.lengths, metadata.query_start_loc, attended.view(tokens, self.heads, self.dim),
             output_gate=gate if mode == "prefill" else None,
             tuning_page_count=int(pool.memory_capacity[1].item()),
-            mode=mode, width=metadata.max_query_tokens if mode == "verify" else 1,
+            mode=mode, width=metadata.max_query_tokens if mode == "verify" else 1, causal=draft is None, **tail,
             session=session, workspace=workspace, name=name + ".attention", caller_owned_placeholders=True)
         if query_dtype == torch.float8_e4m3fn and self.attention.tma is None:
             raise ValueError("FP8 Qwen prefill queries require the prepared TMA attention path")
         self.attention = self.attention.functional(session=session, cache_seqlens=None,
-                                                    page_table=None, cu_seqlens_q=None)
+                                                    page_table=None, cu_seqlens_q=None, **dict.fromkeys(tail))
         self.lengths = None
         self.output_gate = None
         if mode != "prefill":
@@ -335,7 +343,7 @@ class FullAttention(torch.nn.Module):
                      else gate.view(tokens * self.heads, self.dim))
             self.output_gate = PreparedHeadGate(values, gates, session=session, name=name + ".output_gate").functional(session=session)
 
-    def write_cache(self, hidden_states, position_embeddings, metadata, *, slots=None, lengths=None):
+    def write_cache(self, hidden_states, position_embeddings, metadata, *, slots=None, lengths=None, tail=None):
         projected = {field: self.projections[field](hidden_states) for field in self.input_projections}
         tokens, heads, kv_heads, dim = self.tokens, self.heads, self.kv_heads, self.dim
         if self.packed:
@@ -383,8 +391,8 @@ class FullAttention(torch.nn.Module):
             sine,
             slots,
             q,
-            self.key_cache,
-            self.value_cache,
+            self.key_cache if tail is None else tail[0],
+            self.value_cache if tail is None else tail[1],
             eps=self.canonical.q_norm.eps,
             zero_centered=self._qk_norm_zero_centered,
         )
@@ -396,11 +404,14 @@ class FullAttention(torch.nn.Module):
         if self.cache_only:
             self.write_cache(hidden_states, position_embeddings, metadata, slots=slots, lengths=lengths)
             return None, None
+        tail = None if self.draft is None else (
+            self.draft.tail(self.key_cache, metadata), self.draft.tail(self.value_cache, metadata))
         query, gate, lengths = self.write_cache(hidden_states, position_embeddings, metadata,
-                                                slots=slots, lengths=lengths)
+                                                slots=slots, lengths=lengths, tail=tail)
         attended = self.attention(query, output_gate=gate if self.attention.gated else None,
                                   page_table=metadata.page_table, cu_seqlens_q=metadata.query_start_loc,
-                                  cache_seqlens=lengths)
+                                  cache_seqlens=lengths,
+                                  **({} if tail is None else dict(tail_key=tail[0], tail_value=tail[1])))
         if not self.attention.gated:
             if self.output_gate is None:
                 attended.mul_(gate.reshape_as(attended).sigmoid())
@@ -416,7 +427,10 @@ class FullAttention(torch.nn.Module):
 class PreparedDecoder:
     def __init__(self, weights, scratch, metadata, pool, *, mode, vocabulary_runtime,
                  coordinator, session, name, workspace, scoring=None, records=None,
-                 vision_state=None, sample=True, partitions=None):
+                 vision_state=None, sample=True, partitions=None, draft=None):
+        if draft is not None and (mode != "verify" or records is None or metadata.starts.numel() != 1):
+            raise ValueError("SoloSpec drafts require single-request correction records")
+        self.draft = draft
         if not sample and (mode != "prefill" or scoring is not None):
             raise ValueError("non-sampling decoders require unscored prefill mode")
         if mode == "extend" and partitions is None:
@@ -494,19 +508,24 @@ class PreparedDecoder:
                 projections = {field: weights.projections[prefix + "linear_attn." + field]
                                for field in (*inputs, "out_proj")}
                 gdn_mode = "decode" if mode == "verify" else ("prefill" if mode == "extend" else mode)
-                layer.linear_attn = RecurrentAttention(PreparedGDN(original.linear_attn, projections, source,
-                    scratch.gdn, pool.recurrent(index), self.delta,
+                state = pool.recurrent(index)
+                gdn = PreparedGDN(original.linear_attn, projections, source,
+                    scratch.gdn, state if draft is None else replace(state, convolution=draft.convolution), self.delta,
                     mode=gdn_mode, session=session,
                     records=records[index] if mode == "verify" else None,
                     partitions=partitions,
                     name=name + "." + prefix + "gdn", workspace=workspace, projection_workspace=workspace,
                     projection_staging=scratch.quantized,
-                    gdn_buffers=None).functional(session=session, dynamic_metadata=True))
+                    gdn_buffers=None).functional(session=session, dynamic_metadata=True)
+                if draft is not None:
+                    gdn.projections["out_proj"] = draft.projection(index, gdn.projections["out_proj"])
+                layer.linear_attn = RecurrentAttention(gdn, draft=draft,
+                    history=None if draft is None else state.convolution)
             else:
                 layer.self_attn = FullAttention(original.self_attn, weights, source, metadata, pool, index,
                     mode=mode, session=session, workspace=workspace, name=name + "." + prefix + "attention",
                     buffers=attention_buffers, projection_staging=scratch.quantized,
-                    cache_only=is_cache_only)
+                    cache_only=is_cache_only, draft=draft)
             if is_cache_only:
                 self.layers.append(ResidualNormalizedLayer(layer, cache_only=True))
                 continue
@@ -572,6 +591,7 @@ class PreparedDecoder:
         if mode == "verify":
             self.record_layers = records.layers
             self.record_rows, self.record_width = records.delta.shape[1], records.delta.shape[3]
+        if mode == "verify" and draft is None:
             counts = torch.zeros(metadata.starts.numel(), dtype=torch.int32, device=source.device)
             states = {i: pool.region(f"layer{i}.recurrent") for i in records.layers}
             self.replay = PreparedGDNCommit(pool.backing, states, records, self.delta, counts,
@@ -606,6 +626,8 @@ class PreparedDecoder:
         )
 
     def commit(self, counts, records, metadata=None):
+        if self.replay is None:
+            raise RuntimeError("dense decoder commit requires causal verification state")
         if metadata is None:
             raise ValueError("dense decoder commit requires metadata")
         counts = counts.to(torch.int32)
@@ -623,8 +645,11 @@ class PreparedDecoder:
         m, d = metadata, self._delta_metadata(metadata)
         position_embeddings = rotary_embeddings(rotary_positions(m), self.inverse_frequency,
             self.rope_axes, self.position_axes)
-        page = m.token_page_table.gather(1, (m.positions.clamp(min=0) // PAGE_TOKENS)[:, None]).squeeze(1)
-        slots = torch.where(m.positions >= 0, page.long() * PAGE_TOKENS + m.positions % PAGE_TOKENS, -1)
+        if self.draft is None:
+            page = m.token_page_table.gather(1, (m.positions.clamp(min=0) // PAGE_TOKENS)[:, None]).squeeze(1)
+            slots = torch.where(m.positions >= 0, page.long() * PAGE_TOKENS + m.positions % PAGE_TOKENS, -1)
+        else:
+            slots = self.draft.slots(m)
         lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).to(m.lengths.dtype)
         hidden = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
         if self.vision_state is not None:

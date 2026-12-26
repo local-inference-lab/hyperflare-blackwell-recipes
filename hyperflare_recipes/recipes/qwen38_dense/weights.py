@@ -58,13 +58,21 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, progress=None, mtp=False, draft_snapshot=None,
-             online_mxfp8=False, draft_head_quantization=None, vision=False):
+             online_mxfp8=False, draft_head_quantization=None, vision=False, solospec=False):
         from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
 
         config = ModelConfig.load(manifest.snapshot, vision=vision)
         if draft_head_quantization is not None and "lm_head" in config.quantization:
             raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
-        if mtp:
+        if solospec:
+            from .config import MODEL_ID, REVISION
+            from .solospec_config import MANIFEST_SHA256, SoloSpecConfig
+
+            if not mtp or online_mxfp8 or draft_head_quantization or vision:
+                raise ValueError("SoloSpec requires the pinned text-only NVFP4 target snapshot without conversion")
+            config = replace(config, draft=SoloSpecConfig.load(draft_snapshot, target_repository=MODEL_ID,
+                             target_revision=REVISION, manifest_sha256=MANIFEST_SHA256))
+        elif mtp:
             from .draft_config import load as load_draft_config
             config = replace(config, draft=load_draft_config(draft_snapshot, config))
         tree = canonical_tree(Qwen3_5TextModel, Qwen3_5TextConfig.from_dict(config.text))
@@ -208,7 +216,11 @@ class ModelWeights:
                 vision_weights = VisionWeights.load(module, loader)
         draft = None
         draft_head = None
-        if mtp:
+        if solospec:
+            from .solospec_weights import SoloSpecWeights
+
+            draft = SoloSpecWeights.load(draft_snapshot, config, tree.embed_tokens.weight)
+        elif mtp:
             from hyperflare_recipes.components.dflash2_weights import DraftWeights
             draft = DraftWeights.load(draft_snapshot, config.draft, device, TensorParallelShard(0, 1),
                                       progress=progress, online_mxfp8=online_mxfp8)

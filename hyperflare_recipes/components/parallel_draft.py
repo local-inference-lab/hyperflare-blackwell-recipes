@@ -496,7 +496,7 @@ class PreparedParallelDraftRound:
         )
         self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
         self.supports_early_engram_publish = _decoder_accepts_prepublished_raw_history(self.decoder)
-        self.context = None if proposal_only else forwards.context(
+        self.context = None if proposal_only or forwards.context is None else forwards.context(
             o.weights,
             self.decoder.auxiliary,
             self.metadata,

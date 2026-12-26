@@ -518,6 +518,13 @@
     CPU lowered-storage DAG tests cover all fork/join paths; remove this entry
     once live compiled GPU/TP CUDA-graph replay is confirmed on hardware.
 
+[ ] Compare Qwen3.8 27B SoloSpec with autoregressive and DFlash2 exported-core
+    serving under matched prompts and cache budgets, including acceptance,
+    latency, and throughput. CPU replay, SM120 synthetic full-round replay,
+    upstream scorer parity on the pinned checkpoint, and SM120 full-checkpoint
+    export/native serving are qualified. Close when the serving comparisons
+    pass.
+
 [ ] Qualify Qwen3.8 27B QAD (`qwen3.8-27b-qad`) image input. The checkpoint
     shares the `qwen38_dense` recipe and defaults to four image slots, but only
     `qwen3.8-27b` (`nvidia/Qwen3.8-27B-NVFP4`) has been exported and served with

@@ -226,6 +226,14 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   opt-in `--packed-prefill` (with or without DFlash2), and opt-in width-1
   `--mixed-prefill` (text or vision; requires `--no-mtp` because DFlash2 needs
   separate prefill and verification graphs).
+- **Opt-in SoloSpec:** `--speculative-method solospec --max-concurrency 1
+  --language-model-only` on the pinned `qwen3.8-27b` target selects two-pass
+  self-drafting through the frozen target decoder, rank-128 output-projection
+  adapters, and a LiteTree scorer. Qualification covers CPU planning/numerical
+  replay, SM120 synthetic full-round capture/replay at widths 8 and 16, upstream
+  scorer parity on the pinned checkpoint, and full-checkpoint `ignition export`
+  with native `flare run` serving on SM120. Autoregressive and DFlash2 serving
+  comparisons remain open in [docs/TODO.txt](../TODO.txt).
 - **Vision & 32 GiB GPU budgeting:** Captures 256/1,024/4,096/16,384-patch
   graphs into `160 MiB`/slot BF16 feature buffers (image token `248056`, video
   token `248057`; 3-axis `[11, 11, 10]` interleaved mRoPE offsets stored in
