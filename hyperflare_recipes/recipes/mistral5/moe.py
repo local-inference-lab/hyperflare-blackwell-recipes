@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+from b12x.decode import Mistral5CompactMoEWeights
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -24,6 +25,7 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import MoEConfig
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch
+from .persistent_routed import PreparedMistral5CompactPrefillExperts
 from .weights import LatentMoEWeights
 
 _INT64_MIN = tl.constexpr(-(2**63))
@@ -541,9 +543,11 @@ class PreparedLatentMoE:
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
             raise ValueError("PreparedLatentMoE requires matching BF16 shortcut and FFN sources")
         is_offloaded = bool(getattr(weights.experts, "_is_offloaded_layer_scales", False))
-        if not is_offloaded and not hasattr(weights.experts, "plan"):
+        is_compact = isinstance(weights.experts, Mistral5CompactMoEWeights)
+        if not is_offloaded and not is_compact and not hasattr(weights.experts, "plan"):
             raise TypeError(
-                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True) or OffloadedLayerScales"
+                "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True), "
+                "Mistral5CompactMoEWeights, or OffloadedLayerScales"
             )
 
         self.weights = weights
@@ -605,18 +609,32 @@ class PreparedLatentMoE:
             if is_offloaded
             else {}
         )
-        self.experts = PreparedRoutedExperts(
-            scratch.latent,
-            weights.experts,
-            scratch.routes.ids,
-            scratch.routes.weights,
-            scratch.expert_out,
-            session=session,
-            name=f"{name}.experts",
-            workspace=routed_workspace,
-            reserve_sms=reserve_sms,
-            **tiered_kwargs,
-        )
+        if is_compact:
+            self.experts = PreparedMistral5CompactPrefillExperts(
+                scratch.latent,
+                weights.experts,
+                scratch.routes.ids,
+                scratch.routes.weights,
+                scratch.expert_out,
+                session=session,
+                name=f"{name}.experts",
+                workspace=routed_workspace,
+                clamp_scale=clamp_scale,
+                reserve_sms=reserve_sms,
+            )
+        else:
+            self.experts = PreparedRoutedExperts(
+                scratch.latent,
+                weights.experts,
+                scratch.routes.ids,
+                scratch.routes.weights,
+                scratch.expert_out,
+                session=session,
+                name=f"{name}.experts",
+                workspace=routed_workspace,
+                reserve_sms=reserve_sms,
+                **tiered_kwargs,
+            )
         self._is_tiered_experts = bool(getattr(self.experts, "_is_tiered_routed_experts", False))
         self.routed_all_reduce = (
             PreparedAllReduce(

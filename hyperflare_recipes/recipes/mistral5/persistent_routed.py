@@ -19,8 +19,13 @@ from b12x.decode import (
     M5_ACTIVE_POSITIONS_I64,
     M5_ACTIVE_VALID_TOKENS_I32,
     M5_ACTIVE_VALID_TOKENS_I64,
+    Mistral5CompactMoEWeights,
     compile_mistral5_routed_local_decode,
+    compile_mistral5_sparse_prefill_experts,
+    compile_mistral5_sparse_routed_local_decode,
     compute_mistral5_routed_scratch_layout,
+    compute_mistral5_sparse_prefill_scratch_layout,
+    compute_mistral5_sparse_routed_scratch_layout,
     is_supported as _b12x_decode_is_supported,
 )
 from b12x.preparation import (
@@ -42,14 +47,18 @@ from ignition.preparation.tuning import declare, register_finalizer
 from .persistent_gdp import allocate_m5_persistent_sync, m5_compile_tokens_bucket
 
 __all__ = [
+    "M5_COMPACT_PREFILL_TUNING",
     "M5_ROUTED_LOCAL_TUNING",
     "Mistral5RoutedLocalSpec",
+    "PreparedMistral5CompactPrefillExperts",
     "PreparedMistral5RoutedLocal",
     "inspect_mistral5_routed_local",
 ]
 
 _OWNERS: weakref.WeakValueDictionary[int, "PreparedMistral5RoutedLocal"] = weakref.WeakValueDictionary()
 _HANDLES = itertools.count(1)
+_PREFILL_OWNERS: weakref.WeakValueDictionary[int, "PreparedMistral5CompactPrefillExperts"] = weakref.WeakValueDictionary()
+_PREFILL_HANDLES = itertools.count(1)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -67,6 +76,7 @@ class Mistral5RoutedLocalQuery:
     bias_in_logit_space: bool
     ascending_tie_break: bool
     active_mode: int
+    compact_w2_format: str = ""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,7 +114,7 @@ def _validate_c(q, c, _dev=None) -> None:
 
 M5_ROUTED_LOCAL_TUNING = TuningContract(
     component_id="decode.mistral5_routed_local",
-    query_schema_version=1,
+    query_schema_version=4,
     config_schema_version=1,
     query_fields=frozenset(f.name for f in fields(Mistral5RoutedLocalQuery)),
     config_fields=frozenset(f.name for f in fields(Mistral5RoutedLocalConfig)),
@@ -138,6 +148,11 @@ class Mistral5RoutedLocalSpec:
     active_mode: int
     routed_scale: float
     clamp_scale: float
+    compact_w2_format: str | None = None
+    w1_csf_codes_off: int = 0
+    w1_csf_pb_off: int = 0
+    w1_csf_off_off: int = 0
+    w1_csf_rec_off: int = 0
 
 
 def _check_m5_inline_csf(
@@ -247,6 +262,78 @@ def inspect_mistral5_routed_local(
             and tuple(biases.shape) == (experts_n,)
         ):
             return None
+
+    if isinstance(experts_obj, Mistral5CompactMoEWeights):
+        if (
+            int(experts_obj.experts) != experts_n
+            or experts_n > 512
+            or int(experts_obj.latent_dim) != latent_dim
+            or int(experts_obj.inter_local) <= 0
+            or int(experts_obj.inter_local) > 4096
+            or int(experts_obj.inter_local) % 128 != 0
+        ):
+            return None
+        compact_tensors = (
+            experts_obj.w1_rp,
+            experts_obj.w1_csf_storage,
+            experts_obj.expert_n128_off,
+            experts_obj.expert_k_live,
+            experts_obj.expert_k_off,
+            experts_obj.w2_t,
+            experts_obj.w2_s_row,
+            experts_obj.alpha1,
+            experts_obj.alpha2,
+        )
+        if not all(isinstance(t, torch.Tensor) and t.is_cuda and t.device == dev for t in compact_tensors):
+            return None
+        top_k = int(moe_config.num_experts_per_tok)
+        if top_k <= 0 or top_k > experts_n:
+            return None
+        try:
+            if int(get_active_sm_count(dev)) <= 0:
+                return None
+        except Exception:
+            return None
+        compile_m = m5_compile_tokens_bucket(tokens)
+        spec = Mistral5RoutedLocalSpec(
+            device=dev,
+            hidden_size=hidden_size,
+            latent_dim=latent_dim,
+            inter_local=int(experts_obj.inter_local),
+            experts=experts_n,
+            top_k=top_k,
+            tokens=tokens,
+            compile_max_tokens=compile_m,
+            weight_pack=str(experts_obj.weight_pack),
+            csf_inline=True,
+            has_bias=biases is not None,
+            bias_is_bf16=(biases is not None and biases.dtype == torch.bfloat16),
+            bias_in_logit_space=bool(bias_in_logit_space),
+            ascending_tie_break=bool(ascending_tie_break),
+            active_mode=int(active_mode),
+            routed_scale=float(moe_config.routed_scale),
+            clamp_scale=float(clamp_scale),
+            compact_w2_format=str(experts_obj.w2_format),
+            w1_csf_codes_off=int(experts_obj.w1_csf_codes_off),
+            w1_csf_pb_off=int(experts_obj.w1_csf_pb_off),
+            w1_csf_off_off=int(experts_obj.w1_csf_off_off),
+            w1_csf_rec_off=int(experts_obj.w1_csf_rec_off),
+        )
+        tensors = {
+            "gate_w": gate_w,
+            "router_biases": biases,
+            "down_w": down_w,
+            "w1_rp": experts_obj.w1_rp,
+            "w1_sfb": experts_obj.w1_csf_storage,
+            "alpha1": experts_obj.alpha1,
+            "expert_n128_off": experts_obj.expert_n128_off,
+            "expert_k_live": experts_obj.expert_k_live,
+            "expert_k_off": experts_obj.expert_k_off,
+            "w2_rp": experts_obj.w2_t,
+            "w2_sfb": experts_obj.w2_s_row,
+            "alpha2": experts_obj.alpha2,
+        }
+        return (spec, tensors)
 
     ei = getattr(experts_obj, "_impl", None)
     if ei is None:
@@ -405,6 +492,10 @@ class PreparedMistral5RoutedLocal:
         self.w2_rp = tensors["w2_rp"]
         self.w2_sfb = tensors["w2_sfb"]
         self.alpha2 = tensors["alpha2"]
+        self.expert_n128_off = tensors.get("expert_n128_off")
+        self.expert_k_live = tensors.get("expert_k_live")
+        self.expert_k_off = tensors.get("expert_k_off")
+        self._is_compact = spec.compact_w2_format is not None
         for t in tensors.values():
             if isinstance(t, torch.Tensor):
                 record_numeric_tensor(t)
@@ -412,13 +503,22 @@ class PreparedMistral5RoutedLocal:
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 
-        self.layout = compute_mistral5_routed_scratch_layout(
-            max_tokens=spec.compile_max_tokens,
-            latent_dim=spec.latent_dim,
-            inter_local=spec.inter_local,
-            experts=spec.experts,
-            top_k=spec.top_k,
-        )
+        if self._is_compact:
+            self.layout = compute_mistral5_sparse_routed_scratch_layout(
+                max_tokens=spec.compile_max_tokens,
+                latent_dim=spec.latent_dim,
+                inter_local=spec.inter_local,
+                experts=spec.experts,
+                top_k=spec.top_k,
+            )
+        else:
+            self.layout = compute_mistral5_routed_scratch_layout(
+                max_tokens=spec.compile_max_tokens,
+                latent_dim=spec.latent_dim,
+                inter_local=spec.inter_local,
+                experts=spec.experts,
+                top_k=spec.top_k,
+            )
         self.scratch = allocate_m5_persistent_sync(
             "m5_routed_local", self.layout.sync_bytes, self.device, local_pool=local_sync_pool
         )
@@ -439,11 +539,12 @@ class PreparedMistral5RoutedLocal:
             bias_in_logit_space=spec.bias_in_logit_space,
             ascending_tie_break=spec.ascending_tie_break,
             active_mode=spec.active_mode,
+            compact_w2_format=spec.compact_w2_format or "",
         )
         fixed_cfg = Mistral5RoutedLocalConfig(use_pdl=True)
 
         def _compile_kwargs(cfg: Mistral5RoutedLocalConfig) -> dict[str, object]:
-            return dict(
+            kw: dict[str, object] = dict(
                 hidden_size=spec.hidden_size,
                 latent_dim=spec.latent_dim,
                 inter_local=spec.inter_local,
@@ -451,7 +552,6 @@ class PreparedMistral5RoutedLocal:
                 top_k=spec.top_k,
                 max_tokens=spec.compile_max_tokens,
                 weight_pack=spec.weight_pack,
-                csf_inline=spec.csf_inline,
                 has_bias=spec.has_bias,
                 bias_is_bf16=spec.bias_is_bf16,
                 bias_in_logit_space=spec.bias_in_logit_space,
@@ -459,11 +559,21 @@ class PreparedMistral5RoutedLocal:
                 active_mode=spec.active_mode,
                 use_pdl=bool(cfg.use_pdl),
             )
+            if self._is_compact:
+                kw["w2_format"] = spec.compact_w2_format
+            else:
+                kw["csf_inline"] = spec.csf_inline
+            return kw
 
         def _compile_jobs(cfg: Mistral5RoutedLocalConfig, _device) -> tuple[CompileJob, ...]:
+            target = (
+                "b12x.decode._mistral5_routed_sparse:compile_mistral5_sparse_routed_local_decode"
+                if self._is_compact
+                else "b12x.decode._mistral5_routed:compile_mistral5_routed_local_decode"
+            )
             return (
                 CompileJob.create(
-                    "b12x.decode._mistral5_routed:compile_mistral5_routed_local_decode",
+                    target,
                     CompileJob.DEVICE_ORDINAL,
                     **_compile_kwargs(cfg),
                 ),
@@ -485,7 +595,12 @@ class PreparedMistral5RoutedLocal:
 
         def _materialize(selection, device):
             cfg = fixed_cfg if selection is None else selection.config
-            runner = compile_mistral5_routed_local_decode(
+            compile_fn = (
+                compile_mistral5_sparse_routed_local_decode
+                if self._is_compact
+                else compile_mistral5_routed_local_decode
+            )
+            runner = compile_fn(
                 int(device.ordinal),
                 **_compile_kwargs(cfg),
             )
@@ -543,6 +658,33 @@ class PreparedMistral5RoutedLocal:
         ws = self.work_scratch if work_scratch is None else work_scratch
         if ws is None:
             raise RuntimeError("PreparedMistral5RoutedLocal requires finalized work_scratch (zero allocs on side stream)")
+        if self._is_compact:
+            self._runner(
+                shortcut_in=shortcut_in,
+                valid_or_pos=valid_or_pos,
+                gate_w=self.gate_w,
+                router_biases=self.router_biases,
+                down_w=self.down_w,
+                w1_rp=self.w1_rp,
+                w1_csf=self.w1_sfb,
+                w1_csf_codes_off=self.spec.w1_csf_codes_off,
+                w1_csf_pb_off=self.spec.w1_csf_pb_off,
+                w1_csf_off_off=self.spec.w1_csf_off_off,
+                w1_csf_rec_off=self.spec.w1_csf_rec_off,
+                alpha1=self.alpha1,
+                expert_n128_off=self.expert_n128_off,
+                expert_k_live=self.expert_k_live,
+                expert_k_off=self.expert_k_off,
+                w2_t=self.w2_rp,
+                w2_s_row=self.w2_sfb,
+                alpha2=self.alpha2,
+                out_latent=out_latent,
+                scratch=sc,
+                work_scratch=ws,
+                routed_scale=self.spec.routed_scale,
+                clamp_scale=self.spec.clamp_scale,
+            )
+            return
         self._runner(
             shortcut_in=shortcut_in,
             valid_or_pos=valid_or_pos,
@@ -580,3 +722,336 @@ class PreparedMistral5RoutedLocal:
             self.handle,
         )
         return out_latent
+
+
+# ---------------------------------------------------------------------------
+# Compact-Sparse Prefill Routed Experts (PreparedRoutedExperts drop-in)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class Mistral5CompactPrefillQuery:
+    latent_dim: int
+    inter_local: int
+    experts: int
+    top_k: int
+    max_tokens: int
+    w2_format: str
+    weight_pack: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class Mistral5CompactPrefillConfig:
+    enabled: bool = True
+
+
+_PREFILL_KNOBS = (Knob(name="enabled", values=(True,), binding=ParameterBinding.COMPILE),)
+
+
+def _encode_pq(q: Mistral5CompactPrefillQuery) -> dict[str, object]:
+    return {f.name: getattr(q, f.name) for f in fields(Mistral5CompactPrefillQuery)}
+
+
+def _encode_pc(c: Mistral5CompactPrefillConfig) -> dict[str, object]:
+    return {"enabled": bool(c.enabled)}
+
+
+def _decode_pc(p: FrozenMapping) -> Mistral5CompactPrefillConfig:
+    return Mistral5CompactPrefillConfig(enabled=bool(p["enabled"]))
+
+
+def _validate_pq(q, _dev=None) -> None:
+    if not isinstance(q, Mistral5CompactPrefillQuery):
+        raise TypeError("query must be Mistral5CompactPrefillQuery")
+
+
+def _validate_pc(q, c, _dev=None) -> None:
+    del q
+    if not isinstance(c, Mistral5CompactPrefillConfig):
+        raise TypeError("config must be Mistral5CompactPrefillConfig")
+
+
+M5_COMPACT_PREFILL_TUNING = TuningContract(
+    component_id="prefill.mistral5_compact_experts",
+    query_schema_version=3,
+    config_schema_version=1,
+    query_fields=frozenset(f.name for f in fields(Mistral5CompactPrefillQuery)),
+    config_fields=frozenset(f.name for f in fields(Mistral5CompactPrefillConfig)),
+    encode_query=_encode_pq,
+    encode_config=_encode_pc,
+    decode_config=_decode_pc,
+    validate_query=_validate_pq,
+    validate_config=_validate_pc,
+    default_config=lambda _q, _d=None: Mistral5CompactPrefillConfig(enabled=True),
+    knobs=_PREFILL_KNOBS,
+    parameters=lambda _q, _d=None: ParameterSpace.create(_PREFILL_KNOBS, values={"enabled": (True,)}),
+)
+
+
+@torch.library.custom_op(
+    "flare::m5_compact_prefill_experts",
+    mutates_args=("output", "work_scratch"),
+)
+def _m5_compact_prefill_experts_op(
+    latent_in: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    output: torch.Tensor,
+    work_scratch: torch.Tensor,
+    handle: int,
+) -> None:
+    owner = _PREFILL_OWNERS[int(handle)]
+    owner.run_eager(
+        latent_in=latent_in,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        output=output,
+        work_scratch=work_scratch,
+    )
+
+
+@_m5_compact_prefill_experts_op.register_fake
+def _fake_m5_compact_prefill_experts_op(
+    latent_in,
+    topk_ids,
+    topk_weights,
+    output,
+    work_scratch,
+    handle,
+):
+    pass
+
+
+class PreparedMistral5CompactPrefillExperts:
+    """Drop-in ``PreparedRoutedExperts`` replacement consuming ``Mistral5CompactMoEWeights``."""
+
+    def __init__(
+        self,
+        latent_in: torch.Tensor,
+        weights: Mistral5CompactMoEWeights,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        session,
+        name: str,
+        workspace: ScratchArena | torch.Tensor | None,
+        clamp_scale: float = 16.0,
+        reserve_sms: int = 0,
+    ) -> None:
+        del reserve_sms
+        if not isinstance(weights, Mistral5CompactMoEWeights):
+            raise TypeError(f"Expected Mistral5CompactMoEWeights, got {type(weights).__name__}")
+        if latent_in.ndim != 2 or latent_in.dtype != torch.bfloat16 or not latent_in.is_contiguous():
+            raise ValueError("PreparedMistral5CompactPrefillExperts requires contiguous 2D BF16 latent_in")
+        if output.shape != latent_in.shape or output.dtype != torch.bfloat16 or not output.is_contiguous():
+            raise ValueError("PreparedMistral5CompactPrefillExperts requires matching contiguous BF16 output")
+        if topk_ids.ndim != 2 or topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+            raise ValueError("PreparedMistral5CompactPrefillExperts requires contiguous 2D int32 topk_ids")
+        if topk_weights.shape != topk_ids.shape or topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
+            raise ValueError("PreparedMistral5CompactPrefillExperts requires matching contiguous FP32 topk_weights")
+        if int(weights.experts) <= 0 or int(weights.experts) > 512:
+            raise ValueError(f"PreparedMistral5CompactPrefillExperts requires 1 <= experts <= 512, got {weights.experts}")
+        if int(weights.inter_local) <= 0 or int(weights.inter_local) > 4096 or int(weights.inter_local) % 128 != 0:
+            raise ValueError(f"Unsupported inter_local={weights.inter_local} (requires <=4096 and %128==0)")
+        self.device = latent_in.device
+        self.tokens = int(latent_in.shape[0])
+        self.latent_dim = int(weights.latent_dim)
+        self.inter_local = int(weights.inter_local)
+        self.experts = int(weights.experts)
+        self.top_k = int(topk_ids.shape[1])
+        self.clamp_scale = float(clamp_scale)
+        self.weights = weights
+        self._is_tiered_routed_experts = False
+        self.is_tiled_prefill = False
+
+        self._bound_latent: torch.Tensor | None = latent_in
+        self._bound_ids: torch.Tensor | None = topk_ids
+        self._bound_weights: torch.Tensor | None = topk_weights
+        self._bound_output: torch.Tensor | None = output
+        self._output_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
+
+        for t in (
+            weights.w1_rp,
+            weights.w1_csf_storage,
+            weights.expert_n128_off,
+            weights.expert_k_live,
+            weights.expert_k_off,
+            weights.w2_t,
+            weights.w2_s_row,
+            weights.alpha1,
+            weights.alpha2,
+        ):
+            record_numeric_tensor(t)
+
+        self.handle = next(_PREFILL_HANDLES)
+        _PREFILL_OWNERS[self.handle] = self
+
+        self.layout = compute_mistral5_sparse_prefill_scratch_layout(
+            max_tokens=self.tokens,
+            latent_dim=self.latent_dim,
+            inter_local=self.inter_local,
+            experts=self.experts,
+            top_k=self.top_k,
+        )
+        self.work_scratch: torch.Tensor | None = None
+        self._runner = None
+
+        query = Mistral5CompactPrefillQuery(
+            latent_dim=self.latent_dim,
+            inter_local=self.inter_local,
+            experts=self.experts,
+            top_k=self.top_k,
+            max_tokens=self.tokens,
+            w2_format=str(weights.w2_format),
+            weight_pack=str(weights.weight_pack),
+        )
+        fixed_cfg = Mistral5CompactPrefillConfig(enabled=True)
+
+        compile_kw = dict(
+            latent_dim=self.latent_dim,
+            inter_local=self.inter_local,
+            experts=self.experts,
+            top_k=self.top_k,
+            max_tokens=self.tokens,
+            w2_format=str(weights.w2_format),
+            weight_pack=str(weights.weight_pack),
+        )
+
+        def _compile_jobs(_cfg: Mistral5CompactPrefillConfig, _device) -> tuple[CompileJob, ...]:
+            return (
+                CompileJob.create(
+                    "b12x.decode._mistral5_prefill_sparse:compile_mistral5_sparse_prefill_experts",
+                    CompileJob.DEVICE_ORDINAL,
+                    **compile_kw,
+                ),
+            )
+
+        work_spec = scratch_buffer_spec(
+            "m5_compact_prefill_work",
+            nbytes=self.layout.work_bytes,
+            device=self.device,
+            alignment=256,
+        )
+
+        def _memory_requirements(_cfg: Mistral5CompactPrefillConfig, _device) -> MemoryRequirements:
+            return MemoryRequirements(scratch=(work_spec,), persistent=())
+
+        def _materialize(_selection, device):
+            runner = compile_mistral5_sparse_prefill_experts(int(device.ordinal), **compile_kw)
+            load_programs(runner)
+            return runner
+
+        self.plan = Plan(
+            contract=M5_COMPACT_PREFILL_TUNING,
+            query=query,
+            invocation=FrozenMapping({"max_tokens": self.tokens}),
+            _compile_jobs=_compile_jobs,
+            _memory_requirements=_memory_requirements,
+            _materialize=_materialize,
+            override=fixed_cfg,
+            _device=self.device,
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda _state: PreparedCall(run=lambda: None, owners=()),
+                ),
+            ),
+        )
+
+        def _finalize():
+            prepared = self.plan.prepared
+            if prepared is None or prepared.state is None:
+                from b12x.preparation.types import require_prepared
+
+                self._runner = require_prepared(self.plan, "prefill.mistral5_compact_experts", self.device)
+            else:
+                self._runner = prepared.state
+            specs = self.plan.scratch_specs()
+            if specs and isinstance(workspace, ScratchArena):
+                self.work_scratch = planned_scratch(specs, workspace)
+            elif isinstance(workspace, torch.Tensor) and workspace.numel() * workspace.element_size() >= self.layout.work_bytes:
+                self.work_scratch = workspace.view(torch.uint8)[: self.layout.work_bytes]
+            else:
+                self.work_scratch = torch.empty((self.layout.work_bytes,), dtype=torch.uint8, device=self.device)
+
+        register_finalizer(session, _finalize, workspace=workspace if isinstance(workspace, ScratchArena) else None)
+
+    def functional(self, *, session) -> "PreparedMistral5CompactPrefillExperts":
+        del session
+        if self._bound_output is not None:
+            self._output_layout = (
+                tuple(self._bound_output.shape),
+                tuple(self._bound_output.stride()),
+                self._bound_output.dtype,
+            )
+            self._bound_latent = None
+            self._bound_ids = None
+            self._bound_weights = None
+            self._bound_output = None
+        return self
+
+    def run_eager(
+        self,
+        *,
+        latent_in: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor,
+        work_scratch: torch.Tensor | None = None,
+    ) -> None:
+        if self._runner is None:
+            raise RuntimeError("PreparedMistral5CompactPrefillExperts invoked before session finalization")
+        ws = self.work_scratch if work_scratch is None else work_scratch
+        if ws is None:
+            raise RuntimeError("PreparedMistral5CompactPrefillExperts requires finalized work_scratch")
+        w = self.weights
+        self._runner(
+            latent_bf16=latent_in,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w1_rp=w.w1_rp,
+            w1_csf=w.w1_csf_storage,
+            w1_csf_codes_off=w.w1_csf_codes_off,
+            w1_csf_pb_off=w.w1_csf_pb_off,
+            w1_csf_off_off=w.w1_csf_off_off,
+            w1_csf_rec_off=w.w1_csf_rec_off,
+            alpha1=w.alpha1,
+            expert_n128_off=w.expert_n128_off,
+            expert_k_live=w.expert_k_live,
+            expert_k_off=w.expert_k_off,
+            w2_t=w.w2_t,
+            w2_s_row=w.w2_s_row,
+            alpha2=w.alpha2,
+            out_latent=output,
+            work_scratch=ws,
+            clamp_scale=self.clamp_scale,
+        )
+
+    def __call__(
+        self,
+        latent_in: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_weights: torch.Tensor | None = None,
+        *,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.work_scratch is None:
+            raise RuntimeError("PreparedMistral5CompactPrefillExperts requires session finalization")
+        lat = self._bound_latent if latent_in is None else latent_in
+        ids = self._bound_ids if topk_ids is None else topk_ids
+        wts = self._bound_weights if topk_weights is None else topk_weights
+        assert lat is not None and ids is not None and wts is not None
+        out = output
+        if out is None:
+            if self._bound_output is not None:
+                out = self._bound_output
+            else:
+                assert self._output_layout is not None
+                shape, stride, dtype = self._output_layout
+                out = torch.empty_strided(shape, stride, dtype=dtype, device=self.device)
+        _m5_compact_prefill_experts_op(lat, ids, wts, out, self.work_scratch, self.handle)
+        return out

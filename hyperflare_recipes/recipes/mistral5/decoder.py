@@ -88,6 +88,7 @@ def _split_single_seq_gdp_meta_kernel(
     src_ns_ptr,
     src_nt_ptr,
     src_aw_ptr,
+    src_pos0_ptr,
     m0_qsl_ptr,
     m0_slot_ptr,
     m0_fresh_u8_ptr,
@@ -97,6 +98,8 @@ def _split_single_seq_gdp_meta_kernel(
     m0_ns_ptr,
     m0_nt_ptr,
     m0_aw_ptr,
+    m0_s_sp_ptr,
+    m0_e_sp_ptr,
     m1_qsl_ptr,
     m1_slot_ptr,
     m1_fresh_u8_ptr,
@@ -106,10 +109,15 @@ def _split_single_seq_gdp_meta_kernel(
     m1_ns_ptr,
     m1_nt_ptr,
     m1_aw_ptr,
+    m1_s_sp_ptr,
+    m1_e_sp_ptr,
     HALF: tl.constexpr,
     HAS_ACTIVE_WIDTH: tl.constexpr,
+    HAS_RECON_BOUNDS: tl.constexpr,
+    SP_TOK: tl.constexpr,
+    MAX_SP: tl.constexpr,
 ):
-    """Split single-sequence GDPMetadata into two causal microbatches [0:HALF] and [HALF:2*HALF]."""
+    """Split single-sequence GDPMetadata (and optional DCP recon superpage bounds) into two causal microbatches."""
     ns = tl.load(src_ns_ptr)
     nt = tl.load(src_nt_ptr)
     slot = tl.load(src_slot_ptr)
@@ -148,6 +156,20 @@ def _split_single_seq_gdp_meta_kernel(
         src_aw = tl.load(src_aw_ptr)
         tl.store(m0_aw_ptr, tl.where(ns0 > 0, tl.maximum(src_aw - n1, 0), 0))
         tl.store(m1_aw_ptr, tl.where(ns1 > 0, src_aw, 0))
+
+    if HAS_RECON_BOUNDS:
+        start_pos = tl.maximum(tl.load(src_pos0_ptr).to(tl.int64), 0)
+        n0_i64 = n0.to(tl.int64)
+        n1_i64 = n1.to(tl.int64)
+        e0 = tl.where(ns0 > 0, tl.minimum((start_pos + n0_i64 + SP_TOK - 1) // SP_TOK, MAX_SP), 0).to(tl.int32)
+        s1 = tl.where(ns1 > 0, tl.minimum((start_pos + n0_i64) // SP_TOK, MAX_SP), 0).to(tl.int32)
+        e1 = tl.where(
+            ns1 > 0, tl.minimum((start_pos + n0_i64 + n1_i64 + SP_TOK - 1) // SP_TOK, MAX_SP), 0
+        ).to(tl.int32)
+        tl.store(m0_s_sp_ptr, tl.zeros([], dtype=tl.int32))
+        tl.store(m0_e_sp_ptr, e0)
+        tl.store(m1_s_sp_ptr, s1)
+        tl.store(m1_e_sp_ptr, e1)
 
 
 class _OverlaySlabPool:
@@ -249,6 +271,7 @@ class Mistral5Metadata:
         checkpoint_export: bool = False,
         use_active_width: bool = False,
         use_local_positions: bool = False,
+        use_recon_bounds: bool = False,
         logit_rows: int | None = None,
         steering: bool = False,
     ) -> Mistral5Metadata:
@@ -268,6 +291,7 @@ class Mistral5Metadata:
                 token_page_table=token_page_table,
                 use_active_width=use_active_width,
                 use_local_positions=use_local_positions,
+                use_recon_bounds=use_recon_bounds,
             ),
             logit_row_indices=(
                 torch.zeros((logit_rows,), dtype=torch.int64, device=device) if logit_rows is not None else None
@@ -298,6 +322,7 @@ class Mistral5Metadata:
         checkpoint_slot: int | None = None,
         checkpoint_offset: int | None = None,
         shards: ContextShards | None = None,
+        use_dcp_recon: bool = False,
         steering_scale: float = 0.0,
     ) -> int:
         """Populate metadata buffers for one live sequence at ``start_pos``."""
@@ -367,6 +392,17 @@ class Mistral5Metadata:
                 self.sparse_mqa.local_positions[:count].copy_(positions)
             if self.sparse_mqa.active_width is not None:
                 self.sparse_mqa.active_width[0] = total_len
+        elif use_dcp_recon:
+            self.sparse_mqa.slots[:count].copy_(shards.token_slots(positions, self.sparse_mqa.page_table[:1]))
+            self.sparse_mqa.cache_lengths[:count].copy_((positions + 1).to(torch.int32))
+            if self.sparse_mqa.local_positions is not None:
+                self.sparse_mqa.local_positions[:count].copy_(positions)
+            if self.sparse_mqa.active_width is not None:
+                self.sparse_mqa.active_width[0] = total_len
+            if self.sparse_mqa.recon_start_sp is not None:
+                self.sparse_mqa.recon_start_sp[0] = 0
+            if self.sparse_mqa.recon_end_sp is not None:
+                self.sparse_mqa.recon_end_sp[0] = needed_pages
         else:
             self.sparse_mqa.slots[:count].copy_(shards.token_slots(positions, self.sparse_mqa.page_table[:1]))
             local_lens = shards.local_tokens(positions + 1).to(torch.int32)
@@ -417,6 +453,7 @@ class DecoderScratch:
         full_logit_rows: int | None = None,
         compute_logits: bool = True,
         context_parallel: bool = False,
+        dcp_world: int | None = None,
         remote: bool = False,
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
@@ -491,7 +528,7 @@ class DecoderScratch:
         probe.reset(0)
         SparseMQAScratch.allocate(
             tokens, config, device, world_size=world_size, has_indexer=True,
-            context_parallel=context_parallel, remote=remote, buffers=probe,
+            context_parallel=context_parallel, dcp_world=dcp_world, remote=remote, buffers=probe,
             dedicated_selected_positions=dedicated_selected_positions,
         )
         probe.reset(0)
@@ -508,7 +545,7 @@ class DecoderScratch:
         pool.reset(0)
         sparse_mqa = SparseMQAScratch.allocate(
             tokens, config, device, world_size=world_size, has_indexer=True,
-            context_parallel=context_parallel, remote=remote, buffers=pool,
+            context_parallel=context_parallel, dcp_world=dcp_world, remote=remote, buffers=pool,
             dedicated_selected_positions=dedicated_selected_positions,
         )
         pool.reset(0)
@@ -976,8 +1013,15 @@ class PreparedMistral5Decoder:
                 f"Decoder runtime world_size={self.world_size} disagrees with weights shard TP={weights.shard.world_size}"
             )
         self.context = context
+        use_dcp_recon = bool(
+            context is not None
+            and context.supports_prefill_recon
+            and mode == "prefill"
+            and metadata.sparse_mqa.shared_page_table
+        )
+        self.use_dcp_recon = use_dcp_recon
         collective_sms = _collective_reserve_sms(runtime) if (self.stream_overlap and self.world_size > 1) else 0
-        if self.stream_overlap and context is not None:
+        if self.stream_overlap and context is not None and not use_dcp_recon:
             collective_sms = max(
                 collective_sms,
                 _collective_reserve_sms(context.heads),
@@ -1036,7 +1080,8 @@ class PreparedMistral5Decoder:
                 world_size=self.world_size,
                 logit_rows=logit_rows,
                 compute_logits=compute_logits,
-                context_parallel=context is not None,
+                context_parallel=(context is not None and not use_dcp_recon),
+                dcp_world=1 if (context is None or use_dcp_recon) else context.shards.world,
                 remote=False if context is None else context.remote,
                 allocate_w2_mx=allocate_w2_mx,
                 gather_logits=self.gather_logits,
@@ -1184,7 +1229,7 @@ class PreparedMistral5Decoder:
             and self.stream_overlap
             and self.world_size > 1
             and _dma(runtime)
-            and context is None
+            and (context is None or use_dcp_recon)
             and (not checkpoint_export)
             and (not has_tiered_moe)
             and (not pool.include_donor_indices)
@@ -1212,6 +1257,11 @@ class PreparedMistral5Decoder:
             has_aw = metadata.sparse_mqa.active_width is not None
             m0_aw = torch.zeros((1,), dtype=torch.int32, device=self.device) if has_aw else None
             m1_aw = torch.zeros((1,), dtype=torch.int32, device=self.device) if has_aw else None
+            has_recon_bounds = use_dcp_recon
+            m0_s_sp = torch.zeros((1,), dtype=torch.int32, device=self.device) if has_recon_bounds else None
+            m0_e_sp = torch.zeros((1,), dtype=torch.int32, device=self.device) if has_recon_bounds else None
+            m1_s_sp = torch.zeros((1,), dtype=torch.int32, device=self.device) if has_recon_bounds else None
+            m1_e_sp = torch.zeros((1,), dtype=torch.int32, device=self.device) if has_recon_bounds else None
             m0_mqa = SparseMQAMetadata(
                 page_table=metadata.sparse_mqa.page_table,
                 token_page_table=metadata.sparse_mqa.token_page_table[:half],
@@ -1223,6 +1273,8 @@ class PreparedMistral5Decoder:
                 local_positions=(
                     None if metadata.sparse_mqa.local_positions is None else metadata.sparse_mqa.local_positions[:half]
                 ),
+                recon_start_sp=m0_s_sp,
+                recon_end_sp=m0_e_sp,
             )
             m1_mqa = SparseMQAMetadata(
                 page_table=metadata.sparse_mqa.page_table,
@@ -1235,6 +1287,8 @@ class PreparedMistral5Decoder:
                 local_positions=(
                     None if metadata.sparse_mqa.local_positions is None else metadata.sparse_mqa.local_positions[half:]
                 ),
+                recon_start_sp=m1_s_sp,
+                recon_end_sp=m1_e_sp,
             )
             meta_0 = Mistral5Metadata(
                 token_ids=metadata.token_ids[:half],
@@ -1253,6 +1307,10 @@ class PreparedMistral5Decoder:
             src_aw_arg = metadata.sparse_mqa.active_width if has_aw else metadata.gdp.num_tokens
             m0_aw_arg = m0_aw if m0_aw is not None else m0_gdp.num_tokens
             m1_aw_arg = m1_aw if m1_aw is not None else m1_gdp.num_tokens
+            m0_s_arg = m0_s_sp if m0_s_sp is not None else m0_gdp.num_tokens
+            m0_e_arg = m0_e_sp if m0_e_sp is not None else m0_gdp.num_tokens
+            m1_s_arg = m1_s_sp if m1_s_sp is not None else m1_gdp.num_tokens
+            m1_e_arg = m1_e_sp if m1_e_sp is not None else m1_gdp.num_tokens
             split_meta_args = (
                 metadata.gdp.state_slot_ids,
                 metadata.gdp.state_is_fresh.view(torch.uint8),
@@ -1262,6 +1320,7 @@ class PreparedMistral5Decoder:
                 metadata.gdp.num_seqs,
                 metadata.gdp.num_tokens,
                 src_aw_arg,
+                metadata.sparse_mqa.positions,
                 m0_gdp.query_start_loc,
                 m0_gdp.state_slot_ids,
                 m0_gdp.state_is_fresh.view(torch.uint8),
@@ -1271,6 +1330,8 @@ class PreparedMistral5Decoder:
                 m0_gdp.num_seqs,
                 m0_gdp.num_tokens,
                 m0_aw_arg,
+                m0_s_arg,
+                m0_e_arg,
                 m1_gdp.query_start_loc,
                 m1_gdp.state_slot_ids,
                 m1_gdp.state_is_fresh.view(torch.uint8),
@@ -1280,8 +1341,19 @@ class PreparedMistral5Decoder:
                 m1_gdp.num_seqs,
                 m1_gdp.num_tokens,
                 m1_aw_arg,
+                m1_s_arg,
+                m1_e_arg,
             )
-            split_meta_opts = dict(HALF=half, HAS_ACTIVE_WIDTH=has_aw, num_warps=1)
+            sp_tok = PAGE_TOKENS if not has_recon_bounds else (context.shards.page_tokens if context is not None else PAGE_TOKENS)
+            max_sp = int(context.recon_buffer.max_superpages) if (has_recon_bounds and context is not None and context.recon_buffer is not None) else 1
+            split_meta_opts = dict(
+                HALF=half,
+                HAS_ACTIVE_WIDTH=has_aw,
+                HAS_RECON_BOUNDS=has_recon_bounds,
+                SP_TOK=sp_tok,
+                MAX_SP=max_sp,
+                num_warps=1,
+            )
             split_meta_compiled = prepare_triton(
                 _split_single_seq_gdp_meta_kernel,
                 split_meta_args,
@@ -1410,7 +1482,7 @@ class PreparedMistral5Decoder:
                             indexer_supertile_k=indexer_supertile_k,
                             runtime=runtime,
                             coordinator=coordinator,
-                            context=None,
+                            context=context if use_dcp_recon else None,
                             stream_overlap=self.stream_overlap,
                         )
                     assert mx.all_reduce is not None

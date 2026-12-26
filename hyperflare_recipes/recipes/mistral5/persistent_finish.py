@@ -239,8 +239,8 @@ def inspect_mistral5_finish(
         return None
     if up_k_local * world_size != latent_dim:
         return None
-    # Kernel requires up_k_local divisible by 128 for M<=8 4-way K-split and 64 for MidM.
-    if up_k_local % 128 != 0:
+    # Kernel supports up_k_local divisible by 64 (4-way K-split for %128==0, 2-way for %64==0).
+    if up_k_local % 64 != 0:
         return None
 
     sh_w1 = None if sh is None else getattr(sh, "w1", None)

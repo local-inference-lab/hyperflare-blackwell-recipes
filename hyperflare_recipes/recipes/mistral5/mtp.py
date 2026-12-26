@@ -65,6 +65,7 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .config import DSAConfig, Mistral5Config, MTPConfig
 from .dcp import (
+    GROUP_TOKENS,
     SLICE_ROWS,
     ContextParallel,
     ContextShards,
@@ -86,7 +87,11 @@ from .localspark import (
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
 from .moe import _rms_norm_slice_kernel
 from .persistent_finish import PreparedMistral5Finish, inspect_mistral5_finish
-from .persistent_routed import PreparedMistral5RoutedLocal, inspect_mistral5_routed_local
+from .persistent_routed import (
+    PreparedMistral5CompactPrefillExperts,
+    PreparedMistral5RoutedLocal,
+    inspect_mistral5_routed_local,
+)
 from .pool import SparseMQACacheView
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -479,9 +484,14 @@ def _init_rollout_state_kernel(
     if WORLD > 1:
         rank = tl.load(rank_ptr).to(tl.int64)
         length = pos + 1
-        local_len = length // WORLD + ((length % WORLD) > rank).to(tl.int64)
-        local_pos = pos // WORLD
-        owned = active & ((pos % WORLD) == rank)
+        span = 16 * WORLD
+        full_c = length // span
+        rem = length - full_c * span
+        tail = tl.minimum(tl.maximum(rem - rank * 16, 0), 16)
+        local_len = full_c * 16 + tail
+        grp = pos // 16
+        local_pos = (grp // WORLD) * 16 + (pos - grp * 16)
+        owned = active & ((grp % WORLD) == rank)
     else:
         local_len = pos + 1
         local_pos = pos
@@ -561,9 +571,14 @@ def _advance_rollout_step_kernel(
         if WORLD > 1:
             rank = tl.load(rank_ptr).to(tl.int64)
             next_len = next_pos + 1
-            local_len = next_len // WORLD + ((next_len % WORLD) > rank).to(tl.int64)
-            local_pos = next_pos // WORLD
-            owned = active & ((next_pos % WORLD) == rank)
+            span = 16 * WORLD
+            full_c = next_len // span
+            rem = next_len - full_c * span
+            tail = tl.minimum(tl.maximum(rem - rank * 16, 0), 16)
+            local_len = full_c * 16 + tail
+            grp = next_pos // 16
+            local_pos = (grp // WORLD) * 16 + (next_pos - grp * 16)
+            owned = active & ((grp % WORLD) == rank)
         else:
             local_len = next_pos + 1
             local_pos = next_pos
@@ -623,8 +638,9 @@ def _pack_absorb_batch_kernel(
 
     if WORLD > 1:
         rank = tl.load(rank_ptr).to(tl.int64)
-        owned = active & ((pos % WORLD) == rank)
-        local_pos = pos // WORLD
+        grp = pos // 16
+        owned = active & ((grp % WORLD) == rank)
+        local_pos = (grp // WORLD) * 16 + (pos - grp * 16)
     else:
         owned = active
         local_pos = pos
@@ -691,8 +707,9 @@ def _pack_absorb_packed_kernel(
 
     if WORLD > 1:
         rank = tl.load(rank_ptr).to(tl.int64)
-        owned = emit & ((draft_pos % WORLD) == rank)
-        local_pos = draft_pos // WORLD
+        grp = draft_pos // 16
+        owned = emit & ((grp % WORLD) == rank)
+        local_pos = (grp // WORLD) * 16 + (draft_pos - grp * 16)
     else:
         owned = emit
         local_pos = draft_pos
@@ -916,10 +933,10 @@ class MTPMetadata:
                 valid, (pos + 1).to(torch.int32), torch.zeros(batch, dtype=torch.int32, device=dev)
             )
         else:
-            local_pos = pos.clamp(min=0) // shards.world
-            page_col = (local_pos // MTP_PAGE_SIZE).clamp(0, max_pages - 1)
+            page_col_raw = torch.div(pos.clamp(min=0), shards.page_tokens, rounding_mode="trunc")
+            page_col = page_col_raw.clamp(0, max_pages - 1)
             phys_page = pt.gather(1, page_col.unsqueeze(1)).squeeze(1).to(torch.int64)
-            valid = active & ((local_pos // MTP_PAGE_SIZE) < max_pages) & (phys_page >= 0)
+            valid = active & (page_col_raw < max_pages) & (phys_page >= 0)
             slot_mapping = shards.token_slots(torch.where(valid, pos, -1), pt)
             cache_lengths = torch.where(
                 valid,
@@ -973,7 +990,9 @@ def _ensure_clamped_relu2_experts(
     config: Mistral5Config,
 ) -> PreparedExperts | OffloadedLayerScales:
     """Ensure routed experts are prepared with Mistral 5's clamped_relu2 activation."""
-    if bool(getattr(experts, "_is_offloaded_layer_scales", False)):
+    from b12x.decode import Mistral5CompactMoEWeights
+
+    if bool(getattr(experts, "_is_offloaded_layer_scales", False)) or isinstance(experts, Mistral5CompactMoEWeights):
         return experts
     clamp_scale = float(config.squared_relu_tanh_clamp_scale)
     if isinstance(experts, RoutedMXFP4Weights):
@@ -1696,17 +1715,18 @@ class _MTPLane(_MTPCacheWriteLane):
                 self.exchange_send = None
                 self.exchange_received = None
             else:
+                dcp_q_heads = local_q_heads * context.shards.world
                 slice_cap = min(rows, SLICE_ROWS)
                 slice_counts = sorted({end - start for start, end in context.slices(rows)})
                 max_splits = max(_select_qsa_splits(c, kv_heads=1, selection_width=topk) for c in slice_counts)
                 self.splits = max_splits
                 self.partial_output = (
-                    torch.zeros((slice_cap, max_splits, total_q_heads, head_dim), dtype=torch.float32, device=device)
+                    torch.zeros((slice_cap, max_splits, dcp_q_heads, head_dim), dtype=torch.float32, device=device)
                     if max_splits > 1
                     else None
                 )
                 self.partial_lse = (
-                    torch.zeros((slice_cap, max_splits, total_q_heads), dtype=torch.float32, device=device)
+                    torch.zeros((slice_cap, max_splits, dcp_q_heads), dtype=torch.float32, device=device)
                     if max_splits > 1
                     else None
                 )
@@ -1716,14 +1736,14 @@ class _MTPLane(_MTPCacheWriteLane):
                     (slice_cap, context.shards.world * topk), dtype=torch.float32, device=device
                 )
                 self.merge_gate = torch.zeros((1,), dtype=torch.int32, device=device)
-                self.q_gathered = torch.zeros((slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device)
+                self.q_gathered = torch.zeros((slice_cap, dcp_q_heads, head_dim), dtype=torch.bfloat16, device=device)
                 self.attn_partial_out = torch.zeros(
-                    (slice_cap, total_q_heads, head_dim), dtype=torch.bfloat16, device=device
+                    (slice_cap, dcp_q_heads, head_dim), dtype=torch.bfloat16, device=device
                 )
-                self.attn_lse = torch.zeros((slice_cap, total_q_heads), dtype=torch.float32, device=device)
+                self.attn_lse = torch.zeros((slice_cap, dcp_q_heads), dtype=torch.float32, device=device)
                 self.local_query_positions = torch.full((rows,), -1, dtype=torch.int64, device=device)
                 if context.remote:
-                    width = pack_width(context.shards.world, total_q_heads, head_dim)
+                    width = pack_width(context.shards.world, dcp_q_heads, head_dim)
                     self.exchange_send = torch.zeros((slice_cap, width), dtype=torch.bfloat16, device=device)
                     self.exchange_received = torch.zeros(
                         (slice_cap, context.shards.world * width), dtype=torch.bfloat16, device=device
@@ -1827,7 +1847,10 @@ class _MTPLane(_MTPCacheWriteLane):
             workspace=workspace,
             activation_mode=activation_mode,
         )
+        from b12x.decode import Mistral5CompactMoEWeights
+
         is_offloaded_experts = bool(getattr(prepared_experts, "_is_offloaded_layer_scales", False))
+        is_compact_experts = isinstance(prepared_experts, Mistral5CompactMoEWeights)
         self.tiered_local_ids = (
             torch.zeros((rows, moe_cfg.num_experts_per_tok), dtype=torch.int32, device=device)
             if is_offloaded_experts
@@ -1843,17 +1866,19 @@ class _MTPLane(_MTPCacheWriteLane):
             if is_offloaded_experts
             else {}
         )
-        self.routed_experts = PreparedRoutedExperts(
-            self.latent_in,
-            prepared_experts,
-            self.topk_ids,
-            self.topk_weights,
-            self.local_routed_latent,
-            session=session,
-            name=f"{name}.routed_experts",
-            workspace=workspace,
-            **tiered_kwargs,
-        )
+        self.routed_experts = None
+        if not is_compact_experts:
+            self.routed_experts = PreparedRoutedExperts(
+                self.latent_in,
+                prepared_experts,
+                self.topk_ids,
+                self.topk_weights,
+                self.local_routed_latent,
+                session=session,
+                name=f"{name}.routed_experts",
+                workspace=workspace,
+                **tiered_kwargs,
+            )
         self._is_tiered_experts = bool(getattr(self.routed_experts, "_is_tiered_routed_experts", False))
         self.tiered_prefill_acc = (
             torch.zeros((rows, moe_cfg.expert_latent_dim), dtype=torch.float32, device=device)
@@ -1969,6 +1994,18 @@ class _MTPLane(_MTPCacheWriteLane):
                         device,
                         low_priority=True,
                     )
+        if is_compact_experts and (self._persistent_routed is None or self._persistent_finish is None):
+            self.routed_experts = PreparedMistral5CompactPrefillExperts(
+                self.latent_in,
+                prepared_experts,
+                self.topk_ids,
+                self.topk_weights,
+                self.local_routed_latent,
+                session=session,
+                name=f"{name}.routed_experts",
+                workspace=workspace,
+                clamp_scale=config.squared_relu_tanh_clamp_scale,
+            )
 
         # Optional FP32 lm_head projection (decode lane always prepares it when lm_head is given).
         self.logits_rounded: torch.Tensor | None = None
@@ -2124,16 +2161,21 @@ class _MTPLane(_MTPCacheWriteLane):
                 assert self.packed_scores is not None and self.gathered_scores is not None and self.merge_gate is not None
                 assert self.q_gathered is not None and self.attn_partial_out is not None and self.attn_lse is not None
                 world = context.shards.world
+                self._dcp_rank_major = context.candidates_rank_major
                 cand_gathers = []
                 attn_slices = []
                 compiled_qsa_by_count: dict[int, dict] = {}
                 for start, end in context.slices(rows):
                     count = end - start
-                    packed_bf16 = self.packed_scores[:count].view(torch.bfloat16).view(count, 2 * topk)
-                    gathered_bf16 = self.gathered_scores[:count].view(torch.bfloat16).view(count, 2 * topk * world)
+                    if self._dcp_rank_major:
+                        packed_in = self.packed_scores[:count]
+                        gathered_out = self.gathered_scores[:count].reshape(world, count, topk)
+                    else:
+                        packed_in = self.packed_scores[:count].view(torch.bfloat16).view(count, 2 * topk)
+                        gathered_out = self.gathered_scores[:count].view(torch.bfloat16).view(count, 2 * topk * world)
                     cand_g = PreparedAllGather(
-                        packed_bf16,
-                        gathered_bf16,
+                        packed_in,
+                        gathered_out,
                         runtime=context.candidates,
                         session=session,
                         coordinator=context.coordinator,
@@ -2199,8 +2241,13 @@ class _MTPLane(_MTPCacheWriteLane):
                     self.packed_scores[:first_end],
                     gate=gate_tensor,
                 )
+                first_gathered = (
+                    self.gathered_scores[:first_end].reshape(world, first_end, topk)
+                    if self._dcp_rank_major
+                    else self.gathered_scores[:first_end]
+                )
                 self._dcp_merge_compiled, self._dcp_merge_opts = prepare_merge_owned_topk(
-                    self.gathered_scores[:first_end],
+                    first_gathered,
                     self.selected_positions[:first_end],
                     self.metadata.cache_lengths[:first_end],
                     self.selected_positions[:first_end],
@@ -2735,9 +2782,14 @@ class _MTPLane(_MTPCacheWriteLane):
                         compiled=self._dcp_pack_compiled,
                         options=self._dcp_pack_opts,
                     )
-                    cand_g(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+                    if self._dcp_rank_major:
+                        cand_g(packed, gate=gate)
+                        gathered_in = self.gathered_scores[:count].reshape(self.context.shards.world, count, topk)
+                    else:
+                        cand_g(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+                        gathered_in = self.gathered_scores[:count]
                     merge_owned_topk(
-                        self.gathered_scores[:count],
+                        gathered_in,
                         self.selected_positions[start:end],
                         self.metadata.cache_lengths[start:end],
                         self.selected_positions[start:end],
