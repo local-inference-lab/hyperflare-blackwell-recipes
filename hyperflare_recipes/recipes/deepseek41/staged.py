@@ -1077,6 +1077,7 @@ def _layer_structural_signature(
     )
     engram_side_sig = (
         _engram_obj_sig(getattr(layer, "engram_side", None)),
+        bool(getattr(layer, "engram_side_defer_collective", False)),
         _engram_obj_sig(getattr(layer, "engram_side_stage1", None)),
         _engram_obj_sig(getattr(layer, "engram_side_stage2", None)),
     )
@@ -1376,7 +1377,12 @@ def _run_decoder_prologue_and_l0(
                 else int(metadata.token_ids.shape[0])
             )
             if getattr(layer0, "engram_side", None) is not None:
-                hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
+                if getattr(layer0, "engram_side_defer_collective", False):
+                    hoisted_l0_engram = layer0.engram_side.start_stage1(
+                        engram_anchor, metadata, tokens=l0_tokens
+                    )
+                else:
+                    hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
             elif getattr(layer0, "engram_side_stage1", None) is not None:
                 hoisted_l0_engram = layer0.engram_side_stage1.start_stage1(
                     engram_anchor, metadata, tokens=l0_tokens
