@@ -377,7 +377,15 @@ def test_megamoe_shared_experts_two_and_staged_l1_only_sparse_guards():
 
 
 def test_megamoe_sparse_decode_block_m_boundary_and_prefill_bounds():
-    from hyperflare_recipes.components.ergo_split_down import DECODE_MAX_BLOCK_M, run_sparse_down_decode
+    import random
+
+    from hyperflare_recipes.components.ergo_split_down import (
+        DECODE_MAX_BLOCK_M,
+        SPARSE_NUM_TILES,
+        run_sparse_down_decode,
+    )
+
+    assert SPARSE_NUM_TILES == 32
 
     # With 4 experts, 32 tokens, top_k=8 -> expected=64 -> block_m=64 > 16 even though t <= 32.
     bm = _tiered_block_m(4, 32, 8)
@@ -387,26 +395,74 @@ def test_megamoe_sparse_decode_block_m_boundary_and_prefill_bounds():
     assert max_blocks >= expected_blocks
     assert max_rows >= expected_blocks * bm
 
-    # Direct wrapper must reject producer block_m > 16 before touching CUDA kernels.
+    # Direct wrapper must reject invalid block_m, legacy 1D/wrong-dtype sparse_act_cnt, and float32 v_buf
+    # before touching CUDA kernels.
     empty = torch.empty((1,), dtype=torch.uint8)
+    valid_cnt = torch.zeros((1, SPARSE_NUM_TILES), dtype=torch.int32)
+    valid_val = torch.empty((1, 4096, DECODE_MAX_BLOCK_M), dtype=torch.bfloat16)
+    valid_v_buf = torch.zeros((1, DECODE_MAX_BLOCK_M, 8192), dtype=torch.int64)
+    base_kwargs = dict(
+        w_hbm=empty,
+        w_host=empty,
+        down_slot_map=empty,
+        s_base=empty,
+        s_delta=empty,
+        sparse_act_idx=empty,
+        sparse_act_cnt=valid_cnt,
+        sparse_act_val=valid_val,
+        sparse_meta=empty,
+        sparse_num_blocks=empty,
+        post_norm_w=empty,
+        topk_idx=empty,
+        topk_weights=empty,
+        v_buf=valid_v_buf,
+        slot_out=empty,
+        shared_out=None,
+        y_out=empty,
+    )
     with pytest.raises(ValueError, match="producer block_m in \\[1, 16\\]"):
-        run_sparse_down_decode(
-            w_hbm=empty,
-            w_host=empty,
-            down_slot_map=empty,
-            s_base=empty,
-            s_delta=empty,
-            sparse_act_idx=empty,
-            sparse_act_cnt=empty,
-            sparse_act_val=torch.empty((1, 4096, 16), dtype=torch.bfloat16),
-            sparse_meta=empty,
-            sparse_num_blocks=empty,
-            post_norm_w=empty,
-            topk_idx=empty,
-            topk_weights=empty,
-            v_buf=torch.empty((1, 16, 8192), dtype=torch.float32),
-            slot_out=empty,
-            shared_out=None,
-            y_out=empty,
-            block_m=32,
-        )
+        run_sparse_down_decode(**base_kwargs, block_m=32)
+    with pytest.raises(ValueError, match="sparse_act_cnt shape \\[max_blocks, 32\\] int32"):
+        run_sparse_down_decode(**{**base_kwargs, "sparse_act_cnt": torch.zeros((1,), dtype=torch.int32)})
+    with pytest.raises(ValueError, match="sparse_act_cnt shape \\[max_blocks, 32\\] int32"):
+        run_sparse_down_decode(**{**base_kwargs, "sparse_act_cnt": torch.zeros((1, 32), dtype=torch.int64)})
+    with pytest.raises(ValueError, match="v_buf shape \\[max_blocks, 16, 8192\\] int64"):
+        run_sparse_down_decode(**{**base_kwargs, "v_buf": torch.zeros((1, 16, 8192), dtype=torch.float32)})
+
+    # Prefill reuses the same int64 accumulator as a contiguous float32 view.
+    prefill_view = valid_v_buf.view(torch.float32)
+    assert prefill_view.dtype == torch.float32
+    assert prefill_view.is_contiguous()
+    assert prefill_view.numel() == valid_v_buf.numel() * 2
+
+    # Q31.32 32-tile fixed-point accumulation with NaN sentinel stays order-independent and overflow-free.
+    int64_max = (1 << 63) - 1
+    tile_clamp = 1 << 51
+    max_finite_sum = SPARSE_NUM_TILES * tile_clamp
+    nan_step = 1 << 57
+    assert nan_step - (SPARSE_NUM_TILES - 1) * tile_clamp > max_finite_sum
+    assert SPARSE_NUM_TILES * nan_step <= int64_max
+
+    def encode_q31_32(val: float) -> int:
+        if val != val:
+            return nan_step
+        scaled = val * float(1 << 32)
+        if scaled >= float(tile_clamp):
+            return tile_clamp
+        if scaled <= -float(tile_clamp):
+            return -tile_clamp
+        return round(scaled)
+
+    rng = random.Random(0)
+    tiles = [encode_q31_32(rng.uniform(-1e6, 1e6)) for _ in range(SPARSE_NUM_TILES)]
+    ref_sum = sum(tiles)
+    assert -max_finite_sum <= ref_sum <= max_finite_sum
+    for _ in range(16):
+        perm = list(tiles)
+        rng.shuffle(perm)
+        assert sum(perm) == ref_sum
+
+    for nan_count in range(1, SPARSE_NUM_TILES + 1):
+        worst_low = nan_count * nan_step - (SPARSE_NUM_TILES - nan_count) * tile_clamp
+        worst_high = nan_count * nan_step + (SPARSE_NUM_TILES - nan_count) * tile_clamp
+        assert max_finite_sum < worst_low <= worst_high <= int64_max

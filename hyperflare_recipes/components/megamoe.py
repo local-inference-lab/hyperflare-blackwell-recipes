@@ -179,7 +179,7 @@ class MegaMoeWorkspace:
                 l2_bytes = l2_acts.numel() * l2_acts.element_size()
                 l2_sf_end = (l2_acts_sf.data_ptr() - buf_base) + l2_acts_sf.numel() * l2_acts_sf.element_size()
 
-                v_bytes = max_decode_blocks * 16 * g.hidden * torch.float32.itemsize
+                v_bytes = max_decode_blocks * 16 * g.hidden * torch.int64.itemsize
                 sav_bytes = max_decode_blocks * g.intermediate * 16 * torch.bfloat16.itemsize
                 sai_bytes = max_decode_blocks * g.intermediate * torch.int16.itemsize
                 if l2_off >= 0 and l2_off % 16 == 0 and l2_bytes >= v_bytes + sav_bytes + sai_bytes:
@@ -188,15 +188,23 @@ class MegaMoeWorkspace:
                     o1 = o0 + v_bytes
                     o2 = o1 + sav_bytes
                     o3 = o2 + sai_bytes
-                    self.v_buf = self.buffer[o0:o1].view(torch.float32).view(max_decode_blocks, 16, g.hidden)
+                    self.v_buf = self.buffer[o0:o1].view(torch.int64).view(max_decode_blocks, 16, g.hidden)
                     self.sparse_act_val = self.buffer[o1:o2].view(torch.bfloat16).view(max_decode_blocks, g.intermediate, 16)
                     self.sparse_act_idx = self.buffer[o2:o3].view(torch.int16).view(max_decode_blocks, g.intermediate)
+                elif l2_off >= 0 and l2_off % 16 == 0 and l2_bytes >= sav_bytes + sai_bytes:
+                    # Retain L2 aliasing for sparse_act_val/idx when the larger int64 Q31.32 v_buf overflows l2_acts.
+                    o1 = l2_off
+                    o2 = o1 + sav_bytes
+                    o3 = o2 + sai_bytes
+                    self.sparse_act_val = self.buffer[o1:o2].view(torch.bfloat16).view(max_decode_blocks, g.intermediate, 16)
+                    self.sparse_act_idx = self.buffer[o2:o3].view(torch.int16).view(max_decode_blocks, g.intermediate)
+                    self.v_buf = persistent_zeros((max_decode_blocks, 16, g.hidden), dtype=torch.int64, device=device)
                 else:
                     self.sparse_act_idx = persistent_zeros((max_decode_blocks, g.intermediate), dtype=torch.int16, device=device)
                     self.sparse_act_val = persistent_zeros((max_decode_blocks, g.intermediate, 16), dtype=torch.bfloat16, device=device)
-                    self.v_buf = persistent_zeros((max_decode_blocks, 16, g.hidden), dtype=torch.float32, device=device)
+                    self.v_buf = persistent_zeros((max_decode_blocks, 16, g.hidden), dtype=torch.int64, device=device)
 
-                self.sparse_act_cnt = persistent_zeros((max_decode_blocks,), dtype=torch.int32, device=device)
+                self.sparse_act_cnt = persistent_zeros((max_decode_blocks, g.intermediate // 128), dtype=torch.int32, device=device)
                 self.dense_act_val = persistent_zeros((max_prefill_rows, g.intermediate), dtype=torch.bfloat16, device=device)
                 self.sparse_meta = persistent_zeros((max_prefill_blocks, 258), dtype=torch.int32, device=device)
                 self.sparse_num_blocks = persistent_zeros((1,), dtype=torch.int32, device=device)
@@ -500,7 +508,7 @@ class _State:
                         ws.slot_out[:q.rows],
                         None,
                         output,
-                        48,
+                        q.intermediate // 128,
                         q.post_norm_eps,
                     )
             else:
@@ -522,7 +530,7 @@ class _State:
                     output,
                     q.prefill_block_m,
                     q.post_norm_eps,
-                    ws.v_buf,
+                    ws.v_buf.view(torch.float32),
                 )
 
 

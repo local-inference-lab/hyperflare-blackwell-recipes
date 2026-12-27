@@ -14,6 +14,7 @@ import torch
 
 _LOADED_MODULE = None
 DECODE_MAX_BLOCK_M = 16
+SPARSE_NUM_TILES = 32
 
 
 @dataclass(frozen=True)
@@ -393,25 +394,33 @@ def run_sparse_down_decode(
     eps: float = 1e-12,
     block_m: int = DECODE_MAX_BLOCK_M,
 ) -> torch.Tensor:
-    """Execute sparse 1D-TMA down_proj + post-expert RMSNorm + weighted combine for producer ``block_m <= 16``.
+    """Execute deterministic tile-canonical sparse 1D-TMA down_proj + post-expert RMSNorm + weighted combine.
 
-    Metadata entries in ``sparse_meta[:, 1]`` must originate from a producer configured with
-    ``block_m <= 16``; wider blocks must be dispatched to :func:`run_prefill_down`.
+    Expects ``sparse_act_cnt`` of shape ``[max_blocks, 32]`` (int32 per-128-neuron-tile counts
+    produced by the companion tile-canonical DeepGEMM compaction kernel) and ``v_buf`` of shape
+    ``[max_blocks, 16, 8192]`` (int64 Q31.32 accumulator). Metadata entries in ``sparse_meta[:, 1]``
+    must originate from a producer configured with ``block_m <= 16``; wider blocks must be
+    dispatched to :func:`run_prefill_down`.
     """
     if type(block_m) is not int or not 1 <= block_m <= DECODE_MAX_BLOCK_M:
         raise ValueError(
             f"run_sparse_down_decode requires producer block_m in [1, {DECODE_MAX_BLOCK_M}], "
             f"got {block_m!r}; dispatch wider blocks to run_prefill_down"
         )
+    if sparse_act_cnt.ndim != 2 or sparse_act_cnt.shape[1] != SPARSE_NUM_TILES or sparse_act_cnt.dtype != torch.int32:
+        raise ValueError(
+            f"run_sparse_down_decode requires sparse_act_cnt shape [max_blocks, {SPARSE_NUM_TILES}] int32, "
+            f"got {tuple(sparse_act_cnt.shape)} {sparse_act_cnt.dtype}"
+        )
     if sparse_act_val.ndim != 3 or sparse_act_val.shape[2] != DECODE_MAX_BLOCK_M:
         raise ValueError(
             f"run_sparse_down_decode requires sparse_act_val shape [max_blocks, 4096, {DECODE_MAX_BLOCK_M}], "
             f"got {tuple(sparse_act_val.shape)}"
         )
-    if v_buf.ndim != 3 or v_buf.shape[1] != DECODE_MAX_BLOCK_M:
+    if v_buf.ndim != 3 or v_buf.shape[1] != DECODE_MAX_BLOCK_M or v_buf.dtype != torch.int64:
         raise ValueError(
-            f"run_sparse_down_decode requires v_buf shape [max_blocks, {DECODE_MAX_BLOCK_M}, 8192], "
-            f"got {tuple(v_buf.shape)}"
+            f"run_sparse_down_decode requires v_buf shape [max_blocks, {DECODE_MAX_BLOCK_M}, 8192] int64, "
+            f"got {tuple(v_buf.shape)} {v_buf.dtype}"
         )
     _ergo_sparse_down_decode_op(
         w_hbm,
