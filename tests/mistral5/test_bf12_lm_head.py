@@ -1539,3 +1539,67 @@ def test_bf12_csr_aot_forward_exp_lut_guard_and_variant_cuda() -> None:
     cos_r3 = torch.nn.functional.cosine_similarity(fwd_r3.output.flatten(), ref_r3.flatten(), dim=0).item()
     assert torch.isfinite(fwd_r3.output).all()
     assert cos_r3 > 0.99999
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_bf12_csr_projection_validates_weight_eagerly_outside_capture_cpu(
+    monkeypatch: pytest.MonkeyPatch, capturing: bool
+) -> None:
+    """BF12CSRProjection eagerly validates persistent CUDA weights before CUDA graph capture."""
+    validated: list[str] = []
+
+    class _FakeCudaDevice:
+        type = "cuda"
+
+    fake_cuda = _FakeCudaDevice()
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: torch.dtype) -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = fake_cuda
+
+        def is_contiguous(self) -> bool:
+            return True
+
+    class _FakeWeight:
+        def __init__(self) -> None:
+            self.packed_dense = _FakeTensor((64, 32), torch.uint8)
+            self.csr_row_ptr = _FakeTensor((65,), torch.int32)
+            self.csr_col_val = _FakeTensor((4,), torch.uint32)
+            self.exp_lut = bytes(range(16))
+            self.out_features = 64
+            self.in_features = 32
+
+        def validate_csr(self) -> _FakeWeight:
+            validated.append("called")
+            return self
+
+    fake_weight = _FakeWeight()
+    source = _FakeTensor((2, 32), torch.bfloat16)
+    output = _FakeTensor((2, 64), torch.bfloat16)
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return object()
+
+    monkeypatch.setattr(bf12_mod, "_as_b12x_weight", lambda w: w)
+    monkeypatch.setattr(bf12_mod, "_require_cuda_support", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bf12_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(bf12_mod, "declare", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(bf12_csr_gemv, "query_from_call", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(bf12_csr_gemv, "plan", lambda _q: _FakePlan())
+
+    class _FakeSession:
+        pass
+
+    BF12CSRProjection(
+        source,  # type: ignore[arg-type]
+        fake_weight,  # type: ignore[arg-type]
+        output,  # type: ignore[arg-type]
+        session=_FakeSession(),  # type: ignore[arg-type]
+        name="test.bf12.eager_validate",
+    )
+    assert validated == ([] if capturing else ["called"])

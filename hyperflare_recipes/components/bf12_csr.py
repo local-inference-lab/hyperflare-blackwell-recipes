@@ -443,6 +443,13 @@ class BF12CSRProjection:
             b12x_weight.csr_col_val,
         ):
             record_numeric_tensor(tensor)
+        if (
+            b12x_weight.packed_dense.device.type == "cuda"
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            validate = getattr(b12x_weight, "validate_csr", None)
+            if callable(validate):
+                validate()
         self.weight = weight
         self._b12x_weight = b12x_weight
         self._compilation_variant = f"bf12.{bytes(b12x_weight.exp_lut).hex()}"
