@@ -215,17 +215,22 @@ def _restore_draft_support(Selected, SupportIds, SupportProbabilities, Probabili
 def _draft_score_values(Logits, Bias, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
                         hist_stride, mask_stride, candidate_stride, logit_stride, bias_stride,
                         ADD_BIAS: tl.constexpr, CAPACITY: tl.constexpr, V: tl.constexpr,
-                        PREFIX: tl.constexpr, BLOCK: tl.constexpr):
+                        PREFIX: tl.constexpr, BLOCK: tl.constexpr, TokenIds, SUPPORT: tl.constexpr):
     # One vocabulary block of one row: the committed histogram plus the row's earlier drafts give the penalty
     # counts; repetition, presence and frequency penalties, temperature and the grammar mask follow the
     # unfused order of operations. The caller reduces each block's maximum.
     row, block = tl.program_id(0), tl.program_id(1)
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
-    token = block * BLOCK + tl.arange(0, BLOCK)
-    inside = token < V
-    score = tl.load(Logits + row * logit_stride + token, mask=inside, other=0.).to(tl.float32)
+    column = block * BLOCK + tl.arange(0, BLOCK)
+    if SUPPORT:
+        inside = column < SUPPORT
+        token = tl.load(TokenIds + column, mask=inside, other=0).to(tl.int32)
+    else:
+        inside = column < V
+        token = column
+    score = tl.load(Logits + row * logit_stride + column, mask=inside, other=0.).to(tl.float32)
     if ADD_BIAS:
-        score = score + tl.load(Bias + row * bias_stride + token, mask=inside, other=0.).to(tl.float32)
+        score = score + tl.load(Bias + row * bias_stride + column, mask=inside, other=0.).to(tl.float32)
     temperature = tl.load(Params + safe * 6)
     repetition = tl.load(Params + safe * 6 + 3)
     presence = tl.load(Params + safe * 6 + 4)
@@ -256,7 +261,7 @@ def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, Gra
                   PREFIX: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr):
     token, inside, score = _draft_score_values(Logits, Logits, Histogram, Candidates, Slots, Params,
         GrammarMask, GrammarEnabled, hist_stride, mask_stride, candidate_stride, V, V,
-        False, CAPACITY, V, PREFIX, BLOCK)
+        False, CAPACITY, V, PREFIX, BLOCK, Candidates, 0)
     row, block = tl.program_id(0), tl.program_id(1)
     tl.store(Scores + row * V + token, score, mask=inside)
     has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
@@ -267,18 +272,20 @@ def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, Gra
 @triton.jit
 def _draft_score_candidates(Logits, Bias, Histogram, PrefixIds, Slots, Params, GrammarMask, GrammarEnabled,
                             TopK, Probabilities, LocalCandidates, BlockMax, hist_stride, mask_stride,
-                            candidate_stride, logit_stride, bias_stride, ADD_BIAS: tl.constexpr,
+                            candidate_stride, logit_stride, bias_stride, TokenIds, SUPPORT: tl.constexpr,
+                            ADD_BIAS: tl.constexpr,
                             CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
                             BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr):
     tokens, inside, scores = _draft_score_values(Logits, Bias, Histogram, PrefixIds, Slots, Params,
         GrammarMask, GrammarEnabled, hist_stride, mask_stride, candidate_stride, logit_stride,
-        bias_stride, ADD_BIAS, CAPACITY, V, PREFIX, BLOCK)
+        bias_stride, ADD_BIAS, CAPACITY, V, PREFIX, BLOCK, TokenIds, SUPPORT)
     row, block = tl.program_id(0), tl.program_id(1)
     # Validity depends on every score, including nonfinite entries outside the selected support.
     has_nan = tl.max((inside & (scores != scores)).to(tl.int32), 0)
     block_max = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, scores, -float("inf")), 0))
     tl.store(BlockMax + row * BLOCKS + block, block_max)
-    tl.store(Probabilities + row * V + tokens, tl.zeros((BLOCK,), tl.float32), inside)
+    if not SUPPORT:
+        tl.store(Probabilities + row * V + tokens, tl.zeros((BLOCK,), tl.float32), inside)
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     top_k = tl.load(TopK + safe)
     k = tl.minimum(tl.maximum(tl.where(top_k > 0, top_k, V), 1), K)
@@ -525,6 +532,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         self.sampled = sampled
         self.broadcast = None
         self.source_logits, self.source_bias = None, None
+        self.token_ids = None
         self.has_source_logits = False
         self.source_shortlist_scores = None
         self.has_shortlist_scores = False
@@ -551,11 +559,26 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         self.source_shortlist_scores = scores
         self.has_shortlist_scores = True
 
-    def bind_logits(self, logits, bias=None):
-        """Read strided BF16/FP32 head rows and bias with FP32 addition, without staging logits."""
+    def bind_logits(self, logits, bias=None, *, token_ids=None):
+        """Bind strided rows. Indexed rows keep the fixed ID tensor alive through functional replay.
+
+        The caller must leave the ascending mapping unchanged. Score inspection uses the full
+        staging row. The proposal selects at most 64 entries globally. A tie evicted from a
+        full tile has 64 predecessors by descending score then ascending ID in that tile alone.
+        """
         if self._prepared or self.proposal._shortlist_args is not None:
             raise RuntimeError("draft logits must be bound before preparation without a shortlist")
-        shape = (self.logits.shape[0], self.logits.shape[-1])
+        vocab = self.logits.shape[-1]
+        if token_ids is not None:
+            # Cutoff ties follow column order. Preserve dense token order across blocks.
+            if logits.untyped_storage().data_ptr() == self.logits.untyped_storage().data_ptr():
+                raise ValueError("indexed draft scores require separate dense staging storage")
+            if (token_ids.ndim != 1 or token_ids.dtype != torch.int64 or token_ids.device != self.logits.device
+                    or not token_ids.is_contiguous()
+                    or not self.proposal.blocks * DRAFT_CANDIDATES <= len(token_ids) <= vocab
+                    or token_ids[0] < 0 or token_ids[-1] >= vocab or (token_ids[1:] <= token_ids[:-1]).any()):
+                raise ValueError("indexed draft logits require ascending in-range Int64 token IDs and 64 IDs per block")
+        shape = (self.logits.shape[0], vocab if token_ids is None else len(token_ids))
         if (self.logits.dtype != torch.float32 or logits.shape != shape
                 or logits.device != self.logits.device or logits.dtype not in (torch.bfloat16, torch.float32)
                 or logits.stride(-1) != 1 or logits.stride(0) < shape[1]):
@@ -564,6 +587,11 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                 or bias.device != logits.device or bias.stride(-1) != 1 or bias.stride(0) < shape[1]):
             raise ValueError("draft bias requires BF16/FP32 contiguous vocabulary rows on the logit device")
         self.source_logits, self.source_bias = logits, bias
+        self.token_ids = token_ids
+        if token_ids is not None:
+            self._indexed_shape = shape
+            self._indexed_dtype = logits.dtype
+            self._indexed_bias_dtype = None if bias is None else bias.dtype
         self.has_source_logits = True
 
     def prepare_broadcast(self, *, runtime, session, coordinator, name, buffers=None):
@@ -635,15 +663,18 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                 RUNNING=RUNNING, num_warps=1))
         if self.source_logits is not None:
             bias = self.source_logits if self.source_bias is None else self.source_bias
+            support = 0 if self.token_ids is None else len(self.token_ids)
+            tile = triton.next_power_of_2(triton.cdiv(support, blocks)) if support else BLOCK
             self._candidate_kernels = (
                 prepare_triton(_draft_score_candidates, (self.source_logits, bias, state.histogram,
                     self.candidates, self.slots, state.parameters, state.grammar_mask, state.grammar_enabled,
                     state.top_k, self.probabilities, self.proposal_candidates, self.block_max,
                     state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0),
-                    self.source_logits.stride(0), bias.stride(0)), (batch, blocks, 1),
+                    self.source_logits.stride(0), bias.stride(0),
+                    self.candidates if self.token_ids is None else self.token_ids), (batch, blocks, 1),
                     ADD_BIAS=self.source_bias is not None, CAPACITY=state.capacity, V=vocab,
-                    PREFIX=self.prefix_offset, BLOCK=BLOCK, BLOCKS=blocks, K=DRAFT_CANDIDATES,
-                    num_warps=8, enable_fp_fusion=False), self._score_kernels[1])
+                    PREFIX=self.prefix_offset, BLOCK=tile, BLOCKS=blocks, K=DRAFT_CANDIDATES, SUPPORT=support,
+                    num_warps=1 if tile <= 128 else 8, enable_fp_fusion=False), self._score_kernels[1])
         self._prepared = True
         self.prepare_scores()
         if self._candidate_kernels is not None:
@@ -657,9 +688,16 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         """One-position scores in two kernels, without materialized penalty counts or a separate maximum."""
         if self.source_logits is not None:
             # Explicit score inspection retains the ordinary materialized-logit contract.
-            self.logits[:, 0].copy_(self.source_logits.float())
+            if self.token_ids is None:
+                self.logits[:, 0].copy_(self.source_logits.float())
+            else:
+                self.logits[:, 0].fill_(-torch.inf).index_copy_(1, self.token_ids, self.source_logits.float())
+                self.probabilities.zero_()
             if self.source_bias is not None:
-                self.logits[:, 0].add_(self.source_bias)
+                if self.token_ids is None:
+                    self.logits[:, 0].add_(self.source_bias)
+                else:
+                    self.logits[:, 0].index_add_(1, self.token_ids, self.source_bias.float())
         for kernel in self._score_kernels:
             kernel()
 
@@ -728,6 +766,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             runtime_slots(self._candidate_kernels[0], {
                 1: "source_bias" if self.source_bias is not None else "source_logits",
                 3: "candidates",
+                **({17: "candidates"} if self.token_ids is None else {}),
             })
         if dynamic_inputs:
             if self._score_kernels:
@@ -775,6 +814,14 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
 
         functional = getattr(self, "_functional", False)
         source_bias = self.source_bias if source_bias is None else source_bias
+        if self.token_ids is not None:
+            for tensor, dtype in ((source_logits, self._indexed_dtype), (source_bias, self._indexed_bias_dtype)):
+                if tensor is None and dtype is None:
+                    continue
+                if (tensor is None or tensor.dtype != dtype or tensor.device != self.token_ids.device
+                        or tensor.shape != self._indexed_shape or tensor.stride(1) != 1
+                        or tensor.stride(0) < self._indexed_shape[1]):
+                    raise ValueError("runtime indexed draft rows must match the prepared shape, type and device")
         slots = self.slots if slots is None else slots
         generations = self.generations if generations is None else generations
         live_rows = self.live_rows if live_rows is None else live_rows
@@ -784,7 +831,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                        slots=slots, generations=generations, live_rows=live_rows)
         if functional and self._has_support:
             scratch = dict(scratch)
-            ref = shortlist_scores if logits is None else logits
+            ref = logits if logits is not None else (shortlist_scores if source_logits is None else source_logits)
             batch = ref.shape[0]
             if "support_ids" not in scratch:
                 scratch["support_ids"] = torch.empty((batch, DRAFT_CANDIDATES), dtype=torch.int64, device=ref.device)
@@ -804,12 +851,13 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                     args[11] = candidates.stride(0)
                 elif self._score_kernels and kernel is self._score_kernels[1]:
                     args[13] = candidates.stride(0)
-                elif self._candidate_kernels is not None and kernel is self._candidate_kernels[0]:
-                    args[14] = candidates.stride(0)
-                    args[15] = source_logits.stride(0)
-                    args[16] = (source_logits if source_bias is None else source_bias).stride(0)
                 elif self._runtime_shortlist and self._shortlist_score_kernel is None and kernel is self.proposal._kernels[0]:
                     args[3] = shortlist_ids.stride(0)
+            if self._candidate_kernels is not None and kernel is self._candidate_kernels[0]:
+                if functional:
+                    args[14] = candidates.stride(0)
+                args[15] = args[0].stride(0)
+                args[16] = args[1].stride(0)
             launch_triton(kernel.kernel, kernel.compiled, tuple(args), kernel.grid, **kernel.options)
 
         if self._shortlist_score_kernel is not None:
@@ -824,7 +872,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         else:
             for kernel in self._candidate_kernels:
                 launch(kernel)
-        if self._runtime_shortlist and self._write_dense:
+        if (self._runtime_shortlist or self.token_ids is not None) and self._write_dense:
             scratch["probabilities"].zero_()
         for kernel in self.proposal._kernels:
             launch(kernel)
@@ -839,6 +887,8 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
     def __call__(self):
         if not self._prepared:
             raise RuntimeError("draft proposal requires prepare() before capture")
+        if self.token_ids is not None and self.proposal._write_dense:
+            self.probabilities.zero_()
         if self._shortlist_score_kernel is not None:
             self._shortlist_score_kernel()
         elif self._candidate_kernels is None:
