@@ -29,6 +29,13 @@
     `test_ovis_ocr3_megakernel_torch_compile_fullgraph` before qualifying
     quantized serving. See `docs/models/ovis_ocr3.md` for BF16 serving.
 
+[ ] Qualify remaining Gemma 4 E4B audio checkpoints (`gemma-4-e4b`,
+    `gemma-4-e4b-nvfp4`) end to end via real-checkpoint `ignition export` and
+    live `flare run` serving (`gemma-4-e2b` real-checkpoint SM120 export and
+    live serving pass against `NVIDIA/hyperflare-inference#1318`), and evaluate
+    multi-turn audio support and bucketed audio graph capacities (e.g. 5 s /
+    15 s / 30 s).
+
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
     Gemma 4 (including single-token Triton GeGLU MoE route-binning elision

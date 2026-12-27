@@ -11,7 +11,22 @@
     (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB), `gemma-4-31b`
     (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB). Set
     `--image-concurrency` up to `max_concurrency` or use `--language-model-only`
-    to omit the tower and reclaim KV capacity.
+    to omit the vision tower and reclaim KV capacity.
+  - Audio enabled by default: `gemma-4-e2b`, `gemma-4-e4b`, and
+    `gemma-4-e4b-nvfp4` include the 12-layer, 1,024-dimensional BF16
+    clipped-linear USM Conformer audio encoder and `embed_audio` projection for
+    `/v1/audio/transcriptions` and `/v1/audio/translations` alongside
+    chat/vision/tools/reasoning (16 kHz mono up to 30 s / 750 soft tokens). Pass
+    `--no-audio` to omit the audio tower independently of
+    `--language-model-only`. On SM120 (RTX PRO 6000 Blackwell), `gemma-4-e2b`
+    (`3e22461f`) passes real-checkpoint Hugging Face mel-frontend parity
+    (`max_abs_diff = 0.01563`), `ignition export` (`32` graphs / `9.6 GiB`
+    audio-enabled vs `31` graphs / `9.0 GiB` with `--no-audio`, `--no-mtp`),
+    and live `flare run` serving across `/v1/audio/transcriptions` (`json`,
+    `text`, `verbose_json`, SSE delta/done parity, `prompt`),
+    `/v1/audio/translations`, hybrid `/v1/chat/completions`, and `--no-audio`
+    HTTP 400 rejection; real-checkpoint qualification for `gemma-4-e4b` and
+    `gemma-4-e4b-nvfp4` remains open in `docs/TODO.txt`.
   - Text-only: `gemma-4-12b` (22.3 GiB) and `gemma-4-12b-nvfp4` (`unsloth/`,
     8.7 GiB). The unified tower (`gemma4_unified_vision`) is not implemented;
     these checkpoints reject `--image-concurrency`.
@@ -19,14 +34,14 @@
   tower with checkpoint clipping bounds before and after each attention and
   MLP projection. Pooled features go directly to the multimodal embedder, and
   text attention stays causal (`use_bidirectional_attention` is unset) while
-  per-layer input embeddings look up `pad_token_id` at image positions and
-  project the injected image features. The 27-block, 1,152-dimensional 26B-A4B
-  and 31B towers instead standardize pooled features, do not clip projections,
-  and apply bidirectional image-span attention. On SM120, `gemma-4-e2b` passes
-  real-checkpoint Hugging Face encoder parity, `ignition export` (`35` graphs
-  including `5` vision graphs), and live `flare run` multimodal serving;
-  real-checkpoint qualification for `gemma-4-e4b` and `gemma-4-e4b-nvfp4`
-  remains open.
+  per-layer input embeddings look up `pad_token_id` at image and audio positions
+  and project the injected multimodal features. The 27-block, 1,152-dimensional
+  26B-A4B and 31B towers instead standardize pooled features, do not clip
+  projections, and apply bidirectional image-span attention. On SM120,
+  `gemma-4-e2b` passes real-checkpoint Hugging Face vision encoder parity,
+  `ignition export --no-audio` (`35` graphs including `5` vision graphs), and live
+  `flare run` multimodal vision and audio serving; real-checkpoint qualification
+  for `gemma-4-e4b` and `gemma-4-e4b-nvfp4` remains open.
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`
