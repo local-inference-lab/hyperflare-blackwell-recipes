@@ -158,6 +158,13 @@ def record_routed_expert_tensors(experts) -> None:
             tensor = getattr(representation.value, field, None)
             if tensor is not None and not tensor.is_meta:
                 record_numeric_tensor(tensor)
+        p8_att = getattr(representation.value, "p8", None)
+        p8_rt = getattr(p8_att, "runtime", None) if p8_att is not None else None
+        if p8_rt is not None:
+            for attr in getattr(p8_rt, "persistent_tensors", ()):
+                tensor = getattr(p8_rt, attr, None)
+                if isinstance(tensor, torch.Tensor) and not tensor.is_meta:
+                    record_numeric_tensor(tensor)
         if getattr(representation.value, "trellis", None) is not None:
             from b12x.quantization import (
                 lut_e4m3_direct_table_resident,
