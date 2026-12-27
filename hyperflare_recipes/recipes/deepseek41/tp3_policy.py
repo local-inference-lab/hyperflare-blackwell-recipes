@@ -1284,6 +1284,13 @@ class DeepSeek41TP3Policy:
                 and chunk >= 1024
                 and chunk % (2 * world * 128) == 0
             )
+            tight_tmx_tp2 = bool(
+                world == 2
+                and not is_sm121
+                and not shared_extents
+                and not multi_tp
+                and (resident_budget_bytes is None or resident_budget_bytes <= (100 << 30))
+            )
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
                     use_dspark_markov=use_dspark_markov,
@@ -1297,13 +1304,18 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=use_tp2_zra,
                 rep_wob=False,
-                engram_projection_gather=False,
+                engram_projection_gather=tight_tmx_tp2,
                 engram_full_projection=True,
                 peer_slab=sharded,
                 compact_oneshot=sharded,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=tight_tmx_tp2,
+                indexer_bench_mib=96,
+                tuning_growth_mib=320 if tight_tmx_tp2 else None,
+                compiler_worker_device_bytes=(768 << 20) if tight_tmx_tp2 else None,
+                unmap_dynamic_during_compile=tight_tmx_tp2,
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=sharded,
