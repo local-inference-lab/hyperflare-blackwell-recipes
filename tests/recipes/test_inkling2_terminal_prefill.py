@@ -321,3 +321,407 @@ def test_prepared_decoder_non_sampling_omits_head_and_gather(drafting, monkeypat
         assert ns_aux is None and full_aux is None
     for key, value in nosamp_hist.items():
         assert torch.equal(value, full_hist[key])
+
+
+@pytest.mark.parametrize(
+    "sample,drafting,compact_logits",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+def test_sharded_prefill_decoder_wiring_all_sample_draft_modes(
+    monkeypatch, sample, drafting, compact_logits
+):
+    """Verify PreparedDecoder row-sharded tap/row_reduce wiring and 4-rank sampled_hidden parity on CPU."""
+    from hyperflare_recipes.components.row_shards import RowShards
+    from hyperflare_recipes.recipes.inkling2 import decoder as inkling_decoder
+    from hyperflare_recipes.recipes.inkling2.decoder import PreparedDecoder, ResidualState, Scratch
+
+    world, tokens, hidden, vocab = 4, 256, 32, 64
+    local_rows = tokens // world
+    taps = (0, 1)
+    gather_calls = []
+    row_reduce_names = []
+
+    class _StubAllReduce:
+        def __init__(self, src, dst, *, name, **kwargs):
+            del src, dst, kwargs
+            self.name = name
+            if name.endswith(".row_reduce"):
+                row_reduce_names.append(name)
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, x):
+            return x
+
+    class _StubRows:
+        def __init__(self, shards, width, **kwargs):
+            del width, kwargs
+            self.shards = shards
+
+        def scatter(self, x):
+            return x.index_select(0, self.shards.own_rows)
+
+        def gather(self, local):
+            gather_calls.append(local.shape[0])
+            return local.repeat(world, 1)
+
+    class _StubLayer(torch.nn.Module):
+        def __init__(self, layer_index, *args, **kwargs):
+            super().__init__()
+            self.layer_index = layer_index
+
+        def forward(self, state, m, shard=None):
+            del m, shard
+            return ResidualState((*state.blocks, state.partial), state.partial + float(self.layer_index + 1)), None
+
+    class _StubIdentity:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, x):
+            return x
+
+    class _StubMix:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, sources):
+            return (sources[-1] * 2.0,)
+
+    class _StubLogits:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, x):
+            return x.float()
+
+    monkeypatch.setattr(inkling_decoder, "row_sharding_fits", lambda *a, **kw: True)
+    monkeypatch.setattr(inkling_decoder, "PreparedChunkedAllReduce", _StubAllReduce)
+    monkeypatch.setattr(inkling_decoder, "RowShardCollectives", _StubRows)
+    monkeypatch.setattr(inkling_decoder, "PreparedRouteGather", _StubIdentity)
+    monkeypatch.setattr(inkling_decoder, "PreparedLayer", _StubLayer)
+    monkeypatch.setattr(inkling_decoder, "PreparedTorchRMSNorm", _StubIdentity)
+    monkeypatch.setattr(inkling_decoder, "PreparedResidualMix", _StubMix)
+    monkeypatch.setattr(inkling_decoder, "PreparedLogits", _StubLogits)
+    monkeypatch.setattr(inkling_decoder, "PreparedAllGather", _StubIdentity)
+    monkeypatch.setattr(inkling_decoder, "reduction_dtype", lambda _rt: torch.bfloat16)
+
+    text = SimpleNamespace(
+        hidden=hidden,
+        vocabulary=vocab,
+        valid_vocabulary=vocab,
+        convolution_width=4,
+        experts_per_token=8,
+        residual_block=1,
+        eps=1e-6,
+    )
+    gen = torch.Generator().manual_seed(42)
+    embed = (torch.randn((vocab, hidden), generator=gen) * 0.25).bfloat16()
+    tok_ids = torch.randint(0, vocab, (1, tokens), generator=gen, dtype=torch.int64)
+
+    decoders = []
+    for rank in range(world):
+        weights = SimpleNamespace(
+            rank=rank,
+            world=world,
+            config=SimpleNamespace(text=text, draft=SimpleNamespace(taps=taps)),
+            draft=SimpleNamespace() if drafting else None,
+            embedding=embed,
+            embedding_norm=torch.ones(hidden, dtype=torch.bfloat16),
+            head=torch.zeros((vocab // world, hidden), dtype=torch.bfloat16),
+            layers=[SimpleNamespace(), SimpleNamespace()],
+            output_query=torch.zeros(1, hidden),
+            final_norm=torch.ones(hidden, dtype=torch.bfloat16),
+        )
+        m = Metadata.allocate(tokens, 1, 2, torch.device("cpu"))
+        scratch = Scratch(
+            torch.zeros((1, vocab), dtype=torch.float32),
+            torch.zeros((1, vocab // world), dtype=torch.float32),
+            tokens,
+        )
+        dec = PreparedDecoder(
+            weights, None, scratch, m, SimpleNamespace(reserved_backing=torch.zeros(1)),
+            mode="prefill", session=SimpleNamespace(), name=f"p256.r{rank}", workspace=None,
+            runtime=SimpleNamespace(), vocabulary_runtime=None, coordinator=None,
+            vocabulary_parallel=compact_logits, compact_logits=compact_logits,
+            sample=sample, row_shard_prefill=True,
+        )
+        decoders.append(dec)
+
+    expect_sharded_taps = drafting and not compact_logits
+    expect_row_reduce = (not compact_logits) and (sample or drafting)
+    assert len(row_reduce_names) == (world if expect_row_reduce else 0)
+    for dec in decoders:
+        assert dec.sharded_taps is expect_sharded_taps
+        assert (dec.row_reduce is not None) is expect_row_reduce
+        if drafting:
+            assert dec.auxiliary.shape == (local_rows if expect_sharded_taps else tokens, len(taps), hidden)
+        else:
+            assert dec.auxiliary is None
+
+    # Execute PreparedDecoder.__call__ across all 4 ranks with a shared all-reduce closure
+    # and check shard-boundary sample indices across all 4 ranks.
+    for sample_idx in (0, local_rows - 1, local_rows, tokens - 1):
+        gather_calls.clear()
+        m = Metadata.allocate(tokens, 1, 2, torch.device("cpu"))
+        m.set(
+            torch.tensor([0]),
+            torch.tensor([sample_idx + 1], dtype=torch.int32),
+            torch.tensor([1]),
+            torch.zeros((1, 2), dtype=torch.int32),
+            tok_ids,
+            torch.tensor([1]),
+        )
+        if expect_row_reduce:
+            partials = []
+            for r, dec in enumerate(decoders):
+                dec.row_reduce = lambda x, _r=r: partials.append((_r, x)) or x
+
+        outputs = [dec(m) for dec in decoders]
+        if not (sample or drafting):
+            assert all(o[:3] == (None, None, None) for o in outputs)
+            assert gather_calls == []
+        elif expect_sharded_taps:
+            # Zero full-chunk gathers inside PreparedDecoder.__call__ (PreparedContext does 5, vs 8 total).
+            assert gather_calls == []
+            for r, (_, _, aux, _) in enumerate(outputs):
+                assert aux.shape == (local_rows, len(taps) + 1, hidden)
+        if sample and not compact_logits:
+            # Verify summed local masked picks match the exact full normalized row at sample_idx.
+            summed = torch.stack([p for _, p in partials], dim=0).sum(dim=0)
+            full_norm = ((embed[tok_ids[0]] + 1.0) + 2.0) * 2.0
+            assert torch.equal(summed, full_norm[m.sample_indices])
+            # Verify non-compact -no-mtp terminal prefill also avoided gathering normalized.
+            if not drafting:
+                assert gather_calls == []
+
+
+def test_bootstrap_sharded_context_factory_forwarding():
+    """Verify bootstrap._resolve_context_factory forwards sharded kwargs only to sharded DSpark prefill."""
+    from hyperflare_recipes.recipes.inkling2.bootstrap import _resolve_context_factory
+
+    def base_dspark_ctx(*args, **kwargs):
+        return kwargs
+
+    def base_dflash2_ctx(weights, auxiliary, metadata, pool, *, session, name, workspace=None, examples=None):
+        return (name, examples)
+
+    rows = SimpleNamespace(shards=SimpleNamespace(rows=64, tokens=256, world=4))
+    row_reduce = lambda x: x
+    dec_sharded = SimpleNamespace(sharded_taps=True, rows=rows, row_reduce=row_reduce, reduction_dtype=torch.bfloat16)
+    dec_plain = SimpleNamespace(sharded_taps=False, rows=None, row_reduce=None, reduction_dtype=torch.bfloat16)
+
+    wrapped = _resolve_context_factory(
+        base_dspark_ctx, mode="prefill", speculative_method="dspark", decoder=dec_sharded, enabled=True
+    )
+    assert wrapped() == dict(row_shards=rows, row_reduce=row_reduce, row_reduce_dtype=torch.bfloat16)
+
+    # Decode, non-sharded, disabled, and dflash2 must NOT attach sharded kwargs.
+    assert (
+        _resolve_context_factory(
+            base_dspark_ctx, mode="decode", speculative_method="dspark", decoder=dec_sharded, enabled=True
+        )
+        is base_dspark_ctx
+    )
+    assert (
+        _resolve_context_factory(
+            base_dspark_ctx, mode="prefill", speculative_method="dspark", decoder=dec_plain, enabled=True
+        )
+        is base_dspark_ctx
+    )
+    assert (
+        _resolve_context_factory(
+            base_dspark_ctx, mode="prefill", speculative_method="dspark", decoder=dec_sharded, enabled=False
+        )
+        is None
+    )
+    df_factory = _resolve_context_factory(
+        base_dflash2_ctx, mode="prefill", speculative_method="dflash2", decoder=dec_sharded, enabled=True
+    )
+    assert df_factory is base_dflash2_ctx
+    assert df_factory(None, None, None, None, session=None, name="df") == ("df", None)
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                    reason="requires an explicitly assigned CUDA device and FLARE_RUN_CUDA_TESTS=1")
+@pytest.mark.parametrize("row_reduce_dtype", [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_sharded_dspark_context_matches_replicated_and_cuts_gathers(row_reduce_dtype):
+    """Sharded DSpark mix_features produces bit-identical KV/RNN state across BF16/FP32 reduce, boundaries, and inactive rows."""
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components import row_shards
+    from hyperflare_recipes.recipes.inkling2 import dspark
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    world, tokens, hidden, n_taps, n_draft = 4, 256, 256, 8, 5
+    local_rows = tokens // world
+    kv_heads_per_rank, head_dim, window, page_tokens = 2, 64, 32, 128
+    generator = torch.Generator().manual_seed(1207)
+
+    aux_full = (torch.randn((tokens, n_taps, hidden), generator=generator) * 0.25).to(device, torch.bfloat16)
+    alpha = (torch.randn((n_draft + 1, n_taps), generator=generator) * 0.3).to(device, torch.float32)
+    context_norms = [torch.ones(hidden, dtype=torch.bfloat16, device=device) for _ in range(n_draft)]
+    key_norms = [torch.ones(head_dim, dtype=torch.bfloat16, device=device) for _ in range(n_draft)]
+    recurrent_norm = torch.ones(hidden, dtype=torch.bfloat16, device=device)
+    context_kvs = [
+        (torch.randn((2 * kv_heads_per_rank * head_dim, hidden), generator=generator) * 0.05).to(device, torch.bfloat16)
+        for _ in range(n_draft)
+    ]
+
+    m = Metadata.allocate(tokens, 1, 4, device)
+    page_ids = torch.arange(4, dtype=torch.int32, device=device).unsqueeze(0)
+
+    draft_cfg = SimpleNamespace(
+        window=window, kv_heads=kv_heads_per_rank * world, head_dim=head_dim, theta=10000.0,
+        local_layers=(0, 1, 3, 4), text={"rms_norm_eps": 1e-6},
+    )
+    draft_weights = SimpleNamespace(
+        alpha=alpha,
+        recurrent=SimpleNamespace(context_norm=recurrent_norm),
+        layers=[SimpleNamespace(context_kv=context_kvs[i], context_key_norm=key_norms[i],
+                                context_norm=context_norms[i]) for i in range(n_draft)],
+    )
+
+    sentinel = torch.full((3, hidden), 3.25, dtype=torch.bfloat16, device=device)
+
+    def make_pool():
+        local_k = {i: torch.zeros((3, window, kv_heads_per_rank, head_dim), dtype=torch.bfloat16, device=device)
+                   for i in (0, 1, 3, 4)}
+        local_v = {i: torch.zeros_like(local_k[i]) for i in (0, 1, 3, 4)}
+        global_k = torch.zeros((4, page_tokens, kv_heads_per_rank, head_dim), dtype=torch.bfloat16, device=device)
+        global_v = torch.zeros_like(global_k)
+        rnn = sentinel.clone()
+        def reserved(name):
+            if name == "draft.rnn_context":
+                return rnn
+            idx, role = name.removeprefix("draft").split(".")
+            return local_k[int(idx)] if role == "key" else local_v[int(idx)]
+        return SimpleNamespace(
+            reserved_region=reserved,
+            key=lambda i, draft=False: global_k,
+            value=lambda i, draft=False: global_v,
+            local_k=local_k, local_v=local_v, global_k=global_k, global_v=global_v, rnn=rnn,
+        )
+
+    import threading
+    barrier = threading.Barrier(world)
+    gathers = [None] * world
+    reduces = [None] * world
+    counts_log = [[] for _ in range(world)]
+
+    class _MockRows:
+        def __init__(self, rank, shards):
+            self.rank, self.shards = rank, shards
+
+        def gather(self, local_tensor):
+            counts_log[self.rank].append("gather")
+            gathers[self.rank] = local_tensor
+            barrier.wait()
+            out = torch.cat(gathers, dim=0)
+            barrier.wait()
+            return out
+
+    class _MockReduce:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def __call__(self, local_tensor):
+            assert local_tensor.dtype == row_reduce_dtype
+            counts_log[self.rank].append("all_reduce")
+            reduces[self.rank] = local_tensor
+            barrier.wait()
+            out = torch.stack(reduces, dim=0).sum(dim=0)
+            barrier.wait()
+            return out
+
+    with RecordedPreparationSession(device=device, checkpoint=f"inkling2-sharded-dspark-{row_reduce_dtype}",
+            workload_schema="inkling2-sharded-dspark", numerical_policy="default", autotune_effort="off") as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        ref_pools, sharded_pools = [], []
+        ref_ctxs, sharded_ctxs = [], []
+        for rank in range(world):
+            weights = SimpleNamespace(
+                config=SimpleNamespace(text={"hidden_size": hidden}, draft=draft_cfg),
+                draft=draft_weights,
+                shard=SimpleNamespace(world_size=world),
+            )
+            rp, sp = make_pool(), make_pool()
+            ref_pools.append(rp)
+            sharded_pools.append(sp)
+            ref_ctxs.append(dspark.PreparedContext(
+                weights, aux_full, m, rp, session=session, name=f"ref.r{rank}", workspace=arena,
+            ).functional())
+            shards = row_shards.RowShards.of(rank, world, tokens, device, halo=3)
+            rows = _MockRows(rank, shards)
+            aux_shard = aux_full.index_select(0, shards.own_rows)
+            sharded_ctxs.append((
+                dspark.PreparedContext(
+                    weights, aux_shard, m, sp, session=session, name=f"sh.r{rank}",
+                    workspace=arena, row_shards=rows, row_reduce=_MockReduce(rank),
+                    row_reduce_dtype=row_reduce_dtype,
+                ).functional(),
+                aux_shard,
+            ))
+        session.tune()
+
+        # Cover inactive row (0), rank-0 start (1), rank-0 end (local_rows),
+        # rank-1 start (local_rows + 1), mid-chunk (193), and final token (tokens).
+        for count in (0, 1, local_rows, local_rows + 1, 193, tokens):
+            for log in counts_log:
+                log.clear()
+            for pool in (*ref_pools, *sharded_pools):
+                pool.global_k.zero_()
+                pool.global_v.zero_()
+                pool.rnn.copy_(sentinel)
+                for i in (0, 1, 3, 4):
+                    pool.local_k[i].zero_()
+                    pool.local_v[i].zero_()
+            m.set(torch.tensor([0], device=device), torch.tensor([count], dtype=torch.int32, device=device),
+                  torch.tensor([1], device=device), page_ids,
+                  torch.ones((1, tokens), dtype=torch.int64, device=device), torch.tensor([1], device=device))
+
+            for rank in range(world):
+                ref_ctxs[rank](aux_full, m.lengths, m)
+            torch.cuda.synchronize()
+
+            errors = []
+            def run_rank(r):
+                try:
+                    ctx, ax = sharded_ctxs[r]
+                    ctx(ax, m.lengths, m)
+                except BaseException as exc:
+                    errors.append(exc)
+            threads = [threading.Thread(target=run_rank, args=(r,)) for r in range(world)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not errors, errors
+            torch.cuda.synchronize()
+
+            assert counts_log[0].count("gather") == n_draft
+            assert counts_log[0].count("all_reduce") == 1
+
+            for rank in range(world):
+                rp, sp = ref_pools[rank], sharded_pools[rank]
+                assert torch.equal(sp.global_k, rp.global_k), f"count={count} rank={rank} global_k mismatch"
+                assert torch.equal(sp.global_v, rp.global_v), f"count={count} rank={rank} global_v mismatch"
+                assert torch.equal(sp.rnn, rp.rnn), f"count={count} rank={rank} rnn_context mismatch"
+                if count == 0:
+                    assert torch.equal(sp.rnn, sentinel), "inactive row must not overwrite rnn_context"
+                for i in (0, 1, 3, 4):
+                    assert torch.equal(sp.local_k[i], rp.local_k[i]), f"count={count} rank={rank} L{i} local_k"
+                    assert torch.equal(sp.local_v[i], rp.local_v[i]), f"count={count} rank={rank} L{i} local_v"
