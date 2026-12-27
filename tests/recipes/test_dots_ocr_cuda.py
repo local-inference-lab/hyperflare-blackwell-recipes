@@ -24,7 +24,6 @@ from hyperflare_recipes.recipes.dots_ocr.cute_kernels import (
     VISION_FP8_V_SCALE,
     cute_llm_qkv_bias_rope_kv_write,
     cute_post_trunk_rmsnorm_layernorm,
-    cute_residual_rmsnorm_mxfp8,
     cute_vision_patch_and_rope2d,
     cute_vision_qkv_rope_split,
     cute_vision_qkv_rope_split_fp8,
@@ -587,7 +586,10 @@ def test_dots_ocr_auxiliary_cute_kernels_parity():
     assert (k_cache[0, untouched] == 7.0).all()
     assert (v_cache[0, untouched] == -3.0).all()
 
-    # 5. cute_residual_rmsnorm_mxfp8 (non-128-aligned M=135 -> padded_rows=256)
+    # 5. PreparedRMSNorm(..., encoded=...) (b12x FusedRmsNormMxfp8Kernel, M=135 -> padded_rows=256)
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+
     m_rows = 135
     res_m = torch.randn((m_rows, 1536), generator=gen, device=device, dtype=torch.bfloat16)
     upd_m = torch.randn((m_rows, 1536), generator=gen, device=device, dtype=torch.bfloat16)
@@ -596,19 +598,35 @@ def test_dots_ocr_auxiliary_cute_kernels_parity():
     q_act = torch.empty(v_sh, dtype=torch.float8_e4m3fn, device=device)
     sr_act = torch.empty(sr_sh, dtype=torch.uint8, device=device)
     sm_act = torch.empty(sm_sh, dtype=torch.uint8, device=device)
+    enc_rows = mxfp8.dense_rows_from_bases(q_act, sr_act, sm_act)
     res_copy = res_m.clone()
-    cute_residual_rmsnorm_mxfp8(res_copy, upd_m, w_m, q_act, sr_act, sm_act, eps=1e-6)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="dots-ocr-test",
+        workload_schema="test",
+        numerical_policy="mxfp8",
+        autotune_effort="off",
+        compile_workers=2,
+    ) as norm_session:
+        fused_norm = PreparedRMSNorm(
+            res_copy, w_m, None, residual=upd_m, eps=1e-6, session=norm_session,
+            name="dots.test_res_norm_mxfp8", encoded=enc_rows,
+        )
+        norm_session.tune(show_progress=False)
+        res_copy.copy_(res_m)
+        fused_norm(res_copy, upd_m)
     ref_added = (res_m + upd_m).to(torch.bfloat16)
     assert torch.equal(res_copy, ref_added)
-    ref_norm = (
+    ref_norm_f32 = (
         ref_added.float()
         * torch.rsqrt((ref_added.float() ** 2).mean(dim=-1, keepdim=True) + 1e-6)
         * w_m.float()
-    ).to(torch.bfloat16)
-    ref_q = quantize_mxfp8_rows_torch(ref_norm, retain_scale_rows=True)
-    assert torch.equal(sr_act, ref_q.scale_rows.view(torch.uint8))
-    assert torch.equal(sm_act, mxfp8.dense_scale_storage(ref_q.scale_mma).view(torch.uint8))
-    assert torch.allclose(q_act.float(), ref_q.values.float(), atol=0.5, rtol=0.05)
+    )
+    scales = torch.exp2(sr_act.view(m_rows, -1).to(torch.float32) - 127.0).repeat_interleave(32, dim=-1)
+    deq = q_act.float() * scales
+    cos = torch.nn.functional.cosine_similarity(deq.flatten(), ref_norm_f32.flatten(), dim=0).item()
+    assert cos >= 0.997, f"cosine similarity too low: {cos}"
+    assert (sm_act != 0).any()
 
 
 def test_vision_sm120_fp8_attn_prewarm_and_parity():

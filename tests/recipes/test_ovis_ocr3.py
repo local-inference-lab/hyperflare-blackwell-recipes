@@ -396,7 +396,6 @@ def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch)
 
     # precompile_all compiles both pos_cols=1 and pos_cols=3 for FP8 Q + FP8 KV and threads eps.
     qk_calls: list[tuple] = []
-    rms_calls: list[tuple] = []
     monkeypatch.setattr(ovis_ck, "_get_gdn_decode_fused", lambda _d: None)
     monkeypatch.setattr(
         ovis_ck,
@@ -404,11 +403,6 @@ def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch)
         lambda _d, kv_fp8, q_fp8, pos_cols, eps: qk_calls.append((kv_fp8, q_fp8, pos_cols, eps)),
     )
     monkeypatch.setattr(ovis_ck, "_get_attn_output_gate", lambda _d, _m: None)
-    monkeypatch.setattr(
-        ovis_ck,
-        "_get_residual_rmsnorm_mxfp8_1024",
-        lambda _d, add_r, emit_b, eps: rms_calls.append((add_r, emit_b, eps)),
-    )
     monkeypatch.setattr(ovis_ck, "_get_vision_pos_rope", lambda _d: None)
     monkeypatch.setattr(ovis_ck, "_get_vision_res_ln", lambda _d, _a, _m, _e: None)
     monkeypatch.setattr(ovis_ck, "_get_vision_qkv_rope", lambda _d, _f: None)
@@ -428,9 +422,4 @@ def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch)
         (True, False, 3, 1e-5),
         (True, True, 3, 1e-5),
     ]
-    assert rms_calls == [
-        (False, False, 1e-5),
-        (True, False, 1e-5),
-        (False, True, 1e-5),
-        (True, True, 1e-5),
-    ]
+    assert not hasattr(ovis_ck, "cute_residual_rmsnorm_mxfp8_1024")

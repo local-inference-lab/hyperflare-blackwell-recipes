@@ -10,6 +10,60 @@ import triton.language as tl
 
 from ignition.preparation.triton import launch_triton, warmup_triton
 from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
+from b12x.preparation import PreparedCall
+
+from ignition.preparation.tuning import declare
+from . import sm103
+
+
+def supports_fused_gated_rmsnorm_nvfp4(
+    device=None,
+    *,
+    m: int | None = None,
+    num_heads: int | None = None,
+    head_dim: int | None = None,
+    gate_activation: str = "silu",
+    weight_dtype: torch.dtype | str = "bfloat16",
+    scale_layout: str = "swizzled_128x4",
+    round_normalized: bool = False,
+    bf16_weight: bool = False,
+    dynamic_global_scale: bool = False,
+    per_row_global_scale: bool = False,
+) -> bool:
+    """True when b12x exposes SM120/SM121 single-launch gated RMSNorm + NVFP4 quantization."""
+    try:
+        from b12x.quantization import nvfp4
+    except ImportError:
+        return False
+    if not getattr(nvfp4, "SUPPORTS_FUSED_GATED_RMSNORM_NVFP4", False):
+        return False
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not nvfp4.is_supported(dev):
+            return False
+    wdt = (
+        "bfloat16"
+        if weight_dtype in (torch.bfloat16, "bfloat16")
+        else ("float32" if weight_dtype in (torch.float32, "float32") else str(weight_dtype))
+    )
+    if m is not None and num_heads is not None and head_dim is not None:
+        return bool(
+            nvfp4.fused_gated_rmsnorm_nvfp4_supported(
+                m=int(m),
+                num_heads=int(num_heads),
+                head_dim=int(head_dim),
+                gate_activation=gate_activation,
+                weight_dtype=wdt,
+                scale_layout=scale_layout,
+                round_normalized=bool(round_normalized),
+                bf16_weight=bool(bf16_weight),
+                dynamic_global_scale=bool(dynamic_global_scale),
+                per_row_global_scale=bool(per_row_global_scale),
+            )
+        )
+    return True
 
 
 @triton.jit
@@ -110,7 +164,9 @@ class PreparedGatedRMSNorm:
     """
 
     def __init__(self, hidden, gate, weight, output, live, *, eps, round_normalized=False, activation="sigmoid",
-                 norm_before_gate=True, session=None, name=None, encoded=None):
+                 norm_before_gate=True, session=None, name=None, encoded=None, global_scale=None,
+                 dynamic_global_scale: bool = False, weight_offset: float = 0.0, fp64_norm: bool = False,
+                 fast_math: bool = False, use_pdl: bool | None = None):
         rows, heads, dim = hidden.shape
         gate_rows_contiguous = gate.stride()[1:] == (dim, 1)
         if output is None and encoded is None:
@@ -121,9 +177,133 @@ class PreparedGatedRMSNorm:
                 or any(t.dtype != torch.bfloat16 for t in (hidden, gate, *outputs))
                 or weight.dtype not in (torch.bfloat16, torch.float32)
                 or not all(t.is_contiguous() for t in (hidden, weight, *outputs)) or not gate_rows_contiguous
-                or live.shape != (1,) or dim & (dim - 1) or activation not in ("sigmoid", "silu")):
+                or (live is not None and live.shape != (1,)) or dim & (dim - 1)
+                or activation not in ("sigmoid", "silu")):
             raise ValueError("gated RMS norm requires BF16 [rows,heads,dim] tensors with contiguous rows "
                              "and a [dim] or [heads,dim] weight")
+        self.nvfp4_mode = False
+        self.nvfp4_plan = None
+        self.nvfp4_bases = None
+        self.nvfp4_layout = None
+        self.nvfp4_global_scale = None
+        self.nvfp4_dynamic_global_scale = False
+        self.nvfp4_eps = float(eps)
+        self.nvfp4_weight_offset = float(weight_offset)
+        self.nvfp4_emit_normed = False
+
+        if encoded is not None:
+            from b12x.quantization import mxfp8, nvfp4
+
+            is_nvfp4_encoded = (
+                isinstance(encoded, nvfp4.Outputs)
+                or (
+                    isinstance(encoded, tuple)
+                    and len(encoded) == 2
+                    and all(isinstance(t, torch.Tensor) for t in encoded)
+                    and encoded[0].dtype == torch.uint8
+                )
+            )
+            if is_nvfp4_encoded:
+                if session is None:
+                    raise ValueError("NVFP4 encoded gated RMSNorm requires a PreparationSession")
+                fp4_out = (
+                    encoded.packed_a_storage.squeeze(0)
+                    if isinstance(encoded, nvfp4.Outputs)
+                    else encoded[0]
+                )
+                scale_out = (
+                    encoded.scale_storage
+                    if isinstance(encoded, nvfp4.Outputs)
+                    else encoded[1]
+                )
+                wdt = "bfloat16" if weight.dtype == torch.bfloat16 else "float32"
+                bf16_w = bool(round_normalized and weight.dtype == torch.bfloat16)
+                per_row_gs = (
+                    global_scale is not None
+                    and global_scale.ndim == 1
+                    and global_scale.shape[0] == rows
+                    and rows > 1
+                )
+                if not supports_fused_gated_rmsnorm_nvfp4(
+                    hidden.device,
+                    m=rows,
+                    num_heads=heads,
+                    head_dim=dim,
+                    gate_activation=activation,
+                    weight_dtype=wdt,
+                    scale_layout="swizzled_128x4",
+                    round_normalized=bool(round_normalized),
+                    bf16_weight=bf16_w,
+                    dynamic_global_scale=bool(dynamic_global_scale),
+                    per_row_global_scale=per_row_gs,
+                ):
+                    raise ValueError(
+                        "NVFP4 encoded gated RMSNorm requires SM120/SM121 and a supported head geometry"
+                    )
+                if (global_scale is None) == (not dynamic_global_scale):
+                    raise ValueError(
+                        "NVFP4 encoded gated RMSNorm requires either global_scale or dynamic_global_scale=True"
+                    )
+                self.nvfp4_mode = True
+                self.nvfp4_emit_normed = output is not None
+                self.nvfp4_dynamic_global_scale = bool(dynamic_global_scale)
+                self.nvfp4_global_scale = global_scale
+                gs_out = (
+                    torch.empty((rows,), dtype=torch.float32, device=hidden.device)
+                    if self.nvfp4_dynamic_global_scale
+                    else None
+                )
+                self.nvfp4_bases = (fp4_out, scale_out) if gs_out is None else (fp4_out, scale_out, gs_out)
+                self.nvfp4_layout = tuple((tuple(t.shape), t.dtype) for t in self.nvfp4_bases)
+                self.args = (hidden, gate, weight, output, live, gate.stride(0))
+                self.plan = self.nvfp4_plan = nvfp4.plan_fused_gated_rmsnorm(
+                    nvfp4.FusedGatedRmsNormCaps(
+                        device=hidden.device,
+                        max_m=rows,
+                        num_heads=heads,
+                        head_dim=dim,
+                        gate_activation=activation,
+                        norm_before_gate=bool(norm_before_gate),
+                        weight_per_head=weight.ndim == 2,
+                        weight_dtype=wdt,
+                        round_normalized=bool(round_normalized),
+                        bf16_weight=bf16_w,
+                        has_weight_offset=(self.nvfp4_weight_offset != 0.0),
+                        scale_layout="swizzled_128x4",
+                        emit_normed=self.nvfp4_emit_normed,
+                        dynamic_global_scale=self.nvfp4_dynamic_global_scale,
+                        per_row_global_scale=per_row_gs,
+                        has_live_rows=(live is not None),
+                        fp64_norm=bool(fp64_norm),
+                        fast_math=bool(fast_math),
+                        use_pdl=use_pdl,
+                    )
+                )
+                declare(
+                    session,
+                    (
+                        self.nvfp4_plan.request(
+                            name=name or "gated_rms_norm_nvfp4",
+                            prepare_call=lambda state: PreparedCall(
+                                run=lambda: state.run(
+                                    hidden,
+                                    gate,
+                                    weight,
+                                    fp4_out,
+                                    scale_out,
+                                    global_scale=global_scale,
+                                    global_scale_out=gs_out,
+                                    normed_out=output if self.nvfp4_emit_normed else None,
+                                    live_rows=live,
+                                    eps=self.nvfp4_eps,
+                                    weight_offset=self.nvfp4_weight_offset,
+                                )
+                            ),
+                        ),
+                    ),
+                )
+                return
+
         self.head_block = min(8, triton.next_power_of_2(heads))
         self.args = (hidden, gate, weight, output, live, gate.stride(0))
         self.grid = (rows, triton.cdiv(heads, self.head_block), 1)
@@ -161,11 +341,55 @@ class PreparedGatedRMSNorm:
         self.output_shape = tuple(hidden.shape)
         self.output_dtype = hidden.dtype
         self.writes_output = output is not None
-        self.encoded = len(self.args) > 6
+        self.encoded = len(self.args) > 6 or self.nvfp4_mode
         self.args = None
+        if self.nvfp4_mode:
+            self.nvfp4_bases = None
         return self
 
-    def __call__(self, hidden=None, gate=None, *, encoded_bases=None, live=None):
+    def __call__(self, hidden=None, gate=None, *, encoded_bases=None, live=None, global_scale=None):
+        if self.nvfp4_mode:
+            from b12x.quantization import nvfp4
+
+            if self.args is not None:
+                hidden_t, gate_t, weight_t, output_t, live_t, _ = self.args
+                bases = self.nvfp4_bases if encoded_bases is None else tuple(encoded_bases)
+            else:
+                if hidden is None or gate is None:
+                    raise ValueError("functional NVFP4 gated norm requires hidden and gate operands")
+                hidden_t, gate_t, weight_t = hidden, gate, self.weight
+                live_t = self.live if live is None else live
+                output_t = (
+                    torch.empty(self.output_shape, dtype=self.output_dtype, device=hidden.device)
+                    if self.writes_output
+                    else None
+                )
+                if encoded_bases is None:
+                    bases = tuple(
+                        torch.empty(shape, dtype=dtype, device=hidden.device)
+                        for shape, dtype in self.nvfp4_layout
+                    )
+                else:
+                    bases = tuple(encoded_bases)
+            fp4_out = bases[0]
+            scale_out = bases[1]
+            gs_out = bases[2] if self.nvfp4_dynamic_global_scale else None
+            gs_in = self.nvfp4_global_scale if global_scale is None else global_scale
+            nvfp4.run_fused_gated_rmsnorm(
+                plan=self.nvfp4_plan,
+                hidden=hidden_t,
+                gate=gate_t,
+                weight=weight_t,
+                fp4_out=fp4_out,
+                scale_out=scale_out,
+                global_scale=None if self.nvfp4_dynamic_global_scale else gs_in,
+                global_scale_out=gs_out,
+                normed_out=output_t if self.nvfp4_emit_normed else None,
+                live_rows=live_t,
+                eps=self.nvfp4_eps,
+                weight_offset=self.nvfp4_weight_offset,
+            )
+            return (bases, output_t) if self.nvfp4_emit_normed else bases
         args = self.args
         output = None
         if args is None:

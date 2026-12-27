@@ -8,7 +8,10 @@ import torch
 from b12x.sequence import short_conv
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+from hyperflare_recipes.components.gated_norm import (
+    PreparedGatedRMSNorm,
+    supports_fused_gated_rmsnorm_nvfp4,
+)
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mamba import PreparedMambaScan, PreparedMambaUpdate
 from hyperflare_recipes.components.mamba_speculation import PreparedMambaVerification
@@ -102,8 +105,65 @@ class PreparedMamba:
         mixed, output = buffer("mixed", channels), buffer("output", config.hidden)
         partial = buffer("partial", config.hidden) if runtime is not None else output
         recurrence, gated = buffer("recurrence", width), buffer("gated", width)
-        self.output = prepare_projection(gated, weights["output"], partial, session=session,
-            name=name + ".output", activation_mode="auto", workspace=workspace)
+        default_schedule = default_mamba_overlap_schedule(tokens, source.device)
+        autotune_overlap = session_autotune_enabled(session)
+        base_eligible = (
+            self.split_input
+            and isinstance(workspace, ScratchArena)
+            and workspace.overlap
+            and isinstance(self.input_gate, (QuantizedProjection, UnquantizedProjection))
+            and self.input_gate.bias is None
+        )
+        overlap_eligible = base_eligible and (
+            tokens <= MAMBA_OVERLAP_RACE_MAX_TOKENS
+            if autotune_overlap
+            else default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
+        )
+        from b12x.gemm.blockscaled import NVFP4LinearWeight
+
+        out_weight = weights["output"]
+        norm_head_dim = width // groups
+        self._fused_nvfp4_output = (
+            not overlap_eligible
+            and isinstance(out_weight, NVFP4LinearWeight)
+            and getattr(out_weight, "activation_global_scale", None) is not None
+            and (tokens >= 128 or getattr(session, "native_dense_activations", False))
+            and workspace is not None
+            and supports_fused_gated_rmsnorm_nvfp4(
+                source.device,
+                m=tokens,
+                num_heads=groups,
+                head_dim=norm_head_dim,
+                gate_activation="silu",
+                weight_dtype=weights["output_norm"].dtype,
+            )
+        )
+        nvfp4_enc = None
+        if self._fused_nvfp4_output:
+            from b12x.quantization import nvfp4
+
+            sf_shape = nvfp4.fused_gated_rmsnorm_nvfp4_scale_shape(tokens, groups, norm_head_dim)
+            nvfp4_enc = (
+                declaration_tensor(
+                    examples, "nemotron.target.mamba.gated_fp4", (tokens, width // 2), torch.uint8, source.device
+                ),
+                declaration_tensor(
+                    examples, "nemotron.target.mamba.gated_sf", sf_shape, torch.uint8, source.device
+                ),
+            )
+            self.output = QuantizedProjection(
+                gated,
+                out_weight,
+                partial,
+                session=session,
+                name=name + ".output",
+                activation_mode="quantized",
+                workspace=workspace,
+                encoded=nvfp4_enc,
+            )
+        else:
+            self.output = prepare_projection(gated, out_weight, partial, session=session,
+                name=name + ".output", activation_mode="auto", workspace=workspace)
         self.reduce = None if runtime is None else PreparedAllReduce(
             partial, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduce")
         sequences = metadata.query_start_loc.numel() - 1
@@ -145,10 +205,20 @@ class PreparedMamba:
             self.recurrence = PreparedMambaUpdate(recurrence_args, session=session, name=name + ".state_update")
         else:
             self.recurrence = PreparedMambaScan(recurrence_args, session=session, name=name + ".scan", workspace=workspace)
-        self.norm = PreparedGatedRMSNorm(recurrence.view(tokens, groups, width // groups),
-            gate.view(tokens, groups, width // groups), weights["output_norm"].view(groups, width // groups),
-            gated.view(tokens, groups, width // groups), metadata.num_tokens, eps=c["layer_norm_epsilon"],
-            activation="silu", norm_before_gate=False, session=session, name=name + ".gated_norm")
+        self.norm = PreparedGatedRMSNorm(
+            recurrence.view(tokens, groups, norm_head_dim),
+            gate.view(tokens, groups, norm_head_dim),
+            weights["output_norm"].view(groups, norm_head_dim),
+            None if self._fused_nvfp4_output else gated.view(tokens, groups, norm_head_dim),
+            metadata.num_tokens,
+            eps=c["layer_norm_epsilon"],
+            activation="silu",
+            norm_before_gate=False,
+            session=session,
+            name=name + ".gated_norm",
+            encoded=nvfp4_enc,
+            global_scale=out_weight.activation_global_scale if self._fused_nvfp4_output else None,
+        )
         self.layer_weights = {key: weights[key] for key in ("convolution", "convolution_bias", "A", "D", "dt_bias")}
         self.heads, self.dim, self.groups, self.dstate = heads, dim, groups, n
         self.width, self.channels = width, channels
@@ -166,20 +236,6 @@ class PreparedMamba:
         self.concurrent_gate = None
         self.overlap_schedule = OVERLAP_SCHEDULE_SERIAL
 
-        default_schedule = default_mamba_overlap_schedule(tokens, source.device)
-        autotune_overlap = session_autotune_enabled(session)
-        base_eligible = (
-            self.split_input
-            and isinstance(workspace, ScratchArena)
-            and workspace.overlap
-            and isinstance(self.input_gate, (QuantizedProjection, UnquantizedProjection))
-            and self.input_gate.bias is None
-        )
-        overlap_eligible = base_eligible and (
-            tokens <= MAMBA_OVERLAP_RACE_MAX_TOKENS
-            if autotune_overlap
-            else default_schedule == OVERLAP_SCHEDULE_OVERLAPPED
-        )
         if overlap_eligible:
             parallel = [self.input_xbc_dt.plan]
             if self.convolution_plan is not None:
@@ -594,5 +650,8 @@ class PreparedMamba:
             tree_parent=tree_parent,
             tree_mask=tree_mask,
         )
-        output = self.output(gated.flatten(1))
+        if self._fused_nvfp4_output:
+            output = self.output(source, encoded_bases=gated, prequantized=True)
+        else:
+            output = self.output(gated.flatten(1))
         return output if self.reduce is None else self.reduce(output)

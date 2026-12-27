@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+from hyperflare_recipes.components.rms_norm import PreparedRMSNorm, supports_fused_rmsnorm_mxfp8
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.components.vision_delivery import PreparedFeaturePublication
 from ignition.preparation.persistent import persistent_copy
@@ -24,7 +24,6 @@ from b12x.quantization import mxfp8
 from .config import FEATURES_PER_REQUEST, PATCH_CAPACITIES
 from .cute_kernels import (
     cute_post_trunk_rmsnorm_layernorm,
-    cute_residual_rmsnorm_mxfp8,
     cute_vision_patch_and_rope2d,
     cute_vision_qkv_rope_split,
     cute_vision_qkv_rope_split_fp8,
@@ -194,50 +193,54 @@ class PreparedVision:
             len(weights.layers) > 0
             and isinstance(weights.layers[0].qkv, MXFP8LinearWeight)
             and supports_sm12x_fused_mxfp8(device)
+            and supports_fused_rmsnorm_mxfp8(device, k=1536)
         )
         enc_template = None
         if self._fused_mxfp8:
-            self._enc_v_sh, self._enc_sr_sh, self._enc_sm_sh = mxfp8.dense_rows_storage_shapes(self.capacity, 1536)
+            enc_v_sh, enc_sr_sh, enc_sm_sh = mxfp8.dense_rows_storage_shapes(self.capacity, 1536)
             enc_template = mxfp8.dense_rows_from_bases(
-                torch.zeros(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=device),
-                torch.zeros(self._enc_sr_sh, dtype=torch.uint8, device=device),
-                torch.zeros(self._enc_sm_sh, dtype=torch.uint8, device=device),
+                torch.zeros(enc_v_sh, dtype=torch.float8_e4m3fn, device=device),
+                torch.zeros(enc_sr_sh, dtype=torch.uint8, device=device),
+                torch.zeros(enc_sm_sh, dtype=torch.uint8, device=device),
             )
-        else:
-            self._enc_v_sh = self._enc_sr_sh = self._enc_sm_sh = None
 
         self.blocks = []
         n_layers = len(weights.layers)
         for i, lw in enumerate(weights.layers):
             p = f"{name}.b{i}"
-            if self._fused_mxfp8:
-                norm1 = lw.norm1
-                norm2 = lw.norm2
-            else:
-                # First block reads from patch_norm output; subsequent blocks fuse residual add + norm1.
-                if i == 0:
-                    norm1 = PreparedRMSNorm(
-                        s.residual, lw.norm1, s.normalized, eps=eps, session=session, name=f"{p}.norm1"
-                    ).functional()
-                else:
-                    norm1 = PreparedRMSNorm(
-                        s.residual,
-                        lw.norm1,
-                        s.normalized,
-                        residual=s.mlp.output,
-                        eps=eps,
-                        session=session,
-                        name=f"{p}.norm1",
-                    ).functional()
-                norm2 = PreparedRMSNorm(
+            norm_out = None if self._fused_mxfp8 else s.normalized
+            # First block reads from patch_norm output; subsequent blocks fuse residual add + norm1.
+            if i == 0:
+                norm1 = PreparedRMSNorm(
                     s.residual,
-                    lw.norm2,
-                    s.normalized,
-                    residual=s.projected,
+                    lw.norm1,
+                    norm_out,
                     eps=eps,
                     session=session,
-                    name=f"{p}.norm2",
+                    name=f"{p}.norm1",
+                    encoded=enc_template,
                 ).functional()
+            else:
+                norm1 = PreparedRMSNorm(
+                    s.residual,
+                    lw.norm1,
+                    norm_out,
+                    residual=s.mlp.output,
+                    eps=eps,
+                    session=session,
+                    name=f"{p}.norm1",
+                    encoded=enc_template,
+                ).functional()
+            norm2 = PreparedRMSNorm(
+                s.residual,
+                lw.norm2,
+                norm_out,
+                residual=s.projected,
+                eps=eps,
+                session=session,
+                name=f"{p}.norm2",
+                encoded=enc_template,
+            ).functional()
             qkv = _linear(
                 s.normalized,
                 lw.qkv,
@@ -323,14 +326,9 @@ class PreparedVision:
 
         mlp_out = None
         if self._fused_mxfp8:
-            for i, (norm1_w, qkv_proj, attn, out_proj, norm2_w, mlp) in enumerate(self.blocks):
-                q_act = torch.empty(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=dev)
-                sr_act = torch.empty(self._enc_sr_sh, dtype=torch.uint8, device=dev)
-                sm_act = torch.empty(self._enc_sm_sh, dtype=torch.uint8, device=dev)
-                cute_residual_rmsnorm_mxfp8(
-                    residual, None if i == 0 else mlp_out, norm1_w, q_act, sr_act, sm_act, eps=self._eps
-                )
-                qkv = qkv_proj(residual, encoded_bases=(q_act, sr_act, sm_act))
+            for i, (norm1, qkv_proj, attn, out_proj, norm2, mlp) in enumerate(self.blocks):
+                bases = norm1(residual) if i == 0 else norm1(residual, mlp_out)
+                qkv = qkv_proj(residual, encoded_bases=bases, prequantized=True)
                 if self._use_fp8_attn:
                     cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_buf, k_buf, v_buf)
                     cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended_fp8, cap)
@@ -340,11 +338,8 @@ class PreparedVision:
                     attended = attn(q_buf, k_buf, v_buf, self.cu)
                 projected = out_proj(attended.flatten(1))
 
-                q_act2 = torch.empty(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=dev)
-                sr_act2 = torch.empty(self._enc_sr_sh, dtype=torch.uint8, device=dev)
-                sm_act2 = torch.empty(self._enc_sm_sh, dtype=torch.uint8, device=dev)
-                cute_residual_rmsnorm_mxfp8(residual, projected, norm2_w, q_act2, sr_act2, sm_act2, eps=self._eps)
-                mlp_out = mlp(residual, encoded_bases=(q_act2, sr_act2, sm_act2))
+                bases2 = norm2(residual, projected)
+                mlp_out = mlp(residual, encoded_bases=bases2)
         else:
             for i, (norm1, qkv_proj, attn, out_proj, norm2, mlp) in enumerate(self.blocks):
                 normalized = norm1(residual) if i == 0 else norm1(residual, mlp_out)

@@ -952,6 +952,350 @@ class _FunctionalFusedRoPENVFP4KVWriter:
         return q_out
 
 
+def build_rope_cos_sin_cache(
+    inv_freq: torch.Tensor,
+    max_pos: int,
+    *,
+    mscale: float = 1.0,
+) -> torch.Tensor:
+    """Build a persistent FP32 ``[max_pos, rotary_dim]`` ``[cos | sin]`` RoPE table."""
+    positions = torch.arange(int(max_pos), dtype=torch.float32, device=inv_freq.device)
+    freqs = torch.outer(positions, inv_freq.to(torch.float32))
+    cos = freqs.cos() * float(mscale)
+    sin = freqs.sin() * float(mscale)
+    return persistent_copy(torch.cat((cos, sin), dim=-1).contiguous())
+
+
+def supports_fused_rope_fp8_kv_write(
+    device=None,
+    *,
+    num_q_heads: int | None = None,
+    num_kv_heads: int | None = None,
+    head_dim_k: int | None = None,
+    head_dim_v: int | None = None,
+    page_size: int | None = None,
+    rotary_dim: int | None = None,
+    rope_style: str = "neox",
+    kv_dtype: torch.dtype | str = "float8_e4m3fn",
+    q_norm_weight_dtype: torch.dtype | str = "bfloat16",
+    k_norm_weight_dtype: torch.dtype | str = "bfloat16",
+) -> bool:
+    """True when b12x exposes SM120/SM121 single-launch QK(V)-Norm + RoPE + FP8/BF16 KV write."""
+    try:
+        from b12x.attention import fused_rope_fp8_kv
+    except ImportError:
+        return False
+    if not getattr(fused_rope_fp8_kv, "SUPPORTS_FUSED_ROPE_FP8_KV", False):
+        return False
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not fused_rope_fp8_kv.is_supported(dev):
+            return False
+    if head_dim_k is not None and head_dim_k not in fused_rope_fp8_kv.FUSED_ROPE_FP8_KV_HEAD_DIMS:
+        return False
+    dv = head_dim_k if head_dim_v is None else head_dim_v
+    if dv is not None and dv not in fused_rope_fp8_kv.FUSED_ROPE_FP8_KV_HEAD_DIMS:
+        return False
+    kv_dt = (
+        "float8_e4m3fn"
+        if kv_dtype in (torch.float8_e4m3fn, torch.uint8, "float8_e4m3fn")
+        else ("bfloat16" if kv_dtype in (torch.bfloat16, "bfloat16") else str(kv_dtype))
+    )
+    qw_dt = (
+        "float32"
+        if q_norm_weight_dtype in (torch.float32, "float32")
+        else ("bfloat16" if q_norm_weight_dtype in (torch.bfloat16, "bfloat16") else str(q_norm_weight_dtype))
+    )
+    kw_dt = (
+        "float32"
+        if k_norm_weight_dtype in (torch.float32, "float32")
+        else ("bfloat16" if k_norm_weight_dtype in (torch.bfloat16, "bfloat16") else str(k_norm_weight_dtype))
+    )
+    if (
+        num_q_heads is not None
+        and num_kv_heads is not None
+        and head_dim_k is not None
+        and page_size is not None
+    ):
+        rd = head_dim_k if rotary_dim is None else rotary_dim
+        return bool(
+            fused_rope_fp8_kv.fused_rope_fp8_kv_write_supported(
+                num_tokens=1,
+                num_q_heads=int(num_q_heads),
+                num_kv_heads=int(num_kv_heads),
+                head_dim_k=int(head_dim_k),
+                head_dim_v=int(dv),
+                page_size=int(page_size),
+                rotary_dim=int(rd),
+                rope_style=rope_style,
+                kv_dtype=kv_dt,
+                q_norm_weight_dtype=qw_dt,
+                k_norm_weight_dtype=kw_dt,
+            )
+        )
+    return True
+
+
+class PreparedFusedRoPEFP8KVWriter:
+    """Single-launch SM120 QK(V)-RMSNorm + RoPE + optional FP8 Q + FP8/BF16 paged KV write.
+
+    Wraps ``b12x.attention.fused_rope_fp8_kv`` (PDL-enabled) for both bound and
+    functional CUDA-graph-captured execution. Supports Gemma-4 parameterless
+    ``v_norm=True`` and ``weight_offset``, asymmetric ``(Dk, Dv) in {64, 128, 256}^2``,
+    full/partial/NoPE RoPE, and optional static FP8 query quantization.
+    """
+
+    def __init__(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        slots: torch.Tensor,
+        *,
+        session,
+        name: str,
+        q_out: torch.Tensor | None = None,
+        q_fp8_out: torch.Tensor | None = None,
+        k_out: torch.Tensor | None = None,
+        v_out: torch.Tensor | None = None,
+        q_norm_weight: torch.Tensor | None = None,
+        k_norm_weight: torch.Tensor | None = None,
+        v_norm: bool = False,
+        cos_sin_cache: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
+        k_scale: torch.Tensor | None = None,
+        v_scale: torch.Tensor | None = None,
+        rotary_dim: int | None = None,
+        rope_style: str = "neox",
+        eps: float = 1e-6,
+        weight_offset: float = 0.0,
+        fp64_norm: bool = False,
+        use_pdl: bool | None = None,
+    ) -> None:
+        from b12x.attention import fused_rope_fp8_kv
+
+        if q_out is None and q_fp8_out is None:
+            raise ValueError("PreparedFusedRoPEFP8KVWriter requires q_out and/or q_fp8_out")
+        kv_is_fp8 = key_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
+        kv_dtype_name = "float8_e4m3fn" if kv_is_fp8 else "bfloat16"
+        if kv_is_fp8:
+            if k_scale is None:
+                k_scale = persistent_empty((1,), torch.float32, query.device).fill_(1.0)
+            if v_scale is None:
+                v_scale = persistent_empty((1,), torch.float32, query.device).fill_(1.0)
+        if q_fp8_out is not None and q_scale is None:
+            q_scale = persistent_empty((1,), torch.float32, query.device).fill_(1.0)
+        for const in (q_norm_weight, k_norm_weight, cos_sin_cache, q_scale, k_scale, v_scale):
+            if const is not None:
+                record_numeric_tensor(const)
+
+        rd = 0 if cos_sin_cache is None else (int(cos_sin_cache.shape[1]) if rotary_dim is None else int(rotary_dim))
+        qwdt = "float32" if (q_norm_weight is not None and q_norm_weight.dtype == torch.float32) else "bfloat16"
+        kwdt = "float32" if (k_norm_weight is not None and k_norm_weight.dtype == torch.float32) else "bfloat16"
+        pos_i64 = True if positions is None else (positions.dtype == torch.int64)
+        slot_i64 = slots.dtype == torch.int64
+
+        self.q_out_layout = None if q_out is None else (tuple(q_out.shape), q_out.stride(), q_out.dtype)
+        self.q_fp8_layout = None if q_fp8_out is None else (tuple(q_fp8_out.shape), q_fp8_out.stride(), q_fp8_out.dtype)
+        self.k_out_layout = None if k_out is None else (tuple(k_out.shape), k_out.stride(), k_out.dtype)
+        self.v_out_layout = None if v_out is None else (tuple(v_out.shape), v_out.stride(), v_out.dtype)
+        self.eps = float(eps)
+        self.weight_offset = float(weight_offset)
+        self.arguments = dict(
+            q=query,
+            k=key,
+            v=value,
+            k_cache=key_cache,
+            v_cache=value_cache,
+            slot_mapping=slots,
+            q_out=q_out,
+            q_fp8_out=q_fp8_out,
+            k_out=k_out,
+            v_out=v_out,
+            q_norm_weight=q_norm_weight,
+            k_norm_weight=k_norm_weight,
+            cos_sin_cache=cos_sin_cache,
+            positions=positions,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            eps=self.eps,
+            weight_offset=self.weight_offset,
+        )
+        self.plan = fused_rope_fp8_kv.plan(
+            fused_rope_fp8_kv.Caps(
+                device=query.device,
+                max_tokens=int(query.shape[0]),
+                num_q_heads=int(query.shape[1]),
+                num_kv_heads=int(key.shape[1]),
+                head_dim_k=int(query.shape[2]),
+                head_dim_v=int(value.shape[2]),
+                page_size=int(key_cache.shape[1]),
+                rotary_dim=rd,
+                rope_style=rope_style,
+                kv_dtype=kv_dtype_name,
+                has_q_norm=q_norm_weight is not None,
+                has_k_norm=k_norm_weight is not None,
+                has_v_norm=bool(v_norm),
+                q_norm_weight_dtype=qwdt,
+                k_norm_weight_dtype=kwdt,
+                emit_q_bf16=q_out is not None,
+                emit_q_fp8=q_fp8_out is not None,
+                emit_k_bf16=k_out is not None,
+                emit_v_bf16=v_out is not None,
+                positions_i64=pos_i64,
+                slot_mapping_i64=slot_i64,
+                fp64_norm=bool(fp64_norm),
+                use_pdl=use_pdl,
+            )
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: PreparedCall(run=lambda: state.run(**self.arguments)),
+                ),
+            ),
+        )
+
+    def __call__(self):
+        from b12x.attention import fused_rope_fp8_kv
+
+        fused_rope_fp8_kv.run(self.plan, **self.arguments)
+        return self.arguments["q_out"] if self.arguments["q_out"] is not None else self.arguments["q_fp8_out"]
+
+    def functional(
+        self,
+        *,
+        k_cache=_BOUND_OPERAND,
+        v_cache=_BOUND_OPERAND,
+        cos_sin_cache=_BOUND_OPERAND,
+        q_norm_weight=_BOUND_OPERAND,
+        k_norm_weight=_BOUND_OPERAND,
+        q_scale=_BOUND_OPERAND,
+        k_scale=_BOUND_OPERAND,
+        v_scale=_BOUND_OPERAND,
+    ):
+        """Accept projected Q/K/V, slots, positions, and optional unbound caches/constants at invocation."""
+        operation = _FunctionalFusedRoPEFP8KVWriter(self)
+        for name, value in (
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("cos_sin_cache", cos_sin_cache),
+            ("q_norm_weight", q_norm_weight),
+            ("k_norm_weight", k_norm_weight),
+            ("q_scale", q_scale),
+            ("k_scale", k_scale),
+            ("v_scale", v_scale),
+        ):
+            if value is not _BOUND_OPERAND:
+                operation.arguments[name] = value
+        return operation
+
+
+class _FunctionalFusedRoPEFP8KVWriter:
+    def __init__(self, prepared: PreparedFusedRoPEFP8KVWriter) -> None:
+        self.plan = prepared.plan
+        self.q_out_layout = prepared.q_out_layout
+        self.q_fp8_layout = prepared.q_fp8_layout
+        self.k_out_layout = prepared.k_out_layout
+        self.v_out_layout = prepared.v_out_layout
+        self.eps = prepared.eps
+        self.weight_offset = prepared.weight_offset
+        self.arguments = {
+            name: value
+            for name, value in prepared.arguments.items()
+            if name not in (
+                "q",
+                "k",
+                "v",
+                "q_out",
+                "q_fp8_out",
+                "k_out",
+                "v_out",
+                "slot_mapping",
+                "positions",
+                "eps",
+                "weight_offset",
+            )
+        }
+
+    def __call__(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slots: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        *,
+        q_out: torch.Tensor | None = None,
+        q_fp8_out: torch.Tensor | None = None,
+        k_out: torch.Tensor | None = None,
+        v_out: torch.Tensor | None = None,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
+        q_norm_weight: torch.Tensor | None = None,
+        k_norm_weight: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
+        k_scale: torch.Tensor | None = None,
+        v_scale: torch.Tensor | None = None,
+    ):
+        from b12x.attention import fused_rope_fp8_kv
+
+        arguments = dict(self.arguments)
+        for name, value_arg in (
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("cos_sin_cache", cos_sin_cache),
+            ("q_norm_weight", q_norm_weight),
+            ("k_norm_weight", k_norm_weight),
+            ("q_scale", q_scale),
+            ("k_scale", k_scale),
+            ("v_scale", v_scale),
+        ):
+            if value_arg is not None:
+                arguments[name] = value_arg
+        if arguments.get("k_cache") is None or arguments.get("v_cache") is None:
+            raise ValueError("functional fused RoPE/FP8 KV writer requires k_cache and v_cache")
+        if q_out is None and self.q_out_layout is not None:
+            shape, stride, dtype = self.q_out_layout
+            q_out = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        if q_fp8_out is None and self.q_fp8_layout is not None:
+            shape, stride, dtype = self.q_fp8_layout
+            q_fp8_out = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        if k_out is None and self.k_out_layout is not None:
+            shape, stride, dtype = self.k_out_layout
+            k_out = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        if v_out is None and self.v_out_layout is not None:
+            shape, stride, dtype = self.v_out_layout
+            v_out = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        fused_rope_fp8_kv.run(
+            self.plan,
+            q=query,
+            k=key,
+            v=value,
+            slot_mapping=slots,
+            positions=positions,
+            q_out=q_out,
+            q_fp8_out=q_fp8_out,
+            k_out=k_out,
+            v_out=v_out,
+            eps=self.eps,
+            weight_offset=self.weight_offset,
+            **arguments,
+        )
+        if self.q_out_layout is not None and self.q_fp8_layout is not None:
+            return q_out, q_fp8_out
+        return q_out if q_out is not None else q_fp8_out
+
+
 class PagedAttentionMetadata:
     """Cache-write slots and sequence extents shared by layers with one page geometry."""
 

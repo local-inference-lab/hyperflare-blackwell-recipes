@@ -15,7 +15,11 @@ from hyperflare_recipes.components.linear import QuantizedProjection, Unquantize
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
 from hyperflare_recipes.components.paged_schedule import PreparedPagedSchedules
-from hyperflare_recipes.components.rms_norm import PreparedIndexedRMSNorm, PreparedRMSNorm
+from hyperflare_recipes.components.rms_norm import (
+    PreparedIndexedRMSNorm,
+    PreparedRMSNorm,
+    supports_fused_rmsnorm_mxfp8,
+)
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.persistent import persistent_copy
 
@@ -26,7 +30,6 @@ from .config import PAGE_TOKENS
 from .cute_decode_megakernel import MEGAKERNEL_MAX_BATCH, cute_decode_megakernel_28l
 from .cute_kernels import (
     cute_llm_qkv_bias_rope_kv_write,
-    cute_residual_rmsnorm_mxfp8,
     supports_sm12x_fused_mxfp8,
 )
 
@@ -132,44 +135,48 @@ class PreparedDecoderLayer:
             tokens >= 128
             and isinstance(weights.qkv, MXFP8LinearWeight)
             and supports_sm12x_fused_mxfp8(s.residual.device)
+            and supports_fused_rmsnorm_mxfp8(s.residual.device, k=config.hidden)
         )
         enc_template = None
         if self._fused_mxfp8:
-            self._enc_v_sh, self._enc_sr_sh, self._enc_sm_sh = mxfp8.dense_rows_storage_shapes(tokens, config.hidden)
+            enc_v_sh, enc_sr_sh, enc_sm_sh = mxfp8.dense_rows_storage_shapes(tokens, config.hidden)
             enc_template = mxfp8.dense_rows_from_bases(
-                torch.zeros(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=s.residual.device),
-                torch.zeros(self._enc_sr_sh, dtype=torch.uint8, device=s.residual.device),
-                torch.zeros(self._enc_sm_sh, dtype=torch.uint8, device=s.residual.device),
+                torch.zeros(enc_v_sh, dtype=torch.float8_e4m3fn, device=s.residual.device),
+                torch.zeros(enc_sr_sh, dtype=torch.uint8, device=s.residual.device),
+                torch.zeros(enc_sm_sh, dtype=torch.uint8, device=s.residual.device),
             )
-            self.input_norm_w = weights.input_norm
-            self.post_norm_w = weights.post_attention_norm
-            self.input_norm = self.post_norm = None
-        else:
-            self._enc_v_sh = self._enc_sr_sh = self._enc_sm_sh = None
-            self.input_norm_w = self.post_norm_w = None
-            if index == 0:
-                self.input_norm = PreparedRMSNorm(
-                    s.residual, weights.input_norm, s.normalized, eps=eps, session=session, name=f"{name}.input_norm"
-                ).functional()
-            else:
-                self.input_norm = PreparedRMSNorm(
-                    s.residual,
-                    weights.input_norm,
-                    s.normalized,
-                    residual=s.mlp.output,
-                    eps=eps,
-                    session=session,
-                    name=f"{name}.input_norm",
-                ).functional()
-            self.post_norm = PreparedRMSNorm(
+        norm_out = None if self._fused_mxfp8 else s.normalized
+        if index == 0:
+            self.input_norm = PreparedRMSNorm(
                 s.residual,
-                weights.post_attention_norm,
-                s.normalized,
-                residual=s.attn_out,
+                weights.input_norm,
+                norm_out,
                 eps=eps,
                 session=session,
-                name=f"{name}.post_norm",
+                name=f"{name}.input_norm",
+                encoded=enc_template,
             ).functional()
+        else:
+            self.input_norm = PreparedRMSNorm(
+                s.residual,
+                weights.input_norm,
+                norm_out,
+                residual=s.mlp.output,
+                eps=eps,
+                session=session,
+                name=f"{name}.input_norm",
+                encoded=enc_template,
+            ).functional()
+        self.post_norm = PreparedRMSNorm(
+            s.residual,
+            weights.post_attention_norm,
+            norm_out,
+            residual=s.attn_out,
+            eps=eps,
+            session=session,
+            name=f"{name}.post_norm",
+            encoded=enc_template,
+        ).functional()
 
         self.qkv = _linear(
             s.normalized,
@@ -216,13 +223,8 @@ class PreparedDecoderLayer:
     def __call__(self, residual, prev_mlp, *, metadata, slots, lengths, cos_table, sin_table, schedule_storage):
         dev = residual.device
         if self._fused_mxfp8:
-            q_act = torch.empty(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=dev)
-            sr_act = torch.empty(self._enc_sr_sh, dtype=torch.uint8, device=dev)
-            sm_act = torch.empty(self._enc_sm_sh, dtype=torch.uint8, device=dev)
-            cute_residual_rmsnorm_mxfp8(
-                residual, None if self.index == 0 else prev_mlp, self.input_norm_w, q_act, sr_act, sm_act, eps=self._eps
-            )
-            qkv = self.qkv(residual, encoded_bases=(q_act, sr_act, sm_act))
+            bases = self.input_norm(residual) if self.index == 0 else self.input_norm(residual, prev_mlp)
+            qkv = self.qkv(residual, encoded_bases=bases, prequantized=True)
         else:
             normalized = self.input_norm(residual) if self.index == 0 else self.input_norm(residual, prev_mlp)
             qkv = self.qkv(normalized)
@@ -247,11 +249,8 @@ class PreparedDecoderLayer:
         )
         attn_out = self.o_proj(attended.flatten(1))
         if self._fused_mxfp8:
-            q_act2 = torch.empty(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=dev)
-            sr_act2 = torch.empty(self._enc_sr_sh, dtype=torch.uint8, device=dev)
-            sm_act2 = torch.empty(self._enc_sm_sh, dtype=torch.uint8, device=dev)
-            cute_residual_rmsnorm_mxfp8(residual, attn_out, self.post_norm_w, q_act2, sr_act2, sm_act2, eps=self._eps)
-            return self.mlp(residual, encoded_bases=(q_act2, sr_act2, sm_act2))
+            bases2 = self.post_norm(residual, attn_out)
+            return self.mlp(residual, encoded_bases=bases2)
         normalized = self.post_norm(residual, attn_out)
         return self.mlp(normalized)
 

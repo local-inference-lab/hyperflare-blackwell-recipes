@@ -11,9 +11,50 @@ from b12x.norm import torch_rmsnorm
 from b12x.norm.hyperconnection import api as hyperconnection
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components import sm103
 from hyperflare_recipes.fixtures.hyperconnection import HyperconnectionBenchmarkInputs
 from ignition.preparation.persistent import persistent_cat
 from ignition.preparation.tuning import benchmark_resource, declare
+
+
+def supports_fused_rmsnorm_mxfp8(
+    device=None,
+    *,
+    k: int | None = None,
+    act_dtype: torch.dtype | None = None,
+    weight_dtype: torch.dtype | None = None,
+    scale_layout: str = "swizzled_128x4",
+    emit_scale_rows: bool = False,
+) -> bool:
+    """True when b12x exposes SM120/SM121 single-launch RMSNorm + MXFP8 quantization."""
+    try:
+        from b12x.quantization import mxfp8
+    except ImportError:
+        return False
+    if not getattr(mxfp8, "SUPPORTS_FUSED_RMSNORM_MXFP8", False):
+        return False
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not mxfp8.is_supported(dev):
+            return False
+    if k is not None:
+        if type(k) is not int or k < 64 or k > 8192 or k % 64 != 0:
+            return False
+    if act_dtype is not None and act_dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if weight_dtype is not None and weight_dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        return False
+    if scale_layout not in ("swizzled_128x4", "linear"):
+        return False
+    if emit_scale_rows and scale_layout == "linear":
+        return False
+    return True
 
 
 class PreparedTorchRMSNorm:
@@ -43,15 +84,146 @@ class PreparedTorchRMSNorm:
 
 
 class PreparedRMSNorm:
-    def __init__(self, source, weight, output, *, eps, session, name, zero_centered=False, residual=None):
-        if (source.ndim != 2 or source.shape != output.shape or weight.shape != source.shape[1:]
+    def __init__(
+        self,
+        source,
+        weight,
+        output,
+        *,
+        eps,
+        session,
+        name,
+        zero_centered=False,
+        residual=None,
+        encoded=None,
+        emit_scale_rows: bool = True,
+        min_amax: float = 0.0,
+        fp64_norm: bool = False,
+        use_pdl: bool | None = None,
+    ):
+        self.weight, self.output, self.eps = weight, output, float(eps)
+        self.zero_centered, self.add_residual = bool(zero_centered), residual is not None
+        self.encoded_bases = None
+        self.encoded_layout = None
+        self.emit_normed = False
+        self.emit_scale_rows = False
+        self.min_amax = float(min_amax)
+        self.staging = None
+
+        if encoded is not None:
+            from b12x.quantization import mxfp8
+
+            if not isinstance(encoded, mxfp8.MXFP8Rows):
+                raise ValueError("encoded RMS normalization requires b12x.quantization.mxfp8.MXFP8Rows")
+            if (
+                source.ndim != 2
+                or not source.is_contiguous()
+                or source.dtype not in (torch.bfloat16, torch.float16)
+                or weight.shape != source.shape[1:]
+                or not weight.is_contiguous()
+                or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                or encoded.values.shape != source.shape
+                or encoded.values.device != source.device
+                or not supports_fused_rmsnorm_mxfp8(
+                    source.device,
+                    k=int(source.shape[1]),
+                    act_dtype=source.dtype,
+                    weight_dtype=weight.dtype,
+                    scale_layout="swizzled_128x4",
+                    emit_scale_rows=bool(emit_scale_rows),
+                )
+            ):
+                raise ValueError(
+                    "fused RMSNorm + MXFP8 requires contiguous BF16/FP16 [M, K] input (64<=K<=8192, K%64==0), "
+                    "matching MXFP8Rows, and SM120/SM121 support"
+                )
+            if residual is not None and (
+                residual.shape != source.shape
+                or residual.dtype != source.dtype
+                or not residual.is_contiguous()
+            ):
+                raise ValueError("fused RMSNorm + MXFP8 residual must be contiguous and match input shape/dtype")
+            if output is not None and (
+                output.shape != source.shape
+                or output.dtype != source.dtype
+                or not output.is_contiguous()
+            ):
+                raise ValueError("fused RMSNorm + MXFP8 normed output must be contiguous and match input shape/dtype")
+            self.emit_normed = output is not None
+            self.emit_scale_rows = bool(emit_scale_rows)
+            self.encoded_bases = (
+                encoded.values,
+                encoded.scale_rows.view(torch.uint8),
+                mxfp8.dense_scale_storage(encoded.scale_mma),
+            )
+            self.encoded_layout = tuple((tuple(base.shape), base.dtype) for base in self.encoded_bases)
+            act_dtype_name = "bfloat16" if source.dtype == torch.bfloat16 else "float16"
+            weight_dtype_name = (
+                "bfloat16"
+                if weight.dtype == torch.bfloat16
+                else ("float16" if weight.dtype == torch.float16 else "float32")
+            )
+            self.plan = mxfp8.plan_fused_rmsnorm(
+                mxfp8.FusedRmsNormCaps(
+                    device=source.device,
+                    k=int(source.shape[1]),
+                    act_dtype=act_dtype_name,
+                    weight_dtype=weight_dtype_name,
+                    scale_layout="swizzled_128x4",
+                    fuse_residual=self.add_residual,
+                    emit_normed=self.emit_normed,
+                    emit_scale_rows=self.emit_scale_rows,
+                    fp64_norm=bool(fp64_norm),
+                    use_pdl=use_pdl,
+                )
+            )
+            q_decl, sr_decl, sm_decl = self.encoded_bases
+            rows, cols = int(source.shape[0]), int(source.shape[1])
+            sr_2d = sr_decl.view(rows, cols // 32) if self.emit_scale_rows else None
+            woff = 1.0 if self.zero_centered else 0.0
+
+            def _prepare_fused(state):
+                # In-place residual update uses outputs.residual_out is residual;
+                # pass x=update, residual=source, residual_out=source so source accumulates update.
+                if self.add_residual:
+                    return PreparedCall(
+                        run=lambda: state.run(
+                            residual,
+                            weight,
+                            q_decl,
+                            sm_decl,
+                            residual=source,
+                            residual_out=source,
+                            normed_out=output if self.emit_normed else None,
+                            scale_rows_out=sr_2d,
+                            eps=self.eps,
+                            weight_offset=woff,
+                            min_amax=self.min_amax,
+                        )
+                    )
+                return PreparedCall(
+                    run=lambda: state.run(
+                        source,
+                        weight,
+                        q_decl,
+                        sm_decl,
+                        normed_out=output if self.emit_normed else None,
+                        scale_rows_out=sr_2d,
+                        eps=self.eps,
+                        weight_offset=woff,
+                        min_amax=self.min_amax,
+                    )
+                )
+
+            declare(session, (self.plan.request(name=name, prepare_call=_prepare_fused),))
+            return
+
+        if (output is None or source.ndim != 2 or source.shape != output.shape or weight.shape != source.shape[1:]
                 or source.dtype not in (torch.bfloat16, torch.float32) or output.dtype != torch.bfloat16
                 or weight.dtype not in (torch.bfloat16, torch.float32)
                 or source.stride(1) != 1 or source.stride(0) < source.shape[1]
                 or not output.is_contiguous() or not weight.is_contiguous()):
             raise ValueError("RMS normalization requires BF16/FP32 input, BF16 output, and contiguous affine weights")
-        self.weight, self.output, self.eps = weight, output, float(eps)
-        self.zero_centered, self.add_residual = bool(zero_centered), residual is not None
         if residual is not None and (residual.shape != source.shape or residual.dtype not in (torch.bfloat16, torch.float32)):
             raise ValueError("normalization residual must match the input matrix")
         # A private accumulator preserves inputs when normalization writes an
@@ -95,10 +267,61 @@ class PreparedRMSNorm:
             benchmark_call=benchmark),))
 
     def functional(self):
+        if self.encoded_layout is not None:
+            return _FunctionalRMSNormMXFP8(
+                self.weight,
+                self.plan,
+                self.eps,
+                self.zero_centered,
+                self.add_residual,
+                self.emit_normed,
+                self.emit_scale_rows,
+                self.min_amax,
+                self.encoded_layout,
+            )
         return _FunctionalRMSNorm(self.weight, self.plan, self.eps, self.zero_centered,
                                   self.add_residual, self.staging is not None)
 
-    def __call__(self, source, residual=None):
+    def __call__(self, source, residual=None, *, encoded_bases=None):
+        if self.encoded_bases is not None:
+            from b12x.quantization import mxfp8
+
+            bases = self.encoded_bases if encoded_bases is None else encoded_bases
+            q_out, sr_out, sm_out = bases
+            rows, cols = int(source.shape[0]), int(source.shape[1])
+            sr_2d = sr_out.view(rows, cols // 32) if self.emit_scale_rows else None
+            woff = 1.0 if self.zero_centered else 0.0
+            if self.add_residual:
+                if residual is None:
+                    raise ValueError("fused residual RMSNorm + MXFP8 requires residual update tensor")
+                mxfp8.run_fused_rmsnorm(
+                    plan=self.plan,
+                    x=residual,
+                    weight=self.weight,
+                    q_out=q_out,
+                    scale_out=sm_out,
+                    residual=source,
+                    residual_out=source,
+                    normed_out=self.output if self.emit_normed else None,
+                    scale_rows_out=sr_2d,
+                    eps=self.eps,
+                    weight_offset=woff,
+                    min_amax=self.min_amax,
+                )
+            else:
+                mxfp8.run_fused_rmsnorm(
+                    plan=self.plan,
+                    x=source,
+                    weight=self.weight,
+                    q_out=q_out,
+                    scale_out=sm_out,
+                    normed_out=self.output if self.emit_normed else None,
+                    scale_rows_out=sr_2d,
+                    eps=self.eps,
+                    weight_offset=woff,
+                    min_amax=self.min_amax,
+                )
+            return (bases, self.output) if self.emit_normed else bases
         original_source = source
         if self.staging is not None:
             self.staging.copy_(source)
@@ -112,6 +335,66 @@ class PreparedRMSNorm:
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
                 source, self.weight, self.output, self.eps, self.plan.handle, self.zero_centered)
         return self.output
+
+
+@dataclass(frozen=True)
+class _FunctionalRMSNormMXFP8:
+    weight: torch.Tensor
+    plan: object
+    eps: float
+    zero_centered: bool
+    add_residual: bool
+    emit_normed: bool
+    emit_scale_rows: bool
+    min_amax: float
+    encoded_layout: tuple
+
+    def __call__(self, source, residual=None, *, encoded_bases=None):
+        from b12x.quantization import mxfp8
+
+        if encoded_bases is None:
+            q_out = torch.empty(self.encoded_layout[0][0], dtype=self.encoded_layout[0][1], device=source.device)
+            sr_out = torch.empty(self.encoded_layout[1][0], dtype=self.encoded_layout[1][1], device=source.device)
+            sm_out = torch.empty(self.encoded_layout[2][0], dtype=self.encoded_layout[2][1], device=source.device)
+            bases = (q_out, sr_out, sm_out)
+        else:
+            bases = tuple(encoded_bases)
+            q_out, sr_out, sm_out = bases
+        normed_out = torch.empty_like(source) if self.emit_normed else None
+        rows, cols = int(source.shape[0]), int(source.shape[1])
+        sr_2d = sr_out.view(rows, cols // 32) if self.emit_scale_rows else None
+        woff = 1.0 if self.zero_centered else 0.0
+        if self.add_residual:
+            if residual is None:
+                raise ValueError("functional fused residual RMSNorm + MXFP8 requires residual update tensor")
+            mxfp8.run_fused_rmsnorm(
+                plan=self.plan,
+                x=residual,
+                weight=self.weight,
+                q_out=q_out,
+                scale_out=sm_out,
+                residual=source,
+                residual_out=source,
+                normed_out=normed_out,
+                scale_rows_out=sr_2d,
+                eps=self.eps,
+                weight_offset=woff,
+                min_amax=self.min_amax,
+            )
+        else:
+            mxfp8.run_fused_rmsnorm(
+                plan=self.plan,
+                x=source,
+                weight=self.weight,
+                q_out=q_out,
+                scale_out=sm_out,
+                normed_out=normed_out,
+                scale_rows_out=sr_2d,
+                eps=self.eps,
+                weight_offset=woff,
+                min_amax=self.min_amax,
+            )
+        return (bases, normed_out) if self.emit_normed else bases
 
 
 @dataclass(frozen=True)

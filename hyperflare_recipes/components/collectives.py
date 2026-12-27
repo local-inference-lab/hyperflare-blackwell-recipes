@@ -234,6 +234,51 @@ def create_sm_all_gather_runtime(
     return SmP2PAllGather.from_exchange_group(**kwargs)
 
 
+def create_wire_mxfp8_rsag_runtime(
+    group,
+    device,
+    *,
+    max_rows: int,
+    hidden_size: int,
+    rs_wire: str = "bf16",
+    pairwise: bool = False,
+    threads: int = 256,
+    grid_x: int | None = None,
+):
+    """Allocate a single-launch PCIe Wire-MXFP8 RS + RMSNorm + MXFP8 AG channel.
+
+    Defaults to lossless ``rs_wire="bf16"`` on the reduce-scatter phase while
+    compressing the all-gather phase to block-32 MXFP8 + UE8M0 (1.939x fewer bytes).
+    """
+    import torch.distributed as dist
+    from b12x.comm.pcie import WireMxfp8RSAG
+
+    world_size = dist.get_world_size(group)
+    if (
+        world_size not in (2, 3, 4, 6, 8)
+        or type(max_rows) is not int
+        or max_rows <= 0
+        or max_rows % world_size != 0
+        or type(hidden_size) is not int
+        or hidden_size <= 0
+        or hidden_size % 128 != 0
+    ):
+        raise ValueError(
+            "Wire-MXFP8 RSAG requires world_size in {2,3,4,6,8}, positive max_rows "
+            "divisible by world_size, and positive hidden_size divisible by 128"
+        )
+    return WireMxfp8RSAG.from_exchange_group(
+        exchange_group=group,
+        device=device,
+        max_rows=max_rows,
+        row_elems=hidden_size,
+        rs_wire=rs_wire,
+        pairwise=pairwise,
+        threads=threads,
+        grid_x=grid_x,
+    )
+
+
 def create_all_gather_runtime(
     group, device, *, max_rows, columns, ipc=None, threads=None, block_limit=None
 ):
@@ -3559,3 +3604,222 @@ class PreparedDynamicDcpReconstruct:
             self.planar_index if planar_index is None else bool(planar_index),
         )
         return dst
+
+
+def supports_wire_mxfp8_rsag(
+    runtime,
+    source: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> bool:
+    """True when ``runtime`` is a ``WireMxfp8RSAG`` channel compatible with ``source``."""
+    try:
+        from b12x.comm import pcie
+    except ImportError:
+        return False
+    if not getattr(pcie, "SUPPORTS_WIRE_MXFP8_RSAG", False):
+        return False
+    if not isinstance(runtime, pcie.WireMxfp8RSAG):
+        return False
+    if (
+        source.ndim != 2
+        or source.dtype != torch.bfloat16
+        or not source.is_contiguous()
+        or source.device != runtime.device
+    ):
+        return False
+    rows, cols = int(source.shape[0]), int(source.shape[1])
+    if (
+        rows <= 0
+        or rows > int(runtime.max_rows)
+        or rows % int(runtime.world_size) != 0
+        or cols != int(runtime.row_elems)
+    ):
+        return False
+    if norm_weight is not None and (
+        norm_weight.shape != (cols,)
+        or norm_weight.dtype != torch.bfloat16
+        or not norm_weight.is_contiguous()
+        or norm_weight.device != runtime.device
+    ):
+        return False
+    if residual is not None:
+        shard_rows = rows // int(runtime.world_size)
+        if (
+            residual.dtype != torch.bfloat16
+            or not residual.is_contiguous()
+            or residual.device != runtime.device
+            or tuple(residual.shape) not in ((shard_rows, cols), (rows, cols))
+        ):
+            return False
+    return True
+
+
+class PreparedWireMxfp8RSAG:
+    """Single-launch prepared PCIe RS + optional residual + RMSNorm + MXFP8 AG.
+
+    Wraps ``b12x.comm.pcie.WireMxfp8RSAG`` (defaulting to lossless ``rs_wire="bf16"``)
+    and emits canonical dense MXFP8 bases ``(values, scale_rows, scale_mma)`` ready
+    for ``QuantizedProjection(..., encoded=..., prequantized=True)``.
+    """
+
+    fits = staticmethod(supports_wire_mxfp8_rsag)
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        eps: float = 1e-6,
+        runtime,
+        session,
+        coordinator,
+        name: str,
+        residual: torch.Tensor | None = None,
+        residual_out: torch.Tensor | None = None,
+        out_values: torch.Tensor | None = None,
+        out_scale_rows: torch.Tensor | None = None,
+        out_scale_mma: torch.Tensor | None = None,
+        write_scale_rows: bool = True,
+        write_scale_mma: bool = True,
+        zero_centered: bool = False,
+        grid_x: int | None = None,
+        release_dependents: bool = False,
+    ) -> None:
+        from b12x.comm import pcie
+        from b12x.quantization import mxfp8
+
+        if not supports_wire_mxfp8_rsag(runtime, source, norm_weight=norm_weight, residual=residual):
+            raise ValueError(
+                "PreparedWireMxfp8RSAG requires a WireMxfp8RSAG runtime with matching contiguous BF16 geometry"
+            )
+        rows, cols = int(source.shape[0]), int(source.shape[1])
+        shard_rows = rows // int(runtime.world_size)
+        v_shape, sr_shape, sm_shape = mxfp8.dense_rows_storage_shapes(rows, cols)
+        if out_values is None:
+            out_values = torch.empty(v_shape, dtype=torch.float8_e4m3fn, device=source.device)
+        if write_scale_rows and out_scale_rows is None:
+            out_scale_rows = torch.empty(sr_shape, dtype=torch.uint8, device=source.device)
+        if write_scale_mma and out_scale_mma is None:
+            out_scale_mma = torch.empty(sm_shape, dtype=torch.uint8, device=source.device)
+        self.runtime = runtime
+        self.norm_weight = norm_weight
+        self.eps = float(eps)
+        self.has_residual = residual is not None
+        self.write_residual_out = residual_out is not None
+        self.write_scale_rows = bool(write_scale_rows)
+        self.write_scale_mma = bool(write_scale_mma)
+        self.zero_centered = bool(zero_centered)
+        self.rows = rows
+        self.cols = cols
+        self.shard_rows = shard_rows
+        self.residual = residual
+        self.residual_out = residual_out
+        self.out_values = out_values
+        self.out_scale_rows = out_scale_rows
+        self.out_scale_mma = out_scale_mma
+        self.bases_layout = (
+            (v_shape, torch.float8_e4m3fn),
+            (sr_shape, torch.uint8),
+            (sm_shape, torch.uint8),
+        )
+        self._functional = False
+
+        sr_2d = None if out_scale_rows is None else out_scale_rows.view(rows, cols // 32)
+        sm_1d = None if out_scale_mma is None else out_scale_mma.view(-1)
+        self.plan = runtime.plan(
+            source,
+            norm_weight,
+            residual=residual,
+            out_values=out_values,
+            out_scale_rows=sr_2d,
+            out_scale_mma=sm_1d,
+            residual_out=residual_out,
+            write_scale_rows=self.write_scale_rows,
+            write_scale_mma=self.write_scale_mma,
+            zero_centered=self.zero_centered,
+            grid_x=grid_x,
+            release_dependents=bool(release_dependents),
+        )
+        call_kwargs = dict(
+            inp=source,
+            norm_weight=norm_weight,
+            residual=residual,
+            out_values=out_values,
+            out_scale_rows=sr_2d,
+            out_scale_mma=sm_1d,
+            residual_out=residual_out,
+            eps=self.eps,
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: pcie.owner_prepared_call(state, **call_kwargs),
+                    collective=pcie.owner_collective(runtime, key=name),
+                ),
+            ),
+            coordinator=coordinator,
+        )
+
+    def functional(self, *, session=None):
+        del session
+        self._functional = True
+        self.residual = self.residual_out = None
+        self.out_values = self.out_scale_rows = self.out_scale_mma = None
+        return self
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        *,
+        residual_out: torch.Tensor | None = None,
+        encoded_bases=None,
+    ):
+        from b12x.comm import pcie
+
+        if self._functional:
+            if encoded_bases is None:
+                v_t = torch.empty(self.bases_layout[0][0], dtype=self.bases_layout[0][1], device=source.device)
+                sr_t = (
+                    torch.empty(self.bases_layout[1][0], dtype=self.bases_layout[1][1], device=source.device)
+                    if self.write_scale_rows
+                    else None
+                )
+                sm_t = (
+                    torch.empty(self.bases_layout[2][0], dtype=self.bases_layout[2][1], device=source.device)
+                    if self.write_scale_mma
+                    else None
+                )
+            else:
+                v_t, sr_t, sm_t = encoded_bases
+            res_in = residual
+            res_out = residual_out
+            if self.write_residual_out and res_out is None:
+                res_out = torch.empty((self.shard_rows, self.cols), dtype=torch.bfloat16, device=source.device)
+        else:
+            if encoded_bases is None:
+                v_t, sr_t, sm_t = self.out_values, self.out_scale_rows, self.out_scale_mma
+            else:
+                v_t, sr_t, sm_t = encoded_bases
+            res_in = self.residual if residual is None else residual
+            res_out = self.residual_out if residual_out is None else residual_out
+
+        sr_2d = None if sr_t is None else sr_t.view(self.rows, self.cols // 32)
+        sm_1d = None if sm_t is None else sm_t.view(-1)
+        pcie.run_wire_mxfp8_rsag(
+            self.plan,
+            source,
+            self.norm_weight,
+            out_values=v_t,
+            out_scale_rows=sr_2d,
+            out_scale_mma=sm_1d,
+            residual=res_in,
+            residual_out=res_out,
+            eps=self.eps,
+        )
+        bases = (v_t, sr_t, sm_t)
+        return (bases, res_out) if self.write_residual_out else bases

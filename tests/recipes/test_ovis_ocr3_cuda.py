@@ -859,7 +859,32 @@ def test_ovis_ocr3_residual_rmsnorm_mxfp8_1024(add_residual: bool, emit_bf16: bo
     sm_out = torch.zeros(sm_sh, dtype=torch.uint8, device=device)
     bf16_out = torch.empty_like(residual) if emit_bf16 else None
 
-    ovis_ck.cute_residual_rmsnorm_mxfp8_1024(res_run, update, weight, q_out, sr_out, sm_out, bf16_out=bf16_out, eps=eps)
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+
+    enc_rows = mxfp8.dense_rows_from_bases(q_out, sr_out, sm_out)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="ovis-ocr3-test",
+        workload_schema="test",
+        numerical_policy="mxfp8",
+        autotune_effort="off",
+        compile_workers=2,
+    ) as norm_session:
+        fused_norm = PreparedRMSNorm(
+            res_run,
+            weight,
+            bf16_out,
+            residual=update,
+            eps=eps,
+            zero_centered=True,
+            session=norm_session,
+            name="ovis.test_res_norm_mxfp8",
+            encoded=enc_rows,
+        )
+        norm_session.tune(show_progress=False)
+        res_run.copy_(residual)
+        fused_norm(res_run, update)
     torch.cuda.synchronize(device)
 
     res_ref = (residual.float() + update.float()).to(torch.bfloat16) if add_residual else residual.clone()

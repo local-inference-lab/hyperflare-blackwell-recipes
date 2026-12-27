@@ -9,8 +9,6 @@ Kernels for the 42-layer ViT and 28-layer Qwen2.5-1.5B LLM:
 2. `cute_vision_qkv_rope_split`: 1 CTA/token (4 warps x 3 heads), 0 B SMEM, 0 barriers, PDL.
 3. `cute_post_trunk_rmsnorm_layernorm`: Fuses residual add + RMSNorm(1536,1e-5) + LayerNorm(1536,1e-6).
 4. `cute_llm_qkv_bias_rope_kv_write`: 1 CTA/token (8 warps: 6 Q + 2 KV), hardware FP8 PTX, PDL.
-5. `cute_residual_rmsnorm_mxfp8`: Fuses optional residual add + RMSNorm(1536) + block-32 MXFP8 quant
-   directly into swizzled_128x4 MMA scale layout + compact scale_rows + E4M3 values without writing BF16.
 """
 
 from __future__ import annotations
@@ -23,23 +21,17 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
-from b12x._lib.intrinsics.conversion import (
-    cvt_f32x4_to_e4m3x4,
-    pow2_ceil_ue8m0,
-    ue8m0_to_output_scale,
-)
-from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
+from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_f32,
     ld_global_nc_u32,
     ld_global_u32,
     ld_global_v4_u32,
     st_global_u32,
-    st_global_u64,
     st_global_v4_u32,
 )
 from b12x._lib.utils.device import current_cuda_stream
@@ -47,7 +39,6 @@ from b12x._lib.utils.pointers import make_ptr
 from b12x.quantization.mxfp8._fused_act_mxfp8 import (
     _pack_f32x2_to_bf16x2_exact,
     _shfl_xor_f32,
-    _shfl_xor_u32,
     _unpack_bf16x2_to_f32x2,
 )
 from hyperflare_recipes.components import sm103_projection
@@ -1072,253 +1063,6 @@ def cute_llm_qkv_bias_rope_kv_write(
     _op_llm_qkv_rope_kv(qkv, bias, positions, slots, cos_table, sin_table, q_out, k_cache, v_cache, kv_fp8)
 
 
-# ---------------------------------------------------------------------------
-# 5. Fused Residual-Add + RMSNorm(1536) + Block-32 MXFP8 Quantize
-# ---------------------------------------------------------------------------
-class _ResidualRMSNormMXFP8:
-    """Single-launch SM120 CuTe-DSL fused (optional residual += update) + RMSNorm(1536) -> MXFP8Rows.
-
-    Geometry: hidden=1536 = 48 block-32 MXFP8 blocks = 12 k_tiles (128 elems each).
-    192 threads = 6 warps per CTA, 1 thread = 8 elements (1 ld_global_v4_u32):
-      - 4 threads = 32 elements = 1 MXFP8 block (warp-local shuffle_sync_bfly xor 1, 2)
-      - 16 threads = 128 elements = 1 k_tile (warp-local shuffle_sync_bfly xor 4, 8 -> 1 st_global_u32)
-    Writes E4M3 values, compact scale_rows, and canonical SM120 swizzled_128x4 scale_mma in one pass.
-    Handles padded scale rows [M, align_up(M, 128)) with UE8M0 0x7F padding.
-    """
-
-    def __init__(self, add_residual: bool, eps: float):
-        self.add_residual = bool(add_residual)
-        self.eps = float(eps)
-        self.k_tiles = 12  # 1536 // 128
-
-    @cute.jit
-    def __call__(
-        self,
-        residual: cute.Pointer,
-        update: cute.Pointer,
-        weight: cute.Pointer,
-        q_out: cute.Pointer,
-        scale_rows: cute.Pointer,
-        scale_mma: cute.Pointer,
-        num_rows: Int32,
-        padded_rows: Int32,
-        stream: cuda.CUstream,
-    ):
-        self.kernel(
-            residual, update, weight, q_out, scale_rows, scale_mma, num_rows, padded_rows
-        ).launch(grid=(padded_rows, 1, 1), block=(192, 1, 1), stream=stream, use_pdl=True)
-
-    @cute.kernel
-    def kernel(
-        self,
-        residual: cute.Pointer,
-        update: cute.Pointer,
-        weight: cute.Pointer,
-        q_out: cute.Pointer,
-        scale_rows: cute.Pointer,
-        scale_mma: cute.Pointer,
-        num_rows: Int32,
-        padded_rows: Int32,
-    ):
-        cute.arch.griddepcontrol_wait()
-        smem = cutlass.utils.SmemAllocator()
-        warp_buf = smem.allocate_tensor(Float32, cute.make_layout((6,)), byte_alignment=16)
-
-        row, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        warp = tid >> 5
-        lane = tid & 31
-        tile_k = tid >> 4  # 0..11 (16 threads per 128-elem k_tile)
-        lane16 = tid & 15
-
-        row_tile = Int64(row // Int32(128))
-        row_in_tile = row % Int32(128)
-        lane32 = row_in_tile % Int32(32)
-        quarter = row_in_tile // Int32(32)
-        mma_base = Int64(scale_mma.toint())
-
-        if row < num_rows:
-            row_bf16_off = Int64(row) * Int64(1536 * 2) + Int64(tid * 16)
-            w_off = Int64(tid * 16)
-            r0, r1, r2, r3 = ld_global_v4_u32(Int64(residual.toint()) + row_bf16_off)
-            r_pairs = (r0, r1, r2, r3)
-
-            vals = cute.make_rmem_tensor((8,), Float32)
-            ss = Float32(0.0)
-            if cutlass.const_expr(self.add_residual):
-                u0, u1, u2, u3 = ld_global_v4_u32(Int64(update.toint()) + row_bf16_off)
-                u_pairs = (u0, u1, u2, u3)
-                h_out = cute.make_rmem_tensor((4,), Uint32)
-                for i in cutlass.range_constexpr(4):
-                    a0, a1 = _unpack_bf16x2_to_f32x2(r_pairs[i])
-                    b0, b1 = _unpack_bf16x2_to_f32x2(u_pairs[i])
-                    hp = _pack_f32x2_to_bf16x2_exact(a0 + b0, a1 + b1)
-                    h_out[i] = hp
-                    h0, h1 = _unpack_bf16x2_to_f32x2(hp)
-                    vals[2 * i] = h0
-                    vals[2 * i + 1] = h1
-                    ss = ss + h0 * h0 + h1 * h1
-                st_global_v4_u32(Int64(residual.toint()) + row_bf16_off, h_out[0], h_out[1], h_out[2], h_out[3])
-            else:
-                for i in cutlass.range_constexpr(4):
-                    h0, h1 = _unpack_bf16x2_to_f32x2(r_pairs[i])
-                    vals[2 * i] = h0
-                    vals[2 * i + 1] = h1
-                    ss = ss + h0 * h0 + h1 * h1
-
-            for off in (16, 8, 4, 2, 1):
-                ss = ss + _shfl_xor_f32(ss, Int32(off))
-            if lane == 0:
-                warp_buf[warp] = ss
-            cute.arch.sync_threads()
-
-            tot_ss = Float32(0.0)
-            for wi in cutlass.range_constexpr(6):
-                tot_ss = tot_ss + warp_buf[wi]
-            inv_rms = cute.math.rsqrt(tot_ss * Float32(1.0 / 1536.0) + Float32(self.eps))
-
-            w0, w1, w2, w3 = ld_global_v4_u32(Int64(weight.toint()) + w_off)
-            w_pairs = (w0, w1, w2, w3)
-            q_vals = cute.make_rmem_tensor((8,), Float32)
-            for i in cutlass.range_constexpr(4):
-                g0, g1 = _unpack_bf16x2_to_f32x2(w_pairs[i])
-                yp = _pack_f32x2_to_bf16x2_exact(vals[2 * i] * inv_rms * g0, vals[2 * i + 1] * inv_rms * g1)
-                q_vals[2 * i], q_vals[2 * i + 1] = _unpack_bf16x2_to_f32x2(yp)
-
-            local_amax = fabs_f32(q_vals[0])
-            for i in cutlass.range_constexpr(1, 8):
-                local_amax = fmax_f32(local_amax, fabs_f32(q_vals[i]))
-
-            blk_amax = fmax_f32(local_amax, _shfl_xor_f32(local_amax, Int32(1)))
-            blk_amax = fmax_f32(blk_amax, _shfl_xor_f32(blk_amax, Int32(2)))
-
-            sb = Uint32(_UE8M0_ONE)
-            _, sb = pow2_ceil_ue8m0(blk_amax * Float32(1.0 / FLOAT8_E4M3_MAX))
-            if blk_amax == Float32(0.0):
-                sb = Uint32(_UE8M0_ONE)
-            inv_s = ue8m0_to_output_scale(sb)
-
-            p_lo = cvt_f32x4_to_e4m3x4(
-                q_vals[0] * inv_s, q_vals[1] * inv_s, q_vals[2] * inv_s, q_vals[3] * inv_s
-            )
-            p_hi = cvt_f32x4_to_e4m3x4(
-                q_vals[4] * inv_s, q_vals[5] * inv_s, q_vals[6] * inv_s, q_vals[7] * inv_s
-            )
-            packed64 = (Uint64(p_hi) << Uint64(32)) | Uint64(p_lo)
-            st_global_u64(Int64(q_out.toint()) + Int64(row) * Int64(1536) + Int64(tid * 8), packed64)
-
-            sb_1 = _shfl_xor_u32(sb, Int32(4))
-            pair = sb | (sb_1 << Uint32(8))
-            pair_hi = _shfl_xor_u32(pair, Int32(8))
-            packed4 = pair | (pair_hi << Uint32(16))
-
-            if lane16 == Int32(0):
-                sf_off = (
-                    row_tile * Int64(self.k_tiles * 512)
-                    + Int64(tile_k) * Int64(512)
-                    + Int64(lane32 * Int32(16) + quarter * Int32(4))
-                )
-                st_global_u32(mma_base + sf_off, packed4)
-                st_global_u32(Int64(scale_rows.toint()) + Int64(row) * Int64(48) + Int64(tile_k * 4), packed4)
-        else:
-            # Padded rows [num_rows, padded_rows): write UE8M0 0x7F into swizzled MMA scales.
-            if tid < 12:
-                sf_off = (
-                    row_tile * Int64(self.k_tiles * 512)
-                    + Int64(tid) * Int64(512)
-                    + Int64(lane32 * Int32(16) + quarter * Int32(4))
-                )
-                st_global_u32(mma_base + sf_off, Uint32(_UE8M0_ONE_X4))
-
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
-
-
-def _get_residual_rmsnorm_mxfp8(device: torch.device, add_residual: bool, eps: float):
-    key = ("dots_res_rmsnorm_mxfp8_1536", torch.cuda.get_device_capability(device), bool(add_residual), float(eps))
-    with _LOCK:
-        compiled = _CACHE.get(key)
-        if compiled is None:
-            entry = _ResidualRMSNormMXFP8(add_residual, eps)
-            with torch.cuda.device(device):
-                compiled = b12x_compile(
-                    entry,
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(Uint8, 16),
-                    _dummy_ptr(Uint8, 16),
-                    _dummy_ptr(Uint8, 16),
-                    Int32(1),
-                    Int32(128),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("dots.res_rmsnorm_mxfp8", 1, key),
-                )
-            _CACHE[key] = compiled
-        return compiled
-
-
-@torch.library.custom_op(
-    "flare_dots::residual_rmsnorm_mxfp8",
-    mutates_args=("residual", "q_out", "scale_rows", "scale_mma"),
-)
-def _op_residual_rmsnorm_mxfp8(
-    residual: torch.Tensor,
-    update: torch.Tensor | None,
-    weight: torch.Tensor,
-    q_out: torch.Tensor,
-    scale_rows: torch.Tensor,
-    scale_mma: torch.Tensor,
-    eps: float,
-) -> None:
-    add_res = update is not None
-    compiled = _get_residual_rmsnorm_mxfp8(residual.device, add_res, eps)
-    num_rows = int(residual.shape[0])
-    padded_rows = ((num_rows + 127) // 128) * 128
-    upd_t = update if add_res else residual
-    with torch.cuda.device(residual.device):
-        run_compiled(
-            compiled,
-            (
-                _ptr(residual, BFloat16, 16),
-                _ptr(upd_t, BFloat16, 16),
-                _ptr(weight, BFloat16, 16),
-                _ptr(q_out, Uint8, 16),
-                _ptr(scale_rows, Uint8, 16),
-                _ptr(scale_mma, Uint8, 16),
-                Int32(num_rows),
-                Int32(padded_rows),
-                current_cuda_stream(),
-            ),
-        )
-
-
-@_op_residual_rmsnorm_mxfp8.register_fake
-def _fake_residual_rmsnorm_mxfp8(residual, update, weight, q_out, scale_rows, scale_mma, eps) -> None:
-    pass
-
-
-def cute_residual_rmsnorm_mxfp8(
-    residual: torch.Tensor,
-    update: torch.Tensor | None,
-    weight: torch.Tensor,
-    q_out: torch.Tensor,
-    scale_rows: torch.Tensor,
-    scale_mma: torch.Tensor,
-    *,
-    eps: float,
-) -> None:
-    _op_residual_rmsnorm_mxfp8(
-        residual,
-        update,
-        weight,
-        q_out,
-        scale_rows,
-        scale_mma,
-        float(eps),
-    )
-
-
 def precompile_all(
     device: torch.device,
     *,
@@ -1332,11 +1076,7 @@ def precompile_all(
     _get_post_trunk_norm(device)
     _get_llm_qkv_rope_kv(device, False, max_pos)
     _get_llm_qkv_rope_kv(device, True, max_pos)
-    if include_mxfp8:
-        _get_residual_rmsnorm_mxfp8(device, False, 1e-5)
-        _get_residual_rmsnorm_mxfp8(device, True, 1e-5)
-        _get_residual_rmsnorm_mxfp8(device, False, 1e-6)
-        _get_residual_rmsnorm_mxfp8(device, True, 1e-6)
+    del include_mxfp8
     if include_fp8_vit:
         _get_vision_qkv_rope_split_fp8(device)
         _get_vision_sm120_fp8_attn_kernel(device)

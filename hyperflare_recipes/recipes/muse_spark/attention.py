@@ -9,8 +9,15 @@ import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import UnquantizedProjection
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+from hyperflare_recipes.components.paged_attention import (
+    PreparedFusedRoPEFP8KVWriter,
+    PreparedPagedAttention,
+    PreparedPagedKVWriter,
+    build_rope_cos_sin_cache,
+    supports_fused_rope_fp8_kv_write,
+)
 from hyperflare_recipes.components.window_attention import stage_windows, commit_window
+from ignition.preparation.persistent import persistent_empty
 
 from .pool import KV_DTYPE, PAGE_TOKENS
 
@@ -112,9 +119,64 @@ class PreparedAttention(torch.nn.Module):
         else:
             key, value, self.pages = self.key_cache, self.value_cache, metadata.page_table
         self.writer = None
+        self.fused_writer = None
         if geometry.window < 0 or mode == "decode":
-            self.writer = PreparedPagedKVWriter(scratch.key, scratch.value, key, value, self.slots,
-                                                  session=session, name=name + ".cache_write")
+            max_pos = int(
+                getattr(
+                    config,
+                    "context",
+                    config.text.get("max_position_embeddings", 0),
+                )
+            )
+            if (
+                geometry.window < 0
+                and (geometry.rotary_dim == 0 or max_pos > 0)
+                and supports_fused_rope_fp8_kv_write(
+                    source.device,
+                    num_q_heads=int(scratch.query.shape[1]),
+                    num_kv_heads=int(scratch.key.shape[1]),
+                    head_dim_k=int(geometry.key_dim),
+                    head_dim_v=int(geometry.value_dim),
+                    page_size=int(key.shape[1]),
+                    rotary_dim=int(geometry.rotary_dim),
+                    rope_style="neox",
+                    kv_dtype=key.dtype,
+                    q_norm_weight_dtype=torch.bfloat16,
+                    k_norm_weight_dtype=torch.bfloat16,
+                )
+            ):
+                q_norm_w = persistent_empty(
+                    (geometry.key_dim,), torch.bfloat16, source.device
+                ).fill_(float(self.query_factor))
+                k_norm_w = persistent_empty(
+                    (geometry.key_dim,), torch.bfloat16, source.device
+                ).fill_(1.0)
+                cos_sin_cache = (
+                    build_rope_cos_sin_cache(self.inverse, max_pos)
+                    if geometry.rotary_dim
+                    else None
+                )
+                self.fused_writer = PreparedFusedRoPEFP8KVWriter(
+                    scratch.query,
+                    scratch.key,
+                    scratch.value,
+                    key,
+                    value,
+                    self.slots,
+                    session=session,
+                    name=name + ".fused_rope_kv_write",
+                    q_out=scratch.query,
+                    q_norm_weight=q_norm_w,
+                    k_norm_weight=k_norm_w,
+                    cos_sin_cache=cos_sin_cache,
+                    positions=metadata.positions if geometry.rotary_dim else None,
+                    rotary_dim=int(geometry.rotary_dim),
+                    rope_style="neox",
+                    eps=float(self.eps),
+                ).functional()
+            else:
+                self.writer = PreparedPagedKVWriter(scratch.key, scratch.value, key, value, self.slots,
+                                                      session=session, name=name + ".cache_write")
         if geometry.window > 0:
             tuning_page_count = (key.shape[0] if mode in ("prefill", "verify") else
                                  (int(pool.memory_capacity[0].item()) - 1) * self.window_row_stride + geometry.window // PAGE_TOKENS)
@@ -138,40 +200,56 @@ class PreparedAttention(torch.nn.Module):
         heads, kv_heads = s.query.shape[1], s.key.shape[1]
         q, k, v, gate = projected.split((heads * a.key_dim, kv_heads * a.key_dim,
                                         kv_heads * a.value_dim, heads * a.value_dim), -1)
-        q = head_norm(q.view_as(s.query), self.eps) * self.query_factor
-        k = head_norm(k.view_as(s.key), self.eps)
-        if a.rotary_dim:
-            frequencies = m.positions.clamp_min(0).float()[:, None] * self.inverse[None]
-            angles = torch.cat((frequencies, frequencies), -1)
-            cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
-            q, k = self._rotary(q, cos, sin), self._rotary(k, cos, sin)
-        s.query.copy_(q)
-        s.key.copy_(k)
-        s.value.copy_(v.view_as(s.value))
-        if a.window < 0:
+        if self.fused_writer is not None:
             columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
             rows = torch.arange(m.positions.numel(), device=m.positions.device)
             pages = m.token_page_table[rows, columns]
             self.slots.copy_(torch.where(m.positions >= 0, pages.long() * PAGE_TOKENS
                                         + m.positions.remainder(PAGE_TOKENS), -1))
             self.lengths.copy_((m.starts + m.lengths).int())
-        elif self.mode == "decode":
-            self.pages.copy_(m.state_rows[:, None] * self.window_row_stride + self.window_columns[None])
-            self.lengths.copy_((m.starts + m.lengths).clamp(max=a.window).int())
-            self.slots.copy_(torch.where(m.positions >= 0,
-                m.state_rows[m.requests] * self.window_row_stride * PAGE_TOKENS + m.positions.remainder(a.window), -1))
-        elif self.mode == "prefill":
-            stage_windows(self.key_cache, s.key, s.window_key, m)
-            stage_windows(self.value_cache, s.value, s.window_value, m)
-            self.lengths.copy_(m.starts.clamp(max=a.window).int() + m.lengths)
+            self.fused_writer(
+                q.view_as(s.query),
+                k.view_as(s.key),
+                v.view_as(s.value),
+                self.slots,
+                m.positions if a.rotary_dim else None,
+                q_out=s.query,
+            )
         else:
-            self.retained_key.copy_(s.key)
-            self.retained_value.copy_(s.value)
-            stage_windows(self.key_cache, s.key, self.staged_key, m)
-            stage_windows(self.value_cache, s.value, self.staged_value, m)
-            self.lengths.copy_(m.starts.clamp(max=a.window).int() + m.lengths)
-        if self.writer is not None:
-            self.writer()
+            q = head_norm(q.view_as(s.query), self.eps) * self.query_factor
+            k = head_norm(k.view_as(s.key), self.eps)
+            if a.rotary_dim:
+                frequencies = m.positions.clamp_min(0).float()[:, None] * self.inverse[None]
+                angles = torch.cat((frequencies, frequencies), -1)
+                cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
+                q, k = self._rotary(q, cos, sin), self._rotary(k, cos, sin)
+            s.query.copy_(q)
+            s.key.copy_(k)
+            s.value.copy_(v.view_as(s.value))
+            if a.window < 0:
+                columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+                rows = torch.arange(m.positions.numel(), device=m.positions.device)
+                pages = m.token_page_table[rows, columns]
+                self.slots.copy_(torch.where(m.positions >= 0, pages.long() * PAGE_TOKENS
+                                            + m.positions.remainder(PAGE_TOKENS), -1))
+                self.lengths.copy_((m.starts + m.lengths).int())
+            elif self.mode == "decode":
+                self.pages.copy_(m.state_rows[:, None] * self.window_row_stride + self.window_columns[None])
+                self.lengths.copy_((m.starts + m.lengths).clamp(max=a.window).int())
+                self.slots.copy_(torch.where(m.positions >= 0,
+                    m.state_rows[m.requests] * self.window_row_stride * PAGE_TOKENS + m.positions.remainder(a.window), -1))
+            elif self.mode == "prefill":
+                stage_windows(self.key_cache, s.key, s.window_key, m)
+                stage_windows(self.value_cache, s.value, s.window_value, m)
+                self.lengths.copy_(m.starts.clamp(max=a.window).int() + m.lengths)
+            else:
+                self.retained_key.copy_(s.key)
+                self.retained_value.copy_(s.value)
+                stage_windows(self.key_cache, s.key, self.staged_key, m)
+                stage_windows(self.value_cache, s.value, self.staged_value, m)
+                self.lengths.copy_(m.starts.clamp(max=a.window).int() + m.lengths)
+            if self.writer is not None:
+                self.writer()
         self.attention()
         if a.window > 0 and self.mode == "prefill":
             commit_window(self.key_cache, s.key, m.state_rows[0], m.starts[0], m.lengths[0])

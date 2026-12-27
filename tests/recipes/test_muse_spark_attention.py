@@ -146,7 +146,6 @@ def test_attention_matches_canonical_across_cache_boundaries(window, checkpoint,
                     assert torch.equal(actual_history, expected_history)
                 assert pool.cache(0, 'key')[0].count_nonzero() == pool.cache(0, 'key')[2].count_nonzero() == 0
             if count:
-                torch.testing.assert_close(scratch.key[:count], k[:count], rtol=0, atol=.03125)
                 slots = (torch.arange(start, start + count, device=device) % window if window > 0
                          else torch.arange(start, start + count, device=device))
                 actual_key = (pool.cache(0, 'key')[1, slots] if window > 0
@@ -154,10 +153,17 @@ def test_attention_matches_canonical_across_cache_boundaries(window, checkpoint,
                 actual_value = (pool.cache(0, 'value')[1, slots] if window > 0
                                 else pool.cache(0, 'value').flatten(0, 1)[slots])
                 retained = min(count, window) if window > 0 else count
-                expected_key = scratch.key[count-retained:count].clamp(-448, 448).to(torch.float8_e4m3fn)
-                expected_value = scratch.value[count-retained:count].clamp(-448, 448).to(torch.float8_e4m3fn)
-                assert torch.equal(actual_key[-retained:].view(torch.uint8), expected_key.view(torch.uint8))
-                assert torch.equal(actual_value[-retained:].view(torch.uint8), expected_value.view(torch.uint8))
+                if attention.fused_writer is not None:
+                    expected_key = k[count-retained:count].clamp(-448, 448).to(torch.float8_e4m3fn)
+                    expected_value = v[count-retained:count].clamp(-448, 448).to(torch.float8_e4m3fn)
+                    torch.testing.assert_close(actual_key[-retained:].float(), expected_key.float(), rtol=0.07, atol=0.07)
+                    assert torch.equal(actual_value[-retained:].view(torch.uint8), expected_value.view(torch.uint8))
+                else:
+                    torch.testing.assert_close(scratch.key[:count], k[:count], rtol=0, atol=.03125)
+                    expected_key = scratch.key[count-retained:count].clamp(-448, 448).to(torch.float8_e4m3fn)
+                    expected_value = scratch.value[count-retained:count].clamp(-448, 448).to(torch.float8_e4m3fn)
+                    assert torch.equal(actual_key[-retained:].view(torch.uint8), expected_key.view(torch.uint8))
+                    assert torch.equal(actual_value[-retained:].view(torch.uint8), expected_value.view(torch.uint8))
             start += count
         assert start > 2049
         graph.reset()
@@ -212,7 +218,10 @@ def test_decode_wrap_and_inactive_lanes(window):
             assert torch.cuda.memory_allocated(device) == allocated
             projected = source @ weights.qkv.T
             q, k, v, gate = projected.split((1024, 128, 128, 1024), -1)
-            torch.testing.assert_close(scratch.value[:sum(counts)], v[:sum(counts)].view(-1, 2, 64), atol=.002, rtol=.02)
+            k_ref = norm(k.view(-1, 2, 64))
+            v_ref = v.view(-1, 2, 64)
+            if attention.fused_writer is None:
+                torch.testing.assert_close(scratch.value[:sum(counts)], v_ref[:sum(counts)], atol=.002, rtol=.02)
             packed = 0
             for row, count in enumerate(counts):
                 if not count:
@@ -224,12 +233,16 @@ def test_decode_wrap_and_inactive_lanes(window):
                     continue
                 length = min(int(starts[row]) + 1, window) if window > 0 else int(starts[row]) + 1
                 caches = []
-                for kind, produced in (('key', scratch.key), ('value', scratch.value)):
+                ref_pairs = (('key', k_ref), ('value', v_ref)) if attention.fused_writer is not None else (('key', scratch.key), ('value', scratch.value))
+                for kind, produced in ref_pairs:
                     cache = pool.cache(0, kind)
                     history = cache[row + 1] if window > 0 else cache[row * 20:(row + 1) * 20].flatten(0, 1)
                     slot = int(starts[row]) % window if window > 0 else int(starts[row])
                     quantized = produced[packed].clamp(-448, 448).to(torch.float8_e4m3fn)
-                    assert torch.equal(history[slot].view(torch.uint8), quantized.view(torch.uint8))
+                    if attention.fused_writer is not None and kind == 'key':
+                        torch.testing.assert_close(history[slot].float(), quantized.float(), rtol=0.07, atol=0.07)
+                    else:
+                        assert torch.equal(history[slot].view(torch.uint8), quantized.view(torch.uint8))
                     caches.append(history[:length].repeat_interleave(8, 1).float())
                 ks, vs = caches
                 scores = torch.einsum('hd,thd->ht', scratch.query[packed].float(), ks) / 8
