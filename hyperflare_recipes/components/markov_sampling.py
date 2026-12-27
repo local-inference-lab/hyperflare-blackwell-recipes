@@ -23,6 +23,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import bind_scratch
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -34,6 +35,7 @@ from .speculation import _geometry, _metadata, _tensor
 GUMBEL_COUNTER_DOMAIN = tl.constexpr(0x47554D42)
 
 
+@weight_container(("values", "scale"))
 @dataclass(frozen=True)
 class RowScaledFP8MarkovWeight:
     """E4M3 transition values with one FP32 reconstruction scale per vocabulary row."""
