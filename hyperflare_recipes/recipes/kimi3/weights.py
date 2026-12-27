@@ -38,6 +38,7 @@ class ModelWeights:
     vision: object = None
     draft: object = None
     bpe_shadow_guard: object = None
+    think_close_guard: object = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
@@ -45,7 +46,7 @@ class ModelWeights:
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
-             replicate_routers=False, bpe_shadow_guard=None):
+             replicate_routers=False, bpe_shadow_guard=None, think_close_guard=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -135,9 +136,20 @@ class ModelWeights:
                 gap_min=bpe_shadow_guard.gap_min,
                 max_tail_r=bpe_shadow_guard.max_tail_r,
             )
+        tc_guard = None
+        if think_close_guard is not None and think_close_guard.enabled:
+            from hyperflare_recipes.recipes.kimi3.think_close_guard import ThinkCloseGuardWeights
+
+            tc_guard = ThinkCloseGuardWeights.from_checkpoint(
+                manifest.snapshot,
+                device,
+                vocab_size=config.vocabulary,
+                min_tokens=think_close_guard.effective_min_tokens,
+                penalty=think_close_guard.effective_penalty,
+            )
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),
                    loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft,
-                   bpe_shadow_guard=shadow_guard)
+                   bpe_shadow_guard=shadow_guard, think_close_guard=tc_guard)
 
 
 class KimiWeightLoader(DirectWeightLoader):

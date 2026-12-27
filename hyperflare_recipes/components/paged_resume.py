@@ -20,6 +20,7 @@ class PreparedResume:
     compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
     bpe_shadow_guard = None
     _bpe_shadow_grammar_wait = None
+    completion_hook = None
 
     def __init__(
         self,
@@ -42,6 +43,7 @@ class PreparedResume:
         workspace=None,
         grammar_delivery=None,
         bpe_shadow_guard=None,
+        completion_hook=None,
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
@@ -51,6 +53,7 @@ class PreparedResume:
             if (bpe_shadow_guard is not None and bpe_shadow_guard.enabled)
             else None
         )
+        self.completion_hook = completion_hook
         self.grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
         self.state = PreparedResumeState(
             requests,
@@ -144,6 +147,13 @@ class PreparedResume:
                 self.inputs.row_generations[: self._rows],
                 self.inputs.live_rows,
                 grammar_delivery=self.grammar_delivery,
+            )
+        if self.completion_hook is not None:
+            self.completion_hook.on_resume(
+                logits,
+                requests=self.requests,
+                inputs=self.inputs,
+                rows=self._rows,
             )
         self.completion.run(logits)
         return hidden, logits
