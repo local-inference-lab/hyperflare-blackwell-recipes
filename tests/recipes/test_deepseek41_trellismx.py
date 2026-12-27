@@ -1655,3 +1655,83 @@ def test_deepseek_weight_loader_releases_trellismx_page_cache_after_offload_inge
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
     _make_loader(src_tp2, world_size=2).load_layer(0)
     assert events == [("ingest", 0)]
+
+
+def test_bvt32_sidecar_resolution_world_size_guard_and_persist(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+    from hyperflare_recipes.recipes.deepseek41.trellismx import load_ds41_trellis_experts
+
+    sidecar_dir = tmp_path / "trellismx_bvt32_tp2"
+    sidecar_dir.mkdir()
+    for rank in (0, 1):
+        save_file(
+            {"w1_codes": torch.zeros((16,), dtype=torch.uint8)},
+            str(sidecar_dir / f"layer-000-rank-{rank}.safetensors"),
+            metadata={
+                "schema": "bvt32-e2m1-tp2.v1",
+                "tp_size": "2",
+                "rank": str(rank),
+                "layer": "0",
+            },
+        )
+
+    src_auto = resolve_trellismx_source(tmp_path, world_size=None, num_layers=1)
+    assert src_auto is not None
+    assert src_auto.is_bvt32 is True
+    assert src_auto.source_tp_size == 2
+    assert src_auto.root_dir == sidecar_dir.resolve()
+
+    src_tp2 = resolve_trellismx_source(tmp_path, world_size=2, num_layers=1)
+    assert src_tp2 is not None and src_tp2.is_bvt32 is True
+
+    # Mismatched world_size against a TP=2 BVT32 sidecar must fail closed instead of loading wrong shapes.
+    for bad_ws in (1, 4):
+        with pytest.raises(ValueError, match="cannot be loaded for world_size"):
+            load_ds41_trellis_experts(
+                src_auto,
+                layer=0,
+                rank=0,
+                world_size=bad_ws,
+                num_experts=384,
+                hidden_size=5120,
+                global_intermediate_size=2304,
+                top_k=8,
+                swiglu_limit=10.0,
+                device=torch.device("cpu"),
+            )
+
+    # persist_p8_runtime_fields(..., is_v9_e2m1=True) copies every CUDA persistent tensor into CoreStorage.
+    copied: list[str] = []
+    recorded: list[int] = []
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    fake_a = torch.zeros((8,), dtype=torch.uint8).as_subclass(_FakeCudaTensor)
+    fake_b = torch.ones((4,), dtype=torch.float16).as_subclass(_FakeCudaTensor)
+    fake_rt = SimpleNamespace(
+        is_v9_e2m1=True,
+        persistent_tensors=("w1_codes", "w1_row_scales"),
+        w1_codes=fake_a,
+        w1_row_scales=fake_b,
+    )
+    monkeypatch.setattr(
+        packer_mod,
+        "persistent_copy",
+        lambda t: (copied.append(str(t.dtype)), t.clone())[1],
+    )
+    monkeypatch.setattr(
+        packer_mod,
+        "record_numeric_tensor",
+        lambda t: recorded.append(int(t.numel())),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    packer_mod.persist_p8_runtime_fields(fake_rt, include_streams=True)
+    assert copied == ["torch.uint8", "torch.float16"]
+    assert recorded == [8, 4]
+    assert fake_rt.w1_codes is not fake_a
+    assert fake_rt.w1_row_scales is not fake_b

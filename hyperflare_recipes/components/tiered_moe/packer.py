@@ -1230,8 +1230,20 @@ class TrellisSlabLayout:
 
 
 def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> None:
-    """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata."""
+    """Copy P8 (or BVT32) runtime persistent tensors into Ignition's CoreStorage arena and record metadata."""
     import dataclasses
+
+    if bool(getattr(p8_rt, "is_v9_e2m1", False)):
+        for attr in p8_rt.persistent_tensors:
+            old = getattr(p8_rt, attr)
+            if isinstance(old, torch.Tensor) and old.is_cuda:
+                pt = persistent_copy(old)
+                record_numeric_tensor(pt)
+                setattr(p8_rt, attr, pt)
+                del old
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return
 
     if include_streams:
         old = p8_rt.w13_stream

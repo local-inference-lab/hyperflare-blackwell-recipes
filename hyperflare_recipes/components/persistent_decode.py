@@ -568,6 +568,10 @@ def _inspect_trellismx_p8(
         product_name="cuda",
     )
     p8_config = _p8_default_config(p8_query, dev_id)
+    if bool(getattr(p8_moe, "is_bvt32", False)):
+        if not bool(getattr(p8_moe, "apply_h128_in", True)):
+            return None
+        return ("bvt32_h128", 0, True, p8_config, attachment)
     l_spec = p8_moe.launch_spec(p8_config)
     materialized, small_m = _select_arm(l_spec, int(tokens))
     tile_m = int(arm_key(l_spec, materialized, small_m, expected_m=int(tokens))[2])
@@ -1747,6 +1751,7 @@ class PreparedPersistentDecodeLayer:
             "rank": self.rank,
             "max_tokens": self.compile_max_tokens,
             "fp16_route_output": self.fp16_route_output,
+            "v9_direct_fp16": (self.p8_input_mode == "bvt32_h128"),
             "transport": mlp_transport,
             "wire_mode": mlp_wire,
             "epilogue_mode": self.epilogue_mode,
@@ -1967,7 +1972,8 @@ class PreparedPersistentDecodeLayer:
                     from b12x.moe._shared.p8.plan import launch_spec
 
                     factory = p8_att.programs[0]
-                    p8_spec = launch_spec(p8_att.program_spec(), eff_p8)
+                    raw_spec = p8_att.program_spec()
+                    p8_spec = raw_spec if getattr(raw_spec, "is_bvt32", False) else launch_spec(raw_spec, eff_p8)
                     programs = CompileJob.create(
                         factory, p8_spec, int(self.max_tokens), int(ordinal)
                     ).invoke()

@@ -1750,3 +1750,61 @@ def test_record_active_sm_requirement_and_l2_persistence_guards(monkeypatch):
         (0x1111, int(buf_b.data_ptr())),
         (0x2222, int(buf_b.data_ptr())),
     ]
+
+
+def test_inspect_trellismx_p8_bvt32_h128_contract_and_apply_h128_guard(monkeypatch):
+    """_inspect_trellismx_p8 admits bvt32_h128 only when is_bvt32=True and apply_h128_in=True."""
+    import b12x.moe.fused_moe.trellismx_p8 as tmx_p8_mod
+
+    dev = torch.device("cuda", 0)
+    spec = SimpleNamespace(
+        is_v9_e2m1=True,
+        direct_tokens=128,
+        mac_override=None,
+        grouped_tile_m=64,
+        csf_inline_scales=False,
+    )
+    contract = SimpleNamespace(
+        device=dev,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=1152,
+        top_k=8,
+        bits=2,
+        rate_set=("r175", "dual2"),
+        alphabet="e2m1",
+    )
+
+    def _run_with(apply_h128_in: bool):
+        runtime = SimpleNamespace(
+            is_bvt32=True,
+            full_coupled=True,
+            deterministic_output=True,
+            apply_h128_in=apply_h128_in,
+        )
+        attachment = SimpleNamespace(
+            runtime=runtime,
+            contract=contract,
+            backend=SimpleNamespace(identity="bvt32-test", package="b12x"),
+            options=SimpleNamespace(identity="default"),
+            program_spec=lambda: spec,
+        )
+        attachment.require_live = lambda: attachment
+        monkeypatch.setattr(tmx_p8_mod, "trellismx_p8_attachment", lambda _e: attachment)
+        monkeypatch.setattr(tmx_p8_mod, "_p8_default_config", lambda _q, _d: object())
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+        monkeypatch.setattr(pd_mod, "get_active_sm_count", lambda _d: 188)
+        return pd_mod._inspect_trellismx_p8(
+            object(), tokens=16, hidden_size=5120, top_k=8, device=dev
+        )
+
+    res_ok = _run_with(apply_h128_in=True)
+    assert res_ok is not None
+    p8_input_mode, rp2_stride, fp16_route_output, _cfg, att = res_ok
+    assert p8_input_mode == "bvt32_h128"
+    assert rp2_stride == 0
+    assert fp16_route_output is True
+    assert att.runtime.is_bvt32 is True
+
+    # Failing closed when apply_h128_in=False prevents silent Hadamard mismatch.
+    assert _run_with(apply_h128_in=False) is None
