@@ -147,7 +147,11 @@ def _draft_collapse_and_rmsnorm(
         norm_out = torch.empty((rows, dim), dtype=torch.bfloat16, device=residual.device)
         block_d = max(64, triton.next_power_of_2(dim))
         warps = 8 if block_d >= 2048 else 4
-        pos_c = positions.to(torch.int64).contiguous() if positions is not None else head_out
+        pos_c = (
+            positions.to(torch.int64).contiguous()
+            if positions is not None
+            else torch.empty((1,), dtype=torch.int64, device=residual.device)
+        )
         torch.library.wrap_triton(_draft_collapse_and_rmsnorm_kernel)[(rows,)](
             res_c,
             mix_c,
@@ -1635,11 +1639,15 @@ class PreparedGlobalKVTap:
             res_src = residual_4lane.contiguous()
         else:
             head_out = torch.empty((total_rows, self.dim), dtype=torch.bfloat16, device=dev)
-            res_src = residual_add.contiguous() if add_res else head_out
+            res_src = (
+                residual_add.contiguous()
+                if add_res
+                else torch.empty((1,), dtype=torch.bfloat16, device=dev)
+            )
         ss_part = (
             torch.empty((total_rows, num_ss), dtype=torch.float32, device=dev)
             if emit_ss
-            else head_out
+            else torch.empty((1,), dtype=torch.float32, device=dev)
         )
         bk_oup = min(256, self.o_rank)
         torch.library.wrap_triton(_global_kv_tap_o_up_epilogue_kernel)[(num_ss, m_tiles)](

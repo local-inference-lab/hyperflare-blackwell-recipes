@@ -490,7 +490,11 @@ def commit_tree_global_kv_batched6(r2_entries, r1_entries, counts, metadata, acc
         if err is not None:
             return False
         lat_i32 = lat_cache.view(torch.int32)
-        idx_i32 = idx_cache.view(torch.int32) if has_idx else lat_i32
+        idx_i32 = (
+            idx_cache.view(torch.int32)
+            if has_idx
+            else torch.empty((1,), dtype=torch.int32, device=lat_cache.device)
+        )
         dpv, dpg, dpp = pviews
         vals = record.values
         gates = record.gates
@@ -549,7 +553,11 @@ def commit_tree_global_kv_batched6(r2_entries, r1_entries, counts, metadata, acc
         if err is not None or max_tok != r2_max_tok:
             return False
         lat_i32 = lat_cache.view(torch.int32)
-        idx_i32 = idx_cache.view(torch.int32) if has_idx else lat_i32
+        idx_i32 = (
+            idx_cache.view(torch.int32)
+            if has_idx
+            else torch.empty((1,), dtype=torch.int32, device=lat_cache.device)
+        )
         num_pages = int(lat_cache.shape[0])
         if r1_lat_stride is None:
             r1_num_pages = num_pages
@@ -651,14 +659,22 @@ def commit_tree_global_kv_layer(
 
     lat_i32 = latent_cache.view(torch.int32)
     has_idx = indexer_cache is not None
-    idx_i32 = indexer_cache.view(torch.int32) if has_idx else lat_i32
+    idx_i32 = (
+        indexer_cache.view(torch.int32)
+        if has_idx
+        else torch.empty((1,), dtype=torch.int32, device=latent_cache.device)
+    )
     if has_pending:
         dpv, dpg, dpp = pending_views
         vals = values
         g_t = gates
         pending_block = min(512, max(16, triton.next_power_of_2(pending_width)))
     else:
-        dpv = dpg = dpp = vals = g_t = lat_i32
+        vals = torch.empty((1,), dtype=torch.bfloat16, device=latent_cache.device)
+        g_t = torch.empty((1,), dtype=torch.bfloat16, device=latent_cache.device)
+        dpv = torch.empty((1,), dtype=torch.bfloat16, device=latent_cache.device)
+        dpg = torch.empty((1,), dtype=torch.bfloat16, device=latent_cache.device)
+        dpp = torch.empty((1,), dtype=torch.int64, device=latent_cache.device)
         pending_width = 512
         pending_block = 512
     path_c = accepted_path.contiguous()

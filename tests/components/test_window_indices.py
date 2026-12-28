@@ -277,3 +277,47 @@ def test_deepseek4_ragged_window_staging_uses_request_width():
         page_size=132, width=128, visible=None)
     expected()
     assert_metadata_equal(packet, expected)
+
+
+def test_tree_window_indices_fail_closed_on_visible_replay_start_and_page_size_bounds():
+    """PreparedWindowIndices(tree_parents=...) rejects visible, replay_start, and page_size outside (128, 192]."""
+    metadata = Metadata.allocate(4, 1, 4, "cpu", max_query_tokens=4)
+    set_metadata(metadata, [10], [4])
+    parents = torch.tensor([-1, 0, 0, 2], dtype=torch.int32)
+
+    valid = PreparedWindowIndices(metadata, mode="verify", tokens=4, page_size=132, width=132).functional()
+    packet = valid(metadata, tree_parents=parents)
+    assert packet.window_slots.tolist() == [128, 129, 130, 131]
+
+    with pytest.raises(ValueError, match="visible or replay_start"):
+        valid(metadata, visible=(torch.zeros(4), torch.zeros(4)), tree_parents=parents)
+    with pytest.raises(ValueError, match="visible or replay_start"):
+        valid(metadata, replay_start=torch.zeros(1, dtype=torch.int64), tree_parents=parents)
+
+    for bad_page_size in (128, 193, 256):
+        bad = PreparedWindowIndices(
+            metadata, mode="verify", tokens=4, page_size=bad_page_size, width=128
+        ).functional()
+        with pytest.raises(ValueError, match="128 < page_size <= 192"):
+            bad(metadata, tree_parents=parents)
+
+    # Reject synthetic max_query_tokens exceeding staging_tokens (page_size - 128).
+    undersized = PreparedWindowIndices(
+        metadata, mode="verify", tokens=4, page_size=129, width=132
+    ).functional()
+    with pytest.raises(ValueError, match="max_query_tokens"):
+        undersized(metadata, tree_parents=parents)
+
+    # Boundary page sizes 129 (staging=1, 1-token metadata) and 192 (staging=64) are accepted.
+    meta1 = Metadata.allocate(1, 1, 1, "cpu", max_query_tokens=1)
+    set_metadata(meta1, [10], [1])
+    parents1 = torch.tensor([-1], dtype=torch.int32)
+    edge129 = PreparedWindowIndices(
+        meta1, mode="verify", tokens=1, page_size=129, width=129
+    ).functional()
+    assert edge129(meta1, tree_parents=parents1).window_page_size == 129
+
+    edge192 = PreparedWindowIndices(
+        metadata, mode="verify", tokens=4, page_size=192, width=132
+    ).functional()
+    assert edge192(metadata, tree_parents=parents).window_page_size == 192

@@ -7,6 +7,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
+from pathlib import Path
 import sys
 
 import torch
@@ -34,6 +35,12 @@ from .config import (
     ModelConfig,
     row_shard_attention_encoder_layers,
     supports_direct_view_attention,
+)
+from .solodspark_weights import (
+    GlobalKVTapWeights,
+    SoloDSparkArtifacts,
+    inspect_solodspark_checkpoint,
+    resolve_mtp_merged_dir,
 )
 from .steering import SteeringSidecar
 from ignition.preparation.rebuild_manifest import (
@@ -349,7 +356,7 @@ def _slice_replicated_attention_views(
     return q_b_view, wo_a_view
 
 
-@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
+@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head', 'global_kv_tap'))
 @dataclass(frozen=True)
 class DSparkWeights:
     layers: tuple[LayerWeights, ...]
@@ -361,17 +368,63 @@ class DSparkWeights:
     markov_head: object
     confidence_head: torch.Tensor | None = None
     draft_head: object | None = None
+    global_kv_tap: GlobalKVTapWeights | None = None
 
     @classmethod
     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
              park_markov_embedding=None):
         config = loader.config.draft
+        text = loader.config.text
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
         main_rows = main_projection_partition(
-            loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+            text["hidden_size"], loader.shard, block_size=loader.block_size
         )
+        kv_source_ids = text.get("kv_source_layer_ids") or ()
+        idx_source_ids = text.get("index_source_layer_ids") or ()
+        default_kv_layer = int(kv_source_ids[-1]) if kv_source_ids else 20
+        default_idx_layer = int(idx_source_ids[-1]) if idx_source_ids else 36
+        merge_manifest = getattr(loader, "_solodspark_merge_manifest", None)
+        gkv_meta = merge_manifest.get("global_kv_tap") if isinstance(merge_manifest, Mapping) else None
+        if isinstance(gkv_meta, Mapping) and gkv_meta.get("enabled") is False:
+            global_kv_tap = None
+        else:
+            raw_prefix = gkv_meta.get("prefix") if isinstance(gkv_meta, Mapping) else None
+            gkv_prefix = str(raw_prefix) if isinstance(raw_prefix, str) and raw_prefix else None
+            gkv_placement = gkv_meta.get("placement") if isinstance(gkv_meta, Mapping) else None
+            raw_widen = gkv_meta.get("index_widen_width") if isinstance(gkv_meta, Mapping) else None
+            raw_max_batch = gkv_meta.get("max_batch") if isinstance(gkv_meta, Mapping) else None
+            gkv_widen_width = 1 if raw_widen is None else raw_widen
+            gkv_max_batch = 15 if raw_max_batch is None else raw_max_batch
+            gkv_kv_layer = (
+                int(gkv_meta["kv_source_layer"])
+                if isinstance(gkv_meta, Mapping) and gkv_meta.get("kv_source_layer") is not None
+                else default_kv_layer
+            )
+            gkv_idx_layer = (
+                int(gkv_meta["index_source_layer"])
+                if isinstance(gkv_meta, Mapping) and gkv_meta.get("index_source_layer") is not None
+                else default_idx_layer
+            )
+            fallback_prefixes = (
+                f"{last}.global_kv_tap",
+                "mtp.1.global_kv_tap",
+                f"model.layers.{last}.global_kv_tap",
+                "model.layers.mtp.1.global_kv_tap",
+                "global_kv_tap",
+            )
+            global_kv_tap = GlobalKVTapWeights.load_from_loader(
+                loader,
+                prefix=gkv_prefix,
+                fallback_prefixes=fallback_prefixes,
+                head_dim=int(text["head_dim"]),
+                kv_source_layer=gkv_kv_layer,
+                index_source_layer=gkv_idx_layer,
+                placement=gkv_placement,
+                index_widen_width=gkv_widen_width,
+                max_batch=gkv_max_batch,
+            )
         embed_name = last + ".markov_head.embed.weight"
         if park_markov_embedding is None:
             markov_embedding = loader.load_tensor(embed_name)
@@ -380,6 +433,14 @@ class DSparkWeights:
                 markov_embedding = _park_on_host(
                     park_markov_embedding, embed_name, loader.load_tensor(embed_name, temporary=True),
                 )
+        if vocabulary_parallel_sampling:
+            markov_rows = loader.shard.padded_partition(129280, alignment=64)
+            markov_head = loader.load_padded_tensor(markov_name, rows=markov_rows, temporary=temporary)
+        else:
+            markov_head = loader.load_tensor(markov_name, temporary=temporary)
+        confidence_head = (
+            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None
+        )
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             loader.load_linear("mtp.0.main_proj", rows=main_rows),
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
@@ -387,10 +448,9 @@ class DSparkWeights:
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
             loader.load_tensor(last + ".norm.weight"), markov_embedding,
-            loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
-                                      temporary=temporary) if vocabulary_parallel_sampling
-            else loader.load_tensor(markov_name, temporary=temporary),
-            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None)
+            markov_head,
+            confidence_head,
+            global_kv_tap=global_kv_tap)
 
 
 @dataclass(frozen=True)
@@ -406,6 +466,14 @@ class ModelWeights:
     vision: dict | None = None
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
+    solodspark: SoloDSparkArtifacts | None = None
+
+    @property
+    def effective_draft_head(self):
+        """Return the effective draft vocabulary head, sharing target BF16 ``head`` when unquantized."""
+        if self.draft is None:
+            return None
+        return self.head if self.draft.draft_head is None else self.draft.draft_head
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
@@ -413,7 +481,8 @@ class ModelWeights:
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None,
+             solodspark_checkpoint=None, require_litetree=False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -423,6 +492,7 @@ class ModelWeights:
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
         zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
+        solodspark_artifacts = None
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
@@ -433,7 +503,8 @@ class ModelWeights:
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
-                                 peers=peers) as loader:
+                                 peers=peers,
+                                 solodspark_checkpoint=solodspark_checkpoint) as loader:
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -480,6 +551,11 @@ class ModelWeights:
                     draft = replace(draft, draft_head=nvfp4_draft_head(head))
                 elif draft_head_quantization == "mxfp8":
                     draft = replace(draft, draft_head=mxfp8_draft_head(head))
+                elif draft_head_quantization not in (None, "bf16"):
+                    raise ValueError(
+                        f"DeepSeek V4.1 draft_head_quantization must be None, 'bf16', 'nvfp4', or 'mxfp8', "
+                        f"got {draft_head_quantization!r}"
+                    )
                 if markov_head_quantization == "nvfp4":
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
                 elif markov_head_quantization == "fp8":
@@ -492,6 +568,38 @@ class ModelWeights:
                     i: loader.load_replicated_attention_sinks(i)
                     for i in row_shard_attention_encoder_layers(config)
                 }
+            if solodspark_checkpoint is not None:
+                sd_info = inspect_solodspark_checkpoint(
+                    solodspark_checkpoint, verify_sha256=True, require_litetree=require_litetree
+                )
+                sd_root = Path(solodspark_checkpoint).expanduser()
+                has_markov_fusion = (
+                    (sd_root / "litetree" / "markov_fusion.safetensors").is_file()
+                    or (sd_root / "markov_fusion.safetensors").is_file()
+                )
+                replicated_mk = None
+                if (
+                    dspark
+                    and sd_info["has_litetree"]
+                    and not has_markov_fusion
+                    and vocabulary_parallel_sampling
+                    and shard.world_size > 1
+                ):
+                    last_mtp = f"mtp.{config.draft.layers - 1}"
+                    mk_key = f"{last_mtp}.markov_head.head.weight"
+                    if markov_head_quantization == "fp8":
+                        replicated_mk = fp8_markov_head(
+                            loader.load_tensor(mk_key, temporary=True)
+                        )
+                    else:
+                        replicated_mk = loader.load_tensor(mk_key)
+                solodspark_artifacts = SoloDSparkArtifacts.load(
+                    solodspark_checkpoint,
+                    device,
+                    expected_embedding=embedding,
+                    require_litetree=require_litetree,
+                    replicated_markov_head=replicated_mk,
+                )
         steering = (
             None
             if steering_sidecar is None
@@ -503,7 +611,8 @@ class ModelWeights:
             )
         )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering,
+                     solodspark_artifacts)
         annotate_deepseek41_weights(
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
@@ -514,13 +623,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
+                 solodspark_checkpoint=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
+        self.solodspark_checkpoint = (
+            None if solodspark_checkpoint is None else Path(solodspark_checkpoint).expanduser()
+        )
         self.expert_scale_compression = expert_scale_compression
         if self.config.is_exl3:
             self.trellismx_source = None
@@ -552,6 +665,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self._expert_scale_scratch = {}
         self._exl3_cache = Exl3DequantCache()
         self._replicated_attention: dict[int, dict] = {}
+        self._solodspark_merge_manifest = {}
         super().__init__(
             manifest,
             device,
@@ -581,11 +695,86 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             else frozenset()
         )
 
+    def __enter__(self):
+        super().__enter__()
+        if self.dspark and self.solodspark_checkpoint is not None:
+            merged_dir = resolve_mtp_merged_dir(self.solodspark_checkpoint)
+            if merged_dir is not None:
+                merged_path = merged_dir / "mtp_merged.safetensors"
+                info = inspect_solodspark_checkpoint(
+                    self.solodspark_checkpoint, verify_sha256=True, require_litetree=False
+                )
+                manifest = info.get("merge_manifest") or {}
+                self._solodspark_merge_manifest = dict(manifest) if isinstance(manifest, Mapping) else {}
+                output_dtype = manifest.get("output_dtype", "fp8")
+                if str(output_dtype).lower() not in ("fp8", "mxfp8"):
+                    raise ValueError(
+                        f"SoloDSpark mtp_merged.safetensors requires native FP8/MXFP8 merged weights "
+                        f"(merge_manifest.json output_dtype={output_dtype!r}); load-time "
+                        f"BF16->MXFP8 requantization is unsupported"
+                    )
+                merged_mods = set(manifest.get("merged_modules", ()))
+                overridden_mods: set[str] = set()
+                unexpected_keys: list[str] = []
+                with torch.inference_mode(False):
+                    overlay = dict(self._session.weights((merged_path,)))
+                for name, src in overlay.items():
+                    is_tap_key = ".global_kv_tap." in name or name.startswith("global_kv_tap.")
+                    if not (
+                        name.startswith("mtp.")
+                        or (is_tap_key and (name.startswith("model.layers.mtp.") or name.startswith("global_kv_tap.")))
+                    ):
+                        continue
+                    # Preserve untouched base MXFP4 expert weights (merged export writes them as int8).
+                    if ".experts." in name and src.dtype == torch.int8:
+                        continue
+                    if name in self._sources or is_tap_key:
+                        if name in self._sources and name.endswith(".weight"):
+                            mod_name = name[:-len(".weight")]
+                            base_dtype = self._sources[name].dtype
+                            if base_dtype == torch.float8_e4m3fn and src.dtype != torch.float8_e4m3fn:
+                                raise ValueError(
+                                    f"SoloDSpark mtp_merged.safetensors tensor {name!r} has dtype {src.dtype}, "
+                                    f"expected native {base_dtype}; load-time requantization is unsupported"
+                                )
+                            if (
+                                src.dtype == torch.float8_e4m3fn
+                                and f"{mod_name}.scale" in self._sources
+                                and f"{mod_name}.scale" not in overlay
+                            ):
+                                raise ValueError(
+                                    f"SoloDSpark mtp_merged.safetensors overrides {name!r} without matching "
+                                    f"{mod_name}.scale"
+                                )
+                        self._sources[name] = src
+                        if name.endswith(".weight"):
+                            mod_name = name[:-len(".weight")]
+                            if mod_name in merged_mods:
+                                overridden_mods.add(mod_name)
+                    else:
+                        unexpected_keys.append(name)
+                if getattr(self, "prefixes", None) is None:
+                    if unexpected_keys:
+                        raise ValueError(
+                            f"mtp_merged.safetensors contains unrecognized MTP keys not in base checkpoint: "
+                            f"{unexpected_keys[:10]}"
+                        )
+                    missing_mods = sorted(merged_mods - overridden_mods)
+                    if missing_mods:
+                        raise ValueError(
+                            f"merge_manifest.json lists merged_modules absent from mtp_merged.safetensors: "
+                            f"{missing_mods[:10]}"
+                        )
+        return self
+
     def close(self) -> None:
         """Release loader-scoped transient GPU helper caches."""
         self._exl3_cache.clear()
         self._expert_scale_scratch.clear()
         self._replicated_attention.clear()
+        merge_manifest = getattr(self, "_solodspark_merge_manifest", None)
+        if merge_manifest is not None:
+            merge_manifest.clear()
 
     def __exit__(self, *exc):
         shared, self.shared_columns = self.shared_columns, None
@@ -1733,6 +1922,8 @@ def annotate_deepseek41_weights(
                 _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
             else:
                 _annotate_tree(draft.draft_head, opaque)
+        if draft.global_kv_tap is not None:
+            _annotate_tree(draft.global_kv_tap, replicated)
     elif weights.draft is not None:
         _annotate_tree(weights.draft, opaque)
 
@@ -1772,3 +1963,5 @@ def annotate_deepseek41_weights(
                         annotate_partition(rep_tensor, opaque)
     if weights.steering is not None:
         _annotate_tree(weights.steering, replicated)
+    if getattr(weights, "solodspark", None) is not None:
+        _annotate_tree(weights.solodspark, replicated)

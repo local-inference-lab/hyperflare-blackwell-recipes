@@ -1250,6 +1250,46 @@ def _decoder_uses_selection(layers) -> bool:
     return any(int(getattr(getattr(layer, "attention", None), "ratio", 0) or 0) > 0 for layer in layers)
 
 
+def _validate_staged_gkv_index_layer(decoder) -> int | None:
+    """Return ``decoder.global_kv_index_layer`` after verifying no later layer overwrites ``selection[0]``."""
+    gkv_index_layer = getattr(decoder, "global_kv_index_layer", None)
+    if gkv_index_layer is None or getattr(decoder, "global_kv_index_state", None) is None:
+        return gkv_index_layer
+    idx_layer = int(gkv_index_layer)
+    later_sources = [
+        idx
+        for idx, layer in enumerate(getattr(decoder, "layers", ()))
+        if idx > idx_layer and bool(getattr(getattr(layer, "attention", None), "selectors", None))
+    ]
+    if not later_sources:
+        text = getattr(getattr(getattr(decoder, "weights", None), "config", None), "text", None)
+        if isinstance(text, dict):
+            idx_ids = text.get("index_source_layer_ids") or ()
+            later_sources = [int(i) for i in idx_ids if int(i) > idx_layer]
+    if later_sources:
+        raise ValueError(
+            f"Staged DeepSeek V4.1 execution requires global_kv_index_layer ({idx_layer}) to be "
+            f"at or after the final index-source layer (found later index producer(s): {later_sources})"
+        )
+    return idx_layer
+
+
+def _decoder_gkv_widen_width(decoder) -> int:
+    """Return the active GlobalKV index widening width for ``decoder`` (1 when disabled)."""
+    if (
+        getattr(decoder, "global_kv_index_layer", None) is None
+        or getattr(decoder, "global_kv_index_state", None) is None
+    ):
+        return 1
+    return int(
+        getattr(
+            decoder,
+            "global_kv_index_widen_width",
+            getattr(decoder.global_kv_index_state, "widen_width", 1),
+        )
+    )
+
+
 def _engram_stage1_spec(engram, tokens: int, device: torch.device) -> StageTensorSpec:
     if getattr(engram, "use_all_gather", False):
         full_cols = int(getattr(engram, "world_size", 3)) * int(getattr(engram, "local_cols", 2048))
@@ -1567,6 +1607,8 @@ def _assemble_decoder_tail_outputs(
     raw_history: torch.Tensor | None,
     *,
     commit_table_requests: bool = True,
+    committed_selected_buf: torch.Tensor | None = None,
+    committed_scores_buf: torch.Tensor | None = None,
 ):
     """Run final collapse + norm + LM head + auxiliary assembly (matches ``PreparedDecoder.__call__``)."""
     last_pd = getattr(decoder.layers[-1], "persistent_decode", None)
@@ -1608,6 +1650,15 @@ def _assemble_decoder_tail_outputs(
             hidden = hidden[samples]
         if commit_table_requests and raw_history is not None:
             decoder.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
+        gkv_state = getattr(decoder, "global_kv_index_state", None)
+        if gkv_state is not None and committed_selected_buf is not None:
+            gkv_state.commit(
+                committed_selected_buf,
+                metadata.lengths,
+                metadata,
+                scores=committed_scores_buf,
+                broadcast_indices_fn=getattr(decoder, "global_kv_index_broadcast", None),
+            )
     context_angles = (
         indices.angles.get((False, 0))
         if decoder.mode == "verify" and decoder.packing is None and indices.angles
@@ -1621,6 +1672,15 @@ def _assemble_decoder_tail_outputs(
             layer_records.append((None, (comp_rec[0][slot_idx], comp_rec[1][slot_idx])))
         else:
             layer_records.append((None, None))
+    if committed_selected_buf is not None and getattr(decoder, "global_kv_index_state", None) is not None:
+        if committed_scores_buf is not None:
+            return (
+                hidden,
+                logits,
+                auxiliary,
+                (staging, tuple(layer_records), raw_history, context_angles, committed_selected_buf, committed_scores_buf),
+            )
+        return hidden, logits, auxiliary, (staging, tuple(layer_records), raw_history, context_angles, committed_selected_buf)
     return hidden, logits, auxiliary, (staging, tuple(layer_records), raw_history, context_angles)
 
 
@@ -1901,6 +1961,7 @@ class _StandardLayerStage:
         has_engram_proj_out: bool,
         has_boundary_in: bool = False,
         is_stream_mean_aux_out: bool = False,
+        has_gkv_scores_out: bool = False,
     ):
         self.layer = layer
         self.carry_layout = carry_layout
@@ -1927,6 +1988,7 @@ class _StandardLayerStage:
         self.has_engram_s1_out = bool(has_engram_s1_out)
         self.has_engram_proj_out = bool(has_engram_proj_out)
         self.has_boundary_in = bool(has_boundary_in)
+        self.has_gkv_scores_out = bool(has_gkv_scores_out)
 
     def __call__(self, *args):
         cl = self.carry_layout
@@ -2025,6 +2087,11 @@ class _StandardLayerStage:
             eng_proj_dst = args[pos]
             pos += 1
 
+        gkv_scores_dst = None
+        if self.has_gkv_scores_out:
+            gkv_scores_dst = args[pos]
+            pos += 1
+
         if self.is_aux and not self.is_deferred_aux:
             feedback = incoming[0] if self.fused_feedback else _mean_four_streams_bf16(incoming[0])
             if suffix_live is not None:
@@ -2063,6 +2130,8 @@ class _StandardLayerStage:
             ):
                 pd_out["out_stream_mean"] = stream_mean_aux_dst
             layer_kw["persistent_out"] = pd_out
+        if gkv_scores_dst is not None:
+            layer_kw["committed_scores_out"] = gkv_scores_dst
         if dcp_recon_kv is not None and getattr(self.layer.attention, "dcp_prefill_recon", False):
             need_pages = int(getattr(self.layer.attention, "dcp_recon_latent_pages", 0))
             layer_kw["dcp_recon_kv"] = (
@@ -2195,6 +2264,9 @@ def _build_standard_body_stages(
     variant: str,
     base_exclude: tuple[str, ...],
     initial_parity: int = 0,
+    gkv_scores_slot: str | None = None,
+    gkv_index_layer: int | None = None,
+    gkv_widen_width: int = 1,
 ) -> tuple[list[CompiledStage], int, str]:
     """Build reusable ``CompiledStage``s for a contiguous slice of non-row-shard layers."""
     dev = carry_layout.device
@@ -2327,6 +2399,16 @@ def _build_standard_body_stages(
             reads.append(slot_name)
             example_args.append(StageTensorSpec((tokens, 25600), torch.bfloat16, dev))
 
+        is_gkv_scores_layer = bool(
+            gkv_scores_slot is not None
+            and gkv_index_layer is not None
+            and idx == gkv_index_layer
+            and gkv_widen_width > 1
+        )
+        if is_gkv_scores_layer:
+            reads.append(gkv_scores_slot)
+            example_args.append(StageTensorSpec((tokens, 512), torch.float32, dev))
+
         sig = _layer_structural_signature(
             layer,
             in_mode=in_mode,
@@ -2359,6 +2441,7 @@ def _build_standard_body_stages(
             tuple(dcp_recon_kv_spec.shape) if (dcp_recon_kv_slot is not None and dcp_recon_kv_spec is not None) else (),
             tuple(dcp_recon_idx_spec.shape) if (dcp_recon_idx_slot is not None and dcp_recon_idx_spec is not None) else (),
             bool(getattr(decoder, "fused_feedback", False)),
+            *(("gkv_scores", int(gkv_widen_width)) if is_gkv_scores_layer else ()),
         )
         role = _layer_role_label(layer, is_aux=(is_aux or is_stream_mean_aux_out), has_next_wg=False, row_shard=False)
         stage_key = f"{key_prefix}_{role}_{_short_sig_tag(sig)}"
@@ -2393,6 +2476,7 @@ def _build_standard_body_stages(
                     has_engram_s1_out=has_eng_s1_out,
                     has_engram_proj_out=has_eng_proj_out,
                     has_boundary_in=use_boundary_in,
+                    has_gkv_scores_out=is_gkv_scores_layer,
                 ),
                 example_args=tuple(example_args),
                 variant=variant,
@@ -2691,6 +2775,7 @@ class _PackedTargetStemStage:
         has_candidates: bool,
         candidate_width: int,
         has_aux: bool,
+        has_gkv_scores: bool = False,
     ):
         self.packed = packed
         self.prop_layout = prop_layout
@@ -2706,6 +2791,7 @@ class _PackedTargetStemStage:
         self.has_candidates = has_candidates
         self.candidate_width = candidate_width
         self.has_aux = has_aux
+        self.has_gkv_scores = bool(has_gkv_scores)
 
     def __call__(self, *args):
         p = self.packed
@@ -2889,6 +2975,8 @@ class _PackedTargetStemStage:
             out.append(eng_s1_by_cons[cons])
         for cons in sorted(eng_proj_by_cons):
             out.append(eng_proj_by_cons[cons])
+        if self.has_gkv_scores:
+            out.append(torch.empty((self.carry_layout.tokens, 512), dtype=torch.float32, device=admitted.device))
         return tuple(out)
 
 
@@ -2912,6 +3000,7 @@ class _ParallelDraftStemStage:
         has_candidates: bool,
         candidate_width: int,
         has_aux: bool,
+        has_gkv_scores: bool = False,
     ):
         self.round_ = round_
         self.prop_layout = prop_layout
@@ -2927,6 +3016,7 @@ class _ParallelDraftStemStage:
         self.has_candidates = has_candidates
         self.candidate_width = candidate_width
         self.has_aux = has_aux
+        self.has_gkv_scores = bool(has_gkv_scores)
 
     def __call__(self):
         r = self.round_
@@ -3053,6 +3143,8 @@ class _ParallelDraftStemStage:
             out.append(eng_s1_by_cons[cons])
         for cons in sorted(eng_proj_by_cons):
             out.append(eng_proj_by_cons[cons])
+        if self.has_gkv_scores:
+            out.append(torch.empty((self.carry_layout.tokens, 512), dtype=torch.float32, device=dev))
         return tuple(out)
 
 
@@ -3081,6 +3173,8 @@ class _VerifyTailStage:
         l39_is_aux: bool,
         l39_is_deferred_aux: bool,
         verify_r2_comp_layers: tuple[int, ...],
+        has_gkv_scores: bool = False,
+        l39_is_gkv_scores: bool = False,
     ):
         self.target = target
         self.prop_layout = prop_layout
@@ -3101,6 +3195,8 @@ class _VerifyTailStage:
         self.l39_is_aux = bool(l39_is_aux)
         self.l39_is_deferred_aux = bool(l39_is_deferred_aux)
         self.verify_r2_comp_layers = verify_r2_comp_layers
+        self.has_gkv_scores = bool(has_gkv_scores)
+        self.l39_is_gkv_scores = bool(l39_is_gkv_scores)
         self._logprob_runtime_disjoint = bool(
             getattr(target, "_logprob_runtime_disjoint", True)
             if hasattr(target, "_logprob_runtime_disjoint")
@@ -3190,6 +3286,11 @@ class _VerifyTailStage:
             comp_rec = (args[pos], args[pos + 1])
             pos += 2
 
+        gkv_scores = None
+        if self.has_gkv_scores:
+            gkv_scores = args[pos]
+            pos += 1
+
         last_idx = len(decoder.layers) - 1
         last_layer = decoder.layers[last_idx]
         if self.l39_is_aux and not self.l39_is_deferred_aux and aux_buf is not None:
@@ -3203,8 +3304,10 @@ class _VerifyTailStage:
             l_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             l_kw["mma_pads"] = mma_pads
+        if self.l39_is_gkv_scores and gkv_scores is not None:
+            l_kw["committed_scores_out"] = gkv_scores
 
-        incoming, pre_mix, _, _ = last_layer(
+        incoming, pre_mix, _, final_sel = last_layer(
             incoming,
             pre_mix,
             metadata,
@@ -3215,6 +3318,11 @@ class _VerifyTailStage:
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
             **l_kw,
+        )
+        committed_sel = (
+            final_sel[0]
+            if (final_sel is not None and final_sel[0] is not None)
+            else (selection[0] if selection else None)
         )
         if self.l39_is_aux and self.l39_is_deferred_aux and aux_buf is not None:
             col = decoder.aux_layers.index(last_idx)
@@ -3234,6 +3342,8 @@ class _VerifyTailStage:
             comp_rec,
             self.verify_r2_comp_layers,
             raw_history,
+            committed_selected_buf=committed_sel,
+            committed_scores_buf=gkv_scores,
         )
 
         target_op, _, verify_op, commit_op = t.operations
@@ -3615,6 +3725,11 @@ def _build_verify_or_packed_stages(
         stem_writes.append((f"eng_s1_{cons}", 1))
     for cons in sorted(proj_prod_to_cons.values()):
         stem_writes.append((f"eng_p_{cons}", 1))
+    gkv_widen_width = _decoder_gkv_widen_width(decoder)
+    gkv_index_layer = _validate_staged_gkv_index_layer(decoder)
+    has_gkv_scores = bool(gkv_widen_width > 1 and gkv_index_layer is not None)
+    if has_gkv_scores:
+        stem_writes.append(("gkv_scores", 1))
 
     stem_ns_exclude = _stage_namespace_exclude((decoder.layers[0],), base_exclude=base_exclude)
     if packed is not None:
@@ -3648,6 +3763,7 @@ def _build_verify_or_packed_stages(
             bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
+            *(("gkv_scores", True) if has_gkv_scores else ()),
         )
         stages.append(
             CompiledStage(
@@ -3667,6 +3783,7 @@ def _build_verify_or_packed_stages(
                     has_candidates=has_candidates,
                     candidate_width=candidate_width,
                     has_aux=has_aux,
+                    has_gkv_scores=has_gkv_scores,
                 ),
                 example_args=prop_layout.stem_specs(),
                 variant=variant,
@@ -3703,6 +3820,7 @@ def _build_verify_or_packed_stages(
             bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
+            *(("gkv_scores", True) if has_gkv_scores else ()),
         )
         stages.append(
             CompiledStage(
@@ -3722,6 +3840,7 @@ def _build_verify_or_packed_stages(
                     has_candidates=has_candidates,
                     candidate_width=candidate_width,
                     has_aux=has_aux,
+                    has_gkv_scores=has_gkv_scores,
                 ),
                 example_args=None,
                 variant=variant,
@@ -3760,6 +3879,9 @@ def _build_verify_or_packed_stages(
         variant=variant,
         base_exclude=base_exclude,
         initial_parity=0,
+        gkv_scores_slot="gkv_scores" if has_gkv_scores else None,
+        gkv_index_layer=gkv_index_layer,
+        gkv_widen_width=gkv_widen_width,
     )
     stages.extend(body_stages)
 
@@ -3812,9 +3934,13 @@ def _build_verify_or_packed_stages(
         n_comp = len(verify_r2_comp_layers)
         tail_specs.append(StageTensorSpec((n_comp, tokens, 512), torch.float32, dev))
         tail_specs.append(StageTensorSpec((n_comp, tokens, 512), torch.float32, dev))
+    if has_gkv_scores:
+        tail_reads.append("gkv_scores")
+        tail_specs.append(StageTensorSpec((tokens, 512), torch.float32, dev))
 
     tail_drop = tuple(dict.fromkeys([*tail_reads, "carry_a", "carry_b"]))
     pad_width = 0 if packed is None else (target.width - packed.source.width)
+    has_gkv_bcast = getattr(decoder, "global_kv_index_broadcast", None) is not None
     tail_sig = (
         "packed_tail" if packed is not None else "spec_tail",
         target.batch,
@@ -3855,6 +3981,8 @@ def _build_verify_or_packed_stages(
             is_aux=l39_is_aux,
             is_deferred_aux=l39_is_deferred_aux,
         ),
+        *(("gkv_scores", gkv_widen_width, gkv_index_layer == last_idx) if has_gkv_scores else ()),
+        *(("gkv_bcast", True) if has_gkv_bcast else ()),
     )
     tail_ns_exclude = _stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=base_exclude)
     stages.append(
@@ -3880,6 +4008,8 @@ def _build_verify_or_packed_stages(
                 l39_is_aux=l39_is_aux,
                 l39_is_deferred_aux=l39_is_deferred_aux,
                 verify_r2_comp_layers=verify_r2_comp_layers,
+                has_gkv_scores=has_gkv_scores,
+                l39_is_gkv_scores=(has_gkv_scores and gkv_index_layer == last_idx),
             ),
             example_args=tuple(tail_specs),
             variant=variant,
@@ -3994,6 +4124,7 @@ class _GenerationStemStage:
         has_aux: bool,
         dcp_recon_kv_shape: tuple[int, int] | None = None,
         dcp_recon_idx_shape: tuple[int, int] | None = None,
+        has_gkv_scores: bool = False,
     ):
         self.gen = gen
         self.carry_layout = carry_layout
@@ -4009,6 +4140,7 @@ class _GenerationStemStage:
         self.has_aux = has_aux
         self.dcp_recon_kv_shape = dcp_recon_kv_shape
         self.dcp_recon_idx_shape = dcp_recon_idx_shape
+        self.has_gkv_scores = bool(has_gkv_scores)
         self._publish_grammar = bool(
             gen.sample and getattr(gen.batch.requests, "grammar_delivery", None) is not None
         )
@@ -4076,6 +4208,8 @@ class _GenerationStemStage:
             out.append(eng_s1_by_cons[cons])
         for cons in sorted(eng_proj_by_cons):
             out.append(eng_proj_by_cons[cons])
+        if self.has_gkv_scores:
+            out.append(torch.empty((self.carry_layout.tokens, 512), dtype=torch.float32, device=metadata.token_ids.device))
         return tuple(out)
 
 
@@ -4107,6 +4241,8 @@ class _GenerationTailStage:
         l39_is_aux: bool,
         l39_is_deferred_aux: bool,
         is_shared_suffix128: bool,
+        has_gkv_scores: bool = False,
+        l39_is_gkv_scores: bool = False,
     ):
         decoder = gen.decoder
         self.last_layer = decoder.layers[-1]
@@ -4127,6 +4263,8 @@ class _GenerationTailStage:
         self.is_shared_suffix128 = bool(is_shared_suffix128)
         self.batch = None if is_shared_suffix128 else gen.batch
         self.table_requests = None if is_shared_suffix128 else decoder.table_requests
+        self.global_kv_index_state = getattr(decoder, "global_kv_index_state", None)
+        self.global_kv_index_broadcast = getattr(decoder, "global_kv_index_broadcast", None)
 
         self.carry_layout = carry_layout
         self.meta_layout = meta_layout
@@ -4143,6 +4281,8 @@ class _GenerationTailStage:
         self.has_aux = bool(has_aux)
         self.l39_is_aux = bool(l39_is_aux)
         self.l39_is_deferred_aux = bool(l39_is_deferred_aux)
+        self.has_gkv_scores = bool(has_gkv_scores)
+        self.l39_is_gkv_scores = bool(l39_is_gkv_scores)
 
     def __call__(self, *args):
         cl = self.carry_layout
@@ -4196,6 +4336,11 @@ class _GenerationTailStage:
                 suffix_live = args[pos]
                 pos += 1
 
+        gkv_scores = None
+        if self.has_gkv_scores:
+            gkv_scores = args[pos]
+            pos += 1
+
         if self.l39_is_aux and not self.l39_is_deferred_aux and aux_buf is not None:
             col = self.aux_layers.index(self.last_idx)
             fb = incoming[0] if self.fused_feedback else _mean_four_streams_bf16(incoming[0])
@@ -4216,8 +4361,10 @@ class _GenerationTailStage:
             )
             if dcp_recon_idx is not None and getattr(self.last_layer.attention, "ratio", 0) == 1:
                 l_kw["dcp_recon_index"] = dcp_recon_idx
+        if self.l39_is_gkv_scores and gkv_scores is not None:
+            l_kw["committed_scores_out"] = gkv_scores
 
-        incoming, pre_mix, _, _ = self.last_layer(
+        incoming, pre_mix, _, final_sel = self.last_layer(
             incoming,
             pre_mix,
             metadata,
@@ -4228,6 +4375,11 @@ class _GenerationTailStage:
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
             **l_kw,
+        )
+        committed_sel = (
+            final_sel[0]
+            if (final_sel is not None and final_sel[0] is not None)
+            else (selection[0] if selection else None)
         )
         if self.l39_is_aux and self.l39_is_deferred_aux and aux_buf is not None:
             col = self.aux_layers.index(self.last_idx)
@@ -4275,6 +4427,14 @@ class _GenerationTailStage:
                 hidden = hidden[samples]
             if not self.is_shared_suffix128 and self.table_requests is not None and raw_history is not None:
                 self.table_requests.commit(metadata.lengths, raw_history, metadata)
+            if self.global_kv_index_state is not None and committed_sel is not None:
+                self.global_kv_index_state.commit(
+                    committed_sel,
+                    metadata.lengths,
+                    metadata,
+                    scores=gkv_scores,
+                    broadcast_indices_fn=self.global_kv_index_broadcast,
+                )
 
         if self.sample:
             save_hidden(hidden, self.last_hidden, metadata.state_rows, metadata.lengths > 0)
@@ -4326,6 +4486,10 @@ class _NonDmaBoundaryStage:
         self.suffix_has_candidates = bool(suffix_has_candidates)
         self.suffix_candidate_width = int(suffix_candidate_width)
         self.suffix_has_aux = bool(suffix_has_aux)
+        self.suffix_has_gkv_scores = bool(
+            _decoder_gkv_widen_width(gen.decoder) > 1
+            and getattr(gen.decoder, "global_kv_index_layer", None) is not None
+        )
 
     def __call__(self, *args):
         g = self.gen
@@ -4375,6 +4539,9 @@ class _NonDmaBoundaryStage:
             n_aux = len(decoder.aux_layers)
             s_tok = self.suffix_carry_layout.tokens
             out.append(torch.empty((n_aux, s_tok, self.suffix_carry_layout.hidden), dtype=torch.bfloat16, device=dev))
+        if self.suffix_has_gkv_scores:
+            s_tok = self.suffix_carry_layout.tokens
+            out.append(torch.empty((s_tok, 512), dtype=torch.float32, device=dev))
         return tuple(out)
 
 
@@ -4418,6 +4585,11 @@ def _suffix128_boundary_writes_and_stages(
         writes.append(("s_sel", 3 if suffix_has_candidates else 1))
     if suffix_has_aux:
         writes.append(("s_aux", 1))
+    suffix_gkv_widen_width = _decoder_gkv_widen_width(decoder)
+    suffix_gkv_layer = _validate_staged_gkv_index_layer(decoder)
+    suffix_has_gkv_scores = bool(suffix_gkv_widen_width > 1 and suffix_gkv_layer is not None)
+    if suffix_has_gkv_scores:
+        writes.append(("s_gkv_scores", 1))
 
     suffix_variant = "shared"
     suffix_base_exclude = tuple(sorted(set(base_exclude)))
@@ -4451,6 +4623,9 @@ def _suffix128_boundary_writes_and_stages(
         variant=suffix_variant,
         base_exclude=suffix_base_exclude,
         initial_parity=0,
+        gkv_scores_slot="s_gkv_scores" if suffix_has_gkv_scores else None,
+        gkv_index_layer=suffix_gkv_layer,
+        gkv_widen_width=suffix_gkv_widen_width,
     )
 
     last_idx = len(decoder.layers) - 1
@@ -4483,8 +4658,12 @@ def _suffix128_boundary_writes_and_stages(
         if l39_is_aux:
             tail_reads.append("s_live")
             tail_specs.append(StageTensorSpec((s_tok,), torch.bool, dev))
+    if suffix_has_gkv_scores:
+        tail_reads.append("s_gkv_scores")
+        tail_specs.append(StageTensorSpec((s_tok, 512), torch.float32, dev))
 
     tail_drop = tuple(dict.fromkeys([*tail_reads, "s_carry_a", "s_carry_b", "s_live"]))
+    suffix_has_gkv_bcast = getattr(decoder, "global_kv_index_broadcast", None) is not None
     tail_sig = (
         "suffix_tail",
         s_tok,
@@ -4514,6 +4693,8 @@ def _suffix128_boundary_writes_and_stages(
             is_deferred_aux=l39_is_deferred_aux,
             has_suffix_live=l39_is_aux,
         ),
+        *(("gkv_scores", suffix_gkv_widen_width, suffix_gkv_layer == last_idx) if suffix_has_gkv_scores else ()),
+        *(("gkv_bcast", True) if suffix_has_gkv_bcast else ()),
     )
     tail_ns_exclude = _stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=suffix_base_exclude)
     tail_stage = CompiledStage(
@@ -4534,6 +4715,8 @@ def _suffix128_boundary_writes_and_stages(
             l39_is_aux=l39_is_aux,
             l39_is_deferred_aux=l39_is_deferred_aux,
             is_shared_suffix128=True,
+            has_gkv_scores=suffix_has_gkv_scores,
+            l39_is_gkv_scores=(suffix_has_gkv_scores and suffix_gkv_layer == last_idx),
         ),
         example_args=tuple(tail_specs),
         variant=suffix_variant,
@@ -4806,6 +4989,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
                 self._suffix_geom_layout.has_force_newest_rows,
+                *(("s_gkv_scores", True) if any(slot == "s_gkv_scores" for slot, _ in suffix_writes) else ()),
             )
             stages.append(
                 CompiledStage(
@@ -4900,6 +5084,11 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             stem_writes.append((f"eng_s1_{cons}", 1))
         for cons in sorted(proj_prod_to_cons.values()):
             stem_writes.append((f"eng_p_{cons}", 1))
+        gkv_widen_width = _decoder_gkv_widen_width(decoder)
+        gkv_index_layer = _validate_staged_gkv_index_layer(decoder)
+        has_gkv_scores = bool(gkv_widen_width > 1 and gkv_index_layer is not None)
+        if has_gkv_scores:
+            stem_writes.append(("gkv_scores", 1))
 
         stem_sig = (
             decoder.mode,
@@ -4929,6 +5118,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
+            *(("gkv_scores", True) if has_gkv_scores else ()),
         )
         stages = [
             CompiledStage(
@@ -4948,6 +5138,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     has_aux=has_aux,
                     dcp_recon_kv_shape=full_dcp_recon_shape,
                     dcp_recon_idx_shape=full_dcp_recon_idx_shape,
+                    has_gkv_scores=has_gkv_scores,
                 ),
                 example_args=None,
                 variant=variant,
@@ -4989,6 +5180,9 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             variant=variant,
             base_exclude=base_exclude,
             initial_parity=0,
+            gkv_scores_slot="gkv_scores" if has_gkv_scores else None,
+            gkv_index_layer=gkv_index_layer,
+            gkv_widen_width=gkv_widen_width,
         )
         stages.extend(body_stages)
 
@@ -5032,8 +5226,12 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 tail_specs.append(StageTensorSpec((n_aux, tokens, 4, hid), torch.bfloat16, dev))
             else:
                 tail_specs.append(StageTensorSpec((n_aux, tokens, hid), torch.bfloat16, dev))
+        if has_gkv_scores:
+            tail_reads.append("gkv_scores")
+            tail_specs.append(StageTensorSpec((tokens, 512), torch.float32, dev))
 
         tail_drop = tuple(dict.fromkeys([*tail_reads, "carry_a", "carry_b"]))
+        has_gkv_bcast = getattr(decoder, "global_kv_index_broadcast", None) is not None
         tail_sig = (
             decoder.mode,
             self._meta_layout.rows,
@@ -5069,6 +5267,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 is_aux=l39_is_aux,
                 is_deferred_aux=l39_is_deferred_aux,
             ),
+            *(("gkv_scores", gkv_widen_width, gkv_index_layer == last_idx) if has_gkv_scores else ()),
+            *(("gkv_bcast", True) if has_gkv_bcast else ()),
         )
         stages.append(
             CompiledStage(
@@ -5091,6 +5291,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     l39_is_aux=l39_is_aux,
                     l39_is_deferred_aux=l39_is_deferred_aux,
                     is_shared_suffix128=False,
+                    has_gkv_scores=has_gkv_scores,
+                    l39_is_gkv_scores=(has_gkv_scores and gkv_index_layer == last_idx),
                 ),
                 example_args=tuple(tail_specs),
                 variant=variant,
@@ -6379,6 +6581,10 @@ class _RowShardBoundaryStage:
         self.suffix_has_candidates = bool(suffix_has_candidates)
         self.suffix_candidate_width = int(suffix_candidate_width)
         self.suffix_has_aux = bool(suffix_has_aux)
+        self.suffix_has_gkv_scores = bool(
+            _decoder_gkv_widen_width(gen.decoder) > 1
+            and getattr(gen.decoder, "global_kv_index_layer", None) is not None
+        )
 
     def __call__(self, *args):
         g = self.gen
@@ -6437,6 +6643,9 @@ class _RowShardBoundaryStage:
             n_aux = len(decoder.aux_layers)
             s_tok = self.suffix_carry_layout.tokens
             out.append(torch.empty((n_aux, s_tok, self.suffix_carry_layout.hidden), dtype=torch.bfloat16, device=dev))
+        if self.suffix_has_gkv_scores:
+            s_tok = self.suffix_carry_layout.tokens
+            out.append(torch.empty((s_tok, 512), dtype=torch.float32, device=dev))
         return tuple(out)
 
 
@@ -6465,6 +6674,10 @@ class _RowShardMonolithicEncoderBoundaryStage:
         self.suffix_has_candidates = bool(suffix_has_candidates)
         self.suffix_candidate_width = int(suffix_candidate_width)
         self.suffix_has_aux = bool(suffix_has_aux)
+        self.suffix_has_gkv_scores = bool(
+            _decoder_gkv_widen_width(gen.decoder) > 1
+            and getattr(gen.decoder, "global_kv_index_layer", None) is not None
+        )
         self._publish_grammar = bool(
             gen.sample and getattr(gen.batch.requests, "grammar_delivery", None) is not None
         )
@@ -6642,6 +6855,9 @@ class _RowShardMonolithicEncoderBoundaryStage:
             n_aux = len(decoder.aux_layers)
             s_tok = self.suffix_carry_layout.tokens
             out.append(torch.empty((n_aux, s_tok, self.suffix_carry_layout.hidden), dtype=torch.bfloat16, device=dev))
+        if self.suffix_has_gkv_scores:
+            s_tok = self.suffix_carry_layout.tokens
+            out.append(torch.empty((s_tok, 512), dtype=torch.float32, device=dev))
         return tuple(out)
 
 
@@ -6757,6 +6973,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
                 self._suffix_geom_layout.has_force_newest_rows,
+                *(("s_gkv_scores", True) if any(slot == "s_gkv_scores" for slot, _ in suffix_writes) else ()),
             )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",
@@ -7310,6 +7527,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             self._suffix_meta_layout.has_steering_scale,
             self._suffix_geom_layout.has_image_mask,
             self._suffix_geom_layout.has_force_newest_rows,
+            *(("s_gkv_scores", True) if any(slot == "s_gkv_scores" for slot, _ in suffix_writes) else ()),
         )
         stages.append(
             CompiledStage(

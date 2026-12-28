@@ -62,14 +62,33 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   scratch, ~3% conservative weight reduction estimate; pass `native` to keep
   uncompressed scales). `--mla-compute-mode` defaults to `bf16` (`auto` lets
   b12x select arithmetic while preserving packed KV).
-- **Speculation (`dspark` / `dfly2`):** Defaults to DSpark (7 drafts, 128-row
-  packed target cap, 64-graph budget; `--speculative-method dfly2` selects
-  DFLY2, max 5 drafts, required for `--draft-body-quantization`). Independent
-  draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (retains target
-  BF16 head; extra quantized copy not in initial weight estimate) and
+- **Speculation (`dspark` / `dfly2` / `solodspark`):** Defaults to DSpark
+  (7 drafts, 128-row packed target cap, 64-graph budget; `--speculative-method
+  dfly2` selects DFLY2, max 5 drafts, required for `--draft-body-quantization`;
+  `--speculative-method solodspark` selects SoloDSpark adaptive tree
+  speculation combining checkpoint-merged `mtp_merged.safetensors` draft
+  weights, a 1-layer read-only `GlobalKVTap` cross-attention bridge reading a
+  single frozen target global KV layer (`kv_source_layer=20` by default, using
+  sparse top-K indices from `index_source_layer=36` by default, and gated by
+  the checkpoint-configured `global_kv_tap.max_batch` threshold, default `15`,
+  above which high-concurrency draft graphs skip the residual bridge while
+  preserving identical target verification) with zero extra
+  KV VRAM, and a `LiteTree` tree-width selector coupled with a hybrid
+  chain/tree graph catalog). Independent draft head overrides:
+  `--draft-head-quantization bf16|nvfp4|mxfp8` (`bf16` shares the target
+  model's resident BF16 `head.weight` with zero duplicate copy and zero extra
+  VRAM, and is the default on `solodspark`; `nvfp4`/`mxfp8` retain the target
+  BF16 head with an extra quantized draft head copy not in the initial weight
+  estimate) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--solodspark-checkpoint PATH`: checkpoint directory containing merged
+    SoloDSpark MTP draft (`mtp_merged.safetensors`), `GlobalKVTap`, and
+    `LiteTree` weights (`manifest.json` SHA-256 verified). Required when
+    `--speculative-method solodspark` is selected and accepted optionally on
+    `--speculative-method dspark`; rejected on `dfly2`, when speculation is
+    disabled, or when combined with `--dcp` / `--dcp-degree > 1`.
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
@@ -139,8 +158,8 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     index `HistoryRegion` planes are marked `replicated=False` (per-rank
     sharded), while non-DCP (`D = 1`) preserves `replicated=True`. Admits
     single-host PCIe SM120 TP2/TP3/TP4 Target + DSpark only (`--dcp-degree` must
-    divide TP world size, e.g. `2` or `4` on TP4; rejects DFly2, SM103, SM121,
-    and cross-host RoCE). Context must be aligned to `128 * D` (e.g. `1,048,320` for
+    divide TP world size, e.g. `2` or `4` on TP4; rejects DFly2, SoloDSpark /
+    `--solodspark-checkpoint`, SM103, SM121, and cross-host RoCE). Context must be aligned to `128 * D` (e.g. `1,048,320` for
     `D=3`), and `staged_row_shard_max_tokens` is set to `0` under DCP.
     Exported-core qualification across supported single-host PCIe SM120
     topologies (TP2/TP3/TP4 DCP2/3/4, EXL3/TrellisMX DCP) is tracked in
@@ -168,6 +187,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
     resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
     and disabled on SM103, SM121, RoCE, and tiered offload profiles.
+  - *SM120 TP4 SoloDSpark adaptive tree speculation (implemented; 0K-context
+    concurrency-8 repetition loop-guard triage, default shared-BF16 `flare run`
+    qualification, and broader topology coverage across SM103, SM121,
+    TP1/TP2/TP3/TP6, multi-host RoCE, `--enable-offload`, and grouped-superpage
+    DCP tracked in [docs/TODO.txt](../TODO.txt)):*
+    pairs a 1-layer read-only `GlobalKVTap` cross-attention bridge
+    (`kv_source_layer=20`, `index_source_layer=36`, and `max_batch=15` by
+    default, where draft graphs above `global_kv_tap.max_batch` omit the
+    residual branch without altering exact target verification; `post_mtp2`,
+    `pre_mtp2_ffn`, and `pre_mtp1_ffn` placements with optional score-ranked
+    right-widening via `index_widen_width` in `1..16`), `LiteTree`
+    adaptive tree drafting, vocabulary-parallel 2-kernel tree verification, and
+    fused tree hidden+Engram commit with a hybrid chain/tree graph catalog.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging

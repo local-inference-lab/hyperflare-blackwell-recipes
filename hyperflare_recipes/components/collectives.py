@@ -928,6 +928,179 @@ def _sm_p2p_all_gather(runtime) -> bool:
     return cls is not None and isinstance(runtime, cls)
 
 
+def allgather_is_rank_major(runtime) -> bool:
+    """Return True when ``PreparedAllGather`` uses rank-major ``[world, *source]`` output layout."""
+    return runtime is not None and (_sm_p2p_all_gather(runtime) or _dma(runtime))
+
+
+def fixed_channel_fp32_words(runtime) -> int | None:
+    """Return the fixed FP32 column width for a PCIe ``DcpAllToAll`` runtime, or ``None``.
+
+    Runtimes that support variable packet widths (``None``, RoCE, ``SmP2PAllGather``,
+    and ``DmaAllReduce``) return ``None`` so callers can size packets compactly.
+    Fixed-width PCIe ``DcpAllToAll`` channels view FP32 packets as
+    ``heads_per_rank * query_head_dim`` BF16 columns, so every gather bound to the
+    channel, including shared gather handles, must match ``bf16_cols // 2`` FP32 words.
+    """
+    if runtime is None or _roce(runtime) or _sm_p2p_all_gather(runtime) or _dma(runtime):
+        return None
+    if not (hasattr(runtime, "heads_per_rank") and hasattr(runtime, "query_head_dim")):
+        return None
+    heads_per_rank = int(runtime.heads_per_rank)
+    query_head_dim = int(runtime.query_head_dim)
+    bf16_cols = heads_per_rank * query_head_dim
+    if heads_per_rank < 1 or query_head_dim < 1 or bf16_cols < 2 or (bf16_cols % 2) != 0:
+        return None
+    return bf16_cols // 2
+
+
+def resolve_allgather_packet_words(
+    required_words: int,
+    *,
+    runtime,
+    max_words: int = 256,
+    min_compact_words: int = 64,
+    compact: bool = True,
+) -> int:
+    """Resolve FP32 packet width for an AllGather caller across fixed and compact transports.
+
+    When ``runtime`` is a fixed-column PCIe ``DcpAllToAll`` channel, returns its exact
+    FP32 width (validating ``required_words <= channel_words``) regardless of whether
+    the caller shares an existing ``PreparedAllGather`` handle. For variable-width
+    channels (``SmP2PAllGather``, ``DmaAllReduce``, RoCE, single-rank ``runtime=None``,
+    or custom gather callables), validates ``required_words <= max_words`` and returns
+    either the smallest power of two at least ``max(min_compact_words, required_words)``
+    when ``compact=True`` or ``max_words`` when ``compact=False``.
+    """
+    required = int(required_words)
+    maximum = int(max_words)
+    minimum = int(min_compact_words)
+    if required < 1:
+        raise ValueError(f"required_words must be positive, got {required}")
+    if maximum < 1 or minimum < 1:
+        raise ValueError(f"max_words ({maximum}) and min_compact_words ({minimum}) must be positive")
+    channel_words = fixed_channel_fp32_words(runtime)
+    if channel_words is not None:
+        if required > channel_words:
+            raise ValueError(
+                f"packet requires {required} FP32 words, exceeding collective channel width "
+                f"({channel_words} FP32 words)"
+            )
+        return channel_words
+    if required > maximum:
+        raise ValueError(
+            f"packet requires {required} FP32 words, exceeding packet capacity ({maximum} FP32 words)"
+        )
+    if not compact:
+        return maximum
+    return min(maximum, max(minimum, int(triton.next_power_of_2(required))))
+
+
+def resolve_shared_allgather_layout(
+    shared_gather,
+    *,
+    batch: int,
+    world_size: int,
+    required_words: int,
+    runtime=None,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[int, bool]:
+    """Derive and validate ``(packet_words, rank_major)`` from an existing ``PreparedAllGather``.
+
+    Inspects ``shared_gather.output_layout`` (or ``shared_gather.output`` before ``functional()``)
+    and raises ``ValueError`` when dtype, contiguity, batch size, world size, layout
+    orientation, fixed PCIe channel width, or packet capacity are incompatible.
+    """
+    b = int(batch)
+    w = int(world_size)
+    req = int(required_words)
+    if b < 1 or w < 2 or req < 1:
+        raise ValueError(f"shared_gather requires batch >= 1, world_size >= 2, required_words >= 1; got {(b, w, req)}")
+    if getattr(shared_gather, "single", False):
+        raise ValueError("shared_gather is single-rank and cannot be reused when world_size > 1")
+
+    layout = getattr(shared_gather, "output_layout", None)
+    if layout is not None:
+        if not isinstance(layout, tuple) or len(layout) != 3:
+            raise ValueError(f"shared_gather.output_layout must be a (shape, stride, dtype) tuple, got {layout!r}")
+        raw_shape, raw_stride, out_dtype = layout
+        out_shape = tuple(int(d) for d in raw_shape)
+        out_stride = tuple(int(s) for s in raw_stride)
+    else:
+        output_tensor = getattr(shared_gather, "output", None)
+        if not isinstance(output_tensor, torch.Tensor):
+            raise ValueError("shared_gather must expose output_layout (shape, stride, dtype) or an output tensor")
+        out_shape = tuple(int(d) for d in output_tensor.shape)
+        out_stride = tuple(int(s) for s in output_tensor.stride())
+        out_dtype = output_tensor.dtype
+
+    if out_dtype != dtype:
+        raise ValueError(f"shared_gather dtype {out_dtype} does not match expected {dtype}")
+    if not out_shape or any(d <= 0 for d in out_shape) or len(out_stride) != len(out_shape):
+        raise ValueError(f"shared_gather output layout has invalid shape={out_shape} stride={out_stride}")
+
+    expected_stride: list[int] = []
+    acc = 1
+    for dim in reversed(out_shape):
+        expected_stride.append(acc)
+        acc *= dim
+    expected_stride.reverse()
+    if any(dim != 1 and stride != exp for dim, stride, exp in zip(out_shape, out_stride, expected_stride, strict=True)):
+        raise ValueError(
+            f"shared_gather output layout must be contiguous, got shape={out_shape} stride={out_stride}"
+        )
+
+    if len(out_shape) == 3:
+        if out_shape[0] != w or out_shape[1] != b:
+            raise ValueError(
+                f"rank-major shared_gather shape {out_shape} does not match (world_size={w}, batch={b}, packet_words)"
+            )
+        packet_words = out_shape[2]
+        rank_major = True
+    elif len(out_shape) == 2:
+        if out_shape[0] != b or (out_shape[1] % w) != 0:
+            raise ValueError(
+                f"batch-major shared_gather shape {out_shape} does not match (batch={b}, world_size={w} * packet_words)"
+            )
+        packet_words = out_shape[1] // w
+        rank_major = False
+    else:
+        raise ValueError(f"shared_gather output shape must be 2D batch-major or 3D rank-major, got {out_shape}")
+
+    if packet_words < req:
+        raise ValueError(
+            f"shared_gather packet width ({packet_words} words) is smaller than required {req} words"
+        )
+
+    shared_rt = getattr(shared_gather, "runtime", None)
+    if runtime is not None and shared_rt is not None and shared_rt is not runtime:
+        raise ValueError("shared_gather runtime does not match the provided runtime")
+    eff_rt = runtime if runtime is not None else shared_rt
+
+    sg_rank_major = bool(getattr(shared_gather, "sm_p2p", False) or getattr(shared_gather, "dma", False))
+    sg_roce = bool(getattr(shared_gather, "roce", False))
+    if sg_rank_major and not rank_major:
+        raise ValueError("SmP2PAllGather/DmaAllReduce shared_gather requires 3D rank-major [world, batch, words] layout")
+    if sg_roce and rank_major:
+        raise ValueError("RoCE shared_gather requires 2D batch-major [batch, world * words] layout")
+
+    if eff_rt is not None:
+        expected_rm = allgather_is_rank_major(eff_rt)
+        if rank_major != expected_rm:
+            raise ValueError(
+                f"shared_gather layout (rank_major={rank_major}, shape={out_shape}) is incompatible with "
+                f"runtime (expected rank_major={expected_rm})"
+            )
+        channel_words = fixed_channel_fp32_words(eff_rt)
+        if channel_words is not None and packet_words != channel_words:
+            raise ValueError(
+                f"shared_gather packet width ({packet_words} FP32 words) does not match fixed collective "
+                f"channel width ({channel_words} FP32 words)"
+            )
+
+    return packet_words, rank_major
+
+
 def _dcp_kv_gather(runtime) -> bool:
     """True for a single-host SM-P2P DCP selected-KV gather channel."""
     from b12x.comm import pcie

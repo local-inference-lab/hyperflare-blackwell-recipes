@@ -168,10 +168,14 @@ jobs:
             tests/components/test_active_sm_awareness.py \
             tests/components/test_gdn_functional.py \
             tests/components/test_cooperative_sm_contract.py \
+            tests/components/test_collective_packet_width.py \
             tests/components/test_collective_plan_choice.py \
             tests/components/test_roce_reduce_scatter_addend.py \
             tests/components/test_head_exchange_ptx.py \
             tests/components/test_global_kv_tap_cpu.py \
+            tests/components/test_litetree_cpu.py \
+            tests/components/test_tree_broadcast_cpu.py \
+            tests/components/test_prediction_carry_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
@@ -234,6 +238,8 @@ jobs:
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_candidate_rows.py \
+            tests/components/test_vp_markov_shortlists_cpu.py \
+            tests/components/test_vp_tree_verifier_cpu.py \
             tests/recipes/test_qwen38_public_qsa_api.py
       - name: Run CPU preparation pytest suite
         env:
@@ -290,6 +296,8 @@ jobs:
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
+            tests/recipes/test_deepseek41_catalog.py \
+            tests/recipes/test_deepseek41_solodspark_cpu.py \
             tests/recipes/test_deepseek41_tp3_clean_port.py \
             tests/recipes/test_deepseek41_row_shard_prefill.py \
             tests/recipes/test_deepseek41_row_shard_attention.py \

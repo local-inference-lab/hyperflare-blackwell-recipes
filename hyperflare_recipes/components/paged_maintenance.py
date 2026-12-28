@@ -34,10 +34,12 @@ class PreparedMaintenance:
         page_tokens=PAGE_TOKENS,
         trailing_pages=(),
         trailing_tables=None,
+        global_kv_index_state=None,
     ):
         self.pool, self.commands, self.inputs, self.requests = pool, commands, inputs, requests
         self.page_tokens = page_tokens
         self.trailing_pages, self.trailing_tables = trailing_pages, trailing_tables
+        self.global_kv_index_state = global_kv_index_state
         self.excluded_regions = (
             tuple(excluded_regions)
             if excluded_regions is not None
@@ -95,3 +97,7 @@ class PreparedMaintenance:
         validation, admission_errors = self.state.validate()
         totals = self.validation(validation)
         self.state.apply(totals, admission_errors=admission_errors)
+        if self.global_kv_index_state is not None and not self.state.snapshot:
+            self.global_kv_index_state.apply_maintenance(
+                self.commands, init_only=True, dependency=self.pool.backing
+            )

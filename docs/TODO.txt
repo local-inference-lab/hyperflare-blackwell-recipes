@@ -1195,3 +1195,15 @@
     full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Complete DeepSeek V4.1 `--speculative-method solodspark` (`GlobalKVTap`,
+    `LiteTree`, hybrid chain/tree catalog, and default shared-BF16 draft head)
+    qualification: triage repetition loop-guard failures at 0K context and
+    concurrency 8, run exported-core `ignition export` and live `flare run CORE`
+    qualification on resident single-host SM120 TP4 PCIe using the default
+    shared-BF16 draft head with durable checkpoint provenance and isolated
+    per-feature ablations, and extend validation across SM103, SM121,
+    TP1/TP2/TP3/TP6, multi-host RoCE, `--enable-offload`, and grouped-superpage
+    DCP (`--dcp`). Close once default SM120 TP4 serving passes correctness and
+    parity checks and each remaining topology is qualified or explicitly
+    rejected by planning.
