@@ -181,3 +181,60 @@ def test_b12x_cache_writers_feed_batched_commits_before_staging_reuse():
             worker.close()
         if graph is not None:
             graph.reset()
+
+
+@torch.no_grad()
+def test_ring_commit_accepted_path_tree_and_bounds_cuda():
+    """Path-indexed tree ring commit handles non-contiguous paths, negative/OOB sentinels, and inactive rows."""
+    device = torch.device("cuda", 0)
+    torch.manual_seed(4201)
+    regions, batch, capacity, window, record = 3, 3, 6, 128, 528
+    offsets = tuple(256 + layer * (window * record + 256) for layer in range(regions))
+    backing = torch.full((batch + 2, offsets[-1] + window * record + 256), 0xA5, dtype=torch.uint8, device=device)
+    rows = torch.tensor([2, 1, 0], dtype=torch.int64, device=device)
+    starts = torch.tensor([126, 20, 50], dtype=torch.int64, device=device)
+    counts = torch.tensor([5, 4, 3], dtype=torch.int32, device=device)  # req 0 count=5 > path_width=4
+    # Non-contiguous tree paths including negative sentinel (-1) and OOB src_local (capacity=6).
+    accepted_path = torch.tensor(
+        [
+            [0, 2, 5, 3],
+            [0, -1, 6, 1],
+            [0, 1, 2, -1],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    operation = PreparedRingCommit(
+        backing, offsets, rows, starts, token_capacity=capacity, window_tokens=window, record_bytes=record
+    )
+    source = torch.randint(0, 256, operation.staging.shape, dtype=torch.uint8, device=device)
+    operation.staging.copy_(source)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        operation(
+            counts,
+            staging=operation.staging,
+            rows=rows,
+            starts=starts,
+            accepted_path=torch.empty((batch, 0), dtype=torch.int32, device=device),
+        )
+
+    expected = backing.cpu()
+    staged = source.cpu().reshape(regions, batch, window + capacity, record)
+    for region, destination in enumerate(offsets):
+        for req, (row, start, length) in enumerate(zip(rows.tolist(), starts.tolist(), counts.tolist(), strict=True)):
+            if row <= 0:
+                continue
+            for step in range(min(length, accepted_path.shape[1])):
+                src_local = int(accepted_path[req, step].item())
+                if 0 <= src_local < capacity:
+                    offset = destination + ((start + step) % window) * record
+                    expected[row, offset : offset + record] = staged[region, req, window + src_local]
+
+    def forward():
+        operation(counts, staging=operation.staging, rows=rows, starts=starts, accepted_path=accepted_path)
+
+    compiled = compile_forward(forward)
+    compiled()
+    torch.cuda.synchronize()
+    assert torch.equal(backing.cpu(), expected)

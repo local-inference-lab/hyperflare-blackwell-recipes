@@ -19,23 +19,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from . import collectives
 
 
-def _fixed_channel_fp32_words(runtime) -> int | None:
-    """Return fixed FP32 column width for a PCIe ``DcpAllToAll`` channel, or ``None``."""
-    if (
-        runtime is None
-        or collectives._roce(runtime)
-        or collectives._sm_p2p_all_gather(runtime)
-        or collectives._dma(runtime)
-    ):
-        return None
-    if not (hasattr(runtime, "heads_per_rank") and hasattr(runtime, "query_head_dim")):
-        return None
-    heads_per_rank = int(runtime.heads_per_rank)
-    query_head_dim = int(runtime.query_head_dim)
-    bf16_cols = heads_per_rank * query_head_dim
-    if heads_per_rank < 1 or query_head_dim < 1 or bf16_cols < 2 or (bf16_cols % 2) != 0:
-        return None
-    return bf16_cols // 2
+_fixed_channel_fp32_words = collectives.fixed_channel_fp32_words
 
 
 def _sm_p2p_shard_capacity(runtime) -> int | None:
